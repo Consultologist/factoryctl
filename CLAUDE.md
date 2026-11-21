@@ -9,11 +9,13 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-21): design only, no code.** The design is in `docs/` and is **awaiting the owner's
-review**. Every point is marked **Decided** (agreed with the owner), **Proposed** (a recommendation)
-or **Open**. Nothing should be built before the owner approves the design; the next steps are:
-1. the owner reviews `docs/` (start with `docs/README.md`, its "Notes for review");
-2. settle the open questions (`docs/10-open-questions.md`) and anything the review raises;
+**Status (2026-11-21): design only, no code.** The design is in `docs/`. The owner's design review
+(`TODO/2026-11-21-design-review.md`) is done and its decisions are written into `docs/`. Every point
+is marked **Decided** (agreed with the owner), **Proposed** (a recommendation) or **Open**. Nothing
+should be built before the owner approves the design; the next steps are:
+1. ~~the owner reviews `docs/`~~ (done 2026-11-21);
+2. verify the "to verify" points against the official docs, and settle the remaining open questions
+   (`docs/10-open-questions.md`; 17 to 20 are decided);
 3. a written plan (the `superpowers:writing-plans` skill), approved by the owner;
 4. build, test, release.
 
@@ -41,7 +43,7 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
 - **Language:** Rust. Rust 1.99 with clippy and rustfmt is on the owner's laptop.
 - **Every build has the M39 shape** ([03](docs/03-build-model.md)); what changes between builds is
   configuration, never behaviour.
-- **Subcommands:** `run`, `stop session|area|clear|status` (no default mode), `watch`, `list`, `guard`
+- **Subcommands:** `run`, `stop session|area|clear|status` (no default mode), `watch`, `list`, `session` (the driver acting as the build user), `guard`
   (the Claude Code hook), `init` (a guided wizard), `doctor` (checks), `setup` (**prints** instructions,
   never acts); proposed: `status`, `version`, later `stop abort` ([04](docs/04-commands.md)).
 - **Config:** proposed TOML, **root-owned** in `/etc/factoryctl/builds/<build>.toml`, so a session cannot
@@ -51,6 +53,16 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
 - **This repository is private until it is ready,** then public (Pages and branch rulesets need a
   public repository on GitHub's Free plan).
 - **M39 finishes on the bash tooling;** `factoryctl` starts with the next build ([09](docs/09-m39-handover.md)).
+- **Two users (three accounts with the admin):** the driver runs as a new driver user holding the
+  only token that can merge, the stop file and the state; the sessions run as the build user
+  (`factory` on the example server) and cannot reach them. The driver starts sessions through a
+  socket-activated systemd service (no sudo rule) and makes every safety check itself
+  ([06](docs/06-safety.md), [07](docs/07-build-server.md)).
+- **The guard's hook is in Claude Code's managed settings**, matches every tool, refuses unknown
+  tools, and exits 2 on every failure, including a panic ([06](docs/06-safety.md)).
+- **Defaults only where they follow from the build name;** every other setting is required
+  ([05](docs/05-configuration.md)).
+- The rest of the 2026-11-21 review's decisions: [10](docs/10-open-questions.md#decided-in-the-2026-11-21-design-review).
 
 ## Rules
 
@@ -77,7 +89,7 @@ write a guess as a fact; mark it "to verify".
 
 The repository will be public. No secrets ever (passwords, tokens, keys, TOTP secrets), and no private
 details of the owner's servers (IP addresses, real SSH ports, key ids, email addresses). Use
-placeholders (`<admin>`, `<builder>`, `<host>`) as the design does; the real values live in the private
+placeholders (`<admin>`, `<builder>`, `<driver>`, `<host>`) as the design does; the real values live in the private
 `vps-setup` repository's `example.toml`.
 
 ### How the owner works
