@@ -13,7 +13,7 @@ checkout.
 
 | Option | How | Trade-off |
 |---|---|---|
-| **Finish M39 on bash** (proposed) | factoryctl starts with the next build | nothing changes under a running build; factoryctl is proved on a fresh build first |
+| **Finish M39 on bash** (**Decided**) | factoryctl starts with the next build | nothing changes under a running build; factoryctl is proved on a fresh build first |
 | Switch at a planned stop | `factoryctl stop area m39` (or `build-stop` right after an `Area NN built` line); install factoryctl; write `m39.toml`; a PR to the app's `main` that removes `scripts/m39-build/` and updates the runbook's mention of it; `factoryctl run m39 --from <next area>` | M39 benefits sooner; the switch happens mid-build, under a protected-path change |
 
 Either way, the areas already built are found by their labels, so a switch resumes cleanly.
@@ -44,13 +44,14 @@ Every behaviour of the M39 tooling that factoryctl must keep (or deliberately ch
 - [ ] `--from` an unknown area: exit 5
 - [ ] at the end: notifies that every area is built and the owner may merge
 
-**The gate:** every rule in [06](06-safety.md#2-the-gate-factoryctl), with the same outcomes
+**The gate:** every rule in [06](06-safety.md#3-the-gate-factoryctl), with the same outcomes
 (merged / another session / the owner is needed).
 
-**The session:** the same `claude -p` flags; the same prompt, with the build's values; the log file
-named `area-<area>-<UTC>.jsonl`.
+**The session:** the same `claude -p` flags, except `--settings` (the hook now comes from the managed
+settings); the same prompt, with the build's values and the rule on comments; the log file named
+`area-<area>-<UTC>.jsonl`.
 
-**The guard:** every rule in [06](06-safety.md#3-the-guard-factoryctl-guard-a-claude-code-hook), and
+**The guard:** every rule in [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook), and
 the M39 test samples pass.
 
 **The helpers**
@@ -65,4 +66,27 @@ the M39 test samples pass.
   instead.
 - The protected-path list is one list in the config, used by the guard, the gate and the tamper
   check alike (M39 kept three copies by hand).
-- `wait_minutes` defaults to 60 (M39's script defaulted to 30; 60 was used).
+- `wait_minutes` has no default; it is required (M39's script defaulted to 30; 60 was used).
+
+**Deliberate changes from the 2026-11-21 review** ([10](10-open-questions.md#decided-in-the-2026-11-21-design-review)):
+- The driver and the sessions run as two users with two tokens; only the driver's can merge. The
+  stop file, logs and state are the driver user's (M39: one user for all).
+- Sessions start through a socket-activated systemd service, which stops anything a session leaves
+  running; the build user no longer lingers (M39: the driver ran `claude` directly).
+- The tamper check runs as the driver and compares with GitHub's copy through the API (M39: `git
+  diff` and `git status` against the checkout's own `origin/main`, which a session could move).
+- The guard's hook is in Claude Code's managed settings and matches every tool (M39: a settings
+  file passed with `--settings`, matching five tools). Unknown tools and MCP write tools are refused.
+- The guard exits 2 on every failure, including a crash.
+- The guard also refuses branch deletion, `--mirror`, pushes to the integration branch and
+  `factoryctl run`/`stop`/`session`.
+- `run` also requires the `deletion` rule and a tag ruleset, refuses `ANTHROPIC_API_KEY` and a
+  config either user can write, and holds a lock.
+- The tamper check also covers the area's worktree and the build user's `~/.claude/`.
+- The gate: required checks must be `success` (M39 accepted `skipped` and `neutral`); a file list
+  shorter than `changed_files` stops the build; a newer owner comment holds the merge; a `built`
+  label needs a merged PR behind it.
+- Sessions follow only the owner's comments.
+- `max_sessions` counts per area across runs (M39: per run).
+- Notifications are a required choice (M39: off unless `NTFY_TOPIC` was set).
+- Settings have defaults only where they follow from the build name.

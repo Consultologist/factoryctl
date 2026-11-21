@@ -1,7 +1,8 @@
 # factoryctl: design
 
 **Status: design, not built.** These documents record what was decided while brainstorming
-(2026-11-20) and what is still proposed or open. Nothing here is implemented yet. Each document
+(2026-11-20) and in the owner's design review (2026-11-21, `TODO/2026-11-21-design-review.md`), and
+what is still proposed or open. Nothing here is implemented yet. Each document
 marks its points as **Decided** (agreed with the owner), **Proposed** (a recommendation not yet
 confirmed) or **Open**.
 
@@ -19,7 +20,7 @@ It replaces the bash tooling that ran the Milestone 39 build of Consultologist-B
 |---|---|
 | `scripts/m39-build/run-areas.sh`, the driver and its merge gate | `factoryctl run` |
 | `scripts/m39-build/guard-protected-paths.sh`, the Claude Code hook | `factoryctl guard` |
-| `scripts/m39-build/vps-claude-settings.json` | written by `factoryctl init`, pointing at `factoryctl guard` |
+| `scripts/m39-build/vps-claude-settings.json` | Claude Code's managed settings, written by `factoryctl init`, pointing at `factoryctl guard` |
 | `build-run`, `build-stop`, `build-watch`, `build-list` in `.bashrc` | `factoryctl run`, `stop`, `watch`, `list` |
 | `~/.config/factory-builds/<name>.conf` | `/etc/factoryctl/builds/<name>.toml` |
 | `clone-consultologist-repos.sh` and the manual server setup | `factoryctl setup` (instructions) and `factoryctl doctor` (checks) |
@@ -51,8 +52,9 @@ It replaces the bash tooling that ran the Milestone 39 build of Consultologist-B
 | **gate** | the checks factoryctl runs on an area's pull request before it merges it |
 | **block** | a point where a session needs the owner; it labels the issue `needs-decision` and stops |
 | **driver** | the loop that runs sessions and the gate (`factoryctl run`) |
-| **build user** | the unprivileged account the sessions run as (`factoryctl` on the M39 server) |
-| **admin user** | the account with sudo (`ubuntu` on the M39 server) |
+| **build user** | the unprivileged account the sessions run as (`<builder>`) |
+| **driver user** | the unprivileged account the driver runs as (`<driver>`), holding the token that can merge; a session cannot reach it ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)). M39 had one user for both |
+| **admin user** | the account with sudo (`<admin>`) |
 | **owner** | the person the build works for: merges the integration branch, tags, releases |
 
 ## Notes for review
@@ -60,16 +62,23 @@ It replaces the bash tooling that ran the Milestone 39 build of Consultologist-B
 **How to read them:** every point is marked **Decided** (you agreed to it), **Proposed** (my
 recommendation) or **Open**.
 
-**Kept out on purpose,** since the repo will likely be public: email addresses, IP addresses and key
-ids. The server setup uses placeholders like `<admin>` and `<builder>`.
+**Kept out on purpose,** since the repo will be public: account names, email addresses, IP
+addresses and key ids. The server setup uses placeholders like `<admin>`, `<builder>` and
+`<driver>`.
 
-**One thing I couldn't confirm:** exactly which permission the fine-grained token needs to read
-branch rules. It's marked "to verify" in [07](07-build-server.md), and `doctor` is designed to
-check it.
+**Marked "to verify":** details of Claude Code and GitHub not yet checked against their docs, among
+them which permission the fine-grained tokens need to read branch rules and to merge, the managed
+settings path, and how Claude Code treats a hook that crashes. Each must be checked before it is
+built on.
 
-**Worth your attention when you review:**
-1. **The name** ([open question 1](10-open-questions.md)). `factoryctl` may already be taken as a
-   command or a Debian package, so it needs checking before it's fixed.
-2. **The config files are root-owned, in `/etc/factoryctl/builds/`.** That's the new safety point: the
-   build user, and so an agent, can't edit the protected-path list.
-3. **Finish M39 on bash** ([09](09-m39-handover.md)), rather than switching mid-build.
+**The 2026-11-21 review** found routes by which a session could merge, tag or reach secrets around
+the gate, and the owner agreed to every recommended answer. The biggest change: **the driver and the
+sessions run as two users**, so only the driver holds a token that can merge
+([06](06-safety.md#1-two-users-the-driver-and-the-sessions)). The decisions are listed in
+[10](10-open-questions.md#decided-in-the-2026-11-21-design-review).
+
+**Also decided that day:** the mechanisms the decisions needed (questions 17 to 20): the driver acts
+as the build user through a socket-activated systemd service (no sudo rule), and makes every safety check itself; the guard finds the build from the
+working directory; `run` fingerprints the build user's `~/.claude/`; `run --more-sessions`.
+
+**Before the plan:** check the "to verify" points against the official docs.

@@ -1,22 +1,54 @@
 # 10 Open questions
 
-Everything still to decide, most important first, each with a proposal.
+Everything still to decide, most important first, each with a proposal; and, below, what the
+2026-11-21 design review decided.
 
 | # | Question | Proposal |
 |---|---|---|
 | 1 | **The name.** | **Decided (2026-11-21): `factoryctl`** for the repository (`Consultologist/factoryctl`), the command, the `.deb` package and the crate. Checked in throwaway containers: free as a Debian (sid) and Ubuntu 26.04 package name and as a `/usr/bin` command; free on crates.io (plain `factory` is taken there). |
 | 2 | **Hosting the apt repository.** | GitHub Pages at `apt.consultologist.ai`, signed with a dedicated key ([08](08-distribution.md)). |
 | 3 | **Config format and location.** | TOML, in `/etc/factoryctl/builds/`, root-owned ([05](05-configuration.md)). |
-| 4 | **Does `init` also write a runbook skeleton?** The runbook must use the build's exact names (branches, titles, labels) and steps the gate relies on ([03](03-build-model.md#the-runbooks-contract)). | Yes: `factoryctl init` offers to write a skeleton with the names filled in and the steps the gate needs, for the owner to complete with the build's areas and rules. The M39 runbook is the model. |
-| 5 | **How factoryctl calls GitHub.** | `gh api` as a child process for the first version ([02](02-approaches.md#calling-github)). |
-| 6 | **When M39 moves over.** | Finish M39 on bash; factoryctl starts with the next build ([09](09-m39-handover.md)). |
+| 4 | **Does `init` also write a runbook skeleton?** The runbook must use the build's exact names (branches, titles, labels) and steps the gate relies on ([03](03-build-model.md#the-runbooks-contract)). | Yes: `factoryctl init` offers to write a skeleton with the names filled in and the steps the gate needs, for the owner to complete with the build's areas and rules. It includes the rule that only the owner's comments are followed ([06](06-safety.md#9-comments-from-strangers)). The M39 runbook is the model. |
+| 5 | **How factoryctl calls GitHub.** | `gh api` as a child process for the first version ([02](02-approaches.md#calling-github)), with the driver's token or the session token as each call needs. |
+| 6 | **When M39 moves over.** | **Decided:** finish M39 on bash; factoryctl starts with the next build ([09](09-m39-handover.md)). |
 | 7 | **Target architectures.** | `x86_64` Linux only, until an ARM server is used. |
 | 8 | **Versioning.** | Semantic versioning, `v0.y.z` until the config format settles. |
 | 9 | **`factoryctl status`.** | Add it: the owner checks the same things on GitHub every morning ([04](04-commands.md#factoryctl-status-build-proposed)). |
-| 10 | **A configurable list of forbidden CLIs in the guard** (M39 refused `az` only). | A `[guard] forbid_commands` list, default `["az"]`. |
-| 11 | **Running several builds on one server at once.** Each build has its own logs, stop file and worktrees, but sessions share the subscription's usage limits. | Allowed, with `list` showing which drivers run; the owner decides. |
-| 12 | **Does factoryctl start the driver as a service** (systemd user unit) instead of in a terminal? It would restart after a reboot. | Not in the first version: a terminal under a multiplexer is what M39 proved. Revisit if reboots happen. |
+| 10 | **A configurable list of forbidden CLIs in the guard** (M39 refused `az` only). | A `[guard] forbid_commands` list, required like every setting without a derived default ([05](05-configuration.md#guard)); M39's value `["az"]`. |
+| 11 | **Running several builds on one server at once.** Each build has its own logs, stop file, lock, session counts and worktrees, but sessions share the subscription's usage limits. | Allowed, with `list` showing which drivers run; the owner decides. |
+| 12 | **How the driver survives a reboot.** **Decided (B3):** a reboot must not end a build silently (it did in M39). | A systemd user service of the driver user, under lingering, that restarts the driver after a reboot; and a heartbeat notification when the driver has been silent longer than expected ([04](04-commands.md#factoryctl-run-build---from-area---more-sessions-n)). |
 | 13 | **Licence.** | MIT or Apache-2.0, the Rust ecosystem's usual choice. |
-| 14 | **Which checks `doctor` makes fatal and which are warnings.** | Fatal: anything `run` would refuse. Warnings: server hardening (sudo, linger) and expiry dates. |
-| 15 | **Claude Code version drift.** The hook's event format and the `-p` flags belong to Claude Code and can change. | `factoryctl version` records the tested version; `doctor` warns when the installed one is newer; the guard refuses events it cannot parse. |
-| 16 | **When `stop` takes effect.** M39's driver stops before the next session, which can leave an area half done; its owner expected it to finish the area. | Two modes and no default: `factoryctl stop session <build>` and `factoryctl stop area <build>`, plus `clear` and `status`; a later `abort` noted ([04](04-commands.md#factoryctl-stop-mode-build)). |
+| 14 | **Which checks `doctor` makes fatal and which are warnings.** | Fatal: anything `run` would refuse. Warnings: server hardening (lingering, disk, reboots), interaction limits, and expiry dates. |
+| 15 | **Claude Code version drift.** The hook's event format and the `-p` flags belong to Claude Code and can change. | `factoryctl version` records the tested version; `doctor` warns when the installed one is newer and fails when Claude Code's auto-update is on (B7); the guard refuses events it cannot parse. |
+| 16 | **When `stop` takes effect.** M39's driver stops before the next session, which can leave an area half done; its owner expected it to finish the area. | **Decided:** two modes and no default: `factoryctl stop session <build>` and `factoryctl stop area <build>`, plus `clear` and `status`; a later `abort` noted ([04](04-commands.md#factoryctl-stop-mode-build)). |
+| 17 | **How the driver user starts work as the build user.** Since the 2026-11-21 review the driver and the sessions are different users ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)), so the driver must start sessions as the build user, without the build user gaining anything of the driver's. | **Decided (2026-11-21), revised the same day:** a **socket-activated systemd service**, with no sudo rule: a root-owned socket only the `factoryctl-drivers` group can open, and a service that runs `factoryctl session` as the build user, one instance per connection ([07](07-build-server.md#the-session-service), [04](04-commands.md#factoryctl-session)). It gives a clean environment, stops every process a session leaves when it ends, and can sandbox the session (all *to verify*). The build user no longer lingers. **The driver makes every safety check itself**, as the driver user, reading the build user's files and comparing them with GitHub's copy through the API; nothing that runs as the build user can vouch for a check ([06](06-safety.md#6-the-tamper-check-before-every-session)). (Not chosen: a sudo rule for `factoryctl session`, decided first and replaced; SSH to localhost with a forced command. Neither stops processes a session leaves behind.) |
+| 18 | **How the guard knows which build a session belongs to.** The hook in managed settings is one for the whole server. | **Decided (2026-11-21):** from the event's working directory (the checkout, a worktree or a content repository of exactly one build); when it cannot tell, it applies every build's protected paths ([06](06-safety.md#5-the-sessions-read-only-trusted-settings)). |
+| 19 | **Checking the build user's Claude Code configuration between sessions.** Plugins (the runbook's skills) update themselves. | **Decided (2026-11-21):** `run` records a fingerprint (taken by the driver itself) at start and refuses before a session if it changed; plugin auto-update is off for the build user, and updating a plugin is a step between runs ([06](06-safety.md#6-the-tamper-check-before-every-session)). |
+| 20 | **More sessions for an area after exit 4,** now that the count survives restarts. | **Decided (2026-11-21):** `factoryctl run <build> --more-sessions <n>`, so extra sessions are a deliberate choice the log records ([05](05-configuration.md#sessions)). |
+
+## Decided in the 2026-11-21 design review
+
+The review is in `TODO/2026-11-21-design-review.md`. The owner agreed to every recommended answer
+on 2026-11-21. Each is now written into the design:
+
+| Item | Decision | Where |
+|---|---|---|
+| A1 | The driver and the sessions run as two users with two tokens; only the driver's token can merge. Three accounts on the server: the admin, the driver user (new) and the build user | [06](06-safety.md#1-two-users-the-driver-and-the-sessions), question 17 |
+| A2 | The hook lives in Claude Code's managed settings; the build user's `~/.claude/` is guarded and tamper-checked | [06](06-safety.md#5-the-sessions-read-only-trusted-settings) |
+| A3 | The guard exits 2 on every failure, including a panic; the hook command is the absolute path | [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook) |
+| A4 | Every tool goes through the guard; unknown tools and MCP write tools are refused | [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook) |
+| A5 | Secrets only in environments limited to `main`; `doctor` checks there are no repository-level secrets | [06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach) |
+| A6 | `run` requires the `deletion` rule and a tag ruleset; the guard refuses deletes, `--mirror` and pushes to the integration branch | [06](06-safety.md#2-branch-and-tag-rulesets-github) |
+| A7 | Required checks must be `success`; a file list shorter than `changed_files` stops the build; "built" needs a merged PR | [06](06-safety.md#3-the-gate-factoryctl) |
+| A8 | Sessions follow only the owner's comments; `doctor` checks interaction limits | [06](06-safety.md#9-comments-from-strangers) |
+| B1 | The gate holds the merge while the area issue has an owner comment newer than the last session's start | [06](06-safety.md#3-the-gate-factoryctl) |
+| B2 | `max_sessions` counts per area across runs, in the driver's state | [05](05-configuration.md#sessions) |
+| B3 | A reboot must not end a build silently | question 12 |
+| B4 | Notifications are a required choice (a topic, or none) | [05](05-configuration.md#notify) |
+| B5 | A lock stops two drivers on one build | [05](05-configuration.md#where-the-files-live) |
+| B6 | `run` refuses `ANTHROPIC_API_KEY` and a config either user can write | [04](04-commands.md#factoryctl-run-build---from-area---more-sessions-n) |
+| B7 | Claude Code's auto-update is off for the build user; `doctor` checks it | [04](04-commands.md#factoryctl-doctor-build), question 15 |
+| B8 | `claude_args` refuses arguments that override the safety flags | [05](05-configuration.md#validation-proposed) |
+| B9 | `doctor` gains `check-server.sh`'s missing checks, build-specific checks, and checks that the tokens lack dangerous permissions | [04](04-commands.md#factoryctl-doctor-build) |
+| B10 | The guard's path handling is defined; the area's worktree is tamper-checked | [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook) |
+| C1–C6 | Placeholders only; stale marks and text fixed; only `extra` protected paths; a `build_user` key; defaults only where derived from the build name | [README](README.md), [05](05-configuration.md), [07](07-build-server.md) |
