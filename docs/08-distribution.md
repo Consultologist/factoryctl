@@ -23,10 +23,10 @@ downloading and using are one pipeline. **Proposed:** the details below.
 
 ## The repository
 
-| | Proposed |
+| | Proposed, unless marked |
 |---|---|
-| name | `Consultologist/factoryctl` |
-| visibility | **private** until it is ready, then public: on GitHub's Free plan, GitHub Pages (the apt repository) and branch rulesets both need a public repository |
+| name | `Consultologist/factoryctl` (**Decided**) |
+| visibility | **Decided:** **private** until it is ready, then public: on GitHub's Free plan, GitHub Pages (the apt repository) and branch rulesets both need a public repository |
 | `main` | protected by a ruleset: pull request, required checks, no force push |
 | layout | a Cargo workspace or a single crate; `docs/` (these documents); `.github/workflows/` |
 | licence | to decide ([10](10-open-questions.md)) |
@@ -60,6 +60,9 @@ Built with `cargo-deb`. It installs:
 | `/etc/factoryctl/builds/` | created empty, root-owned (configs go here) |
 | `/usr/share/doc/factoryctl/` | the README, these docs, the licence |
 | `/usr/share/bash-completion/completions/factoryctl` | completions (proposed) |
+| `/usr/lib/systemd/system/factoryctl-session.socket` and `factoryctl-session@.service` | the session service ([07](07-build-server.md#the-session-service)); installed disabled, enabled after `factoryctl init` |
+
+The package also creates the system group `factoryctl-drivers` (in its `postinst`), whose members may open the session socket. It does not create the accounts, add anyone to the group, or enable the socket: those are the admin's steps, which `factoryctl setup` prints.
 
 **Depends:** `git`, `gh` (the GitHub CLI package, from GitHub's own apt repository), `openssh-client`.
 **Recommends:** `jq` (only for people's own use; factoryctl parses JSON itself). Claude Code is not a
