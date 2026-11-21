@@ -23,12 +23,14 @@ or **Open**. Nothing should be built before the owner approves the design; the n
 |---|---|
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
 | `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl` |
-| `reference/m39/` | **frozen copies** of the bash tooling being replaced (the driver, the guard, the runbook, the helpers), with their provenance. Read-only |
+| `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
+| `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
 | `reference/*.md` | facts gathered while building and running M39: Claude Code, GitHub, the run's lessons |
 | `README.md` | the owner's one-line description |
 
 Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `docs/03-build-model.md` →
 `docs/06-safety.md` → `reference/m39/run-areas.sh` and `guard-protected-paths.sh` →
+`reference/vps-setup/build-helpers.bash` and `check-server.sh` →
 `reference/m39-run-lessons.md` → the rest as needed.
 
 ## Decided, in one place
