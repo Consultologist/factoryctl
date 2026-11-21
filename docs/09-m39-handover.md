@@ -1,0 +1,68 @@
+# 09 Moving M39 over
+
+## Where M39 stands
+
+The M39 build of Consultologist-Blazor runs on the bash tooling in that repository:
+`scripts/m39-build/run-areas.sh` (the driver), `guard-protected-paths.sh` (the hook) and
+`vps-claude-settings.json`, plus the `build-*` helpers in the build user's `.bashrc` with
+`~/.config/factory-builds/m39.conf`. The driver and hook are protected paths there: the driver
+refuses to run if they differ from `main`, and Claude's settings point the hook at the script in the
+checkout.
+
+## The options
+
+| Option | How | Trade-off |
+|---|---|---|
+| **Finish M39 on bash** (proposed) | factoryctl starts with the next build | nothing changes under a running build; factoryctl is proved on a fresh build first |
+| Switch at a planned stop | `factoryctl stop area m39` (or `build-stop` right after an `Area NN built` line); install factoryctl; write `m39.toml`; a PR to the app's `main` that removes `scripts/m39-build/` and updates the runbook's mention of it; `factoryctl run m39 --from <next area>` | M39 benefits sooner; the switch happens mid-build, under a protected-path change |
+
+Either way, the areas already built are found by their labels, so a switch resumes cleanly.
+
+## Parity checklist
+
+Every behaviour of the M39 tooling that factoryctl must keep (or deliberately change):
+
+**Start-up**
+- [ ] refuses to start (exit 5) without the runbook, `claude`, or `gh` access to the repository
+- [ ] fetches and fast-forwards `main` when the checkout is on `main` and clean
+- [ ] creates the integration branch from `origin/main` if missing
+- [ ] requires `pull_request`, `required_status_checks` and `non_fast_forward` rules on `main` and
+      the integration branch
+- [ ] runs the tamper check, including ignored and untracked files, before starting
+- [ ] creates the four labels if missing (M39 colours: area `1d76db`, parent `0e8a16`, built
+      `5319e7`, needs-decision `d93f0b`)
+
+**The loop**
+- [ ] checks the stop file before each session and gate pass (not only between areas); exit 0 with a notification
+- [ ] runs the tamper check before each session; exit 3 if it fails
+- [ ] finds the area issue by label and title prefix; skips an area labelled built
+- [ ] exits 3 on an area issue labelled `needs-decision`
+- [ ] runs the gate whenever the area issue exists
+- [ ] on a merge: labels the issue built, comments "Built: …", notifies, fetches
+- [ ] counts sessions; exits 4 after `max_sessions`, naming the last gate reason
+- [ ] waits `wait_minutes` after a failed session
+- [ ] `--from` an unknown area: exit 5
+- [ ] at the end: notifies that every area is built and the owner may merge
+
+**The gate:** every rule in [06](06-safety.md#2-the-gate-factoryctl), with the same outcomes
+(merged / another session / the owner is needed).
+
+**The session:** the same `claude -p` flags; the same prompt, with the build's values; the log file
+named `area-<area>-<UTC>.jsonl`.
+
+**The guard:** every rule in [06](06-safety.md#3-the-guard-factoryctl-guard-a-claude-code-hook), and
+the M39 test samples pass.
+
+**The helpers**
+- [ ] `run` refuses while the stop file exists (new: M39's driver stopped silently instead)
+- [ ] `stop session` (M39's only behaviour) / `stop clear`; new: `stop area` and `stop status`
+- [ ] `watch` follows the newest log, switches logs, skips non-JSON lines, filters by area
+- [ ] `list`
+
+**Deliberate changes**
+- The driver's self-copy is dropped (a root-owned binary does not change mid-run).
+- `scripts/m39-build/` no longer needs to be a protected path; factoryctl's config is root-owned
+  instead.
+- The protected-path list is one list in the config, used by the guard, the gate and the tamper
+  check alike (M39 kept three copies by hand).
+- `wait_minutes` defaults to 60 (M39's script defaulted to 30; 60 was used).

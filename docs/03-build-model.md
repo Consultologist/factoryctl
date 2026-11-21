@@ -1,0 +1,113 @@
+# 03 The build model
+
+**Decided:** every build factoryctl runs has this shape, the one the Milestone 39 build proved.
+
+## The pieces
+
+```
+main ──────────────────────────────────────────────────────────────▶   (the owner merges into main)
+  │
+  └─ integration branch  (m39-build) ◀── merge ── m39-area-00 ◀── session(s)
+                                      ◀── merge ── m39-area-01 ◀── session(s)
+                                      ◀── merge ── …
+```
+
+| Piece | What it is | Who creates it |
+|---|---|---|
+| **The repository** | one GitHub repository the build works in | exists |
+| **Content repositories** | other repositories a build may also change (M39: the package-format, agents and provenance contracts) | exist |
+| **The integration branch** | where every area's pull request merges; protected by a ruleset | factoryctl creates it from `main` if missing |
+| **The runbook** | a document in the repository that tells each session how to work an area, step by step | the owner, before the build |
+| **The specification** | whatever the runbook points the sessions at (M39: the v31 design) | the owner, before the build |
+| **The parent issue** | one issue for the whole build, with the area issues as sub-issues | the first session |
+| **Area issues** | one per area, titled by a fixed pattern | the first session |
+| **Area branches** | one per area, from the integration branch | each area's first session |
+| **Worktrees** | one per area, so sessions never share a working tree | each area's first session |
+| **Area pull requests** | one per area, into the integration branch, ready (not draft) | the area's last session |
+
+## Names
+
+Each name is a pattern in the config ([05](05-configuration.md)); `{build}` and `{area}` are filled
+in. The M39 values:
+
+| Thing | Pattern | M39 |
+|---|---|---|
+| integration branch | `{build}-build` | `m39-build` |
+| area branch | `{build}-area-{area}` | `m39-area-03` |
+| area issue title | `<prefix>, area {area}: <subject>` | `M39 build, area 03: types` |
+| parent issue title | `<prefix>: <subject>` | `M39 build: specVersion 31` |
+| worktree | `<worktrees>/{build}-area-{area}` | `~/Projects/worktrees/m39-area-03` |
+
+The driver finds everything by these names, so they are exact. (The runbook must use the same
+names; **Proposed:** `factoryctl init` writes them into a runbook skeleton, see
+[10](10-open-questions.md).)
+
+## Labels
+
+| Label | Meaning | Set by |
+|---|---|---|
+| `<build>-area` | an area issue | the first session |
+| `<build>-build-parent` | the parent issue | the first session |
+| `<build>-built` | the area's pull request was merged into the integration branch | **factoryctl**, after a merge |
+| `needs-decision` | the session hit something only the owner can decide | the session (on the issue) |
+
+factoryctl creates the labels if they are missing. Area issues stay **open** until the owner merges
+the integration branch into `main`.
+
+## One area, start to finish
+
+```
+                  ┌───────────── stop file exists ──────────────▶ exit 0 (stopped)
+                  │
+  start area ──▶ checks ──▶ issue labelled built? ──yes──▶ next area
+                  │              │ no
+                  │         issue labelled needs-decision? ──yes──▶ exit 3 (needs the owner)
+                  │              │ no
+                  │         an open, ready PR? ──yes──▶ the gate
+                  │              │ no                    │ merged ──▶ label built, comment ──▶ next area
+                  │              ▼                       │ needs the owner ──▶ exit 3
+                  │        run a session ◀───────────────┘ not yet (no PR, red checks, …)
+                  │              │
+                  │   session failed (often a usage limit) ──▶ wait, then loop
+                  │   too many sessions ──▶ exit 4
+                  └──────────────┘
+```
+
+1. **Before each session**, factoryctl checks: the stop file, the tamper check ([06](06-safety.md)),
+   the area issue's labels.
+2. **A session** runs `claude -p` with a fixed prompt: run area NN of build B, unattended; read the
+   runbook in full and follow it until its last step's done line holds or a block is recorded; then
+   stop. The session resumes wherever the area stands (the runbook's first step is to orient).
+3. **The gate** runs whenever an area issue exists ([06](06-safety.md) lists its rules). It merges,
+   or says why not.
+4. **A failed session** (non-zero exit, usually a usage limit) waits `wait_minutes`, then counts
+   against `max_sessions`.
+
+## The runbook's contract
+
+factoryctl relies on the runbook to make sessions do these things; they are what the gate reads:
+
+- file the parent and area issues on the first session, with the exact titles and labels;
+- work only in the area's worktree, on the area's branch;
+- push after each task, so a lost session loses at most one task;
+- open the pull request **ready**, into the integration branch, and wait for its checks;
+- on a block: label the **area issue** `needs-decision`, comment the question, options and
+  recommendation, and end the session;
+- never merge, tag, release, deploy, or edit protected paths.
+
+The M39 runbook (`BUILD-RUNBOOK.md` in Consultologist-Blazor) is the reference example.
+
+## Who does what
+
+| | factoryctl (driver) | a session (agent) | the owner |
+|---|---|---|---|
+| create the integration branch | ✓ (from `main`, if missing) | | |
+| file issues, plan, build, push the area branch | | ✓ | |
+| open the area PR | | ✓ | |
+| merge the area PR | ✓ (through the gate) | never | |
+| label `built` | ✓ | | |
+| label `needs-decision` | | ✓ | removes it after deciding |
+| content repositories' integration branches | | ✓ (push directly) | merges them at release |
+| merge the integration branch into `main` | | | ✓ |
+| tags, releases, deploys, pins | | | ✓ |
+| close the area issues | | | ✓ |
