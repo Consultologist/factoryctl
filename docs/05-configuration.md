@@ -1,24 +1,32 @@
 # 05 Configuration
 
 **Decided:** every build-specific value lives in a per-build config file; the structure below was
-agreed. **Proposed:** the format (TOML), the location, the exact keys and defaults.
+agreed. **Decided (2026-11-21 review, C3, C4, C6):** only extra protected paths are configurable;
+the config names the build user; a setting has a default only where it follows from the build's
+name, and every other setting is required (an empty list is a choice, a missing key is refused).
+**Proposed:** the format (TOML), the location, the exact keys.
 
 ## Where the files live
 
 | File | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config |
-| `/etc/factoryctl/builds/<build>.claude-settings.json` | root, `0644` | the Claude Code settings for the build's sessions: the `PreToolUse` hook running `factoryctl guard --build <build>` |
-| `<state>/<build>/logs/` | build user | session logs, merge errors |
-| `<state>/<build>/stop` | build user | the stop file |
+| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); *to verify:* the path) |
+| `<state>/<build>/logs/` | driver user | session logs, merge errors |
+| `<state>/<build>/stop` | driver user | the stop file |
+| `<state>/<build>/sessions.toml` | driver user | sessions used per area, across runs (B2); the fingerprints of the build user's Claude Code and git configuration, taken by the driver ([06](06-safety.md#6-the-tamper-check-before-every-session)) |
+| `<state>/<build>/lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5) |
 
-`<state>` defaults to `~/.local/state/factoryctl` for the build user.
+`<state>` is `[paths] state`, in the driver user's home.
 
 **Why root-owned:** the config names the protected paths and the rules the gate applies. If the
 build user could edit it, so could an agent session, and the protection would be advisory (an
 anti-goal in [01](01-intent.md)). `factoryctl init` writes these files with `sudo`. The build user
-needs only to read them. The stop file and logs stay writable by the build user: the worst an
-agent can do with them is stop the build, which fails safe.
+and the driver user need only to read them; `run` refuses a config either of them can write (B6).
+
+**Why the state is the driver user's:** a session runs as the build user and cannot write there. It
+cannot clear the owner's stop, reset an area's session count, or start a second driver
+([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
 
 (In M39 the equivalent values were hard-coded in protected files of the app repository, and a tamper
 check compared them with `main`. Root ownership replaces that for factoryctl's own config.)
@@ -30,27 +38,30 @@ check compared them with `main`. Root ownership replaces that for factoryctl's o
 
 ## Settings
 
-`{build}` and `{area}` are filled in wherever a pattern allows them.
+`{build}` and `{area}` are filled in wherever a pattern allows them. "Required" means the key must be
+present; for a list, an empty list is a valid answer.
 
 ### `[build]`
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `title` | a human name, used in notifications | the build name | `"Milestone 39: specVersion 31"` |
-| `repository` | `owner/name` on GitHub | (required) | `"Consultologist/Consultologist-Blazor"` |
-| `checkout` | the main checkout on the server | (required) | `"~/Projects/Consultologist-Blazor"` |
-| `worktrees` | where area worktrees go (the runbook tells sessions; `doctor` and `status` read it) | `"~/Projects/worktrees"` | same |
-| `base_branch` | the branch the integration branch starts from, and which the owner merges into | `"main"` | `"main"` |
+| `repository` | `owner/name` on GitHub | required | `"Consultologist/Consultologist-Blazor"` |
+| `build_user` | the account the sessions run as | required | `"<builder>"` |
+| `driver_user` | the account the driver runs as | required | (M39 had one user for both) |
+| `checkout` | the main checkout on the server, the build user's | required | `"~/Projects/Consultologist-Blazor"` |
+| `worktrees` | where area worktrees go (the runbook tells sessions; the guard, the tamper check, `doctor` and `status` read it) | required | `"~/Projects/worktrees"` |
+| `base_branch` | the branch the integration branch starts from, and which the owner merges into | required | `"main"` |
 | `integration_branch` | where areas merge | `"{build}-build"` | `"m39-build"` |
-| `runbook` | path in the repository | (required) | `"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"` |
+| `runbook` | path in the repository | required | `"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"` |
 
 ### `[areas]`
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
-| `ids` | the areas, in order | (required) | `["00", "01", …, "13"]` |
+| `ids` | the areas, in order | required | `["00", "01", …, "13"]` |
 | `branch` | an area's branch | `"{build}-area-{area}"` | `"m39-area-{area}"` |
-| `issue_title_prefix` | an area issue's title starts with this | (required) | `"M39 build, area {area}:"` |
+| `issue_title_prefix` | an area issue's title starts with this | required | `"M39 build, area {area}:"` |
 
 ### `[labels]`
 
@@ -59,48 +70,60 @@ check compared them with `main`. Root ownership replaces that for factoryctl's o
 | `area` | `"{build}-area"` | `"m39-area"` |
 | `parent` | `"{build}-build-parent"` | `"m39-build-parent"` |
 | `built` | `"{build}-built"` | `"m39-built"` |
-| `needs_decision` | `"needs-decision"` | `"needs-decision"` |
+| `needs_decision` | required | `"needs-decision"` |
 
 ### `[gate]`
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
-| `required_checks` | check runs that must exist and pass on the PR's head | (required) | `["test"]` |
-| `accepted_conclusions` | conclusions that count as passing | `["success", "skipped", "neutral"]` | same |
-| `merge_method` | `merge`, `squash` or `rebase` | `"merge"` | `"merge"` |
-| `check_minutes` | how long to wait for checks to finish | `120` | `120` |
+| `owner` | the GitHub account whose comments are rulings: the gate holds a merge for a newer one, and sessions follow only this account's comments ([06](06-safety.md#3-the-gate-factoryctl)) | required | `"<owner>"` |
+| `required_checks` | check runs that must exist on the PR's head and conclude `success` | required, not empty | `["test"]` |
+| `accepted_conclusions` | conclusions that count as passing for the **other** check runs | required | `["success", "skipped", "neutral"]` |
+| `merge_method` | `merge`, `squash` or `rebase` | required | `"merge"` |
+| `check_minutes` | how long to wait for checks to finish | required | `120` |
 
 ### `[protected]`
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
-| `paths` | path patterns no session may change and no PR may touch (see the pattern rules below) | the fixed set below | the fixed set plus the runbook |
-| `extra` | added to the fixed set | `[]` | `[]` |
+| `extra` | path patterns protected in addition to the fixed set | required | `[]` |
 
-**The fixed set** (always protected, whatever the config says): `.github/`, `.claude/` at any depth,
-`AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md` at any depth, and the build's runbook. These are the
-CI, the agent's settings and the agent's instructions; a build that needs to change one is done by
-the owner, not a session. M39 also protected `scripts/m39-build/`, the driver; factoryctl's own code
-is outside the repository, so it no longer needs to be listed.
+**The fixed set** (always protected; the config can add to it, never remove from it): `.github/`,
+`.claude/` at any depth, `AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md` at any depth, and the build's
+runbook. These are the CI, the agent's settings and the agent's instructions; a build that needs to
+change one is done by the owner, not a session. M39 also protected `scripts/m39-build/`, the driver;
+factoryctl's own code is outside the repository, so it no longer needs to be listed.
 
 **Pattern rules (proposed):** a pattern ending in `/` matches a directory and everything under it; a
 leading `**/` matches at any depth; otherwise a pattern is a path from the repository root. The
-same patterns serve the guard, the gate and the tamper check, so the three can never disagree (in
-M39 they were three hand-kept copies of one list).
+same list serves the guard, the gate and the tamper check, so the three can never disagree (in M39
+they were three hand-kept copies of one list). How the guard turns a tool's path into a repository
+path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook).
+
+### `[guard]`
+
+| Key | Meaning | Default | M39 |
+|---|---|---|---|
+| `forbid_commands` | commands a session may not run at all (cloud CLIs) | required | `["az"]` |
 
 ### `[sessions]`
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
-| `max_sessions` | sessions per area before giving up (exit 4) | `8` | `8` |
-| `wait_minutes` | pause after a failed session | `60` | `60` (30 was the script's default; 60 was used) |
-| `claude_args` | extra arguments for `claude -p` (for example a model) | `[]` | `[]` |
+| `max_sessions` | sessions per area before giving up (exit 4), **counted across runs** (B2): a restart does not reset it | required | `8` (counted per run) |
+| `wait_minutes` | pause after a failed session | required | `60` (30 was the script's default; 60 was used) |
+| `claude_args` | extra arguments for `claude -p` (for example a model) | required | `[]` |
 
-### `[content_repositories]` (optional)
+`max_sessions` is counted in the driver's state. To give an area more sessions after exit 4, the
+owner runs `run` with `--more-sessions <n>` (**Decided**, question 20), so the extra sessions are a deliberate
+choice that the log records.
 
-Repositories the build also changes, each with its checkout. Sessions push their own integration
-branch there directly (M39: `m39-build` in three contract repositories). factoryctl does not gate
-them; `doctor` checks their keys and checkouts.
+### `[content_repositories]`
+
+Repositories the build also changes, each with its checkout (the build user's). Sessions push their
+own integration branch there directly (M39: `m39-build` in three contract repositories). factoryctl
+does not gate them; the guard and `doctor` know them ([06](06-safety.md)). Required: an empty table
+means none.
 
 | Key | M39 |
 |---|---|
@@ -110,19 +133,31 @@ them; `doctor` checks their keys and checkouts.
 
 ### `[notify]`
 
+**Decided (B4):** notifications are a required choice: a topic, or none on purpose.
+
 | Key | Meaning | Default |
 |---|---|---|
-| `ntfy_topic` | if set, notifications also go to `https://ntfy.sh/<topic>` | unset |
-| `ntfy_server` | for a self-hosted ntfy | `"https://ntfy.sh"` |
+| `method` | `"ntfy"` or `"none"` | required |
+| `ntfy_topic` | the topic, when `method = "ntfy"` | required then |
+| `ntfy_server` | the ntfy server, when `method = "ntfy"` | required then (`"https://ntfy.sh"` for the public one) |
 
 The topic is a shared secret: anyone who knows it can read the notifications. The file is readable
 by the build user, which is acceptable; notifications carry no secrets.
 
+### `[doctor]`
+
+| Key | Meaning | Default |
+|---|---|---|
+| `checks` | extra checks for this build: each a `name`, a `command` run as the build user (exit 0 passes) and a `fix` to print when it fails | required (may be empty) |
+
+M39 would list the Playwright browser here: the server cannot download it, so a missing browser
+blocks step 6 of the runbook ([m39-run-lessons](../reference/m39-run-lessons.md#verification-on-the-server)).
+
 ### `[paths]`
 
-| Key | Default |
-|---|---|
-| `state` | `"~/.local/state/factoryctl"` |
+| Key | Meaning | Default | M39 |
+|---|---|---|---|
+| `state` | the driver's state folder, in the driver user's home | required | `"~/.local/state/factoryctl"` (M39: `~/m39-build-logs` and `~/m39-build.stop`) |
 
 ## The M39 build as a config
 
@@ -131,26 +166,58 @@ by the build user, which is acceptable; notifications carry no secrets.
 [build]
 title = "Milestone 39: specVersion 31"
 repository = "Consultologist/Consultologist-Blazor"
+build_user = "<builder>"
+driver_user = "<driver>"
 checkout = "~/Projects/Consultologist-Blazor"
+worktrees = "~/Projects/worktrees"
+base_branch = "main"
 runbook = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
 
 [areas]
 ids = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13"]
 issue_title_prefix = "M39 build, area {area}:"
 
+[labels]
+needs_decision = "needs-decision"
+
 [gate]
+owner = "<owner>"
 required_checks = ["test"]
+accepted_conclusions = ["success", "skipped", "neutral"]
+merge_method = "merge"
+check_minutes = 120
+
+[protected]
+extra = []
+
+[guard]
+forbid_commands = ["az"]
 
 [sessions]
+max_sessions = 8
 wait_minutes = 60
+claude_args = []
 
 [content_repositories]
 "Consultologist/consultologist-package-format" = "~/Projects/consultologist-package-format"
 "Consultologist/consultologist-agents" = "~/Projects/consultologist-agents"
 "Consultologist/consultologist-provenance" = "~/Projects/consultologist-provenance"
+
+[notify]
+method = "ntfy"
+ntfy_topic = "<a topic nobody can guess>"
+ntfy_server = "https://ntfy.sh"
+
+[doctor]
+checks = [
+  { name = "Playwright browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
+]
+
+[paths]
+state = "~/.local/state/factoryctl"
 ```
 
-Everything else takes its default.
+The integration branch, the area branches and the three derived labels take their defaults.
 
 ## Validation (proposed)
 
@@ -159,4 +226,12 @@ Everything else takes its default.
 - Every pattern that should hold `{area}` does.
 - The integration branch is not the base branch.
 - `required_checks` is not empty: a gate that requires no check would merge on an empty list.
-- Paths beginning `~/` resolve against the build user's home, not root's.
+- `build_user` and `driver_user` are different accounts, and neither is root.
+- `claude_args` refuses anything that would override the safety flags (B8): `--settings`,
+  `--setting-sources`, `--permission-mode`, `--dangerously-skip-permissions`,
+  `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`
+  and `--output-format`, in any spelling (`--x=y` and `--x y`).
+- `ntfy_topic` and `ntfy_server` are set exactly when `method = "ntfy"`.
+- Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`
+  and the content repositories against the build user's; `state` against the driver user's. Never
+  root's.
