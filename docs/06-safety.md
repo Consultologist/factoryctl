@@ -104,6 +104,13 @@ tag. **`run` refuses to start without them** (exit 5), and `doctor` checks them.
 `deletion` and the tag ruleset are new; M39 required only `pull_request`, `required_status_checks`
 and `non_fast_forward`.)
 
+**Tested** on a throwaway public repository on the Free plan (2026-11-21): with a branch ruleset
+(`deletion`, `non_fast_forward`, `pull_request`) and a tag ruleset (`creation`, `update`, `deletion`,
+all tags), a write deploy key was refused a tag, deleting the branch, a direct push and a force
+push, each with `GH013: Repository rule violations`. Without a ruleset, the same key deleted a
+branch: **area branches are unprotected**, so a session could delete one. That loses no merged work
+(the integration branch is protected), and the guard refuses branch deletion; it is accepted.
+
 ### 3. The gate (factoryctl)
 
 factoryctl merges an area's pull request only when **all** of these hold:
@@ -338,19 +345,29 @@ that.
 
 ### 8. Secrets stay out of the sessions' reach
 
-**Decided (A5):** a workflow file a session pushes to a branch runs on that push (and on the PR's
-events) as written in the pushed commit, with whatever secrets the repository gives that branch
-(*to test*: the docs do not say which commit's workflow file a push runs, nor, in so many words,
-that same-repository runs get the secrets; nor whether a deploy key can push a change under
-`.github/workflows/`, though they say a deploy key with write access can do what an organisation
-member with admin access can). The gate would refuse the PR later, but the workflow has already run.
-The measures below are right whatever the tests show. So:
+**Decided (A5).** **Tested** on a throwaway public repository in the organisation (2026-11-21,
+[github-notes](../reference/github-notes.md#tested-on-a-throwaway-repository-2026-11-21)):
+- a workflow file that exists only on a branch runs on a push to that branch, and on a pull request
+  from it, with the repository's secrets: the workflow of the pushed commit is the one that runs;
+- **a deploy key cannot add or change a workflow file**: GitHub refuses the push ("refusing to allow
+  an OAuth App to create or update workflow … without `workflow` scope"), while the same key pushes
+  any other change. The session token has no Workflows permission, so it cannot through the API
+  either. So a session cannot write a workflow of its own;
+- but a deploy key **can** push a branch to any commit that already holds a workflow, and an
+  ordinary commit on a branch that has one; each push runs that workflow with the repository's
+  secrets.
+
+So the route that remains is the project's own CI: a workflow that runs the session's code (`dotnet
+test`, a build script) while a repository secret is in its environment hands the secret to that
+code. The gate would refuse the PR later, but the workflow has already run. So:
 - each repository a build pushes to (the repository and every content repository) keeps its secrets
   only in **environments limited to `main`** (deployment branch rules), never as repository-level
   or organisation-level secrets available to every branch;
 - an environment's secrets reach only jobs that name the environment, and deployment branch rules
   keep other branches from deploying to it (*confirmed*, available for public repositories on the
-  Free plan);
+  Free plan). **Tested:** a job naming an environment limited to `main` was rejected on another
+  branch before any step ran ("Branch … is not allowed to deploy to prod due to environment
+  protection rules");
 - `doctor` checks there are no repository-level secrets in those repositories: listing them needs
   Secrets: read, which the driver token has, read-only, names only (**Decided**, question 21).
 

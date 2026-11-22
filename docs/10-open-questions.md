@@ -62,15 +62,15 @@ plan relies on it. **Done on the laptop the same day** (Claude Code 2.1.330, rec
 `reference/claude-code-notes.md`): a hook's deny holds under `--dangerously-skip-permissions`;
 `onFailure: "block"` blocks on a missing binary, a bad exit, a kill and a timeout;
 `--setting-sources user` keeps a project's `.mcp.json` out; auto memory is turned off by
-`autoMemoryEnabled: false`; the systemd `+` prefix runs a command with full privileges. Still to
-run:
+`autoMemoryEnabled: false`; the systemd `+` prefix runs a command with full privileges. **Done on
+a throwaway public repository the same day** (recorded in `reference/github-notes.md`): a pushed
+workflow runs as in the pushed commit, with repository secrets; a deploy key cannot add or change a
+workflow file, but can push a branch to an existing one; an environment limited to `main` keeps
+its secrets from other branches; branch and tag rulesets hold on the Free plan. Still to run:
 
 | What | How |
 |---|---|
 | managed hooks fire under `--setting-sources user` | a managed hook that logs, and one `claude -p` session, on the server (writing `/etc/claude-code/` on the laptop would change every Claude session there) |
 | how to turn the account's claude.ai connectors off for sessions | the settings and environment-variable references, then one session |
-| which commit's workflow file a push runs, and with which secrets | a throwaway public repository with a repository secret |
-| a deploy key can push a change under `.github/workflows/` | the same repository, a write deploy key |
-| tag rulesets on a public repository on the Free plan | the same repository |
 | the session service: socket permissions, environment, leftover processes, no user service, the sandbox, `ExecStartPre=+` as root | the server (or a VM like it), as listed in [07](07-build-server.md#the-session-service) |
 
