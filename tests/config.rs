@@ -121,6 +121,14 @@ fn invalid_configs() {
             edit("claude_args = []", "claude_args = [\"-p\"]"),
             "claude_args",
         ),
+        (edit("extra = []", "extra = [\"src/*.rs\"]"), "extra"),
+        (
+            edit(
+                "runbook = \"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md\"",
+                "runbook = \"../x.md\"",
+            ),
+            "runbook",
+        ),
         (
             edit("build_user = \"builder\"", "build_user = \"ghost\""),
             "ghost",

@@ -1,0 +1,119 @@
+//! The one list of protected repository paths a build has, and its matcher.
+//!
+//! The guard, the gate and the tamper check all match against this list.
+
+use crate::config::BuildConfig;
+
+/// The protected set every build has, before its runbook and `protected.extra`.
+pub const FIXED: &[&str] = &[
+    ".github/",
+    "**/.claude/",
+    "**/AGENTS.md",
+    "**/CLAUDE.md",
+    "**/CLAUDE.local.md",
+    "**/.mcp.json",
+];
+
+/// One protected pattern. A trailing `/` makes it a directory (it matches the
+/// directory itself and everything under it); a leading `**/` matches at any depth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pattern {
+    /// As written, e.g. `**/CLAUDE.md`.
+    pub text: String,
+    pub dir: bool,
+    pub anywhere: bool,
+    /// Without the leading `**/` and the trailing `/`, e.g. `CLAUDE.md`, `.github`.
+    pub body: String,
+}
+
+impl Pattern {
+    /// Refuses empty text, a leading `/`, empty, `.` or `..` segments, and `*`
+    /// anywhere but a leading `**/`.
+    pub fn parse(text: &str) -> Result<Pattern, String> {
+        if text.is_empty() {
+            return Err("a protected pattern must not be empty".to_string());
+        }
+        if text.starts_with('/') {
+            return Err(format!(
+                "protected pattern \"{text}\" must be relative to the repository root"
+            ));
+        }
+        let (anywhere, rest) = match text.strip_prefix("**/") {
+            Some(r) => (true, r),
+            None => (false, text),
+        };
+        let (dir, body) = match rest.strip_suffix('/') {
+            Some(b) => (true, b),
+            None => (false, rest),
+        };
+        if body.contains('*') {
+            return Err(format!(
+                "protected pattern \"{text}\" may only use * as a leading **/"
+            ));
+        }
+        if body.is_empty()
+            || body
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(format!(
+                "protected pattern \"{text}\" has an empty, \".\" or \"..\" segment"
+            ));
+        }
+        Ok(Pattern {
+            text: text.to_string(),
+            dir,
+            anywhere,
+            body: body.to_string(),
+        })
+    }
+
+    fn matches_at(&self, candidate: &str) -> bool {
+        if candidate == self.body {
+            return true;
+        }
+        self.dir
+            && candidate
+                .strip_prefix(self.body.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    /// `repo_path` is relative to the repository root, `/`-separated, no leading `./`.
+    pub fn matches(&self, repo_path: &str) -> bool {
+        if self.matches_at(repo_path) {
+            return true;
+        }
+        if !self.anywhere {
+            return false;
+        }
+        repo_path
+            .match_indices('/')
+            .any(|(i, _)| self.matches_at(&repo_path[i + 1..]))
+    }
+}
+
+/// A build's protected list: the fixed set, its runbook and `protected.extra`.
+#[derive(Debug, Clone)]
+pub struct Protected {
+    pub patterns: Vec<Pattern>,
+}
+
+impl Protected {
+    /// Patterns that fail to parse are skipped here: the config validation has
+    /// already refused them, so a loaded `BuildConfig` has none.
+    pub fn for_build(cfg: &BuildConfig) -> Protected {
+        let patterns = FIXED
+            .iter()
+            .copied()
+            .chain(std::iter::once(cfg.runbook.as_str()))
+            .chain(cfg.protected_extra.iter().map(String::as_str))
+            .filter_map(|t| Pattern::parse(t).ok())
+            .collect();
+        Protected { patterns }
+    }
+
+    /// The first pattern `repo_path` falls under, if any.
+    pub fn matches(&self, repo_path: &str) -> Option<&Pattern> {
+        self.patterns.iter().find(|p| p.matches(repo_path))
+    }
+}

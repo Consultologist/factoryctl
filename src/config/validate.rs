@@ -1,6 +1,7 @@
 //! One function per rule of docs/05 "Validation". Each returns the problem as text.
 
 use super::raw::{Raw, RawNotifyMethod};
+use crate::protected::Pattern;
 use std::collections::HashSet;
 
 /// Arguments a session's `claude -p` must never get from the config.
@@ -30,6 +31,7 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     users(raw)?;
     claude_args(raw)?;
     notify(raw)?;
+    protected_patterns(raw)?;
     Ok(())
 }
 
@@ -118,6 +120,14 @@ fn notify(raw: &Raw) -> Result<(), String> {
                 return Err("notify.ntfy_server must not be set when method = \"none\"".to_string());
             }
         }
+    }
+    Ok(())
+}
+
+fn protected_patterns(raw: &Raw) -> Result<(), String> {
+    Pattern::parse(&raw.build.runbook).map_err(|e| format!("build.runbook: {e}"))?;
+    for text in &raw.protected.extra {
+        Pattern::parse(text).map_err(|e| format!("protected.extra: {e}"))?;
     }
     Ok(())
 }
