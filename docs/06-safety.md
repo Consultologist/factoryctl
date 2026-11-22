@@ -200,12 +200,15 @@ are non-blocking errors: the call goes ahead (*confirmed*). The default timeout 
 - the guard writes nothing on standard output except, when it refuses, the JSON deny decision
   (`hookSpecificOutput.permissionDecision: "deny"` with `permissionDecisionReason`, *confirmed*), so
   its output can never be invalid JSON;
-- *to test:* the `onFailure: "block"` option of a hook, which the docs mention as making a hook's
-  failure block the action. If it covers crashes and timeouts, the hook sets it, and the guard's own
-  measures stay as a second line;
-- *to test:* that a deny holds under `--dangerously-skip-permissions` (the docs say `PreToolUse`
-  hooks run before every tool call, whether or not it needs permission, but not in so many words
-  that a deny holds in that mode);
+- **the hook sets `onFailure: "block"`** (Claude Code 2.1.295 or later): a hook that fails to start,
+  exits with any code but 0 or 2, prints invalid JSON or times out then blocks the call, as exit 2
+  would. **Tested** on 2.1.330 under `--dangerously-skip-permissions` (2026-11-21): without it, a
+  missing hook binary, exit 1, death by `SIGKILL` and a timeout each let the command run; with it,
+  each was blocked. The guard's own measures above stay, as a second line;
+- a deny holds under `--dangerously-skip-permissions`: **tested**, both exit 2 and the JSON deny
+  blocked the command (the event's `permission_mode` was `bypassPermissions`);
+- `doctor` checks that the installed Claude Code is at least 2.1.295, and that the hook sets
+  `onFailure: "block"`;
 - each of these failure modes has a test.
 
 **A second layer in managed settings (Proposed):** `permissions.deny` rules for what the guard
@@ -231,8 +234,8 @@ project and other plugins' hooks, and hooks in agent frontmatter, are blocked. T
 
 **What else the managed settings set (Proposed):** `DISABLE_AUTOUPDATER=1` in their `env` (stops
 Claude Code's and plugins' background updates, *confirmed*); `syncClaudeAiPlugins: false` (no
-plugins synced from claude.ai); auto memory off (*to verify:* the key's name; see below); the deny
-rules above.
+plugins synced from claude.ai); auto memory off (`autoMemoryEnabled: false`, *confirmed*; see
+below); the deny rules above.
 
 Sessions still run with `--setting-sources user`, so project and local settings (`.claude/` in the
 repository) are **not read**, and a session that writes a `.claude/settings.json` cannot switch the
@@ -252,9 +255,18 @@ sessions, so it cannot be fingerprinted; it is switched off instead. So:
 - the tamper check (layer 6) fingerprints the rest.
 
 **A project's MCP servers.** In `-p` mode Claude Code connects the MCP servers of a project's
-`.mcp.json`, even in a folder never trusted (*confirmed*), and `--setting-sources user` is not
-documented to stop that (*to test*). So `.mcp.json` is in the fixed protected set, at any depth
-([05](05-configuration.md#protected)), and so in the guard, the gate and the tamper check.
+`.mcp.json`, even in a folder never trusted (*confirmed*). `--setting-sources user` does keep it out:
+**tested** on 2.1.330, a project's `.mcp.json` server did not start with `user` and did start with
+`user,project`. `.mcp.json` stays in the fixed protected set anyway, at any depth
+([05](05-configuration.md#protected)), so the guard, the gate and the tamper check cover it if a
+session's settings sources ever change.
+
+**The account's claude.ai connectors (found 2026-11-21).** A `-p` session also connects the MCP
+connectors of the claude.ai account it is logged in with (seen in the test sessions: `source:
+claudeai`), and the user's own MCP servers from `~/.claude.json`. The guard covers their tools like
+any other (layer 4: unknown tools refused), and the build user's account should have none that
+write. **Proposed:** turn claude.ai connectors off for sessions (*to verify:* the setting or
+environment variable), and list the user-level MCP servers in the fingerprint.
 
 Which build a session belongs to: the hook in managed settings is one for the whole server, so it
 cannot carry `--build <build>`. **Decided (question 18):** the guard finds the build from the event's working

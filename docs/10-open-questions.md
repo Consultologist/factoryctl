@@ -26,7 +26,7 @@ Everything still to decide, most important first, each with a proposal; and, bel
 | 19 | **Checking the build user's Claude Code configuration between sessions.** Plugins (the runbook's skills) update themselves. | **Decided (2026-11-21), revised by question 22:** the session service's root step fingerprints the build user's configuration before each session and refuses on a change; the baseline changes only when the owner runs `run --accept-config-changes` (not at every run start, which would accept a change made in the run before); plugin auto-update is off (`DISABLE_AUTOUPDATER=1`), and updating a plugin is a step between runs ([06](06-safety.md#6-the-tamper-check-before-every-session)). |
 | 20 | **More sessions for an area after exit 4,** now that the count survives restarts. | **Decided (2026-11-21):** `factoryctl run <build> --more-sessions <n>`, so extra sessions are a deliberate choice the log records ([05](05-configuration.md#sessions)). |
 | 21 | **GitHub permissions for `doctor`'s checks** (checked 2026-11-21): reading interaction limits needs Administration: read, listing secrets Secrets: read, listing environments Actions: read; and no token can report its own permissions. | **Decided (2026-11-21):** the **driver token** gets read-only Administration, Secrets and Actions (Secrets: read lists names only); the session token gets none. The rule is now that neither token has **write** on Administration, Workflows, Secrets or Actions: a setup step, which `doctor` reminds of but cannot prove. `doctor` warns a month before the interaction limit (six months at most) expires ([06](06-safety.md#10-the-accounts), [07](07-build-server.md#github-access)). |
-| 22 | **Files the driver cannot read** (checked 2026-11-21): Claude Code writes `~/.claude.json` as `0600` and `~/.claude/plugins/` as `700`, and such modes cancel an ACL entry, so the driver's fingerprint would fail every run. | **Decided (2026-11-21):** a root step in the session service (`ExecStartPre=+`, *to verify*) fingerprints the build user's configuration before each session, against a root-owned baseline, and refuses on a change. It only reads files. The driver's ACL covers the checkouts only ([06](06-safety.md#6-the-tamper-check-before-every-session), [07](07-build-server.md#the-session-service)). |
+| 22 | **Files the driver cannot read** (checked 2026-11-21): Claude Code writes `~/.claude.json` as `0600` and `~/.claude/plugins/` as `700`, and such modes cancel an ACL entry, so the driver's fingerprint would fail every run. | **Decided (2026-11-21):** a root step in the session service (`ExecStartPre=+`, *confirmed*: it runs with full privileges, without `User=`) fingerprints the build user's configuration before each session, against a root-owned baseline, and refuses on a change. It only reads files. The driver's ACL covers the checkouts only ([06](06-safety.md#6-the-tamper-check-before-every-session), [07](07-build-server.md#the-session-service)). |
 
 ## Decided in the 2026-11-21 design review
 
@@ -58,15 +58,17 @@ on 2026-11-21. Each is now written into the design:
 ## Still to test
 
 The 2026-11-21 checks found these left open by the docs. Each is settled by running it, before the
-plan relies on it:
+plan relies on it. **Done on the laptop the same day** (Claude Code 2.1.330, recorded in
+`reference/claude-code-notes.md`): a hook's deny holds under `--dangerously-skip-permissions`;
+`onFailure: "block"` blocks on a missing binary, a bad exit, a kill and a timeout;
+`--setting-sources user` keeps a project's `.mcp.json` out; auto memory is turned off by
+`autoMemoryEnabled: false`; the systemd `+` prefix runs a command with full privileges. Still to
+run:
 
 | What | How |
 |---|---|
-| managed hooks fire under `--setting-sources user` | a managed hook that logs, and one `claude -p` session |
-| a hook's deny holds under `--dangerously-skip-permissions` | a managed hook that exits 2 on a harmless command, in that mode |
-| what a hook's `onFailure: "block"` does on a crash, a bad exit and a timeout | read its reference entry, then a hook that crashes, exits 1 and sleeps |
-| `--setting-sources user` and a project's `.mcp.json` | a `.mcp.json` in a test folder, and one session |
-| the key that turns auto memory off | the settings reference |
+| managed hooks fire under `--setting-sources user` | a managed hook that logs, and one `claude -p` session, on the server (writing `/etc/claude-code/` on the laptop would change every Claude session there) |
+| how to turn the account's claude.ai connectors off for sessions | the settings and environment-variable references, then one session |
 | which commit's workflow file a push runs, and with which secrets | a throwaway public repository with a repository secret |
 | a deploy key can push a change under `.github/workflows/` | the same repository, a write deploy key |
 | tag rulesets on a public repository on the Free plan | the same repository |

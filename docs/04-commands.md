@@ -213,7 +213,8 @@ the build's session socket, with the connection as its standard input and output
 The Claude Code `PreToolUse` hook, configured in the managed settings for every tool (matcher `*`).
 Reads the hook's JSON event on standard input; exits 0 to allow, or exits 2 with a reason on standard
 error (which Claude reads) and the JSON deny decision on standard output to refuse. The hook has an
-explicit short `timeout`, and the guard keeps its own deadline inside it
+explicit short `timeout` and `onFailure: "block"` (tested: any failure of the hook then blocks), and
+the guard keeps its own deadline inside the timeout
 ([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)): a timed-out hook does not
 block, so the guard must never be the one that times out. It finds the build from the event's working directory, and
 applies every build's protected paths when it cannot tell

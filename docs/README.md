@@ -70,8 +70,8 @@ addresses and key ids. The server setup uses placeholders like `<admin>`, `<buil
 relies on were checked against their official docs (Claude Code 2.1.330, systemd 257); what they
 confirmed is marked *confirmed*, with the sources in `reference/`. Two marks remain:
 - *to test*: the docs leave it open, so it is settled by running it before it is built on (for
-  example whether a hook's deny holds under `--dangerously-skip-permissions`, or what a pushed
-  workflow file can reach);
+  example what a pushed workflow file can reach). The Claude Code ones that can run on a laptop were
+  run on 2026-11-21 and are marked *tested*;
 - *to verify*: a detail not yet looked up (a setting's exact name).
 
 **The 2026-11-21 review** found routes by which a session could merge, tag or reach secrets around

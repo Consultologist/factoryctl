@@ -134,8 +134,9 @@ ReadWritePaths=/home/<builder>
 
 Then `sudo systemctl daemon-reload && sudo systemctl enable --now factoryctl-session-<build>.socket`.
 
-**The root step** (`ExecStartPre=+`, **Decided**, question 22; *to verify* that the `+` prefix runs
-it with full privileges while the main process runs as `User=`): `factoryctl session --fingerprint`
+**The root step** (`ExecStartPre=+`, **Decided**, question 22; the `+` prefix runs that command
+with full privileges, without `User=`, `Group=` or file-system namespacing such as `PrivateTmp=`,
+while the other lines still run as `User=`: *confirmed*): `factoryctl session --fingerprint`
 reads the build user's configuration as root, compares it with the baseline in
 `/var/lib/factoryctl/<build>/`, writes the result to the socket for the driver, and exits non-zero on
 a change, so the session does not start ([06](06-safety.md#6-the-tamper-check-before-every-session)).
@@ -271,7 +272,7 @@ expiry date**: an expired key stops every commit, and so the build.
 - **Managed settings** (`/etc/claude-code/managed-settings.json`, root-owned, world-readable, valid
   JSON; the path is *confirmed*) hold the guard's hook for every tool, with a short `timeout`, and
   (**Proposed**) `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
-  memory off (*to verify:* the key's name), `syncClaudeAiPlugins: false`, the `permissions.deny`
+  memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the `permissions.deny`
   rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init` writes it.
 - **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
