@@ -133,6 +133,21 @@ fn resolve_with(path: &Path, base: &Path, keep_last: bool) -> Result<PathBuf, St
     Ok(resolved)
 }
 
+/// `.` and `..` applied lexically, no file system access.
+fn clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => out.push(n),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn relative(root: &Path, path: &Path) -> Option<String> {
     let rest = path.strip_prefix(root).ok()?;
     Some(
@@ -221,14 +236,19 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Loca
     }
 }
 
-/// The parent-resolved (last component as written) and the fully resolved
-/// location of `path`.
+/// The purely lexical, the parent-resolved (last component as written) and the
+/// fully resolved location of `path`.
 fn both(path: &Path, cwd: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Vec<Location> {
     let one = |r: Result<PathBuf, String>| match r {
         Ok(abs) => classify(&abs, builds, homes),
         Err(e) => Location::Unchecked(e),
     };
-    let out = vec![one(resolve_with(path, cwd, true)), one(resolve(path, cwd))];
+    let mut out = Vec::new();
+    if cwd.is_absolute() {
+        out.push(classify(&clean(&cwd.join(path)), builds, homes));
+    }
+    out.push(one(resolve_with(path, cwd, true)));
+    out.push(one(resolve(path, cwd)));
     dedupe(out)
 }
 
@@ -242,8 +262,8 @@ fn dedupe(v: Vec<Location>) -> Vec<Location> {
     out
 }
 
-/// Where the path a tool names is, as the guard matches it: the parent-resolved
-/// location (last component as written) and the fully resolved one (deduplicated, never empty). The guard
+/// Where the path a tool names is, as the guard matches it: the purely lexical,
+/// the parent-resolved (last component as written) and the fully resolved location (deduplicated, never empty). The guard
 /// refuses if any of them is protected or `Unchecked`.
 pub fn locate(
     path: &str,

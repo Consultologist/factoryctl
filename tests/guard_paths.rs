@@ -370,3 +370,17 @@ fn non_utf8_component_is_unchecked() {
         "{locs:?}"
     );
 }
+
+#[test]
+fn dotdot_after_symlink_keeps_the_lexical_reading() {
+    let t = Tree::new();
+    let w = t.build.worktrees.join("w");
+    let outside = t.root.join("outside/d");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&w).unwrap();
+    symlink(&outside, w.join("link")).unwrap();
+    let p = format!("{}/link/../.github/ci.yml", w.display());
+    let locs = t.loc(&p, Path::new("/"));
+    assert!(has_repo(&locs, &w, ".github/ci.yml"), "{locs:?}");
+    assert!(locs.iter().any(|l| matches!(l, Location::Elsewhere(_))));
+}
