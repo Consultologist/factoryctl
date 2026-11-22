@@ -141,10 +141,17 @@ pub fn load_all(dir: &Path, homes: &dyn HomeLookup) -> Result<Vec<BuildConfig>, 
     let mut names = Vec::new();
     for entry in fs::read_dir(dir).map_err(read_err)? {
         let path = entry.map_err(read_err)?.path();
-        if path.extension().is_some_and(|e| e == "toml")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            names.push(stem.to_string());
+        if path.extension().is_some_and(|e| e == "toml") {
+            match path.file_stem().and_then(|s| s.to_str()) {
+                Some(stem) => names.push(stem.to_string()),
+                None => {
+                    return Err(ConfigError::Invalid {
+                        path,
+                        problem: "the file name is not valid UTF-8, so the build cannot be named"
+                            .to_string(),
+                    });
+                }
+            }
         }
     }
     if names.is_empty() {

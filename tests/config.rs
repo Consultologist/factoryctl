@@ -192,3 +192,58 @@ fn load_all_empty_dir_is_error() {
         Err(ConfigError::NoBuilds { .. })
     ));
 }
+
+#[test]
+fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
+    // Hard-coded on purpose: a typo or deletion in the rule must fail here.
+    let valued = [
+        "--settings",
+        "--setting-sources",
+        "--permission-mode",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--mcp-config",
+        "--add-dir",
+        "--output-format",
+    ];
+    let bare = [
+        "--dangerously-skip-permissions",
+        "--strict-mcp-config",
+        "-p",
+        "--print",
+    ];
+    let mut forms: Vec<String> = Vec::new();
+    for f in valued {
+        forms.push(format!("[\"{f}\", \"value\"]"));
+        forms.push(format!("[\"{f}=value\"]"));
+    }
+    for f in bare {
+        forms.push(format!("[\"{f}\"]"));
+    }
+    assert_eq!(forms.len(), 24);
+    for args in forms {
+        let text = edit("claude_args = []", &format!("claude_args = {args}"));
+        match load_text(&text) {
+            Err(ConfigError::Invalid { problem, .. }) => {
+                assert!(problem.contains("claude_args"), "{args}: {problem}")
+            }
+            other => panic!("{args} should be refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn load_all_fails_on_a_file_name_that_is_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "m39", FIXTURE);
+    let name = OsStr::from_bytes(b"m4\xff.toml");
+    fs::write(dir.path().join(name), FIXTURE).unwrap();
+    assert!(matches!(
+        load_all(dir.path(), &Homes),
+        Err(ConfigError::Invalid { .. })
+    ));
+}
