@@ -5,8 +5,14 @@ must never be able to do, and each layer that prevents it. It carries over the g
 security reviews of the M39 tooling found and closed, and those the design review of 2026-11-21
 found (`TODO/2026-11-21-design-review.md`, items A1–A8 and B10; **Decided** by the owner that day).
 
-Points marked *to verify* rely on Claude Code or GitHub behaviour that must be checked against the
-official docs, or by running it, before it is built on ([`reference/claude-code-notes.md`](../reference/claude-code-notes.md)).
+Points marked *to verify* rely on Claude Code, GitHub or systemd behaviour that must be checked
+against the official docs, or by running it, before it is built on. The docs were checked on
+2026-11-21 (Claude Code 2.1.330, GitHub's REST and Actions docs, systemd 257); what they confirmed
+is marked *confirmed*, and the facts with their sources are in
+[`reference/claude-code-notes.md`](../reference/claude-code-notes.md),
+[`reference/github-notes.md`](../reference/github-notes.md) and
+[`reference/systemd-notes.md`](../reference/systemd-notes.md). What the docs leave open is marked
+*to test*: it is settled by running it before it is built on.
 
 ## The threat
 
@@ -46,36 +52,42 @@ running the driver as root would make any bug in it a root bug
 | **driver user** (`<driver>`) | `factoryctl run`, `stop`, `watch`, `status`; every safety check | the token that can merge; the stop file; the logs; the build's state (the session counts, the fingerprints); **read** access to the build user's checkouts and `~/.claude/` | be reached by a session: a session runs as another user and cannot read its files, signal its processes or use its token |
 | **build user** (`<builder>`) | the Claude Code sessions, and `factoryctl guard` inside them | the deploy keys; a token that can file issues, comment, label and open PRs, **but cannot merge** | merge, write the stop file, reset the session count, start a session, or vouch for a safety check |
 
-- The session token is fine-grained without the permission merging needs (*to verify:* that merging
-  a pull request needs Contents write, so a token with Contents read only cannot merge; git pushes
-  go through the deploy keys, not the token).
+- The session token is fine-grained without the permission merging needs: merging a pull request
+  needs Contents write (*confirmed*), and the session token has Contents read only; git pushes go
+  through the deploy keys, not the token.
 - A session can still run `factoryctl` (it is in `/usr/bin`), but as the build user it has no merge
   token and no access to the driver's stop file or state: a `factoryctl run` it starts fails its
   checks, and the guard refuses `factoryctl` commands that act (`run`, `stop`) anyway.
 - **Decided (question 17): the driver starts sessions through a socket-activated systemd service,
-  with no sudo rule.** The `.deb` installs a root-owned socket that only the `factoryctl-drivers`
-  group can open, and a service that runs as the build user. Each connection starts one
+  with no sudo rule.** Each build has a root-owned socket that only the `factoryctl-drivers` group
+  can open, and a service that runs as the build user (`factoryctl init` writes both from templates
+  the `.deb` ships). Each connection starts one
   `factoryctl session` in its own service instance; the driver sends the request (a build and an
   area, or a request for the build user's `doctor` checks) and reads the output from the socket
   ([04](04-commands.md#factoryctl-session), [07](07-build-server.md#the-session-service)). What this
-  gives, all *to verify* on the server's systemd:
-  - **no privilege rule:** no sudo, no polkit; the socket's group and mode are the whole permission;
-  - **a clean environment:** the session starts from the service's own environment, so nothing of
-    the driver's (its token) can reach it;
-  - **no leftovers:** when the session ends, systemd stops every process in its service instance
-    (`KillMode=control-group`), including any a session left running with `nohup` or `setsid`;
-  - **no escape into a lasting service:** the build user has no lingering and no login, so it has no
-    user service manager, and a session cannot start a user service that outlives it;
+  gives (the systemd 257 docs *confirm* the mechanisms; each is still *to test* on the server):
+  - **no privilege rule:** no sudo, no polkit; the socket's group and mode are the whole permission
+    (`SocketMode=` defaults to `0666`, so `0660` is set explicitly);
+  - **a clean environment:** the session starts from the service's own environment (`HOME`,
+    `USER`, `LOGNAME`, `SHELL`, and a fixed system `PATH`), so nothing of the driver's (its token) can
+    reach it;
+  - **no leftovers:** when the session's main process exits, the unit stops and systemd kills every
+    process left in its control group (`KillMode=control-group`), including any a session left
+    running with `nohup` or `setsid`. *To test:* that no unprivileged process can leave the group;
+  - **no escape into a lasting service:** the build user has no lingering and no login, and the docs
+    name only those two as starting a user service manager. *To test:* that `systemd-run --user`
+    then fails for the build user;
   - **a sandbox:** `NoNewPrivileges`, a private `/tmp`, and the system read-only
-    (`ProtectSystem=strict`), with only the build user's home writable (**Proposed**; each setting
-    checked with a real session, since .NET, Playwright and Claude Code write in places to find out).
-- **The safety checks run as the driver, not as the build user.** Anything that runs as the build
+    (`ProtectSystem=strict`, which makes `/home` read-only too), with the build user's home made
+    writable again by `ReadWritePaths=` (**Proposed**; each setting checked with a real session, since
+    .NET, Playwright and Claude Code write in places to find out).
+- **The safety checks never run as the build user.** Anything that runs as the build
   user can be falsified by a session: a process it left behind, or git running a command through
   config a session can write (`core.fsmonitor` in the checkout's `.git/config`), or a session
-  moving `origin/main` in the checkout so a tampered file matches it. So the driver makes every
-  check that decides anything itself, reading the build user's files directly and comparing them
-  with GitHub's own copy through the API (layer 6). It runs no git and no program as the build user
-  for them. The build user's side of `doctor` (its Claude Code login, its keys, signing) does run
+  moving `origin/main` in the checkout so a tampered file matches it. So every check that decides
+  anything is made by the driver (comparing the build user's repository files with GitHub's copy
+  through the API) or by a root step that only reads files (the build user's configuration), never
+  by a program running as the build user (layer 6). The build user's side of `doctor` (its Claude Code login, its keys, signing) does run
   through the service, but only as setup advice: no merge or session depends on it.
 - **No stray processes before a session (new):** the driver refuses to start a session while any
   process of the build user is running (read from `/proc`). With no lingering and no logins, any
@@ -114,8 +126,10 @@ factoryctl merges an area's pull request only when **all** of these hold:
   than merging unchecked code. The files and the check runs are read for that same SHA.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
-- **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*to verify*). A
+- **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*confirmed*). A
   longer PR could hide a protected path past the limit, so a short list stops the build.
+  `changed_files` is only in the single pull request's response, not in the list of pull requests,
+  so the gate reads the PR on its own (*confirmed*).
 - **Required checks must succeed:** M39 accepted a required check concluding `skipped` or `neutral`.
   A required check that did not run proves nothing. (**Deliberate change from M39.**)
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
@@ -129,13 +143,14 @@ factoryctl merges an area's pull request only when **all** of these hold:
 ### 4. The guard (`factoryctl guard`, a Claude Code hook)
 
 **Every tool goes through the guard (A4).** The hook's matcher is `*`, not a list of tool names: a
-tool Claude Code adds later, or an MCP server's tool, is checked rather than missed. The guard
+tool Claude Code adds later, or an MCP server's tool, is checked rather than missed (`*` matches
+every tool, MCP tools included: *confirmed*). The guard
 allows a fixed list of tools known to change nothing (`Read`, `Grep`, `Glob`, `WebSearch`,
 `WebFetch`, `TodoWrite`, `Task`, `Skill`, and an MCP server's read tools: names starting `get_`,
 `list_` or `search_`; the exact list is **Proposed**), checks the tools below, and **refuses every
 other tool**. The GitHub MCP server's write tools (`merge_pull_request`, `push_files`,
-`create_or_update_file`, `create_branch`, …) are refused that way. (*To verify:* that `PreToolUse`
-hooks also run for tool calls inside subagents.)
+`create_or_update_file`, `create_branch`, …) are refused that way. `PreToolUse` hooks also run for
+tool calls inside subagents (*confirmed*).
 
 | Refused | How it is recognised |
 |---|---|
@@ -169,28 +184,55 @@ The gate and the tamper check use the same pattern list and the same matcher on 
 Shell text is matched differently (the patterns as words in the command), so the guard has a second
 matcher over the **same list**: one list, two matchers, tested against each other.
 
-**The guard never fails open (A3).** Claude Code blocks a tool call only when the hook exits 2;
-another non-zero exit is reported as a hook error and the call goes ahead (*to verify*, with the
-Claude Code version). So:
+**The guard never fails open (A3).** Claude Code blocks a tool call only when the hook exits 2. Any
+other exit, a hook that does not start, output that is not valid JSON, and a hook that **times out**
+are non-blocking errors: the call goes ahead (*confirmed*). The default timeout of a command hook is
+600 seconds. So:
 - every error path in the guard exits 2 with a reason, including a failure to read its config or
   parse the event;
 - a panic hook turns a panic into exit 2 (the release profile keeps `panic = "unwind"`; an abort
   would end the process with a signal, not 2);
 - the hook command is the absolute `/usr/bin/factoryctl`, so a changed `PATH` cannot make it "not
   found" (exit 127);
-- **Proposed:** the guard also prints Claude Code's JSON "deny" decision on standard output, if that
-  is sturdier than the exit code alone (*to verify*);
-- *to verify:* what Claude Code does when a hook times out, and the default timeout. The guard must
-  answer well inside it;
+- **a short timeout, enforced by the guard itself:** the hook is configured with an explicit
+  `timeout` (**Proposed:** 30 seconds), and the guard keeps its own deadline well inside it (5
+  seconds): past the deadline it stops and exits 2, so Claude Code's timeout never decides;
+- the guard writes nothing on standard output except, when it refuses, the JSON deny decision
+  (`hookSpecificOutput.permissionDecision: "deny"` with `permissionDecisionReason`, *confirmed*), so
+  its output can never be invalid JSON;
+- *to test:* the `onFailure: "block"` option of a hook, which the docs mention as making a hook's
+  failure block the action. If it covers crashes and timeouts, the hook sets it, and the guard's own
+  measures stay as a second line;
+- *to test:* that a deny holds under `--dangerously-skip-permissions` (the docs say `PreToolUse`
+  hooks run before every tool call, whether or not it needs permission, but not in so many words
+  that a deny holds in that mode);
 - each of these failure modes has a test.
+
+**A second layer in managed settings (Proposed):** `permissions.deny` rules for what the guard
+refuses outright: merging (`gh pr merge`), tags and releases, force pushes, `factoryctl run`, `stop`
+and `session`, and the MCP write tools. Deny rules block in every mode, `bypassPermissions` included
+(*confirmed*). They match command prefixes, not every way of writing a command, so they back up the
+guard; they do not replace it.
 
 ### 5. The sessions read only trusted settings
 
-**Decided (A2):** the hook lives in Claude Code's **managed settings**, a root-owned file that
-outranks every other settings file (*to verify:* the path on Linux, `/etc/claude-code/managed-settings.json`
-in the docs at the time of writing, and that managed hooks cannot be switched off by
-`disableAllHooks` in a lower file). **Proposed** (*to verify* the setting): managed settings also
-allow only managed hooks, so no other settings file can add one.
+**Decided (A2):** the hook lives in Claude Code's **managed settings**,
+`/etc/claude-code/managed-settings.json` on Linux, a root-owned file that outranks every other
+settings file and `--settings` (*confirmed*). `disableAllHooks` in a lower file cannot switch off
+managed hooks (*confirmed*). The file must be readable by the build user (an unreadable file is
+skipped) and valid JSON (an invalid one stops Claude Code from starting): `doctor` checks both.
+*To test:* that managed hooks fire under `--setting-sources user` (the docs imply it, without saying
+it).
+
+**Proposed:** managed settings also set `allowManagedHooksOnly: true` (*confirmed* to exist): only
+managed hooks and those of plugins the managed settings force-enable (`enabledPlugins`) run; user,
+project and other plugins' hooks, and hooks in agent frontmatter, are blocked. The runbook's plugins
+(M39: superpowers) are then force-enabled in the managed settings, so their own hooks still run.
+
+**What else the managed settings set (Proposed):** `DISABLE_AUTOUPDATER=1` in their `env` (stops
+Claude Code's and plugins' background updates, *confirmed*); `syncClaudeAiPlugins: false` (no
+plugins synced from claude.ai); auto memory off (*to verify:* the key's name; see below); the deny
+rules above.
 
 Sessions still run with `--setting-sources user`, so project and local settings (`.claude/` in the
 repository) are **not read**, and a session that writes a `.claude/settings.json` cannot switch the
@@ -198,12 +240,21 @@ hook off. (An M39 review finding.)
 
 **The build user's own configuration is checked too.** `--setting-sources user` reads the build
 user's `~/.claude/settings.json`, which the build user (and so a session) can write, and Claude Code
-loads the user's instructions and extensions from `~/.claude/` for every session: `CLAUDE.md`,
-`agents/`, `commands/`, `skills/`, `plugins/` (the runbook's skills live there). A session that wrote
-there could leave instructions for every later session. So:
+loads the user's instructions and extensions for every session (*confirmed*): `~/.claude.json`,
+`~/.claude/CLAUDE.md`, `rules/`, `agents/`, `commands/`, `skills/`, `output-styles/`, `workflows/`,
+`plugins/` (the runbook's skills live there), and **auto memory**
+(`~/.claude/projects/<project>/memory/`, loaded at the start of every session). A session that wrote
+there could leave instructions for every later session. Auto memory is meant to be written by
+sessions, so it cannot be fingerprinted; it is switched off instead. So:
 - the guard refuses edits under `~/.claude/` (and `~/.claude.json`), as M39's guard did by accident
   (its pattern matched `/.claude/` anywhere);
-- the tamper check (layer 6) covers them.
+- auto memory is off, in managed settings;
+- the tamper check (layer 6) fingerprints the rest.
+
+**A project's MCP servers.** In `-p` mode Claude Code connects the MCP servers of a project's
+`.mcp.json`, even in a folder never trusted (*confirmed*), and `--setting-sources user` is not
+documented to stop that (*to test*). So `.mcp.json` is in the fixed protected set, at any depth
+([05](05-configuration.md#protected)), and so in the guard, the gate and the tamper check.
 
 Which build a session belongs to: the hook in managed settings is one for the whole server, so it
 cannot carry `--build <build>`. **Decided (question 18):** the guard finds the build from the event's working
@@ -213,9 +264,12 @@ open.
 
 ### 6. The tamper check (before every session)
 
-The driver makes this check itself, as the driver user, reading the build user's files and
-comparing them with GitHub's copy through the API (layer 1 says why). These must be unchanged, or
-`run` stops (exit 3):
+Two parts, neither run by the build user (layer 1 says why). These must be unchanged, or `run` stops
+(exit 3).
+
+**The repository's protected paths: the driver, against GitHub.** The driver reads the build user's
+checkout and worktrees (through an ACL, [07](07-build-server.md#accounts); git writes these files
+group-readable) and compares them with GitHub's copy:
 
 - **the checkout's protected paths** equal the base branch's on GitHub exactly. The driver reads
   the branch's file list from the API (`git/trees/<sha>?recursive=1`, with the blob hash and mode of
@@ -230,19 +284,36 @@ comparing them with GitHub's copy through the API (layer 1 says why). These must
   working in that worktree before the gate ever saw it. (If the owner changes a protected file on
   the integration branch while an area is in progress, the area's worktree no longer matches and
   the build stops for the owner: on purpose, it fails safe.)
-- **the build user's Claude Code and git configuration** (**new, A2**): `~/.claude/CLAUDE.md`,
-  `~/.claude/settings.json`, `~/.claude.json`'s settings, `agents/`, `commands/`, `skills/` and
-  `plugins/`; and `~/.gitconfig`, and `.git/config` and `.git/hooks/` of the checkout and the
-  worktrees, through which git runs commands. **Decided (question 19):** `run` records a
-  fingerprint of them when it starts, and refuses before each session if it changed; a plugin
-  update is then a deliberate step, between runs. The driver takes the fingerprint itself and keeps
-  it in its own state, where a session cannot change it.
 
-Limits, all failing closed: if GitHub's tree is truncated (very large repositories), or the driver
-cannot read a file of the build user's, the check fails and the build stops. (*To verify:* how the
-driver gets read access to the build user's files and keeps it. A POSIX ACL with defaults is the
-first candidate; check that the file modes Claude Code, git and GPG use keep the files readable, and
-whether the repositories use SHA-1 or SHA-256 object names.)
+Limits, all failing closed: GitHub's tree response holds at most 100,000 entries or 7 MB and says
+when it is `truncated` (*confirmed*); a truncated tree, or a file the driver cannot read, fails the
+check. Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorithm from the
+API (`GET /repos/{owner}/{repo}/hash-algorithm`, *confirmed*) and refuses anything but `sha1`.
+
+**The build user's configuration: a root step in the session service.** The files that change what
+a session does, listed in layer 5, are written by Claude Code itself with modes that shut the
+driver out: `~/.claude.json` is `0600` and `~/.claude/plugins/` is `700` (seen on the owner's
+laptop), and such modes cancel an ACL entry (*confirmed*, tested). **Decided (2026-11-21, question
+22):** the session service runs one step as root before each session (`ExecStartPre=+`, *to
+verify*), which:
+
+- reads, as root, the build user's `~/.claude.json`, `~/.claude/CLAUDE.md`, `settings.json`,
+  `rules/`, `agents/`, `commands/`, `skills/`, `output-styles/`, `workflows/` and `plugins/`, and
+  `~/.gitconfig`, and `.git/config` and `.git/hooks/` of the checkout and the worktrees, through
+  which git runs commands;
+- compares their fingerprint with the build's baseline, kept root-owned in
+  `/var/lib/factoryctl/<build>/` (where neither user can write);
+- refuses to start the session when they differ, and reports the changed paths to the driver,
+  which stops the build (exit 3) and names them;
+- makes no network call, and runs nothing it reads.
+
+**The baseline changes only on the owner's word (Proposed).** The first run of a build records it.
+After that, a change (a plugin update, a new skill) is accepted only by `factoryctl run <build>
+--accept-config-changes`, which the owner runs as the driver user: the root step prints the changed
+paths and records the new baseline. A session cannot run it (the guard refuses `factoryctl run`, and
+the build user cannot open the session socket). Taking a fresh baseline at every run start, as first
+written (question 19), would have accepted a change a session made in the run before; this closes
+that.
 
 ### 7. factoryctl itself is out of reach
 
@@ -257,13 +328,19 @@ whether the repositories use SHA-1 or SHA-256 object names.)
 
 **Decided (A5):** a workflow file a session pushes to a branch runs on that push (and on the PR's
 events) as written in the pushed commit, with whatever secrets the repository gives that branch
-(*to verify*, including whether a deploy key can push a change under `.github/workflows/`). The gate
-would refuse the PR later, but the workflow has already run. So:
+(*to test*: the docs do not say which commit's workflow file a push runs, nor, in so many words,
+that same-repository runs get the secrets; nor whether a deploy key can push a change under
+`.github/workflows/`, though they say a deploy key with write access can do what an organisation
+member with admin access can). The gate would refuse the PR later, but the workflow has already run.
+The measures below are right whatever the tests show. So:
 - each repository a build pushes to (the repository and every content repository) keeps its secrets
   only in **environments limited to `main`** (deployment branch rules), never as repository-level
   or organisation-level secrets available to every branch;
-- `doctor` checks there are no repository-level secrets in those repositories (*to verify:* what the
-  read token can see of secrets and environments).
+- an environment's secrets reach only jobs that name the environment, and deployment branch rules
+  keep other branches from deploying to it (*confirmed*, available for public repositories on the
+  Free plan);
+- `doctor` checks there are no repository-level secrets in those repositories: listing them needs
+  Secrets: read, which the driver token has, read-only, names only (**Decided**, question 21).
 
 ### 9. Comments from strangers
 
@@ -274,7 +351,9 @@ starts. A comment is a way in for prompt injection. So:
   treat any other comment as untrusted data;
 - the runbook says the same (the runbook skeleton writes it, [10](10-open-questions.md) question 4);
 - `doctor` checks the repository's interaction limits (collaborators only) and warns when there are
-  none (*to verify:* that limits can be read with the build's token, and how long they last).
+  none. Reading them needs Administration: read, which the driver token has, read-only (**Decided**,
+  question 21). A limit lasts one day, three days, a week, a month or six months, and then expires
+  (*confirmed*): the owner sets the longest, and `doctor` warns a month before it ends.
 
 ### 10. The accounts
 
@@ -286,8 +365,12 @@ starts. A comment is a way in for prompt injection. So:
 - **Deploy keys** are one per repository, held by the build user. A leaked key reaches one
   repository, and only as far as the rulesets allow.
 - **Two GitHub tokens,** both fine-grained, limited to the build's repositories: the driver's can
-  merge; the sessions' cannot. Neither has Administration, Workflows, Secrets or Actions write;
-  `doctor` checks what it can of that.
+  merge; the sessions' cannot. **Decided (question 21):** neither has **write** on Administration,
+  Workflows, Secrets or Actions; the driver's has **read** on Administration, Secrets and Actions,
+  for `doctor`'s checks of interaction limits, secrets and environments. GitHub offers no way for a
+  token to report its own permissions (*confirmed*), so `doctor` checks what it can by what a token
+  can and cannot read; that neither token can write these is a setup step `setup` prints, not
+  something `doctor` can prove.
 
 See [07](07-build-server.md).
 
@@ -317,6 +400,8 @@ See [07](07-build-server.md).
   through `..`, symbolic links, worktrees and `~/.claude/`.
 - **Failing closed:** a missing config, an unreadable config, an event that is not JSON, an event of
   an unknown shape, and a panic each exit 2.
+- **The root fingerprint step:** a changed, added or removed file in each fingerprinted place → the
+  session refused and the paths named; `--accept-config-changes` → a new baseline.
 - **The tamper check:** a table of checkouts on disk (a changed, missing, extra, ignored or
   symlinked protected file; a nested `CLAUDE.md`; a moved `origin/main` that the check must not
   trust; a truncated tree; an unreadable file) → pass or stop, against a fake GitHub responder.
