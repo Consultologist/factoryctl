@@ -224,15 +224,11 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Loca
 /// The parent-resolved (last component as written) and the fully resolved
 /// location of `path`.
 fn both(path: &Path, cwd: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Vec<Location> {
-    let mut out = Vec::new();
-    out.push(match resolve_with(path, cwd, true) {
+    let one = |r: Result<PathBuf, String>| match r {
         Ok(abs) => classify(&abs, builds, homes),
         Err(e) => Location::Unchecked(e),
-    });
-    out.push(match resolve(path, cwd) {
-        Ok(abs) => classify(&abs, builds, homes),
-        Err(e) => Location::Unchecked(e),
-    });
+    };
+    let out = vec![one(resolve_with(path, cwd, true)), one(resolve(path, cwd))];
     dedupe(out)
 }
 
