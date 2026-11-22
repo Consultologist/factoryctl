@@ -60,9 +60,10 @@ Built with `cargo-deb`. It installs:
 | `/etc/factoryctl/builds/` | created empty, root-owned (configs go here) |
 | `/usr/share/doc/factoryctl/` | the README, these docs, the licence |
 | `/usr/share/bash-completion/completions/factoryctl` | completions (proposed) |
-| `/usr/lib/systemd/system/factoryctl-session.socket` and `factoryctl-session@.service` | the session service ([07](07-build-server.md#the-session-service)); installed disabled, enabled after `factoryctl init` |
+| `/usr/share/factoryctl/factoryctl-session.socket` and `factoryctl-session@.service` | the templates of the session service; `factoryctl init` writes each build's socket and service from them into `/etc/systemd/system/` ([07](07-build-server.md#the-session-service)) |
+| `/var/lib/factoryctl/` | created empty, root-owned `0700`: the baselines of the session service's root step |
 
-The package also creates the system group `factoryctl-drivers` (in its `postinst`), whose members may open the session socket. It does not create the accounts, add anyone to the group, or enable the socket: those are the admin's steps, which `factoryctl setup` prints.
+The package also creates the system group `factoryctl-drivers` (in its `postinst`), whose members may open the session socket. It does not create the accounts, add anyone to the group, or write or enable a build's socket: those are the admin's steps (`factoryctl init` and what `factoryctl setup` prints).
 
 **Depends:** `git`, `gh` (the GitHub CLI package, from GitHub's own apt repository), `openssh-client`.
 **Recommends:** `jq` (only for people's own use; factoryctl parses JSON itself). Claude Code is not a

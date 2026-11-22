@@ -34,7 +34,7 @@ A plain account with no sudo is the simplest of the three and gives the least aw
 | Account | Purpose | Rights |
 |---|---|---|
 | `<admin>` | you, administering the server | sudo **with a password**; SSH with key + password + TOTP |
-| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `watch`, `status`, `doctor`) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts, worktrees, `~/.claude/` and git configuration; the driver token. No deploy keys, no signing key, no Claude Code login |
+| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `watch`, `status`, `doctor`) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (`<builder>`'s Claude Code and git configuration is read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
 | `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); the deploy keys, the signing key, the Claude Code login, the session token |
 
 ```bash
@@ -45,21 +45,22 @@ sudo loginctl disable-linger <builder>            # new: the build user no longe
 sudo usermod -aG factoryctl-drivers <driver>      # the group the .deb creates
 ```
 
-**Read access for the driver** (*to verify*): the driver reads `<builder>`'s files for the tamper
-check and the fingerprints, and never writes them. The first candidate is a POSIX ACL, set on the
-paths and as a default for new files:
+**Read access for the driver:** the driver reads `<builder>`'s checkouts and worktrees for the
+tamper check, and never writes them. A POSIX ACL, set on the folder and as a default for new files:
 
 ```bash
 sudo setfacl -m u:<driver>:x /home/<builder>
-for p in /home/<builder>/Projects /home/<builder>/.claude; do
-  sudo setfacl -R -m u:<driver>:rX "$p" && sudo setfacl -R -d -m u:<driver>:rX "$p"
-done
-sudo setfacl -m u:<driver>:r /home/<builder>/.claude.json /home/<builder>/.gitconfig
+sudo setfacl -R -m u:<driver>:rX /home/<builder>/Projects
+sudo setfacl -R -d -m u:<driver>:rX /home/<builder>/Projects
 ```
 
-To check: that files Claude Code, git and GPG create with their own modes (for example `0600`) stay
-readable through the ACL's mask; that `~/.gnupg` and `~/.ssh` stay unreadable to `<driver>`. When the
-driver cannot read a file, the tamper check fails and the build stops: it fails safe.
+**Only the checkouts, not `~/.claude/` (checked 2026-11-21).** A file created with mode `0600`, or
+changed to it, cancels an ACL entry: the ACL's mask follows the file's group bits (`acl(5)`, and
+tested: `user:<driver>:r-x  #effective:---`). Git writes files group-readable, so the checkouts are
+readable; Claude Code writes `~/.claude.json` as `0600` and `~/.claude/plugins/` as `700`, so its
+configuration is not. That is read by the session service's root step instead
+([the session service](#the-session-service)). `~/.gnupg` and `~/.ssh` get no ACL. When the driver
+cannot read a file of a checkout, the tamper check fails and the build stops: it fails safe.
 
 - Remove any `NOPASSWD` sudo rule for `<admin>` (cloud images ship one, in
   `/etc/sudoers.d/90-cloud-init-users`), and check with `visudo -c`.
@@ -77,21 +78,26 @@ process runs ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
 ## The session service
 
 **Decided (question 17):** the driver starts each session through a socket-activated system service,
-which runs `factoryctl session` as `<builder>`. Every behaviour below is *to verify* on the server's
-systemd before it is built on, and has a test ([06](06-safety.md#tests)).
+which runs `factoryctl session` as `<builder>`. The systemd 257 docs confirm the mechanisms
+(`reference/systemd-notes.md`); each behaviour in the table below is still *to test* on the server
+before it is built on, and has a test ([06](06-safety.md#tests)).
 
-The `.deb` installs both units, root-owned, and creates the `factoryctl-drivers` group
-([08](08-distribution.md)). The unit text is **Proposed**:
+**One socket and one service per build.** The root fingerprint step must know which build it
+checks, and it runs before `factoryctl session` has read the request, so the build comes from the
+unit itself. The `.deb` ships templates in `/usr/share/factoryctl/` and creates the
+`factoryctl-drivers` group ([08](08-distribution.md)); `factoryctl init` writes the build's two
+units from them, root-owned. The unit text is **Proposed**:
 
 ```ini
-# /usr/lib/systemd/system/factoryctl-session.socket
+# /etc/systemd/system/factoryctl-session-<build>.socket   (written by factoryctl init)
 [Unit]
-Description=factoryctl: start build sessions as the build user
+Description=factoryctl: start sessions of build <build> as <builder>
 
 [Socket]
-ListenStream=/run/factoryctl/session.sock
+ListenStream=/run/factoryctl/session-<build>.sock
 SocketUser=root
 SocketGroup=factoryctl-drivers
+# the default is 0666: set it
 SocketMode=0660
 # one service instance per connection
 Accept=yes
@@ -101,11 +107,18 @@ WantedBy=sockets.target
 ```
 
 ```ini
-# /usr/lib/systemd/system/factoryctl-session@.service
+# /etc/systemd/system/factoryctl-session-<build>@.service   (written by factoryctl init)
 [Unit]
-Description=factoryctl session (%i)
+Description=factoryctl session of build <build>
+CollectMode=inactive-or-failed
 
 [Service]
+User=<builder>
+Environment=FACTORYCTL_BUILD=<build>
+# the system PATH does not include ~/.local/bin, where claude is installed
+Environment=PATH=/home/<builder>/.local/bin:/usr/local/bin:/usr/bin
+# as root ("+"): fingerprint the build user's configuration, refuse on a change
+ExecStartPre=+/usr/bin/factoryctl session --fingerprint
 ExecStart=/usr/bin/factoryctl session
 StandardInput=socket
 StandardOutput=socket
@@ -114,26 +127,31 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
+# the whole system read-only, /home included; then the build user's home writable again
 ProtectSystem=strict
-# User= comes from the drop-in `factoryctl init` writes
+ReadWritePaths=/home/<builder>
 ```
 
-```ini
-# /etc/systemd/system/factoryctl-session@.service.d/build-user.conf   (written by factoryctl init)
-[Service]
-User=<builder>
-```
+Then `sudo systemctl daemon-reload && sudo systemctl enable --now factoryctl-session-<build>.socket`.
 
-Then `sudo systemctl daemon-reload && sudo systemctl enable --now factoryctl-session.socket`.
+**The root step** (`ExecStartPre=+`, **Decided**, question 22; *to verify* that the `+` prefix runs
+it with full privileges while the main process runs as `User=`): `factoryctl session --fingerprint`
+reads the build user's configuration as root, compares it with the baseline in
+`/var/lib/factoryctl/<build>/`, writes the result to the socket for the driver, and exits non-zero on
+a change, so the session does not start ([06](06-safety.md#6-the-tamper-check-before-every-session)).
+To accept a change, the owner runs `factoryctl run <build> --accept-config-changes`: the driver
+leaves a request in its own state (which a session cannot write), and the root step records the new
+baseline and prints what changed. It reads no network and runs nothing it reads.
 
-| What it should give | To verify |
+| What it should give | To test |
 |---|---|
 | only `factoryctl-drivers` can connect, so a session (as `<builder>`) cannot start a session | the socket's mode and group; a connection as `<builder>` is refused |
-| the session starts from the service's environment, never the driver's (no token leaks) | the environment a session sees: `HOME`, `USER` and `PATH` set for `<builder>` (`PATH` must include where `claude` is installed, for example `~/.local/bin`; set it in the drop-in if not) |
-| every process a session leaves (`nohup`, `setsid`, a background server) is stopped when it ends | `KillMode=control-group` on a session that leaves one |
-| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` fails for `<builder>`, and a `User=` service does not start `user@<uid>.service` |
-| the sandbox does not break the build | `ProtectSystem=strict` and `PrivateTmp` with a real session: .NET, Playwright, Claude Code and git all write only under `<builder>`'s home (add `ReadWritePaths=` where they do not) |
-| a misconfigured unit fails closed | without the drop-in the service would run as root: `factoryctl session` refuses to run as any user but the configured `build_user`, and the socket is enabled only after `init` |
+| the session starts from the service's environment, never the driver's (no token leaks) | the environment a session sees: `HOME`, `USER`, `LOGNAME` and `SHELL` for `<builder>` (*confirmed* by the docs), `PATH` as set (the default is a fixed system `PATH`, *confirmed*), and nothing of the driver's |
+| every process a session leaves (`nohup`, `setsid`, a background server) is stopped when it ends | a session that leaves one: gone when the main process exits (`KillMode=control-group`, the documented default) |
+| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` fails for `<builder>`, and no `user@<uid>.service` starts (the docs name only a login and lingering as starting one) |
+| the sandbox does not break the build | a real session under `ProtectSystem=strict`, `ReadWritePaths=` and `PrivateTmp`: .NET, Playwright, Claude Code and git write only under `<builder>`'s home (add paths where they do not) |
+| the root step works and stays narrow | it runs as root while the session runs as `<builder>`; a change in each fingerprinted place stops the session; `--accept-config-changes` records a new baseline |
+| a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `build_user`, and the socket is enabled only after `init` |
 
 ## SSH
 
@@ -222,13 +240,14 @@ the server's cgroup is under `user@<uid>.service`, not a `session-N.scope`.
 | **Git over SSH, one deploy key per repository** | `~/.ssh/deploy_<repo>`, registered on that repository with write access; an SSH host alias `github-<repo>` per key | a leaked key reaches one repository |
 | **URL rewriting** | `git config --global url."git@github-<repo>:<org>/<repo>".insteadOf` for the `https://`, `git@` and `ssh://` forms | submodules (whose `.gitmodules` use https) fetch and push through the right key |
 | **GitHub's host keys** | taken from `https://api.github.com/meta` into `known_hosts` | not trusted on first use |
-| **The session token** (`<builder>`'s `gh`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents, Metadata and Checks: read. **Cannot merge** (*to verify:* that merging needs Contents write) | issues, comments, labels, opening PRs, reading checks |
-| **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata and Checks: read; plus whatever reading the branch rules and rulesets needs (*to verify*: `doctor` checks that it can read them) | merges, the `built` label and comment, creating the integration branch |
-| **Neither token** | Administration, Workflows, Secrets, Actions write, or any organisation permission | a token that can change rulesets or secrets would undo the rest |
+| **The session token** (`<builder>`'s `gh`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents, Metadata and Checks: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets or Actions at all | issues, comments, labels, opening PRs, reading checks |
+| **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata and Checks: read (Metadata covers the branch rules and rulesets: *confirmed*); **read-only** Administration, Secrets and Actions (**Decided**, question 21) | merges, the `built` label and comment, creating the integration branch; `doctor`'s checks of interaction limits (Administration), secrets (Secrets, names only) and environments (Actions) |
+| **Neither token** | **write** on Administration, Workflows, Secrets or Actions, or any organisation permission | a token that can change rulesets or secrets would undo the rest. A token cannot report its own permissions (*confirmed*), so this is a setup step to follow, not something `doctor` can prove |
+| **Organisation approval** | an organisation can require its owners to approve a fine-grained token, by default (*confirmed*); until then the token reads public resources only | approve both tokens before the first run |
 | **`gh` uses SSH for git** | `gh config set git_protocol ssh` for `<builder>` | git operations go through the deploy keys, never the token |
 | **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose deployment branches are limited to `main`; no repository-level secrets | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
 | **Rulesets** | `main` and the integration branch: pull request, required checks, block force pushes, **block deletion**; a **tag ruleset** blocking tag creation, update and deletion except for the owner | the deploy keys can push anything a ruleset does not stop |
-| **Interaction limits** | the repository's interactions limited to collaborators while a build runs (*to verify:* how long a limit lasts, and renewing it) | sessions read issue comments ([06](06-safety.md#9-comments-from-strangers)) |
+| **Interaction limits** | the repository's interactions limited to collaborators while a build runs, for six months (the longest; limits expire, *confirmed*), renewed before they end (`doctor` warns a month ahead) | sessions read issue comments ([06](06-safety.md#9-comments-from-strangers)) |
 
 The M39 clone script (`clone-consultologist-repos.sh`) did the keys, aliases, rewriting and cloning
 for ten repositories, and printed the REST calls that register each key. `factoryctl setup` prints the
@@ -249,13 +268,21 @@ expiry date**: an expired key stops every commit, and so the build.
   and moves billing to the API.
 - **The model** is set in `<builder>`'s `~/.claude/settings.json` (`/model`), the only settings file
   sessions read besides the managed settings.
-- **Managed settings** (`/etc/claude-code/managed-settings.json`, root-owned; *to verify:* the path)
-  hold the guard's hook for every tool. `factoryctl init` writes it.
-- **Auto-update off** for `<builder>` (*to verify:* the setting): a Claude Code update mid-build can
-  change the hook's event format. Updating Claude Code is a step between builds, followed by
-  `factoryctl doctor`.
-- **Plugins:** the runbook's skills must be installed and enabled (M39: superpowers), with plugin
-  auto-update off: the tamper check fingerprints `~/.claude/` (open question 19).
+- **Managed settings** (`/etc/claude-code/managed-settings.json`, root-owned, world-readable, valid
+  JSON; the path is *confirmed*) hold the guard's hook for every tool, with a short `timeout`, and
+  (**Proposed**) `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
+  memory off (*to verify:* the key's name), `syncClaudeAiPlugins: false`, the `permissions.deny`
+  rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init` writes it.
+- **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
+  so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
+  too. A Claude Code update mid-build can change the hook's event format, so updating is a step
+  between builds, followed by `factoryctl doctor`. Managed `requiredMinimumVersion` and
+  `requiredMaximumVersion` can also pin the version Claude Code agrees to start with (**Proposed**:
+  pin to the version factoryctl was tested with). Claude Code installed from a package manager does
+  not update itself (*confirmed*).
+- **Plugins:** the runbook's skills must be installed and enabled (M39: superpowers). An update is
+  a deliberate step between runs, accepted with `factoryctl run <build> --accept-config-changes`
+  ([06](06-safety.md#6-the-tamper-check-before-every-session)).
 - **Trust:** open `claude` once in the checkout and accept the trust prompt.
 - **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode).
   factoryctl waits `wait_minutes` and retries; `wait_minutes = 60` lets `max_sessions` span more than
