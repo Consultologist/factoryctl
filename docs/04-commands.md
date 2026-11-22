@@ -27,7 +27,8 @@ own user, apart from the sessions ([06](06-safety.md#1-two-users-the-driver-and-
 
 ## `factoryctl run <build> [--from <area>] [--more-sessions <n>]`
 
-The driver. Replaces `run-areas.sh` and `build-run`. `--more-sessions <n>` gives the first area run
+The driver. Replaces `run-areas.sh` and `build-run`. Full form: `factoryctl run <build> [--from
+<area>] [--more-sessions <n>] [--accept-config-changes]`. `--more-sessions <n>` gives the first area run
 `n` sessions beyond `max_sessions`, after an exit 4 (**Decided**, question 20); the log and a
 notification record it.
 
@@ -50,13 +51,20 @@ notification record it.
    `required_status_checks`, `non_fast_forward` and `deletion`, and a tag ruleset blocks tag
    creation (**`deletion` and tags new, A6**; read through `repos/<repo>/rules/branches/<b>` and the
    repository's rulesets);
-10. the tamper check passes, and the fingerprint of the build user's Claude Code and git
-    configuration is recorded ([06](06-safety.md#6-the-tamper-check-before-every-session));
+10. the repository uses SHA-1 object names (`GET /repos/{owner}/{repo}/hash-algorithm`); the tamper
+    check of the checkout passes ([06](06-safety.md#6-the-tamper-check-before-every-session)); the
+    build user's configuration is checked by the session service's root step before each session;
 11. the labels exist (created if missing).
 
-The driver makes every check itself, as the driver user, reading the build user's files and asking
-GitHub; only `doctor`'s setup advice comes from the build user's side
+Every check that decides anything is made by the driver (reading the build user's repository files
+and asking GitHub) or by the session service's root step (the build user's configuration); only
+`doctor`'s setup advice comes from the build user's side
 ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
+
+`--accept-config-changes` (**Proposed**) accepts a change to the build user's configuration (a
+plugin update, a new skill): the root step prints the changed paths and records them as the new
+baseline. Without it, a changed configuration stops the build before the session
+([06](06-safety.md#6-the-tamper-check-before-every-session)).
 
 **The loop:** for each area from `--from` (default: the first) to the last, as in
 [03](03-build-model.md#one-area-start-to-finish).
@@ -73,7 +81,11 @@ cd <checkout> && claude -p "<prompt>" --dangerously-skip-permissions \
 ```
 The guard's hook comes from the managed settings, which every session reads
 ([06](06-safety.md#5-the-sessions-read-only-trusted-settings)); M39's `--settings <file>` is no longer
-needed. Standard output and error come back over the socket, and the driver writes them to
+needed. When a session fails, the driver reads the end of its stream-json output to tell a usage
+limit from another failure: `claude -p`'s exit code for a usage limit is not documented
+(*confirmed*), but the final `result` message and the `system/api_retry` events say why. A usage
+limit waits `wait_minutes`; anything else is logged with the reason. Standard output and error come
+back over the socket, and the driver writes them to
 `<logs>/area-<area>-<UTC timestamp>.jsonl`, in the driver user's state. When the session ends, its
 service instance ends, and systemd stops anything it left running. The prompt is fixed by factoryctl, with the build's name, the area, the runbook
 path and the owner's account filled in; it says to follow only the owner's comments
@@ -171,7 +183,7 @@ owner otherwise checks by hand each morning.
 
 **Decided (question 17):** how the driver user starts work as the build user, with no sudo rule. Not
 for people, and not run from a shell: systemd starts it as the build user for each connection to
-the session socket, with the connection as its standard input and output
+the build's session socket, with the connection as its standard input and output
 ([06](06-safety.md#1-two-users-the-driver-and-the-sessions), [07](07-build-server.md#the-session-service)).
 
 - It reads one request line from the socket and refuses anything but these two:
@@ -181,10 +193,17 @@ the session socket, with the connection as its standard input and output
   - `doctor <build>`: the build user's side of `doctor`, as setup advice only (`claude auth status`,
     `gh` with the session token, signing without a prompt, `ssh -T` through each deploy key,
     `[doctor] checks`). Nothing the driver merges or starts depends on it.
-- The build and area must be in the root-owned config, and the service's user must be that build's
-  `build_user`; otherwise it refuses.
+- The build and area must be in the root-owned config, the build must be the service's own
+  (`FACTORYCTL_BUILD`), and the service's user must be that build's `build_user`; otherwise it
+  refuses.
+- **`factoryctl session --fingerprint`** is the service's root step (`ExecStartPre=+`, **Decided**,
+  question 22), run before each connection's `factoryctl session`: it reads the build user's Claude
+  Code and git configuration as root, compares it with the baseline in `/var/lib/factoryctl/<build>/`,
+  and refuses (exits non-zero, so the session does not start) on a change, naming the paths; with the
+  driver's `--accept-config-changes` request it records the new baseline instead
+  ([06](06-safety.md#6-the-tamper-check-before-every-session)).
 - When the connection closes or the session ends, the service instance ends, and systemd stops every
-  process in it (*to verify*). If the driver dies mid-session, the socket closes and the session
+  process in it (the docs *confirm* the mechanism; *to test* on the server). If the driver dies mid-session, the socket closes and the session
   ends with it; `run` resumes from what was pushed.
 - The guard refuses `factoryctl session` and any connection to the socket inside a session, like
   `run` and `stop`; the socket's group refuses the build user anyway.
@@ -193,7 +212,10 @@ the session socket, with the connection as its standard input and output
 
 The Claude Code `PreToolUse` hook, configured in the managed settings for every tool (matcher `*`).
 Reads the hook's JSON event on standard input; exits 0 to allow, or exits 2 with a reason on standard
-error (which Claude reads) to refuse. It finds the build from the event's working directory, and
+error (which Claude reads) and the JSON deny decision on standard output to refuse. The hook has an
+explicit short `timeout`, and the guard keeps its own deadline inside it
+([06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)): a timed-out hook does not
+block, so the guard must never be the one that times out. It finds the build from the event's working directory, and
 applies every build's protected paths when it cannot tell
 ([06](06-safety.md#5-the-sessions-read-only-trusted-settings)). Its rules are in
 [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook). Must be fast and must never fail
@@ -205,11 +227,12 @@ open: every error, and a panic, exits 2.
 
 **Proposed behaviour:**
 - Run with `sudo`: it writes `/etc/factoryctl/builds/<build>.toml`, the guard's hook into
-  `/etc/claude-code/managed-settings.json` if it is not there yet, and the session service's drop-in
-  naming the build user ([07](07-build-server.md#the-session-service)), all root-owned and read-only
-  to the build user and the driver user ([06](06-safety.md)). It prints, and does not run, the
-  commands that add the driver user to `factoryctl-drivers` and give it read access to the build
-  user's files, if `doctor` finds them missing.
+  `/etc/claude-code/managed-settings.json` if it is not there yet, and the build's session socket
+  and service from the templates in `/usr/share/factoryctl/`
+  ([07](07-build-server.md#the-session-service)), all root-owned and read-only to the build user and
+  the driver user ([06](06-safety.md)). It prints, and does not run, the commands that add the driver
+  user to `factoryctl-drivers`, give it read access to the build user's checkouts, and enable the
+  socket, if `doctor` finds them missing.
 - Asks, one at a time: the repository; the build user and the driver user; where the checkout and
   the worktrees are; the base branch; the integration branch (default `<build>-build`); the area
   ids (a range like `00-13`, or a list); the issue-title prefix; the runbook path; the owner's
@@ -238,18 +261,18 @@ the 2026-11-21 review are marked):
 |---|---|
 | config | loads and validates; root-owned and writable by neither user |
 | users | the build user and the driver user exist, differ, and neither has sudo; the driver user is in `factoryctl-drivers` and the build user is not; **the build user is not in any group of the driver user's**, its own group included (it could read the driver's state and token through it); the build user does not linger |
-| session service | the socket is installed, root-owned, mode `0660`, group `factoryctl-drivers`; its service runs as the configured build user, with `KillMode=control-group` (*to verify*); a test request answers |
-| access | the driver can read the build user's checkout, worktrees, `~/.claude/` and git configuration (*to verify:* the ACL) |
-| tools | `git`, `gh`, `claude` on `PATH`; `claude` at least the version factoryctl was tested with; **Claude Code's auto-update is off** for the build user (B7; *to verify:* the setting) |
+| session service | the build's socket and service are installed, root-owned; the socket is mode `0660`, group `factoryctl-drivers`; the service runs as the configured build user, with `KillMode=control-group`, the `PATH` that finds `claude`, and the root fingerprint step; a test request answers |
+| access | the driver can read the build user's checkout and worktrees (the ACL; files git writes are group-readable) |
+| tools | `git`, `gh`, `claude` on `PATH`; `claude` at least the version factoryctl was tested with; **Claude Code's auto-update is off**: `DISABLE_AUTOUPDATER=1` in the managed settings' `env` (B7; *confirmed*: it stops plugin auto-update too) |
 | Claude | logged in with a subscription (`claude auth status`); no `ANTHROPIC_API_KEY` in the environment (it would move billing to the API); the login's expiry (warning) |
-| Claude settings | the managed settings file exists, is root-owned, and its hook runs `/usr/bin/factoryctl guard` for every tool; the build user's `~/.claude/` is not changed since the last run (warning) |
-| GitHub | each token logged in and can read the repository; the session token can write issues and pull requests **but cannot merge**; the driver token can merge; **neither has Administration, Workflows, Secrets or Actions write** (B9; *to verify:* what a fine-grained token can report about itself); `gh` uses SSH for git (`git_protocol ssh`) |
+| Claude settings | the managed settings file exists, is root-owned, readable by the build user and valid JSON (an unreadable file is skipped, an invalid one stops Claude Code); its hook runs `/usr/bin/factoryctl guard` for every tool with a short `timeout`; it sets `allowManagedHooksOnly`, force-enables the runbook's plugins, turns auto memory off and sets `syncClaudeAiPlugins: false`; the build user's configuration matches the root step's baseline (warning) |
+| GitHub | each token logged in and can read the repository; the session token can write issues and pull requests; the session token **cannot read** interaction limits or secrets (a sign it has no Administration or Secrets permission); the driver token can read rulesets, interaction limits, secrets and environments. That neither token can **write** Administration, Workflows, Secrets or Actions, and that the session token cannot merge, cannot be read from the API (a token cannot report its own permissions, *confirmed*): `doctor` prints it as a reminder of the setup step, not a check; `gh` uses SSH for git (`git_protocol ssh`) |
 | keys | `ssh -T` through each repository's host alias answers "successfully authenticated" |
 | repository | the checkout exists, its remote matches, the runbook exists |
 | branches | the integration branch exists, or `run` will create it |
 | rulesets | `main` and the integration branch each have `pull_request`, `required_status_checks` (including the configured checks), `non_fast_forward` and `deletion`; a tag ruleset blocks tag creation |
-| secrets | **no repository-level secrets** in the repository or any content repository; secrets live in environments limited to `main` (A5; *to verify:* what the token can read) |
-| comments | the repository's interaction limits allow only collaborators (A8; warning) |
+| secrets | **no repository-level secrets** in the repository or any content repository (Secrets: read, names only); each environment with secrets limits its deployment branches to `main` (Actions: read) (A5) |
+| comments | the repository's interaction limits allow only collaborators (Administration: read); warning when there are none, or when they expire within a month (A8) |
 | labels | present, or `run` will create them |
 | signing | a test commit in a temporary repository signs (`git log --show-signature` says Good) **without a passphrase prompt** (B9); the key's expiry (warning) |
 | tamper | the checkout's protected paths equal the base branch's on GitHub (the same check `run` makes, [06](06-safety.md#6-the-tamper-check-before-every-session)) |
