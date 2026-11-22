@@ -6,31 +6,74 @@ name (the config file's name without `.toml`).
 **Decided:** `run`, `stop session|area|clear|status` (no default mode), `watch`, `list`, `guard`,
 `init`, `doctor`, `setup` (instructions only). **Decided (2026-11-21 review):** the driver runs as its
 own user, apart from the sessions ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
-**Proposed:** `status`, `version`, and the details below.
+**Decided (2026-11-22):** `run` has a background and a foreground mode, `log` shows the driver's
+own events, `accept config` and `grant sessions` are commands of their own, and every command reads
+as a sentence (below). **Proposed:** `status`, `version`, and the details below.
+
+**The sentence form (Decided, 2026-11-22):**
+- **A command with more than one mode names it**, as a word after the command: `run background`,
+  `run foreground`, `log show`, `log follow`, `watch text`, `watch raw`, `stop area`, `init ask`.
+  There is no default mode: the command on its own prints its modes and does nothing, as `stop`
+  already did. So every mode is said out loud, and a mistyped mode fails with "unknown mode, expected
+  …" rather than being read as a build's name.
+- **The build's name comes after the mode,** then an area where one is needed: `watch text m39 07`.
+- **Options that carry a value are long flags:** `--from <area>`, `--lines <n>`, `--count <n>`. No
+  short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
+- **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
+  config`, later `accept claude-version`; `grant sessions`. A name of several words inside one level
+  takes a hyphen: `claude-version`.
+- Commands with one thing to do have no mode: `status`, `list`, `doctor`, `setup`, `version`.
 
 | Command | Run as | Changes anything? |
 |---|---|---|
-| `factoryctl run <build> [--from <area>]` | driver user | yes: sessions, merges, labels |
+| `factoryctl run background <build> [--from <area>]` | driver user | yes: starts the driver as a background service |
+| `factoryctl run foreground <build> [--from <area>]` | driver user | yes: runs the driver in this terminal |
+| `factoryctl log show <build> [--lines <n>]` | driver user | no |
+| `factoryctl log follow <build>` | driver user | no |
+| `factoryctl watch text <build> [<area>]` | driver user | no |
+| `factoryctl watch raw <build> [<area>]` | driver user | no |
+| `factoryctl status <build>` (proposed) | driver user; the GitHub part needs only `gh` | no |
 | `factoryctl stop session <build>` | driver user | the stop file only |
 | `factoryctl stop area <build>` | driver user | the stop file only |
 | `factoryctl stop clear <build>` | driver user | the stop file only |
 | `factoryctl stop status <build>` | driver user | no |
-| `factoryctl watch <build> [<area>] [--raw]` | driver user | no |
+| `factoryctl accept config <build>` | driver user | the build user's configuration baseline, at the next session |
+| `factoryctl grant sessions <build> <area> --count <n>` | driver user | the area's session limit |
 | `factoryctl list` | anyone | no |
-| `factoryctl status <build>` (proposed) | anyone with `gh` | no |
-| `factoryctl session` | systemd, as the build user, for each connection to the session socket (the driver connects) | a session's work |
-| `factoryctl guard` | Claude Code, as the build user | no (allows or refuses) |
-| `factoryctl init <build>` | admin user (`sudo`) | writes the config files |
+| `factoryctl init ask <build>` | admin user (`sudo`) | writes the config files |
+| `factoryctl init file <build> <file>` | admin user (`sudo`) | writes the config files |
 | `factoryctl doctor <build>` | driver user | no |
 | `factoryctl setup [<build>]` | anyone | no (prints) |
 | `factoryctl version` | anyone | no |
+| `factoryctl session` | systemd, as the build user, for each connection to the session socket (the driver connects) | a session's work |
+| `factoryctl guard` | Claude Code, as the build user | no (allows or refuses) |
 
-## `factoryctl run <build> [--from <area>] [--more-sessions <n>]`
+**A typical day:**
+```text
+factoryctl run background m39                 # checks pass → "m39 started"; the terminal is free
+factoryctl status m39                         # what is happening now
+factoryctl log follow m39                     # the driver's events (Ctrl-C leaves the build running)
+factoryctl watch text m39 07                  # area 07's session, readable
+factoryctl stop area m39                      # pause after this area
+factoryctl accept config m39                  # after a plugin update, between runs
+factoryctl grant sessions m39 07 --count 4    # after an exit 4 on area 07
+factoryctl run background m39                 # carry on
+```
 
-The driver. Replaces `run-areas.sh` and `build-run`. Full form: `factoryctl run <build> [--from
-<area>] [--more-sessions <n>] [--accept-config-changes]`. `--more-sessions <n>` gives the first area run
-`n` sessions beyond `max_sessions`, after an exit 4 (**Decided**, question 20); the log and a
-notification record it.
+## `factoryctl run background|foreground <build> [--from <area>]`
+
+The driver. Replaces `run-areas.sh` and `build-run`. `factoryctl run <build>` on its own prints the
+two modes and does nothing.
+
+| Mode | What happens |
+|---|---|
+| `background` | runs the checks below in this terminal (so a setup error shows at once, exit 5), then starts the driver as the driver user's systemd service `factoryctl-driver@<build>.service` and returns, saying how to follow it. The terminal is free; logging out or closing the laptop leaves the build running |
+| `foreground` | runs the driver in this terminal until it ends, printing its events as they happen, and exits with the driver's exit code: the M39 behaviour, for debugging and for the first run of a new build |
+
+**Decided (2026-11-22):** both modes run the same driver. `background` is `run foreground` under
+systemd: the service's `ExecStart=` is `factoryctl run foreground <build>`. One lock covers both,
+so a build has at most one driver, whichever way it was started. `--from <area>` starts at that
+area (default: the first not yet built).
 
 **Before the loop** (exit 5 if any fails, naming what to fix):
 1. the config loads and validates; it is root-owned and writable by neither the driver user nor the
@@ -61,12 +104,7 @@ and asking GitHub) or by the session service's root step (the build user's confi
 `doctor`'s setup advice comes from the build user's side
 ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
 
-`--accept-config-changes` (**Proposed**) accepts a change to the build user's configuration (a
-plugin update, a new skill): the root step prints the changed paths and records them as the new
-baseline. Without it, a changed configuration stops the build before the session
-([06](06-safety.md#6-the-tamper-check-before-every-session)).
-
-**The loop:** for each area from `--from` (default: the first) to the last, as in
+**The loop:** for each area from `--from` to the last, as in
 [03](03-build-model.md#one-area-start-to-finish).
 
 **Sessions:** before each one, the driver checks again that no process of the build user is running,
@@ -85,32 +123,41 @@ needed. When a session fails, the driver reads the end of its stream-json output
 limit from another failure: `claude -p`'s exit code for a usage limit is not documented
 (*confirmed*), but the final `result` message and the `system/api_retry` events say why. A usage
 limit waits `wait_minutes`; anything else is logged with the reason. Standard output and error come
-back over the socket, and the driver writes them to
-`<logs>/area-<area>-<UTC timestamp>.jsonl`, in the driver user's state. When the session ends, its
-service instance ends, and systemd stops anything it left running. The prompt is fixed by factoryctl, with the build's name, the area, the runbook
-path and the owner's account filled in; it says to follow only the owner's comments
+back over the socket, and the driver writes them to `<logs>/area-<area>-<UTC timestamp>.jsonl`, in
+the driver user's state. When the session ends, its service instance ends, and systemd stops
+anything it left running. The prompt is fixed by factoryctl, with the build's name, the area, the
+runbook path and the owner's account filled in; it says to follow only the owner's comments
 ([06](06-safety.md#9-comments-from-strangers)).
 
 **Output:** one line per event, UTC timestamps: session started (with its log file), gate result,
-merged (with the merge SHA), stop, block. Lines that matter also go to the notifier.
+merged (with the merge SHA), stop, block, exit. The driver writes every line to `<state>/<build>/driver.log`,
+in either mode, which `log show` and `log follow` read; in `foreground` it also prints them. Lines
+that matter also go to the notifier.
 
 **Exit codes** (as M39):
 
 | Code | Meaning |
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file |
-| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, or the tamper check failed mid-run |
-| 4 | an area is still unfinished after `max_sessions` sessions, counted across runs |
+| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, or the tamper check failed mid-run |
+| 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
+
+In `foreground` the code is the command's own. In `background` it is the service's exit status, and
+the last line of the driver's log names it; `status` and `list` show it, and the notification says
+it.
 
 **Not needed in Rust:** the M39 driver copied itself to a private file before running, because
 bash reads a script as it runs. A compiled binary is loaded once, and an installed one is
 root-owned ([06](06-safety.md)).
 
-**Surviving a reboot (Decided, B3):** a reboot must not end a build silently. **Proposed:** the driver
-runs as a systemd user service of the driver user, under lingering, which restarts it after a
-reboot (`factoryctl run` already resumes from what was pushed); and a heartbeat notification when
-the driver has said nothing for longer than expected. See open question 12.
+**Surviving a reboot (Decided, B3):** a reboot must not end a build silently. **Proposed:**
+`run background` enables the service for the driver user's start-up (`WantedBy=default.target`,
+under lingering), so after a reboot systemd starts it again, and the driver resumes from what was
+pushed and sends a notification saying so. When the driver ends for any reason (built, stopped,
+blocked, out of sessions, setup error), it disables the service again, so it does not start at the
+next boot, and never restarts in a loop (`Restart=no`). A heartbeat notification goes out when the
+driver has said nothing for longer than expected. See open question 12.
 
 ## `factoryctl stop <mode> <build>`
 
@@ -154,30 +201,70 @@ progress is lost, since sessions push after every task. For when a session is cl
 or a usage limit is close. Today's equivalent is Ctrl-C in the driver's terminal. Left out of the
 first version; the naming leaves room for it.
 
-## `factoryctl watch <build> [<area>] [--raw]`
+## `factoryctl log show|follow <build>`
 
-Follows what the sessions say and do. Replaces `build-watch` and its `tail | jq` pipeline.
+**Decided (2026-11-22):** the driver's own events, what `build-run` printed in M39's terminal: setup
+errors, sessions started (with their log files), gate results, merges, stops, blocks, the exit code.
+It reads `<state>/<build>/driver.log`, so it works the same for a `background` and a `foreground`
+run.
 
-- Follows the newest session log (all areas, or one area), and switches to the next log when a new
-  session starts, printing a `=== <file> ===` header.
+| Mode | What it prints |
+|---|---|
+| `show` | the last lines (`--lines <n>`, default 20), then exits |
+| `follow` | the last 20 lines, then each new one as the driver writes it, until Ctrl-C; stopping it never affects the build |
+
+`journalctl --user -u factoryctl-driver@<build>` shows the same lines for a background run.
+
+## `factoryctl watch text|raw <build> [<area>]`
+
+Follows what the sessions say and do, what `build-watch` printed in M39. Replaces `build-watch` and
+its `tail | jq` pipeline.
+
+| Mode | What it prints |
+|---|---|
+| `text` | for each assistant message, its text and one line per tool call (`→ <tool>: <command \| file path \| description>`); skips any line that is not JSON (error output is captured in the same file) |
+| `raw` | the session log's lines as they are |
+
+- Follows the newest session log (all areas, or the area named), and switches to the next log when
+  a new session starts, printing a `=== <file> ===` header.
 - Starts with the last 20 entries of the current log.
-- Reads `stream-json` line by line and prints, for each assistant message, its text and one line
-  per tool call (`→ <tool>: <command | file path | description>`).
-- Skips any line that is not JSON (error output is captured in the same file).
-- `--raw` prints the lines unparsed.
 - Read-only: stopping it (Ctrl-C) never affects the build.
+
+## `factoryctl accept config <build>`
+
+**Decided (2026-11-22), replacing `run --accept-config-changes`:** accepts a change to the build
+user's Claude Code or git configuration (a plugin update, a new skill), which otherwise stops the
+build before the next session ([06](06-safety.md#6-the-tamper-check-before-every-session)). It
+leaves a request in the driver's state, which a session cannot write; at the next session the root
+step prints the changed paths, records them as the new baseline, and starts the session. The log
+and a notification record it.
+
+Accepting is a safety decision, so it is its own command, never an option of `run`. `accept` is a
+verb that can take more objects later; **noted for later:** `factoryctl accept claude-version
+<build>`, to accept a Claude Code newer than the one factoryctl was tested with, after checking it.
+
+## `factoryctl grant sessions <build> <area> --count <n>`
+
+**Decided (2026-11-22), replacing `run --more-sessions <n>` (question 20):** gives an area `n` more
+sessions beyond `max_sessions`, typically after an exit 4. `--count` is required; it refuses an area
+not in the config and a count that is not a positive number. The grant is kept in the driver's state
+with the session counts, where a session cannot add to it, and is used up as those sessions run. It
+can be given before the area runs out, or after. The log and a notification record it.
 
 ## `factoryctl list`
 
 Lists the configured builds (one per config file), with each one's repository and, **proposed**,
-whether a driver for it is running and whether a stop is pending, and of which kind.
+whether its driver is running (in the background or the foreground), its last exit code, and
+whether a stop is pending, and of which kind.
 
 ## `factoryctl status <build>` (proposed)
 
 One table of the build's areas read from GitHub: built (with its PR and merge), in progress (its
 branch's last commit, how far it is behind the integration branch, its PR and checks), blocked
-(`needs-decision`), not started; and how far the integration branch is behind `main`. What the
-owner otherwise checks by hand each morning.
+(`needs-decision`), not started; and how far the integration branch is behind `main`. Above it, the
+driver: running or not, the running session, any pending stop, any pending `accept config` or
+`grant sessions`, and the last gate result and exit code. What the owner otherwise checks by hand
+each morning.
 
 ## `factoryctl session`
 
@@ -200,10 +287,10 @@ the build's session socket, with the connection as its standard input and output
   question 22), run before each connection's `factoryctl session`: it reads the build user's Claude
   Code and git configuration as root, compares it with the baseline in `/var/lib/factoryctl/<build>/`,
   and refuses (exits non-zero, so the session does not start) on a change, naming the paths; with the
-  driver's `--accept-config-changes` request it records the new baseline instead
+  driver's request from `factoryctl accept config` it records the new baseline instead
   ([06](06-safety.md#6-the-tamper-check-before-every-session)).
 - When the connection closes or the session ends, the service instance ends, and systemd stops every
-  process in it (the docs *confirm* the mechanism; *to test* on the server). If the driver dies mid-session, the socket closes and the session
+  process in it (*confirmed*, and tested in an Ubuntu 26.04 container). If the driver dies mid-session, the socket closes and the session
   ends with it; `run` resumes from what was pushed.
 - The guard refuses `factoryctl session` and any connection to the socket inside a session, like
   `run` and `stop`; the socket's group refuses the build user anyway.
@@ -222,9 +309,12 @@ applies every build's protected paths when it cannot tell
 [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook). Must be fast and must never fail
 open: every error, and a panic, exits 2.
 
-## `factoryctl init <build>`
+## `factoryctl init ask|file <build> [<file>]`
 
 **Decided:** a guided wizard that writes the config, so a build doesn't start from a blank file.
+**Decided (2026-11-22):** two modes, in the sentence form: `init ask <build>` asks the questions
+below; `init file <build> <file>` writes the config from a file instead (for scripting), with the
+same validation and the same files written.
 
 **Proposed behaviour:**
 - Run with `sudo`: it writes `/etc/factoryctl/builds/<build>.toml`, the guard's hook into
@@ -246,7 +336,6 @@ open: every error, and a panic, exits 2.
   ([05](05-configuration.md)).
 - Shows the finished file and asks before writing. Never overwrites without asking.
 - Ends by running `factoryctl doctor <build>` as the driver user.
-- `--from <file>` writes a config from a file instead of asking (for scripting).
 
 ## `factoryctl doctor <build>`
 
