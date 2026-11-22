@@ -161,17 +161,39 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
-/// Classify an absolute path against the builds' Claude config and roots.
-fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Location {
+/// Which form of the roots `classify` compares against.
+#[derive(Clone, Copy)]
+enum Roots {
+    /// Each root resolved (its symbolic links followed).
+    Resolved,
+    /// Each root as configured, no file system access.
+    Written,
+}
+
+/// Classify an absolute path against the builds' Claude config (always matched
+/// both as written and resolved) and their roots, in the form `roots`.
+fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup, roots: Roots) -> Location {
     let root = Path::new("/");
     for b in builds {
         if let Some(home) = homes.home(&b.build_user) {
-            let home = match resolve(&home, root) {
+            let dir = home.join(".claude");
+            let file = home.join(".claude.json");
+            let (rdir, rfile) = match (resolve(&dir, root), resolve(&file, root)) {
+                (Ok(d), Ok(f)) => (d, f),
+                (Err(e), _) | (_, Err(e)) => return Location::Unchecked(e),
+            };
+            let rhome = match resolve(&home, root) {
                 Ok(h) => h,
                 Err(e) => return Location::Unchecked(e),
             };
-            if abs.starts_with(home.join(".claude")) || abs == home.join(".claude.json") {
-                return Location::ClaudeConfig;
+            for (d, f) in [
+                (dir, file),
+                (rdir, rfile),
+                (rhome.join(".claude"), rhome.join(".claude.json")),
+            ] {
+                if abs.starts_with(&d) || abs == f {
+                    return Location::ClaudeConfig;
+                }
             }
         }
     }
@@ -179,9 +201,12 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Loca
     for b in builds {
         let mut resolved = Vec::new();
         for r in repo_roots(b) {
-            match resolve(&r, root) {
-                Ok(r) => resolved.push(r),
-                Err(e) => return Location::Unchecked(e),
+            match roots {
+                Roots::Written => resolved.push(clean(&r)),
+                Roots::Resolved => match resolve(&r, root) {
+                    Ok(r) => resolved.push(r),
+                    Err(e) => return Location::Unchecked(e),
+                },
             }
         }
         for (i, a) in resolved.iter().enumerate() {
@@ -238,8 +263,10 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Loca
 
 /// Every reading of `path`: two candidate absolute paths, as written
 /// (`cwd.join(path)`) and lexically cleaned (`clean(cwd.join(path))`), each read
-/// parent-resolved (last component as written) and fully resolved. Every reading
-/// is classified only after its prefix is resolved, in the same space as the roots.
+/// parent-resolved (last component as written) and fully resolved, classified
+/// against the resolved roots; and the cleaned path read with no file system
+/// access at all, classified against the roots both as configured and resolved,
+/// so a refusal never depends only on the current symbolic links.
 fn readings(
     path: &Path,
     cwd: &Path,
@@ -247,7 +274,7 @@ fn readings(
     homes: &dyn HomeLookup,
 ) -> Vec<Location> {
     let one = |r: Result<PathBuf, String>| match r {
-        Ok(abs) => classify(&abs, builds, homes),
+        Ok(abs) => classify(&abs, builds, homes, Roots::Resolved),
         Err(e) => Location::Unchecked(e),
     };
     let mut out = vec![one(resolve_with(path, cwd, true)), one(resolve(path, cwd))];
@@ -255,6 +282,8 @@ fn readings(
         let cleaned = clean(&cwd.join(path));
         out.push(one(resolve_with(&cleaned, cwd, true)));
         out.push(one(resolve(&cleaned, cwd)));
+        out.push(classify(&cleaned, builds, homes, Roots::Written));
+        out.push(classify(&cleaned, builds, homes, Roots::Resolved));
     }
     dedupe(out)
 }
@@ -271,7 +300,8 @@ fn dedupe(v: Vec<Location>) -> Vec<Location> {
 
 /// Where the path a tool names is, as the guard matches it: the path as written
 /// and lexically cleaned, each parent-resolved (last component as written) and
-/// fully resolved (up to four locations, deduplicated, never empty). The guard
+/// fully resolved, plus the cleaned path unresolved against the roots as
+/// configured and resolved (up to six locations, deduplicated, never empty). The guard
 /// refuses if any of them is protected or `Unchecked`.
 pub fn locate(
     path: &str,

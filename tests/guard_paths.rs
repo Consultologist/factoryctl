@@ -400,3 +400,35 @@ fn dotdot_after_symlink_through_a_symlinked_prefix() {
     let locs = t.loc(&p, Path::new("/"));
     assert!(has_repo(&locs, &w, ".github/ci.yml"), "{locs:?}");
 }
+
+#[test]
+fn symlinked_claude_dir_is_still_claude_config() {
+    let t = Tree::new();
+    let home = t.root.join("home/builder");
+    let real = t.root.join("dotfiles/claude");
+    fs::create_dir_all(&real).unwrap();
+    fs::remove_dir_all(home.join(".claude")).unwrap();
+    symlink(&real, home.join(".claude")).unwrap();
+    for p in [
+        "~/.claude/settings.json".to_string(),
+        format!("{}/.claude/settings.json", home.display()),
+        format!("{}/settings.json", real.display()),
+    ] {
+        let locs = t.loc(&p, &t.wt());
+        assert!(locs.contains(&Location::ClaudeConfig), "{p}: {locs:?}");
+    }
+}
+
+#[test]
+fn protected_dir_symlinked_out_of_its_root() {
+    let t = Tree::new();
+    let out = t.root.join("x");
+    fs::create_dir_all(&out).unwrap();
+    symlink(&out, t.wt().join(".claude")).unwrap();
+    let p = format!("{}/.claude/settings.json", t.wt().display());
+    let locs = t.loc(&p, &t.wt());
+    assert!(
+        has_repo(&locs, &t.wt(), ".claude/settings.json"),
+        "{locs:?}"
+    );
+}
