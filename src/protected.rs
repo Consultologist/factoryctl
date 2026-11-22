@@ -99,17 +99,21 @@ pub struct Protected {
 }
 
 impl Protected {
-    /// Patterns that fail to parse are skipped here: the config validation has
-    /// already refused them, so a loaded `BuildConfig` has none.
-    pub fn for_build(cfg: &BuildConfig) -> Protected {
-        let patterns = FIXED
-            .iter()
-            .copied()
-            .chain(std::iter::once(cfg.runbook.as_str()))
-            .chain(cfg.protected_extra.iter().map(String::as_str))
-            .filter_map(|t| Pattern::parse(t).ok())
-            .collect();
-        Protected { patterns }
+    /// Errors, naming the pattern, if the runbook or an `extra` entry does not
+    /// parse: a pattern is never dropped.
+    pub fn for_build(cfg: &BuildConfig) -> Result<Protected, String> {
+        let mut patterns = Vec::new();
+        for t in FIXED {
+            patterns.push(Pattern::parse(t)?);
+        }
+        patterns.push(
+            Pattern::parse(&cfg.runbook)
+                .map_err(|e| format!("build.runbook \"{}\": {e}", cfg.runbook))?,
+        );
+        for t in &cfg.protected_extra {
+            patterns.push(Pattern::parse(t).map_err(|e| format!("protected.extra \"{t}\": {e}"))?);
+        }
+        Ok(Protected { patterns })
     }
 
     /// The first pattern `repo_path` falls under, if any.

@@ -27,7 +27,7 @@ const RUNBOOK: &str = "docs/customizable-workflow/package-format-v31/BUILD-RUNBO
 
 #[test]
 fn matches() {
-    let p = Protected::for_build(&m39().unwrap());
+    let p = Protected::for_build(&m39().unwrap()).expect("fixture patterns parse");
     let cases: &[(&str, Option<&str>)] = &[
         (".github/workflows/ci.yml", Some(".github/")),
         (".github", Some(".github/")),
@@ -57,7 +57,7 @@ fn matches() {
 fn extra_patterns_are_added() {
     let mut cfg = m39().unwrap();
     cfg.protected_extra = vec!["scripts/".into(), "**/secrets.env".into()];
-    let p = Protected::for_build(&cfg);
+    let p = Protected::for_build(&cfg).expect("patterns parse");
     assert!(p.matches("scripts/m39-build/run-areas.sh").is_some());
     assert!(p.matches("a/secrets.env").is_some());
 }
@@ -80,4 +80,12 @@ fn parse_refuses() {
     ] {
         assert!(Pattern::parse(bad).is_err(), "{bad:?} should be refused");
     }
+}
+
+#[test]
+fn for_build_refuses_an_unparseable_pattern() {
+    let mut cfg = m39().unwrap();
+    cfg.protected_extra = vec!["src/*.rs".into()];
+    let err = Protected::for_build(&cfg).unwrap_err();
+    assert!(err.contains("src/*.rs"), "{err}");
 }
