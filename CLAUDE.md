@@ -14,8 +14,9 @@ them. It replaces bash tooling that ran the first such build (Milestone 39 of Co
 is marked **Decided** (agreed with the owner), **Proposed** (a recommendation) or **Open**. Nothing
 should be built before the owner approves the design; the next steps are:
 1. ~~the owner reviews `docs/`~~ (done 2026-11-21);
-2. verify the "to verify" points against the official docs, and settle the remaining open questions
-   (`docs/10-open-questions.md`; 17 to 20 are decided);
+2. ~~check the "to verify" points against the official docs~~ (done 2026-11-21; questions 21 and 22
+   decided from it); run the *to test* checks the docs left open (`docs/10-open-questions.md`, "Still
+   to test"), and settle the remaining open questions;
 3. a written plan (the `superpowers:writing-plans` skill), approved by the owner;
 4. build, test, release.
 
@@ -27,7 +28,7 @@ should be built before the owner approves the design; the next steps are:
 | `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl` |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
-| `reference/*.md` | facts gathered while building and running M39: Claude Code, GitHub, the run's lessons |
+| `reference/*.md` | facts gathered while building and running M39, and checked against the official docs: Claude Code, GitHub, systemd, the run's lessons |
 | `README.md` | the owner's one-line description |
 
 Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `docs/03-build-model.md` →
