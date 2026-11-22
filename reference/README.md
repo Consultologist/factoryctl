@@ -58,3 +58,4 @@ second, complete attempt: the same generalisation, as one tested, installable to
 - [`claude-code-notes.md`](claude-code-notes.md): facts about Claude Code that `factoryctl` depends on.
 - [`github-notes.md`](github-notes.md): GitHub API facts and traps.
 - [`m39-run-lessons.md`](m39-run-lessons.md): what running M39 taught, with dates and numbers.
+- [`systemd-notes.md`](systemd-notes.md): systemd and ACL facts the session service depends on.

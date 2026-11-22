@@ -67,3 +67,37 @@ cd <checkout> && claude -p "<prompt>" --dangerously-skip-permissions \
 A session reads the area issue's comments **only when it starts** (the runbook's step 1). Rulings
 posted while a session runs reach the **next** session. On M39 this made two rulings miss area 05
 and four miss area 07's plan ([m39-run-lessons](m39-run-lessons.md#rulings-and-timing)).
+
+## Checked against the docs, 2026-11-21
+
+Against code.claude.com/docs as published on 2026-11-21; the installed version was Claude Code
+2.1.330. The docs track the current release, so re-check when the version changes. "Not documented"
+means the docs did not say; those are to test.
+
+| Fact | Result | Source |
+|---|---|---|
+| Managed settings on Linux: `/etc/claude-code/managed-settings.json` (and `managed-settings.d/*.json`) | confirmed | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
+| Precedence: managed, then command line (`--settings`), then local, project, user; nothing overrides a managed key | confirmed | [settings](https://code.claude.com/docs/en/settings) |
+| A managed file that is not valid JSON stops Claude Code; an unreadable one is skipped | confirmed | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
+| `--setting-sources` takes `user`, `project`, `local` only; managed settings still load | implied, not stated: to test | [cli-reference](https://code.claude.com/docs/en/cli-reference) |
+| `disableAllHooks` below managed level cannot disable managed hooks | confirmed | [hooks](https://code.claude.com/docs/en/hooks) |
+| `allowManagedHooksOnly`: only managed, SDK and force-enabled plugins' hooks run; user, project, other plugins' and agent-frontmatter hooks are blocked | confirmed | [settings-reference](https://code.claude.com/docs/en/settings-reference) |
+| Exit 2 is the only blocking exit; any other exit, a hook that does not start, or invalid JSON output lets the call proceed | confirmed | [hooks](https://code.claude.com/docs/en/hooks) |
+| A timed-out command hook does not block `PreToolUse`; the default timeout is 600 s, set with `timeout` | confirmed | [hooks](https://code.claude.com/docs/en/hooks) |
+| `onFailure: "block"` makes a hook's failure block | mentioned, not read: to test | [hooks](https://code.claude.com/docs/en/hooks) |
+| JSON deny: `hookSpecificOutput` with `hookEventName: "PreToolUse"`, `permissionDecision: "deny"`, `permissionDecisionReason`; deny beats allow | confirmed | [hooks](https://code.claude.com/docs/en/hooks) |
+| A hook's deny holds under `--dangerously-skip-permissions` | not stated (hooks run "whether or not it needs permission"): to test | [hooks](https://code.claude.com/docs/en/hooks), [permission-modes](https://code.claude.com/docs/en/permission-modes) |
+| `permissions.deny` rules block in every mode, `bypassPermissions` included | confirmed | [permission-modes](https://code.claude.com/docs/en/permission-modes) |
+| Hooks fire for tool calls inside subagents | confirmed | [hooks](https://code.claude.com/docs/en/hooks) |
+| Matcher `*`, `""` or none matches every tool, MCP tools (`mcp__<server>__<tool>`) included | confirmed | [hooks](https://code.claude.com/docs/en/hooks) |
+| `DISABLE_AUTOUPDATER=1` stops background updates (an environment variable, settable in a settings file's `env`); `DISABLE_UPDATES=1` blocks manual updates too; either stops plugin auto-update | confirmed | [setup](https://code.claude.com/docs/en/setup), [env-vars](https://code.claude.com/docs/en/env-vars), [plugins/loading](https://code.claude.com/docs/en/plugins/loading) |
+| Managed `requiredMinimumVersion` / `requiredMaximumVersion` make Claude Code refuse to start outside a range; package-manager installs do not update themselves | confirmed | [setup](https://code.claude.com/docs/en/setup) |
+| A session loads `~/.claude.json`, `~/.claude/CLAUDE.md`, `settings.json`, `rules/`, `skills/`, `commands/`, `agents/`, `output-styles/`, `workflows/`, `plugins/`, and auto memory (`projects/<project>/memory/MEMORY.md`) | confirmed | [claude-directory](https://code.claude.com/docs/en/claude-directory) |
+| `claude -p` without `--bare` connects a project's `.mcp.json` servers, even in an untrusted folder | confirmed; whether `--setting-sources user` stops it: to test | [headless](https://code.claude.com/docs/en/headless) |
+| `syncClaudeAiPlugins: false` stops plugins synced from claude.ai | confirmed | [plugins/install](https://code.claude.com/docs/en/plugins/install) |
+| `claude -p`'s exit code on a usage limit | not documented: read the stream-json `result` and `system/api_retry` events instead | [headless](https://code.claude.com/docs/en/headless) |
+| The key that turns auto memory off | not looked up: to verify | |
+
+Two of the notes above need correcting in the light of this: the hook's exit codes are as stated,
+but a **timeout** also lets the call through; and the auto memory of the build user is a channel
+from one session to the next, so factoryctl turns it off.

@@ -56,3 +56,27 @@ runs (on M39: `test`); an empty list must never pass.
 A session cannot merge `main` into its own area branch when that brings protected paths (`.github/`)
 along: the gate refuses a PR touching them. So the owner merges `main` into the integration branch
 with a PR of their own (M39: #1517, #1528).
+
+## Checked against the docs, 2026-11-21
+
+Against docs.github.com on 2026-11-21. Fine-grained permissions are from
+[Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
+("PERMS").
+
+| Fact | Result | Source |
+|---|---|---|
+| Merging a PR (`PUT …/pulls/{n}/merge`) needs Contents: write; Pull requests: write alone cannot merge | confirmed | PERMS |
+| `sha=` on the merge: 409 if the head no longer matches | confirmed | [pulls](https://docs.github.com/en/rest/pulls/pulls) |
+| `GET …/rules/branches/{branch}`, `GET …/rulesets` need Metadata: read only (not Administration); inactive rulesets are not returned | confirmed | PERMS, [rules](https://docs.github.com/en/rest/repos/rules) |
+| Rule types include `creation`, `update`, `deletion`, `pull_request`, `required_status_checks`, `non_fast_forward`; ruleset targets `branch`, `tag`, `push` | confirmed | [rules](https://docs.github.com/en/rest/repos/rules) |
+| Branch and tag rulesets on the Free plan for public repositories | not stated in the pages read (M39 used branch rulesets on a public repository): tag rulesets to test | [about rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) |
+| PR files: at most 3000; `changed_files` is in the single-PR response, not the list | confirmed | [pulls](https://docs.github.com/en/rest/pulls/pulls) |
+| Trees with `recursive`: at most 100,000 entries / 7 MB, `truncated` when over; Contents: read | confirmed | [trees](https://docs.github.com/en/rest/git/trees) |
+| `GET …/hash-algorithm` reports `sha1` or `sha256`; Metadata: read | confirmed (SHA-256 support itself not documented) | [repos](https://docs.github.com/en/rest/repos/repos) |
+| Which commit's workflow file a push or same-repository PR runs, and that those runs get secrets | not documented in the pages read: to test | [events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) |
+| A deploy key with write access can push changes under `.github/workflows/` | not documented ("can perform the same actions as an organization member with admin access"): to test | [deploy keys](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys) |
+| Environment secrets reach only jobs that name the environment; deployment branch rules available for all public repositories | confirmed | [deployments and environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) |
+| Listing repository secrets needs Secrets: read; listing environments needs Actions: read; an environment's secrets, Environments: read | confirmed | PERMS |
+| Interaction limits: reading needs Administration: read; values `existing_users`, `contributors_only`, `collaborators_only`; expiry `one_day` … `six_months`, then they expire | confirmed | [interactions](https://docs.github.com/en/rest/interactions/repos), PERMS |
+| A token cannot report its own permissions; `X-Accepted-GitHub-Permissions` gives an endpoint's needs only | confirmed (no such endpoint) | [troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api) |
+| Fine-grained tokens can be limited to selected repositories; organisations require owner approval by default | confirmed | [personal access tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens), [token policy](https://docs.github.com/en/organizations/managing-programmatic-access-to-your-organization/setting-a-personal-access-token-policy-for-your-organization) |
