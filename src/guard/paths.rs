@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-/// The most symbolic links followed in one path; past it the rest is read lexically.
+/// The most symbolic links followed in one path; past it the path is `Unchecked`.
 const MAX_LINKS: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,19 +236,26 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Loca
     }
 }
 
-/// The purely lexical, the parent-resolved (last component as written) and the
-/// fully resolved location of `path`.
-fn both(path: &Path, cwd: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Vec<Location> {
+/// Every reading of `path`: two candidate absolute paths, as written
+/// (`cwd.join(path)`) and lexically cleaned (`clean(cwd.join(path))`), each read
+/// parent-resolved (last component as written) and fully resolved. Every reading
+/// is classified only after its prefix is resolved, in the same space as the roots.
+fn readings(
+    path: &Path,
+    cwd: &Path,
+    builds: &[&BuildConfig],
+    homes: &dyn HomeLookup,
+) -> Vec<Location> {
     let one = |r: Result<PathBuf, String>| match r {
         Ok(abs) => classify(&abs, builds, homes),
         Err(e) => Location::Unchecked(e),
     };
-    let mut out = Vec::new();
+    let mut out = vec![one(resolve_with(path, cwd, true)), one(resolve(path, cwd))];
     if cwd.is_absolute() {
-        out.push(classify(&clean(&cwd.join(path)), builds, homes));
+        let cleaned = clean(&cwd.join(path));
+        out.push(one(resolve_with(&cleaned, cwd, true)));
+        out.push(one(resolve(&cleaned, cwd)));
     }
-    out.push(one(resolve_with(path, cwd, true)));
-    out.push(one(resolve(path, cwd)));
     dedupe(out)
 }
 
@@ -262,8 +269,9 @@ fn dedupe(v: Vec<Location>) -> Vec<Location> {
     out
 }
 
-/// Where the path a tool names is, as the guard matches it: the purely lexical,
-/// the parent-resolved (last component as written) and the fully resolved location (deduplicated, never empty). The guard
+/// Where the path a tool names is, as the guard matches it: the path as written
+/// and lexically cleaned, each parent-resolved (last component as written) and
+/// fully resolved (up to four locations, deduplicated, never empty). The guard
 /// refuses if any of them is protected or `Unchecked`.
 pub fn locate(
     path: &str,
@@ -278,7 +286,7 @@ pub fn locate(
         ))];
     }
     if path != "~" && !path.starts_with("~/") {
-        return both(Path::new(path), cwd, &all, homes);
+        return readings(Path::new(path), cwd, &all, homes);
     }
     let rest = path
         .strip_prefix("~")
@@ -289,7 +297,7 @@ pub fn locate(
         let Some(home) = homes.home(&b.build_user) else {
             continue;
         };
-        let locs = both(&home.join(rest), cwd, &all, homes);
+        let locs = readings(&home.join(rest), cwd, &all, homes);
         if locs.iter().any(|l| !matches!(l, Location::Elsewhere(_))) {
             return locs;
         }

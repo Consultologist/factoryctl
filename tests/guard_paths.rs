@@ -384,3 +384,19 @@ fn dotdot_after_symlink_keeps_the_lexical_reading() {
     assert!(has_repo(&locs, &w, ".github/ci.yml"), "{locs:?}");
     assert!(locs.iter().any(|l| matches!(l, Location::Elsewhere(_))));
 }
+
+#[test]
+fn dotdot_after_symlink_through_a_symlinked_prefix() {
+    let t = Tree::new();
+    let alias = t.root.join("alias");
+    symlink(&t.root, &alias).unwrap();
+    let w = t.build.worktrees.join("w");
+    let outside = t.root.join("outside/d");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&w).unwrap();
+    symlink(&outside, w.join("link")).unwrap();
+    let via = alias.join(w.strip_prefix(&t.root).unwrap());
+    let p = format!("{}/link/../.github/ci.yml", via.display());
+    let locs = t.loc(&p, Path::new("/"));
+    assert!(has_repo(&locs, &w, ".github/ci.yml"), "{locs:?}");
+}
