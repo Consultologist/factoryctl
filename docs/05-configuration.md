@@ -11,11 +11,13 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | File | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config |
-| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); *to verify:* the path) |
+| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); the path is *confirmed*). Readable by the build user, and valid JSON |
 | `<state>/<build>/logs/` | driver user | session logs, merge errors |
 | `<state>/<build>/stop` | driver user | the stop file |
-| `<state>/<build>/sessions.toml` | driver user | sessions used per area, across runs (B2); the fingerprints of the build user's Claude Code and git configuration, taken by the driver ([06](06-safety.md#6-the-tamper-check-before-every-session)) |
+| `<state>/<build>/sessions.toml` | driver user | sessions used per area, across runs (B2) |
 | `<state>/<build>/lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5) |
+| `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init` from the templates in `/usr/share/factoryctl/` ([07](07-build-server.md#the-session-service)) |
+| `/var/lib/factoryctl/<build>/` | root, `0700` | the baseline fingerprint of the build user's configuration, kept by the session service's root step ([06](06-safety.md#6-the-tamper-check-before-every-session)) |
 
 `<state>` is `[paths] state`, in the driver user's home.
 
@@ -89,8 +91,9 @@ present; for a list, an empty list is a valid answer.
 | `extra` | path patterns protected in addition to the fixed set | required | `[]` |
 
 **The fixed set** (always protected; the config can add to it, never remove from it): `.github/`,
-`.claude/` at any depth, `AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md` at any depth, and the build's
-runbook. These are the CI, the agent's settings and the agent's instructions; a build that needs to
+`.claude/` at any depth, `AGENTS.md`, `CLAUDE.md` and `CLAUDE.local.md` at any depth, `.mcp.json` at
+any depth (a project's MCP servers, which `claude -p` connects; new from the 2026-11-21 checks), and
+the build's runbook. These are the CI, the agent's settings and the agent's instructions; a build that needs to
 change one is done by the owner, not a session. M39 also protected `scripts/m39-build/`, the driver;
 factoryctl's own code is outside the repository, so it no longer needs to be listed.
 
