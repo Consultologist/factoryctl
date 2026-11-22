@@ -92,7 +92,11 @@ the M39 test samples pass.
 - `.mcp.json` is a protected path; auto memory is off; plugins and Claude Code do not update
   themselves mid-build.
 - The build user's configuration is fingerprinted by a root step before each session; a change
-  needs `run --accept-config-changes`.
+  needs `factoryctl accept config`.
+- `run` has two modes, `run background` (a systemd service of the driver user; the terminal is free)
+  and `run foreground` (M39's behaviour); `log show|follow` shows the driver's events, which M39
+  printed only in the driver's terminal. Every command reads as a sentence: modes are words, value
+  options are long flags.
 - `max_sessions` counts per area across runs (M39: per run).
 - Notifications are a required choice (M39: off unless `NTFY_TOPIC` was set).
 - Settings have defaults only where they follow from the build name.

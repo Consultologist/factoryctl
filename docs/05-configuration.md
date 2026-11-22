@@ -118,7 +118,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | `claude_args` | extra arguments for `claude -p` (for example a model) | required | `[]` |
 
 `max_sessions` is counted in the driver's state. To give an area more sessions after exit 4, the
-owner runs `run` with `--more-sessions <n>` (**Decided**, question 20), so the extra sessions are a deliberate
+owner runs `factoryctl grant sessions <build> <area> --count <n>` (**Decided**, question 20, in the sentence form of 2026-11-22), so the extra sessions are a deliberate
 choice that the log records.
 
 ### `[content_repositories]`
