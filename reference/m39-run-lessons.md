@@ -74,3 +74,24 @@ merged `main` into `m39-build` with a PR (#1517, #1528), since a session cannot 
 
 None were set up for the M39 run (by choice); stops and blocks were seen by checking the driver's pane
 every few hours. The design makes ntfy part of `init` and `doctor`.
+
+## The guard, as sessions met it
+
+Recorded by the area sessions as "traps" (PRs #1529, #1531). Both are the guard working as designed;
+what they show is how a session experiences a refusal, which `factoryctl guard` should make clear in
+its stderr message.
+
+- **A shell redirect together with a protected path is refused.** A `Bash` command holding `>` and a
+  protected path anywhere in its text (for example writing test output to a file whose name mentions
+  `.github/`) is refused, even when the write goes elsewhere. The guard matches the command text, not
+  the target. Sessions learned to write output to neutral paths.
+- **Paths under the build user's own `~/.claude/` are refused**, because `.claude/` is protected
+  anywhere. A session that tries to read or write its own Claude Code files there (settings, plans,
+  memory) is stopped. Intended, but the refusal should say why, so the session does not retry.
+- **A force-push is refused** (as is any push to the base branch). The real lesson: when a plan wants a
+  rewritten history (for example a commit trailer added after the fact), the plan must name the exact
+  trailer up front, because the fix-up cannot be pushed.
+
+Also learned: a change to a protected path on `main` (for example a new trap in `AGENTS.md`) stops the
+build at its next session, because the tamper check compares the checkout's protected paths with
+`origin/main`. Changes to them wait until the build is done, or go through a planned stop.
