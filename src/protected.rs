@@ -96,6 +96,8 @@ impl Pattern {
 #[derive(Debug, Clone)]
 pub struct Protected {
     pub patterns: Vec<Pattern>,
+    /// Returned for a path that cannot be normalised safely (fail closed).
+    unchecked: Pattern,
 }
 
 impl Protected {
@@ -113,11 +115,33 @@ impl Protected {
         for t in &cfg.protected_extra {
             patterns.push(Pattern::parse(t).map_err(|e| format!("protected.extra \"{t}\": {e}"))?);
         }
-        Ok(Protected { patterns })
+        Ok(Protected {
+            patterns,
+            unchecked: Pattern {
+                text: "<a path that cannot be checked>".to_string(),
+                dir: false,
+                anywhere: false,
+                body: String::new(),
+            },
+        })
     }
 
-    /// The first pattern `repo_path` falls under, if any.
+    /// The first pattern `repo_path` falls under, if any. The path is normalised
+    /// first (leading `./`, repeated `/`, `.` segments and a trailing `/` are
+    /// dropped). A path that cannot be normalised safely (empty, absolute, or
+    /// with a `..` segment) counts as protected: the "cannot be checked" pattern.
     pub fn matches(&self, repo_path: &str) -> Option<&Pattern> {
-        self.patterns.iter().find(|p| p.matches(repo_path))
+        if repo_path.starts_with('/') || repo_path.split('/').any(|s| s == "..") {
+            return Some(&self.unchecked);
+        }
+        let normal = repo_path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        if normal.is_empty() {
+            return Some(&self.unchecked);
+        }
+        self.patterns.iter().find(|p| p.matches(&normal))
     }
 }

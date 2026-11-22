@@ -89,3 +89,25 @@ fn for_build_refuses_an_unparseable_pattern() {
     let err = Protected::for_build(&cfg).unwrap_err();
     assert!(err.contains("src/*.rs"), "{err}");
 }
+
+#[test]
+fn matches_normalises_or_refuses() {
+    let p = Protected::for_build(&m39().unwrap()).expect("fixture patterns parse");
+    let cannot = "<a path that cannot be checked>";
+    let cases: &[(&str, Option<&str>)] = &[
+        ("./CLAUDE.md", Some("**/CLAUDE.md")),
+        ("a//CLAUDE.md", Some("**/CLAUDE.md")),
+        ("docs/./CLAUDE.md", Some("**/CLAUDE.md")),
+        (".github//workflows/ci.yml", Some(".github/")),
+        (".claude/", Some("**/.claude/")),
+        ("./src/main.rs", None),
+        ("", Some(cannot)),
+        ("/etc/passwd", Some(cannot)),
+        ("a/../CLAUDE.md", Some(cannot)),
+        ("../x", Some(cannot)),
+    ];
+    for (path, want) in cases {
+        let got = p.matches(path).map(|x| x.text.as_str());
+        assert_eq!(got, *want, "{path:?}");
+    }
+}
