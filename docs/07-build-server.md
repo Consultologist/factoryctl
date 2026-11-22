@@ -79,8 +79,10 @@ process runs ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
 
 **Decided (question 17):** the driver starts each session through a socket-activated system service,
 which runs `factoryctl session` as `<builder>`. The systemd 257 docs confirm the mechanisms
-(`reference/systemd-notes.md`); each behaviour in the table below is still *to test* on the server
-before it is built on, and has a test ([06](06-safety.md#tests)).
+(`reference/systemd-notes.md`), and the units below were **tested** on 2026-11-21 in an Ubuntu 26.04
+container running systemd 259 (the version Ubuntu 26.04 ships), with a stand-in for `factoryctl
+session` (results in the table below). Each behaviour also has a test in factoryctl's own suite
+([06](06-safety.md#tests)).
 
 **One socket and one service per build.** The root fingerprint step must know which build it
 checks, and it runs before `factoryctl session` has read the request, so the build comes from the
@@ -140,19 +142,25 @@ while the other lines still run as `User=`: *confirmed*): `factoryctl session --
 reads the build user's configuration as root, compares it with the baseline in
 `/var/lib/factoryctl/<build>/`, writes the result to the socket for the driver, and exits non-zero on
 a change, so the session does not start ([06](06-safety.md#6-the-tamper-check-before-every-session)).
-To accept a change, the owner runs `factoryctl run <build> --accept-config-changes`: the driver
+To accept a change, the owner runs `factoryctl accept config <build>`: the driver
 leaves a request in its own state (which a session cannot write), and the root step records the new
 baseline and prints what changed. It reads no network and runs nothing it reads.
 
-| What it should give | To test |
+| What it should give | Tested (2026-11-21, Ubuntu 26.04, systemd 259) |
 |---|---|
-| only `factoryctl-drivers` can connect, so a session (as `<builder>`) cannot start a session | the socket's mode and group; a connection as `<builder>` is refused |
-| the session starts from the service's environment, never the driver's (no token leaks) | the environment a session sees: `HOME`, `USER`, `LOGNAME` and `SHELL` for `<builder>` (*confirmed* by the docs), `PATH` as set (the default is a fixed system `PATH`, *confirmed*), and nothing of the driver's |
-| every process a session leaves (`nohup`, `setsid`, a background server) is stopped when it ends | a session that leaves one: gone when the main process exits (`KillMode=control-group`, the documented default) |
-| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` fails for `<builder>`, and no `user@<uid>.service` starts (the docs name only a login and lingering as starting one) |
-| the sandbox does not break the build | a real session under `ProtectSystem=strict`, `ReadWritePaths=` and `PrivateTmp`: .NET, Playwright, Claude Code and git write only under `<builder>`'s home (add paths where they do not) |
-| the root step works and stays narrow | it runs as root while the session runs as `<builder>`; a change in each fingerprinted place stops the session; `--accept-config-changes` records a new baseline |
-| a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `build_user`, and the socket is enabled only after `init` |
+| only `factoryctl-drivers` can connect, so a session (as `<builder>`) cannot start a session | the socket is `srw-rw---- root factoryctl-drivers`; a connection as `<builder>`: `Permission denied`; as `<driver>`: accepted |
+| the session starts from the service's environment, never the driver's (no token leaks) | the driver connected with a `DRIVER_TOKEN` in its own environment; the session saw none, and saw `HOME=/home/<builder>`, `USER`, `LOGNAME`, `SHELL` and the `PATH` the unit sets |
+| every process a session leaves (`nohup`, `setsid`, a double fork) is stopped when it ends | the session started three such processes; none was left when it ended, nor its service instance |
+| a session cannot leave its control group | writing its process id to the root cgroup's or `user.slice`'s `cgroup.procs`: `Permission denied` |
+| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` failed, and `user@<uid>.service` stayed inactive |
+| the sandbox holds, and leaves the home writable | `/etc` and `/usr/local` not writable, `/home/<builder>` writable, `/var/lib/factoryctl/` not writable, a private `/tmp`. *Still to try with a real build*: .NET, Playwright, Claude Code and git under it (add `ReadWritePaths=` where they write) |
+| the root step runs as root, outside the sandbox, and only it | the `ExecStartPre=+` step ran as `root` (uid 0), read a `0600` file of `<builder>`'s, wrote the baseline under `/var/lib/factoryctl/`, and saw the real `/tmp`; the session itself ran as `<builder>` |
+| a refusing root step stops the session | the root step exited 3: its message reached the driver, the connection closed, and the session never started ("Control process exited, status=3") |
+| a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `build_user`, and the socket is enabled only after `init` (in factoryctl's own tests) |
+
+The container was privileged, with its own cgroup namespace; the server's own systemd and AppArmor
+may differ in detail, so `doctor`'s "session service" check makes a test request on the server
+itself.
 
 ## SSH
 
@@ -225,8 +233,9 @@ terminals (Warp) define their own `ssh` shell function; use `command ssh` in ali
 ## A terminal that survives disconnects
 
 **With factoryctl, the multiplexer moves to `<driver>`,** since the driver runs there and
-`<builder>` no longer lingers. Once the driver runs as a systemd user service of `<driver>` (open
-question 12), the terminal is only for `watch`, `stop` and `status`.
+`<builder>` no longer lingers. The driver runs as a systemd user service of `<driver>` when started with `factoryctl run
+background` (**Decided**, question 12), so the terminal is only for following and steering it:
+`log follow`, `watch text`, `status`, `stop`. `run foreground` keeps M39's way, for debugging.
 
 The M39 build ran in **herdr**, whose server (`herdr-core serve`) ran as `<builder>` under
 lingering, started at boot by a user service; with factoryctl the same setup runs as `<driver>`. Laptop clients attach through the jump above; a
@@ -282,7 +291,7 @@ expiry date**: an expired key stops every commit, and so the build.
   pin to the version factoryctl was tested with). Claude Code installed from a package manager does
   not update itself (*confirmed*).
 - **Plugins:** the runbook's skills must be installed and enabled (M39: superpowers). An update is
-  a deliberate step between runs, accepted with `factoryctl run <build> --accept-config-changes`
+  a deliberate step between runs, accepted with `factoryctl accept config <build>`
   ([06](06-safety.md#6-the-tamper-check-before-every-session)).
 - **Trust:** open `claude` once in the checkout and accept the trust prompt.
 - **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode).

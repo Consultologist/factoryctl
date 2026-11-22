@@ -65,7 +65,8 @@ running the driver as root would make any bug in it a root bug
   `factoryctl session` in its own service instance; the driver sends the request (a build and an
   area, or a request for the build user's `doctor` checks) and reads the output from the socket
   ([04](04-commands.md#factoryctl-session), [07](07-build-server.md#the-session-service)). What this
-  gives (the systemd 257 docs *confirm* the mechanisms; each is still *to test* on the server):
+  gives (the systemd docs *confirm* the mechanisms, and each was **tested** on 2026-11-21 in an
+  Ubuntu 26.04 container running systemd 259, [07](07-build-server.md#the-session-service)):
   - **no privilege rule:** no sudo, no polkit; the socket's group and mode are the whole permission
     (`SocketMode=` defaults to `0666`, so `0660` is set explicitly);
   - **a clean environment:** the session starts from the service's own environment (`HOME`,
@@ -73,10 +74,11 @@ running the driver as root would make any bug in it a root bug
     reach it;
   - **no leftovers:** when the session's main process exits, the unit stops and systemd kills every
     process left in its control group (`KillMode=control-group`), including any a session left
-    running with `nohup` or `setsid`. *To test:* that no unprivileged process can leave the group;
+    running with `nohup` or `setsid` (tested: three such processes, all gone when the session ended;
+    a session's attempt to move itself to another cgroup was refused);
   - **no escape into a lasting service:** the build user has no lingering and no login, and the docs
-    name only those two as starting a user service manager. *To test:* that `systemd-run --user`
-    then fails for the build user;
+    name only those two as starting a user service manager (tested: `systemd-run --user` failed, and
+    no user service manager was running);
   - **a sandbox:** `NoNewPrivileges`, a private `/tmp`, and the system read-only
     (`ProtectSystem=strict`, which makes `/home` read-only too), with the build user's home made
     writable again by `ReadWritePaths=` (**Proposed**; each setting checked with a real session, since
@@ -170,7 +172,7 @@ tool calls inside subagents (*confirmed*).
 | pushing to the base branch | `git push` naming the configured base branch (`main`/`master`) |
 | pushing to the integration branch (**new, A6**) | `git push` naming the configured integration branch (it moves only through the gate's merges) |
 | moving branches through the API | `gh api … git/refs` with a non-GET method or any field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) |
-| driving the build (**new, A1**) | `factoryctl run`, `factoryctl stop`, `factoryctl session` (question 17), and opening the session socket |
+| driving the build (**new, A1**) | `factoryctl run`, `stop`, `accept`, `grant` and `session` (question 17), and opening the session socket |
 | cloud CLIs | `[guard] forbid_commands` (M39: `az`) |
 
 The guard pattern-matches shell text, so a determined agent can fool it (an alias, a variable, a
@@ -327,9 +329,9 @@ verify*), which:
 - makes no network call, and runs nothing it reads.
 
 **The baseline changes only on the owner's word (Proposed).** The first run of a build records it.
-After that, a change (a plugin update, a new skill) is accepted only by `factoryctl run <build>
---accept-config-changes`, which the owner runs as the driver user: the root step prints the changed
-paths and records the new baseline. A session cannot run it (the guard refuses `factoryctl run`, and
+After that, a change (a plugin update, a new skill) is accepted only by `factoryctl accept config
+<build>`, which the owner runs as the driver user: the root step prints the changed
+paths and records the new baseline. A session cannot run it (the guard refuses `factoryctl run` and `accept`, and
 the build user cannot open the session socket). Taking a fresh baseline at every run start, as first
 written (question 19), would have accepted a change a session made in the run before; this closes
 that.
@@ -430,7 +432,7 @@ See [07](07-build-server.md).
 - **Failing closed:** a missing config, an unreadable config, an event that is not JSON, an event of
   an unknown shape, and a panic each exit 2.
 - **The root fingerprint step:** a changed, added or removed file in each fingerprinted place → the
-  session refused and the paths named; `--accept-config-changes` → a new baseline.
+  session refused and the paths named; `accept config` → a new baseline.
 - **The tamper check:** a table of checkouts on disk (a changed, missing, extra, ignored or
   symlinked protected file; a nested `CLAUDE.md`; a moved `origin/main` that the check must not
   trust; a truncated tree; an unreadable file) → pass or stop, against a fake GitHub responder.
