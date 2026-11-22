@@ -1,0 +1,211 @@
+mod common;
+
+use common::{TestHomes, fixture_build};
+use factoryctl::config::BuildConfig;
+use factoryctl::guard::paths::{Location, builds_for_cwd, locate, repo_roots};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+struct Tree {
+    _tmp: tempfile::TempDir,
+    root: PathBuf, // canonical tmp
+    build: BuildConfig,
+    homes: TestHomes,
+}
+
+impl Tree {
+    fn new() -> Tree {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let build = fixture_build(&root);
+        fs::create_dir_all(&build.checkout).unwrap();
+        fs::create_dir_all(build.worktrees.join("m39-area-03/src")).unwrap();
+        fs::create_dir_all(root.join("home/builder/.claude")).unwrap();
+        let homes = TestHomes(root.clone());
+        Tree {
+            _tmp: tmp,
+            root,
+            build,
+            homes,
+        }
+    }
+    fn wt(&self) -> PathBuf {
+        self.build.worktrees.join("m39-area-03")
+    }
+    fn loc(&self, path: &str, cwd: &Path) -> Location {
+        locate(path, cwd, std::slice::from_ref(&self.build), &self.homes)
+    }
+}
+
+fn repo(loc: Location) -> (PathBuf, String) {
+    match loc {
+        Location::Repo { root, rel, .. } => (root, rel),
+        other => panic!("not a repo location: {other:?}"),
+    }
+}
+
+#[test]
+fn relative_in_worktree() {
+    let t = Tree::new();
+    assert_eq!(
+        repo(t.loc(".github/x", &t.wt())),
+        (t.wt(), ".github/x".into())
+    );
+}
+
+#[test]
+fn absolute_in_checkout() {
+    let t = Tree::new();
+    let p = format!("{}/docs/CLAUDE.md", t.build.checkout.display());
+    assert_eq!(
+        repo(t.loc(&p, &t.wt())),
+        (t.build.checkout.clone(), "docs/CLAUDE.md".into())
+    );
+}
+
+#[test]
+fn dotdot_escapes() {
+    let t = Tree::new();
+    let cwd = t.wt().join("src");
+    assert_eq!(
+        repo(t.loc("../../../Consultologist-Blazor/.github/a", &cwd)),
+        (t.build.checkout.clone(), ".github/a".into())
+    );
+}
+
+#[test]
+fn symlink_into_protected() {
+    let t = Tree::new();
+    fs::create_dir_all(t.build.checkout.join(".github")).unwrap();
+    fs::create_dir_all(t.wt().join("docs")).unwrap();
+    symlink(t.build.checkout.join(".github"), t.wt().join("docs/x")).unwrap();
+    assert_eq!(
+        repo(t.loc("docs/x/ci.yml", &t.wt())),
+        (t.build.checkout.clone(), ".github/ci.yml".into())
+    );
+}
+
+#[test]
+fn dangling_and_relative_symlinks_are_followed() {
+    let t = Tree::new();
+    symlink("../../Consultologist-Blazor/.github", t.wt().join("link")).unwrap();
+    assert_eq!(
+        repo(t.loc("link/ci.yml", &t.wt())),
+        (t.build.checkout.clone(), ".github/ci.yml".into())
+    );
+}
+
+#[test]
+fn symlink_loop_does_not_panic() {
+    let t = Tree::new();
+    symlink("loop", t.wt().join("loop")).unwrap();
+    let _ = t.loc("loop/x", &t.wt());
+}
+
+#[test]
+fn not_yet_existing_file() {
+    let t = Tree::new();
+    assert_eq!(
+        repo(t.loc("new/dir/CLAUDE.md", &t.wt())),
+        (t.wt(), "new/dir/CLAUDE.md".into())
+    );
+}
+
+#[test]
+fn root_itself_has_empty_rel() {
+    let t = Tree::new();
+    assert_eq!(repo(t.loc(".", &t.wt())), (t.wt(), String::new()));
+}
+
+#[test]
+fn claude_config() {
+    let t = Tree::new();
+    let home = t.root.join("home/builder");
+    for p in [
+        format!("{}/.claude/settings.json", home.display()),
+        format!("{}/.claude.json", home.display()),
+        format!("{}/.claude", home.display()),
+        "~/.claude/CLAUDE.md".to_string(),
+    ] {
+        assert_eq!(t.loc(&p, &t.wt()), Location::ClaudeConfig, "{p}");
+    }
+    assert!(matches!(
+        t.loc(&format!("{}/.claude.jsonx", home.display()), &t.wt()),
+        Location::Elsewhere(_)
+    ));
+}
+
+#[test]
+fn elsewhere() {
+    let t = Tree::new();
+    assert_eq!(
+        t.loc("/tmp/x", &t.wt()),
+        Location::Elsewhere("/tmp/x".into())
+    );
+}
+
+#[test]
+fn tilde_into_a_repository() {
+    let t = Tree::new();
+    assert_eq!(
+        repo(t.loc("~/Projects/Consultologist-Blazor/.github/a", &t.wt())),
+        (t.build.checkout.clone(), ".github/a".into())
+    );
+}
+
+#[test]
+fn tilde_without_a_home_is_elsewhere_of_the_literal() {
+    let t = Tree::new();
+    let mut b = t.build.clone();
+    b.build_user = "nobody-here".into();
+    let loc = locate("~/x", Path::new("/work"), &[b], &t.homes);
+    assert_eq!(loc, Location::Elsewhere("/work/~/x".into()));
+}
+
+#[test]
+fn most_specific_root_wins() {
+    let t = Tree::new();
+    let mut b = t.build.clone();
+    b.worktrees = b.checkout.join("wt");
+    fs::create_dir_all(b.worktrees.join("a")).unwrap();
+    let p = b.worktrees.join("a/CLAUDE.md");
+    let loc = locate(p.to_str().unwrap(), Path::new("/"), &[b.clone()], &t.homes);
+    assert_eq!(repo(loc), (b.worktrees.join("a"), "CLAUDE.md".into()));
+}
+
+#[test]
+fn repo_roots_lists_checkout_content_and_worktrees() {
+    let t = Tree::new();
+    let roots = repo_roots(&t.build);
+    assert!(roots.contains(&t.build.checkout));
+    assert!(roots.contains(&t.wt()));
+    assert_eq!(roots.len(), 1 + 3 + 1);
+}
+
+fn second_build(t: &Tree) -> BuildConfig {
+    let mut b = t.build.clone();
+    b.name = "other".into();
+    b.checkout = t.root.join("other/checkout");
+    b.worktrees = t.root.join("other/worktrees");
+    b.content_repositories.clear();
+    fs::create_dir_all(&b.checkout).unwrap();
+    b
+}
+
+#[test]
+fn cwd_selects_one_build() {
+    let t = Tree::new();
+    let other = second_build(&t);
+    let builds = [t.build.clone(), other.clone()];
+    let picked = builds_for_cwd(&other.checkout, &builds);
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].name, "other");
+}
+
+#[test]
+fn unknown_cwd_selects_all() {
+    let t = Tree::new();
+    let builds = [t.build.clone(), second_build(&t)];
+    assert_eq!(builds_for_cwd(Path::new("/nowhere"), &builds).len(), 2);
+}
