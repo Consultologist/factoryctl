@@ -4,6 +4,7 @@
 use crate::config::{BuildConfig, HomeLookup};
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// The most symbolic links followed in one path; past it the rest is read lexically.
@@ -20,20 +21,27 @@ pub enum Location {
     },
     /// Inside a build user's Claude Code configuration.
     ClaudeConfig,
-    /// Anywhere else (resolved).
+    /// Anywhere else.
     Elsewhere(PathBuf),
+    /// The path could not be checked (the reason); the guard refuses it.
+    Unchecked(String),
 }
 
 /// A build's repository roots: the checkout, each content repository's checkout and
-/// each existing direct child of `worktrees`.
+/// each worktree: a direct child of the worktrees folder that is a real directory
+/// (not a symbolic link) holding a `.git` entry.
 pub fn repo_roots(build: &BuildConfig) -> Vec<PathBuf> {
     let mut roots = vec![build.checkout.clone()];
     roots.extend(build.content_repositories.iter().map(|(_, p)| p.clone()));
-    if let Ok(entries) = std::fs::read_dir(&build.worktrees) {
+    let folder = resolve(&build.worktrees, Path::new("/")).unwrap_or(build.worktrees.clone());
+    if let Ok(entries) = std::fs::read_dir(&folder) {
         let mut children: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
+            .filter(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+                    && std::fs::symlink_metadata(p.join(".git")).is_ok()
+            })
             .collect();
         children.sort();
         roots.extend(children);
@@ -43,15 +51,17 @@ pub fn repo_roots(build: &BuildConfig) -> Vec<PathBuf> {
 
 /// The builds whose repository roots contain `cwd`; if not exactly one, all of them.
 pub fn builds_for_cwd<'a>(cwd: &Path, builds: &'a [BuildConfig]) -> Vec<&'a BuildConfig> {
-    let cwd = resolve(cwd, Path::new("/"));
-    let hits: Vec<&BuildConfig> = builds
-        .iter()
-        .filter(|b| {
-            repo_roots(b)
-                .iter()
-                .any(|r| cwd.starts_with(resolve(r, Path::new("/"))))
-        })
-        .collect();
+    let hits: Vec<&BuildConfig> = match resolve(cwd, Path::new("/")) {
+        Ok(cwd) => builds
+            .iter()
+            .filter(|b| {
+                repo_roots(b)
+                    .iter()
+                    .any(|r| resolve(r, Path::new("/")).is_ok_and(|r| cwd.starts_with(r)))
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
     if hits.len() == 1 {
         hits
     } else {
@@ -59,30 +69,48 @@ pub fn builds_for_cwd<'a>(cwd: &Path, builds: &'a [BuildConfig]) -> Vec<&'a Buil
     }
 }
 
-/// Resolve `path` (joined to `base` when relative): `.` and `..` are applied and
-/// symbolic links followed in the part that exists. Whatever cannot be resolved
-/// (missing, unreadable, too many links) is kept as written, lexically.
-fn resolve(path: &Path, base: &Path) -> PathBuf {
-    let mut resolved = PathBuf::from("/");
-    let mut pending: VecDeque<OsString> = VecDeque::new();
-    let push_all = |p: &Path, pending: &mut VecDeque<OsString>, resolved: &mut PathBuf| {
-        let mut front = Vec::new();
-        for c in p.components() {
-            match c {
-                Component::RootDir | Component::Prefix(_) => {
-                    *resolved = PathBuf::from("/");
-                    front.clear();
+/// Queue the components of `p` (in front of `pending`); an absolute `p` resets `resolved`.
+fn push_all(
+    p: &Path,
+    pending: &mut VecDeque<OsString>,
+    resolved: &mut PathBuf,
+) -> Result<(), String> {
+    let mut front = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::RootDir | Component::Prefix(_) => {
+                *resolved = PathBuf::from("/");
+                front.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => front.push(OsString::from("..")),
+            Component::Normal(n) => {
+                if n.to_str().is_none() {
+                    return Err(format!("a path component is not valid UTF-8: {n:?}"));
                 }
-                Component::CurDir => {}
-                Component::ParentDir => front.push(OsString::from("..")),
-                Component::Normal(n) => front.push(n.to_owned()),
+                front.push(n.to_owned());
             }
         }
-        for c in front.into_iter().rev() {
-            pending.push_front(c);
-        }
-    };
-    push_all(&base.join(path), &mut pending, &mut resolved);
+    }
+    for c in front.into_iter().rev() {
+        pending.push_front(c);
+    }
+    Ok(())
+}
+
+/// Resolve `path` (joined to `base`): `.` and `..` are applied and symbolic links
+/// followed in the part that exists. A component that does not exist is kept as
+/// written; anything else that cannot be checked is an error with its reason.
+fn resolve(path: &Path, base: &Path) -> Result<PathBuf, String> {
+    if !base.is_absolute() {
+        return Err(format!(
+            "the working directory is not absolute: {}",
+            base.display()
+        ));
+    }
+    let mut resolved = PathBuf::from("/");
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    push_all(&base.join(path), &mut pending, &mut resolved)?;
     let mut links = 0;
     while let Some(c) = pending.pop_front() {
         if c == ".." {
@@ -90,20 +118,37 @@ fn resolve(path: &Path, base: &Path) -> PathBuf {
             continue;
         }
         let candidate = resolved.join(&c);
-        let is_link = std::fs::symlink_metadata(&candidate)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_link
-            && links < MAX_LINKS
-            && let Ok(target) = std::fs::read_link(&candidate)
-        {
-            links += 1;
-            push_all(&target, &mut pending, &mut resolved);
-            continue;
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(format!("more than {MAX_LINKS} symbolic links in a path"));
+                }
+                let target = std::fs::read_link(&candidate)
+                    .map_err(|e| format!("cannot read the link {}: {e}", candidate.display()))?;
+                push_all(&target, &mut pending, &mut resolved)?;
+            }
+            Ok(_) => resolved = candidate,
+            Err(e) if e.kind() == ErrorKind::NotFound => resolved = candidate,
+            Err(e) => return Err(format!("cannot check {}: {e}", candidate.display())),
         }
-        resolved = candidate;
     }
-    resolved
+    Ok(resolved)
+}
+
+/// `.` and `..` applied lexically, no file system access.
+fn clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => out.push(n),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
@@ -119,11 +164,15 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
-fn locate_resolved(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Location {
+/// Classify an absolute path against the builds' Claude config and repository roots.
+fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Location {
     let root = Path::new("/");
     for b in builds {
         if let Some(home) = homes.home(&b.build_user) {
-            let home = resolve(&home, root);
+            let home = match resolve(&home, root) {
+                Ok(h) => h,
+                Err(e) => return Location::Unchecked(e),
+            };
             if abs.starts_with(home.join(".claude")) || abs == home.join(".claude.json") {
                 return Location::ClaudeConfig;
             }
@@ -132,7 +181,10 @@ fn locate_resolved(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) 
     let mut best: Option<(usize, Location)> = None;
     for b in builds {
         for r in repo_roots(b) {
-            let r = resolve(&r, root);
+            let r = match resolve(&r, root) {
+                Ok(r) => r,
+                Err(e) => return Location::Unchecked(e),
+            };
             if let Some(rel) = relative(&r, abs) {
                 let depth = r.components().count();
                 if best.as_ref().is_none_or(|(d, _)| depth > *d) {
@@ -154,12 +206,46 @@ fn locate_resolved(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) 
     }
 }
 
-/// Where the path a tool names is, as the guard matches it.
-pub fn locate(path: &str, cwd: &Path, builds: &[BuildConfig], homes: &dyn HomeLookup) -> Location {
+/// The lexically cleaned and the symbolic-link-resolved location of `path`.
+fn both(path: &Path, cwd: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Vec<Location> {
+    let mut out = Vec::new();
+    if cwd.is_absolute() {
+        out.push(classify(&clean(&cwd.join(path)), builds, homes));
+    }
+    out.push(match resolve(path, cwd) {
+        Ok(abs) => classify(&abs, builds, homes),
+        Err(e) => Location::Unchecked(e),
+    });
+    dedupe(out)
+}
+
+fn dedupe(v: Vec<Location>) -> Vec<Location> {
+    let mut out: Vec<Location> = Vec::new();
+    for l in v {
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// Where the path a tool names is, as the guard matches it: the lexically cleaned
+/// location and the symlink-resolved one (deduplicated, never empty). The guard
+/// refuses if any of them is protected or `Unchecked`.
+pub fn locate(
+    path: &str,
+    cwd: &Path,
+    builds: &[BuildConfig],
+    homes: &dyn HomeLookup,
+) -> Vec<Location> {
     let all: Vec<&BuildConfig> = builds.iter().collect();
-    let tilde = path == "~" || path.starts_with("~/");
-    if !tilde {
-        return locate_resolved(&resolve(Path::new(path), cwd), &all, homes);
+    if path.starts_with('~') && path != "~" && !path.starts_with("~/") {
+        return vec![Location::Unchecked(format!(
+            "the path form {path:?} cannot be expanded"
+        ))];
+    }
+    if path != "~" && !path.starts_with("~/") {
+        return both(Path::new(path), cwd, &all, homes);
     }
     let rest = path
         .strip_prefix("~")
@@ -170,13 +256,11 @@ pub fn locate(path: &str, cwd: &Path, builds: &[BuildConfig], homes: &dyn HomeLo
         let Some(home) = homes.home(&b.build_user) else {
             continue;
         };
-        let abs = resolve(&home.join(rest), cwd);
-        match locate_resolved(&abs, &all, homes) {
-            Location::Elsewhere(p) => {
-                first_elsewhere.get_or_insert(p);
-            }
-            found => return found,
+        let locs = both(&home.join(rest), cwd, &all, homes);
+        if locs.iter().any(|l| !matches!(l, Location::Elsewhere(_))) {
+            return locs;
         }
+        first_elsewhere.get_or_insert(locs);
     }
-    Location::Elsewhere(first_elsewhere.unwrap_or_else(|| resolve(Path::new(path), cwd)))
+    first_elsewhere.unwrap_or_else(|| both(Path::new(path), cwd, &all, homes))
 }

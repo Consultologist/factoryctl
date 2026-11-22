@@ -21,6 +21,7 @@ impl Tree {
         let build = fixture_build(&root);
         fs::create_dir_all(&build.checkout).unwrap();
         fs::create_dir_all(build.worktrees.join("m39-area-03/src")).unwrap();
+        fs::write(build.worktrees.join("m39-area-03/.git"), "gitdir: x").unwrap();
         fs::create_dir_all(root.join("home/builder/.claude")).unwrap();
         let homes = TestHomes(root.clone());
         Tree {
@@ -33,16 +34,23 @@ impl Tree {
     fn wt(&self) -> PathBuf {
         self.build.worktrees.join("m39-area-03")
     }
-    fn loc(&self, path: &str, cwd: &Path) -> Location {
+    fn loc(&self, path: &str, cwd: &Path) -> Vec<Location> {
         locate(path, cwd, std::slice::from_ref(&self.build), &self.homes)
     }
 }
 
-fn repo(loc: Location) -> (PathBuf, String) {
-    match loc {
-        Location::Repo { root, rel, .. } => (root, rel),
-        other => panic!("not a repo location: {other:?}"),
-    }
+fn has_repo(locs: &[Location], root: &Path, rel: &str) -> bool {
+    locs.iter()
+        .any(|l| matches!(l, Location::Repo { root: r, rel: x, .. } if r == root && x == rel))
+}
+
+fn repo(locs: Vec<Location>) -> (PathBuf, String) {
+    locs.iter()
+        .find_map(|l| match l {
+            Location::Repo { root, rel, .. } => Some((root.clone(), rel.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no repo location in {locs:?}"))
 }
 
 #[test]
@@ -80,20 +88,22 @@ fn symlink_into_protected() {
     fs::create_dir_all(t.build.checkout.join(".github")).unwrap();
     fs::create_dir_all(t.wt().join("docs")).unwrap();
     symlink(t.build.checkout.join(".github"), t.wt().join("docs/x")).unwrap();
-    assert_eq!(
-        repo(t.loc("docs/x/ci.yml", &t.wt())),
-        (t.build.checkout.clone(), ".github/ci.yml".into())
-    );
+    assert!(has_repo(
+        &t.loc("docs/x/ci.yml", &t.wt()),
+        &t.build.checkout,
+        ".github/ci.yml"
+    ));
 }
 
 #[test]
 fn dangling_and_relative_symlinks_are_followed() {
     let t = Tree::new();
     symlink("../../Consultologist-Blazor/.github", t.wt().join("link")).unwrap();
-    assert_eq!(
-        repo(t.loc("link/ci.yml", &t.wt())),
-        (t.build.checkout.clone(), ".github/ci.yml".into())
-    );
+    assert!(has_repo(
+        &t.loc("link/ci.yml", &t.wt()),
+        &t.build.checkout,
+        ".github/ci.yml"
+    ));
 }
 
 #[test]
@@ -128,12 +138,10 @@ fn claude_config() {
         format!("{}/.claude", home.display()),
         "~/.claude/CLAUDE.md".to_string(),
     ] {
-        assert_eq!(t.loc(&p, &t.wt()), Location::ClaudeConfig, "{p}");
+        assert!(t.loc(&p, &t.wt()).contains(&Location::ClaudeConfig), "{p}");
     }
-    assert!(matches!(
-        t.loc(&format!("{}/.claude.jsonx", home.display()), &t.wt()),
-        Location::Elsewhere(_)
-    ));
+    let locs = t.loc(&format!("{}/.claude.jsonx", home.display()), &t.wt());
+    assert!(locs.iter().all(|l| matches!(l, Location::Elsewhere(_))));
 }
 
 #[test]
@@ -141,7 +149,7 @@ fn elsewhere() {
     let t = Tree::new();
     assert_eq!(
         t.loc("/tmp/x", &t.wt()),
-        Location::Elsewhere("/tmp/x".into())
+        vec![Location::Elsewhere("/tmp/x".into())]
     );
 }
 
@@ -160,7 +168,7 @@ fn tilde_without_a_home_is_elsewhere_of_the_literal() {
     let mut b = t.build.clone();
     b.build_user = "nobody-here".into();
     let loc = locate("~/x", Path::new("/work"), &[b], &t.homes);
-    assert_eq!(loc, Location::Elsewhere("/work/~/x".into()));
+    assert_eq!(loc, vec![Location::Elsewhere("/work/~/x".into())]);
 }
 
 #[test]
@@ -169,6 +177,7 @@ fn most_specific_root_wins() {
     let mut b = t.build.clone();
     b.worktrees = b.checkout.join("wt");
     fs::create_dir_all(b.worktrees.join("a")).unwrap();
+    fs::write(b.worktrees.join("a/.git"), "x").unwrap();
     let p = b.worktrees.join("a/CLAUDE.md");
     let loc = locate(p.to_str().unwrap(), Path::new("/"), &[b.clone()], &t.homes);
     assert_eq!(repo(loc), (b.worktrees.join("a"), "CLAUDE.md".into()));
@@ -181,6 +190,8 @@ fn repo_roots_lists_checkout_content_and_worktrees() {
     assert!(roots.contains(&t.build.checkout));
     assert!(roots.contains(&t.wt()));
     assert_eq!(roots.len(), 1 + 3 + 1);
+    fs::create_dir_all(t.build.worktrees.join("no-git")).unwrap();
+    assert_eq!(repo_roots(&t.build).len(), 1 + 3 + 1);
 }
 
 fn second_build(t: &Tree) -> BuildConfig {
@@ -208,4 +219,108 @@ fn unknown_cwd_selects_all() {
     let t = Tree::new();
     let builds = [t.build.clone(), second_build(&t)];
     assert_eq!(builds_for_cwd(Path::new("/nowhere"), &builds).len(), 2);
+}
+
+#[test]
+fn symlinked_worktree_is_not_a_root() {
+    let t = Tree::new();
+    fs::create_dir_all(t.build.checkout.join(".github")).unwrap();
+    symlink(
+        t.build.checkout.join(".github"),
+        t.build.worktrees.join("evil"),
+    )
+    .unwrap();
+    let p = format!("{}/.github/ci.yml", t.build.checkout.display());
+    let locs = t.loc(&p, &t.wt());
+    assert_eq!(
+        repo(locs.clone()),
+        (t.build.checkout.clone(), ".github/ci.yml".into())
+    );
+    assert!(
+        !locs
+            .iter()
+            .any(|l| matches!(l, Location::Repo { rel, .. } if rel == "ci.yml"))
+    );
+}
+
+#[test]
+fn final_symlink_both_locations() {
+    let t = Tree::new();
+    symlink("/tmp/x", t.build.checkout.join("CLAUDE.md")).unwrap();
+    let locs = t.loc("CLAUDE.md", &t.build.checkout);
+    assert!(locs.contains(&Location::Repo {
+        build: "m39".into(),
+        root: t.build.checkout.clone(),
+        rel: "CLAUDE.md".into()
+    }));
+    assert!(locs.contains(&Location::Elsewhere("/tmp/x".into())));
+}
+
+#[test]
+fn final_symlink_into_protected() {
+    let t = Tree::new();
+    symlink(
+        t.build.checkout.join(".github/ci.yml"),
+        t.wt().join("notes.md"),
+    )
+    .unwrap();
+    let locs = t.loc("notes.md", &t.wt());
+    assert!(locs.contains(&Location::Repo {
+        build: "m39".into(),
+        root: t.build.checkout.clone(),
+        rel: ".github/ci.yml".into()
+    }));
+    assert!(
+        locs.iter()
+            .any(|l| matches!(l, Location::Repo { rel, .. } if rel == "notes.md"))
+    );
+}
+
+#[test]
+fn too_many_links_is_unchecked() {
+    let t = Tree::new();
+    let d = t.wt();
+    symlink(d.join("end"), d.join("l0")).unwrap();
+    for i in 1..41 {
+        symlink(d.join(format!("l{}", i - 1)), d.join(format!("l{i}"))).unwrap();
+    }
+    let locs = t.loc("l40", &d);
+    assert!(
+        locs.iter().any(|l| matches!(l, Location::Unchecked(_))),
+        "{locs:?}"
+    );
+}
+
+#[test]
+fn tilde_forms_are_unchecked() {
+    let t = Tree::new();
+    for p in ["~root/x", "~+/x", "~-/x"] {
+        let locs = t.loc(p, &t.wt());
+        assert!(
+            locs.iter().any(|l| matches!(l, Location::Unchecked(_))),
+            "{p}: {locs:?}"
+        );
+    }
+}
+
+#[test]
+fn relative_cwd_is_unchecked() {
+    let t = Tree::new();
+    let locs = t.loc("x", Path::new("relative/dir"));
+    assert!(
+        locs.iter().any(|l| matches!(l, Location::Unchecked(_))),
+        "{locs:?}"
+    );
+}
+
+#[test]
+fn non_utf8_component_is_unchecked() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = Tree::new();
+    let cwd = t.wt().join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    let locs = t.loc("x", &cwd);
+    assert!(
+        locs.iter().any(|l| matches!(l, Location::Unchecked(_))),
+        "{locs:?}"
+    );
 }

@@ -130,6 +130,13 @@ fn invalid_configs() {
             "runbook",
         ),
         (
+            edit(
+                "worktrees = \"~/Projects/worktrees\"",
+                "worktrees = \"~/Projects/Consultologist-Blazor/wt\"",
+            ),
+            "nested",
+        ),
+        (
             edit("build_user = \"builder\"", "build_user = \"ghost\""),
             "ghost",
         ),

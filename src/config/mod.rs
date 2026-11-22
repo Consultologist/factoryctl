@@ -205,14 +205,18 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         },
     };
 
+    let checkout = build_path("build.checkout", &raw.build.checkout)?;
+    let worktrees = build_path("build.worktrees", &raw.build.worktrees)?;
+    not_nested(&checkout, &worktrees, &content_repositories)?;
+
     Ok(BuildConfig {
         name: name.to_string(),
         title: raw.build.title.clone().unwrap_or_else(|| name.to_string()),
         repository: raw.build.repository.clone(),
         build_user: raw.build.build_user.clone(),
         driver_user: raw.build.driver_user.clone(),
-        checkout: build_path("build.checkout", &raw.build.checkout)?,
-        worktrees: build_path("build.worktrees", &raw.build.worktrees)?,
+        checkout,
+        worktrees,
         base_branch: raw.build.base_branch.clone(),
         integration_branch,
         runbook: raw.build.runbook.clone(),
@@ -272,4 +276,48 @@ fn resolve(key: &str, value: &str, home: &Path) -> Result<PathBuf, String> {
             "{key} must be an absolute path or start with ~/, got \"{value}\""
         ))
     }
+}
+
+/// Drop `.` and apply `..` lexically.
+fn clean(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The checkout, the worktrees folder and each content repository's checkout must
+/// not be equal to or inside one another: the guard matches a path against the
+/// most specific root, so nesting would let one root hide another.
+fn not_nested(
+    checkout: &Path,
+    worktrees: &Path,
+    content: &[(String, PathBuf)],
+) -> Result<(), String> {
+    let mut all: Vec<(String, PathBuf)> = vec![
+        ("build.checkout".to_string(), clean(checkout)),
+        ("build.worktrees".to_string(), clean(worktrees)),
+    ];
+    all.extend(
+        content
+            .iter()
+            .map(|(r, p)| (format!("content_repositories.\"{r}\""), clean(p))),
+    );
+    for (i, (ka, a)) in all.iter().enumerate() {
+        for (kb, b) in &all[i + 1..] {
+            if a.starts_with(b) || b.starts_with(a) {
+                return Err(format!(
+                    "{ka} and {kb} are nested (equal or one inside the other); they must be separate folders"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
