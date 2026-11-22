@@ -21,7 +21,7 @@ It replaces the bash tooling that ran the Milestone 39 build of Consultologist-B
 | `scripts/m39-build/run-areas.sh`, the driver and its merge gate | `factoryctl run` |
 | `scripts/m39-build/guard-protected-paths.sh`, the Claude Code hook | `factoryctl guard` |
 | `scripts/m39-build/vps-claude-settings.json` | Claude Code's managed settings, written by `factoryctl init`, pointing at `factoryctl guard` |
-| `build-run`, `build-stop`, `build-watch`, `build-list` in `.bashrc` | `factoryctl run`, `stop`, `watch`, `list` |
+| `build-run`, `build-stop`, `build-watch`, `build-list` in `.bashrc` | `factoryctl run background\|foreground`, `stop`, `log`, `watch`, `list` |
 | `~/.config/factory-builds/<name>.conf` | `/etc/factoryctl/builds/<name>.toml` |
 | `clone-consultologist-repos.sh` and the manual server setup | `factoryctl setup` (instructions) and `factoryctl doctor` (checks) |
 
@@ -82,12 +82,18 @@ sessions run as two users**, so only the driver holds a token that can merge
 
 **Also decided that day:** the mechanisms the decisions needed (questions 17 to 20): the driver acts
 as the build user through a socket-activated systemd service (no sudo rule), and makes every safety check itself; the guard finds the build from the
-working directory; `run` fingerprints the build user's `~/.claude/`; `run --more-sessions`.
+working directory; `run` fingerprints the build user's `~/.claude/`; extra sessions for an area (now `grant sessions`).
+
+**Decided 2026-11-22:** `run background` (the driver as a service; the terminal is free) and `run
+foreground`; `log show|follow` for the driver's events; `accept config` and `grant sessions`; and
+every command in the sentence form (question 23).
 
 **After the checks (questions 21 and 22):** the driver token gets read-only Administration, Secrets
 and Actions for `doctor`'s checks; a root step in the session service fingerprints the build user's
 configuration, which the driver cannot read; the guard keeps its own deadline, since a hook that
 times out does not block; auto memory is off and `.mcp.json` is protected.
 
-**Before the plan:** run the *to test* checks ([10](10-open-questions.md#still-to-test)); some need a
-throwaway public repository or the server.
+**Before the plan:** the Claude Code, GitHub and session-service tests were run on 2026-11-21. Two
+remain ([10](10-open-questions.md#still-to-test)): managed hooks under `--setting-sources user`
+(needs a logged-in Claude Code where managed settings can be written), and the setting that turns
+the claude.ai connectors off; and the sandbox is tried with a real build during the build.
