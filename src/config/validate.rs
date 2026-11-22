@@ -1,0 +1,123 @@
+//! One function per rule of docs/05 "Validation". Each returns the problem as text.
+
+use super::raw::{Raw, RawNotifyMethod};
+use std::collections::HashSet;
+
+/// Arguments a session's `claude -p` must never get from the config.
+const FORBIDDEN_ARGS: &[&str] = &[
+    "--settings",
+    "--setting-sources",
+    "--permission-mode",
+    "--dangerously-skip-permissions",
+    "--allowedTools",
+    "--allowed-tools",
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--mcp-config",
+    "--strict-mcp-config",
+    "--add-dir",
+    "-p",
+    "--print",
+    "--output-format",
+];
+
+/// Run every rule on the raw config with `{build}` already substituted.
+pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(), String> {
+    area_ids_unique(raw)?;
+    area_placeholders(raw, area_branch)?;
+    integration_differs(raw, integration_branch)?;
+    required_checks_not_empty(raw)?;
+    users(raw)?;
+    claude_args(raw)?;
+    notify(raw)?;
+    Ok(())
+}
+
+fn area_ids_unique(raw: &Raw) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for id in &raw.areas.ids {
+        if !seen.insert(id.as_str()) {
+            return Err(format!("area ids must be unique, \"{id}\" appears twice"));
+        }
+    }
+    Ok(())
+}
+
+fn area_placeholders(raw: &Raw, area_branch: &str) -> Result<(), String> {
+    if !area_branch.contains("{area}") {
+        return Err("areas.branch must contain {area}".to_string());
+    }
+    if !raw.areas.issue_title_prefix.contains("{area}") {
+        return Err("areas.issue_title_prefix must contain {area}".to_string());
+    }
+    Ok(())
+}
+
+fn integration_differs(raw: &Raw, integration_branch: &str) -> Result<(), String> {
+    if integration_branch == raw.build.base_branch {
+        return Err(format!(
+            "the integration branch must not be the base branch (\"{integration_branch}\")"
+        ));
+    }
+    Ok(())
+}
+
+fn required_checks_not_empty(raw: &Raw) -> Result<(), String> {
+    if raw.gate.required_checks.is_empty() {
+        return Err(
+            "gate.required_checks must not be empty: a gate requiring no check would merge on an empty list"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn users(raw: &Raw) -> Result<(), String> {
+    let (b, d) = (&raw.build.build_user, &raw.build.driver_user);
+    if b == d {
+        return Err(format!(
+            "build_user and driver_user must be different accounts (both \"{b}\")"
+        ));
+    }
+    for (key, user) in [("build_user", b), ("driver_user", d)] {
+        if user == "root" {
+            return Err(format!("{key} must not be root"));
+        }
+    }
+    Ok(())
+}
+
+fn claude_args(raw: &Raw) -> Result<(), String> {
+    for arg in &raw.sessions.claude_args {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
+        if FORBIDDEN_ARGS.contains(&name) {
+            return Err(format!(
+                "sessions.claude_args must not contain \"{arg}\": it could override a safety flag"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn notify(raw: &Raw) -> Result<(), String> {
+    let n = &raw.notify;
+    match n.method {
+        RawNotifyMethod::Ntfy => {
+            if n.ntfy_topic.as_deref().is_none_or(str::is_empty) {
+                return Err("notify.ntfy_topic is required when method = \"ntfy\"".to_string());
+            }
+            if n.ntfy_server.as_deref().is_none_or(str::is_empty) {
+                return Err("notify.ntfy_server is required when method = \"ntfy\"".to_string());
+            }
+        }
+        RawNotifyMethod::None => {
+            if n.ntfy_topic.is_some() {
+                return Err("notify.ntfy_topic must not be set when method = \"none\"".to_string());
+            }
+            if n.ntfy_server.is_some() {
+                return Err("notify.ntfy_server must not be set when method = \"none\"".to_string());
+            }
+        }
+    }
+    Ok(())
+}

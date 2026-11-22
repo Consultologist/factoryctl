@@ -1,0 +1,124 @@
+//! Serde structs mirroring the TOML exactly. Unknown keys are refused.
+
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Raw {
+    pub build: RawBuild,
+    pub areas: RawAreas,
+    pub labels: RawLabels,
+    pub gate: RawGate,
+    pub protected: RawProtected,
+    pub guard: RawGuard,
+    pub sessions: RawSessions,
+    pub content_repositories: BTreeMap<String, String>,
+    pub notify: RawNotify,
+    pub doctor: RawDoctor,
+    pub paths: RawPaths,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawBuild {
+    pub title: Option<String>,
+    pub repository: String,
+    pub build_user: String,
+    pub driver_user: String,
+    pub checkout: String,
+    pub worktrees: String,
+    pub base_branch: String,
+    pub integration_branch: Option<String>,
+    pub runbook: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawAreas {
+    pub ids: Vec<String>,
+    pub branch: Option<String>,
+    pub issue_title_prefix: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawLabels {
+    pub area: Option<String>,
+    pub parent: Option<String>,
+    pub built: Option<String>,
+    pub needs_decision: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawGate {
+    pub owner: String,
+    pub required_checks: Vec<String>,
+    pub accepted_conclusions: Vec<String>,
+    pub merge_method: RawMergeMethod,
+    pub check_minutes: u32,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum RawMergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawProtected {
+    pub extra: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawGuard {
+    pub forbid_commands: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawSessions {
+    pub max_sessions: u32,
+    pub wait_minutes: u32,
+    pub claude_args: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawNotify {
+    pub method: RawNotifyMethod,
+    pub ntfy_topic: Option<String>,
+    pub ntfy_server: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum RawNotifyMethod {
+    Ntfy,
+    None,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawDoctor {
+    pub checks: Vec<RawDoctorCheck>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawDoctorCheck {
+    pub name: String,
+    pub command: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawPaths {
+    pub state: String,
+}

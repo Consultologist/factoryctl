@@ -1,0 +1,194 @@
+use factoryctl::config::{ConfigError, HomeLookup, Notify, load_all, load_build};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Homes;
+impl HomeLookup for Homes {
+    fn home(&self, user: &str) -> Option<PathBuf> {
+        match user {
+            "builder" => Some("/home/builder".into()),
+            "driver" => Some("/home/driver".into()),
+            _ => None,
+        }
+    }
+}
+
+const FIXTURE: &str = include_str!("fixtures/m39.toml");
+
+fn write(dir: &Path, name: &str, text: &str) {
+    fs::write(dir.join(format!("{name}.toml")), text).unwrap();
+}
+
+fn load_text(text: &str) -> Result<factoryctl::config::BuildConfig, ConfigError> {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "m39", text);
+    load_build(dir.path(), "m39", &Homes)
+}
+
+#[test]
+fn loads_m39() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(c.integration_branch, "m39-build");
+    assert_eq!(c.areas.branch, "m39-area-{area}");
+    assert_eq!(c.labels.built, "m39-built");
+    assert_eq!(c.labels.needs_decision, "needs-decision");
+    assert_eq!(
+        c.checkout,
+        PathBuf::from("/home/builder/Projects/Consultologist-Blazor")
+    );
+    assert_eq!(
+        c.state,
+        PathBuf::from("/home/driver/.local/state/factoryctl")
+    );
+    assert_eq!(c.areas.ids.len(), 14);
+    assert_eq!(c.gate.required_checks, ["test"]);
+    assert!(matches!(c.notify, Notify::Ntfy { .. }));
+    assert_eq!(c.content_repositories.len(), 3);
+    assert_eq!(
+        c.content_repositories[0].0,
+        "Consultologist/consultologist-agents"
+    );
+}
+
+fn edit(from: &str, to: &str) -> String {
+    assert!(FIXTURE.contains(from), "fixture lacks {from:?}");
+    FIXTURE.replacen(from, to, 1)
+}
+
+#[test]
+fn invalid_configs() {
+    let cases: Vec<(String, &str)> = vec![
+        (
+            edit("[build]\n", "[build]\ncolour = \"x\"\n"),
+            "unknown field",
+        ),
+        (
+            edit(
+                "repository = \"Consultologist/Consultologist-Blazor\"\n",
+                "",
+            ),
+            "missing field",
+        ),
+        (
+            edit("required_checks = [\"test\"]", "required_checks = []"),
+            "required_checks",
+        ),
+        (
+            edit(
+                "base_branch = \"main\"\n",
+                "base_branch = \"main\"\nintegration_branch = \"main\"\n",
+            ),
+            "integration branch",
+        ),
+        (
+            edit("driver_user = \"driver\"", "driver_user = \"builder\""),
+            "different accounts",
+        ),
+        (
+            edit("build_user = \"builder\"", "build_user = \"root\""),
+            "root",
+        ),
+        (
+            edit("ids = [\"00\", \"01\"", "ids = [\"00\", \"00\""),
+            "unique",
+        ),
+        (edit("[areas]\n", "[areas]\nbranch = \"x\"\n"), "{area}"),
+        (
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                "issue_title_prefix = \"M39:\"",
+            ),
+            "{area}",
+        ),
+        (edit("ntfy_topic = \"test-topic\"\n", ""), "ntfy_topic"),
+        (
+            edit("method = \"ntfy\"", "method = \"none\"")
+                .replace("ntfy_server = \"https://ntfy.sh\"\n", ""),
+            "ntfy_topic",
+        ),
+        (
+            edit("claude_args = []", "claude_args = [\"--settings\", \"x\"]"),
+            "claude_args",
+        ),
+        (
+            edit(
+                "claude_args = []",
+                "claude_args = [\"--setting-sources=project\"]",
+            ),
+            "claude_args",
+        ),
+        (
+            edit("claude_args = []", "claude_args = [\"-p\"]"),
+            "claude_args",
+        ),
+        (
+            edit("build_user = \"builder\"", "build_user = \"ghost\""),
+            "ghost",
+        ),
+        (
+            edit(
+                "checkout = \"~/Projects/Consultologist-Blazor\"",
+                "checkout = \"relative/path\"",
+            ),
+            "absolute",
+        ),
+    ];
+    for (text, expect) in cases {
+        match load_text(&text) {
+            Err(ConfigError::Invalid { problem, .. }) => {
+                assert!(problem.contains(expect), "{problem:?} lacks {expect:?}")
+            }
+            Err(ConfigError::Parse { message, .. }) => {
+                assert!(message.contains(expect), "{message:?} lacks {expect:?}")
+            }
+            other => panic!("expected an error containing {expect:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn claude_args_model_is_valid() {
+    let text = edit("claude_args = []", "claude_args = [\"--model\", \"haiku\"]");
+    let c = load_text(&text).unwrap();
+    assert_eq!(c.sessions.claude_args, ["--model", "haiku"]);
+}
+
+#[test]
+fn ntfy_server_required_with_ntfy() {
+    let text = edit("ntfy_server = \"https://ntfy.sh\"\n", "");
+    match load_text(&text) {
+        Err(ConfigError::Invalid { problem, .. }) => assert!(problem.contains("ntfy_server")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn load_all_fails_on_one_bad_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "m39", FIXTURE);
+    write(
+        dir.path(),
+        "m40",
+        &edit("required_checks = [\"test\"]", "required_checks = []"),
+    );
+    let err = load_all(dir.path(), &Homes).unwrap_err();
+    assert!(err.to_string().contains("m40.toml"), "{err}");
+}
+
+#[test]
+fn load_all_loads_sorted() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "m39", FIXTURE);
+    let all = load_all(dir.path(), &Homes).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].name, "m39");
+}
+
+#[test]
+fn load_all_empty_dir_is_error() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        load_all(dir.path(), &Homes),
+        Err(ConfigError::NoBuilds { .. })
+    ));
+}

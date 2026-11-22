@@ -1,0 +1,53 @@
+# /etc/factoryctl/builds/m39.toml
+[build]
+title = "Milestone 39: specVersion 31"
+repository = "Consultologist/Consultologist-Blazor"
+build_user = "builder"
+driver_user = "driver"
+checkout = "~/Projects/Consultologist-Blazor"
+worktrees = "~/Projects/worktrees"
+base_branch = "main"
+runbook = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
+
+[areas]
+ids = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13"]
+issue_title_prefix = "M39 build, area {area}:"
+
+[labels]
+needs_decision = "needs-decision"
+
+[gate]
+owner = "owner"
+required_checks = ["test"]
+accepted_conclusions = ["success", "skipped", "neutral"]
+merge_method = "merge"
+check_minutes = 120
+
+[protected]
+extra = []
+
+[guard]
+forbid_commands = ["az"]
+
+[sessions]
+max_sessions = 8
+wait_minutes = 60
+claude_args = []
+
+[content_repositories]
+"Consultologist/consultologist-package-format" = "~/Projects/consultologist-package-format"
+"Consultologist/consultologist-agents" = "~/Projects/consultologist-agents"
+"Consultologist/consultologist-provenance" = "~/Projects/consultologist-provenance"
+
+[notify]
+method = "ntfy"
+ntfy_topic = "test-topic"
+ntfy_server = "https://ntfy.sh"
+
+[doctor]
+checks = [
+  { name = "Playwright browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
+]
+
+[paths]
+state = "~/.local/state/factoryctl"
