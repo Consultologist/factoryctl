@@ -66,10 +66,13 @@ recommendation) or **Open**.
 addresses and key ids. The server setup uses placeholders like `<admin>`, `<builder>` and
 `<driver>`.
 
-**Marked "to verify":** details of Claude Code and GitHub not yet checked against their docs, among
-them which permission the fine-grained tokens need to read branch rules and to merge, the managed
-settings path, and how Claude Code treats a hook that crashes. Each must be checked before it is
-built on.
+**Checked against the docs (2026-11-21):** the Claude Code, GitHub and systemd details the design
+relies on were checked against their official docs (Claude Code 2.1.330, systemd 257); what they
+confirmed is marked *confirmed*, with the sources in `reference/`. Two marks remain:
+- *to test*: the docs leave it open, so it is settled by running it before it is built on (for
+  example whether a hook's deny holds under `--dangerously-skip-permissions`, or what a pushed
+  workflow file can reach);
+- *to verify*: a detail not yet looked up (a setting's exact name).
 
 **The 2026-11-21 review** found routes by which a session could merge, tag or reach secrets around
 the gate, and the owner agreed to every recommended answer. The biggest change: **the driver and the
@@ -81,4 +84,10 @@ sessions run as two users**, so only the driver holds a token that can merge
 as the build user through a socket-activated systemd service (no sudo rule), and makes every safety check itself; the guard finds the build from the
 working directory; `run` fingerprints the build user's `~/.claude/`; `run --more-sessions`.
 
-**Before the plan:** check the "to verify" points against the official docs.
+**After the checks (questions 21 and 22):** the driver token gets read-only Administration, Secrets
+and Actions for `doctor`'s checks; a root step in the session service fingerprints the build user's
+configuration, which the driver cannot read; the guard keeps its own deadline, since a hook that
+times out does not block; auto memory is off and `.mcp.json` is protected.
+
+**Before the plan:** run the *to test* checks ([10](10-open-questions.md#still-to-test)); some need a
+throwaway public repository or the server.

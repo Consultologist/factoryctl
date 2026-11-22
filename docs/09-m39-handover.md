@@ -87,6 +87,12 @@ the M39 test samples pass.
   shorter than `changed_files` stops the build; a newer owner comment holds the merge; a `built`
   label needs a merged PR behind it.
 - Sessions follow only the owner's comments.
+- The guard keeps its own deadline inside a short hook `timeout` (a timed-out hook does not block);
+  managed `permissions.deny` rules back it up.
+- `.mcp.json` is a protected path; auto memory is off; plugins and Claude Code do not update
+  themselves mid-build.
+- The build user's configuration is fingerprinted by a root step before each session; a change
+  needs `run --accept-config-changes`.
 - `max_sessions` counts per area across runs (M39: per run).
 - Notifications are a required choice (M39: off unless `NTFY_TOPIC` was set).
 - Settings have defaults only where they follow from the build name.
