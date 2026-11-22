@@ -44,9 +44,13 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
 - **Language:** Rust. Rust 1.99 with clippy and rustfmt is on the owner's laptop.
 - **Every build has the M39 shape** ([03](docs/03-build-model.md)); what changes between builds is
   configuration, never behaviour.
-- **Subcommands:** `run`, `stop session|area|clear|status` (no default mode), `watch`, `list`, `session` (the driver acting as the build user), `guard`
-  (the Claude Code hook), `init` (a guided wizard), `doctor` (checks), `setup` (**prints** instructions,
-  never acts); proposed: `status`, `version`, later `stop abort` ([04](docs/04-commands.md)).
+- **Subcommands, in the sentence form** (a command with more than one mode names it, no default
+  mode; the build after the mode; value options as long flags only): `run background|foreground`,
+  `log show|follow`, `watch text|raw`, `stop session|area|clear|status`, `accept config`, `grant
+  sessions`, `list`, `init ask|file` (a guided wizard), `doctor` (checks), `setup` (**prints**
+  instructions, never acts), and `session` and `guard` (run by systemd and Claude Code, not people);
+  proposed: `status`, `version`, later `stop abort` and `accept claude-version`
+  ([04](docs/04-commands.md)).
 - **Config:** proposed TOML, **root-owned** in `/etc/factoryctl/builds/<build>.toml`, so a session cannot
   weaken its own protection ([05](docs/05-configuration.md), [06](docs/06-safety.md)).
 - **Distribution:** a `.deb` built by GitHub Actions, published to an apt repository (proposed: GitHub
