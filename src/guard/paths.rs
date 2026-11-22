@@ -93,12 +93,13 @@ fn resolve(path: &Path, base: &Path) -> PathBuf {
         let is_link = std::fs::symlink_metadata(&candidate)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
-        if is_link && links < MAX_LINKS {
-            if let Ok(target) = std::fs::read_link(&candidate) {
-                links += 1;
-                push_all(&target, &mut pending, &mut resolved);
-                continue;
-            }
+        if is_link
+            && links < MAX_LINKS
+            && let Ok(target) = std::fs::read_link(&candidate)
+        {
+            links += 1;
+            push_all(&target, &mut pending, &mut resolved);
+            continue;
         }
         resolved = candidate;
     }
