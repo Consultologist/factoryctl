@@ -63,7 +63,11 @@ plan relies on it. **Done on the laptop the same day** (Claude Code 2.1.330, rec
 `reference/claude-code-notes.md`): a hook's deny holds under `--dangerously-skip-permissions`;
 `onFailure: "block"` blocks on a missing binary, a bad exit, a kill and a timeout;
 `--setting-sources user` keeps a project's `.mcp.json` out; auto memory is turned off by
-`autoMemoryEnabled: false`; the systemd `+` prefix runs a command with full privileges. **Done on
+`autoMemoryEnabled: false`; the systemd `+` prefix runs a command with full privileges; the
+claude.ai connectors are turned off by `disableClaudeAiConnectors: true` (looked up 2026-11-22);
+managed hooks fire under `--setting-sources user`, survive the user's `disableAllHooks`, and with
+`allowManagedHooksOnly` are the only hooks that run (tested 2026-11-22 in a container, with a setup
+token). **Done on
 a throwaway public repository the same day** (recorded in `reference/github-notes.md`): a pushed
 workflow runs as in the pushed commit, with repository secrets; a deploy key cannot add or change a
 workflow file, but can push a branch to an existing one; an environment limited to `main` keeps
@@ -75,7 +79,5 @@ sandbox holds; the root step runs as root and a refusal stops the session. Still
 
 | What | How |
 |---|---|
-| managed hooks fire under `--setting-sources user` | a managed hook that logs, and one `claude -p` session, on the server (writing `/etc/claude-code/` on the laptop would change every Claude session there) |
-| how to turn the account's claude.ai connectors off for sessions | the settings and environment-variable references, then one session |
 | the session sandbox with a real build: .NET, Playwright, Claude Code and git under `ProtectSystem=strict` | the server, or the test container with the toolchain, during the build |
 

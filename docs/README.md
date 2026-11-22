@@ -93,7 +93,7 @@ and Actions for `doctor`'s checks; a root step in the session service fingerprin
 configuration, which the driver cannot read; the guard keeps its own deadline, since a hook that
 times out does not block; auto memory is off and `.mcp.json` is protected.
 
-**Before the plan:** the Claude Code, GitHub and session-service tests were run on 2026-11-21. Two
-remain ([10](10-open-questions.md#still-to-test)): managed hooks under `--setting-sources user`
-(needs a logged-in Claude Code where managed settings can be written), and the setting that turns
-the claude.ai connectors off; and the sandbox is tried with a real build during the build.
+**Before the plan:** the Claude Code, GitHub, session-service and managed-hook tests were run on
+2026-11-21 and 2026-11-22, and the claude.ai connectors setting looked up. One remains
+([10](10-open-questions.md#still-to-test)): the session sandbox with a real build, tried during the
+build.

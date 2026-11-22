@@ -233,18 +233,21 @@ guard; they do not replace it.
 settings file and `--settings` (*confirmed*). `disableAllHooks` in a lower file cannot switch off
 managed hooks (*confirmed*). The file must be readable by the build user (an unreadable file is
 skipped) and valid JSON (an invalid one stops Claude Code from starting): `doctor` checks both.
-*To test:* that managed hooks fire under `--setting-sources user` (the docs imply it, without saying
-it).
+Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
+container with a managed settings file), and they still fired with `disableAllHooks: true` in the
+user's own settings.
 
-**Proposed:** managed settings also set `allowManagedHooksOnly: true` (*confirmed* to exist): only
+**Proposed:** managed settings also set `allowManagedHooksOnly: true` (*confirmed* to exist, and
+**tested**: with it, a hook in the user's settings did not run, and without it, it did): only
 managed hooks and those of plugins the managed settings force-enable (`enabledPlugins`) run; user,
 project and other plugins' hooks, and hooks in agent frontmatter, are blocked. The runbook's plugins
 (M39: superpowers) are then force-enabled in the managed settings, so their own hooks still run.
 
 **What else the managed settings set (Proposed):** `DISABLE_AUTOUPDATER=1` in their `env` (stops
 Claude Code's and plugins' background updates, *confirmed*); `syncClaudeAiPlugins: false` (no
-plugins synced from claude.ai); auto memory off (`autoMemoryEnabled: false`, *confirmed*; see
-below); the deny rules above.
+plugins synced from claude.ai); `disableClaudeAiConnectors: true` and an `allowedMcpServers` list
+(see "The account's claude.ai connectors" below); auto memory off (`autoMemoryEnabled: false`,
+*confirmed*; see below); the deny rules above.
 
 Sessions still run with `--setting-sources user`, so project and local settings (`.claude/` in the
 repository) are **not read**, and a session that writes a `.claude/settings.json` cannot switch the
@@ -274,8 +277,11 @@ session's settings sources ever change.
 connectors of the claude.ai account it is logged in with (seen in the test sessions: `source:
 claudeai`), and the user's own MCP servers from `~/.claude.json`. The guard covers their tools like
 any other (layer 4: unknown tools refused), and the build user's account should have none that
-write. **Proposed:** turn claude.ai connectors off for sessions (*to verify:* the setting or
-environment variable), and list the user-level MCP servers in the fingerprint.
+write. **Proposed:** the managed settings turn them off with `disableClaudeAiConnectors: true`
+(*confirmed*, Claude Code 2.1.273 or later; a `true` from any source wins), and allow only the MCP
+servers the runbook needs: `allowManagedMcpServersOnly: true` with an `allowedMcpServers` list
+(M39: the GitHub MCP server, for reading), so a server a session adds to `~/.claude.json` does not
+load. The fingerprint (layer 6) still covers `~/.claude.json`.
 
 Which build a session belongs to: the hook in managed settings is one for the whole server, so it
 cannot carry `--build <build>`. **Decided (question 18):** the guard finds the build from the event's working

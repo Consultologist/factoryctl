@@ -95,6 +95,8 @@ means the docs did not say; those are to test.
 | A session loads `~/.claude.json`, `~/.claude/CLAUDE.md`, `settings.json`, `rules/`, `skills/`, `commands/`, `agents/`, `output-styles/`, `workflows/`, `plugins/`, and auto memory (`projects/<project>/memory/MEMORY.md`) | confirmed | [claude-directory](https://code.claude.com/docs/en/claude-directory) |
 | `claude -p` without `--bare` connects a project's `.mcp.json` servers, even in an untrusted folder | confirmed; `--setting-sources user` keeps them out: tested (below) | [headless](https://code.claude.com/docs/en/headless) |
 | `syncClaudeAiPlugins: false` stops plugins synced from claude.ai | confirmed | [plugins/install](https://code.claude.com/docs/en/plugins/install) |
+| The claude.ai account's connectors are turned off by `disableClaudeAiConnectors: true` (v2.1.273 or later; any settings file, managed included; a `true` from any source wins) or `ENABLE_CLAUDEAI_MCP_SERVERS=false`; they load only with a claude.ai subscription login | confirmed (2026-11-22) | [env-vars](https://code.claude.com/docs/en/env-vars), [mcp](https://code.claude.com/docs/en/mcp), [managed-settings](https://code.claude.com/docs/en/managed-settings) |
+| Managed `allowManagedMcpServersOnly: true` makes only the managed `allowedMcpServers` count; `deniedMcpServers` merges from every source and can name a connector (`"claude.ai Slack"`) | confirmed (2026-11-22) | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
 | `claude -p`'s exit code on a usage limit | not documented: read the stream-json `result` and `system/api_retry` events instead | [headless](https://code.claude.com/docs/en/headless) |
 | Auto memory is turned off by `autoMemoryEnabled: false` in settings (also an environment variable, `CLAUDE_CODE_…DISABLE_AUTO_MEMORY`, whose full name was cut off in the fetch: to verify) | confirmed for the setting | [memory](https://code.claude.com/docs/en/memory) |
 
@@ -125,4 +127,22 @@ server **did not start**; with `--setting-sources user,project` it started.
 Seen in the same sessions' `init` event: the user's MCP servers from `~/.claude.json` (`source:
 user`), the plugins' (`source: plugin`) and the **claude.ai account's connectors** (`source:
 claudeai`) are all connected in a `-p` session.
+
+## Managed hooks, tested in a container, 2026-11-22
+
+Claude Code 2.1.330 installed in an Ubuntu 26.04 container as a user `builder`, logged in with a
+setup token (`CLAUDE_CODE_OAUTH_TOKEN`, deleted after). `/etc/claude-code/managed-settings.json` held
+a `PreToolUse` hook (matcher `*`) that only logged its label and the tool. Each session ran `claude
+-p … --model haiku --dangerously-skip-permissions` and one `echo` through Bash.
+
+| Session | Hooks that ran |
+|---|---|
+| `--setting-sources user` | managed |
+| `--setting-sources user,project` (control) | managed |
+| `--setting-sources user`, the user's settings `{"disableAllHooks": true}` | managed: a user-level `disableAllHooks` does not stop it |
+| `--setting-sources user`, a logging hook also in the user's settings (control) | managed and the user's |
+| the same, with `allowManagedHooksOnly: true` in managed settings | managed only: the user's hook was blocked |
+
+A first attempt at the last three wrote an empty user settings file (a test-harness slip, `docker
+exec` without `-i`); they were re-run with the file checked, and only the re-run is recorded here.
 

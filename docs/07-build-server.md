@@ -281,7 +281,9 @@ expiry date**: an expired key stops every commit, and so the build.
 - **Managed settings** (`/etc/claude-code/managed-settings.json`, root-owned, world-readable, valid
   JSON; the path is *confirmed*) hold the guard's hook for every tool, with a short `timeout`, and
   (**Proposed**) `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
-  memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the `permissions.deny`
+  memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the claude.ai connectors
+  off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
+  (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`
   rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init` writes it.
 - **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
