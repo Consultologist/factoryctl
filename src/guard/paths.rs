@@ -27,25 +27,12 @@ pub enum Location {
     Unchecked(String),
 }
 
-/// A build's repository roots: the checkout, each content repository's checkout and
-/// each worktree: a direct child of the worktrees folder that is a real directory
-/// (not a symbolic link) holding a `.git` entry.
+/// A build's roots: the checkout, each content repository's checkout and the
+/// worktrees folder (a worktree is rooted by position below it, never by listing).
 pub fn repo_roots(build: &BuildConfig) -> Vec<PathBuf> {
     let mut roots = vec![build.checkout.clone()];
     roots.extend(build.content_repositories.iter().map(|(_, p)| p.clone()));
-    let folder = resolve(&build.worktrees, Path::new("/")).unwrap_or(build.worktrees.clone());
-    if let Ok(entries) = std::fs::read_dir(&folder) {
-        let mut children: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
-                    && std::fs::symlink_metadata(p.join(".git")).is_ok()
-            })
-            .collect();
-        children.sort();
-        roots.extend(children);
-    }
+    roots.push(build.worktrees.clone());
     roots
 }
 
@@ -102,6 +89,12 @@ fn push_all(
 /// followed in the part that exists. A component that does not exist is kept as
 /// written; anything else that cannot be checked is an error with its reason.
 fn resolve(path: &Path, base: &Path) -> Result<PathBuf, String> {
+    resolve_with(path, base, false)
+}
+
+/// As `resolve`; with `keep_last` the last component is kept exactly as written
+/// (a final symbolic link is not followed).
+fn resolve_with(path: &Path, base: &Path, keep_last: bool) -> Result<PathBuf, String> {
     if !base.is_absolute() {
         return Err(format!(
             "the working directory is not absolute: {}",
@@ -118,6 +111,10 @@ fn resolve(path: &Path, base: &Path) -> Result<PathBuf, String> {
             continue;
         }
         let candidate = resolved.join(&c);
+        if keep_last && pending.is_empty() {
+            resolved = candidate;
+            continue;
+        }
         match std::fs::symlink_metadata(&candidate) {
             Ok(m) if m.file_type().is_symlink() => {
                 links += 1;
@@ -136,21 +133,6 @@ fn resolve(path: &Path, base: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-/// `.` and `..` applied lexically, no file system access.
-fn clean(path: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(n) => out.push(n),
-            _ => {}
-        }
-    }
-    out
-}
-
 fn relative(root: &Path, path: &Path) -> Option<String> {
     let rest = path.strip_prefix(root).ok()?;
     Some(
@@ -164,7 +146,7 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
-/// Classify an absolute path against the builds' Claude config and repository roots.
+/// Classify an absolute path against the builds' Claude config and roots.
 fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Location {
     let root = Path::new("/");
     for b in builds {
@@ -180,23 +162,56 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Loca
     }
     let mut best: Option<(usize, Location)> = None;
     for b in builds {
+        let mut resolved = Vec::new();
         for r in repo_roots(b) {
-            let r = match resolve(&r, root) {
-                Ok(r) => r,
+            match resolve(&r, root) {
+                Ok(r) => resolved.push(r),
                 Err(e) => return Location::Unchecked(e),
-            };
-            if let Some(rel) = relative(&r, abs) {
-                let depth = r.components().count();
-                if best.as_ref().is_none_or(|(d, _)| depth > *d) {
-                    best = Some((
-                        depth,
-                        Location::Repo {
-                            build: b.name.clone(),
-                            root: r,
-                            rel,
-                        },
+            }
+        }
+        for (i, a) in resolved.iter().enumerate() {
+            for c in &resolved[i + 1..] {
+                if a.starts_with(c) || c.starts_with(a) {
+                    return Location::Unchecked(format!(
+                        "the roots {} and {} are nested",
+                        a.display(),
+                        c.display()
                     ));
                 }
+            }
+        }
+        // The last root is the worktrees folder.
+        let folder = resolved.pop().unwrap_or_default();
+        let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+        for r in resolved {
+            if let Some(rel) = relative(&r, abs) {
+                candidates.push((r, rel));
+            }
+        }
+        if let Some(below) = relative(&folder, abs) {
+            let (child, rest) = match below.split_once('/') {
+                Some((c, r)) => (c.to_string(), r.to_string()),
+                None => (below.clone(), String::new()),
+            };
+            if child.is_empty() {
+                return Location::Unchecked(format!(
+                    "{} is the worktrees folder itself",
+                    abs.display()
+                ));
+            }
+            candidates.push((folder.join(child), rest));
+        }
+        for (r, rel) in candidates {
+            let depth = r.components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                best = Some((
+                    depth,
+                    Location::Repo {
+                        build: b.name.clone(),
+                        root: r,
+                        rel,
+                    },
+                ));
             }
         }
     }
@@ -206,12 +221,14 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Loca
     }
 }
 
-/// The lexically cleaned and the symbolic-link-resolved location of `path`.
+/// The parent-resolved (last component as written) and the fully resolved
+/// location of `path`.
 fn both(path: &Path, cwd: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup) -> Vec<Location> {
     let mut out = Vec::new();
-    if cwd.is_absolute() {
-        out.push(classify(&clean(&cwd.join(path)), builds, homes));
-    }
+    out.push(match resolve_with(path, cwd, true) {
+        Ok(abs) => classify(&abs, builds, homes),
+        Err(e) => Location::Unchecked(e),
+    });
     out.push(match resolve(path, cwd) {
         Ok(abs) => classify(&abs, builds, homes),
         Err(e) => Location::Unchecked(e),
@@ -229,8 +246,8 @@ fn dedupe(v: Vec<Location>) -> Vec<Location> {
     out
 }
 
-/// Where the path a tool names is, as the guard matches it: the lexically cleaned
-/// location and the symlink-resolved one (deduplicated, never empty). The guard
+/// Where the path a tool names is, as the guard matches it: the parent-resolved
+/// location (last component as written) and the fully resolved one (deduplicated, never empty). The guard
 /// refuses if any of them is protected or `Unchecked`.
 pub fn locate(
     path: &str,
@@ -262,5 +279,9 @@ pub fn locate(
         }
         first_elsewhere.get_or_insert(locs);
     }
-    first_elsewhere.unwrap_or_else(|| both(Path::new(path), cwd, &all, homes))
+    first_elsewhere.unwrap_or_else(|| {
+        vec![Location::Unchecked(format!(
+            "no build user has a home to expand {path:?}"
+        ))]
+    })
 }

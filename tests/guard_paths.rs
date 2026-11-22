@@ -163,24 +163,66 @@ fn tilde_into_a_repository() {
 }
 
 #[test]
-fn tilde_without_a_home_is_elsewhere_of_the_literal() {
+fn tilde_without_a_home_is_unchecked() {
     let t = Tree::new();
     let mut b = t.build.clone();
     b.build_user = "nobody-here".into();
     let loc = locate("~/x", Path::new("/work"), &[b], &t.homes);
-    assert_eq!(loc, vec![Location::Elsewhere("/work/~/x".into())]);
+    assert!(
+        matches!(loc.as_slice(), [Location::Unchecked(_)]),
+        "{loc:?}"
+    );
 }
 
 #[test]
-fn most_specific_root_wins() {
+fn worktree_without_git_is_still_a_root() {
     let t = Tree::new();
-    let mut b = t.build.clone();
-    b.worktrees = b.checkout.join("wt");
-    fs::create_dir_all(b.worktrees.join("a")).unwrap();
-    fs::write(b.worktrees.join("a/.git"), "x").unwrap();
-    let p = b.worktrees.join("a/CLAUDE.md");
-    let loc = locate(p.to_str().unwrap(), Path::new("/"), &[b.clone()], &t.homes);
-    assert_eq!(repo(loc), (b.worktrees.join("a"), "CLAUDE.md".into()));
+    let w = t.build.worktrees.join("w");
+    let p = format!("{}/.github/ci.yml", w.display());
+    assert!(has_repo(&t.loc(&p, Path::new("/")), &w, ".github/ci.yml"));
+}
+
+#[test]
+fn the_worktrees_folder_itself_is_unchecked() {
+    let t = Tree::new();
+    let locs = t.loc(t.build.worktrees.to_str().unwrap(), Path::new("/"));
+    assert!(locs.iter().any(|l| matches!(l, Location::Unchecked(_))));
+}
+
+#[test]
+fn resolved_nesting_is_unchecked() {
+    let t = Tree::new();
+    fs::create_dir_all(t.build.checkout.join("wt")).unwrap();
+    fs::remove_dir_all(&t.build.worktrees).unwrap();
+    symlink(t.build.checkout.join("wt"), &t.build.worktrees).unwrap();
+    let locs = t.loc("x", &t.build.checkout);
+    assert!(
+        locs.iter()
+            .any(|l| matches!(l, Location::Unchecked(r) if r.contains("nested"))),
+        "{locs:?}"
+    );
+}
+
+#[test]
+fn symlinked_home_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().canonicalize().unwrap();
+    let via = real.join("via");
+    symlink(&real, &via).unwrap();
+    let build = fixture_build(&via);
+    fs::create_dir_all(&build.checkout).unwrap();
+    symlink("/tmp/x", build.checkout.join("CLAUDE.md")).unwrap();
+    let locs = locate(
+        "CLAUDE.md",
+        &build.checkout,
+        std::slice::from_ref(&build),
+        &TestHomes(via.clone()),
+    );
+    assert!(
+        locs.iter()
+            .any(|l| matches!(l, Location::Repo { rel, .. } if rel == "CLAUDE.md")),
+        "{locs:?}"
+    );
 }
 
 #[test]
@@ -188,10 +230,8 @@ fn repo_roots_lists_checkout_content_and_worktrees() {
     let t = Tree::new();
     let roots = repo_roots(&t.build);
     assert!(roots.contains(&t.build.checkout));
-    assert!(roots.contains(&t.wt()));
+    assert!(roots.contains(&t.build.worktrees));
     assert_eq!(roots.len(), 1 + 3 + 1);
-    fs::create_dir_all(t.build.worktrees.join("no-git")).unwrap();
-    assert_eq!(repo_roots(&t.build).len(), 1 + 3 + 1);
 }
 
 fn second_build(t: &Tree) -> BuildConfig {
@@ -230,6 +270,12 @@ fn symlinked_worktree_is_not_a_root() {
         t.build.worktrees.join("evil"),
     )
     .unwrap();
+    let via = t.build.worktrees.join("evil/ci.yml");
+    assert!(has_repo(
+        &t.loc(via.to_str().unwrap(), Path::new("/")),
+        &t.build.checkout,
+        ".github/ci.yml"
+    ));
     let p = format!("{}/.github/ci.yml", t.build.checkout.display());
     let locs = t.loc(&p, &t.wt());
     assert_eq!(
