@@ -59,6 +59,17 @@ const MAX_PAGES: usize = 100;
 /// 100. `key` names the array inside the answer (`check_runs`), or `None` when the answer is the
 /// array. More than 100 pages, or a page of the wrong shape, is an error.
 pub fn get_all(gh: &dyn Gh, path: &str, key: Option<&str>) -> Result<Vec<Value>, GhError> {
+    get_pages(gh, path, key, |_| Ok(()))
+}
+
+/// [`get_all`], showing each whole answer to `page` first, for fields beside the list
+/// (`total_count`). An error from `page` stops the reading.
+pub(crate) fn get_pages(
+    gh: &dyn Gh,
+    path: &str,
+    key: Option<&str>,
+    mut page_seen: impl FnMut(&Value) -> Result<(), GhError>,
+) -> Result<Vec<Value>, GhError> {
     let sep = if path.contains('?') { '&' } else { '?' };
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
@@ -67,6 +78,7 @@ pub fn get_all(gh: &dyn Gh, path: &str, key: Option<&str>) -> Result<Vec<Value>,
             &format!("{path}{sep}per_page={PER_PAGE}&page={page}"),
             &[],
         )?;
+        page_seen(&answer)?;
         let items = match key {
             None => answer.as_array(),
             Some(k) => answer.get(k).and_then(Value::as_array),

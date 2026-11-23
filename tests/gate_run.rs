@@ -253,6 +253,48 @@ fn wait_times_out() {
     assert!(puts(&gh).is_empty());
 }
 
+/// GitHub says the head has more runs than its pages list: the gate waits, and merges once all
+/// of them are listed and green.
+#[test]
+fn runs_not_all_listed_waits() {
+    let (_t, cfg, protected) = m39();
+    let mut incomplete = green();
+    incomplete["total_count"] = json!(2);
+    let mut script = Script::good(&cfg);
+    script.runs = vec![
+        (runs_path(HEAD), Ok(incomplete)),
+        (runs_path(HEAD), Ok(green())),
+    ];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::Merged {
+            pr: 12,
+            sha: HEAD.to_string()
+        }
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+}
+
+/// A check-runs answer without `total_count` is unreadable: never a merge.
+#[test]
+fn runs_without_total_count_never_merge() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.runs = vec![(
+        runs_path(HEAD),
+        Ok(json!({"check_runs": [
+            {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+        ]})),
+    )];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    not_yet(&got, "reading the check runs of PR #12");
+    assert!(puts(&gh).is_empty());
+}
+
 #[test]
 fn head_moved_restarts() {
     let (_t, cfg, protected) = m39();

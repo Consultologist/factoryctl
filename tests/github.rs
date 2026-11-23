@@ -374,14 +374,16 @@ mod area_lookups {
         ok(
             &mut gh,
             &format!("{R}/commits/abc/check-runs?per_page=100&page=1"),
-            json!({"check_runs": (0..100).map(run).collect::<Vec<_>>()}),
+            json!({"total_count": 102, "check_runs": (0..100).map(run).collect::<Vec<_>>()}),
         );
         ok(
             &mut gh,
             &format!("{R}/commits/abc/check-runs?per_page=100&page=2"),
-            json!({"check_runs": [run(100), {"id": 101, "name": "lint", "status": "in_progress", "conclusion": null}]}),
+            json!({"total_count": 102, "check_runs": [run(100), {"id": 101, "name": "lint", "status": "in_progress", "conclusion": null}]}),
         );
-        let runs = check_runs(&gh, &cfg, "abc").unwrap();
+        let all = check_runs(&gh, &cfg, "abc").unwrap();
+        assert_eq!(all.total, 102);
+        let runs = all.runs;
         assert_eq!(runs.len(), 102);
         assert_eq!(runs[101].conclusion, None);
         assert_eq!(runs[100].conclusion.as_deref(), Some("success"));
@@ -394,9 +396,61 @@ mod area_lookups {
         ok(
             &mut gh,
             &format!("{R}/commits/abc/check-runs?per_page=100&page=1"),
-            json!({"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}),
+            json!({"total_count": 1, "check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}),
         );
         assert!(check_runs(&gh, &cfg, "abc").is_err());
+    }
+
+    /// `total_count` is how the gate knows every run was listed: without it, or not a number,
+    /// on any page, the answer is an error.
+    #[test]
+    fn check_runs_without_total_count_is_error() {
+        let (_t, cfg) = cfg();
+        let run = |i: u64| json!({"id": i, "name": "test", "status": "completed", "conclusion": "success"});
+        let page1 = format!("{R}/commits/abc/check-runs?per_page=100&page=1");
+        let page2 = format!("{R}/commits/abc/check-runs?per_page=100&page=2");
+        let mut none = FakeGh::new();
+        ok(&mut none, &page1, json!({"check_runs": [run(1)]}));
+        assert!(check_runs(&none, &cfg, "abc").is_err(), "absent");
+        let mut text = FakeGh::new();
+        ok(
+            &mut text,
+            &page1,
+            json!({"total_count": "1", "check_runs": [run(1)]}),
+        );
+        assert!(check_runs(&text, &cfg, "abc").is_err(), "not a number");
+        let mut second = FakeGh::new();
+        ok(
+            &mut second,
+            &page1,
+            json!({"total_count": 101, "check_runs": (0..100).map(run).collect::<Vec<_>>()}),
+        );
+        ok(&mut second, &page2, json!({"check_runs": [run(100)]}));
+        assert!(
+            check_runs(&second, &cfg, "abc").is_err(),
+            "absent on page 2"
+        );
+    }
+
+    /// The largest `total_count` of any page is kept, so a count that grows while the pages are
+    /// read still shows a run missing.
+    #[test]
+    fn check_runs_total_is_largest() {
+        let (_t, cfg) = cfg();
+        let run = |i: u64| json!({"id": i, "name": "test", "status": "completed", "conclusion": "success"});
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &format!("{R}/commits/abc/check-runs?per_page=100&page=1"),
+            json!({"total_count": 103, "check_runs": (0..100).map(run).collect::<Vec<_>>()}),
+        );
+        ok(
+            &mut gh,
+            &format!("{R}/commits/abc/check-runs?per_page=100&page=2"),
+            json!({"total_count": 101, "check_runs": [run(100)]}),
+        );
+        let all = check_runs(&gh, &cfg, "abc").unwrap();
+        assert_eq!((all.runs.len(), all.total), (101, 103));
     }
 
     #[test]
@@ -421,12 +475,12 @@ mod area_lookups {
             ok(
                 &mut gh,
                 &format!("{R}/commits/abc/check-runs?per_page=100&page=1"),
-                json!({"check_runs": [{"id": 1, "name": "t", "status": "completed", "conclusion": c}]}),
+                json!({"total_count": 1, "check_runs": [{"id": 1, "name": "t", "status": "completed", "conclusion": c}]}),
             );
             check_runs(&gh, &cfg, "abc")
         };
         assert!(runs(json!({})).is_err());
-        assert_eq!(runs(Value::Null).unwrap()[0].conclusion, None);
+        assert_eq!(runs(Value::Null).unwrap().runs[0].conclusion, None);
     }
 
     #[test]

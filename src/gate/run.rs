@@ -135,6 +135,7 @@ fn gather(
         pr: None,
         files: Vec::new(),
         runs: Vec::new(),
+        runs_total: 0,
         newer_owner_comment: false,
         expected_base: cfg.integration_branch.clone(),
         expected_head: area_branch(cfg, area),
@@ -147,8 +148,10 @@ fn gather(
     let n = found.number;
     let pr = read_detail(gh, cfg, n)?;
     facts.files = pr_files(gh, cfg, n).map_err(|e| format!("reading the files of PR #{n}: {e}"))?;
-    facts.runs = check_runs(gh, cfg, &pr.head_sha)
+    let runs = check_runs(gh, cfg, &pr.head_sha)
         .map_err(|e| format!("reading the check runs of PR #{n} at {}: {e}", pr.head_sha))?;
+    facts.runs = runs.runs;
+    facts.runs_total = runs.total;
     facts.newer_owner_comment = owner_comment_since(gh, cfg, issue, session_started)
         .map_err(|e| format!("reading the comments on issue #{issue}: {e}"))?;
     let after = read_detail(gh, cfg, n)?;

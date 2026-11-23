@@ -6,7 +6,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::{Gh, GhError, Method, get_all, parse_time};
+use super::{Gh, GhError, Method, get_all, get_pages, parse_time};
 use crate::config::BuildConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +43,15 @@ pub struct CheckRun {
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
+}
+
+/// The check runs on one commit, and how many GitHub says it has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRuns {
+    /// Every run the pages listed.
+    pub runs: Vec<CheckRun>,
+    /// The largest `total_count` of any page: more than `runs.len()` means some were not listed.
+    pub total: u64,
 }
 
 fn err(message: String) -> GhError {
@@ -215,22 +224,31 @@ pub fn pr_files(gh: &dyn Gh, cfg: &BuildConfig, number: u64) -> Result<Vec<PrFil
         .collect()
 }
 
-pub fn check_runs(gh: &dyn Gh, cfg: &BuildConfig, sha: &str) -> Result<Vec<CheckRun>, GhError> {
-    get_all(
+/// Every check run on `sha` (GitHub's default, `filter=latest`), and its `total_count`, which
+/// every page must carry.
+pub fn check_runs(gh: &dyn Gh, cfg: &BuildConfig, sha: &str) -> Result<CheckRuns, GhError> {
+    let mut total = 0;
+    let listed = get_pages(
         gh,
         &format!("{}/commits/{}/check-runs", repo(cfg), enc(sha)),
         Some("check_runs"),
-    )?
-    .iter()
-    .map(|c| {
-        Ok(CheckRun {
-            id: u64_of(c, "id", "a check run")?,
-            name: str_of(c, "name", "a check run")?.to_string(),
-            status: str_of(c, "status", "a check run")?.to_string(),
-            conclusion: opt_str(c, "conclusion", "a check run")?,
+        |page| {
+            total = total.max(u64_of(page, "total_count", "a page of check runs")?);
+            Ok(())
+        },
+    )?;
+    let runs = listed
+        .iter()
+        .map(|c| {
+            Ok(CheckRun {
+                id: u64_of(c, "id", "a check run")?,
+                name: str_of(c, "name", "a check run")?.to_string(),
+                status: str_of(c, "status", "a check run")?.to_string(),
+                conclusion: opt_str(c, "conclusion", "a check run")?,
+            })
         })
-    })
-    .collect()
+        .collect::<Result<_, GhError>>()?;
+    Ok(CheckRuns { runs, total })
 }
 
 /// True if the owner commented or edited a comment on the issue after `since`.

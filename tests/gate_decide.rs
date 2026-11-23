@@ -54,6 +54,7 @@ fn good() -> GateFacts {
         pr: Some(pr()),
         files: vec![file("src/a.rs"), file("src/b.rs")],
         runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
+        runs_total: 2,
         newer_owner_comment: false,
         expected_base: "m39-integration".to_string(),
         expected_head: "m39/area-03".to_string(),
@@ -181,6 +182,21 @@ fn rows() -> Vec<Row> {
             "no_runs_waits",
             Want::Wait,
             "no check runs on PR #12",
+            |f| {
+                f.runs.clear();
+                f.runs_total = 0;
+            },
+        ),
+        row(
+            "runs_incomplete_waits",
+            Want::Wait,
+            "PR #12 lists 2 of 3 check runs",
+            |f| f.runs_total = 3,
+        ),
+        row(
+            "no_runs_listed_of_some_waits",
+            Want::Wait,
+            "PR #12 lists 0 of 2 check runs",
             |f| f.runs.clear(),
         ),
         row("pending_waits", Want::Wait, "lint", |f| {
@@ -190,7 +206,8 @@ fn rows() -> Vec<Row> {
             f.runs.push(run(3, "test", "queued", None))
         }),
         row("required_absent_waits", Want::Wait, "test", |f| {
-            f.runs = vec![done(2, "lint", "success")]
+            f.runs = vec![done(2, "lint", "success")];
+            f.runs_total = 1;
         }),
         row(
             "required_skipped_not_yet",
@@ -228,17 +245,23 @@ fn rows() -> Vec<Row> {
         row("other_no_conclusion_not_yet", Want::NotYet, "lint", |f| {
             f.runs[1] = run(2, "lint", "completed", None)
         }),
-        row("rerun_counts_latest", Want::Merge, HEAD, |f| {
-            f.runs = vec![
-                done(1, "test", "failure"),
-                done(2, "test", "success"),
-                done(3, "lint", "success"),
-            ]
-        }),
+        // Every run counts, as in M39: a later success does not hide an earlier failure.
         row(
-            "rerun_counts_latest_by_id_not_order",
-            Want::Merge,
-            HEAD,
+            "two_runs_one_failed_not_yet",
+            Want::NotYet,
+            "test=failure",
+            |f| {
+                f.runs = vec![
+                    done(1, "test", "failure"),
+                    done(2, "test", "success"),
+                    done(3, "lint", "success"),
+                ]
+            },
+        ),
+        row(
+            "two_runs_one_failed_any_order_not_yet",
+            Want::NotYet,
+            "test=failure",
             |f| {
                 f.runs = vec![
                     done(3, "lint", "success"),
@@ -246,6 +269,18 @@ fn rows() -> Vec<Row> {
                     done(1, "test", "failure"),
                 ]
             },
+        ),
+        row(
+            "other_two_runs_one_failed_not_yet",
+            Want::NotYet,
+            "lint=failure",
+            |f| f.runs.push(done(3, "lint", "failure")),
+        ),
+        row(
+            "older_run_pending_waits",
+            Want::Wait,
+            "test=in_progress",
+            |f| f.runs.push(run(0, "test", "in_progress", None)),
         ),
         row("rerun_newer_failure", Want::NotYet, "test=failure", |f| {
             f.runs = vec![

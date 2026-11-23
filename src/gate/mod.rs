@@ -3,11 +3,14 @@
 //! [`decide`] is the rules of docs/06 layer 3 as a pure decision over facts already read from
 //! GitHub. The first rule that applies decides; only when every rule is positively met does it
 //! return [`GateStep::Merge`], carrying the head SHA the facts were read for.
+//!
+//! Every check run GitHub lists for the head counts, as in M39: all of them must be listed
+//! (`total_count`) and completed, every run of a required check must succeed, and every other
+//! run must conclude in `accepted_conclusions`. There is no "latest run per name": a failed run
+//! stays failed until GitHub stops listing it.
 
 pub mod built;
 pub mod run;
-
-use std::collections::BTreeMap;
 
 use crate::config::{Gate, Labels};
 use crate::github::area::{CheckRun, PrDetail, PrFile};
@@ -22,6 +25,9 @@ pub struct GateFacts {
     pub files: Vec<PrFile>,
     /// Every check run on the PR's head, all pages.
     pub runs: Vec<CheckRun>,
+    /// How many check runs GitHub says the head has (`total_count`); more than `runs` holds
+    /// means some were not listed.
+    pub runs_total: u64,
     /// The owner commented on the area issue after the last session started.
     pub newer_owner_comment: bool,
     /// The PR's base must be this: the build's integration branch.
@@ -104,22 +110,23 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         return GateStep::NeedsOwner("no required checks are configured".to_string());
     }
 
-    // 6. every check run completed, and every required check reported. The latest run (highest
-    // id) of each name counts: a re-run replaces an earlier result.
+    // 6. every check run listed, every run completed, and every required check reported. Every
+    // run counts, as in M39: GitHub's latest runs (`filter=latest`) may still hold several of one
+    // name, and a later success never hides a failure, so a run a workflow creates under a
+    // required name cannot cover a red one.
+    let listed = facts.runs.len() as u64;
+    if listed < facts.runs_total {
+        return GateStep::WaitForChecks(format!(
+            "PR #{n} lists {listed} of {} check runs",
+            facts.runs_total
+        ));
+    }
     if facts.runs.is_empty() {
         return GateStep::WaitForChecks(format!("no check runs on PR #{n} yet"));
     }
-    let mut latest: BTreeMap<&str, &CheckRun> = BTreeMap::new();
-    for r in &facts.runs {
-        match latest.get(r.name.as_str()) {
-            Some(seen) if seen.id >= r.id => {}
-            _ => {
-                latest.insert(r.name.as_str(), r);
-            }
-        }
-    }
-    let pending: Vec<String> = latest
-        .values()
+    let pending: Vec<String> = facts
+        .runs
+        .iter()
         .filter(|r| r.status != "completed")
         .map(|r| format!("{}={}", r.name, r.status))
         .collect();
@@ -133,7 +140,7 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         .required_checks
         .iter()
         .map(String::as_str)
-        .filter(|c| !latest.contains_key(c))
+        .filter(|c| !facts.runs.iter().any(|r| r.name == *c))
         .collect();
     if !absent.is_empty() {
         return GateStep::WaitForChecks(format!(
@@ -142,13 +149,13 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         ));
     }
 
-    // 7. every required check concluded success
-    let red_required: Vec<String> = gate
-        .required_checks
+    // 7. every run of a required check concluded success
+    let red_required: Vec<String> = facts
+        .runs
         .iter()
-        .filter_map(|c| latest.get(c.as_str()))
+        .filter(|r| gate.required_checks.contains(&r.name))
         .filter(|r| r.conclusion.as_deref() != Some("success"))
-        .map(|r| outcome(r))
+        .map(outcome)
         .collect();
     if !red_required.is_empty() {
         return GateStep::NotYet(format!(
@@ -157,16 +164,17 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         ));
     }
 
-    // 8. every other check concluded in accepted_conclusions
-    let red_other: Vec<String> = latest
-        .values()
+    // 8. every other run concluded in accepted_conclusions
+    let red_other: Vec<String> = facts
+        .runs
+        .iter()
         .filter(|r| !gate.required_checks.contains(&r.name))
         .filter(|r| {
             !r.conclusion
                 .as_ref()
                 .is_some_and(|c| gate.accepted_conclusions.contains(c))
         })
-        .map(|r| outcome(r))
+        .map(outcome)
         .collect();
     if !red_other.is_empty() {
         return GateStep::NotYet(format!(
