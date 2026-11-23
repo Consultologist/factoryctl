@@ -11,7 +11,7 @@ use std::path::Path;
 use nix::fcntl::OFlag;
 use sha1::{Digest, Sha1};
 
-use super::{Entry, SUBMODULE, SYMLINK};
+use super::{Entry, SUBMODULE, SYMLINK, any_depth_under};
 use crate::protected::Protected;
 
 /// The git blob id of `content`: SHA-1 of `blob <len>\0<content>`, lower-case hex.
@@ -37,8 +37,8 @@ pub enum LinkTarget {
     /// link (see [`super::compare`]).
     Folder,
     /// A directory no build accepts a link to, and why: one that cannot be resolved, outside the
-    /// checkout, in a `.git`, the checkout itself, a protected folder or one inside it, or one
-    /// holding a root-anchored protected folder.
+    /// checkout, in a `.git`, the checkout itself, a protected folder or one inside it, one
+    /// holding a root-anchored protected path, or one a multi-folder `**/` pattern lies under.
     FolderRefused(String),
     /// Anything else, and why: a missing or unreadable target, a fifo, a socket, a device, a
     /// file inside a `.git` directory, a protected file, or any other file outside the checkout.
@@ -220,7 +220,8 @@ fn link_target(full: &Path, ctx: &Walk) -> LinkTarget {
 
 /// A link whose target is a directory: [`LinkTarget::Folder`] only when its canonical target is
 /// inside the canonical root, is not the root itself, has no `.git` component, is not protected
-/// nor inside a protected folder, and holds no root-anchored protected folder. Anything else is
+/// nor inside a protected folder, holds no root-anchored protected path, and does not end with
+/// a multi-folder `**/` pattern's leading folders. Anything else is
 /// [`LinkTarget::FolderRefused`], so that `refuse` names every folder link the same way.
 fn folder_target(full: &Path, ctx: &Walk) -> LinkTarget {
     let refused = |why: String| LinkTarget::FolderRefused(why);
@@ -243,16 +244,21 @@ fn folder_target(full: &Path, ctx: &Walk) -> LinkTarget {
     if ctx.protected.matches(rel).is_some() {
         return refused(format!("it leads to the protected folder {rel}"));
     }
+    if let Some(p) = any_depth_under(ctx.protected, rel) {
+        return refused(format!(
+            "a protected pattern lies under its target: {}",
+            p.text
+        ));
+    }
     let held = ctx.protected.patterns.iter().find(|p| {
         !p.anywhere
-            && p.dir
             && p.body
                 .strip_prefix(rel)
                 .is_some_and(|rest| rest.starts_with('/'))
     });
     if let Some(p) = held {
         return refused(format!(
-            "it leads to a folder holding the protected folder {}",
+            "it leads to a folder holding the protected path {}",
             p.text
         ));
     }

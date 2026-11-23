@@ -111,14 +111,14 @@ fn anchored_under<'a>(protected: &'a Protected, link: &str) -> Option<&'a Patter
 }
 
 /// The first `**/` pattern of several segments `s1/../sn` whose leading segments `s1/../sk`
-/// (`k < n`) are the whole last segments of `link`: its protected path would lead through the
-/// link by name. A one-segment `**/` pattern needs no check here: it would match the link's
-/// own path, which `compare` refuses first.
-fn any_depth_under<'a>(protected: &'a Protected, link: &str) -> Option<&'a Pattern> {
-    let link: Vec<&str> = link.split('/').collect();
+/// (`k < n`) are the whole last segments of `path` (a folder link's path, or its target's): its
+/// protected path would lie, by name, under that folder. A one-segment `**/` pattern needs no
+/// check here: it would match `path` itself, which is refused first.
+fn any_depth_under<'a>(protected: &'a Protected, path: &str) -> Option<&'a Pattern> {
+    let path: Vec<&str> = path.split('/').collect();
     protected.patterns.iter().find(|p| {
         let body: Vec<&str> = p.body.split('/').collect();
-        p.anywhere && (1..body.len()).any(|k| link.ends_with(&body[..k]))
+        p.anywhere && (1..body.len()).any(|k| path.ends_with(&body[..k]))
     })
 }
 

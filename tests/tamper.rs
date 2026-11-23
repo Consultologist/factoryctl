@@ -777,7 +777,7 @@ fn folder_link_to_protected_target_still_compared() {
 fn folder_link_to_root_or_protected_folder_fails() {
     type Make = fn(&mut Case);
     type Row<'a> = (&'a str, &'a [&'a str], &'a str, Make, Option<&'a str>);
-    let rows: [Row; 7] = [
+    let rows: [Row; 8] = [
         (
             "the root",
             &[],
@@ -825,7 +825,17 @@ fn folder_link_to_root_or_protected_folder_fails() {
                 c.github_blob("data/keys/f.txt", "100644", b"x");
                 symlink("data", c.root().join("l")).unwrap();
             },
-            Some("it leads to a folder holding the protected folder data/keys/"),
+            Some("it leads to a folder holding the protected path data/keys/"),
+        ),
+        (
+            "holding an anchored protected file",
+            &[],
+            "l",
+            |c| symlink("docs", c.root().join("l")).unwrap(),
+            Some(
+                "it leads to a folder holding the protected path \
+                 docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md",
+            ),
         ),
         (
             "a venv's lib64",
@@ -901,6 +911,35 @@ fn folder_link_over_any_depth_pattern_fails() {
         )])
     {
         failures.push(format!("row two leading folders: {got:?}"));
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A folder link whose target's path ends with a multi-folder `**/` pattern's leading folders
+/// fails: the protected path would lie, by name, under the target the walk reads.
+#[test]
+fn folder_link_target_under_any_depth_pattern_fails() {
+    let pattern = "**/docs/secret.md";
+    let why = format!("a protected pattern lies under its target: {pattern}");
+    let rows: [(&str, &str, Option<&str>); 4] = [
+        ("target p/docs", "p/docs", Some(&why)),
+        ("target p/docsx", "p/docsx", None),
+        ("target q/r/docs", "q/r/docs", Some(&why)),
+        ("target docs at the root", "docs", Some(&why)),
+    ];
+    let mut failures = Vec::new();
+    for (name, target, refused) in rows {
+        let c = base();
+        folder(&c, target);
+        symlink(c.root().join(target), c.root().join("l")).unwrap();
+        let got = c.check_with(&m39_with_extra(&[pattern]), INSIDE);
+        let want = match refused {
+            None => Ok(vec!["l".to_string()]),
+            Some(why) => Err(vec![link_refused("l", why)]),
+        };
+        if got != want {
+            failures.push(format!("row {name}: {got:?}"));
+        }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
