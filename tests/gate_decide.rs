@@ -1,0 +1,316 @@
+//! The gate's table: every rule of docs/06 layer 3, in order, as a pure decision.
+
+mod common;
+
+use factoryctl::config::BuildConfig;
+use factoryctl::gate::{GateFacts, GateStep, decide};
+use factoryctl::github::area::{CheckRun, PrDetail, PrFile};
+use factoryctl::protected::Protected;
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn pr() -> PrDetail {
+    PrDetail {
+        number: 12,
+        draft: false,
+        head_sha: HEAD.to_string(),
+        labels: vec!["m39-area".to_string()],
+        changed_files: 2,
+        base: "m39-integration".to_string(),
+        head_ref: "m39/area-03".to_string(),
+    }
+}
+
+fn file(name: &str) -> PrFile {
+    PrFile {
+        filename: name.to_string(),
+        previous_filename: None,
+    }
+}
+
+fn renamed(from: &str, to: &str) -> PrFile {
+    PrFile {
+        filename: to.to_string(),
+        previous_filename: Some(from.to_string()),
+    }
+}
+
+fn run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        id,
+        name: name.to_string(),
+        status: status.to_string(),
+        conclusion: conclusion.map(str::to_string),
+    }
+}
+
+fn done(id: u64, name: &str, conclusion: &str) -> CheckRun {
+    run(id, name, "completed", Some(conclusion))
+}
+
+/// A PR that passes every rule: two ordinary files, `test` and `lint` green.
+fn good() -> GateFacts {
+    GateFacts {
+        pr: Some(pr()),
+        files: vec![file("src/a.rs"), file("src/b.rs")],
+        runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
+        newer_owner_comment: false,
+    }
+}
+
+#[derive(Debug)]
+enum Want {
+    Merge,
+    Wait,
+    NotYet,
+    Owner,
+}
+
+struct Row {
+    name: &'static str,
+    facts: GateFacts,
+    want: Want,
+    reason: &'static str,
+}
+
+fn row(
+    name: &'static str,
+    want: Want,
+    reason: &'static str,
+    edit: impl FnOnce(&mut GateFacts),
+) -> Row {
+    let mut facts = good();
+    edit(&mut facts);
+    Row {
+        name,
+        facts,
+        want,
+        reason,
+    }
+}
+
+fn with_pr(edit: impl FnOnce(&mut PrDetail)) -> impl FnOnce(&mut GateFacts) {
+    move |f: &mut GateFacts| {
+        if let Some(p) = f.pr.as_mut() {
+            edit(p);
+        }
+    }
+}
+
+fn rows() -> Vec<Row> {
+    vec![
+        row("no_pr", Want::NotYet, "no open PR", |f| f.pr = None),
+        row(
+            "draft",
+            Want::NotYet,
+            "PR #12 is still a draft",
+            with_pr(|p| p.draft = true),
+        ),
+        row(
+            "needs_decision_label",
+            Want::Owner,
+            "PR #12 is labelled needs-decision",
+            with_pr(|p| p.labels.push("needs-decision".to_string())),
+        ),
+        row(
+            "short_file_list",
+            Want::Owner,
+            "PR #12 lists 2 of 3001 files",
+            with_pr(|p| p.changed_files = 3001),
+        ),
+        row(
+            "protected_file",
+            Want::Owner,
+            "PR #12 changes protected paths: .github/workflows/ci.yml",
+            |f| f.files[1] = file(".github/workflows/ci.yml"),
+        ),
+        row(
+            "protected_paths_all_named",
+            Want::Owner,
+            "PR #12 changes protected paths: CLAUDE.md, docs/AGENTS.md",
+            |f| f.files = vec![file("CLAUDE.md"), file("docs/AGENTS.md")],
+        ),
+        row("renamed_from_protected", Want::Owner, ".github/x", |f| {
+            f.files[1] = renamed(".github/x", "src/x")
+        }),
+        row(
+            "renamed_to_protected",
+            Want::Owner,
+            "src/.claude/settings.json",
+            |f| f.files[1] = renamed("src/settings.json", "src/.claude/settings.json"),
+        ),
+        row("unjudgeable_path_is_protected", Want::Owner, "../x", |f| {
+            f.files[1] = file("../x")
+        }),
+        row(
+            "unjudgeable_previous_path_is_protected",
+            Want::Owner,
+            "/etc/x",
+            |f| f.files[1] = renamed("/etc/x", "src/x"),
+        ),
+        row(
+            "empty_path_is_protected",
+            Want::Owner,
+            "PR #12 changes protected paths: \"\"",
+            |f| f.files[1] = file(""),
+        ),
+        row("no_runs_waits", Want::Wait, "PR #12", |f| f.runs.clear()),
+        row("pending_waits", Want::Wait, "lint", |f| {
+            f.runs[1] = run(2, "lint", "in_progress", None)
+        }),
+        row("queued_rerun_waits", Want::Wait, "test", |f| {
+            f.runs.push(run(3, "test", "queued", None))
+        }),
+        row("required_absent_waits", Want::Wait, "test", |f| {
+            f.runs = vec![done(2, "lint", "success")]
+        }),
+        row(
+            "required_skipped_not_yet",
+            Want::NotYet,
+            "test=skipped",
+            |f| f.runs[0] = done(1, "test", "skipped"),
+        ),
+        row(
+            "required_neutral_not_yet",
+            Want::NotYet,
+            "test=neutral",
+            |f| f.runs[0] = done(1, "test", "neutral"),
+        ),
+        row(
+            "required_failure_not_yet",
+            Want::NotYet,
+            "test=failure",
+            |f| f.runs[0] = done(1, "test", "failure"),
+        ),
+        row(
+            "required_no_conclusion_not_yet",
+            Want::NotYet,
+            "test",
+            |f| f.runs[0] = run(1, "test", "completed", None),
+        ),
+        row("other_skipped_merges", Want::Merge, HEAD, |f| {
+            f.runs[1] = done(2, "lint", "skipped")
+        }),
+        row("other_neutral_merges", Want::Merge, HEAD, |f| {
+            f.runs[1] = done(2, "lint", "neutral")
+        }),
+        row("other_failure_not_yet", Want::NotYet, "lint=failure", |f| {
+            f.runs[1] = done(2, "lint", "failure")
+        }),
+        row("other_no_conclusion_not_yet", Want::NotYet, "lint", |f| {
+            f.runs[1] = run(2, "lint", "completed", None)
+        }),
+        row("rerun_counts_latest", Want::Merge, HEAD, |f| {
+            f.runs = vec![
+                done(1, "test", "failure"),
+                done(2, "test", "success"),
+                done(3, "lint", "success"),
+            ]
+        }),
+        row(
+            "rerun_counts_latest_by_id_not_order",
+            Want::Merge,
+            HEAD,
+            |f| {
+                f.runs = vec![
+                    done(3, "lint", "success"),
+                    done(2, "test", "success"),
+                    done(1, "test", "failure"),
+                ]
+            },
+        ),
+        row("rerun_newer_failure", Want::NotYet, "test=failure", |f| {
+            f.runs = vec![
+                done(1, "test", "success"),
+                done(2, "test", "failure"),
+                done(3, "lint", "success"),
+            ]
+        }),
+        row(
+            "newer_ruling_not_yet",
+            Want::NotYet,
+            "a ruling was posted after the session started",
+            |f| f.newer_owner_comment = true,
+        ),
+        row("all_good_merges", Want::Merge, HEAD, |_| {}),
+        row(
+            "order_draft_before_label",
+            Want::NotYet,
+            "draft",
+            with_pr(|p| {
+                p.draft = true;
+                p.labels.push("needs-decision".to_string());
+            }),
+        ),
+        row(
+            "order_label_before_protected",
+            Want::Owner,
+            "needs-decision",
+            |f| {
+                f.files[1] = file(".github/x");
+                if let Some(p) = f.pr.as_mut() {
+                    p.labels.push("needs-decision".to_string());
+                }
+            },
+        ),
+        row(
+            "order_protected_before_checks",
+            Want::Owner,
+            ".github/x",
+            |f| {
+                f.files[1] = file(".github/x");
+                f.runs.clear();
+            },
+        ),
+        row("order_wait_before_red", Want::Wait, "lint", |f| {
+            f.runs = vec![done(1, "test", "failure"), run(2, "lint", "queued", None)];
+        }),
+        row(
+            "order_red_before_ruling",
+            Want::NotYet,
+            "test=failure",
+            |f| {
+                f.runs[0] = done(1, "test", "failure");
+                f.newer_owner_comment = true;
+            },
+        ),
+    ]
+}
+
+fn m39() -> (BuildConfig, Protected) {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let protected = Protected::for_build(&cfg).unwrap();
+    (cfg, protected)
+}
+
+#[test]
+fn decide_table() {
+    let (cfg, protected) = m39();
+    let mut failures = Vec::new();
+    for r in rows() {
+        let got = decide(&r.facts, &cfg.gate, &cfg.labels, &protected);
+        let (ok, text) = match (&r.want, &got) {
+            (Want::Merge, GateStep::Merge { pr, sha }) => (*pr == 12 && sha == HEAD, sha.clone()),
+            (Want::Wait, GateStep::WaitForChecks(s))
+            | (Want::NotYet, GateStep::NotYet(s))
+            | (Want::Owner, GateStep::NeedsOwner(s)) => (true, s.clone()),
+            _ => (false, String::new()),
+        };
+        if !ok || !text.contains(r.reason) {
+            failures.push(format!(
+                "{}: want {:?} containing {:?}, got {:?}",
+                r.name, r.want, r.reason, got
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn empty_required_checks_never_merges() {
+    let (mut cfg, protected) = m39();
+    cfg.gate.required_checks.clear();
+    let got = decide(&good(), &cfg.gate, &cfg.labels, &protected);
+    assert!(!matches!(got, GateStep::Merge { .. }), "got {got:?}");
+}

@@ -1,0 +1,180 @@
+//! The gate: whether an area's pull request is merged into the integration branch.
+//!
+//! [`decide`] is the rules of docs/06 layer 3 as a pure decision over facts already read from
+//! GitHub. The first rule that applies decides; only when every rule is positively met does it
+//! return [`GateStep::Merge`], carrying the head SHA the facts were read for.
+
+use std::collections::BTreeMap;
+
+use crate::config::{Gate, Labels};
+use crate::github::area::{CheckRun, PrDetail, PrFile};
+use crate::protected::Protected;
+
+/// What the gate knows about an area's pull request, all read for one head SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateFacts {
+    /// The open PR from the area's branch into the integration branch, if any.
+    pub pr: Option<PrDetail>,
+    /// Every file of the PR, all pages.
+    pub files: Vec<PrFile>,
+    /// Every check run on the PR's head, all pages.
+    pub runs: Vec<CheckRun>,
+    /// The owner commented on the area issue after the last session started.
+    pub newer_owner_comment: bool,
+}
+
+/// The gate's outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateStep {
+    /// Merge PR `pr`, and only if its head is still `sha`.
+    Merge { pr: u64, sha: String },
+    /// Checks are still running or not yet reported: ask again later.
+    WaitForChecks(String),
+    /// Not mergeable now: another session.
+    NotYet(String),
+    /// Stop: the owner is needed.
+    NeedsOwner(String),
+}
+
+/// The rules of docs/06 layer 3, in order. Never returns `Merge` unless every rule is met.
+pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Protected) -> GateStep {
+    // 1. an open PR
+    let Some(pr) = &facts.pr else {
+        return GateStep::NotYet("no open PR".to_string());
+    };
+    let n = pr.number;
+
+    // 2. not a draft
+    if pr.draft {
+        return GateStep::NotYet(format!("PR #{n} is still a draft"));
+    }
+
+    // 3. not labelled needs-decision
+    if pr.labels.contains(&labels.needs_decision) {
+        return GateStep::NeedsOwner(format!("PR #{n} is labelled {}", labels.needs_decision));
+    }
+
+    // 4. the file list is complete
+    let listed = facts.files.len() as u64;
+    if listed < pr.changed_files {
+        return GateStep::NeedsOwner(format!(
+            "PR #{n} lists {listed} of {} files",
+            pr.changed_files
+        ));
+    }
+
+    // 5. no protected path, old names of renamed files included. A path the matcher cannot
+    // judge (empty, absolute, `..`) is reported by `matches` as protected.
+    let touched: Vec<&str> = facts
+        .files
+        .iter()
+        .flat_map(|f| std::iter::once(f.filename.as_str()).chain(f.previous_filename.as_deref()))
+        .filter(|p| protected.matches(p).is_some())
+        .collect();
+    if !touched.is_empty() {
+        // An empty path is shown as `""` so the reason still names it.
+        let named: Vec<&str> = touched
+            .iter()
+            .map(|p| if p.is_empty() { "\"\"" } else { p })
+            .collect();
+        return GateStep::NeedsOwner(format!(
+            "PR #{n} changes protected paths: {}",
+            named.join(", ")
+        ));
+    }
+
+    // An empty required list would let anything through; config refuses it, and so does the gate.
+    if gate.required_checks.is_empty() {
+        return GateStep::NeedsOwner("no required checks are configured".to_string());
+    }
+
+    // 6. every check run completed, and every required check reported. The latest run (highest
+    // id) of each name counts: a re-run replaces an earlier result.
+    if facts.runs.is_empty() {
+        return GateStep::WaitForChecks(format!("no check runs on PR #{n} yet"));
+    }
+    let mut latest: BTreeMap<&str, &CheckRun> = BTreeMap::new();
+    for r in &facts.runs {
+        match latest.get(r.name.as_str()) {
+            Some(seen) if seen.id >= r.id => {}
+            _ => {
+                latest.insert(r.name.as_str(), r);
+            }
+        }
+    }
+    let pending: Vec<String> = latest
+        .values()
+        .filter(|r| r.status != "completed")
+        .map(|r| format!("{}={}", r.name, r.status))
+        .collect();
+    if !pending.is_empty() {
+        return GateStep::WaitForChecks(format!(
+            "checks on PR #{n} not finished: {}",
+            pending.join(", ")
+        ));
+    }
+    let absent: Vec<&str> = gate
+        .required_checks
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !latest.contains_key(c))
+        .collect();
+    if !absent.is_empty() {
+        return GateStep::WaitForChecks(format!(
+            "required checks on PR #{n} not reported: {}",
+            absent.join(", ")
+        ));
+    }
+
+    // 7. every required check concluded success
+    let red_required: Vec<String> = gate
+        .required_checks
+        .iter()
+        .filter_map(|c| latest.get(c.as_str()))
+        .filter(|r| r.conclusion.as_deref() != Some("success"))
+        .map(|r| outcome(r))
+        .collect();
+    if !red_required.is_empty() {
+        return GateStep::NotYet(format!(
+            "PR #{n} has required checks that did not succeed: {}",
+            red_required.join(", ")
+        ));
+    }
+
+    // 8. every other check concluded in accepted_conclusions
+    let red_other: Vec<String> = latest
+        .values()
+        .filter(|r| !gate.required_checks.contains(&r.name))
+        .filter(|r| {
+            !r.conclusion
+                .as_ref()
+                .is_some_and(|c| gate.accepted_conclusions.contains(c))
+        })
+        .map(|r| outcome(r))
+        .collect();
+    if !red_other.is_empty() {
+        return GateStep::NotYet(format!(
+            "PR #{n} has failing checks: {}",
+            red_other.join(", ")
+        ));
+    }
+
+    // 9. no ruling newer than the last session
+    if facts.newer_owner_comment {
+        return GateStep::NotYet("a ruling was posted after the session started".to_string());
+    }
+
+    // 10. merge exactly the head that was checked
+    GateStep::Merge {
+        pr: n,
+        sha: pr.head_sha.clone(),
+    }
+}
+
+fn outcome(r: &CheckRun) -> String {
+    format!(
+        "{}={}",
+        r.name,
+        r.conclusion.as_deref().unwrap_or("no conclusion")
+    )
+}
