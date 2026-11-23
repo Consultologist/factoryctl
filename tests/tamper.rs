@@ -389,12 +389,51 @@ fn symlink_compared_as_link() {
 }
 
 #[test]
-fn symlink_is_not_followed() {
-    // A link to a directory outside: its contents are never walked.
+fn symlink_not_on_github_fails() {
+    // A link to a directory outside, holding a CLAUDE.md: never followed, but the link itself
+    // is not GitHub's, so it fails even outside the protected paths.
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("CLAUDE.md"), b"x").unwrap();
+    let c = base();
+    symlink(outside.path(), c.root().join("vendored")).unwrap();
+    let errs = c.check().unwrap_err();
+    assert_eq!(
+        errs,
+        vec![format!(
+            "vendored is a symbolic link not in {BRANCH} on GitHub"
+        )]
+    );
+}
+
+#[test]
+fn unprotected_symlink_compared() {
+    // GitHub has the same link: passes.
     let mut c = base();
-    c.link("vendored", outside.path().to_str().unwrap());
+    c.link("src/lib.rs", "main.rs");
+    assert_eq!(c.check(), Ok(()));
+    // GitHub has it with another target.
+    let c2 = base();
+    symlink("../README.md", c2.root().join("src/lib.rs")).unwrap();
+    let mut tree = c2.tree.clone();
+    tree.push(
+        json!({ "path": "src/lib.rs", "mode": "120000", "type": "blob",
+        "sha": git_blob_sha(b"main.rs") }),
+    );
+    let gh = fake(
+        "m39-integration",
+        json!({ "truncated": false, "tree": tree }),
+    );
+    assert_eq!(
+        tamper_check(&gh, REPO, BRANCH, c2.root(), &m39()),
+        Err(vec![format!("src/lib.rs {DIFFERS}")])
+    );
+    // GitHub has a regular file there.
+    let c3 = base();
+    c3.remove("src/main.rs");
+    symlink("README.md", c3.root().join("src/main.rs")).unwrap();
+    c3.fails_naming("file on GitHub", "src/main.rs", DIFFERS);
+    // A link GitHub has but the checkout lacks, outside the protected paths: not a tamper.
+    c.remove("src/lib.rs");
     assert_eq!(c.check(), Ok(()));
 }
 
@@ -482,7 +521,6 @@ fn empty_github_tree_fails() {
         ".github/workflows/ci.yml",
         ".github/scripts/check.sh",
         ".claude/settings.json",
-        ".claude/current.json",
         RUNBOOK,
     ] {
         assert!(
@@ -490,6 +528,12 @@ fn empty_github_tree_fails() {
             "{path}: {errs:?}"
         );
     }
+    assert!(
+        errs.contains(&format!(
+            ".claude/current.json is a symbolic link not in {BRANCH} on GitHub"
+        )),
+        "{errs:?}"
+    );
     assert_eq!(errs.len(), 6, "{errs:?}");
 }
 
@@ -547,32 +591,61 @@ fn submodule_compared_by_presence() {
         "path": "vendor/lib", "mode": "160000", "type": "commit",
         "sha": "2222222222222222222222222222222222222222"
     }));
-    // The submodules' own files are GitHub's to hold in another repository: not walked.
+    // Submodules holding no protected files pass; their `.git` is skipped.
     c.disk_file(
         ".claude/plugins/tool/.git",
         b"gitdir: ../../../.git/modules/tool\n",
         0o644,
     );
-    c.disk_file(".claude/plugins/tool/CLAUDE.md", b"anything\n", 0o644);
     c.disk_file("vendor/lib/.git", b"gitdir: x\n", 0o644);
-    c.disk_file("vendor/lib/CLAUDE.md", b"anything\n", 0o644);
+    c.disk_file("vendor/lib/lib.rs", b"anything\n", 0o644);
     assert_eq!(c.check(), Ok(()));
 
     let submodules: BTreeSet<String> = [".claude/plugins/tool".to_string()].into();
     let disk = disk_entries(c.root(), &m39(), &submodules).unwrap();
     assert_eq!(disk[".claude/plugins/tool"], e("160000", ""));
 
+    // A submodule's contents are walked: a protected file inside one is refused.
+    c.disk_file("vendor/lib/CLAUDE.md", b"anything\n", 0o644);
+    c.fails_naming("inside submodule", "vendor/lib/CLAUDE.md", NOT_ON_GITHUB);
+    fs::remove_file(c.root().join("vendor/lib/CLAUDE.md")).unwrap();
+    c.disk_file(".claude/plugins/tool/x.md", b"anything\n", 0o644);
+    c.fails_naming(
+        "inside protected submodule",
+        ".claude/plugins/tool/x.md",
+        NOT_ON_GITHUB,
+    );
+
     // A protected submodule not initialised in the checkout (no `.git` in it) is missing.
     fs::remove_file(c.root().join(".claude/plugins/tool/.git")).unwrap();
+    c.fails_naming("uninitialised", ".claude/plugins/tool", MISSING);
+}
+
+#[test]
+fn unsearchable_directory_fails() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: root searches a mode 600 directory");
+        return;
+    }
+    // Listable but not searchable: whether it holds a `.git` cannot be read.
+    let c = base();
+    c.disk_file("secret/a.txt", b"x", 0o644);
+    let p = c.root().join("secret");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    let result = c.check();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    let errs = result.unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("secret/.git"), "{errs:?}");
+}
+
+#[test]
+fn socket_fails() {
+    let c = base();
+    let _listener = std::os::unix::net::UnixListener::bind(c.root().join("src/sock")).unwrap();
     let errs = c.check().unwrap_err();
-    assert!(
-        errs.contains(&format!(".claude/plugins/tool {MISSING}")),
-        "{errs:?}"
-    );
-    assert!(
-        errs.contains(&format!(".claude/plugins/tool/CLAUDE.md {NOT_ON_GITHUB}")),
-        "{errs:?}"
-    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("src/sock"), "{errs:?}");
 }
 
 #[test]
