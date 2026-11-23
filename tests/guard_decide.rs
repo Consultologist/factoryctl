@@ -540,3 +540,91 @@ fn parse_table() {
     assert_eq!(e.cwd, PathBuf::from("/home/builder"));
     assert_eq!(e.tool_input.get("command"), Some(&json!("ls")));
 }
+
+/// A second build of the same repository: same checkout and worktrees folder,
+/// its own runbook.
+fn sibling_build(t: &Tree) -> BuildConfig {
+    let mut b = t.build.clone();
+    b.name = "m40".into();
+    b.runbook = "docs/m40-runbook.md".into();
+    b
+}
+
+#[test]
+fn roots_shared_or_nested_check_every_build() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let co = t.checkout();
+    let m40 = sibling_build(&t);
+    // A build whose content repository lies inside m39's checkout.
+    let mut nested = t.build.clone();
+    nested.name = "nested".into();
+    nested.checkout = t.root.join("nested/checkout");
+    nested.worktrees = t.root.join("nested/worktrees");
+    nested.content_repositories = vec![("o/pkg".into(), t.build.checkout.join("vendor/pkg"))];
+    fs::create_dir_all(t.build.checkout.join("vendor/pkg")).unwrap();
+    let mut m39 = t.build.clone();
+    m39.protected_extra = vec!["vendor/".into()];
+    let write = |p: String| event("Write", json!({"file_path": p, "content": ""}), &wt);
+    let cases: Vec<(&str, Vec<BuildConfig>, Value, Expect)> = vec![
+        (
+            "shared checkout, m40's runbook, m40 alone",
+            vec![m40.clone()],
+            write(format!("{co}/docs/m40-runbook.md")),
+            Expect::Refuse("protected"),
+        ),
+        (
+            "shared checkout, m40's runbook, m39 and m40",
+            vec![t.build.clone(), m40.clone()],
+            write(format!("{co}/docs/m40-runbook.md")),
+            Expect::Refuse("protected"),
+        ),
+        (
+            "shared checkout, m40's runbook, m40 and m39",
+            vec![m40.clone(), t.build.clone()],
+            write(format!("{co}/docs/m40-runbook.md")),
+            Expect::Refuse("protected"),
+        ),
+        (
+            "shared worktrees folder, m40's runbook",
+            vec![t.build.clone(), m40.clone()],
+            write(format!("{wt}/docs/m40-runbook.md")),
+            Expect::Refuse("protected"),
+        ),
+        (
+            "shared worktrees folder, m39's runbook",
+            vec![m40.clone(), t.build.clone()],
+            write(format!(
+                "{wt}/docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
+            )),
+            Expect::Refuse("protected"),
+        ),
+        (
+            "content repository nested in another build's checkout",
+            vec![m39.clone(), nested.clone()],
+            write(format!("{co}/vendor/pkg/a.txt")),
+            Expect::Refuse("vendor/"),
+        ),
+        (
+            "content repository nested, the other order",
+            vec![nested.clone(), m39.clone()],
+            write(format!("{co}/vendor/pkg/a.txt")),
+            Expect::Refuse("vendor/"),
+        ),
+        (
+            "shared checkout, an ordinary file",
+            vec![t.build.clone(), m40.clone()],
+            write(format!("{co}/src/a.rs")),
+            Expect::Allow,
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, builds, ev, want)| run(name, ev, builds, &t.homes, want))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
+}

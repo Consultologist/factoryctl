@@ -432,3 +432,59 @@ fn protected_dir_symlinked_out_of_its_root() {
         "{locs:?}"
     );
 }
+
+#[test]
+fn shared_roots_give_a_reading_per_build() {
+    let t = Tree::new();
+    let mut m40 = t.build.clone();
+    m40.name = "m40".into();
+    let builds = [t.build.clone(), m40];
+    let p = format!("{}/docs/a.md", t.build.checkout.display());
+    let locs = locate(&p, &t.wt(), &builds, &t.homes);
+    for name in ["m39", "m40"] {
+        assert!(
+            locs.iter().any(|l| matches!(l,
+                Location::Repo { build, rel, .. } if build == name && rel == "docs/a.md")),
+            "{name}: {locs:?}"
+        );
+    }
+    let p = format!("{}/src/a.rs", t.wt().display());
+    let locs = locate(&p, &t.wt(), &builds, &t.homes);
+    for name in ["m39", "m40"] {
+        assert!(
+            locs.iter().any(|l| matches!(l,
+                Location::Repo { build, root, rel } if build == name && root == &t.wt() && rel == "src/a.rs")),
+            "{name}: {locs:?}"
+        );
+    }
+}
+
+#[test]
+fn tilde_reads_every_build_users_home() {
+    let t = Tree::new();
+    let mut other = t.build.clone();
+    other.name = "other".into();
+    other.build_user = "driver".into();
+    fs::create_dir_all(t.root.join("home/driver/.claude")).unwrap();
+    // builder's home first: its reading is Elsewhere, driver's is Claude config.
+    let builds = [t.build.clone(), other.clone()];
+    let locs = locate("~/.claude/settings.json", &t.wt(), &builds, &t.homes);
+    assert!(locs.contains(&Location::ClaudeConfig), "{locs:?}");
+    // A repository reading under one home does not hide another home's reading.
+    let locs = locate("~/notes.md", &t.wt(), &builds, &t.homes);
+    let homes: Vec<_> = locs
+        .iter()
+        .filter_map(|l| match l {
+            Location::Elsewhere(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        homes.contains(&t.root.join("home/builder/notes.md")),
+        "{locs:?}"
+    );
+    assert!(
+        homes.contains(&t.root.join("home/driver/notes.md")),
+        "{locs:?}"
+    );
+}

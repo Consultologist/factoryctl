@@ -30,10 +30,30 @@ pub enum Location {
 /// A build's roots: the checkout, each content repository's checkout and the
 /// worktrees folder (a worktree is rooted by position below it, never by listing).
 pub fn repo_roots(build: &BuildConfig) -> Vec<PathBuf> {
-    let mut roots = vec![build.checkout.clone()];
-    roots.extend(build.content_repositories.iter().map(|(_, p)| p.clone()));
-    roots.push(build.worktrees.clone());
-    roots
+    let BuildRoots {
+        mut repos,
+        worktrees,
+    } = BuildRoots::of(build);
+    repos.push(worktrees);
+    repos
+}
+
+/// A build's roots by kind: the repositories (the checkout and each content
+/// repository's checkout) and the worktrees folder.
+struct BuildRoots {
+    repos: Vec<PathBuf>,
+    worktrees: PathBuf,
+}
+
+impl BuildRoots {
+    fn of(build: &BuildConfig) -> BuildRoots {
+        let mut repos = vec![build.checkout.clone()];
+        repos.extend(build.content_repositories.iter().map(|(_, p)| p.clone()));
+        BuildRoots {
+            repos,
+            worktrees: build.worktrees.clone(),
+        }
+    }
 }
 
 /// The builds whose repository roots contain `cwd`; if not exactly one, all of them.
@@ -171,8 +191,16 @@ enum Roots {
 }
 
 /// Classify an absolute path against the builds' Claude config (always matched
-/// both as written and resolved) and their roots, in the form `roots`.
-fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup, roots: Roots) -> Location {
+/// both as written and resolved) and their roots, in the form `roots`: one
+/// `Repo` reading for every root of every build that holds the path (two builds
+/// of one repository share a checkout and the worktrees folder, and each build's
+/// protected list applies), `Elsewhere` if none does.
+fn classify(
+    abs: &Path,
+    builds: &[&BuildConfig],
+    homes: &dyn HomeLookup,
+    roots: Roots,
+) -> Vec<Location> {
     let root = Path::new("/");
     for b in builds {
         if let Some(home) = homes.home(&b.build_user) {
@@ -180,11 +208,11 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup, roots: 
             let file = home.join(".claude.json");
             let (rdir, rfile) = match (resolve(&dir, root), resolve(&file, root)) {
                 (Ok(d), Ok(f)) => (d, f),
-                (Err(e), _) | (_, Err(e)) => return Location::Unchecked(e),
+                (Err(e), _) | (_, Err(e)) => return vec![Location::Unchecked(e)],
             };
             let rhome = match resolve(&home, root) {
                 Ok(h) => h,
-                Err(e) => return Location::Unchecked(e),
+                Err(e) => return vec![Location::Unchecked(e)],
             };
             for (d, f) in [
                 (dir, file),
@@ -192,40 +220,53 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup, roots: 
                 (rhome.join(".claude"), rhome.join(".claude.json")),
             ] {
                 if abs.starts_with(&d) || abs == f {
-                    return Location::ClaudeConfig;
+                    return vec![Location::ClaudeConfig];
                 }
             }
         }
     }
-    let mut best: Option<(usize, Location)> = None;
+    let mut out = Vec::new();
     for b in builds {
-        let mut resolved = Vec::new();
-        for r in repo_roots(b) {
-            match roots {
-                Roots::Written => resolved.push(clean(&r)),
-                Roots::Resolved => match resolve(&r, root) {
-                    Ok(r) => resolved.push(r),
-                    Err(e) => return Location::Unchecked(e),
-                },
+        let given = BuildRoots::of(b);
+        let (repos, folder) = match roots {
+            Roots::Written => (
+                given.repos.iter().map(|r| clean(r)).collect(),
+                clean(&given.worktrees),
+            ),
+            Roots::Resolved => {
+                let mut repos = Vec::new();
+                for r in &given.repos {
+                    match resolve(r, root) {
+                        Ok(r) => repos.push(r),
+                        Err(e) => return vec![Location::Unchecked(e)],
+                    }
+                }
+                match resolve(&given.worktrees, root) {
+                    Ok(f) => (repos, f),
+                    Err(e) => return vec![Location::Unchecked(e)],
+                }
             }
-        }
-        for (i, a) in resolved.iter().enumerate() {
-            for c in &resolved[i + 1..] {
+        };
+        let all: Vec<&PathBuf> = repos.iter().chain(std::iter::once(&folder)).collect();
+        for (i, a) in all.iter().enumerate() {
+            for c in &all[i + 1..] {
                 if a.starts_with(c) || c.starts_with(a) {
-                    return Location::Unchecked(format!(
+                    return vec![Location::Unchecked(format!(
                         "the roots {} and {} are nested",
                         a.display(),
                         c.display()
-                    ));
+                    ))];
                 }
             }
         }
-        // The last root is the worktrees folder.
-        let folder = resolved.pop().unwrap_or_default();
-        let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-        for r in resolved {
-            if let Some(rel) = relative(&r, abs) {
-                candidates.push((r, rel));
+        // Within one build the roots are disjoint, so at most one of them holds `abs`.
+        for r in &repos {
+            if let Some(rel) = relative(r, abs) {
+                out.push(Location::Repo {
+                    build: b.name.clone(),
+                    root: r.clone(),
+                    rel,
+                });
             }
         }
         if let Some(below) = relative(&folder, abs) {
@@ -234,31 +275,22 @@ fn classify(abs: &Path, builds: &[&BuildConfig], homes: &dyn HomeLookup, roots: 
                 None => (below.clone(), String::new()),
             };
             if child.is_empty() {
-                return Location::Unchecked(format!(
+                return vec![Location::Unchecked(format!(
                     "{} is the worktrees folder itself",
                     abs.display()
-                ));
+                ))];
             }
-            candidates.push((folder.join(child), rest));
-        }
-        for (r, rel) in candidates {
-            let depth = r.components().count();
-            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
-                best = Some((
-                    depth,
-                    Location::Repo {
-                        build: b.name.clone(),
-                        root: r,
-                        rel,
-                    },
-                ));
-            }
+            out.push(Location::Repo {
+                build: b.name.clone(),
+                root: folder.join(child),
+                rel: rest,
+            });
         }
     }
-    match best {
-        Some((_, loc)) => loc,
-        None => Location::Elsewhere(abs.to_path_buf()),
+    if out.is_empty() {
+        out.push(Location::Elsewhere(abs.to_path_buf()));
     }
+    out
 }
 
 /// Every reading of `path`: two candidate absolute paths, as written
@@ -275,15 +307,16 @@ fn readings(
 ) -> Vec<Location> {
     let one = |r: Result<PathBuf, String>| match r {
         Ok(abs) => classify(&abs, builds, homes, Roots::Resolved),
-        Err(e) => Location::Unchecked(e),
+        Err(e) => vec![Location::Unchecked(e)],
     };
-    let mut out = vec![one(resolve_with(path, cwd, true)), one(resolve(path, cwd))];
+    let mut out = one(resolve_with(path, cwd, true));
+    out.extend(one(resolve(path, cwd)));
     if cwd.is_absolute() {
         let cleaned = clean(&cwd.join(path));
-        out.push(one(resolve_with(&cleaned, cwd, true)));
-        out.push(one(resolve(&cleaned, cwd)));
-        out.push(classify(&cleaned, builds, homes, Roots::Written));
-        out.push(classify(&cleaned, builds, homes, Roots::Resolved));
+        out.extend(one(resolve_with(&cleaned, cwd, true)));
+        out.extend(one(resolve(&cleaned, cwd)));
+        out.extend(classify(&cleaned, builds, homes, Roots::Written));
+        out.extend(classify(&cleaned, builds, homes, Roots::Resolved));
     }
     dedupe(out)
 }
@@ -322,20 +355,17 @@ pub fn locate(
         .strip_prefix("~")
         .unwrap_or(path)
         .trim_start_matches('/');
-    let mut first_elsewhere = None;
+    // Every build user's home: the session may run as any of them.
+    let mut out = Vec::new();
     for b in &all {
-        let Some(home) = homes.home(&b.build_user) else {
-            continue;
-        };
-        let locs = readings(&home.join(rest), cwd, &all, homes);
-        if locs.iter().any(|l| !matches!(l, Location::Elsewhere(_))) {
-            return locs;
+        if let Some(home) = homes.home(&b.build_user) {
+            out.extend(readings(&home.join(rest), cwd, &all, homes));
         }
-        first_elsewhere.get_or_insert(locs);
     }
-    first_elsewhere.unwrap_or_else(|| {
-        vec![Location::Unchecked(format!(
+    if out.is_empty() {
+        return vec![Location::Unchecked(format!(
             "no build user has a home to expand {path:?}"
-        ))]
-    })
+        ))];
+    }
+    dedupe(out)
 }
