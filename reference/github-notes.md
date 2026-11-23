@@ -101,3 +101,25 @@ value).
 | Tag ruleset (`creation`, `update`, `deletion`, all tags): deploy key pushes a tag | **refused**, `GH013` |
 | No ruleset: deploy key deletes a branch | accepted |
 
+## Tested on a throwaway repository, 2026-11-23
+
+A public repository created for the test in the organisation (GitHub Free plan), and deleted after;
+`gh` 2.46.0 on the laptop, logged in as the owner. A workflow on `pull_request` with `permissions:
+checks: write` had two jobs and no actions: `test`, which failed on its first attempt and passed on a
+re-run (`github.run_attempt`), and `forge`, which posted a check run with the workflow's own token
+(`gh api -X POST repos/<repo>/check-runs -f name=test -f head_sha=<the PR's head> -f
+status=completed -f conclusion=success`).
+
+| Test | Result |
+|---|---|
+| A workflow's `GITHUB_TOKEN` with `checks: write` creates a completed, successful run named `test` on the PR's head | **accepted**: listed beside the real `test`, both from the app `github-actions`; the real run's failure stayed listed (`total_count` 3: `test` failure, `forge` success, `test` success) |
+| After the failed job is re-run and passes, `commits/<sha>/check-runs` with the default filter (`latest`) | lists the latest attempt's runs only (`total_count` 3, all success): **the failed attempt is dropped** |
+| The same with `?filter=all` | lists both attempts (`total_count` 6), the failed run included |
+| A ruleset with `enforcement: evaluate` on `~DEFAULT_BRANCH` (rule `deletion`) | **created** on the Free plan's public repository; `rules/branches/main` answers `[]`: an evaluate ruleset's rules are not listed |
+| A branch `m39/integration` and an active ruleset on `refs/heads/m39/integration` | `branches/m39%2Fintegration` answers the branch; `rules/branches/m39%2Fintegration` lists `deletion` with the ruleset's id; the unencoded `rules/branches/m39/integration` answers the same |
+| A ruleset's own answer to the owner (an admin) | includes `bypass_actors` and `current_user_can_bypass` |
+
+What follows: the gate's "every run counts" rule holds against a forged run, and still lets a re-run
+merge, since the default list drops the failed attempt. A workflow that grants `checks: write` lets
+code from the repository post check runs under any name: no workflow in a build's repositories should
+grant it ([06](../docs/06-safety.md#3-the-gate-factoryctl)).
