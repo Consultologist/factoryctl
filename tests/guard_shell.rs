@@ -218,6 +218,90 @@ fn deliberate_extra_refusals() {
     ]);
 }
 
+/// The task and security reviews of the first version.
+#[test]
+fn review_round_1() {
+    let area = "git push -u origin HEAD:m39-area-03";
+    check_all(&[
+        // M39 parity: a digit in a perl or sed flag cluster.
+        ("perl -0pi -e s/a/b/ CLAUDE.md", false),
+        ("sed -0i s/a/b/ CLAUDE.md", false),
+        // A push's flags are its own, not a later command's.
+        (&format!("{area}\nrm -rf target"), true),
+        (&format!("{area} && gh pr create -f"), true),
+        (&format!("{area} && gh pr create -d"), true),
+        (&format!("{area} && find . -maxdepth 1"), true),
+        (&format!("{area}; echo --force :x +y"), true),
+        ("git push -f origin x", false),
+        ("git push -uf origin x", false),
+        ("(git push -f)", false),
+        ("git push origin x; git push --force", false),
+        // A quoted method.
+        ("gh api -X 'DELETE' repos/o/r/git/refs/heads/x", false),
+        ("gh api -X \"PATCH\" repos/o/r/git/refs/heads/x", false),
+        ("gh api --method 'POST' repos/o/r/git/refs", false),
+        // Abbreviated long options.
+        ("git push --tag", false),
+        ("git push origin --del x", false),
+        ("git push --mirr", false),
+        ("git push --pru", false),
+        ("git push --follow-t", false),
+        ("git push --forc", false),
+        // Flags between `pr` and `merge`; `heads/` without `refs/`.
+        ("gh pr -R o/r merge 12", false),
+        ("git push origin HEAD:heads/main", false),
+        ("git push origin HEAD:heads/m39-build", false),
+        // Every rule reads the text with quotes and backslashes removed.
+        ("\\az login", false),
+        ("\"az\" login", false),
+        ("\"factoryctl\" run background m39", false),
+        ("git \"push\" --force", false),
+        // Aliases, push settings, update-ref.
+        ("git -c alias.p=push p --force origin x", false),
+        ("git config alias.p 'push --force'", false),
+        ("git config --global alias.co checkout", false),
+        ("git config remote.origin.push +HEAD:refs/heads/x", false),
+        ("git config remote.origin.mirror true", false),
+        ("git config push.default matching", false),
+        ("git -c remote.origin.push=+HEAD:x push", false),
+        ("git update-ref refs/tags/v1 HEAD", false),
+        ("git update-ref refs/heads/main HEAD", false),
+        ("git update-ref refs/heads/m39-build HEAD", false),
+        ("git config user.name x", true),
+        ("git update-ref refs/heads/m39-area-03 HEAD", true),
+        // GraphQL mutations that merge or move refs.
+        (
+            "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { updateRef(input: {}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { updateRefs(input: {}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { createRef(input: {}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { deleteRef(input: {}) { clientMutationId } }'",
+            false,
+        ),
+        (
+            "gh api graphql -f query='mutation { mergeBranch(input: {}) { clientMutationId } }'",
+            false,
+        ),
+        ("gh api graphql -f query='{ viewer { login } }'", true),
+    ]);
+}
+
 #[test]
 fn reasons_name_the_rule() {
     let tmp = tempfile::tempdir().unwrap();
@@ -247,6 +331,18 @@ fn reasons_name_the_rule() {
             "driving the build is the owner's",
         ),
         ("az login", "az is out of scope for the build"),
+        (
+            "git config alias.p push",
+            "git aliases and push settings hide what a command does",
+        ),
+        (
+            "gh api graphql -f query='mutation { mergeBranch }'",
+            "merging is the driver's job",
+        ),
+        (
+            "gh api graphql -f query='mutation { createRef }'",
+            "branches move through git push and the driver's merges",
+        ),
         // The first rule that refuses gives the reason.
         (
             "git push --force origin main",

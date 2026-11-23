@@ -5,6 +5,14 @@
 //! The guard pattern-matches text, so it can be fooled; it is not the last line
 //! (the session has no token that can merge, and the rulesets and the gate hold).
 //! Where reading the text is uncertain, the rules refuse rather than allow.
+//! Every rule reads the text twice: as written, and with quotes and backslashes
+//! removed (`"az" login`, `CLA''UDE.md`); either reading can refuse.
+//!
+//! Known limits (the guard is not the last line, docs/06-safety.md layer 4): globs
+//! (`rm CLAUDE.*`), a protected path named relative to a folder other than the
+//! repository root (the runbook named from inside its own folder), a path reached
+//! through `cd` (`cd ~ && rm .claude.json`), variables, aliases defined outside
+//! the command, scripts, and GraphQL or API bodies read from a file.
 
 use crate::config::{BuildConfig, HomeLookup};
 use crate::protected::Protected;
@@ -18,8 +26,13 @@ const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,])"#;
 /// What may follow a path named in shell text: end, `/`, whitespace, a quote, a
 /// shell separator, a redirection, or the end of a brace expansion.
 const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},])"#;
-/// `git`, then any global options (`-C dir`, `-c k=v`, `--no-pager`), then the subcommand.
+/// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`.
+const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
+/// `git`, then any global options, then the subcommand.
 const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
+/// The keys that make a git command do something other than it says: aliases
+/// and push settings.
+const GIT_KEYS: &str = r"(?:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.)";
 /// The build's session socket and its runtime folder.
 const RUN_DIR: &str = "/run/factoryctl";
 
@@ -35,8 +48,16 @@ pub struct ShellRules {
     writes: Regex,
     merge: Regex,
     tag: Regex,
-    /// `git push`; group 1 is the rest of the text.
+    /// `git push`; its arguments run to the end of its own command.
     push: Regex,
+    /// `git update-ref`.
+    update_ref: Regex,
+    /// `-c alias.…`, `git config … alias.…`, push settings.
+    git_keys: Regex,
+    /// A GraphQL call, and the mutations that merge or move refs.
+    graphql: Regex,
+    graphql_merge: Regex,
+    graphql_refs: Regex,
     push_tags: Regex,
     push_force: Regex,
     push_delete: Regex,
@@ -102,7 +123,11 @@ impl ShellRules {
 
     /// `Err(reason)` refuses the command; the first rule that refuses gives the reason.
     pub fn check(&self, command: &str) -> Result<(), String> {
-        let rules: [fn(&ShellRules, &str) -> Option<String>; 10] = [
+        let plain: String = command
+            .chars()
+            .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+            .collect();
+        let rules: [fn(&ShellRules, &str) -> Option<String>; 11] = [
             redirect_targets,
             writing_commands,
             merging,
@@ -113,8 +138,12 @@ impl ShellRules {
             refs_through_the_api,
             driving_the_build,
             forbidden_commands,
+            git_aliases_and_push_settings,
         ];
-        match rules.iter().find_map(|rule| rule(self, command)) {
+        match rules
+            .iter()
+            .find_map(|rule| rule(self, command).or_else(|| rule(self, &plain)))
+        {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
@@ -170,7 +199,7 @@ impl ShellRules {
         ] {
             for b in list {
                 let r = re(&format!(
-                    r#"(?:[\s:'"]|refs/heads/){}(?:$|[^\w./-])"#,
+                    r#"(?:[\s:'"]|heads/){}(?:$|[^\w./-])"#,
                     regex::escape(b)
                 ))?;
                 branches.push((format!("{b} {says}"), r));
@@ -191,21 +220,29 @@ impl ShellRules {
             claude_config,
             run_dir: re(&format!("{}{AFTER}", regex::escape(RUN_DIR)))?,
             writes: re(&format!(
-                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir)\b|\bsed\b.*\s(?:-[A-Za-z]*i|--in-place\b)|\bperl\b.*\s-[A-Za-z]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b"
+                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--in-place\b)|\bperl\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b"
             ))?,
-            merge: re(r"\bgh\s+pr\s+merge\b|pulls/[^/\s]+/merge\b|repos/\S*/merges\b")?,
+            merge: re(&format!(
+                r"\bgh{OPTS}pr{OPTS}merge\b|pulls/[^/\s]+/merge\b|repos/\S*/merges\b"
+            ))?,
             tag: re(&format!(r"{GIT}tag\b|\bgh\s+release\b"))?,
-            push: re(&format!(r"(?s){GIT}push\b(.*)"))?,
-            push_tags: re(r"--tags\b|--follow-tags\b|refs/tags/")?,
-            push_force: re(
-                r#"\s--force(?:-with-lease|-if-includes)?\b|\s-[A-Za-z0-9]*f|\s['"]?\+\S"#,
-            )?,
+            push: re(&format!(r"{GIT}push\b"))?,
+            update_ref: re(&format!(r"{GIT}update-ref\b"))?,
+            git_keys: re(&format!(
+                r"\bgit\b[^;&|\n]*\s-c\s*{GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}"
+            ))?,
+            graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
+            graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
+            graphql_refs: re(r"\b(?:updateRefs?|createRef|deleteRef)\b")?,
+            // git takes a unique prefix of a long option (`--tag`, `--del`, `--mirr`).
+            push_tags: re(r"\s--ta[\w-]*|\s--fol[\w-]*|refs/tags/")?,
+            push_force: re(r#"\s--for[\w-]*|\s-[A-Za-z0-9]*f[A-Za-z0-9]*(?:\s|$)|\s['"]?\+\S"#)?,
             push_delete: re(
-                r#"\s--delete\b|\s-[A-Za-z0-9]*d|\s--mirror\b|\s--prune\b|\s['"]?:\S"#,
+                r#"\s--de[\w-]*|\s-[A-Za-z0-9]*d[A-Za-z0-9]*(?:\s|$)|\s--m[\w-]*|\s--pru[\w-]*|\s['"]?:\S"#,
             )?,
             branches,
             api_refs: re(r"(?s)\bgh\s+api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh\s+api\b")?,
-            api_method: re(r"(?i)(?:-X|--method)\s*=?\s*([A-Za-z]+)")?,
+            api_method: re(r#"(?i)(?:-X|--method)\s*=?\s*['"]?([A-Za-z]+)"#)?,
             api_field: re(r"(?i)\s(?:-f|--field|--raw-field|--input)")?,
             drive: re(
                 r#"(?:^|[\s/;&|(`'"])factoryctl(?:\s+-\S+)*\s+(?:run|stop|accept|grant|session)\b"#,
@@ -225,13 +262,38 @@ impl ShellRules {
         None
     }
 
-    /// The rest of the text after the first `git push`, with a leading space.
-    fn push_args(&self, cmd: &str) -> Option<String> {
+    /// The arguments of every `git push` in `cmd`, each with a leading space and
+    /// cut at the end of its own command.
+    fn push_args(&self, cmd: &str) -> Vec<String> {
         self.push
-            .captures(cmd)
-            .and_then(|c| c.get(1))
-            .map(|m| format!(" {}", m.as_str()))
+            .find_iter(cmd)
+            .map(|m| format!(" {}", own_command(&cmd[m.end()..])))
+            .collect()
     }
+}
+
+/// `rest` up to its first unquoted `;`, `&`, `|`, `)`, backtick or newline: the
+/// end of the command it belongs to.
+fn own_command(rest: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (Some('"'), '"') => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, ';' | '&' | '|' | ')' | '`' | '\n') => return &rest[..i],
+            (None, _) => {}
+        }
+    }
+    rest
 }
 
 /// Rule 1: a redirection (`>`, `>>`, `>|`, `&>`, `&>>`, `N>`, `N>>`) whose target
@@ -325,58 +387,65 @@ fn read_word(c: &[char], start: usize) -> (String, usize) {
 }
 
 /// Rule 2: the text names a protected path or the Claude config, and has a
-/// writing command. The text is also read with quotes and backslashes removed.
+/// writing command.
 fn writing_commands(re: &ShellRules, cmd: &str) -> Option<String> {
     if !re.writes.is_match(cmd) {
         return None;
     }
-    let plain: String = cmd
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect();
     re.protected_in(cmd)
-        .or_else(|| re.protected_in(&plain))
         .map(|t| format!("{t} is a protected path"))
 }
 
-/// Rule 3: merging a pull request, or the merges API.
+/// Rule 3: merging a pull request, the merges API, or a merging GraphQL mutation.
 fn merging(re: &ShellRules, cmd: &str) -> Option<String> {
-    re.merge
-        .is_match(cmd)
-        .then(|| "merging is the driver's job".to_string())
+    let graphql = re.graphql.is_match(cmd) && re.graphql_merge.is_match(cmd);
+    (re.merge.is_match(cmd) || graphql).then(|| "merging is the driver's job".to_string())
 }
 
-/// Rule 4: `git tag`, pushing tags, `gh release`.
+/// Rule 4: `git tag`, pushing tags, `git update-ref` on a tag, `gh release`.
 fn tags_and_releases(re: &ShellRules, cmd: &str) -> Option<String> {
-    let push_tags = re.push_args(cmd).is_some_and(|a| re.push_tags.is_match(&a));
-    (re.tag.is_match(cmd) || push_tags).then(|| "tags and releases are the owner's".to_string())
+    let push_tags = re.push_args(cmd).iter().any(|a| re.push_tags.is_match(a));
+    let update_tag = re.update_ref.is_match(cmd) && cmd.contains("refs/tags/");
+    (re.tag.is_match(cmd) || push_tags || update_tag)
+        .then(|| "tags and releases are the owner's".to_string())
 }
 
 /// Rule 5: a forced push, by flag or by a `+` refspec.
 fn force_pushes(re: &ShellRules, cmd: &str) -> Option<String> {
     re.push_args(cmd)
-        .is_some_and(|a| re.push_force.is_match(&a))
+        .iter()
+        .any(|a| re.push_force.is_match(a))
         .then(|| "force-pushing rewrites shared history".to_string())
 }
 
 /// Rule 6: a push that deletes branches.
 fn deleting_branches(re: &ShellRules, cmd: &str) -> Option<String> {
     re.push_args(cmd)
-        .is_some_and(|a| re.push_delete.is_match(&a))
+        .iter()
+        .any(|a| re.push_delete.is_match(a))
         .then(|| "deleting branches is refused".to_string())
 }
 
-/// Rule 7: a push naming a base or an integration branch.
+/// Rule 7: a push, or `git update-ref`, naming a base or an integration branch.
+/// `update-ref` is read over the whole text (it can take its refs on `--stdin`).
 fn base_and_integration_branches(re: &ShellRules, cmd: &str) -> Option<String> {
-    let args = re.push_args(cmd)?;
+    let mut texts = re.push_args(cmd);
+    if re.update_ref.is_match(cmd) {
+        texts.push(format!(" {cmd}"));
+    }
     re.branches
         .iter()
-        .find(|(_, r)| r.is_match(&args))
+        .find(|(_, r)| texts.iter().any(|t| r.is_match(t)))
         .map(|(reason, _)| reason.clone())
 }
 
-/// Rule 8: `gh api … git/refs` with a method other than GET or with a field.
+/// Rule 8: `gh api … git/refs` with a method other than GET or with a field, or a
+/// GraphQL mutation that moves refs.
 fn refs_through_the_api(re: &ShellRules, cmd: &str) -> Option<String> {
+    let reason = || "branches move through git push and the driver's merges".to_string();
+    if re.graphql.is_match(cmd) && re.graphql_refs.is_match(cmd) {
+        return Some(reason());
+    }
     if !re.api_refs.is_match(cmd) {
         return None;
     }
@@ -386,7 +455,7 @@ fn refs_through_the_api(re: &ShellRules, cmd: &str) -> Option<String> {
         .filter_map(|c| c.get(1))
         .any(|m| !m.as_str().eq_ignore_ascii_case("GET"))
         || re.api_field.is_match(cmd);
-    writes.then(|| "branches move through git push and the driver's merges".to_string())
+    writes.then(reason)
 }
 
 /// Rule 9: the driver's commands, or the session socket's folder.
@@ -401,4 +470,12 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
         .iter()
         .find(|(_, r)| r.is_match(cmd))
         .map(|(c, _)| format!("{c} is out of scope for the build"))
+}
+
+/// Rule 11: a git alias or a push setting, given with `-c` or `git config`; it
+/// would make a later command do something other than it says.
+fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
+    re.git_keys
+        .is_match(cmd)
+        .then(|| "git aliases and push settings hide what a command does".to_string())
 }
