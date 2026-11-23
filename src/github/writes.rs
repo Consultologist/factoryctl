@@ -7,8 +7,8 @@ use super::area::{err, repo, str_of};
 use super::{Gh, GhError, Method, enc, get_all};
 use crate::config::BuildConfig;
 
-/// Creates the labels of `cfg.labels` that the repository lacks (names compared exactly), in the
-/// order area, parent, built, needs_decision. Returns the names created, in that order.
+/// Creates the labels of `cfg.labels` that the repository lacks , in the
+/// order area, parent, built, needs_decision (GitHub treats label names case-insensitively). Returns the names created, in that order.
 pub fn ensure_labels(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<String>, GhError> {
     let path = format!("{}/labels", repo(cfg));
     let existing = get_all(gh, &path, None)?;
@@ -24,7 +24,11 @@ pub fn ensure_labels(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<String>, GhEr
     ];
     let mut created: Vec<String> = Vec::new();
     for name in wanted {
-        if have.contains(name) || created.contains(name) {
+        if have
+            .iter()
+            .chain(created.iter())
+            .any(|h| h.eq_ignore_ascii_case(name))
+        {
             continue;
         }
         gh.call(
@@ -39,7 +43,8 @@ pub fn ensure_labels(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<String>, GhEr
 
 /// The sha a branch points at. `Ok(None)` only for a 404.
 fn branch_sha(gh: &dyn Gh, cfg: &BuildConfig, branch: &str) -> Result<Option<String>, GhError> {
-    let path = format!("{}/git/ref/heads/{}", repo(cfg), enc(branch));
+    let encoded: Vec<String> = branch.split('/').map(enc).collect();
+    let path = format!("{}/git/ref/heads/{}", repo(cfg), encoded.join("/"));
     match gh.call(Method::Get, &path, &[]) {
         Ok(v) => {
             let obj = v

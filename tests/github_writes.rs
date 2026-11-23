@@ -69,7 +69,7 @@ fn labels_error_propagates() {
 }
 
 fn ref_path(branch: &str) -> String {
-    format!("{REPO}/git/ref/heads/{}", branch.replace('/', "%2F"))
+    format!("{REPO}/git/ref/heads/{}", branch.replace(' ', "%20"))
 }
 
 #[test]
@@ -205,4 +205,38 @@ fn login_read() {
     let mut bad = FakeGh::new();
     bad.on(Method::Get, "user", Ok(json!({})));
     assert!(token_login(&bad).is_err());
+}
+
+#[test]
+fn labels_match_regardless_of_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    assert_eq!(cfg.labels.built, cfg.labels.built.to_lowercase());
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &labels_path(),
+        Ok(json!([
+            {"name": cfg.labels.area.to_uppercase()},
+            {"name": cfg.labels.parent},
+            {"name": cfg.labels.built.to_uppercase()},
+            {"name": cfg.labels.needs_decision}
+        ])),
+    );
+    assert!(ensure_labels(&gh, &cfg).unwrap().is_empty());
+    assert!(posts(&gh).is_empty());
+}
+
+#[test]
+fn branch_with_slash_and_space_keeps_slash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = common::fixture_build(tmp.path());
+    cfg.integration_branch = "a b/c".to_string();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/git/ref/heads/a%20b/c"),
+        Ok(json!({"object": {"sha": "s"}})),
+    );
+    assert!(!ensure_integration_branch(&gh, &cfg).unwrap());
 }
