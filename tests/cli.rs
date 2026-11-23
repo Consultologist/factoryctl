@@ -43,3 +43,32 @@ fn guard_refuses_empty_stdin() {
         "got {stderr:?}"
     );
 }
+
+#[test]
+fn guard_help_refuses() {
+    let cases: [&[&str]; 5] = [&["--help"], &["-h"], &["--version"], &["extra"], &["--"]];
+    for extra in cases {
+        let out = bin()
+            .arg("guard")
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "guard {extra:?}: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "guard {extra:?}: {stdout:?}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let h = &v["hookSpecificOutput"];
+        assert_eq!(h["hookEventName"], "PreToolUse", "guard {extra:?}");
+        assert_eq!(h["permissionDecision"], "deny", "guard {extra:?}");
+        assert_eq!(
+            h["permissionDecisionReason"], "factoryctl guard takes no arguments",
+            "guard {extra:?}"
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            stderr, "Refused by factoryctl guard: factoryctl guard takes no arguments\n",
+            "guard {extra:?}"
+        );
+    }
+}

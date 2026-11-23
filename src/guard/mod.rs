@@ -76,6 +76,22 @@ fn on_panic(out: &mut dyn Write, err: &mut dyn Write) {
     write_refusal(out, err, "the guard failed unexpectedly");
 }
 
+/// A panic anywhere in the guard writes the refusal and exits 2.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|_| {
+        on_panic(&mut io::stdout().lock(), &mut io::stderr().lock());
+        std::process::exit(2);
+    }));
+}
+
+/// `factoryctl guard` given any argument: refuse (exit 2) without reading the event. The
+/// guard's command line never reaches clap, whose `--help` and `--version` exit 0.
+pub fn refuse_arguments() -> std::process::ExitCode {
+    install_panic_hook();
+    emit_refusal("factoryctl guard takes no arguments");
+    std::process::exit(2)
+}
+
 /// Read the event from stdin, at most [`MAX_EVENT_BYTES`], and decide.
 fn read_and_decide() -> Decision {
     let mut bytes = Vec::new();
@@ -96,10 +112,7 @@ fn read_and_decide() -> Decision {
 /// (refuse). Exits the process itself, so a worker still blocked on stdin cannot hold it open.
 pub fn guard_main() -> std::process::ExitCode {
     let start = Instant::now();
-    std::panic::set_hook(Box::new(|_| {
-        on_panic(&mut io::stdout().lock(), &mut io::stderr().lock());
-        std::process::exit(2);
-    }));
+    install_panic_hook();
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new().spawn(move || {
         let _ = tx.send(read_and_decide());
