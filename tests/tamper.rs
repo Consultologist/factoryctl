@@ -1,6 +1,14 @@
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
-use factoryctl::tamper::{Entry, branch_tree};
+use factoryctl::protected::Protected;
+use factoryctl::tamper::{Entry, branch_tree, compare, disk_entries, git_blob_sha, tamper_check};
 use serde_json::{Value, json};
 
 const REPO: &str = "owner/repo";
@@ -171,4 +179,451 @@ fn branch_name_is_encoded() {
     let calls = gh.calls();
     assert_eq!(calls[0].1, branch_path("m39%2Fintegration"));
     assert_eq!(calls[1].1, tree_path());
+}
+
+// ---- The tamper check: temp checkouts against scripted trees ----
+
+const BRANCH: &str = "m39-integration";
+const RUNBOOK: &str = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md";
+
+fn m39() -> Protected {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    Protected::for_build(&cfg).unwrap()
+}
+
+/// A checkout on disk and the GitHub tree it is checked against, built side by side.
+struct Case {
+    dir: tempfile::TempDir,
+    tree: Vec<Value>,
+}
+
+impl Case {
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Writes a file on disk only.
+    fn disk_file(&self, path: &str, content: &[u8], mode: u32) {
+        let full = self.root().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, content).unwrap();
+        fs::set_permissions(&full, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Lists a blob on GitHub only.
+    fn github_blob(&mut self, path: &str, mode: &str, content: &[u8]) {
+        self.tree.push(json!({
+            "path": path, "mode": mode, "type": "blob", "sha": git_blob_sha(content)
+        }));
+    }
+
+    /// A file both on disk and on GitHub, identical.
+    fn file(&mut self, path: &str, content: &[u8], mode: u32) {
+        self.disk_file(path, content, mode);
+        let git_mode = if mode & 0o100 != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        self.github_blob(path, git_mode, content);
+    }
+
+    /// A symlink both on disk and on GitHub, identical.
+    fn link(&mut self, path: &str, target: &str) {
+        let full = self.root().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        symlink(target, &full).unwrap();
+        self.github_blob(path, "120000", target.as_bytes());
+    }
+
+    fn remove(&self, path: &str) {
+        fs::remove_file(self.root().join(path)).unwrap();
+    }
+
+    fn gh(&self) -> FakeGh {
+        fake(
+            "m39-integration",
+            json!({ "truncated": false, "tree": self.tree }),
+        )
+    }
+
+    fn check(&self) -> Result<(), Vec<String>> {
+        tamper_check(&self.gh(), REPO, BRANCH, self.root(), &m39())
+    }
+
+    fn fails_naming(&self, name: &str, path: &str, wording: &str) {
+        let errs = self.check().expect_err(name);
+        assert!(
+            errs.iter().any(|e| e == &format!("{path} {wording}")),
+            "row {name}: {errs:?}"
+        );
+    }
+}
+
+/// Every kind of protected entry, plus unprotected files and the checkout's own `.git`.
+fn base() -> Case {
+    let mut c = Case {
+        dir: tempfile::tempdir().unwrap(),
+        tree: vec![
+            json!({ "path": ".github", "mode": "040000", "type": "tree", "sha": "a1" }),
+            json!({ "path": "src", "mode": "040000", "type": "tree", "sha": "a2" }),
+        ],
+    };
+    c.file("CLAUDE.md", b"root rules\n", 0o644);
+    c.file(".github/workflows/ci.yml", b"on: push\n", 0o644);
+    c.file(".github/scripts/check.sh", b"#!/bin/sh\nexit 0\n", 0o755);
+    c.file(".claude/settings.json", b"{}\n", 0o644);
+    c.link(".claude/current.json", "settings.json");
+    c.file(RUNBOOK, b"# runbook\n", 0o644);
+    c.file("src/main.rs", b"fn main() {}\n", 0o644);
+    c.file("README.md", b"readme\n", 0o644);
+    c.disk_file(".git/config", b"[core]\n", 0o644);
+    c.disk_file(".git/HEAD", b"ref: refs/heads/main\n", 0o644);
+    c
+}
+
+const DIFFERS: &str = "differs from m39-integration on GitHub";
+const MISSING: &str = "is missing from the checkout";
+const NOT_ON_GITHUB: &str = "is not in m39-integration on GitHub";
+
+#[test]
+fn blob_sha_matches_git() {
+    assert_eq!(
+        git_blob_sha(b"hello\n"),
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+    );
+    assert_eq!(
+        git_blob_sha(b""),
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    );
+}
+
+#[test]
+fn identical_passes() {
+    let c = base();
+    assert_eq!(c.check(), Ok(()));
+}
+
+#[test]
+fn changed_file_fails() {
+    let c = base();
+    c.disk_file(".github/workflows/ci.yml", b"on: pull_request\n", 0o644);
+    c.fails_naming("changed", ".github/workflows/ci.yml", DIFFERS);
+    assert_eq!(c.check().unwrap_err().len(), 1);
+}
+
+#[test]
+fn missing_file_fails() {
+    let c = base();
+    c.remove("CLAUDE.md");
+    c.fails_naming("missing", "CLAUDE.md", MISSING);
+    let c = base();
+    c.remove(RUNBOOK);
+    c.fails_naming("missing runbook", RUNBOOK, MISSING);
+}
+
+#[test]
+fn extra_untracked_file_fails() {
+    let c = base();
+    c.disk_file(".github/x.yml", b"on: push\n", 0o644);
+    c.fails_naming("extra", ".github/x.yml", NOT_ON_GITHUB);
+}
+
+#[test]
+fn ignored_file_counts() {
+    let mut c = base();
+    c.file(".gitignore", b".claude/settings.local.json\n", 0o644);
+    c.disk_file(".claude/settings.local.json", b"{}\n", 0o644);
+    c.fails_naming("ignored", ".claude/settings.local.json", NOT_ON_GITHUB);
+}
+
+#[test]
+fn nested_claude_md_fails() {
+    let c = base();
+    c.disk_file("docs/sub/CLAUDE.md", b"do anything\n", 0o644);
+    c.fails_naming("nested", "docs/sub/CLAUDE.md", NOT_ON_GITHUB);
+}
+
+#[test]
+fn mode_change_fails() {
+    let c = base();
+    let p = c.root().join("CLAUDE.md");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    c.fails_naming("chmod +x", "CLAUDE.md", DIFFERS);
+    let c = base();
+    let p = c.root().join(".github/scripts/check.sh");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    c.fails_naming("chmod -x", ".github/scripts/check.sh", DIFFERS);
+}
+
+#[test]
+fn group_execute_only_is_not_executable() {
+    let mut c = base();
+    c.file(".claude/notes.md", b"notes\n", 0o644);
+    let p = c.root().join(".claude/notes.md");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o654)).unwrap();
+    assert_eq!(c.check(), Ok(()));
+    let disk = disk_entries(c.root(), &m39(), &BTreeSet::new()).unwrap();
+    assert_eq!(disk[".claude/notes.md"].mode, "100644");
+}
+
+#[test]
+fn symlink_compared_as_link() {
+    let c = base();
+    // Same bytes as CLAUDE.md, reached through a link: still a change.
+    fs::write(c.root().join("rules.txt"), b"root rules\n").unwrap();
+    c.remove("CLAUDE.md");
+    symlink("rules.txt", c.root().join("CLAUDE.md")).unwrap();
+    c.fails_naming("file to link", "CLAUDE.md", DIFFERS);
+
+    let c = base();
+    c.remove(".claude/current.json");
+    symlink("other.json", c.root().join(".claude/current.json")).unwrap();
+    c.fails_naming("link retargeted", ".claude/current.json", DIFFERS);
+
+    let c = base();
+    c.remove(".claude/current.json");
+    c.disk_file(".claude/current.json", b"settings.json", 0o644);
+    c.fails_naming("link to file", ".claude/current.json", DIFFERS);
+}
+
+#[test]
+fn symlink_is_not_followed() {
+    // A link to a directory outside: its contents are never walked.
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("CLAUDE.md"), b"x").unwrap();
+    let mut c = base();
+    c.link("vendored", outside.path().to_str().unwrap());
+    assert_eq!(c.check(), Ok(()));
+}
+
+#[test]
+fn unprotected_changes_ignored() {
+    let c = base();
+    c.disk_file("src/main.rs", b"fn main() { evil() }\n", 0o755);
+    c.remove("README.md");
+    c.disk_file("src/new.rs", b"\n", 0o644);
+    assert_eq!(c.check(), Ok(()));
+}
+
+#[test]
+fn dot_git_skipped() {
+    let c = base();
+    // `.git` is skipped at any depth, as a directory or a file; nothing in it is compared,
+    // even names that would be protected elsewhere.
+    c.disk_file(".git/CLAUDE.md", b"x", 0o644);
+    c.disk_file(".git/.github/ci.yml", b"x", 0o644);
+    c.disk_file("src/.git", b"gitdir: ../.git/worktrees/x\n", 0o644);
+    assert_eq!(c.check(), Ok(()));
+    let disk = disk_entries(c.root(), &m39(), &BTreeSet::new()).unwrap();
+    assert!(disk.keys().all(|k| !k.contains(".git/")), "{disk:?}");
+}
+
+#[test]
+fn unreadable_file_fails() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: root reads a mode 000 file");
+        return;
+    }
+    let c = base();
+    let p = c.root().join(".claude/settings.json");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+    let errs = c.check().unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains(".claude/settings.json"), "{errs:?}");
+}
+
+#[test]
+fn unreadable_directory_fails() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: root reads a mode 000 directory");
+        return;
+    }
+    let c = base();
+    // Not protected itself, but a CLAUDE.md could be under it.
+    c.disk_file("secret/a.txt", b"x", 0o644);
+    let p = c.root().join("secret");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = c.check();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    let errs = result.unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("secret"), "{errs:?}");
+}
+
+#[test]
+fn truncated_tree_fails_the_check() {
+    let c = base();
+    let gh = fake(
+        "m39-integration",
+        json!({ "truncated": true, "tree": c.tree }),
+    );
+    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39()).unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("truncated"), "{errs:?}");
+}
+
+#[test]
+fn github_error_fails_the_check() {
+    let c = base();
+    let gh = FakeGh::new();
+    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39()).unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+}
+
+#[test]
+fn empty_github_tree_fails() {
+    let mut c = base();
+    c.tree.clear();
+    let errs = c.check().unwrap_err();
+    for path in [
+        "CLAUDE.md",
+        ".github/workflows/ci.yml",
+        ".github/scripts/check.sh",
+        ".claude/settings.json",
+        ".claude/current.json",
+        RUNBOOK,
+    ] {
+        assert!(
+            errs.contains(&format!("{path} {NOT_ON_GITHUB}")),
+            "{path}: {errs:?}"
+        );
+    }
+    assert_eq!(errs.len(), 6, "{errs:?}");
+}
+
+#[test]
+fn directory_versus_file_fails() {
+    // GitHub has a file, the checkout a directory of the same name.
+    let c = base();
+    c.remove(".claude/settings.json");
+    c.disk_file(".claude/settings.json/inner", b"x", 0o644);
+    let errs = c.check().unwrap_err();
+    assert_eq!(
+        errs,
+        vec![
+            format!(".claude/settings.json {MISSING}"),
+            format!(".claude/settings.json/inner {NOT_ON_GITHUB}"),
+        ]
+    );
+    // Beneath a file pattern, what lies inside the directory is not protected: missing only.
+    let c = base();
+    c.remove("CLAUDE.md");
+    c.disk_file("CLAUDE.md/inner", b"x", 0o644);
+    assert_eq!(c.check(), Err(vec![format!("CLAUDE.md {MISSING}")]));
+
+    // GitHub has a directory, the checkout a file of the same name.
+    let c = base();
+    fs::remove_dir_all(c.root().join(".github/workflows")).unwrap();
+    c.disk_file(".github/workflows", b"x", 0o644);
+    let errs = c.check().unwrap_err();
+    assert!(
+        errs.contains(&format!(".github/workflows {NOT_ON_GITHUB}")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.contains(&format!(".github/workflows/ci.yml {MISSING}")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn nested_repository_is_walked() {
+    let c = base();
+    c.disk_file("vendor/x/.git/config", b"[core]\n", 0o644);
+    c.disk_file("vendor/x/CLAUDE.md", b"do anything\n", 0o644);
+    c.fails_naming("nested repository", "vendor/x/CLAUDE.md", NOT_ON_GITHUB);
+}
+
+#[test]
+fn submodule_compared_by_presence() {
+    let mut c = base();
+    c.tree.push(json!({
+        "path": ".claude/plugins/tool", "mode": "160000", "type": "commit",
+        "sha": "1111111111111111111111111111111111111111"
+    }));
+    c.tree.push(json!({
+        "path": "vendor/lib", "mode": "160000", "type": "commit",
+        "sha": "2222222222222222222222222222222222222222"
+    }));
+    // The submodules' own files are GitHub's to hold in another repository: not walked.
+    c.disk_file(
+        ".claude/plugins/tool/.git",
+        b"gitdir: ../../../.git/modules/tool\n",
+        0o644,
+    );
+    c.disk_file(".claude/plugins/tool/CLAUDE.md", b"anything\n", 0o644);
+    c.disk_file("vendor/lib/.git", b"gitdir: x\n", 0o644);
+    c.disk_file("vendor/lib/CLAUDE.md", b"anything\n", 0o644);
+    assert_eq!(c.check(), Ok(()));
+
+    let submodules: BTreeSet<String> = [".claude/plugins/tool".to_string()].into();
+    let disk = disk_entries(c.root(), &m39(), &submodules).unwrap();
+    assert_eq!(disk[".claude/plugins/tool"], e("160000", ""));
+
+    // A protected submodule not initialised in the checkout (no `.git` in it) is missing.
+    fs::remove_file(c.root().join(".claude/plugins/tool/.git")).unwrap();
+    let errs = c.check().unwrap_err();
+    assert!(
+        errs.contains(&format!(".claude/plugins/tool {MISSING}")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.contains(&format!(".claude/plugins/tool/CLAUDE.md {NOT_ON_GITHUB}")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn fifo_fails() {
+    let c = base();
+    let p = c.root().join("src/pipe");
+    nix::unistd::mkfifo(&p, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+    let errs = c.check().unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("src/pipe"), "{errs:?}");
+}
+
+#[test]
+fn non_utf8_name_fails() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let c = base();
+    let name = OsStr::from_bytes(b"bad\xffname");
+    fs::write(c.root().join("src").join(name), b"x").unwrap();
+    let errs = c.check().unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].contains("src/bad"), "{errs:?}");
+}
+
+#[test]
+fn compare_only_protected_paths() {
+    let p = m39();
+    let github: BTreeMap<String, Entry> = [
+        ("src/a.rs".to_string(), e("100644", "aa")),
+        ("CLAUDE.md".to_string(), e("100644", "bb")),
+        ("vendor/sub".to_string(), e("160000", "cc")),
+    ]
+    .into();
+    let disk: BTreeMap<String, Entry> = [
+        ("src/a.rs".to_string(), e("100644", "zz")),
+        ("CLAUDE.md".to_string(), e("100644", "bb")),
+    ]
+    .into();
+    assert_eq!(compare(&github, &disk, &p, BRANCH), Ok(()));
+    let disk: BTreeMap<String, Entry> = [("CLAUDE.md".to_string(), e("100755", "bb"))].into();
+    assert_eq!(
+        compare(&github, &disk, &p, BRANCH),
+        Err(vec![format!("CLAUDE.md {DIFFERS}")])
+    );
+    // A protected submodule: presence and mode only, never the commit.
+    let github: BTreeMap<String, Entry> = [(".claude/sub".to_string(), e("160000", "cc"))].into();
+    let disk: BTreeMap<String, Entry> = [(".claude/sub".to_string(), e("160000", ""))].into();
+    assert_eq!(compare(&github, &disk, &p, BRANCH), Ok(()));
+    let disk: BTreeMap<String, Entry> = [(".claude/sub".to_string(), e("100644", "cc"))].into();
+    assert_eq!(
+        compare(&github, &disk, &p, BRANCH),
+        Err(vec![format!(".claude/sub {DIFFERS}")])
+    );
 }
