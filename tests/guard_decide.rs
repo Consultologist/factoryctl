@@ -767,9 +767,9 @@ fn other_repository_build(t: &Tree) -> BuildConfig {
     b
 }
 
-/// One build's rules count in another build's folders: its any-depth patterns,
-/// for the edit tools and Bash, and its branches, for Bash. Its rooted patterns
-/// and its forbidden commands count only in its own folders.
+/// One build's rules count in another build's folders: its any-depth patterns
+/// for the edit tools, and all its shell rules for Bash (shell text cannot tell
+/// which repository a command touches, and the working folder is the session's).
 #[test]
 fn another_builds_rules_apply() {
     let t = Tree::new();
@@ -778,7 +778,6 @@ fn another_builds_rules_apply() {
     let write = |p: String| event("Write", json!({"file_path": p, "content": ""}), &co);
     let bash = |c: &str| event("Bash", json!({"command": c}), &co);
     let m40_co = m40.checkout.display().to_string();
-    let bash_in_m40 = |c: &str| event("Bash", json!({"command": c}), &m40_co);
     let cases: Vec<(&str, Value, Expect)> = vec![
         (
             "m40's any-depth pattern in m39's checkout",
@@ -806,34 +805,24 @@ fn another_builds_rules_apply() {
             Expect::Refuse("docs/SECRET.md is a protected path"),
         ),
         (
-            "Bash in m39's checkout writing m40's rooted pattern",
+            "Bash in m39's checkout writing m40's extra pattern",
             bash("echo x > scripts/a.sh"),
-            Expect::Allow,
+            Expect::Refuse("scripts/a.sh is a protected path"),
         ),
         (
-            "Bash in m40's checkout writing its own rooted pattern",
-            bash_in_m40("echo x > scripts/a.sh"),
-            Expect::Refuse("scripts/a.sh is a protected path"),
+            "Bash in m39's checkout removing a file of m40's by its absolute path",
+            bash(&format!("rm {m40_co}/scripts/x")),
+            Expect::Refuse("scripts/ is a protected path"),
         ),
         (
             "Bash in m39's checkout running m40's forbidden command",
             bash("npm install"),
-            Expect::Allow,
-        ),
-        (
-            "Bash in m40's checkout running its own forbidden command",
-            bash_in_m40("npm install"),
             Expect::Refuse("npm is out of scope for the build"),
         ),
         (
-            "Bash in m40's checkout running m39's forbidden command",
-            bash_in_m40("az login"),
-            Expect::Allow,
-        ),
-        (
-            "Bash in m40's checkout pushing to m39's integration branch",
-            bash_in_m40("git push origin HEAD:m39-build"),
-            Expect::Refuse("m39-build moves only through the gate's merges"),
+            "Bash running m40's forbidden command after cd elsewhere",
+            bash("cd /tmp && npm install"),
+            Expect::Refuse("npm is out of scope for the build"),
         ),
         (
             "Bash in m39's checkout pushing an area branch",

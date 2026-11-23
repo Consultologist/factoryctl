@@ -4,7 +4,7 @@
 
 use crate::config::{BuildConfig, HomeLookup};
 use crate::guard::event::HookEvent;
-use crate::guard::paths::{Location, builds_for_cwd, locate};
+use crate::guard::paths::{Location, locate};
 use crate::guard::shell::{RUN_DIR, ShellRules};
 use crate::protected::Protected;
 use serde_json::Value;
@@ -193,11 +193,8 @@ fn check_readings(
     Ok(())
 }
 
-/// A command is checked against every loaded build's branches, any-depth
-/// patterns and configuration paths, wherever it runs: a command run in one
-/// build's folder can reach another build's repository. Rooted patterns and
-/// forbidden commands come from the builds of the folder it runs in (all of
-/// them when that is not exactly one build's).
+/// A command is checked against every loaded build's rules, wherever it runs: a
+/// command run in one build's folder can reach another build's repository.
 fn check_bash(
     event: &HookEvent,
     builds: &[BuildConfig],
@@ -205,8 +202,7 @@ fn check_bash(
 ) -> Result<(), String> {
     let command = string_input(event, "command")?;
     let all: Vec<&BuildConfig> = builds.iter().collect();
-    let here = builds_for_cwd(&event.cwd, builds);
-    ShellRules::for_builds_in(&all, &here, homes)?.check(command)
+    ShellRules::for_builds(&all, homes)?.check(command)
 }
 
 /// The guard's decision on one event. With no builds at all, everything is refused.

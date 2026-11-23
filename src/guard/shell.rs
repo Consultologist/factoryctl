@@ -110,24 +110,9 @@ impl ShellRules {
         builds: &[&BuildConfig],
         homes: &dyn HomeLookup,
     ) -> Result<ShellRules, String> {
-        ShellRules::for_builds_in(builds, builds, homes)
-    }
-
-    /// The rules for a command run among the builds `here` (a subset of `all`):
-    /// every build of `all` gives its base and integration branches, its
-    /// any-depth (`**/`) patterns and its build user's configuration; only the
-    /// builds `here` give their rooted patterns and their forbidden commands,
-    /// which mean nothing in another build's repository. Errors as `for_builds`,
-    /// over every build of `all`.
-    pub fn for_builds_in(
-        all: &[&BuildConfig],
-        here: &[&BuildConfig],
-        homes: &dyn HomeLookup,
-    ) -> Result<ShellRules, String> {
-        if all.is_empty() {
+        if builds.is_empty() {
             return Err("no build configuration to check the command against".to_string());
         }
-        let is_here = |b: &BuildConfig| here.iter().any(|h| h.name == b.name);
         let mut protected = Vec::new();
         let mut base_branches = Vec::new();
         let mut integration_branches = Vec::new();
@@ -135,18 +120,12 @@ impl ShellRules {
         let mut claude_config_paths = Vec::new();
         let mut git_config_paths = Vec::new();
         let mut users = Vec::new();
-        for b in all {
-            let mut p = Protected::for_build(b)?;
-            if !is_here(b) {
-                p.patterns.retain(|pat| pat.anywhere);
-            }
-            protected.push(p);
+        for b in builds {
+            protected.push(Protected::for_build(b)?);
             push_new(&mut base_branches, &b.base_branch);
             push_new(&mut integration_branches, &b.integration_branch);
-            if is_here(b) {
-                for c in &b.forbid_commands {
-                    push_new(&mut forbid_commands, c);
-                }
+            for c in &b.forbid_commands {
+                push_new(&mut forbid_commands, c);
             }
             let home = homes.home(&b.build_user).ok_or_else(|| {
                 format!(
