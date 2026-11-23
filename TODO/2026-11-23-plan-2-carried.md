@@ -34,6 +34,10 @@ GitHub, each item becomes an issue there and this file is deleted.
 - [ ] **`doctor` checks the build user cannot write under `/usr` or `/opt`:** the tamper check
       accepts links to files there.
 - [ ] **`doctor` refuses a driver token whose login is `[gate] owner`** (question 25).
+- [ ] **No workflow grants `checks: write`** (tested 2026-11-23: a workflow's token can post a run
+      under a required check's name): `setup` prints the step; `doctor` warns when the repository's
+      default workflow permissions are read and write, or a workflow on the base branch grants
+      `checks: write`.
 
 ## For the owner
 
