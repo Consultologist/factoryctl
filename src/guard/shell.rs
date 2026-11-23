@@ -33,10 +33,11 @@ const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
 const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// The keys that make a git command do something other than it says: aliases
-/// and push settings, the keys that read configuration from another file, and
+/// and push settings, where a push goes (`url.*`, `remote.<r>.url` and
+/// `pushurl`), the keys that read configuration from another file, and
 /// `safe.bareRepository` (the server sets it to `explicit`, docs/07). Git
 /// section and key names are case-insensitive.
-const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.|include\.path\b|includeif\.|safe\.barerepository\b)";
+const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror|url|pushurl)\b|\burl\.|push\.|include\.path\b|includeif\.|safe\.barerepository\b)";
 /// The build's session socket and its runtime folder.
 pub const RUN_DIR: &str = "/run/factoryctl";
 
@@ -261,7 +262,7 @@ impl ShellRules {
             push: re(&format!(r"{GIT}push\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
             git_keys: re(&format!(
-                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_DIR\b|{GIT_OPT}git-dir\b"
+                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w$])(?:HOME|XDG_CONFIG_HOME)="
             ))?,
             graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
@@ -540,7 +541,10 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 /// Rule 11: a git alias, a push setting or an include, given with `-c` or
 /// `git config`, or git pointed at another configuration or git directory
 /// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`,
-/// `--git-dir`); it would make a later command do something other than it says.
+/// `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`, an assigned `HOME` or
+/// `XDG_CONFIG_HOME`); it would make a later command do something other than it
+/// says. Keys that only run programs (`core.pager`, hooks, filters) are not
+/// refused: a session can run programs anyway.
 fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
     re.git_keys
         .is_match(cmd)

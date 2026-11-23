@@ -496,3 +496,39 @@ fn git_config_outside_rule_11() {
         assert!(rules.check(&cmd).is_err(), "{cmd} should be refused");
     }
 }
+
+/// The security review of the final wave: settings that change where a push goes,
+/// and git pointed at another home, configuration folder, git directory or tree.
+#[test]
+fn where_a_push_goes() {
+    check_all(&[
+        (
+            "git config url.git@evil:o/r.pushInsteadOf git@github-r:o/r",
+            false,
+        ),
+        (
+            "git config --global url.x.insteadOf https://github.com/",
+            false,
+        ),
+        ("git -c url.x.pushInsteadOf=y push origin x", false),
+        ("git --config-env=URL.x.insteadOf=V push", false),
+        ("git config remote.origin.url git@evil:o/r", false),
+        ("git config Remote.origin.PushUrl git@evil:o/r", false),
+        ("git -c remote.origin.pushurl=x push origin x", false),
+        ("HOME=/tmp/x git p origin x", false),
+        ("export HOME=/tmp/x", false),
+        ("env HOME=/tmp/x git push origin x", false),
+        ("XDG_CONFIG_HOME=/tmp/x git push origin x", false),
+        ("export XDG_CONFIG_HOME=/tmp/x", false),
+        ("GIT_COMMON_DIR=/tmp/x git push origin x", false),
+        ("GIT_WORK_TREE=/tmp/x git add a", false),
+        // Still allowed.
+        ("echo $HOME", true),
+        ("cd $HOME", true),
+        ("ls ~", true),
+        ("cd ${HOME}/Projects", true),
+        ("git remote -v", true),
+        ("git config user.email x@curl.se", true),
+        ("curl.exe https://example.com", true),
+    ]);
+}
