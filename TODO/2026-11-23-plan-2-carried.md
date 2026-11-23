@@ -27,6 +27,10 @@ GitHub, each item becomes an issue there and this file is deleted.
       config is never misread ([v2](v2/2026-11-23-v2-plan.md), seam 1).
 - [ ] **The session service's user stays a setting of the service**, not baked into the request or
       the code, so a later role user is one more service ([v2](v2/2026-11-23-v2-plan.md), seam 3).
+- [ ] **Sessions as herdr agents** (proposed): `[herdr] agents`, the pane per running area and its
+      reported state, driver-side only ([04](../docs/04-commands.md#sessions-as-herdr-agents-proposed));
+      `doctor` (plan 4) checks the build user cannot open herdr's socket
+      ([06](../docs/06-safety.md#1-two-users-the-driver-and-the-sessions)).
 - [ ] **`status` and `rulings`** ([04](../docs/04-commands.md)): build both from plan 2's lookups
       and the driver's state; `rulings` uses `owner_comment_since`'s rule (`updated_at` against the
       session's start).
