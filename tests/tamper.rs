@@ -768,15 +768,156 @@ fn folder_link_to_protected_target_still_compared() {
     );
     c.github_blob("sub/CLAUDE.md", "100644", b"do anything\n");
     assert_eq!(c.check_with(&m39(), INSIDE), Ok(vec!["l".to_string()]));
-    // A link straight to a protected folder: its target is compared where it lies.
+}
+
+/// A folder link may not lead to the checkout itself, to a protected folder, into one, or to a
+/// folder holding a root-anchored protected folder: the protected paths would be reachable by
+/// unprotected names.
+#[test]
+fn folder_link_to_root_or_protected_folder_fails() {
+    type Make = fn(&mut Case);
+    type Row<'a> = (&'a str, &'a [&'a str], &'a str, Make, Option<&'a str>);
+    let rows: [Row; 7] = [
+        (
+            "the root",
+            &[],
+            "l",
+            |c| symlink(".", c.root().join("l")).unwrap(),
+            Some("it leads to the checkout itself"),
+        ),
+        (
+            "the root by ..",
+            &[],
+            "src/up",
+            |c| symlink("..", c.root().join("src/up")).unwrap(),
+            Some("it leads to the checkout itself"),
+        ),
+        (
+            ".github",
+            &[],
+            "ci",
+            |c| symlink(".github", c.root().join("ci")).unwrap(),
+            Some("it leads to the protected folder .github"),
+        ),
+        (
+            "inside .github",
+            &[],
+            "wf",
+            |c| symlink(".github/workflows", c.root().join("wf")).unwrap(),
+            Some("it leads to the protected folder .github/workflows"),
+        ),
+        (
+            ".claude at any depth",
+            &[],
+            "cfg",
+            |c| {
+                c.file("docs/.claude/settings.json", b"{}\n", 0o644);
+                symlink("docs/.claude", c.root().join("cfg")).unwrap();
+            },
+            Some("it leads to the protected folder docs/.claude"),
+        ),
+        (
+            "holding an anchored protected folder",
+            &["data/keys/"],
+            "l",
+            |c| {
+                folder(c, "data/keys");
+                c.github_blob("data/keys/f.txt", "100644", b"x");
+                symlink("data", c.root().join("l")).unwrap();
+            },
+            Some("it leads to a folder holding the protected folder data/keys/"),
+        ),
+        (
+            "a venv's lib64",
+            &[],
+            ".venv/lib64",
+            |c| {
+                folder(c, ".venv/lib");
+                symlink("lib", c.root().join(".venv/lib64")).unwrap();
+            },
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, extra, link, make, why) in rows {
+        let mut c = base();
+        make(&mut c);
+        let got = c.check_with(&m39_with_extra(extra), INSIDE);
+        let want = match why {
+            None => Ok(vec![link.to_string()]),
+            Some(why) => Err(vec![link_refused(link, why)]),
+        };
+        if got != want {
+            failures.push(format!("row {name}: {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A `**/` pattern of several folders matches by name: a link named like its leading folders
+/// would make its protected path lead through the link, to a target the walk does not see as
+/// protected. Whole segments only.
+#[test]
+fn folder_link_over_any_depth_pattern_fails() {
+    let pattern = "**/docs/secret.md";
+    let rows: [(&str, &str, bool); 6] = [
+        ("named docs, nested", "p/docs", false),
+        ("named docs, deeper", "a/docs", false),
+        ("named docs, two deep", "q/r/docs", false),
+        ("another name", "docs2", true),
+        ("a longer name", "xdocs", true),
+        ("a longer folder", "p/xdocs", true),
+    ];
+    let mut failures = Vec::new();
+    for (name, link, passes) in rows {
+        let c = base();
+        folder(&c, "other");
+        let full = c.root().join(link);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        symlink(c.root().join("other"), &full).unwrap();
+        let got = c.check_with(&m39_with_extra(&[pattern]), INSIDE);
+        let want = if passes {
+            Ok(vec![link.to_string()])
+        } else {
+            Err(vec![link_refused(
+                link,
+                &format!("a protected pattern lies under it: {pattern}"),
+            )])
+        };
+        if got != want {
+            failures.push(format!("row {name}: {got:?}"));
+        }
+    }
+    // Every leading run of folders counts, not only the first.
     let c = base();
-    symlink(".github", c.root().join("ci")).unwrap();
-    assert_eq!(c.check_with(&m39(), INSIDE), Ok(vec!["ci".to_string()]));
-    c.disk_file(".github/workflows/evil.yml", b"on: push\n", 0o644);
-    assert_eq!(
-        c.check_with(&m39(), INSIDE),
-        Err(vec![format!(".github/workflows/evil.yml {NOT_ON_GITHUB}")])
-    );
+    folder(&c, "other");
+    fs::create_dir_all(c.root().join("p/a")).unwrap();
+    symlink(c.root().join("other"), c.root().join("p/a/b")).unwrap();
+    let got = c.check_with(&m39_with_extra(&["**/a/b/c.md"]), INSIDE);
+    if got
+        != Err(vec![link_refused(
+            "p/a/b",
+            "a protected pattern lies under it: **/a/b/c.md",
+        )])
+    {
+        failures.push(format!("row two leading folders: {got:?}"));
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// With `refuse`, every link to a folder fails with the same words as before `folder_links`,
+/// whatever the reason `inside-checkout` would give.
+#[test]
+fn folder_link_refuse_wording_unchanged() {
+    for (link, target) in [("l", "."), ("ci", ".github")] {
+        let c = base();
+        symlink(target, c.root().join(link)).unwrap();
+        assert_eq!(
+            c.check_with(&m39(), REFUSE),
+            Err(vec![link_refused(link, "it leads to a directory")]),
+            "{link}"
+        );
+    }
 }
 
 #[test]

@@ -36,7 +36,9 @@ pub enum LinkTarget {
     /// `[tamper] folder_links` allows it, and no root-anchored protected pattern lies under the
     /// link (see [`super::compare`]).
     Folder,
-    /// A directory no build accepts a link to, and why: one outside the checkout or in a `.git`.
+    /// A directory no build accepts a link to, and why: one that cannot be resolved, outside the
+    /// checkout, in a `.git`, the checkout itself, a protected folder or one inside it, or one
+    /// holding a root-anchored protected folder.
     FolderRefused(String),
     /// Anything else, and why: a missing or unreadable target, a fifo, a socket, a device, a
     /// file inside a `.git` directory, a protected file, or any other file outside the checkout.
@@ -63,10 +65,9 @@ pub struct Disk {
 /// each link's target is also followed, to tell a link to a regular file or to a folder inside
 /// the checkout from anything else. A directory below the root that holds a `.git` entry and
 /// whose path is in `submodules` (GitHub's `commit` entries) is `160000` with an empty sha if
-/// protected. Every directory is
-/// walked, submodules and nested repositories included. An unreadable file or directory, a
-/// `.git` whose presence cannot be read, a name that is not UTF-8, or any other file type
-/// (fifo, socket, device) is an error naming the path.
+/// protected. Every directory is walked, submodules and nested repositories included. An
+/// unreadable file or directory, a `.git` whose presence cannot be read, a name that is not
+/// UTF-8, or any other file type (fifo, socket, device) is an error naming the path.
 pub fn disk_entries(
     root: &Path,
     protected: &Protected,
@@ -218,19 +219,42 @@ fn link_target(full: &Path, ctx: &Walk) -> LinkTarget {
 }
 
 /// A link whose target is a directory: [`LinkTarget::Folder`] only when its canonical target is
-/// inside the canonical root and has no `.git` component.
+/// inside the canonical root, is not the root itself, has no `.git` component, is not protected
+/// nor inside a protected folder, and holds no root-anchored protected folder. Anything else is
+/// [`LinkTarget::FolderRefused`], so that `refuse` names every folder link the same way.
 fn folder_target(full: &Path, ctx: &Walk) -> LinkTarget {
+    let refused = |why: String| LinkTarget::FolderRefused(why);
     let real = match fs::canonicalize(full) {
         Ok(r) => r,
-        Err(e) => return LinkTarget::Refused(format!("its target cannot be read: {e}")),
+        Err(e) => return refused(format!("its target cannot be read: {e}")),
     };
     if real.components().any(|c| c.as_os_str() == ".git") {
-        return LinkTarget::FolderRefused("it leads into a .git directory".to_string());
+        return refused("it leads into a .git directory".to_string());
     }
-    if !real.starts_with(ctx.real_root) {
-        return LinkTarget::FolderRefused(
-            "it leads to a directory outside the checkout".to_string(),
-        );
+    let Ok(rel) = real.strip_prefix(ctx.real_root) else {
+        return refused("it leads to a directory outside the checkout".to_string());
+    };
+    let Some(rel) = rel.to_str() else {
+        return refused("its target has a name that is not UTF-8".to_string());
+    };
+    if rel.is_empty() {
+        return refused("it leads to the checkout itself".to_string());
+    }
+    if ctx.protected.matches(rel).is_some() {
+        return refused(format!("it leads to the protected folder {rel}"));
+    }
+    let held = ctx.protected.patterns.iter().find(|p| {
+        !p.anywhere
+            && p.dir
+            && p.body
+                .strip_prefix(rel)
+                .is_some_and(|rest| rest.starts_with('/'))
+    });
+    if let Some(p) = held {
+        return refused(format!(
+            "it leads to a folder holding the protected folder {}",
+            p.text
+        ));
     }
     LinkTarget::Folder
 }

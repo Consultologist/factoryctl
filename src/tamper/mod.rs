@@ -23,9 +23,10 @@ const SYMLINK: &str = "120000";
 /// - one that leads to a regular file inside the checkout that is not protected and not in a
 ///   `.git` (`node_modules/.bin`), or under `/usr` or `/opt`, passes;
 /// - with `folder_links` [`FolderLinks::InsideCheckout`], one that leads to a folder inside the
-///   checkout and not in a `.git` (a venv's `lib64 -> lib`) passes, unless a root-anchored
-///   protected pattern (one without a leading `**/`) is its path or lies under it: such a
-///   protected path would lead through the link.
+///   checkout (a venv's `lib64 -> lib`) passes, unless its target is refused (see
+///   [`LinkTarget::FolderRefused`]), a root-anchored protected pattern (one without a leading
+///   `**/`) is its path or lies under it, or a `**/` pattern's leading folders are its last
+///   ones: such a protected path would lead through the link.
 ///
 /// Any other link GitHub does not have is refused, naming why. On success, the folder links
 /// accepted, by repository path, in path order, for the run log.
@@ -61,12 +62,13 @@ pub fn compare(
                         FolderLinks::Refuse,
                     ) => "it leads to a directory".to_string(),
                     (Some(LinkTarget::Folder), FolderLinks::InsideCheckout) => {
-                        match anchored_under(protected, path) {
-                            None => {
-                                accepted.push(path.clone());
-                                continue;
-                            }
-                            Some(p) => format!("the protected pattern {} lies under it", p.text),
+                        if let Some(p) = anchored_under(protected, path) {
+                            format!("the protected pattern {} lies under it", p.text)
+                        } else if let Some(p) = any_depth_under(protected, path) {
+                            format!("a protected pattern lies under it: {}", p.text)
+                        } else {
+                            accepted.push(path.clone());
+                            continue;
                         }
                     }
                     (Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)), _) => {
@@ -99,10 +101,24 @@ pub fn compare(
 /// under `link/`.
 fn anchored_under<'a>(protected: &'a Protected, link: &str) -> Option<&'a Pattern> {
     protected.patterns.iter().find(|p| {
+        // `rest.is_empty()` is defensive: a body equal to `link` makes the link's own path
+        // protected, which `compare` refuses before asking.
         !p.anywhere
             && p.body
                 .strip_prefix(link)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// The first `**/` pattern of several segments `s1/../sn` whose leading segments `s1/../sk`
+/// (`k < n`) are the whole last segments of `link`: its protected path would lead through the
+/// link by name. A one-segment `**/` pattern needs no check here: it would match the link's
+/// own path, which `compare` refuses first.
+fn any_depth_under<'a>(protected: &'a Protected, link: &str) -> Option<&'a Pattern> {
+    let link: Vec<&str> = link.split('/').collect();
+    protected.patterns.iter().find(|p| {
+        let body: Vec<&str> = p.body.split('/').collect();
+        p.anywhere && (1..body.len()).any(|k| link.ends_with(&body[..k]))
     })
 }
 
