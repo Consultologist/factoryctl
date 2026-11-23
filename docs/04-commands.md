@@ -193,13 +193,15 @@ it.
 bash reads a script as it runs. A compiled binary is loaded once, and an installed one is
 root-owned ([06](06-safety.md)).
 
-**Surviving a reboot (Decided, B3):** a reboot must not end a build silently. **Proposed:**
-`run background` enables the service for the driver user's start-up (`WantedBy=default.target`,
+**Surviving a reboot (Decided, B3):** a reboot must not end a build silently. **Decided
+(2026-11-23):** `run background` enables the service for the driver user's start-up (`WantedBy=default.target`,
 under lingering), so after a reboot systemd starts it again, and the driver resumes from what was
 pushed and sends a notification saying so. When the driver ends for any reason (built, stopped,
 blocked, out of sessions, setup error), it disables the service again, so it does not start at the
-next boot, and never restarts in a loop (`Restart=no`). A heartbeat notification goes out when the
-driver has said nothing for longer than expected. See open question 12.
+next boot, and never restarts in a loop (`Restart=no`). A **silence notification** goes out when
+the driver has written no log line for `[notify] silent_hours` hours
+([05](05-configuration.md#notify)), once per silence: a session can rightly run for hours, so the
+limit is the build's to choose. See question 12.
 
 ## `factoryctl stop <mode> <build>`
 
@@ -226,12 +228,16 @@ comes last.
 hours. A mode called `now` would read as "kill it", and be the next surprise. Each mode is named
 after the point where the build stops.
 
-**How it works (proposed):** the stop file holds the mode; it is the driver user's, so a session
-cannot write or remove it. The driver checks it at the top of each area's loop. A `session` stop
-takes effect there. An `area` stop takes effect only before a new area starts, so the current area
-keeps getting sessions until its gate merges it. A block, the session limit or a refused PR still
-stop the driver whatever the mode. `run` exits 0 on either stop. The area may be left unfinished
-after a `session` stop; `run` resumes it from what was pushed.
+**How it works (Decided, 2026-11-23):** the stop file, `<state>/<build>/stop`, holds one word, the
+mode (`session` or `area`); it is the driver user's, so a session cannot write or remove it. `stop
+session|area` writes it (a second `stop` replaces the mode), `stop clear` removes it, `stop status`
+reads it. The driver checks it at the top of each area's loop. A `session` stop takes effect there.
+An `area` stop takes effect only before a new area starts, so the current area keeps getting
+sessions until its gate merges it. A block, the session limit or a refused PR still stop the driver
+whatever the mode. **The driver removes the stop file when it stops on it**, and logs which stop it
+obeyed, so the next `run` starts cleanly; a stop file found when `run` starts was therefore written
+while no driver ran, and `run` refuses it (check 6 above). `run` exits 0 on either stop. The area
+may be left unfinished after a `session` stop; `run` resumes it from what was pushed.
 
 **Why both modes:** M39's driver had only the `session` behaviour, while its own header said "stop
 after the current area"; its owner expected an area boundary. The two modes answer different needs:
@@ -281,10 +287,23 @@ follow` stay the way to read it as text.
 
 - **Every event** has `format` (the event format's version, `1`; a field is added without a new
   version, a field changed or removed needs one), `time`, `build` and `event`.
-- **The events:** `run_started`; `session_started` (area, session number); `session_ended` (area,
-  exit code); `gate_waiting` (area, why: checks, a ruling not yet read, …); `area_built` (area, pull
-  request); `stopped_for_owner` (area, why: `needs-decision`, a protected file, a tamper refusal,
-  …); `run_ended` (exit code). The events are decided; plan 3 fixes their exact fields.
+- **The events and their fields** (**Decided**, 2026-11-23). Every event also has `run`, the
+  run's start time, which groups a run's events. A `reason` is one word from a fixed list, for
+  programs; `detail` is free text, for people.
+
+  | `event` | Fields |
+  |---|---|
+  | `run_started` | `version` (factoryctl's), `from_area`, `areas` (the list still to build) |
+  | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file) |
+  | `session_ended` | `area`, `session`, `exit_code`, `reason`: `finished`, `usage_limit`, `failed` |
+  | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
+  | `area_built` | `area`, `pr`, `merge_sha` |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`; `detail` |
+  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `owner`, `sessions_used_up`, `setup` |
+
+  A new `reason` word or a new field is added without a new `format`
+  ([08](08-distribution.md#what-counts-as-breaking)); a program meeting a word it does not know
+  treats it as `detail` only.
 - **What it carries:** names, numbers and reasons the driver wrote. It never carries a token, and
   text that came from GitHub (an issue title) is a string field, never something to run.
 - `factoryctl status <build> --json` gives the same snapshot as `status`, for a program that starts
@@ -352,9 +371,10 @@ can be given before the area runs out, or after. The log and a notification reco
 
 ## `factoryctl list [--json]`
 
-Lists the configured builds (one per config file), with each one's repository and, **proposed**,
-whether its driver is running (in the background or the foreground), its last exit code, and
-whether a stop is pending, and of which kind.
+Lists the configured builds (one per config file), with each one's repository and (**Decided**,
+2026-11-23) whether its driver is running (in the background or the foreground), its last exit code,
+and whether a stop is pending, and of which kind. What a user cannot read (another user's state)
+shows as "not readable as `<user>`". With `--json`, one object per build with the same fields.
 
 ## `factoryctl status <build> [--json]`
 
