@@ -381,6 +381,50 @@ fn reasons_name_the_rule() {
             "git aliases and push settings hide what a command does",
         ),
         (
+            "git config remote.origin.push +HEAD:x",
+            "git aliases and push settings hide what a command does",
+        ),
+        (
+            "git config include.path /tmp/x",
+            "git aliases and push settings hide what a command does",
+        ),
+        (
+            "git config url.x.pushInsteadOf y",
+            "this changes where a push goes",
+        ),
+        (
+            "git -c remote.origin.pushurl=x push origin x",
+            "this changes where a push goes",
+        ),
+        (
+            "git remote set-url origin git@x:o/r",
+            "this changes where a push goes",
+        ),
+        (
+            "git config remote.pushDefault evil",
+            "this changes where a push goes",
+        ),
+        (
+            "GIT_DIR=/tmp/bare git status",
+            "this points git at another configuration, home or git directory",
+        ),
+        (
+            "GIT_CONFIG_GLOBAL=/tmp/x git status",
+            "this points git at another configuration, home or git directory",
+        ),
+        (
+            "git --git-dir=/tmp/bare status",
+            "this points git at another configuration, home or git directory",
+        ),
+        (
+            "grep -rn HOME src",
+            "this points git at another configuration, home or git directory",
+        ),
+        (
+            "git -c safe.bareRepository=all status",
+            "this points git at another configuration, home or git directory",
+        ),
+        (
             "gh api graphql -f query='mutation { mergeBranch }'",
             "merging is the driver's job",
         ),

@@ -32,13 +32,25 @@ const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
 const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
-/// The keys that make a git command do something other than it says: aliases
-/// and push settings, where a push goes (`url.*`, `remote.<r>.url` and
-/// `pushurl`), the keys that read configuration from another file, and
-/// `safe.bareRepository` (the server sets it to `explicit`, docs/07), and the
-/// keys that pick the remote a push goes to (`remote.pushDefault`,
-/// `branch.<b>.pushRemote`). Git section and key names are case-insensitive.
-const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror|url|pushurl)\b|\burl\.|push\.|include\.path\b|includeif\.|safe\.barerepository\b|remote\.pushdefault\b|branch\.\S+\.pushremote\b)";
+/// The git keys that make a command do something other than it says, in three
+/// classes, each with its own reason (rule 11). Git section and key names are
+/// case-insensitive.
+///
+/// Aliases, push settings (`push.*`, `remote.<r>.push` and `mirror`) and the
+/// keys that read configuration from another file.
+const ALIAS_KEYS: &str =
+    r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.|include\.path\b|includeif\.)";
+/// Where a push goes: `url.*`, `remote.<r>.url` and `pushurl`, and the keys that
+/// pick the remote (`remote.pushDefault`, `branch.<b>.pushRemote`).
+const PUSH_TARGET_KEYS: &str =
+    r"(?i:\burl\.|remote\.\S+\.(?:url|pushurl)\b|remote\.pushdefault\b|branch\.\S+\.pushremote\b)";
+/// `safe.bareRepository` (the server sets it to `explicit`, docs/07): it lets
+/// git use another git directory.
+const OTHER_DIR_KEYS: &str = r"(?i:safe\.barerepository\b)";
+/// The reasons of rule 11's classes.
+const ALIAS_REASON: &str = "git aliases and push settings hide what a command does";
+const PUSH_TARGET_REASON: &str = "this changes where a push goes";
+const OTHER_DIR_REASON: &str = "this points git at another configuration, home or git directory";
 /// The build's session socket and its runtime folder.
 pub const RUN_DIR: &str = "/run/factoryctl";
 
@@ -61,9 +73,15 @@ pub struct ShellRules {
     push: Regex,
     /// `git update-ref`.
     update_ref: Regex,
-    /// `-c alias.…`, `git config … alias.…`, push settings, includes, and the
-    /// environment that points git at another configuration or git directory.
-    git_keys: Regex,
+    /// Rule 11, aliases: `-c alias.…`, `git config … alias.…`, push settings
+    /// and includes.
+    git_aliases: Regex,
+    /// Rule 11, where a push goes: `url.*`, a remote's URL, `pushDefault`,
+    /// `pushRemote`, and `git remote add|set-url|rename`.
+    git_push_target: Regex,
+    /// Rule 11, the environment and options that point git at another
+    /// configuration, home or git directory, and `safe.bareRepository`.
+    git_other_dir: Regex,
     /// A GraphQL call, and the mutations that merge or move refs.
     graphql: Regex,
     graphql_merge: Regex,
@@ -167,6 +185,11 @@ impl ShellRules {
     }
 }
 
+/// A git key of `keys` given with `-c`, `--config-env` or `git config`.
+fn git_keys(keys: &str) -> String {
+    format!(r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){keys}|{GIT}config\b[^;&|\n]*{keys}")
+}
+
 /// Each path as a regex matching it literally.
 fn escaped(paths: &[PathBuf]) -> Result<Vec<String>, String> {
     paths
@@ -262,8 +285,14 @@ impl ShellRules {
             tag: re(&format!(r"{GIT}tag\b|\bgh\s+release\b"))?,
             push: re(&format!(r"{GIT}push\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
-            git_keys: re(&format!(
-                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|{GIT}remote(?:\s+-\S+)*\s+(?:add|set-url|rename)\b|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b"
+            git_aliases: re(&git_keys(ALIAS_KEYS))?,
+            git_push_target: re(&format!(
+                r"{}|{GIT}remote(?:\s+-\S+)*\s+(?:add|set-url|rename)\b",
+                git_keys(PUSH_TARGET_KEYS)
+            ))?,
+            git_other_dir: re(&format!(
+                r"{}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b",
+                git_keys(OTHER_DIR_KEYS)
             ))?,
             graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
@@ -547,9 +576,15 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 /// as a bare word, not `$HOME` or `${HOME}`, since a shell sets a variable in
 /// many ways); it would make a later command do something other than it
 /// says. Keys that only run programs (`core.pager`, hooks, filters) are not
-/// refused: a session can run programs anyway.
+/// refused: a session can run programs anyway. Each class names itself in the
+/// reason; the first class that matches gives it.
 fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
-    re.git_keys
-        .is_match(cmd)
-        .then(|| "git aliases and push settings hide what a command does".to_string())
+    [
+        (&re.git_aliases, ALIAS_REASON),
+        (&re.git_push_target, PUSH_TARGET_REASON),
+        (&re.git_other_dir, OTHER_DIR_REASON),
+    ]
+    .iter()
+    .find(|(r, _)| r.is_match(cmd))
+    .map(|(_, reason)| reason.to_string())
 }
