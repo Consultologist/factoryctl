@@ -9,7 +9,8 @@ own user, apart from the sessions ([06](06-safety.md#1-two-users-the-driver-and-
 **Decided (2026-11-22):** `run` has a background and a foreground mode, `log` shows the driver's
 own events, `accept config` and `grant sessions` are commands of their own, and every command reads
 as a sentence (below). **Decided (2026-11-23):** `status` (with `--json`), `rulings`, `events`
-and the integrations through them. **Proposed:** `version`, and the details below unless marked.
+and the integrations through them; `version`, `info` and the standard options below. **Proposed:**
+the details below unless marked.
 
 **The sentence form (Decided, 2026-11-22):**
 - **A command with more than one mode names it**, as a word after the command: `run background`,
@@ -20,10 +21,46 @@ and the integrations through them. **Proposed:** `version`, and the details belo
 - **The build's name comes after the mode,** then an area where one is needed: `watch text m39 07`.
 - **Options that carry a value are long flags:** `--from <area>`, `--lines <n>`, `--count <n>`. No
   short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
+  The only exceptions are `-h` and `-V`, which every Unix tool has ([below](#standard-options)).
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
   config`, later `accept claude-version`; `grant sessions`. A name of several words inside one level
   takes a hyphen: `claude-version`.
-- Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`, `version`.
+- Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`,
+  `version`, `info`.
+
+### Standard options
+
+**Decided (2026-11-23).** What scripts and people expect of any command-line tool, kept where it does
+not weaken the design.
+
+| Option or convention | What it does |
+|---|---|
+| `-h`, `--help`; `factoryctl help [<command>]` | help for the tool or one command, with an example in the sentence form (`clap` gives them) |
+| `-V`, `--version` | the same line as `factoryctl version`; kept for packagers, `apt` scripts and habit |
+| `--json` | machine-readable output, on every command that reports: `status`, `info`, `list`, `version`. One flag, one meaning everywhere, so scripts and adapters never parse a table |
+| `--color auto\|always\|never` | colour only when writing to a terminal (`auto`, the default). A set `NO_COLOR` turns it off ([no-color.org](https://no-color.org)); piped or redirected output has none |
+| `--` | ends the options, so an argument starting with `-` is read as an argument (`clap` handles it) |
+
+**Exit codes of every command.** The driver's own codes (0, 3, 4, 5) are in
+[`run`'s section](#factoryctl-run-backgroundforeground-build---from-area) and are never reused for anything else; two more are the conventional ones:
+
+| Code | Meaning |
+|---|---|
+| 1 | the command did not succeed: for `doctor`, a check failed; for any command, an error it could not handle |
+| 2 | a usage error: an unknown command or mode, a missing or wrong argument (what `clap` returns). The guard refuses a tool call by exiting 2, so a `factoryctl guard` that cannot read its arguments refuses too: it fails closed |
+
+**Deliberately not provided:**
+
+| Option | Why not |
+|---|---|
+| `--config <path>`, or an environment variable naming another config | the config's place is fixed and root-owned on purpose: a flag would let whoever starts factoryctl point it at a weaker config. No path comes from the environment ([05](05-configuration.md#which-convention-each-file-follows)) |
+| `-v`/`--verbose`, `-q`/`--quiet` | one level of output: the log and the event stream carry everything, and `log`, `watch` and `events` choose the view. Levels would make some events appear only sometimes |
+| `-y`/`--yes` | the commands that change something (`accept config`, `grant sessions`, `stop`) are already explicit sentences; `init file` is `init ask` without questions |
+| `--dry-run` | the commands that would need it already print instead of acting (`setup`) or check without acting (`doctor`) |
+| other one-letter options | long flags only; `-h` and `-V` are the exceptions |
+
+Shell completions and a man page are generated from the same `clap` definitions when the package is
+built, and installed by the `.deb` ([08](08-distribution.md)).
 
 | Command | Run as | Changes anything? |
 |---|---|---|
@@ -42,12 +79,13 @@ and the integrations through them. **Proposed:** `version`, and the details belo
 | `factoryctl stop status <build>` | driver user | no |
 | `factoryctl accept config <build>` | driver user | the build user's configuration baseline, at the next session |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user | the area's session limit |
-| `factoryctl list` | anyone | no |
+| `factoryctl list [--json]` | anyone | no |
 | `factoryctl init ask <build>` | admin user (`sudo`) | writes the config files |
 | `factoryctl init file <build> <file>` | admin user (`sudo`) | writes the config files |
 | `factoryctl doctor <build>` | driver user | no |
 | `factoryctl setup [<build>]` | anyone | no (prints) |
-| `factoryctl version` | anyone | no |
+| `factoryctl version [--json]` | anyone | no |
+| `factoryctl info [<build>] [--json]` | anyone; a build's driver-only parts say when they cannot be read | no |
 | `factoryctl session` | systemd, as the build user, for each connection to the session socket (the driver connects) | a session's work |
 | `factoryctl guard` | Claude Code, as the build user | no (allows or refuses) |
 
@@ -312,7 +350,7 @@ not in the config and a count that is not a positive number. The grant is kept i
 with the session counts, where a session cannot add to it, and is used up as those sessions run. It
 can be given before the area runs out, or after. The log and a notification record it.
 
-## `factoryctl list`
+## `factoryctl list [--json]`
 
 Lists the configured builds (one per config file), with each one's repository and, **proposed**,
 whether its driver is running (in the background or the foreground), its last exit code, and
@@ -462,6 +500,39 @@ and clone, the two `gh` tokens, GPG signing, Claude login, managed settings, rul
 environments, interaction limits, labels, notifications. Each step ends with the `factoryctl
 doctor` check that confirms it.
 
-## `factoryctl version`
+## `factoryctl version [--json]`
 
-The version, the commit it was built from, and the Claude Code version it was tested with.
+**Decided (2026-11-23).** One line, for scripts, bug reports and checking that an upgrade landed:
+
+```text
+factoryctl 0.1.0 (<commit>, built <date>; tested with Claude Code <version>)
+```
+
+`factoryctl --version` and `-V` print the same line. With `--json`, the same fields as an object.
+Anyone can run it; it reads nothing but the binary itself.
+
+## `factoryctl info [<build>] [--json]`
+
+**Decided (2026-11-23).** Everything about this install, as a report: what is there, with no
+judgement and no network. What to read first when something is wrong, and to paste into an issue.
+
+- **factoryctl:** the version, the commit, the build date, the Rust version it was built with, the
+  binary's path and whether it is root-owned.
+- **The tools it depends on:** `claude`, `gh`, `git` and systemd, each with its version and path.
+- **Where things are:** the config folder and the builds configured there; the managed settings file
+  and whether the guard's hook is in it; for the user running `info`, its state, log and runtime
+  folders.
+- **With a build named:** that build's checkout, worktrees, base and integration branches, session
+  socket and service names, and whether the socket is enabled. Parts only the driver user can read
+  say "not readable as `<user>`" rather than failing.
+
+How it differs from its neighbours:
+
+| Command | Answers |
+|---|---|
+| `list` | which builds are configured |
+| `status` | how one build is going (from GitHub and the driver's state) |
+| `doctor` | whether everything the driver needs is right: **checks**, each passing or failing, with the fix |
+| `info` | what is installed and where: **reports**, no pass or fail |
+
+`info` and `doctor` find versions and paths the same way, so they are built together (plan 4).
