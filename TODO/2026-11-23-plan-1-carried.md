@@ -18,3 +18,27 @@ deleted.
 - [ ] The guard's refusals beyond the table, the six readings of an edit path, and the accepted
       limits are written in [06, layer 4](../docs/06-safety.md#what-the-guard-refuses-beyond-the-table)
       as **Proposed**: confirm or change them.
+
+## Fixed after plan 1 (follow-up pull request)
+
+Found by the review and the security reviews of plan 1. Each fix has rows in the table tests.
+
+- [x] **`git remote add|set-url|rename` were allowed**, though they write a remote's URL into
+      `.git/config`; so were `remote.pushDefault` and `branch.<b>.pushRemote|remote|merge`. Rule 11
+      refuses them now.
+- [x] **Rule 11 gave one reason for everything it matched** (`grep -rn HOME src` read "git aliases
+      and push settings…"). It now names the class: aliases and push settings, where a push goes, or
+      another configuration, home or git directory.
+- [x] **`git --work-tree` was allowed** (`GIT_WORK_TREE` was not). Rule 11 refuses it, with `=` or
+      a space.
+- [x] **One build's `**/` pattern did not cover another build's repository.** An edit in any
+      repository is now also checked against every build's any-depth patterns.
+- [x] **A home config path with an extra `/` or `./` passed** (`~//.gitconfig`,
+      `$HOME/./.claude.json`). The shell rules now match `.claude`, `.claude.json` and `.gitconfig`
+      by their last path components, anywhere.
+- [x] **A Bash command was checked only against the build whose folder it ran in.** It is now
+      checked against every loaded build, as the edit tools are.
+- [x] **CI never started:** every run ended in `startup_failure`, because the organisation's
+      Actions policy allows only GitHub-owned, verified and `Azure/*` actions, and blocked
+      `dtolnay/rust-toolchain`. CI now installs the toolchain with the runner's own `rustup`
+      (whether `rustup` is on the runner is confirmed by the first run after the push).
