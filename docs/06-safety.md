@@ -127,7 +127,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | it is not labelled `needs-decision` | stop: the owner is needed |
 | the list of its files is complete: as many files as the PR's `changed_files` (**new, A7b**) | stop: the owner is needed |
 | none of its files, **including the old name of a renamed file**, matches a protected path | stop: the owner is needed |
-| every check run on its head (GitHub's latest runs, `filter=latest`), all of them listed, has completed, within `check_minutes` | another session |
+| every check run on its head (GitHub's latest runs, `filter=latest`), all of them listed once, has completed, within `check_minutes` | another session |
 | every required check is among them | (keeps waiting) |
 | every **required** check concluded `success` (**new, A7a**) | another session |
 | every other check concluded in `accepted_conclusions` | another session |
@@ -154,8 +154,9 @@ factoryctl merges an area's pull request only when **all** of these hold:
   A required check that did not run proves nothing. (**Deliberate change from M39.**)
 - **Every run counts:** every check run GitHub returns for the head counts, as M39 did: a later
   success does not hide an earlier failure of the same name, so a run created by a workflow cannot
-  hide a failed one. The gate also compares the runs listed with the answer's `total_count`, and
-  waits while some are not listed.
+  hide a failed one. The gate also compares the distinct run ids listed with the answer's
+  `total_count`, and waits while they differ: a run created while the pages are read can shift
+  them, so one run is listed twice and another not at all.
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge while a newer owner comment exists, so the next session applies it. *The owner* is the

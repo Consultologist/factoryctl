@@ -26,8 +26,6 @@ GitHub, each item becomes an issue there and this file is deleted.
       ([05](../docs/05-configuration.md#tamper)).
 - [ ] **The tokens are machine accounts** (question 25, decided): `run` refuses a driver token
       whose login (`GET /user`) is `[gate] owner`.
-- [ ] **Count distinct check runs:** compare the number of distinct run ids with `total_count`, so a
-      run created while the pages are read cannot hide another on a head with more than 100 runs.
 
 ## For the plan that writes `doctor` (plan 4)
 
