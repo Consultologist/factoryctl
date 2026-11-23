@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use nix::fcntl::OFlag;
@@ -26,6 +26,25 @@ pub fn git_blob_sha(content: &[u8]) -> String {
         .collect()
 }
 
+/// Where a symbolic link on disk leads, followed to its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// A regular file outside any `.git` directory.
+    RegularFile,
+    /// Anything else, and why: a missing or unreadable target, a directory, a fifo, a socket, a
+    /// device, or a file inside a `.git` directory.
+    Refused(String),
+}
+
+/// A checkout as [`disk_entries`] saw it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Disk {
+    /// The entries git would give the protected files, submodules and every symlink.
+    pub entries: BTreeMap<String, Entry>,
+    /// Where every symlink in `entries` leads.
+    pub links: BTreeMap<String, LinkTarget>,
+}
+
 /// Every protected file and submodule, and **every** symlink (protected or not), under
 /// `root`, by repository path, with the mode and blob id git would give it.
 ///
@@ -33,7 +52,8 @@ pub fn git_blob_sha(content: &[u8]) -> String {
 /// `.gitignore`, never follows a symlink, and skips any entry named exactly `.git`. A regular
 /// file is `100755` if its owner execute bit is set (as git decides it), else `100644`; a
 /// symlink is `120000` with the blob id of its target path, kept even outside the protected
-/// paths because a link can lead a session to protected-looking files the walk never sees. A
+/// paths because a link can lead a session to protected-looking files the walk never sees;
+/// each link's target is also followed, to tell a link to a regular file from anything else. A
 /// directory below the root that holds a `.git` entry and whose path is in `submodules`
 /// (GitHub's `commit` entries) is `160000` with an empty sha if protected. Every directory is
 /// walked, submodules and nested repositories included. An unreadable file or directory, a
@@ -43,10 +63,10 @@ pub fn disk_entries(
     root: &Path,
     protected: &Protected,
     submodules: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Entry>, String> {
-    let mut map = BTreeMap::new();
-    walk(root, "", protected, submodules, &mut map)?;
-    Ok(map)
+) -> Result<Disk, String> {
+    let mut disk = Disk::default();
+    walk(root, "", protected, submodules, &mut disk)?;
+    Ok(disk)
 }
 
 fn walk(
@@ -54,7 +74,7 @@ fn walk(
     prefix: &str,
     protected: &Protected,
     submodules: &BTreeSet<String>,
-    map: &mut BTreeMap<String, Entry>,
+    disk: &mut Disk,
 ) -> Result<(), String> {
     let shown = |p: &str| {
         if p.is_empty() {
@@ -86,7 +106,9 @@ fn walk(
         let kind = meta.file_type();
         if kind.is_symlink() {
             let target = fs::read_link(&full).map_err(|e| format!("cannot read {path}: {e}"))?;
-            map.insert(path, entry(SYMLINK, target.as_os_str().as_bytes()));
+            disk.links.insert(path.clone(), link_target(&full));
+            disk.entries
+                .insert(path, entry(SYMLINK, target.as_os_str().as_bytes()));
         } else if kind.is_file() {
             if protected.matches(&path).is_some() {
                 let (mode, content) = read_regular(&full, &path)?;
@@ -95,7 +117,7 @@ fn walk(
                 } else {
                     "100644"
                 };
-                map.insert(path, entry(git_mode, &content));
+                disk.entries.insert(path, entry(git_mode, &content));
             }
         } else if kind.is_dir() {
             let holds_git = match fs::symlink_metadata(full.join(".git")) {
@@ -104,7 +126,7 @@ fn walk(
                 Err(e) => return Err(format!("cannot read {path}/.git: {e}")),
             };
             if holds_git && submodules.contains(&path) && protected.matches(&path).is_some() {
-                map.insert(
+                disk.entries.insert(
                     path.clone(),
                     Entry {
                         mode: "160000".to_string(),
@@ -112,7 +134,7 @@ fn walk(
                     },
                 );
             }
-            walk(&full, &format!("{path}/"), protected, submodules, map)?;
+            walk(&full, &format!("{path}/"), protected, submodules, disk)?;
         } else {
             return Err(format!(
                 "{path} is neither a file, a symlink nor a directory"
@@ -120,6 +142,43 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Follows the link at `full` to its end. Never an error: what cannot be followed is refused,
+/// with why.
+fn link_target(full: &Path) -> LinkTarget {
+    let refused = |why: String| LinkTarget::Refused(why);
+    let meta = match fs::metadata(full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return refused("its target does not exist".to_string());
+        }
+        Err(e) => return refused(format!("its target cannot be read: {e}")),
+    };
+    let kind = meta.file_type();
+    let what = if kind.is_file() {
+        None
+    } else if kind.is_dir() {
+        Some("a directory")
+    } else if kind.is_fifo() {
+        Some("a fifo")
+    } else if kind.is_socket() {
+        Some("a socket")
+    } else if kind.is_block_device() || kind.is_char_device() {
+        Some("a device")
+    } else {
+        Some("something that is not a regular file")
+    };
+    if let Some(what) = what {
+        return refused(format!("it leads to {what}"));
+    }
+    match fs::canonicalize(full) {
+        Err(e) => refused(format!("its target cannot be read: {e}")),
+        Ok(real) if real.components().any(|c| c.as_os_str() == ".git") => {
+            refused("it leads into a .git directory".to_string())
+        }
+        Ok(_) => LinkTarget::RegularFile,
+    }
 }
 
 fn entry(mode: &str, content: &[u8]) -> Entry {
