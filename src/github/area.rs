@@ -53,7 +53,7 @@ fn err(message: String) -> GhError {
 }
 
 /// Percent-encodes everything but the RFC 3986 unreserved characters.
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

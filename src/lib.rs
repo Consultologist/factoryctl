@@ -5,3 +5,4 @@ pub mod gate;
 pub mod github;
 pub mod guard;
 pub mod protected;
+pub mod repo_checks;
