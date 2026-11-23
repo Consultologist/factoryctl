@@ -13,7 +13,7 @@ toml = "0.9"
 regex = "1"
 thiserror = "2"
 nix = { version = "0.30", features = ["user"] }
-time = { version = "0.3", features = ["parsing"] }
+time = { version = "0.3", features = ["parsing", "formatting"] }
 
 [features]
 # Test-only: `evaluate` panics on an event whose tool_name is "__panic__", so the binary

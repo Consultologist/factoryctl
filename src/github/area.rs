@@ -1,0 +1,265 @@
+//! Lookups for one build area: its issue, its pull requests, their files and check runs, and the
+//! owner's comments. The gate decides from these, so an answer missing a field it needs is an
+//! error, never a skipped entry.
+
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::{Gh, GhError, Method, get_all, parse_time};
+use crate::config::BuildConfig;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaIssue {
+    pub number: u64,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRef {
+    pub number: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDetail {
+    pub number: u64,
+    pub draft: bool,
+    pub head_sha: String,
+    pub labels: Vec<String>,
+    pub changed_files: u64,
+    pub base: String,
+    pub head_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrFile {
+    pub filename: String,
+    pub previous_filename: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRun {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+fn err(message: String) -> GhError {
+    GhError {
+        status: None,
+        message,
+    }
+}
+
+/// Percent-encodes everything but the RFC 3986 unreserved characters.
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn u64_of(v: &Value, key: &str, what: &str) -> Result<u64, GhError> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| err(format!("{what}: no number \"{key}\"")))
+}
+
+fn str_of<'a>(v: &'a Value, key: &str, what: &str) -> Result<&'a str, GhError> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| err(format!("{what}: no text \"{key}\"")))
+}
+
+fn labels_of(v: &Value, what: &str) -> Result<Vec<String>, GhError> {
+    let list = v
+        .get("labels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err(format!("{what}: no list \"labels\"")))?;
+    list.iter()
+        .map(|l| str_of(l, "name", &format!("{what}: a label")).map(str::to_string))
+        .collect()
+}
+
+fn repo(cfg: &BuildConfig) -> String {
+    format!("repos/{}", cfg.repository)
+}
+
+fn area_branch(cfg: &BuildConfig, area: &str) -> String {
+    cfg.areas.branch.replace("{area}", area)
+}
+
+/// `<owner of the repository>:<area branch>`, percent-encoded for `head=`.
+fn head_param(cfg: &BuildConfig, area: &str) -> String {
+    let owner = cfg.repository.split('/').next().unwrap_or("");
+    enc(&format!("{owner}:{}", area_branch(cfg, area)))
+}
+
+/// The area's issue: carries the area label, is not a pull request, and its title starts with the
+/// title prefix. The lowest number wins if several match.
+pub fn area_issue(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    area: &str,
+) -> Result<Option<AreaIssue>, GhError> {
+    let prefix = cfg.areas.issue_title_prefix.replace("{area}", area);
+    let path = format!(
+        "{}/issues?labels={}&state=all",
+        repo(cfg),
+        enc(&cfg.labels.area)
+    );
+    let mut best: Option<AreaIssue> = None;
+    for item in get_all(gh, &path, None)? {
+        if item.get("pull_request").is_some() {
+            continue;
+        }
+        let title = str_of(&item, "title", "an issue")?;
+        if !title.starts_with(&prefix) {
+            continue;
+        }
+        let number = u64_of(&item, "number", "an issue")?;
+        let labels = labels_of(&item, &format!("issue #{number}"))?;
+        if best.as_ref().is_none_or(|b| number < b.number) {
+            best = Some(AreaIssue { number, labels });
+        }
+    }
+    Ok(best)
+}
+
+fn area_prs(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    area: &str,
+    state: &str,
+) -> Result<Vec<Value>, GhError> {
+    let path = format!(
+        "{}/pulls?state={state}&base={}&head={}",
+        repo(cfg),
+        enc(&cfg.integration_branch),
+        head_param(cfg, area)
+    );
+    get_all(gh, &path, None)
+}
+
+/// The area's open pull request into the integration branch. Several is an error.
+pub fn area_pr(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<PrRef>, GhError> {
+    let prs = area_prs(gh, cfg, area, "open")?;
+    match prs.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(PrRef {
+            number: u64_of(one, "number", "a pull request")?,
+        })),
+        _ => Err(err(format!(
+            "several open PRs for {}",
+            area_branch(cfg, area)
+        ))),
+    }
+}
+
+pub fn pr_detail(gh: &dyn Gh, cfg: &BuildConfig, number: u64) -> Result<PrDetail, GhError> {
+    let what = format!("PR #{number}");
+    let v = gh.call(Method::Get, &format!("{}/pulls/{number}", repo(cfg)), &[])?;
+    let nested = |outer: &str, key: &str| -> Result<String, GhError> {
+        let o = v
+            .get(outer)
+            .ok_or_else(|| err(format!("{what}: no \"{outer}\"")))?;
+        str_of(o, key, &format!("{what}: {outer}")).map(str::to_string)
+    };
+    Ok(PrDetail {
+        number: u64_of(&v, "number", &what)?,
+        draft: v
+            .get("draft")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| err(format!("{what}: no \"draft\"")))?,
+        head_sha: nested("head", "sha")?,
+        head_ref: nested("head", "ref")?,
+        base: nested("base", "ref")?,
+        labels: labels_of(&v, &what)?,
+        changed_files: u64_of(&v, "changed_files", &what)?,
+    })
+}
+
+pub fn pr_files(gh: &dyn Gh, cfg: &BuildConfig, number: u64) -> Result<Vec<PrFile>, GhError> {
+    get_all(gh, &format!("{}/pulls/{number}/files", repo(cfg)), None)?
+        .iter()
+        .map(|f| {
+            Ok(PrFile {
+                filename: str_of(f, "filename", "a PR file")?.to_string(),
+                previous_filename: f
+                    .get("previous_filename")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+pub fn check_runs(gh: &dyn Gh, cfg: &BuildConfig, sha: &str) -> Result<Vec<CheckRun>, GhError> {
+    get_all(
+        gh,
+        &format!("{}/commits/{}/check-runs", repo(cfg), enc(sha)),
+        Some("check_runs"),
+    )?
+    .iter()
+    .map(|c| {
+        Ok(CheckRun {
+            id: u64_of(c, "id", "a check run")?,
+            name: str_of(c, "name", "a check run")?.to_string(),
+            status: str_of(c, "status", "a check run")?.to_string(),
+            conclusion: c
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    })
+    .collect()
+}
+
+/// True if the owner commented or edited a comment on the issue after `since`.
+pub fn owner_comment_since(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    issue: u64,
+    since: OffsetDateTime,
+) -> Result<bool, GhError> {
+    let stamp = since
+        .format(&Rfc3339)
+        .map_err(|e| err(format!("cannot format {since}: {e}")))?;
+    let path = format!(
+        "{}/issues/{issue}/comments?since={}",
+        repo(cfg),
+        enc(&stamp)
+    );
+    let mut found = false;
+    for c in get_all(gh, &path, None)? {
+        let login = c
+            .get("user")
+            .map(|u| str_of(u, "login", "a comment's user"))
+            .transpose()?
+            .ok_or_else(|| err("a comment has no \"user\"".to_string()))?;
+        let updated = parse_time(str_of(&c, "updated_at", "a comment")?)?;
+        if login.eq_ignore_ascii_case(&cfg.gate.owner) && updated > since {
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// The number of the area's merged pull request into the integration branch (the lowest if
+/// several), or `None`.
+pub fn merged_area_pr(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<u64>, GhError> {
+    let mut best: Option<u64> = None;
+    for pr in area_prs(gh, cfg, area, "closed")? {
+        let number = u64_of(&pr, "number", "a pull request")?;
+        if pr.get("merged_at").is_some_and(|m| !m.is_null()) && best.is_none_or(|b| number < b) {
+            best = Some(number);
+        }
+    }
+    Ok(best)
+}

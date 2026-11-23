@@ -1,6 +1,7 @@
 //! GitHub, only through `gh api` (REST). Everything that talks to GitHub takes a `&dyn Gh`,
 //! so tests use `fake::FakeGh` and never run `gh`.
 
+pub mod area;
 pub mod cli;
 pub mod fake;
 

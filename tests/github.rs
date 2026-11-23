@@ -3,6 +3,8 @@ use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method, get_all, parse_time};
 use serde_json::{Value, json};
 
+mod common;
+
 fn items(n: usize) -> Value {
     Value::Array((0..n).map(|i| json!({ "i": i })).collect())
 }
@@ -198,4 +200,257 @@ fn parse_time_rfc3339() {
     let t = parse_time("2026-11-20T07:30:00Z").unwrap();
     assert_eq!(t.unix_timestamp(), 1_795_159_800);
     assert!(parse_time("yesterday").is_err());
+}
+
+mod area_lookups {
+    use super::*;
+    use factoryctl::github::area::*;
+    use time::OffsetDateTime;
+
+    const R: &str = "repos/Consultologist/Consultologist-Blazor";
+
+    fn cfg() -> (tempfile::TempDir, factoryctl::config::BuildConfig) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = common::fixture_build(tmp.path());
+        (tmp, cfg)
+    }
+
+    fn ok(gh: &mut FakeGh, path: &str, v: Value) {
+        gh.on(Method::Get, path, Ok(v));
+    }
+
+    fn issues_path(cfg: &factoryctl::config::BuildConfig) -> String {
+        format!(
+            "{R}/issues?labels={}&state=all&per_page=100&page=1",
+            cfg.labels.area
+        )
+    }
+
+    #[test]
+    fn issue_found_by_prefix() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &issues_path(&cfg),
+            json!([
+                {"number": 3, "title": "M39 build, area 00: x", "pull_request": {}, "labels": []},
+                {"number": 4, "title": "M39 build, area 01: x", "labels": []},
+                {"number": 5, "title": "M39 build, area 00: Setup", "labels": [{"name": "m39-area"}, {"name": "needs-decision"}]}
+            ]),
+        );
+        let i = area_issue(&gh, &cfg, "00").unwrap().unwrap();
+        assert_eq!(i.number, 5);
+        assert_eq!(i.labels, ["m39-area", "needs-decision"]);
+    }
+
+    #[test]
+    fn no_issue_is_none() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(&mut gh, &issues_path(&cfg), json!([]));
+        assert!(area_issue(&gh, &cfg, "00").unwrap().is_none());
+    }
+
+    #[test]
+    fn two_matching_issues_lowest_wins() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &issues_path(&cfg),
+            json!([
+                {"number": 9, "title": "M39 build, area 00: b", "labels": []},
+                {"number": 7, "title": "M39 build, area 00: a", "labels": []}
+            ]),
+        );
+        assert_eq!(area_issue(&gh, &cfg, "00").unwrap().unwrap().number, 7);
+    }
+
+    #[test]
+    fn issue_without_title_is_error() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &issues_path(&cfg),
+            json!([{"number": 1, "labels": []}]),
+        );
+        assert!(area_issue(&gh, &cfg, "00").is_err());
+    }
+
+    fn pulls_path(cfg: &factoryctl::config::BuildConfig, state: &str) -> String {
+        format!(
+            "{R}/pulls?state={state}&base={}&head=Consultologist%3Am39-area-00&per_page=100&page=1",
+            cfg.integration_branch
+        )
+    }
+
+    #[test]
+    fn pr_found() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(&mut gh, &pulls_path(&cfg, "open"), json!([{"number": 12}]));
+        assert_eq!(area_pr(&gh, &cfg, "00").unwrap().unwrap().number, 12);
+        let mut none = FakeGh::new();
+        ok(&mut none, &pulls_path(&cfg, "open"), json!([]));
+        assert!(area_pr(&none, &cfg, "00").unwrap().is_none());
+    }
+
+    #[test]
+    fn two_open_prs_is_error() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &pulls_path(&cfg, "open"),
+            json!([{"number": 12}, {"number": 13}]),
+        );
+        let e = area_pr(&gh, &cfg, "00").unwrap_err();
+        assert!(e.message.contains("several open PRs for m39-area-00"));
+    }
+
+    #[test]
+    fn pr_detail_read() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &format!("{R}/pulls/12"),
+            json!({"number": 12, "draft": false, "head": {"sha": "abc", "ref": "m39-area-00"},
+                   "base": {"ref": "m39-build"}, "labels": [{"name": "x"}], "changed_files": 4}),
+        );
+        let d = pr_detail(&gh, &cfg, 12).unwrap();
+        assert_eq!(d.number, 12);
+        assert!(!d.draft);
+        assert_eq!(d.head_sha, "abc");
+        assert_eq!(d.head_ref, "m39-area-00");
+        assert_eq!(d.base, "m39-build");
+        assert_eq!(d.labels, ["x"]);
+        assert_eq!(d.changed_files, 4);
+    }
+
+    #[test]
+    fn pr_detail_missing_field_is_error() {
+        let (_t, cfg) = cfg();
+        let full = json!({"number": 12, "draft": false, "head": {"sha": "abc", "ref": "b"},
+                   "base": {"ref": "m39-build"}, "labels": [], "changed_files": 4});
+        for field in ["number", "draft", "head", "base", "labels", "changed_files"] {
+            let mut v = full.clone();
+            v.as_object_mut().unwrap().remove(field);
+            let mut gh = FakeGh::new();
+            ok(&mut gh, &format!("{R}/pulls/12"), v);
+            assert!(pr_detail(&gh, &cfg, 12).is_err(), "row {field}");
+        }
+    }
+
+    #[test]
+    fn files_with_renames() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &format!("{R}/pulls/12/files?per_page=100&page=1"),
+            json!([{"filename": "new.rs", "previous_filename": "old.rs"}, {"filename": "a.rs"}]),
+        );
+        let f = pr_files(&gh, &cfg, 12).unwrap();
+        assert_eq!(f[0].filename, "new.rs");
+        assert_eq!(f[0].previous_filename.as_deref(), Some("old.rs"));
+        assert_eq!(f[1].previous_filename, None);
+        let mut bad = FakeGh::new();
+        ok(
+            &mut bad,
+            &format!("{R}/pulls/12/files?per_page=100&page=1"),
+            json!([{"status": "added"}]),
+        );
+        assert!(pr_files(&bad, &cfg, 12).is_err());
+    }
+
+    #[test]
+    fn check_runs_all_pages() {
+        let (_t, cfg) = cfg();
+        let run = |i: u64| json!({"id": i, "name": "test", "status": "completed", "conclusion": "success"});
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &format!("{R}/commits/abc/check-runs?per_page=100&page=1"),
+            json!({"check_runs": (0..100).map(run).collect::<Vec<_>>()}),
+        );
+        ok(
+            &mut gh,
+            &format!("{R}/commits/abc/check-runs?per_page=100&page=2"),
+            json!({"check_runs": [run(100), {"id": 101, "name": "lint", "status": "in_progress", "conclusion": null}]}),
+        );
+        let runs = check_runs(&gh, &cfg, "abc").unwrap();
+        assert_eq!(runs.len(), 102);
+        assert_eq!(runs[101].conclusion, None);
+        assert_eq!(runs[100].conclusion.as_deref(), Some("success"));
+    }
+
+    #[test]
+    fn check_run_without_id_is_error() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &format!("{R}/commits/abc/check-runs?per_page=100&page=1"),
+            json!({"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}),
+        );
+        assert!(check_runs(&gh, &cfg, "abc").is_err());
+    }
+
+    #[test]
+    fn owner_comment_newer() {
+        let (_t, cfg) = cfg();
+        let since = parse_time("2026-11-20T10:00:00Z").unwrap();
+        let path =
+            format!("{R}/issues/5/comments?since=2026-11-20T10%3A00%3A00Z&per_page=100&page=1");
+        let cases: [(&str, &str, &str, bool); 5] = [
+            ("owner newer", "owner", "2026-11-20T11:00:00Z", true),
+            ("other user", "someone", "2026-11-20T11:00:00Z", false),
+            ("owner older", "owner", "2026-11-20T09:00:00Z", false),
+            ("case", "OWNER", "2026-11-20T11:00:00Z", true),
+            ("same instant", "owner", "2026-11-20T10:00:00Z", false),
+        ];
+        for (row, login, at, want) in cases {
+            let mut gh = FakeGh::new();
+            ok(
+                &mut gh,
+                &path,
+                json!([{"user": {"login": login}, "updated_at": at, "created_at": "2026-11-01T00:00:00Z"}]),
+            );
+            assert_eq!(
+                owner_comment_since(&gh, &cfg, 5, since).unwrap(),
+                want,
+                "row {row}"
+            );
+        }
+        let mut bad = FakeGh::new();
+        ok(
+            &mut bad,
+            &path,
+            json!([{"updated_at": "2026-11-20T11:00:00Z"}]),
+        );
+        assert!(owner_comment_since(&bad, &cfg, 5, since).is_err());
+        let _: OffsetDateTime = since;
+    }
+
+    #[test]
+    fn merged_pr_found() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &pulls_path(&cfg, "closed"),
+            json!([{"number": 20, "merged_at": null}, {"number": 22, "merged_at": "2026-11-20T10:00:00Z"}]),
+        );
+        assert_eq!(merged_area_pr(&gh, &cfg, "00").unwrap(), Some(22));
+        let mut none = FakeGh::new();
+        ok(
+            &mut none,
+            &pulls_path(&cfg, "closed"),
+            json!([{"number": 20, "merged_at": null}]),
+        );
+        assert_eq!(merged_area_pr(&none, &cfg, "00").unwrap(), None);
+    }
 }
