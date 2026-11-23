@@ -55,7 +55,7 @@ pub struct CheckRuns {
     pub total: u64,
 }
 
-fn err(message: String) -> GhError {
+pub(crate) fn err(message: String) -> GhError {
     GhError {
         status: None,
         message,
@@ -68,7 +68,7 @@ fn u64_of(v: &Value, key: &str, what: &str) -> Result<u64, GhError> {
         .ok_or_else(|| err(format!("{what}: no number \"{key}\"")))
 }
 
-fn str_of<'a>(v: &'a Value, key: &str, what: &str) -> Result<&'a str, GhError> {
+pub(crate) fn str_of<'a>(v: &'a Value, key: &str, what: &str) -> Result<&'a str, GhError> {
     v.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| err(format!("{what}: no text \"{key}\"")))
@@ -93,7 +93,7 @@ fn labels_of(v: &Value, what: &str) -> Result<Vec<String>, GhError> {
         .collect()
 }
 
-fn repo(cfg: &BuildConfig) -> String {
+pub(crate) fn repo(cfg: &BuildConfig) -> String {
     format!("repos/{}", cfg.repository)
 }
 

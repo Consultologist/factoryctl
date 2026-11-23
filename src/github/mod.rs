@@ -4,6 +4,7 @@
 pub mod area;
 pub mod cli;
 pub mod fake;
+pub mod writes;
 
 use serde_json::Value;
 use time::OffsetDateTime;

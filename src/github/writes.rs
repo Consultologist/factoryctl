@@ -1,0 +1,105 @@
+//! The driver's GitHub writes: labels, the integration branch, marking an area built, and the
+//! account a token belongs to. Each is a REST call through `gh api`.
+
+use serde_json::Value;
+
+use super::area::{err, repo, str_of};
+use super::{Gh, GhError, Method, enc, get_all};
+use crate::config::BuildConfig;
+
+/// Creates the labels of `cfg.labels` that the repository lacks (names compared exactly), in the
+/// order area, parent, built, needs_decision. Returns the names created, in that order.
+pub fn ensure_labels(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<String>, GhError> {
+    let path = format!("{}/labels", repo(cfg));
+    let existing = get_all(gh, &path, None)?;
+    let mut have = Vec::new();
+    for l in &existing {
+        have.push(str_of(l, "name", "a label")?.to_string());
+    }
+    let wanted = [
+        &cfg.labels.area,
+        &cfg.labels.parent,
+        &cfg.labels.built,
+        &cfg.labels.needs_decision,
+    ];
+    let mut created: Vec<String> = Vec::new();
+    for name in wanted {
+        if have.contains(name) || created.contains(name) {
+            continue;
+        }
+        gh.call(
+            Method::Post,
+            &path,
+            &[("name", name.as_str()), ("color", "ededed")],
+        )?;
+        created.push(name.clone());
+    }
+    Ok(created)
+}
+
+/// The sha a branch points at. `Ok(None)` only for a 404.
+fn branch_sha(gh: &dyn Gh, cfg: &BuildConfig, branch: &str) -> Result<Option<String>, GhError> {
+    let path = format!("{}/git/ref/heads/{}", repo(cfg), enc(branch));
+    match gh.call(Method::Get, &path, &[]) {
+        Ok(v) => {
+            let obj = v
+                .get("object")
+                .ok_or_else(|| err(format!("branch {branch}: no \"object\"")))?;
+            Ok(Some(
+                str_of(obj, "sha", &format!("branch {branch}"))?.to_string(),
+            ))
+        }
+        Err(e) if e.status == Some(404) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates the integration branch from the base branch when it does not exist. `true` when
+/// created. Only a 404 means "does not exist"; a missing base branch is an error.
+pub fn ensure_integration_branch(gh: &dyn Gh, cfg: &BuildConfig) -> Result<bool, GhError> {
+    if branch_sha(gh, cfg, &cfg.integration_branch)?.is_some() {
+        return Ok(false);
+    }
+    let Some(sha) = branch_sha(gh, cfg, &cfg.base_branch)? else {
+        return Err(err(format!(
+            "the base branch {} does not exist",
+            cfg.base_branch
+        )));
+    };
+    let reference = format!("refs/heads/{}", cfg.integration_branch);
+    gh.call(
+        Method::Post,
+        &format!("{}/git/refs", repo(cfg)),
+        &[("ref", reference.as_str()), ("sha", sha.as_str())],
+    )?;
+    Ok(true)
+}
+
+/// Labels the area's issue as built, then comments `Built: PR #<pr> merged at <sha>.`
+pub fn mark_built(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    issue: u64,
+    pr: u64,
+    merge_sha: &str,
+) -> Result<(), GhError> {
+    let base = format!("{}/issues/{issue}", repo(cfg));
+    gh.call(
+        Method::Post,
+        &format!("{base}/labels"),
+        &[("labels[]", cfg.labels.built.as_str())],
+    )?;
+    let body = format!("Built: PR #{pr} merged at {merge_sha}.");
+    gh.call(
+        Method::Post,
+        &format!("{base}/comments"),
+        &[("body", body.as_str())],
+    )?;
+    Ok(())
+}
+
+/// The login of the account the token belongs to.
+pub fn token_login(gh: &dyn Gh) -> Result<String, GhError> {
+    let v: Value = gh.call(Method::Get, "user", &[])?;
+    Ok(str_of(&v, "login", "the token's account")?.to_string())
+}
