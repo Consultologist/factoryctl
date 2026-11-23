@@ -4,28 +4,37 @@ Guidance for agents working in this repository.
 
 ## What this is
 
-`factoryctl` is a planned command-line tool, in Rust, that runs **unattended agent builds** on a GitHub
+`factoryctl` is a command-line tool, in Rust, being built, that runs **unattended agent builds** on a GitHub
 repository: a list of areas done in order, each by Claude Code sessions on its own branch, merged into
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-21): design only, no code.** The design is in `docs/`. The owner's design review
-(`TODO/2026-11-21-design-review.md`) is done and its decisions are written into `docs/`. Every point
-is marked **Decided** (agreed with the owner), **Proposed** (a recommendation) or **Open**. Nothing
-should be built before the owner approves the design; the next steps are:
-1. ~~the owner reviews `docs/`~~ (done 2026-11-21);
-2. ~~check the "to verify" points against the official docs~~ (done 2026-11-21; questions 21 and 22
-   decided from it); run the *to test* checks the docs left open (`docs/10-open-questions.md`, "Still
-   to test"), and settle the remaining open questions;
-3. a written plan (the `superpowers:writing-plans` skill), approved by the owner;
-4. build, test, release.
+**Status (2026-11-23): plans 1 and 2 of 5 built and merged; plan 3 next, on the owner's word.** The
+design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
+recommendation) or **Open**. The work goes plan by plan: each is written with the
+`superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
+(subagent-driven so far) and merged through a pull request.
+
+| Plan | What | State |
+|---|---|---|
+| 1 | the foundation: the config, the protected paths, the guard | built, merged (#5, follow-up #6) |
+| 2 | the GitHub client, the gate, the "built" check, the repository checks, the tamper check | built, merged (#7) |
+| 3 | the driver, the session service and the build commands (`run`, `log`, `watch`, `stop`, `status`, `rulings`, `events`, …); may split into 3a (the driver and commands) and 3b (the session service) | not written: the owner waits until the plans have settled |
+| 4 | `init`, `doctor`, `setup` | not written |
+| 5 | the `.deb` and the apt repository | not written |
+
+What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 3 from
+`TODO/2026-11-23-plan-2-carried.md`. The design's checks still to run are in
+`docs/10-open-questions.md`; the ones left need the server, the adapter, or GitHub Enterprise.
 
 ## Where things are
 
 | Path | Holds |
 |---|---|
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
-| `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next |
+| `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next (`*-plan-<n>-carried.md`) |
+| `docs/superpowers/plans/` | the implementation plans, one per plan number, each approved by the owner before it was built |
+| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`; every gate, guard and tamper rule has a table test |
 | `TODO/v2/` | ideas for a second version (role users, a review stage, other shapes of work). **Not for v1:** v1 is the M39 shape |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
@@ -42,16 +51,17 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
 - **Name:** `factoryctl` for the repository, the command, the `.deb` package and the crate
   (`publish = false`; crates.io's `factory` is taken). Not to be confused with `factory`, the build
   user and host name on the example server, nor with `~/.config/factory-builds/`, the bash helpers' folder.
-- **Language:** Rust. Rust 1.99 with clippy and rustfmt is on the owner's laptop.
+- **Language:** Rust. The laptop has 1.100.0 with clippy and rustfmt; `Cargo.toml` keeps
+  `rust-version = "1.99"` as the minimum.
 - **Every build has the M39 shape** ([03](docs/03-build-model.md)); what changes between builds is
   configuration, never behaviour.
 - **Subcommands, in the sentence form** (a command with more than one mode names it, no default
   mode; the build after the mode; value options as long flags only): `run background|foreground`,
   `log show|follow`, `watch text|raw`, `stop session|area|clear|status`, `accept config`, `grant
-  sessions`, `list`, `init ask|file` (a guided wizard), `doctor` (checks), `setup` (**prints**
-  instructions, never acts), and `session` and `guard` (run by systemd and Claude Code, not people);
-  proposed: `status`, `rulings`, `events`, `version`, later `stop abort` and `accept claude-version`
-  ([04](docs/04-commands.md)).
+  sessions`, `list`, `status` (with `--json`), `rulings`, `events`, `init ask|file` (a guided
+  wizard), `doctor` (checks), `setup` (**prints** instructions, never acts), and `session` and
+  `guard` (run by systemd and Claude Code, not people); proposed: `version`, later `stop abort` and
+  `accept claude-version` ([04](docs/04-commands.md)).
 - **Config:** proposed TOML, **root-owned** in `/etc/factoryctl/builds/<build>.toml`, so a session cannot
   weaken its own protection ([05](docs/05-configuration.md), [06](docs/06-safety.md)).
 - **Distribution:** a `.deb` built by GitHub Actions, published to an apt repository (proposed: GitHub
@@ -68,6 +78,11 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
   tools, and exits 2 on every failure, including a panic ([06](docs/06-safety.md)).
 - **Defaults only where they follow from the build name;** every other setting is required
   ([05](docs/05-configuration.md)).
+- **The tokens belong to machine accounts,** never the owner's (question 25); a session's user is
+  fixed per session service, never named in a request ([07](docs/07-build-server.md)).
+- **No integration in the core:** tools such as herdr read `factoryctl events` through adapters of
+  their own, as the driver user ([04](docs/04-commands.md#integrations)); no session may reach the
+  driver's terminal ([06](docs/06-safety.md)).
 - The rest of the 2026-11-21 review's decisions: [10](docs/10-open-questions.md#decided-in-the-2026-11-21-design-review).
 
 ## Rules
@@ -114,11 +129,22 @@ placeholders (`<admin>`, `<builder>`, `<driver>`, `<host>`) as the design does; 
   plausible value.
 - For lookup or search subagents, a faster model is fine; keep deep reasoning on the main model.
 
-### Rust conventions (proposed, confirm with the owner when code starts)
+### Rust conventions (in use since plan 1)
 
-`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` in CI; `clap` for subcommands;
-`serde` + `toml` for config with unknown keys refused; shell out to `gh api` (REST) for GitHub
-([02](docs/02-approaches.md)); no `unwrap` on input that comes from outside the process.
+- **Before every commit, and in CI** (`.github/workflows/ci.yml`): `cargo fmt --check`, `cargo clippy
+  --all-targets -- -D warnings` with and without `--features panic-test`, `cargo test` and `cargo
+  test --features panic-test` (the feature only lets a test make the guard panic, to prove it still
+  refuses).
+- **Crates:** `clap` for subcommands; `serde` + `toml` for config, unknown keys refused; `serde_json`;
+  `regex`; `thiserror` for errors; `nix` for users and file system calls; `sha1` for git blob hashes;
+  `time` for GitHub's timestamps; `tempfile` in tests.
+- **GitHub through `gh api` (REST) as a child process,** never `gh pr`/`gh issue` or GraphQL, and no
+  `--slurp` (paging is done in the code) ([02](docs/02-approaches.md)); tests use the scripted
+  `FakeGh`, never the network.
+- **No `unwrap` or `expect` on input from outside the process** (GitHub's answers, files on disk,
+  the config).
+- **CI actions are pinned to full commit SHAs:** the organisation requires it, and allows only
+  GitHub-owned, verified and `Azure/*` actions.
 
 ## Related repositories
 
