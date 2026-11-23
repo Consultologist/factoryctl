@@ -28,7 +28,7 @@ const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,])"#;
 const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},])"#;
 /// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`.
 const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
-/// A long option of a git command (`--git-dir`).
+/// A long option of a git command (`--git-dir`, `--work-tree`).
 const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
 const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
@@ -291,7 +291,7 @@ impl ShellRules {
                 git_keys(PUSH_TARGET_KEYS)
             ))?,
             git_other_dir: re(&format!(
-                r"{}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b",
+                r"{}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}(?:git-dir|work-tree)\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b",
                 git_keys(OTHER_DIR_KEYS)
             ))?,
             graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
@@ -572,7 +572,7 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 /// `git config`, a remote added, renamed or pointed elsewhere with `git remote`,
 /// or git pointed at another configuration or git directory
 /// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`,
-/// `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`, `HOME` or `XDG_CONFIG_HOME`
+/// `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`, `--work-tree`, `HOME` or `XDG_CONFIG_HOME`
 /// as a bare word, not `$HOME` or `${HOME}`, since a shell sets a variable in
 /// many ways); it would make a later command do something other than it
 /// says. Keys that only run programs (`core.pager`, hooks, filters) are not

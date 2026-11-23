@@ -421,6 +421,10 @@ fn reasons_name_the_rule() {
             "this points git at another configuration, home or git directory",
         ),
         (
+            "git --work-tree=/x checkout -f",
+            "this points git at another configuration, home or git directory",
+        ),
+        (
             "grep -rn HOME src",
             "this points git at another configuration, home or git directory",
         ),
@@ -570,6 +574,9 @@ fn where_a_push_goes() {
         ("export XDG_CONFIG_HOME=/tmp/x", false),
         ("GIT_COMMON_DIR=/tmp/x git push origin x", false),
         ("GIT_WORK_TREE=/tmp/x git add a", false),
+        ("git --work-tree=/x checkout -f", false),
+        ("git --work-tree /x checkout -f", false),
+        ("git worktree list", true),
         // The follow-up: `git remote` writes `remote.<r>.url` too, and the
         // keys that pick the remote a push goes to.
         ("git remote add evil git@x:o/r", false),
