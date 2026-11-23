@@ -532,3 +532,25 @@ fn where_a_push_goes() {
         ("curl.exe https://example.com", true),
     ]);
 }
+
+/// The second security review of the final wave: `HOME` or `XDG_CONFIG_HOME`
+/// as a bare word, however it is set.
+#[test]
+fn home_as_a_bare_word() {
+    check_all(&[
+        ("HOME+=/x git push origin x", false),
+        ("declare -x HOME=/x", false),
+        ("typeset -x HOME", false),
+        ("read HOME < /tmp/x", false),
+        ("export HOME; git push origin x", false),
+        ("printf -v HOME /x", false),
+        ("printf -v XDG_CONFIG_HOME /x", false),
+        ("unset XDG_CONFIG_HOME", false),
+        ("echo $HOME", true),
+        ("cd ${HOME}/x", true),
+        ("ls ~", true),
+        ("echo \"$HOME/.local\"", true),
+        ("echo ${XDG_CONFIG_HOME:-x}", true),
+        ("ls $HOMEBREW_PREFIX", true),
+    ]);
+}

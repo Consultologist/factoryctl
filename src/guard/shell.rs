@@ -262,7 +262,7 @@ impl ShellRules {
             push: re(&format!(r"{GIT}push\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
             git_keys: re(&format!(
-                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w$])(?:HOME|XDG_CONFIG_HOME)="
+                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b"
             ))?,
             graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
@@ -541,8 +541,9 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 /// Rule 11: a git alias, a push setting or an include, given with `-c` or
 /// `git config`, or git pointed at another configuration or git directory
 /// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`,
-/// `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`, an assigned `HOME` or
-/// `XDG_CONFIG_HOME`); it would make a later command do something other than it
+/// `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`, `HOME` or `XDG_CONFIG_HOME`
+/// as a bare word, not `$HOME` or `${HOME}`, since a shell sets a variable in
+/// many ways); it would make a later command do something other than it
 /// says. Keys that only run programs (`core.pager`, hooks, filters) are not
 /// refused: a session can run programs anyway.
 fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
