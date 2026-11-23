@@ -774,6 +774,7 @@ fn another_builds_rules_apply() {
     let co = t.checkout();
     let m40 = other_repository_build(&t);
     let write = |p: String| event("Write", json!({"file_path": p, "content": ""}), &co);
+    let bash = |c: &str| event("Bash", json!({"command": c}), &co);
     let cases: Vec<(&str, Value, Expect)> = vec![
         (
             "m40's any-depth pattern in m39's checkout",
@@ -788,6 +789,26 @@ fn another_builds_rules_apply() {
         (
             "m40's rooted pattern does not apply in m39's checkout",
             write(format!("{co}/scripts/a.sh")),
+            Expect::Allow,
+        ),
+        (
+            "Bash in m39's checkout pushing to m40's integration branch",
+            bash("git push origin HEAD:m40-build"),
+            Expect::Refuse("m40-build moves only through the gate's merges"),
+        ),
+        (
+            "Bash in m39's checkout writing m40's any-depth pattern",
+            bash("echo x > docs/SECRET.md"),
+            Expect::Refuse("docs/SECRET.md is a protected path"),
+        ),
+        (
+            "Bash in m39's checkout writing m40's extra pattern",
+            bash("echo x > scripts/a.sh"),
+            Expect::Refuse("scripts/a.sh is a protected path"),
+        ),
+        (
+            "Bash in m39's checkout pushing an area branch",
+            bash("git push -u origin HEAD:m39-area-03"),
             Expect::Allow,
         ),
     ];
