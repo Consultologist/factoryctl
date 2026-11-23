@@ -4,6 +4,7 @@
 //! GitHub. The first rule that applies decides; only when every rule is positively met does it
 //! return [`GateStep::Merge`], carrying the head SHA the facts were read for.
 
+pub mod built;
 pub mod run;
 
 use std::collections::BTreeMap;
