@@ -31,8 +31,8 @@ const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// `git`, then any global options, then the subcommand.
 const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// The keys that make a git command do something other than it says: aliases
-/// and push settings.
-const GIT_KEYS: &str = r"(?:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.)";
+/// and push settings. Git section and key names are case-insensitive.
+const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.)";
 /// The build's session socket and its runtime folder.
 const RUN_DIR: &str = "/run/factoryctl";
 
@@ -229,16 +229,18 @@ impl ShellRules {
             push: re(&format!(r"{GIT}push\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
             git_keys: re(&format!(
-                r"\bgit\b[^;&|\n]*\s-c\s*{GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}"
+                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_)"
             ))?,
             graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
             graphql_refs: re(r"\b(?:updateRefs?|createRef|deleteRef)\b")?,
             // git takes a unique prefix of a long option (`--tag`, `--del`, `--mirr`).
             push_tags: re(r"\s--ta[\w-]*|\s--fol[\w-]*|refs/tags/")?,
-            push_force: re(r#"\s--for[\w-]*|\s-[A-Za-z0-9]*f[A-Za-z0-9]*(?:\s|$)|\s['"]?\+\S"#)?,
+            push_force: re(
+                r#"\s--for[\w-]*|\s-[A-Za-z0-9]*f[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|\s['"]?\+\S"#,
+            )?,
             push_delete: re(
-                r#"\s--de[\w-]*|\s-[A-Za-z0-9]*d[A-Za-z0-9]*(?:\s|$)|\s--m[\w-]*|\s--pru[\w-]*|\s['"]?:\S"#,
+                r#"\s--de[\w-]*|\s-[A-Za-z0-9]*d[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|\s--m[\w-]*|\s--pru[\w-]*|\s['"]?:\S"#,
             )?,
             branches,
             api_refs: re(r"(?s)\bgh\s+api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh\s+api\b")?,
@@ -272,27 +274,55 @@ impl ShellRules {
     }
 }
 
-/// `rest` up to its first unquoted `;`, `&`, `|`, `)`, backtick or newline: the
-/// end of the command it belongs to.
+/// `rest` up to the end of the command it belongs to: the first `;`, `&&`, `||`,
+/// lone `&`, `|` or newline outside quotes and `$(…)` or backtick expansions.
+/// The `&` of `>&`, `&>` and `N>&M` and the `|` of `>|` are not ends; a `)` that
+/// closes an enclosing subshell is. When the quotes or expansions do not balance,
+/// the whole rest is kept (fail closed).
 fn own_command(rest: &str) -> &str {
-    let mut quote = None;
-    let mut escaped = false;
-    for (i, ch) in rest.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, ch) {
-            (Some('\''), '\'') => quote = None,
+    let c: Vec<(usize, char)> = rest.char_indices().collect();
+    let at = |k: usize| c.get(k).map(|&(_, ch)| ch);
+    // Open quotes and expansions, innermost last: '\'', '"', '(' or '`'.
+    let mut open: Vec<char> = Vec::new();
+    let mut k = 0;
+    while let Some(&(i, ch)) = c.get(k) {
+        let prev = k.checked_sub(1).and_then(at);
+        let next = at(k + 1);
+        match (open.last().copied(), ch) {
+            (Some('\''), '\'') => {
+                open.pop();
+            }
             (Some('\''), _) => {}
-            (_, '\\') => escaped = true,
-            (Some('"'), '"') => quote = None,
+            (_, '\\') => k += 1,
+            (Some('"'), '"') => {
+                open.pop();
+            }
+            (_, '$') if next == Some('(') => {
+                open.push('(');
+                k += 1;
+            }
+            (Some('`'), '`') => {
+                open.pop();
+            }
+            (_, '`') => open.push('`'),
+            (Some('"'), _) => {}
+            (_, '\'' | '"') => open.push(ch),
+            (Some('(') | None, '(') => open.push('('),
+            (Some('('), ')') => {
+                open.pop();
+            }
             (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(ch),
-            (None, ';' | '&' | '|' | ')' | '`' | '\n') => return &rest[..i],
+            (None, ';' | '\n' | ')') => return &rest[..i],
+            (None, '&') if next == Some('&') => return &rest[..i],
+            (None, '&') if prev == Some('>') || next == Some('>') => {}
+            (None, '&') => return &rest[..i],
+            (None, '|') if prev == Some('>') => {}
+            (None, '|') => return &rest[..i],
             (None, _) => {}
         }
+        k += 1;
     }
+    // Balanced or not, what is left is all of `rest`.
     rest
 }
 

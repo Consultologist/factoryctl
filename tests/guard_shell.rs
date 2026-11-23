@@ -302,6 +302,51 @@ fn review_round_1() {
     ]);
 }
 
+/// The re-review and the second security review (of 24c2c53).
+#[test]
+fn review_round_2() {
+    let area = "git push -u origin HEAD:m39-area-03";
+    check_all(&[
+        // A flag cluster ends at any non-alphanumeric character.
+        ("git push origin x -f>/dev/null", false),
+        ("git push origin x -d>/dev/null", false),
+        ("git push origin x -f;", false),
+        ("git push origin x \"-f\"", false),
+        // A push ends only at a real command end.
+        ("git push origin x 2>&1 -f", false),
+        ("git push origin x &>/dev/null -f", false),
+        ("git push origin x >|out -f", false),
+        ("git push $(echo origin) -f x", false),
+        ("git push `echo origin` -f x", false),
+        ("git push \"$(echo ')')\" -f x", false),
+        ("git push <(true) -f x", false),
+        ("git push origin x 'unbalanced; -f", false),
+        ("git push $(echo origin; -f", false),
+        (&format!("{area}\nrm -rf target"), true),
+        (&format!("{area} && gh pr create -f"), true),
+        (&format!("{area} && gh pr create -d"), true),
+        (&format!("{area} && find . -maxdepth 1"), true),
+        (&format!("{area} || gh pr create -f"), true),
+        (&format!("{area} | cat -d"), true),
+        (&format!("{area} & gh pr create -f"), true),
+        (&format!("({area}) && gh pr create -f"), true),
+        (&format!("{area} 2>&1 | tee -a push.log"), true),
+        // Git keys in any case, `--config-env`, and the config environment.
+        ("git config Alias.p 'push --force'", false),
+        ("git -c ALIAS.p=push p", false),
+        ("git config Remote.origin.Push +HEAD:x", false),
+        ("git --config-env=alias.p=X p", false),
+        ("git --config-env alias.p=X p", false),
+        ("GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p", false),
+        (
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+            false,
+        ),
+        ("export GIT_CONFIG_KEY_0=x", false),
+        ("git config User.Name x", true),
+    ]);
+}
+
 #[test]
 fn reasons_name_the_rule() {
     let tmp = tempfile::tempdir().unwrap();
