@@ -60,8 +60,10 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
   `log show|follow`, `watch text|raw`, `stop session|area|clear|status`, `accept config`, `grant
   sessions`, `list`, `status` (with `--json`), `rulings`, `events`, `init ask|file` (a guided
   wizard), `doctor` (checks), `setup` (**prints** instructions, never acts), and `session` and
-  `guard` (run by systemd and Claude Code, not people); proposed: `version`, later `stop abort` and
-  `accept claude-version` ([04](docs/04-commands.md)).
+  `guard` (run by systemd and Claude Code, not people), `version` and `info`; later `stop abort` and
+  `accept claude-version` ([04](docs/04-commands.md)). Standard options: `-h`/`--help`,
+  `-V`/`--version`, `--json` on every reporting command, `--color`, `NO_COLOR`; exit 2 for a usage
+  error, 1 for a failure; no `--config` flag ([04](docs/04-commands.md#standard-options)).
 - **Config:** proposed TOML, **root-owned** in `/etc/factoryctl/builds/<build>.toml`, so a session cannot
   weaken its own protection ([05](docs/05-configuration.md), [06](docs/06-safety.md)).
 - **Distribution:** a `.deb` built by GitHub Actions, published to an apt repository (proposed: GitHub

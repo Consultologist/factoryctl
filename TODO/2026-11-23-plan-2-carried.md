@@ -35,6 +35,9 @@ GitHub, each item becomes an issue there and this file is deleted.
 - [ ] **A herdr adapter** (optional, outside the core): a herdr plugin for the driver user that
       reads `events` and shows each running area as an agent
       ([04](../docs/04-commands.md#integrations)).
+- [ ] **The standard options** ([04](../docs/04-commands.md#standard-options)): `-V`/`--version` and
+      `version [--json]`, `--json` on `status`, `list` and `version`, `--color` and `NO_COLOR`, exit 2
+      for a usage error and 1 for a failure.
 - [ ] **`status` and `rulings`** ([04](../docs/04-commands.md)): build both from plan 2's lookups
       and the driver's state; `rulings` uses `owner_comment_since`'s rule (`updated_at` against the
       session's start).
@@ -54,6 +57,9 @@ GitHub, each item becomes an issue there and this file is deleted.
 - [ ] **`doctor` checks the build user cannot write under `/usr` or `/opt`:** the tamper check
       accepts links to files there.
 - [ ] **`doctor` refuses a driver token whose login is `[gate] owner`** (question 25).
+- [ ] **`info` with `doctor`:** `factoryctl info [<build>] [--json]` reports what is installed and
+      where, sharing `doctor`'s probes for versions and paths
+      ([04](../docs/04-commands.md#factoryctl-info-build---json)).
 - [ ] **No workflow grants `checks: write`** (tested 2026-11-23: a workflow's token can post a run
       under a required check's name): `setup` prints the step; `doctor` warns when the repository's
       default workflow permissions are read and write, or a workflow on the base branch grants
