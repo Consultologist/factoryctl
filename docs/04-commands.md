@@ -22,7 +22,7 @@ as a sentence (below). **Proposed:** `status`, `version`, and the details below.
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
   config`, later `accept claude-version`; `grant sessions`. A name of several words inside one level
   takes a hyphen: `claude-version`.
-- Commands with one thing to do have no mode: `status`, `list`, `doctor`, `setup`, `version`.
+- Commands with one thing to do have no mode: `status`, `rulings`, `list`, `doctor`, `setup`, `version`.
 
 | Command | Run as | Changes anything? |
 |---|---|---|
@@ -33,6 +33,7 @@ as a sentence (below). **Proposed:** `status`, `version`, and the details below.
 | `factoryctl watch text <build> [<area>]` | driver user | no |
 | `factoryctl watch raw <build> [<area>]` | driver user | no |
 | `factoryctl status <build>` (proposed) | driver user; the GitHub part needs only `gh` | no |
+| `factoryctl rulings <build> [<area>]` (proposed) | driver user; needs only `gh` | no |
 | `factoryctl stop session <build>` | driver user | the stop file only |
 | `factoryctl stop area <build>` | driver user | the stop file only |
 | `factoryctl stop clear <build>` | driver user | the stop file only |
@@ -266,6 +267,23 @@ branch's last commit, how far it is behind the integration branch, its PR and ch
 driver: running or not, the running session, any pending stop, any pending `accept config` or
 `grant sessions`, and the last gate result and exit code. What the owner otherwise checks by hand
 each morning.
+
+The driver part also shows when the running session started and the driver's last log line. "Is it
+still running?" is answered from the driver's lock and state, never by looking for processes (in
+M39 the driver ran as a `/tmp` copy and Claude Code renames its process, so `pgrep` missed both). An
+area's progress is its branch's commits, not its plan's ticked steps: a session may tick them only at
+the end. An area branch is deleted when its PR merges, so a built area has no branch to compare:
+that is normal, not an error. (From `TODO/2026-11-23-check-github-proposal.md`, item 1.)
+
+## `factoryctl rulings <build> [<area>]` (proposed)
+
+The owner's comments on each area issue (or one area's), oldest first, each marked **read** or
+**not yet read**: not yet read when its `updated_at` is later than the start of the area's last
+session (an edited ruling counts as new), with when the session that will read it starts, or that
+none is running. The gate holds such an area's merge until a session has read it
+([06](06-safety.md#3-the-gate-factoryctl)), so this shows why an area is waiting. Read-only:
+factoryctl never posts a ruling; rulings are the owner's
+(`TODO/2026-11-23-check-github-proposal.md`, items 2 and 5).
 
 ## `factoryctl session`
 

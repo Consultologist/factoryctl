@@ -49,7 +49,7 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
   `log show|follow`, `watch text|raw`, `stop session|area|clear|status`, `accept config`, `grant
   sessions`, `list`, `init ask|file` (a guided wizard), `doctor` (checks), `setup` (**prints**
   instructions, never acts), and `session` and `guard` (run by systemd and Claude Code, not people);
-  proposed: `status`, `version`, later `stop abort` and `accept claude-version`
+  proposed: `status`, `rulings`, `version`, later `stop abort` and `accept claude-version`
   ([04](docs/04-commands.md)).
 - **Config:** proposed TOML, **root-owned** in `/etc/factoryctl/builds/<build>.toml`, so a session cannot
   weaken its own protection ([05](docs/05-configuration.md), [06](docs/06-safety.md)).
