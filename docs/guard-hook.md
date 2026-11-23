@@ -37,8 +37,10 @@ into the **managed settings** (root-owned, so a session cannot change it). The r
 - `onFailure: "block"`: a hook that fails to start, exits with a code other than 0 or 2, prints
   invalid JSON or times out then blocks the call. **Requires Claude Code 2.1.295 or later**;
   `doctor` checks the version and this field ([06, layer 4](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
-- `allowManagedHooksOnly: true`: only managed hooks run, so a session cannot add or replace a hook
-  in user or project settings ([06, layer 5](06-safety.md#5-the-sessions-read-only-trusted-settings)).
+- `allowManagedHooksOnly: true` (**Proposed**): only managed hooks and the hooks of plugins the
+  managed settings force-enable (`enabledPlugins`) run, so a session cannot add or replace a hook in
+  user or project settings. The runbook's plugins (M39: superpowers) are force-enabled, so their
+  hooks run beside the guard ([06, layer 5](06-safety.md#5-the-sessions-read-only-trusted-settings)).
 
 ## Requirements for whoever writes the managed settings
 
