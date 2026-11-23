@@ -55,6 +55,8 @@ fn good() -> GateFacts {
         files: vec![file("src/a.rs"), file("src/b.rs")],
         runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
         newer_owner_comment: false,
+        expected_base: "m39-integration".to_string(),
+        expected_head: "m39/area-03".to_string(),
     }
 }
 
@@ -100,6 +102,27 @@ fn with_pr(edit: impl FnOnce(&mut PrDetail)) -> impl FnOnce(&mut GateFacts) {
 fn rows() -> Vec<Row> {
     vec![
         row("no_pr", Want::NotYet, "no open PR", |f| f.pr = None),
+        row(
+            "retargeted_base_needs_owner",
+            Want::Owner,
+            "PR #12 is from m39/area-03 into main, expected from m39/area-03 into m39-integration",
+            with_pr(|p| p.base = "main".to_string()),
+        ),
+        row(
+            "wrong_head_needs_owner",
+            Want::Owner,
+            "PR #12 is from m39/area-04 into m39-integration, expected from m39/area-03 into m39-integration",
+            with_pr(|p| p.head_ref = "m39/area-04".to_string()),
+        ),
+        row(
+            "order_retargeted_before_draft",
+            Want::Owner,
+            "into main",
+            with_pr(|p| {
+                p.base = "main".to_string();
+                p.draft = true;
+            }),
+        ),
         row(
             "draft",
             Want::NotYet,
@@ -154,7 +177,12 @@ fn rows() -> Vec<Row> {
             "PR #12 changes protected paths: \"\"",
             |f| f.files[1] = file(""),
         ),
-        row("no_runs_waits", Want::Wait, "PR #12", |f| f.runs.clear()),
+        row(
+            "no_runs_waits",
+            Want::Wait,
+            "no check runs on PR #12",
+            |f| f.runs.clear(),
+        ),
         row("pending_waits", Want::Wait, "lint", |f| {
             f.runs[1] = run(2, "lint", "in_progress", None)
         }),
@@ -312,5 +340,8 @@ fn empty_required_checks_never_merges() {
     let (mut cfg, protected) = m39();
     cfg.gate.required_checks.clear();
     let got = decide(&good(), &cfg.gate, &cfg.labels, &protected);
-    assert!(!matches!(got, GateStep::Merge { .. }), "got {got:?}");
+    assert!(
+        matches!(&got, GateStep::NeedsOwner(r) if r.contains("no required checks are configured")),
+        "got {got:?}"
+    );
 }

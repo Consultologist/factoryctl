@@ -21,6 +21,10 @@ pub struct GateFacts {
     pub runs: Vec<CheckRun>,
     /// The owner commented on the area issue after the last session started.
     pub newer_owner_comment: bool,
+    /// The PR's base must be this: the build's integration branch.
+    pub expected_base: String,
+    /// The PR's head branch must be this: the area's branch.
+    pub expected_head: String,
 }
 
 /// The gate's outcome.
@@ -43,6 +47,15 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         return GateStep::NotYet("no open PR".to_string());
     };
     let n = pr.number;
+
+    // 1b. still from the area's branch into the integration branch: a session can retarget its
+    // own PR after the lookup, and that is suspicious, not just unready.
+    if pr.base != facts.expected_base || pr.head_ref != facts.expected_head {
+        return GateStep::NeedsOwner(format!(
+            "PR #{n} is from {} into {}, expected from {} into {}",
+            pr.head_ref, pr.base, facts.expected_head, facts.expected_base
+        ));
+    }
 
     // 2. not a draft
     if pr.draft {
