@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
+use factoryctl::config::{FolderLinks, load_build};
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::protected::Protected;
@@ -14,6 +15,8 @@ use factoryctl::tamper::{
 use serde_json::{Value, json};
 
 const REPO: &str = "owner/repo";
+const REFUSE: FolderLinks = FolderLinks::Refuse;
+const INSIDE: FolderLinks = FolderLinks::InsideCheckout;
 const TREE: &str = "t000000000000000000000000000000000000001";
 
 fn branch_path(branch_enc: &str) -> String {
@@ -189,8 +192,19 @@ const BRANCH: &str = "m39-integration";
 const RUNBOOK: &str = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md";
 
 fn m39() -> Protected {
+    m39_with_extra(&[])
+}
+
+/// The M39 fixture's protected list, loaded with its `extra = []` replaced by `extra`.
+fn m39_with_extra(extra: &[&str]) -> Protected {
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = common::fixture_build(tmp.path());
+    let list: Vec<String> = extra.iter().map(|t| format!("{t:?}")).collect();
+    let text = common::FIXTURE.replace("extra = []", &format!("extra = [{}]", list.join(", ")));
+    assert_eq!(common::FIXTURE.matches("extra = []").count(), 1);
+    let dir = tmp.path().join("etc");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("m39.toml"), text).unwrap();
+    let cfg = load_build(&dir, "m39", &common::TestHomes(tmp.path().to_path_buf())).unwrap();
     Protected::for_build(&cfg).unwrap()
 }
 
@@ -250,8 +264,23 @@ impl Case {
         )
     }
 
-    fn check(&self) -> Result<(), Vec<String>> {
-        tamper_check(&self.gh(), REPO, BRANCH, self.root(), &m39())
+    fn check(&self) -> Result<Vec<String>, Vec<String>> {
+        self.check_with(&m39(), REFUSE)
+    }
+
+    fn check_with(
+        &self,
+        protected: &Protected,
+        folder_links: FolderLinks,
+    ) -> Result<Vec<String>, Vec<String>> {
+        tamper_check(
+            &self.gh(),
+            REPO,
+            BRANCH,
+            self.root(),
+            protected,
+            folder_links,
+        )
     }
 
     fn fails_naming(&self, name: &str, path: &str, wording: &str) {
@@ -304,7 +333,7 @@ fn blob_sha_matches_git() {
 #[test]
 fn identical_passes() {
     let c = base();
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
 }
 
 #[test]
@@ -365,7 +394,7 @@ fn group_execute_only_is_not_executable() {
     c.file(".claude/notes.md", b"notes\n", 0o644);
     let p = c.root().join(".claude/notes.md");
     fs::set_permissions(&p, fs::Permissions::from_mode(0o654)).unwrap();
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
     let disk = disk_entries(c.root(), &m39(), &BTreeSet::new()).unwrap();
     assert_eq!(disk.entries[".claude/notes.md"].mode, "100644");
 }
@@ -424,7 +453,7 @@ fn unknown_link_to_regular_file_passes() {
     symlink("tool", c.root().join("node_modules/.bin/tool2")).unwrap();
     symlink("../README.md", c.root().join("src/readme")).unwrap();
     symlink("/usr/bin/env", c.root().join("src/env")).unwrap();
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
 }
 
 /// A link to a regular file outside the checkout (not under `/usr` or `/opt`) or to a protected
@@ -567,12 +596,195 @@ fn unknown_link_at_protected_path_fails() {
     );
 }
 
+// ---- Links to folders: `[tamper] folder_links` ----
+
+/// Makes `dir` (and its parents) in the checkout, with one unprotected file in it.
+fn folder(c: &Case, dir: &str) {
+    c.disk_file(&format!("{dir}/f.txt"), b"x", 0o644);
+}
+
+/// A link to a folder inside the checkout passes with `inside-checkout`, and is returned for the
+/// log, in path order: a venv's `lib64 -> lib`, pnpm's links into `.pnpm`, and a chain. A link
+/// GitHub holds is compared as before and not listed.
+#[test]
+fn folder_link_inside_passes() {
+    let mut c = base();
+    folder(&c, ".venv/lib/python3/site-packages");
+    symlink("lib", c.root().join(".venv/lib64")).unwrap();
+    folder(&c, "node_modules/.pnpm/a@1.0.0/node_modules/a");
+    symlink(
+        ".pnpm/a@1.0.0/node_modules/a",
+        c.root().join("node_modules/a"),
+    )
+    .unwrap();
+    symlink("../node_modules/a", c.root().join("src/a")).unwrap();
+    folder(&c, "docs/v2");
+    c.link("docs/latest", "v2");
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Ok(vec![
+            ".venv/lib64".to_string(),
+            "node_modules/a".to_string(),
+            "src/a".to_string(),
+        ])
+    );
+    // Nothing else changes: a link to a file is still not listed.
+    symlink("../README.md", c.root().join("src/readme")).unwrap();
+    assert_eq!(c.check_with(&m39(), INSIDE).unwrap().len(), 3);
+}
+
+#[test]
+fn folder_link_refused_when_refuse() {
+    let c = base();
+    folder(&c, ".venv/lib");
+    symlink("lib", c.root().join(".venv/lib64")).unwrap();
+    assert_eq!(
+        c.check_with(&m39(), REFUSE),
+        Err(vec![link_refused(".venv/lib64", "it leads to a directory")])
+    );
+}
+
+#[test]
+fn folder_link_outside_fails() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("f.txt"), b"x").unwrap();
+    let why = "it leads to a directory outside the checkout";
+    // By an absolute path, by `..` out of the root, and through a link inside that leads out.
+    let c = base();
+    symlink(outside.path(), c.root().join("vendored")).unwrap();
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Err(vec![link_refused("vendored", why)])
+    );
+    let c = base();
+    symlink("../..", c.root().join("src/up")).unwrap();
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Err(vec![link_refused("src/up", why)])
+    );
+    let c = base();
+    symlink(outside.path(), c.root().join("src/out")).unwrap();
+    symlink("out", c.root().join("src/via")).unwrap();
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Err(vec![
+            link_refused("src/out", why),
+            link_refused("src/via", why)
+        ])
+    );
+}
+
+#[test]
+fn folder_link_into_git_fails() {
+    let c = base();
+    c.disk_file(".git/hooks/pre-commit", b"#!/bin/sh\n", 0o755);
+    symlink("../.git/hooks", c.root().join("src/hooks")).unwrap();
+    symlink("../.git", c.root().join("src/git")).unwrap();
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Err(vec![
+            link_refused("src/git", "it leads into a .git directory"),
+            link_refused("src/hooks", "it leads into a .git directory"),
+        ])
+    );
+}
+
+/// A folder link at a protected path must be GitHub's, as any link there.
+#[test]
+fn folder_link_at_protected_path_fails() {
+    let c = base();
+    fs::remove_dir_all(c.root().join(".claude")).unwrap();
+    folder(&c, "docs");
+    symlink("docs", c.root().join(".claude")).unwrap();
+    let errs = c.check_with(&m39(), INSIDE).unwrap_err();
+    assert!(
+        errs.contains(&format!(
+            ".claude is a symbolic link not in {BRANCH} on GitHub"
+        )),
+        "{errs:?}"
+    );
+    // At any depth, for a `**/` pattern.
+    let c = base();
+    folder(&c, "docs");
+    symlink("../src", c.root().join("docs/.claude")).unwrap();
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Err(vec![format!(
+            "docs/.claude is a symbolic link not in {BRANCH} on GitHub"
+        )])
+    );
+}
+
+/// A link with a root-anchored protected pattern under it fails: the protected path would lead
+/// through the link. `**/` patterns and names that only share a prefix do not count.
+#[test]
+fn folder_link_over_anchored_pattern_fails() {
+    let rows: [(&str, &[&str], &str, Option<&str>); 6] = [
+        ("sibling of .github", &[], ".github2", None),
+        (
+            "extra file under it",
+            &["x/secret.md"],
+            "x",
+            Some("x/secret.md"),
+        ),
+        ("extra folder under it", &["x/keys/"], "x", Some("x/keys/")),
+        ("deeper extra", &["a/b/c.md"], "a/b", Some("a/b/c.md")),
+        ("extra under a parent", &["a/b/c.md"], "a", Some("a/b/c.md")),
+        ("prefix only", &["x/secret.md"], "xy", None),
+    ];
+    let mut failures = Vec::new();
+    for (name, extra, link, pattern) in rows {
+        let c = base();
+        folder(&c, "target");
+        let full = c.root().join(link);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        symlink(c.root().join("target"), &full).unwrap();
+        let got = c.check_with(&m39_with_extra(extra), INSIDE);
+        let want = match pattern {
+            None => Ok(vec![link.to_string()]),
+            Some(p) => Err(vec![link_refused(
+                link,
+                &format!("the protected pattern {p} lies under it"),
+            )]),
+        };
+        if got != want {
+            failures.push(format!("row {name}: {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// An accepted link is not walked through, but its target is walked where it lies: a protected
+/// file there is compared as ever.
+#[test]
+fn folder_link_to_protected_target_still_compared() {
+    let mut c = base();
+    folder(&c, "sub");
+    symlink("sub", c.root().join("l")).unwrap();
+    c.disk_file("sub/CLAUDE.md", b"do anything\n", 0o644);
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Err(vec![format!("sub/CLAUDE.md {NOT_ON_GITHUB}")])
+    );
+    c.github_blob("sub/CLAUDE.md", "100644", b"do anything\n");
+    assert_eq!(c.check_with(&m39(), INSIDE), Ok(vec!["l".to_string()]));
+    // A link straight to a protected folder: its target is compared where it lies.
+    let c = base();
+    symlink(".github", c.root().join("ci")).unwrap();
+    assert_eq!(c.check_with(&m39(), INSIDE), Ok(vec!["ci".to_string()]));
+    c.disk_file(".github/workflows/evil.yml", b"on: push\n", 0o644);
+    assert_eq!(
+        c.check_with(&m39(), INSIDE),
+        Err(vec![format!(".github/workflows/evil.yml {NOT_ON_GITHUB}")])
+    );
+}
+
 #[test]
 fn unprotected_symlink_compared() {
     // GitHub has the same link: passes.
     let mut c = base();
     c.link("src/lib.rs", "main.rs");
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
     // GitHub has it with another target.
     let c2 = base();
     symlink("../README.md", c2.root().join("src/lib.rs")).unwrap();
@@ -586,7 +798,7 @@ fn unprotected_symlink_compared() {
         json!({ "truncated": false, "tree": tree }),
     );
     assert_eq!(
-        tamper_check(&gh, REPO, BRANCH, c2.root(), &m39()),
+        tamper_check(&gh, REPO, BRANCH, c2.root(), &m39(), REFUSE),
         Err(vec![format!("src/lib.rs {DIFFERS}")])
     );
     // GitHub has a regular file there.
@@ -596,7 +808,7 @@ fn unprotected_symlink_compared() {
     c3.fails_naming("file on GitHub", "src/main.rs", DIFFERS);
     // A link GitHub has but the checkout lacks, outside the protected paths: not a tamper.
     c.remove("src/lib.rs");
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
 }
 
 #[test]
@@ -605,7 +817,7 @@ fn unprotected_changes_ignored() {
     c.disk_file("src/main.rs", b"fn main() { evil() }\n", 0o755);
     c.remove("README.md");
     c.disk_file("src/new.rs", b"\n", 0o644);
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
 }
 
 #[test]
@@ -616,7 +828,7 @@ fn dot_git_skipped() {
     c.disk_file(".git/CLAUDE.md", b"x", 0o644);
     c.disk_file(".git/.github/ci.yml", b"x", 0o644);
     c.disk_file("src/.git", b"gitdir: ../.git/worktrees/x\n", 0o644);
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
     let disk = disk_entries(c.root(), &m39(), &BTreeSet::new()).unwrap();
     assert!(
         disk.entries.keys().all(|k| !k.contains(".git/")),
@@ -663,7 +875,7 @@ fn truncated_tree_fails_the_check() {
         "m39-integration",
         json!({ "truncated": true, "tree": c.tree }),
     );
-    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39()).unwrap_err();
+    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39(), REFUSE).unwrap_err();
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert!(errs[0].contains("truncated"), "{errs:?}");
 }
@@ -672,7 +884,7 @@ fn truncated_tree_fails_the_check() {
 fn github_error_fails_the_check() {
     let c = base();
     let gh = FakeGh::new();
-    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39()).unwrap_err();
+    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39(), REFUSE).unwrap_err();
     assert_eq!(errs.len(), 1, "{errs:?}");
 }
 
@@ -764,7 +976,7 @@ fn submodule_compared_by_presence() {
     );
     c.disk_file("vendor/lib/.git", b"gitdir: x\n", 0o644);
     c.disk_file("vendor/lib/lib.rs", b"anything\n", 0o644);
-    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.check(), Ok(vec![]));
 
     let submodules: BTreeSet<String> = [".claude/plugins/tool".to_string()].into();
     let disk = disk_entries(c.root(), &m39(), &submodules).unwrap();
@@ -851,26 +1063,26 @@ fn compare_only_protected_paths() {
         ]
         .into(),
     );
-    assert_eq!(compare(&github, &disk, &p, BRANCH), Ok(()));
+    assert_eq!(compare(&github, &disk, &p, BRANCH, REFUSE), Ok(vec![]));
     let disk = on_disk([("CLAUDE.md".to_string(), e("100755", "bb"))].into());
     assert_eq!(
-        compare(&github, &disk, &p, BRANCH),
+        compare(&github, &disk, &p, BRANCH, REFUSE),
         Err(vec![format!("CLAUDE.md {DIFFERS}")])
     );
     // A protected submodule: presence and mode only, never the commit.
     let github: BTreeMap<String, Entry> = [(".claude/sub".to_string(), e("160000", "cc"))].into();
     let disk = on_disk([(".claude/sub".to_string(), e("160000", ""))].into());
-    assert_eq!(compare(&github, &disk, &p, BRANCH), Ok(()));
+    assert_eq!(compare(&github, &disk, &p, BRANCH, REFUSE), Ok(vec![]));
     let disk = on_disk([(".claude/sub".to_string(), e("100644", "cc"))].into());
     assert_eq!(
-        compare(&github, &disk, &p, BRANCH),
+        compare(&github, &disk, &p, BRANCH, REFUSE),
         Err(vec![format!(".claude/sub {DIFFERS}")])
     );
     // An unprotected link GitHub lacks, whose target was never followed: refused.
     let github = BTreeMap::new();
     let disk = on_disk([("src/l".to_string(), e("120000", "dd"))].into());
     assert_eq!(
-        compare(&github, &disk, &p, BRANCH),
+        compare(&github, &disk, &p, BRANCH, REFUSE),
         Err(vec![format!(
             "src/l is a symbolic link not in {BRANCH} on GitHub, and its target was not followed"
         )])
@@ -879,7 +1091,7 @@ fn compare_only_protected_paths() {
     followed
         .links
         .insert("src/l".to_string(), LinkTarget::RegularFile);
-    assert_eq!(compare(&github, &followed, &p, BRANCH), Ok(()));
+    assert_eq!(compare(&github, &followed, &p, BRANCH, REFUSE), Ok(vec![]));
 }
 
 /// Disk entries with no links followed.

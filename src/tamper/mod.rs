@@ -6,8 +6,9 @@ mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::config::FolderLinks;
 use crate::github::Gh;
-use crate::protected::Protected;
+use crate::protected::{Pattern, Protected};
 
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
 pub use tree::{Entry, branch_tree};
@@ -17,10 +18,17 @@ const SYMLINK: &str = "120000";
 
 /// GitHub's entries against the disk's, over the protected paths and every symlink on disk.
 /// Each such path that is on one side only, or whose mode or blob id differs, is one message,
-/// in path order. A symlink on disk must be on GitHub as the same link, with one exception: a
-/// link GitHub does not have, at an unprotected path, passes when it leads to a regular file
-/// inside the checkout that is not protected and not in a `.git` (`node_modules/.bin`), or
-/// under `/usr` or `/opt`; one leading anywhere else is refused, naming why.
+/// in path order. A symlink on disk must be on GitHub as the same link, with two exceptions for
+/// a link GitHub does not have, at an unprotected path:
+/// - one that leads to a regular file inside the checkout that is not protected and not in a
+///   `.git` (`node_modules/.bin`), or under `/usr` or `/opt`, passes;
+/// - with `folder_links` [`FolderLinks::InsideCheckout`], one that leads to a folder inside the
+///   checkout and not in a `.git` (a venv's `lib64 -> lib`) passes, unless a root-anchored
+///   protected pattern (one without a leading `**/`) is its path or lies under it: such a
+///   protected path would lead through the link.
+///
+/// Any other link GitHub does not have is refused, naming why. On success, the folder links
+/// accepted, by repository path, in path order, for the run log.
 /// A symlink on GitHub outside the protected paths may be missing from the checkout. A
 /// submodule (`160000` on both sides) is compared by presence only: its commit is not read
 /// from the checkout.
@@ -29,9 +37,11 @@ pub fn compare(
     disk: &Disk,
     protected: &Protected,
     branch: &str,
-) -> Result<(), Vec<String>> {
+    folder_links: FolderLinks,
+) -> Result<Vec<String>, Vec<String>> {
     let paths: BTreeSet<&String> = github.keys().chain(disk.entries.keys()).collect();
     let mut errors = Vec::new();
+    let mut accepted = Vec::new();
     for path in paths {
         let is_protected = protected.matches(path).is_some();
         let disk_link = disk.entries.get(path).is_some_and(|d| d.mode == SYMLINK);
@@ -44,10 +54,25 @@ pub fn compare(
                 "{path} is a symbolic link not in {branch} on GitHub"
             )),
             (None, Some(_)) if disk_link => {
-                let why = match disk.links.get(path) {
-                    Some(LinkTarget::RegularFile) => continue,
-                    Some(LinkTarget::Refused(why)) => why.as_str(),
-                    None => "its target was not followed",
+                let why = match (disk.links.get(path), folder_links) {
+                    (Some(LinkTarget::RegularFile), _) => continue,
+                    (
+                        Some(LinkTarget::Folder | LinkTarget::FolderRefused(_)),
+                        FolderLinks::Refuse,
+                    ) => "it leads to a directory".to_string(),
+                    (Some(LinkTarget::Folder), FolderLinks::InsideCheckout) => {
+                        match anchored_under(protected, path) {
+                            None => {
+                                accepted.push(path.clone());
+                                continue;
+                            }
+                            Some(p) => format!("the protected pattern {} lies under it", p.text),
+                        }
+                    }
+                    (Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)), _) => {
+                        why.clone()
+                    }
+                    (None, _) => "its target was not followed".to_string(),
                 };
                 errors.push(format!(
                     "{path} is a symbolic link not in {branch} on GitHub, and {why}"
@@ -64,10 +89,21 @@ pub fn compare(
         }
     }
     if errors.is_empty() {
-        Ok(())
+        Ok(accepted)
     } else {
         Err(errors)
     }
+}
+
+/// The first root-anchored protected pattern (no leading `**/`) whose body is `link` or lies
+/// under `link/`.
+fn anchored_under<'a>(protected: &'a Protected, link: &str) -> Option<&'a Pattern> {
+    protected.patterns.iter().find(|p| {
+        !p.anywhere
+            && p.body
+                .strip_prefix(link)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 /// The checkout at `root` holds exactly `branch`'s protected files on GitHub, byte for byte
@@ -75,10 +111,13 @@ pub fn compare(
 /// then `compare`. An error reading either side is the one message.
 ///
 /// Every symbolic link in the checkout must be GitHub's, except one at an unprotected path that
-/// leads to an unprotected regular file in the checkout, or one under `/usr` or `/opt` (see
-/// [`compare`]): a link to a directory would show a session files the walk never sees, so it, a
-/// dangling link, a link to a fifo, socket or device, into a `.git`, to a protected file or to
-/// any other file outside the checkout fail the check.
+/// leads to an unprotected regular file in the checkout, or one under `/usr` or `/opt`, and,
+/// when `folder_links` allows it, one to a folder inside the checkout (see [`compare`]). A link
+/// to any other directory would show a session files the walk never sees, so it, a dangling
+/// link, a link to a fifo, socket or device, into a `.git`, to a protected file or to any other
+/// file outside the checkout fail the check. An accepted folder link is not walked through: its
+/// target, inside the checkout, is walked where it lies. On success, the folder links accepted,
+/// by repository path, in path order.
 ///
 /// A submodule's contents are walked like any directory: a submodule holding protected files
 /// (its own `CLAUDE.md` or `.github/`, say, where those patterns match) is refused, on
@@ -93,7 +132,8 @@ pub fn tamper_check(
     branch: &str,
     root: &Path,
     protected: &Protected,
-) -> Result<(), Vec<String>> {
+    folder_links: FolderLinks,
+) -> Result<Vec<String>, Vec<String>> {
     let github = branch_tree(gh, repo, branch).map_err(|e| vec![e])?;
     let submodules: BTreeSet<String> = github
         .iter()
@@ -101,5 +141,5 @@ pub fn tamper_check(
         .map(|(p, _)| p.clone())
         .collect();
     let disk = disk_entries(root, protected, &submodules).map_err(|e| vec![e])?;
-    compare(&github, &disk, protected, branch)
+    compare(&github, &disk, protected, branch, folder_links)
 }

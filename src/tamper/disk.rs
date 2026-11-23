@@ -32,9 +32,14 @@ pub enum LinkTarget {
     /// A regular file the link may lead to: in the checkout, unprotected and outside any `.git`,
     /// or under `/usr` or `/opt`.
     RegularFile,
-    /// Anything else, and why: a missing or unreadable target, a directory, a fifo, a socket, a
-    /// device, a file inside a `.git` directory, a protected file, or any other file outside the
-    /// checkout.
+    /// A directory inside the checkout and outside any `.git`: accepted only when the build's
+    /// `[tamper] folder_links` allows it, and no root-anchored protected pattern lies under the
+    /// link (see [`super::compare`]).
+    Folder,
+    /// A directory no build accepts a link to, and why: one outside the checkout or in a `.git`.
+    FolderRefused(String),
+    /// Anything else, and why: a missing or unreadable target, a fifo, a socket, a device, a
+    /// file inside a `.git` directory, a protected file, or any other file outside the checkout.
     Refused(String),
 }
 
@@ -55,9 +60,10 @@ pub struct Disk {
 /// file is `100755` if its owner execute bit is set (as git decides it), else `100644`; a
 /// symlink is `120000` with the blob id of its target path, kept even outside the protected
 /// paths because a link can lead a session to protected-looking files the walk never sees;
-/// each link's target is also followed, to tell a link to a regular file from anything else. A
-/// directory below the root that holds a `.git` entry and whose path is in `submodules`
-/// (GitHub's `commit` entries) is `160000` with an empty sha if protected. Every directory is
+/// each link's target is also followed, to tell a link to a regular file or to a folder inside
+/// the checkout from anything else. A directory below the root that holds a `.git` entry and
+/// whose path is in `submodules` (GitHub's `commit` entries) is `160000` with an empty sha if
+/// protected. Every directory is
 /// walked, submodules and nested repositories included. An unreadable file or directory, a
 /// `.git` whose presence cannot be read, a name that is not UTF-8, or any other file type
 /// (fifo, socket, device) is an error naming the path.
@@ -171,10 +177,11 @@ fn link_target(full: &Path, ctx: &Walk) -> LinkTarget {
         Err(e) => return refused(format!("its target cannot be read: {e}")),
     };
     let kind = meta.file_type();
+    if kind.is_dir() {
+        return folder_target(full, ctx);
+    }
     let what = if kind.is_file() {
         None
-    } else if kind.is_dir() {
-        Some("a directory")
     } else if kind.is_fifo() {
         Some("a fifo")
     } else if kind.is_socket() {
@@ -208,6 +215,24 @@ fn link_target(full: &Path, ctx: &Walk) -> LinkTarget {
         return refused(format!("it leads to the protected file {rel}"));
     }
     LinkTarget::RegularFile
+}
+
+/// A link whose target is a directory: [`LinkTarget::Folder`] only when its canonical target is
+/// inside the canonical root and has no `.git` component.
+fn folder_target(full: &Path, ctx: &Walk) -> LinkTarget {
+    let real = match fs::canonicalize(full) {
+        Ok(r) => r,
+        Err(e) => return LinkTarget::Refused(format!("its target cannot be read: {e}")),
+    };
+    if real.components().any(|c| c.as_os_str() == ".git") {
+        return LinkTarget::FolderRefused("it leads into a .git directory".to_string());
+    }
+    if !real.starts_with(ctx.real_root) {
+        return LinkTarget::FolderRefused(
+            "it leads to a directory outside the checkout".to_string(),
+        );
+    }
+    LinkTarget::Folder
 }
 
 fn entry(mode: &str, content: &[u8]) -> Entry {
