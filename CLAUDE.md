@@ -9,7 +9,7 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-23): plans 1 and 2 of 5 built and merged; plan 3 next, on the owner's word.** The
+**Status (2026-11-23): plans 1 and 2 of 6 built and merged; plan 3a next, on the owner's word.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -19,12 +19,13 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 |---|---|---|
 | 1 | the foundation: the config, the protected paths, the guard | built, merged (#5, follow-up #6) |
 | 2 | the GitHub client, the gate, the "built" check, the repository checks, the tamper check | built, merged (#7) |
-| 3 | the driver, the session service and the build commands (`run`, `log`, `watch`, `stop`, `status`, `rulings`, `events`, …); may split into 3a (the driver and commands) and 3b (the session service) | not written: the owner waits until the plans have settled |
+| 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | not written (split decided 2026-11-23) |
+| 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | not written |
 | 4 | `init`, `doctor`, `setup` | not written |
 | 5 | the `.deb` and the apt repository | not written |
 
-What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 3 from
-`TODO/2026-11-23-plan-2-carried.md`. The design's checks still to run are in
+What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 3a from
+`TODO/2026-11-23-plan-2-carried.md`, whose items say which of 3a and 3b takes them. The design's checks still to run are in
 `docs/10-open-questions.md`; the ones left need the server, the adapter, or GitHub Enterprise.
 
 ## Where things are

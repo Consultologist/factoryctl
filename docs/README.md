@@ -4,7 +4,7 @@
 (2026-11-20), in the owner's design review (2026-11-21, `TODO/2026-11-21-design-review.md`) and
 since, and what is still proposed or open. Plans 1 and 2 are built (the config, the protected
 paths, the guard, the GitHub client, the gate and the tamper check); the driver, the session
-service and the commands are next (plans 3 to 5, `docs/superpowers/plans/`). Each document
+service and the commands are next (plans 3a, 3b, 4 and 5, `docs/superpowers/plans/`). Each document
 marks its points as **Decided** (agreed with the owner), **Proposed** (a recommendation not yet
 confirmed) or **Open**.
 

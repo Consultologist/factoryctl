@@ -4,50 +4,54 @@ What plan 2 (the GitHub client, the gate, the "built" check, the repository chec
 check) leaves for later plans. Each item says where it lands. When the `factoryctl` repository is on
 GitHub, each item becomes an issue there and this file is deleted.
 
-## For the plan that writes the driver and the session service (plan 3)
+## For the plans that write the driver and the session service (plans 3a and 3b)
 
-- [ ] **The root step refuses instruction files above the checkout:** a `CLAUDE.md`,
+Plan 3 is split (decided 2026-11-23): **3a** the driver and the commands, tested on the laptop
+against a fake session service; **3b** the session service and its root step, tested in a container.
+Each item names the one that takes it.
+
+- [ ] (3b) **The root step refuses instruction files above the checkout:** a `CLAUDE.md`,
       `CLAUDE.local.md` or `.claude/` in any folder above the checkout and the worktrees folder, up
       to `/` ([06, layer 6](../docs/06-safety.md#6-the-tamper-check-before-every-session)).
-- [ ] **A merge that may have happened:** when the merge call fails without an answer (the PUT
+- [ ] (3a) **A merge that may have happened:** when the merge call fails without an answer (the PUT
       timed out), the gate reports `NotYet`, though GitHub may have merged. Before starting another
       session after a `NotYet` that followed a PUT, check `merged_area_pr`, or give the gate a
       `MergeUncertain` outcome.
-- [ ] **Config validation refuses `worktrees` inside `checkout`:** the tamper walk would read a
+- [ ] (3a) **Config validation refuses `worktrees` inside `checkout`:** the tamper walk would read a
       worktree as part of the checkout, and its protected files would fail the check.
-- [ ] **One style for messages before `run` prints them:** the gate's reasons and the tamper
+- [ ] (3a) **One style for messages before `run` prints them:** the gate's reasons and the tamper
       messages are lowercase fragments; `repo_checks` writes sentences with advice.
-- [ ] **The driver acts on `Built::LabelWithoutMerge`** (exit 3).
-- [ ] **A ruling holds the merge, then starts a session:** when the gate answers `NotYet` because
+- [ ] (3a) **The driver acts on `Built::LabelWithoutMerge`** (exit 3).
+- [ ] (3a) **A ruling holds the merge, then starts a session:** when the gate answers `NotYet` because
       of an owner comment newer than the last session's start, the driver starts another session
       (which reads it), never stops; a table row for it in the driver's tests
       ([06, layer 3](../docs/06-safety.md#3-the-gate-factoryctl);
       `TODO/2026-11-23-check-github-proposal.md`, item 3).
-- [ ] **`format = 1` in each build's config**, refused if missing or another number, so a v2
+- [ ] (3a) **`format = 1` in each build's config**, refused if missing or another number, so a v2
       config is never misread ([v2](v2/2026-11-23-v2-plan.md), seam 1).
-- [ ] **The session service's user stays a setting of the service**, not baked into the request or
+- [ ] (3b) **The session service's user stays a setting of the service**, not baked into the request or
       the code, so a later role user is one more service ([v2](v2/2026-11-23-v2-plan.md), seam 3).
-- [ ] **`events` and `status --json`** (decided 2026-11-23): the driver's log as a versioned JSON event
+- [ ] (3a) **`events` and `status --json`** (decided 2026-11-23): the driver's log as a versioned JSON event
       stream for integration adapters ([04](../docs/04-commands.md#factoryctl-events-build)).
       No integration in the core; `doctor` (plan 4) checks that no multiplexer runs as the build user
       and the build user cannot open the driver user's multiplexer sockets
       ([06](../docs/06-safety.md#1-two-users-the-driver-and-the-sessions)).
-- [ ] **A herdr adapter** (optional, outside the core): a herdr plugin for the driver user that
+- [ ] (after 3a, outside the core) **A herdr adapter** (optional, outside the core): a herdr plugin for the driver user that
       reads `events` and shows each running area as an agent
       ([04](../docs/04-commands.md#integrations)).
-- [ ] **The standard options** ([04](../docs/04-commands.md#standard-options)): `-V`/`--version` and
+- [ ] (3a) **The standard options** ([04](../docs/04-commands.md#standard-options)): `-V`/`--version` and
       `version [--json]`, `--json` on `status`, `list` and `version`, `--color` and `NO_COLOR`, exit 2
       for a usage error and 1 for a failure.
-- [ ] **`status` and `rulings`** ([04](../docs/04-commands.md)): build both from plan 2's lookups
+- [ ] (3a) **`status` and `rulings`** ([04](../docs/04-commands.md)): build both from plan 2's lookups
       and the driver's state; `rulings` uses `owner_comment_since`'s rule (`updated_at` against the
       session's start).
-- [ ] **`[tamper]` in the config** (question 24, decided): `folder_links` (`"inside-checkout"` or
+- [ ] (3a) **`[tamper]` in the config** (question 24, decided): `folder_links` (`"inside-checkout"` or
       `"refuse"`) and `submodules` (`"refuse"`), both required; build `"inside-checkout"` in the
       tamper check with table tests (a link to a folder in the checkout passes; one whose path is
       protected, whose target is in a `.git` or outside the checkout, or under which a root-anchored
       pattern lies, fails), and log each link accepted
       ([05](../docs/05-configuration.md#tamper)).
-- [ ] **The tokens are machine accounts** (question 25, decided): `run` refuses a driver token
+- [ ] (3a) **The tokens are machine accounts** (question 25, decided): `run` refuses a driver token
       whose login (`GET /user`) is `[gate] owner`.
 
 ## For the plan that writes `doctor` (plan 4)
