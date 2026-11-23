@@ -1,4 +1,6 @@
 # /etc/factoryctl/builds/m39.toml
+format = 1
+
 [build]
 title = "Milestone 39: specVersion 31"
 repository = "Consultologist/Consultologist-Blazor"
@@ -23,6 +25,10 @@ accepted_conclusions = ["success", "skipped", "neutral"]
 merge_method = "merge"
 check_minutes = 120
 
+[tamper]
+folder_links = "refuse"
+submodules = "refuse"
+
 [protected]
 extra = []
 
@@ -43,6 +49,7 @@ claude_args = []
 method = "ntfy"
 ntfy_topic = "test-topic"
 ntfy_server = "https://ntfy.sh"
+silent_hours = 6
 
 [doctor]
 checks = [

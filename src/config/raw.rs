@@ -6,10 +6,12 @@ use std::collections::BTreeMap;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Raw {
+    pub format: u32,
     pub build: RawBuild,
     pub areas: RawAreas,
     pub labels: RawLabels,
     pub gate: RawGate,
+    pub tamper: RawTamper,
     pub protected: RawProtected,
     pub guard: RawGuard,
     pub sessions: RawSessions,
@@ -70,6 +72,26 @@ pub enum RawMergeMethod {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RawTamper {
+    pub folder_links: RawFolderLinks,
+    pub submodules: RawSubmodules,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+pub enum RawFolderLinks {
+    InsideCheckout,
+    Refuse,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+pub enum RawSubmodules {
+    Refuse,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RawProtected {
     pub extra: Vec<String>,
 }
@@ -94,6 +116,7 @@ pub struct RawNotify {
     pub method: RawNotifyMethod,
     pub ntfy_topic: Option<String>,
     pub ntfy_server: Option<String>,
+    pub silent_hours: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Clone, Copy)]

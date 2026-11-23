@@ -3,7 +3,7 @@
 mod raw;
 mod validate;
 
-use raw::{Raw, RawMergeMethod, RawNotifyMethod};
+use raw::{Raw, RawFolderLinks, RawMergeMethod, RawNotifyMethod, RawSubmodules};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,10 @@ pub enum ConfigError {
     Parse { path: PathBuf, message: String },
     #[error("{}: {problem}", path.display())]
     Invalid { path: PathBuf, problem: String },
+    #[error(
+        "\"{name}\" is not a valid build name: it must start with a letter or digit and hold only letters, digits, '.', '_' and '-'"
+    )]
+    BadName { name: String },
     #[error("no build configurations (*.toml) in {}", dir.display())]
     NoBuilds { dir: PathBuf },
 }
@@ -52,6 +56,7 @@ pub struct BuildConfig {
     pub areas: Areas,
     pub labels: Labels,
     pub gate: Gate,
+    pub tamper: TamperSettings,
     pub protected_extra: Vec<String>,
     pub forbid_commands: Vec<String>,
     pub sessions: Sessions,
@@ -105,6 +110,23 @@ impl MergeMethod {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TamperSettings {
+    pub folder_links: FolderLinks,
+    pub submodules: Submodules,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderLinks {
+    InsideCheckout,
+    Refuse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Submodules {
+    Refuse,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sessions {
     pub max_sessions: u32,
@@ -115,7 +137,11 @@ pub struct Sessions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notify {
     None,
-    Ntfy { topic: String, server: String },
+    Ntfy {
+        topic: String,
+        server: String,
+        silent_hours: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,12 +151,24 @@ pub struct DoctorCheck {
     pub fix: String,
 }
 
+/// A build name is a file stem and a path part: `[A-Za-z0-9][A-Za-z0-9._-]*`.
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Read and validate `<dir>/<name>.toml`.
 pub fn load_build(
     dir: &Path,
     name: &str,
     homes: &dyn HomeLookup,
 ) -> Result<BuildConfig, ConfigError> {
+    if !valid_name(name) {
+        return Err(ConfigError::BadName {
+            name: name.to_string(),
+        });
+    }
     let path = dir.join(format!("{name}.toml"));
     let text = fs::read_to_string(&path).map_err(|source| ConfigError::Read {
         path: path.clone(),
@@ -154,7 +192,15 @@ pub fn load_all(dir: &Path, homes: &dyn HomeLookup) -> Result<Vec<BuildConfig>, 
         let path = entry.map_err(read_err)?.path();
         if path.extension().is_some_and(|e| e == "toml") {
             match path.file_stem().and_then(|s| s.to_str()) {
-                Some(stem) => names.push(stem.to_string()),
+                Some(stem) if valid_name(stem) => names.push(stem.to_string()),
+                Some(stem) => {
+                    return Err(ConfigError::Invalid {
+                        path: path.clone(),
+                        problem: format!(
+                            "\"{stem}\" is not a valid build name (letters, digits, '.', '_', '-', starting with a letter or digit)"
+                        ),
+                    });
+                }
                 None => {
                     return Err(ConfigError::Invalid {
                         path,
@@ -213,6 +259,7 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         RawNotifyMethod::Ntfy => Notify::Ntfy {
             topic: raw.notify.ntfy_topic.clone().unwrap_or_default(),
             server: raw.notify.ntfy_server.clone().unwrap_or_default(),
+            silent_hours: raw.notify.silent_hours.unwrap_or_default(),
         },
     };
 
@@ -252,6 +299,15 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
                 RawMergeMethod::Rebase => MergeMethod::Rebase,
             },
             check_minutes: raw.gate.check_minutes,
+        },
+        tamper: TamperSettings {
+            folder_links: match raw.tamper.folder_links {
+                RawFolderLinks::InsideCheckout => FolderLinks::InsideCheckout,
+                RawFolderLinks::Refuse => FolderLinks::Refuse,
+            },
+            submodules: match raw.tamper.submodules {
+                RawSubmodules::Refuse => Submodules::Refuse,
+            },
         },
         protected_extra: raw.protected.extra.clone(),
         forbid_commands: raw.guard.forbid_commands.clone(),

@@ -1,4 +1,6 @@
-use factoryctl::config::{ConfigError, HomeLookup, Notify, load_all, load_build};
+use factoryctl::config::{
+    ConfigError, FolderLinks, HomeLookup, Notify, Submodules, load_all, load_build,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,7 +44,15 @@ fn loads_m39() {
     );
     assert_eq!(c.areas.ids.len(), 14);
     assert_eq!(c.gate.required_checks, ["test"]);
-    assert!(matches!(c.notify, Notify::Ntfy { .. }));
+    assert!(matches!(
+        c.notify,
+        Notify::Ntfy {
+            silent_hours: 6,
+            ..
+        }
+    ));
+    assert_eq!(c.tamper.folder_links, FolderLinks::Refuse);
+    assert_eq!(c.tamper.submodules, Submodules::Refuse);
     assert_eq!(c.content_repositories.len(), 3);
     assert_eq!(
         c.content_repositories[0].0,
@@ -175,6 +185,53 @@ fn invalid_configs() {
             ),
             "nested",
         ),
+        (edit("format = 1\n", ""), "format"),
+        (edit("format = 1", "format = 2"), "format"),
+        (edit("[tamper]\n", "[tampr]\n"), "tamper"),
+        (
+            edit("folder_links = \"refuse\"", "folder_links = \"sometimes\""),
+            "folder_links",
+        ),
+        (
+            edit("submodules = \"refuse\"", "submodules = \"compare\""),
+            "submodules",
+        ),
+        (edit("silent_hours = 6\n", ""), "silent_hours"),
+        (edit("silent_hours = 6", "silent_hours = 0"), "silent_hours"),
+        (
+            edit("method = \"ntfy\"", "method = \"none\"")
+                .replace("ntfy_topic = \"test-topic\"\n", "")
+                .replace("ntfy_server = \"https://ntfy.sh\"\n", ""),
+            "silent_hours",
+        ),
+        (
+            FIXTURE
+                .lines()
+                .map(|l| {
+                    if l.starts_with("ids = ") {
+                        "ids = []"
+                    } else {
+                        l
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "areas.ids",
+        ),
+        (
+            edit(
+                "checkout = \"~/Projects/Consultologist-Blazor\"",
+                "checkout = \"~/Projects/worktrees/co\"",
+            ),
+            "worktrees",
+        ),
+        (
+            edit(
+                "worktrees = \"~/Projects/worktrees\"",
+                "worktrees = \"~/Projects/Consultologist-Blazor\"",
+            ),
+            "worktrees",
+        ),
         (
             edit("build_user = \"builder\"", "build_user = \"ghost\""),
             "ghost",
@@ -300,4 +357,26 @@ fn load_all_fails_on_a_file_name_that_is_not_utf8() {
         load_all(dir.path(), &Homes),
         Err(ConfigError::Invalid { .. })
     ));
+}
+
+#[test]
+fn load_build_refuses_bad_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["", "a/b", "..", ".hidden", "a b"] {
+        match load_build(dir.path(), name, &Homes) {
+            Err(e @ ConfigError::BadName { .. }) => {
+                assert!(e.to_string().contains("build name"), "{name:?}: {e}")
+            }
+            other => panic!("{name:?} should be refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn load_all_names_a_file_with_a_bad_stem() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "m39", FIXTURE);
+    write(dir.path(), ".hidden", FIXTURE);
+    let err = load_all(dir.path(), &Homes).unwrap_err();
+    assert!(err.to_string().contains(".hidden.toml"), "{err}");
 }

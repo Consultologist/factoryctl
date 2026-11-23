@@ -24,7 +24,9 @@ const FORBIDDEN_ARGS: &[&str] = &[
 
 /// Run every rule on the raw config with `{build}` already substituted.
 pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(), String> {
+    format_is_one(raw)?;
     repository_form(raw)?;
+    area_ids_not_empty(raw)?;
     area_ids_unique(raw)?;
     area_placeholders(raw, area_branch)?;
     integration_differs(raw, integration_branch)?;
@@ -34,6 +36,25 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     claude_args(raw)?;
     notify(raw)?;
     protected_patterns(raw)?;
+    Ok(())
+}
+
+fn format_is_one(raw: &Raw) -> Result<(), String> {
+    if raw.format != 1 {
+        return Err(format!(
+            "format must be 1, not {} (this factoryctl reads format 1)",
+            raw.format
+        ));
+    }
+    Ok(())
+}
+
+fn area_ids_not_empty(raw: &Raw) -> Result<(), String> {
+    if raw.areas.ids.is_empty() {
+        return Err(
+            "areas.ids must not be empty: a build with no areas has nothing to do".to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -139,6 +160,15 @@ fn notify(raw: &Raw) -> Result<(), String> {
             if n.ntfy_server.as_deref().is_none_or(str::is_empty) {
                 return Err("notify.ntfy_server is required when method = \"ntfy\"".to_string());
             }
+            match n.silent_hours {
+                None => {
+                    return Err(
+                        "notify.silent_hours is required when method = \"ntfy\"".to_string()
+                    );
+                }
+                Some(0) => return Err("notify.silent_hours must be 1 or more".to_string()),
+                Some(_) => {}
+            }
         }
         RawNotifyMethod::None => {
             if n.ntfy_topic.is_some() {
@@ -146,6 +176,11 @@ fn notify(raw: &Raw) -> Result<(), String> {
             }
             if n.ntfy_server.is_some() {
                 return Err("notify.ntfy_server must not be set when method = \"none\"".to_string());
+            }
+            if n.silent_hours.is_some() {
+                return Err(
+                    "notify.silent_hours must not be set when method = \"none\"".to_string()
+                );
             }
         }
     }
