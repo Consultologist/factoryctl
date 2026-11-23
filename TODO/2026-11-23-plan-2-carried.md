@@ -17,16 +17,27 @@ GitHub, each item becomes an issue there and this file is deleted.
       worktree as part of the checkout, and its protected files would fail the check.
 - [ ] **One style for messages before `run` prints them:** the gate's reasons and the tamper
       messages are lowercase fragments; `repo_checks` writes sentences with advice.
-- [ ] **The driver acts on `Built::LabelWithoutMerge`** (exit 3), and on questions 24 and 25 once
-      the owner rules ([10](../docs/10-open-questions.md)).
+- [ ] **The driver acts on `Built::LabelWithoutMerge`** (exit 3).
+- [ ] **`[tamper]` in the config** (question 24, decided): `folder_links` (`"inside-checkout"` or
+      `"refuse"`) and `submodules` (`"refuse"`), both required; build `"inside-checkout"` in the
+      tamper check with table tests (a link to a folder in the checkout passes; one whose path is
+      protected, whose target is in a `.git` or outside the checkout, or under which a root-anchored
+      pattern lies, fails), and log each link accepted
+      ([05](../docs/05-configuration.md#tamper)).
+- [ ] **The tokens are machine accounts** (question 25, decided): `run` refuses a driver token
+      whose login (`GET /user`) is `[gate] owner`.
+- [ ] **Count distinct check runs:** compare the number of distinct run ids with `total_count`, so a
+      run created while the pages are read cannot hide another on a head with more than 100 runs.
 
 ## For the plan that writes `doctor` (plan 4)
 
 - [ ] **`doctor` warns when the `pull_request` rule requires approving reviews**
       (`required_approving_review_count` above 0): the driver's merge would fail forever.
+- [ ] **`doctor` checks the build user cannot write under `/usr` or `/opt`:** the tamper check
+      accepts links to files there.
+- [ ] **`doctor` refuses a driver token whose login is `[gate] owner`** (question 25).
 
-## For the owner's review
+## For the owner
 
-- [ ] **Question 24:** links to folders and protected submodules in the tamper check
-      ([10](../docs/10-open-questions.md)).
-- [ ] **Question 25:** which GitHub account holds each token ([10](../docs/10-open-questions.md)).
+- [ ] **Create the two machine accounts** and their tokens (question 25), and move the signing key
+      to the account that pushes ([07](../docs/07-build-server.md)).
