@@ -1,0 +1,182 @@
+//! The driver's state under `<state>/<build>/`. A session (the build user) cannot write here.
+//! Every write is atomic; a state file that cannot be read stops the driver, it never reads as empty.
+
+pub mod counts;
+pub mod lock;
+pub mod status;
+pub mod stop;
+
+pub use counts::Counts;
+pub use lock::RunLock;
+pub use status::DriverStatus;
+pub use stop::{StopMode, clear_stop, read_stop, write_stop};
+
+use crate::config::BuildConfig;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("{}: {source}", file.display())]
+    Io { file: PathBuf, source: io::Error },
+    #[error("{}: {reason}", file.display())]
+    Corrupt { file: PathBuf, reason: String },
+    #[error("{}: another driver of this build holds the lock", file.display())]
+    Locked { file: PathBuf },
+}
+
+impl StateError {
+    pub(crate) fn io(file: &Path, source: io::Error) -> StateError {
+        StateError::Io {
+            file: file.to_path_buf(),
+            source,
+        }
+    }
+    pub(crate) fn corrupt(file: &Path, reason: impl Into<String>) -> StateError {
+        StateError::Corrupt {
+            file: file.to_path_buf(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// The paths of one build's state folder.
+#[derive(Debug, Clone)]
+pub struct StatePaths {
+    pub dir: PathBuf,
+}
+
+impl StatePaths {
+    pub fn for_build(cfg: &BuildConfig) -> StatePaths {
+        StatePaths {
+            dir: cfg.state.join(&cfg.name),
+        }
+    }
+    pub fn driver_log(&self) -> PathBuf {
+        self.dir.join("driver.log")
+    }
+    pub fn logs(&self) -> PathBuf {
+        self.dir.join("logs")
+    }
+    pub fn stop(&self) -> PathBuf {
+        self.dir.join("stop")
+    }
+    pub fn counts(&self) -> PathBuf {
+        self.dir.join("sessions.toml")
+    }
+    pub fn status(&self) -> PathBuf {
+        self.dir.join("driver.json")
+    }
+    pub fn accept_config(&self) -> PathBuf {
+        self.dir.join("accept-config")
+    }
+
+    /// `logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl`
+    pub fn session_log(&self, area: &str, started: OffsetDateTime) -> PathBuf {
+        self.logs()
+            .join(format!("area-{area}-{}.jsonl", stamp(started)))
+    }
+
+    /// The start of the newest session log of this area, across runs.
+    pub fn last_session_start(&self, area: &str) -> Option<OffsetDateTime> {
+        let prefix = format!("area-{area}-");
+        let mut newest: Option<OffsetDateTime> = None;
+        for entry in std::fs::read_dir(self.logs()).ok()?.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(ts) = rest.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let Some(t) = parse_stamp(ts) else { continue };
+            if newest.is_none_or(|n| t > n) {
+                newest = Some(t);
+            }
+        }
+        newest
+    }
+
+    /// Creates `<state>/<build>/` and `logs/`, mode `0700`.
+    pub fn ensure(&self) -> io::Result<()> {
+        for d in [&self.dir, &self.logs()] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(d)?;
+        }
+        Ok(())
+    }
+}
+
+fn stamp(t: OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+fn parse_stamp(s: &str) -> Option<OffsetDateTime> {
+    let b = s.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = s.get(r)?;
+        if part.bytes().all(|c| c.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    };
+    let month = time::Month::try_from(u8::try_from(num(4..6)?).ok()?).ok()?;
+    let date = time::Date::from_calendar_date(
+        i32::try_from(num(0..4)?).ok()?,
+        month,
+        u8::try_from(num(6..8)?).ok()?,
+    )
+    .ok()?;
+    let t = time::Time::from_hms(
+        u8::try_from(num(9..11)?).ok()?,
+        u8::try_from(num(11..13)?).ok()?,
+        u8::try_from(num(13..15)?).ok()?,
+    )
+    .ok()?;
+    Some(time::PrimitiveDateTime::new(date, t).assume_utc())
+}
+
+/// Writes `<name>.tmp-<pid>` in the same folder, syncs it, renames it over `path`.
+/// No temporary file is left on success or on error.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?
+        .to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}

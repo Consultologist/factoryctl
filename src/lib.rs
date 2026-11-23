@@ -6,4 +6,5 @@ pub mod github;
 pub mod guard;
 pub mod protected;
 pub mod repo_checks;
+pub mod state;
 pub mod tamper;

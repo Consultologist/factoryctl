@@ -1,0 +1,208 @@
+mod common;
+
+use factoryctl::state::*;
+use std::fs;
+use time::OffsetDateTime;
+
+fn paths(tmp: &std::path::Path) -> StatePaths {
+    let cfg = common::fixture_build(tmp);
+    let p = StatePaths::for_build(&cfg);
+    p.ensure().unwrap();
+    p
+}
+
+#[test]
+fn stop_round_trip() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(read_stop(&p).unwrap(), None);
+    write_stop(&p, StopMode::Area).unwrap();
+    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Area));
+    write_stop(&p, StopMode::Session).unwrap();
+    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Session));
+    fs::write(p.stop(), "  area \n").unwrap();
+    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Area));
+    clear_stop(&p).unwrap();
+    assert_eq!(read_stop(&p).unwrap(), None);
+    clear_stop(&p).unwrap();
+}
+
+#[test]
+fn stop_garbage_is_error() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for (row, content) in [
+        ("empty", ""),
+        ("word", "now"),
+        ("both", "session area"),
+        ("case", "Area"),
+    ] {
+        fs::write(p.stop(), content).unwrap();
+        let e = read_stop(&p).expect_err(row);
+        assert!(e.to_string().contains("stop"), "{row}: {e}");
+    }
+}
+
+#[test]
+fn counts_survive_reload() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(Counts::load(&p).unwrap().used("07"), 0);
+    let mut c = Counts::load(&p).unwrap();
+    c.record_session("07");
+    c.record_session("07");
+    c.grant("07", 3);
+    c.save(&p).unwrap();
+    let c = Counts::load(&p).unwrap();
+    assert_eq!((c.used("07"), c.granted("07")), (2, 3));
+    assert_eq!((c.used("1"), c.granted("1")), (0, 0));
+    fs::write(p.counts(), "[areas.\"07\"]\nused = 4\n").unwrap();
+    let c = Counts::load(&p).unwrap();
+    assert_eq!((c.used("07"), c.granted("07")), (4, 0));
+}
+
+#[test]
+fn allowed_uses_grants() {
+    let mut c = Counts::default();
+    for _ in 0..8 {
+        c.record_session("a");
+    }
+    assert!(!c.allowed("a", 8));
+    c.grant("a", 2);
+    assert!(c.allowed("a", 8));
+    c.record_session("a");
+    assert!(c.allowed("a", 8));
+    c.record_session("a");
+    assert!(!c.allowed("a", 8));
+}
+
+#[test]
+fn corrupt_counts_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for (row, content) in [
+        ("garbage", "this is not toml ["),
+        ("wrong type", "[areas.\"07\"]\nused = \"many\"\n"),
+        ("unknown key", "[areas.\"07\"]\nusd = 1\n"),
+        ("unknown top key", "extra = 1\n"),
+        ("negative", "[areas.\"07\"]\nused = -1\n"),
+    ] {
+        fs::write(p.counts(), content).unwrap();
+        let e = Counts::load(&p).expect_err(row);
+        assert!(e.to_string().contains("sessions.toml"), "{row}: {e}");
+    }
+}
+
+#[test]
+fn atomic_write_leaves_no_temp() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let f = dir.join("x");
+    write_atomic(&f, b"one").unwrap();
+    write_atomic(&f, b"two").unwrap();
+    assert_eq!(fs::read(&f).unwrap(), b"two");
+    // an error (the target is a folder) leaves no temporary file either
+    let d = dir.join("d");
+    fs::create_dir(&d).unwrap();
+    assert!(write_atomic(&d, b"x").is_err());
+    let names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
+}
+
+#[test]
+fn lock_excludes_second() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("run");
+    assert!(!RunLock::is_held_in(&dir, "m39").unwrap());
+    let _first = RunLock::acquire_in(&dir, "m39").unwrap();
+    assert!(matches!(
+        RunLock::acquire_in(&dir, "m39"),
+        Err(StateError::Locked { .. })
+    ));
+    assert!(RunLock::is_held_in(&dir, "m39").unwrap());
+    assert!(!RunLock::is_held_in(&dir, "other").unwrap());
+}
+
+#[test]
+fn lock_freed_when_dropped() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("run");
+    let first = RunLock::acquire_in(&dir, "m39").unwrap();
+    drop(first);
+    assert!(!RunLock::is_held_in(&dir, "m39").unwrap());
+    let _again = RunLock::acquire_in(&dir, "m39").unwrap();
+}
+
+#[test]
+fn last_session_start_from_logs() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(p.last_session_start("07"), None);
+    for n in [
+        "area-07-20261123T101500Z.jsonl",
+        "area-07-20261123T120000Z.jsonl",
+        "area-07-garbage.jsonl",
+        "area-07-20261123T130000Z.txt",
+        "area-1-20261123T150000Z.jsonl",
+        "area-17-20261123T150000Z.jsonl",
+    ] {
+        fs::write(p.logs().join(n), "").unwrap();
+    }
+    let want = ymdhms(2026, 11, 23, 12, 0, 0);
+    assert_eq!(p.last_session_start("07"), Some(want));
+    assert_eq!(p.last_session_start("1").unwrap().hour(), 15);
+    assert_eq!(p.last_session_start("0"), None);
+    fs::remove_dir_all(p.logs()).unwrap();
+    assert_eq!(p.last_session_start("07"), None);
+}
+
+fn ymdhms(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> OffsetDateTime {
+    time::PrimitiveDateTime::new(
+        time::Date::from_calendar_date(y, time::Month::try_from(mo).unwrap(), d).unwrap(),
+        time::Time::from_hms(h, mi, s).unwrap(),
+    )
+    .assume_utc()
+}
+
+#[test]
+fn status_round_trip() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(DriverStatus::read(&p).unwrap(), None);
+    let s = DriverStatus {
+        run: "2026-11-23T10:00:00Z".into(),
+        mode: "background".into(),
+        area: Some("07".into()),
+        session: Some(2),
+        session_started: Some("2026-11-23T10:15:00Z".into()),
+        last_exit: None,
+    };
+    s.write(&p).unwrap();
+    assert_eq!(DriverStatus::read(&p).unwrap(), Some(s));
+    fs::write(p.status(), "{").unwrap();
+    assert!(DriverStatus::read(&p).is_err());
+}
+
+#[test]
+fn session_log_name() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    let when = ymdhms(2026, 11, 23, 10, 15, 0);
+    assert_eq!(
+        p.session_log("07", when),
+        p.logs().join("area-07-20261123T101500Z.jsonl")
+    );
+}
+
+#[test]
+fn ensure_creates_private_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for d in [&p.dir, &p.logs()] {
+        assert_eq!(fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}
