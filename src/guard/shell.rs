@@ -1,0 +1,404 @@
+//! The shell-text rules: what a Bash command a session wants to run is refused
+//! for. See docs/06-safety.md, "4. The guard"; the M39 guard
+//! (reference/m39/guard-protected-paths.sh) is the parity baseline.
+//!
+//! The guard pattern-matches text, so it can be fooled; it is not the last line
+//! (the session has no token that can merge, and the rulesets and the gate hold).
+//! Where reading the text is uncertain, the rules refuse rather than allow.
+
+use crate::config::{BuildConfig, HomeLookup};
+use crate::protected::Protected;
+use regex::Regex;
+use std::path::PathBuf;
+
+/// What may stand before a path named in shell text: start, `/`, whitespace, a
+/// quote, `=`, `:`, the end of a `$` expansion (`}`, `)`), or a shell
+/// separator, a redirection or a brace expansion.
+const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,])"#;
+/// What may follow a path named in shell text: end, `/`, whitespace, a quote, a
+/// shell separator, a redirection, or the end of a brace expansion.
+const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},])"#;
+/// `git`, then any global options (`-C dir`, `-c k=v`, `--no-pager`), then the subcommand.
+const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
+/// The build's session socket and its runtime folder.
+const RUN_DIR: &str = "/run/factoryctl";
+
+/// The shell-text rules for a set of builds. The protected list, the branches,
+/// the forbidden commands and the Claude config paths are compiled into regexes
+/// once, here; the rules only match.
+#[derive(Debug)]
+pub struct ShellRules {
+    /// One per distinct protected pattern: its text (for the reason) and its regex.
+    mentions: Vec<(String, Regex)>,
+    claude_config: Regex,
+    run_dir: Regex,
+    writes: Regex,
+    merge: Regex,
+    tag: Regex,
+    /// `git push`; group 1 is the rest of the text.
+    push: Regex,
+    push_tags: Regex,
+    push_force: Regex,
+    push_delete: Regex,
+    /// The reason and the regex for each base and integration branch.
+    branches: Vec<(String, Regex)>,
+    api_refs: Regex,
+    api_method: Regex,
+    api_field: Regex,
+    drive: Regex,
+    /// The command and its regex.
+    forbid: Vec<(String, Regex)>,
+}
+
+fn re(s: &str) -> Result<Regex, String> {
+    Regex::new(s).map_err(|e| format!("the guard's shell rule {s:?} does not compile: {e}"))
+}
+
+impl ShellRules {
+    /// The rules over every build in `builds`. An unparseable protected pattern, a
+    /// build user without a home, or no build at all is an error (the guard refuses).
+    pub fn for_builds(
+        builds: &[&BuildConfig],
+        homes: &dyn HomeLookup,
+    ) -> Result<ShellRules, String> {
+        if builds.is_empty() {
+            return Err("no build configuration to check the command against".to_string());
+        }
+        let mut protected = Vec::new();
+        let mut base_branches = Vec::new();
+        let mut integration_branches = Vec::new();
+        let mut forbid_commands = Vec::new();
+        let mut claude_config_paths = Vec::new();
+        let mut users = Vec::new();
+        for b in builds {
+            protected.push(Protected::for_build(b)?);
+            push_new(&mut base_branches, &b.base_branch);
+            push_new(&mut integration_branches, &b.integration_branch);
+            for c in &b.forbid_commands {
+                push_new(&mut forbid_commands, c);
+            }
+            let home = homes.home(&b.build_user).ok_or_else(|| {
+                format!(
+                    "build {}: the build user {} has no home, so its Claude Code configuration cannot be checked",
+                    b.name, b.build_user
+                )
+            })?;
+            for p in [home.join(".claude"), home.join(".claude.json")] {
+                if !claude_config_paths.contains(&p) {
+                    claude_config_paths.push(p);
+                }
+            }
+            push_new(&mut users, &b.build_user);
+        }
+        ShellRules::compile(
+            &protected,
+            &base_branches,
+            &integration_branches,
+            &forbid_commands,
+            &claude_config_paths,
+            &users,
+        )
+    }
+
+    /// `Err(reason)` refuses the command; the first rule that refuses gives the reason.
+    pub fn check(&self, command: &str) -> Result<(), String> {
+        let rules: [fn(&ShellRules, &str) -> Option<String>; 10] = [
+            redirect_targets,
+            writing_commands,
+            merging,
+            tags_and_releases,
+            force_pushes,
+            deleting_branches,
+            base_and_integration_branches,
+            refs_through_the_api,
+            driving_the_build,
+            forbidden_commands,
+        ];
+        match rules.iter().find_map(|rule| rule(self, command)) {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+}
+
+fn push_new(v: &mut Vec<String>, s: &str) {
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+impl ShellRules {
+    fn compile(
+        protected: &[Protected],
+        base_branches: &[String],
+        integration_branches: &[String],
+        forbid_commands: &[String],
+        claude_config_paths: &[PathBuf],
+        users: &[String],
+    ) -> Result<ShellRules, String> {
+        // Every protected-path regex comes from the patterns of `Protected`: one list.
+        let mut mentions: Vec<(String, Regex)> = Vec::new();
+        for p in protected.iter().flat_map(|p| p.patterns.iter()) {
+            if mentions.iter().any(|(t, _)| *t == p.text) {
+                continue;
+            }
+            let r = re(&format!("{BEFORE}{}{AFTER}", regex::escape(&p.body)))?;
+            mentions.push((p.text.clone(), r));
+        }
+
+        // The Claude config: as resolved, and as a session would spell its home.
+        let mut alts = Vec::new();
+        for p in claude_config_paths {
+            let s = p.to_str().ok_or_else(|| {
+                format!("the Claude Code configuration path {p:?} is not valid UTF-8")
+            })?;
+            alts.push(regex::escape(s));
+        }
+        let mut homes = vec![
+            r"~".to_string(),
+            r"\$HOME".to_string(),
+            r"\$\{HOME\}".to_string(),
+        ];
+        homes.extend(users.iter().map(|u| format!("~{}", regex::escape(u))));
+        alts.push(format!(r"(?:{})/\.claude(?:\.json)?", homes.join("|")));
+        let claude_config = re(&format!("(?:{}){AFTER}", alts.join("|")))?;
+
+        let mut branches = Vec::new();
+        for (list, says) in [
+            (base_branches, "changes only through the owner's merges"),
+            (integration_branches, "moves only through the gate's merges"),
+        ] {
+            for b in list {
+                let r = re(&format!(
+                    r#"(?:[\s:'"]|refs/heads/){}(?:$|[^\w./-])"#,
+                    regex::escape(b)
+                ))?;
+                branches.push((format!("{b} {says}"), r));
+            }
+        }
+
+        let mut forbid = Vec::new();
+        for c in forbid_commands {
+            let r = re(&format!(
+                r"(?:^|[\s/;&|(`]){}(?:$|[\s;&|)])",
+                regex::escape(c)
+            ))?;
+            forbid.push((c.clone(), r));
+        }
+
+        Ok(ShellRules {
+            mentions,
+            claude_config,
+            run_dir: re(&format!("{}{AFTER}", regex::escape(RUN_DIR)))?,
+            writes: re(&format!(
+                r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir)\b|\bsed\b.*\s(?:-[A-Za-z]*i|--in-place\b)|\bperl\b.*\s-[A-Za-z]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b"
+            ))?,
+            merge: re(r"\bgh\s+pr\s+merge\b|pulls/[^/\s]+/merge\b|repos/\S*/merges\b")?,
+            tag: re(&format!(r"{GIT}tag\b|\bgh\s+release\b"))?,
+            push: re(&format!(r"(?s){GIT}push\b(.*)"))?,
+            push_tags: re(r"--tags\b|--follow-tags\b|refs/tags/")?,
+            push_force: re(
+                r#"\s--force(?:-with-lease|-if-includes)?\b|\s-[A-Za-z0-9]*f|\s['"]?\+\S"#,
+            )?,
+            push_delete: re(
+                r#"\s--delete\b|\s-[A-Za-z0-9]*d|\s--mirror\b|\s--prune\b|\s['"]?:\S"#,
+            )?,
+            branches,
+            api_refs: re(r"(?s)\bgh\s+api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh\s+api\b")?,
+            api_method: re(r"(?i)(?:-X|--method)\s*=?\s*([A-Za-z]+)")?,
+            api_field: re(r"(?i)\s(?:-f|--field|--raw-field|--input)")?,
+            drive: re(
+                r#"(?:^|[\s/;&|(`'"])factoryctl(?:\s+-\S+)*\s+(?:run|stop|accept|grant|session)\b"#,
+            )?,
+            forbid,
+        })
+    }
+
+    /// The pattern text, or the Claude config, that `text` names.
+    fn protected_in(&self, text: &str) -> Option<String> {
+        if let Some((t, _)) = self.mentions.iter().find(|(_, r)| r.is_match(text)) {
+            return Some(t.clone());
+        }
+        if self.claude_config.is_match(text) {
+            return Some("the build user's Claude Code configuration".to_string());
+        }
+        None
+    }
+
+    /// The rest of the text after the first `git push`, with a leading space.
+    fn push_args(&self, cmd: &str) -> Option<String> {
+        self.push
+            .captures(cmd)
+            .and_then(|c| c.get(1))
+            .map(|m| format!(" {}", m.as_str()))
+    }
+}
+
+/// Rule 1: a redirection (`>`, `>>`, `>|`, `&>`, `&>>`, `N>`, `N>>`) whose target
+/// is a protected path, the Claude config or the runtime folder.
+fn redirect_targets(re: &ShellRules, cmd: &str) -> Option<String> {
+    targets(cmd).into_iter().find_map(|t| {
+        if re.protected_in(&t).is_some() || re.run_dir.is_match(&t) {
+            Some(format!("{t} is a protected path"))
+        } else {
+            None
+        }
+    })
+}
+
+/// The target words of every file redirection in `cmd`, quotes and escapes removed.
+/// `>&N`, `N>&M` and `>&-` duplicate or close a descriptor and have no file target.
+fn targets(cmd: &str) -> Vec<String> {
+    let c: Vec<char> = cmd.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '>' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        if c.get(j) == Some(&'>') {
+            j += 1;
+        }
+        if c.get(j) == Some(&'|') {
+            j += 1;
+        }
+        let dup = c.get(j) == Some(&'&');
+        if dup {
+            j += 1;
+        }
+        while matches!(c.get(j), Some(' ') | Some('\t')) {
+            j += 1;
+        }
+        let (word, end) = read_word(&c, j);
+        i = end.max(i + 1);
+        let descriptor = word == "-" || word.chars().all(|ch| ch.is_ascii_digit());
+        if word.is_empty() || (dup && descriptor) {
+            continue;
+        }
+        out.push(word);
+    }
+    out
+}
+
+/// One shell word from `start`: up to unquoted whitespace or a shell operator.
+/// Quotes and backslashes are removed; `$'…'` and `$"…"` count as quotes.
+fn read_word(c: &[char], start: usize) -> (String, usize) {
+    let mut w = String::new();
+    let mut i = start;
+    while let Some(&ch) = c.get(i) {
+        match ch {
+            ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')' => break,
+            '\\' => {
+                if let Some(&n) = c.get(i + 1) {
+                    w.push(n);
+                }
+                i += 2;
+            }
+            '$' if matches!(c.get(i + 1), Some('\'') | Some('"')) => i += 1,
+            '\'' | '"' => {
+                i += 1;
+                while let Some(&q) = c.get(i) {
+                    if q == ch {
+                        break;
+                    }
+                    if q == '\\' && ch == '"' {
+                        if let Some(&n) = c.get(i + 1) {
+                            w.push(n);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    w.push(q);
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => {
+                w.push(ch);
+                i += 1;
+            }
+        }
+    }
+    (w, i.min(c.len()))
+}
+
+/// Rule 2: the text names a protected path or the Claude config, and has a
+/// writing command. The text is also read with quotes and backslashes removed.
+fn writing_commands(re: &ShellRules, cmd: &str) -> Option<String> {
+    if !re.writes.is_match(cmd) {
+        return None;
+    }
+    let plain: String = cmd
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    re.protected_in(cmd)
+        .or_else(|| re.protected_in(&plain))
+        .map(|t| format!("{t} is a protected path"))
+}
+
+/// Rule 3: merging a pull request, or the merges API.
+fn merging(re: &ShellRules, cmd: &str) -> Option<String> {
+    re.merge
+        .is_match(cmd)
+        .then(|| "merging is the driver's job".to_string())
+}
+
+/// Rule 4: `git tag`, pushing tags, `gh release`.
+fn tags_and_releases(re: &ShellRules, cmd: &str) -> Option<String> {
+    let push_tags = re.push_args(cmd).is_some_and(|a| re.push_tags.is_match(&a));
+    (re.tag.is_match(cmd) || push_tags).then(|| "tags and releases are the owner's".to_string())
+}
+
+/// Rule 5: a forced push, by flag or by a `+` refspec.
+fn force_pushes(re: &ShellRules, cmd: &str) -> Option<String> {
+    re.push_args(cmd)
+        .is_some_and(|a| re.push_force.is_match(&a))
+        .then(|| "force-pushing rewrites shared history".to_string())
+}
+
+/// Rule 6: a push that deletes branches.
+fn deleting_branches(re: &ShellRules, cmd: &str) -> Option<String> {
+    re.push_args(cmd)
+        .is_some_and(|a| re.push_delete.is_match(&a))
+        .then(|| "deleting branches is refused".to_string())
+}
+
+/// Rule 7: a push naming a base or an integration branch.
+fn base_and_integration_branches(re: &ShellRules, cmd: &str) -> Option<String> {
+    let args = re.push_args(cmd)?;
+    re.branches
+        .iter()
+        .find(|(_, r)| r.is_match(&args))
+        .map(|(reason, _)| reason.clone())
+}
+
+/// Rule 8: `gh api … git/refs` with a method other than GET or with a field.
+fn refs_through_the_api(re: &ShellRules, cmd: &str) -> Option<String> {
+    if !re.api_refs.is_match(cmd) {
+        return None;
+    }
+    let writes = re
+        .api_method
+        .captures_iter(cmd)
+        .filter_map(|c| c.get(1))
+        .any(|m| !m.as_str().eq_ignore_ascii_case("GET"))
+        || re.api_field.is_match(cmd);
+    writes.then(|| "branches move through git push and the driver's merges".to_string())
+}
+
+/// Rule 9: the driver's commands, or the session socket's folder.
+fn driving_the_build(re: &ShellRules, cmd: &str) -> Option<String> {
+    (re.drive.is_match(cmd) || re.run_dir.is_match(cmd))
+        .then(|| "driving the build is the owner's".to_string())
+}
+
+/// Rule 10: a `[guard] forbid_commands` entry as a command word.
+fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
+    re.forbid
+        .iter()
+        .find(|(_, r)| r.is_match(cmd))
+        .map(|(c, _)| format!("{c} is out of scope for the build"))
+}

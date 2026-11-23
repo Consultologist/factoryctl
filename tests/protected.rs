@@ -1,4 +1,5 @@
 use factoryctl::config::{BuildConfig, ConfigError, HomeLookup, load_build};
+use factoryctl::guard::shell::ShellRules;
 use factoryctl::protected::{Pattern, Protected};
 use std::path::PathBuf;
 
@@ -25,28 +26,31 @@ fn m39() -> Result<BuildConfig, ConfigError> {
 
 const RUNBOOK: &str = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md";
 
+/// Task 3's table: a repository path and the pattern it falls under.
+const REPO_PATHS: &[(&str, Option<&str>)] = &[
+    (".github/workflows/ci.yml", Some(".github/")),
+    (".github", Some(".github/")),
+    ("src/.github/x", None),
+    (".claude/settings.json", Some("**/.claude/")),
+    ("a/b/.claude/x", Some("**/.claude/")),
+    ("CLAUDE.md", Some("**/CLAUDE.md")),
+    ("docs/CLAUDE.md", Some("**/CLAUDE.md")),
+    ("docs/CLAUDE.md.bak", None),
+    ("docs/MY-CLAUDE.md", None),
+    ("claude.md", None),
+    ("CLAUDE.local.md", Some("**/CLAUDE.local.md")),
+    ("x/AGENTS.md", Some("**/AGENTS.md")),
+    (".mcp.json", Some("**/.mcp.json")),
+    ("tools/.mcp.json", Some("**/.mcp.json")),
+    (RUNBOOK, Some(RUNBOOK)),
+    ("docs/customizable-workflow/other.md", None),
+    ("scripts/m39-build/run-areas.sh", None),
+];
+
 #[test]
 fn matches() {
     let p = Protected::for_build(&m39().unwrap()).expect("fixture patterns parse");
-    let cases: &[(&str, Option<&str>)] = &[
-        (".github/workflows/ci.yml", Some(".github/")),
-        (".github", Some(".github/")),
-        ("src/.github/x", None),
-        (".claude/settings.json", Some("**/.claude/")),
-        ("a/b/.claude/x", Some("**/.claude/")),
-        ("CLAUDE.md", Some("**/CLAUDE.md")),
-        ("docs/CLAUDE.md", Some("**/CLAUDE.md")),
-        ("docs/CLAUDE.md.bak", None),
-        ("docs/MY-CLAUDE.md", None),
-        ("claude.md", None),
-        ("CLAUDE.local.md", Some("**/CLAUDE.local.md")),
-        ("x/AGENTS.md", Some("**/AGENTS.md")),
-        (".mcp.json", Some("**/.mcp.json")),
-        ("tools/.mcp.json", Some("**/.mcp.json")),
-        (RUNBOOK, Some(RUNBOOK)),
-        ("docs/customizable-workflow/other.md", None),
-        ("scripts/m39-build/run-areas.sh", None),
-    ];
+    let cases = REPO_PATHS;
     for (path, want) in cases {
         let got = p.matches(path).map(|x| x.text.as_str());
         assert_eq!(got, *want, "{path}");
@@ -110,4 +114,42 @@ fn matches_normalises_or_refuses() {
         let got = p.matches(path).map(|x| x.text.as_str());
         assert_eq!(got, *want, "{path:?}");
     }
+}
+
+/// Paths the shell rules refuse though the repository matcher does not: a
+/// root-anchored pattern's body after a `/`. Shell text has no working
+/// directory, so from the checkout's parent the same shape
+/// (`Consultologist-Blazor/.github/ci.yml`) names a real protected path; the M39
+/// guard refused it too.
+const SHELL_OVER_REFUSALS: &[&str] = &["src/.github/x"];
+
+/// `body` occurs in `path` as whole components: after start or `/`, before end
+/// or `/` (`docs/CLAUDE.md.bak` does not name `CLAUDE.md`).
+fn names_body(path: &str, body: &str) -> bool {
+    path.match_indices(body).any(|(i, _)| {
+        let before = i == 0 || path[..i].ends_with('/');
+        let rest = &path[i + body.len()..];
+        before && (rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+#[test]
+fn shell_and_repo_matchers_agree() {
+    let cfg = m39().unwrap();
+    let p = Protected::for_build(&cfg).expect("fixture patterns parse");
+    let rules = ShellRules::for_builds(&[&cfg], &Homes).expect("the fixture's rules build");
+    let mut over = Vec::new();
+    for (path, _) in REPO_PATHS {
+        let cmd = format!("rm {path}");
+        let refused = rules.check(&cmd).is_err();
+        if p.matches(path).is_some() {
+            assert!(refused, "{cmd}: protected, so the shell must refuse");
+        } else if !p.patterns.iter().any(|x| names_body(path, &x.body)) {
+            assert!(!refused, "{cmd}: names no pattern, so the shell must allow");
+        } else {
+            assert!(refused, "{cmd}: a known over-refusal, still refused");
+            over.push(*path);
+        }
+    }
+    assert_eq!(over, SHELL_OVER_REFUSALS, "the over-refusals are listed");
 }
