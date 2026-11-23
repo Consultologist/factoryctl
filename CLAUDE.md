@@ -19,7 +19,7 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 |---|---|---|
 | 1 | the foundation: the config, the protected paths, the guard | built, merged (#5, follow-up #6) |
 | 2 | the GitHub client, the gate, the "built" check, the repository checks, the tamper check | built, merged (#7) |
-| 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | not written (split decided 2026-11-23) |
+| 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | **written and approved** (2026-11-23, `docs/superpowers/plans/2026-11-23-3a-driver-and-commands.md`); to be built **subagent-driven**, launched by the owner: not started |
 | 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | not written |
 | 4 | `init`, `doctor`, `setup` | not written |
 | 5 | the `.deb` and the apt repository | not written |
