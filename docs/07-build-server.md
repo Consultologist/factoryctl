@@ -162,6 +162,34 @@ The container was privileged, with its own cgroup namespace; the server's own sy
 may differ in detail, so `doctor`'s "session service" check makes a test request on the server
 itself.
 
+### Why the user is fixed per service
+
+**Decided (2026-11-23).** Each session service's user is a setting of the service: its unit's
+`User=`, written by `init` from the root-owned config's `build_user`. The driver's request never
+names a user: `session <build> <area>` sent to a build's socket always runs as that build's build
+user. A second user (a reviewer role in v2, [`TODO/v2/`](../TODO/v2/2026-11-23-v2-plan.md)) would get a
+socket and a service of its own, with its own `User=`; the driver chooses the role by which socket it
+opens, and each socket's group and mode decide who may open it.
+
+The other way was considered and not chosen: **the driver names the user in its request**
+(`session <build> <area> <user>`) to one service, which must then be able to become any of those
+users. In practice that service runs as root and switches to the requested user itself, after
+checking the request against an allow list.
+
+| | The user in the request (not chosen) | The user fixed per service (chosen) |
+|---|---|---|
+| **Who decides the user** | the driver, while running; the service checks it | the root-owned config, at `init`; nothing while running |
+| **What a faulty or compromised driver can do** | ask for any user on the allow list; a mistake in the list or its check gives it more | open only the sockets its group may open; each runs as one fixed user |
+| **Code running as root** | a long-running root process that reads the driver's requests and switches users itself | none of factoryctl's beyond the short `ExecStartPre=+` fingerprint step; systemd switches the user, as for any service |
+| **Adding a role (v2)** | a user added to the allow list | a socket and a service for that user, which `setup` prints and `doctor` checks |
+| **Units** | one socket and service | one pair per user (in v1, still one per build) |
+| **Checking it** | reading the code and its allow list | `systemctl cat` shows which user each socket runs as |
+
+Fixing the user keeps root code to the least, and makes "which user runs this" a fact anyone can
+read in the unit files rather than a decision made while running, in line with the rest of the
+design, where safety comes from a fixed setup rather than checks inside a program. The cost is one
+more socket and service per role, written once by `setup` and unchanged during a run.
+
 ## SSH
 
 | Who | From | Needs |
