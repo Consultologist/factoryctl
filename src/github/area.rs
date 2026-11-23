@@ -50,7 +50,8 @@ pub struct CheckRun {
 pub struct CheckRuns {
     /// Every run the pages listed.
     pub runs: Vec<CheckRun>,
-    /// The largest `total_count` of any page: more than `runs.len()` means some were not listed.
+    /// The largest `total_count` of any page: the gate requires exactly this many distinct run ids,
+    /// so a run created while the pages were read (a missing or repeated run) holds the merge.
     pub total: u64,
 }
 

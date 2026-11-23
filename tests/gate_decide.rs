@@ -193,6 +193,24 @@ fn rows() -> Vec<Row> {
             "PR #12 lists 2 of 3 check runs",
             |f| f.runs_total = 3,
         ),
+        // A run created while the pages are read can shift them: one run is listed twice and
+        // another not at all, though the count still matches. Distinct ids must match the total.
+        row(
+            "run_listed_twice_waits",
+            Want::Wait,
+            "PR #12 lists 2 distinct of 3 check runs",
+            |f| {
+                let dup = f.runs[0].clone();
+                f.runs.push(dup);
+                f.runs_total = 3;
+            },
+        ),
+        row(
+            "more_distinct_runs_than_total_waits",
+            Want::Wait,
+            "PR #12 lists 3 distinct of 2 check runs",
+            |f| f.runs.push(run(3, "lint", "completed", Some("success"))),
+        ),
         row(
             "no_runs_listed_of_some_waits",
             Want::Wait,
@@ -203,7 +221,8 @@ fn rows() -> Vec<Row> {
             f.runs[1] = run(2, "lint", "in_progress", None)
         }),
         row("queued_rerun_waits", Want::Wait, "test", |f| {
-            f.runs.push(run(3, "test", "queued", None))
+            f.runs.push(run(3, "test", "queued", None));
+            f.runs_total = 3;
         }),
         row("required_absent_waits", Want::Wait, "test", |f| {
             f.runs = vec![done(2, "lint", "success")];
@@ -255,7 +274,8 @@ fn rows() -> Vec<Row> {
                     done(1, "test", "failure"),
                     done(2, "test", "success"),
                     done(3, "lint", "success"),
-                ]
+                ];
+                f.runs_total = 3;
             },
         ),
         row(
@@ -267,27 +287,35 @@ fn rows() -> Vec<Row> {
                     done(3, "lint", "success"),
                     done(2, "test", "success"),
                     done(1, "test", "failure"),
-                ]
+                ];
+                f.runs_total = 3;
             },
         ),
         row(
             "other_two_runs_one_failed_not_yet",
             Want::NotYet,
             "lint=failure",
-            |f| f.runs.push(done(3, "lint", "failure")),
+            |f| {
+                f.runs.push(done(3, "lint", "failure"));
+                f.runs_total = 3;
+            },
         ),
         row(
             "older_run_pending_waits",
             Want::Wait,
             "test=in_progress",
-            |f| f.runs.push(run(0, "test", "in_progress", None)),
+            |f| {
+                f.runs.push(run(0, "test", "in_progress", None));
+                f.runs_total = 3;
+            },
         ),
         row("rerun_newer_failure", Want::NotYet, "test=failure", |f| {
             f.runs = vec![
                 done(1, "test", "success"),
                 done(2, "test", "failure"),
                 done(3, "lint", "success"),
-            ]
+            ];
+            f.runs_total = 3;
         }),
         row(
             "newer_ruling_not_yet",

@@ -4,7 +4,7 @@
 //! GitHub. The first rule that applies decides; only when every rule is positively met does it
 //! return [`GateStep::Merge`], carrying the head SHA the facts were read for.
 //!
-//! Every check run GitHub lists for the head counts, as in M39: all of them must be listed
+//! Every check run GitHub lists for the head counts, as in M39: all of them must be listed, each once,
 //! (`total_count`) and completed, every run of a required check must succeed, and every other
 //! run must conclude in `accepted_conclusions`. There is no "latest run per name": a failed run
 //! stays failed until GitHub stops listing it.
@@ -118,6 +118,20 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
     if listed < facts.runs_total {
         return GateStep::WaitForChecks(format!(
             "PR #{n} lists {listed} of {} check runs",
+            facts.runs_total
+        ));
+    }
+    // A run created while the pages are read can shift them, so one run is listed twice and
+    // another not at all while the count still matches: the distinct ids must match the total.
+    let distinct = facts
+        .runs
+        .iter()
+        .map(|r| r.id)
+        .collect::<std::collections::BTreeSet<u64>>()
+        .len() as u64;
+    if distinct != facts.runs_total {
+        return GateStep::WaitForChecks(format!(
+            "PR #{n} lists {distinct} distinct of {} check runs",
             facts.runs_total
         ));
     }
