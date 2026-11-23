@@ -226,6 +226,49 @@ and `session`, and the MCP write tools. Deny rules block in every mode, `bypassP
 (*confirmed*). They match command prefixes, not every way of writing a command, so they back up the
 guard; they do not replace it.
 
+#### What the guard refuses beyond the table
+
+**Proposed** (built in plan 1, each with a test row; for the owner's review):
+
+| Refused | How it is recognised |
+|---|---|
+| an edit tool on git's own files | a path with a `.git` component (`.git/config`, `.git/hooks/…`, a worktree's `.git` file), or a build user's `~/.gitconfig` or anything under `~/.config/git/`: git reads aliases, push settings and hooks there |
+| an edit tool on the session sockets | a path under `/run/factoryctl/` |
+| an edit tool's path that cannot be checked | an empty path; a `~` form other than `~/`; a path no reading can be made of, or a reading that cannot be checked (a link loop, a component that is not UTF-8, roots that nest, the worktrees folder itself) |
+| an MCP tool | unless its server is in the guard's `MCP_READ_SERVERS` (`github`) and its name starts `get_`, `list_` or `search_` |
+| a shell command writing git's own files | it names a `.git` component, `~/.gitconfig` (also written `$HOME/`, `${HOME}/`, `~<user>/` or as the resolved home) or `.config/git/`, **and** a writing command or a redirection; these count for the guard only, not in the gate's list |
+| git configuration that changes what a command does (rule 11) | `git config`, `-c` or `--config-env` with an alias, a push setting (`push.*`, `remote.<r>.push`, `remote.<r>.mirror`), where a push goes (`url.*`, `remote.<r>.url`, `remote.<r>.pushurl`), `include.path`, `includeIf` or `safe.bareRepository`; the variables `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`; `git --git-dir`; assigning `HOME` or `XDG_CONFIG_HOME`. Keys that only run programs (`core.pager`, hooks, filters) are not refused: a session can run programs anyway |
+| moving a protected ref with plumbing | `git update-ref` naming `refs/tags/`, the base branch or the integration branch (read over the whole command: it can take refs on `--stdin`) |
+| merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
+
+Every shell rule reads the command twice: as written, and with quotes and backslashes removed
+(`"az" login`, `CLA''UDE.md`). Either reading can refuse.
+
+**An edit tool's path is read in up to six ways,** and refused if any reading is protected or cannot
+be checked. The path as written and lexically cleaned (`..` applied without the file system) are each
+read parent-resolved (the last component as written, so a final link is seen as itself) and fully
+resolved, and matched against the resolved roots. The cleaned path is also read with no file system
+access at all, against the roots both as configured and resolved, so a refusal never depends only on
+the links as they are now. A path in a root that several builds share (two builds of one repository
+share the checkout and the worktrees folder) is checked against each build's protected list; a `~/`
+path is read under every build user's home.
+
+**Accepted limits.** The guard cannot see:
+- a hard link to a protected file (the same file under another name);
+- a link swapped between the check and the write;
+- the target of a protected directory that is a link out of its root, named directly
+  (`<worktree>/.claude -> /x`, then a write to `/x/settings.json`);
+- what shell text hides: globs (`rm CLAUDE.*`), a protected path named from a folder other than the
+  repository root, a path reached through `cd`, variables, aliases defined outside the command,
+  scripts, and GraphQL or API bodies read from a file (the list in `src/guard/shell.rs`);
+- a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
+  from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
+  branches and on tags; area branches are unprotected by design.
+
+The repository's protected paths and the build user's configuration (`~/.gitconfig`, `.git/config`
+and `.git/hooks/` included) are checked again before every session by the tamper check and the root
+fingerprint step (layer 6), so what the guard misses does not reach the next session.
+
 ### 5. The sessions read only trusted settings
 
 **Decided (A2):** the hook lives in Claude Code's **managed settings**,
