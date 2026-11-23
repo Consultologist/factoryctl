@@ -13,7 +13,7 @@ Everything still to decide, most important first, each with a proposal; and, bel
 | 6 | **When M39 moves over.** | **Decided:** finish M39 on bash; factoryctl starts with the next build ([09](09-m39-handover.md)). |
 | 7 | **Target architectures.** | `x86_64` Linux only, until an ARM server is used. |
 | 8 | **Versioning.** | Semantic versioning, `v0.y.z` until the config format settles. |
-| 9 | **`factoryctl status`.** | Add it: the owner checks the same things on GitHub every morning ([04](04-commands.md#factoryctl-status-build-proposed)). |
+| 9 | **`factoryctl status`.** | Add it: the owner checks the same things on GitHub every morning ([04](04-commands.md#factoryctl-status-build---json-proposed)). |
 | 10 | **A configurable list of forbidden CLIs in the guard** (M39 refused `az` only). | A `[guard] forbid_commands` list, required like every setting without a derived default ([05](05-configuration.md#guard)); M39's value `["az"]`. |
 | 11 | **Running several builds on one server at once.** Each build has its own logs, stop file, lock, session counts and worktrees, but sessions share the subscription's usage limits. | Allowed, with `list` showing which drivers run; the owner decides. |
 | 12 | **How the driver survives a reboot.** **Decided (B3):** a reboot must not end a build silently (it did in M39). | **Decided (2026-11-22):** `factoryctl run background` starts the driver as a systemd user service of the driver user, under lingering, and returns; `run foreground` keeps M39's behaviour. **Proposed:** the service is enabled for start-up while the run lasts, so systemd starts it again after a reboot and the driver resumes and notifies; the driver disables it when it ends, and it never restarts in a loop; a heartbeat notification when the driver has been silent longer than expected ([04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)). |
@@ -91,5 +91,5 @@ are not listed by `rules/branches`; a branch name with `/` works encoded and une
 | an organisation ruleset read through `repos/<repo>/rulesets?includes_parents=true` and `repos/<repo>/rulesets/<id>` | an organisation on GitHub Enterprise (organisation rulesets need it; not testable on the Free plan; a ruleset the code cannot read fails the check) |
 | that Claude Code reads `CLAUDE.md` and `CLAUDE.local.md` from the folders above its working folder | the laptop, current Claude Code version |
 | the tamper walk's time on a real checkout with `node_modules`, `bin/` and `obj/` | the server |
-| herdr: `pane report-agent` for a pane the driver opened running `factoryctl watch`, and the herdr socket's permissions (readable only by its own user) | the server, herdr's current version |
+| herdr, for its adapter: `pane report-agent` for a pane the adapter opened running `factoryctl watch`, and the herdr socket's permissions (readable only by its own user) | the server, herdr's current version, when the adapter is written |
 

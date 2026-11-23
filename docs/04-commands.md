@@ -22,7 +22,7 @@ as a sentence (below). **Proposed:** `status`, `version`, and the details below.
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
   config`, later `accept claude-version`; `grant sessions`. A name of several words inside one level
   takes a hyphen: `claude-version`.
-- Commands with one thing to do have no mode: `status`, `rulings`, `list`, `doctor`, `setup`, `version`.
+- Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`, `version`.
 
 | Command | Run as | Changes anything? |
 |---|---|---|
@@ -32,7 +32,8 @@ as a sentence (below). **Proposed:** `status`, `version`, and the details below.
 | `factoryctl log follow <build>` | driver user | no |
 | `factoryctl watch text <build> [<area>]` | driver user | no |
 | `factoryctl watch raw <build> [<area>]` | driver user | no |
-| `factoryctl status <build>` (proposed) | driver user; the GitHub part needs only `gh` | no |
+| `factoryctl status <build> [--json]` (proposed) | driver user; the GitHub part needs only `gh` | no |
+| `factoryctl events <build>` (proposed) | driver user | no |
 | `factoryctl rulings <build> [<area>]` (proposed) | driver user; needs only `gh` | no |
 | `factoryctl stop session <build>` | driver user | the stop file only |
 | `factoryctl stop area <build>` | driver user | the stop file only |
@@ -232,37 +233,62 @@ its `tail | jq` pipeline.
 - Starts with the last 20 entries of the current log.
 - Read-only: stopping it (Ctrl-C) never affects the build.
 
-### Sessions as herdr agents (proposed)
+## `factoryctl events <build>` (proposed)
 
-**Proposed (2026-11-23).** With `[herdr] agents = true` ([05](05-configuration.md#herdr)), each
-running area shows in herdr's Agents panel, with a state, beside the owner's interactive agents.
-herdr cannot find a session by itself: it recognises Claude Code by reading the bottom of a pane's
-screen, and a session is `claude -p`, with no screen, running under the session service, outside any
-herdr pane ([herdr: agents, integrations](https://herdr.dev/tui/docs/agents/), read 2026-11-23,
-v0.9.5). So the **driver** reports, never the session:
+**Proposed (2026-11-23).** What the driver does, as a stream other programs can read: one JSON
+object per line, for as long as the build runs (it starts with the events of the current run so
+far). Read-only, like `log` and `watch`; it is the driver's log in a fixed shape, and `log show|
+follow` stay the way to read it as text.
 
-- When a session starts, the driver opens a herdr pane named for the area, running `factoryctl watch
-  text <build> <area>`, and reports that pane's state with `herdr pane report-agent <pane>
-  --state …` (herdr's way for an agent to report itself, from inside one of its panes):
+- **Every event** has `format` (the event format's version, `1`; a field is added without a new
+  version, a field changed or removed needs one), `time`, `build` and `event`.
+- **The events:** `run_started`; `session_started` (area, session number); `session_ended` (area,
+  exit code); `gate_waiting` (area, why: checks, a ruling not yet read, …); `area_built` (area, pull
+  request); `stopped_for_owner` (area, why: `needs-decision`, a protected file, a tamper refusal,
+  …); `run_ended` (exit code). The list and the fields are **Proposed**; plan 3 fixes them.
+- **What it carries:** names, numbers and reasons the driver wrote. It never carries a token, and
+  text that came from GitHub (an issue title) is a string field, never something to run.
+- `factoryctl status <build> --json` gives the same snapshot as `status`, for a program that starts
+  in the middle of a run.
 
-  | The driver knows | The pane's state |
+## Integrations (proposed)
+
+**Proposed (2026-11-23).** factoryctl itself knows no terminal multiplexer, editor or dashboard, and
+runs no code of theirs. A tool that wants to show the build reads `events` and `status --json`
+through an **adapter** of its own: a plugin of that tool, a script, or anything that can run a
+command and read its output. A new tool needs a new adapter, never a change to factoryctl; a broken
+adapter stops itself, never the build. Adapters live outside factoryctl's core: in their own
+repository, or in an `integrations/` folder here, shipped apart from the `.deb`.
+
+Every adapter runs as the **driver user**, never the build user, and nothing a session can reach
+may be able to type into the driver's terminal ([06, layer 1](06-safety.md#1-two-users-the-driver-and-the-sessions)).
+
+**The first example: herdr.** herdr's Agents panel shows an agent's state beside its pane. herdr
+cannot find a session by itself: it recognises Claude Code by reading the bottom of a pane's screen,
+and a session is `claude -p`, with no screen, running under the session service, outside any herdr
+pane ([herdr: agents](https://herdr.dev/tui/docs/agents/), read 2026-11-23, v0.9.5). A herdr adapter
+does it instead, as a herdr plugin installed for the driver user
+([herdr: plugins](https://herdr.dev/tui/docs/plugins/)):
+
+- at startup it runs `factoryctl events <build>`;
+- on `session_started` it opens a pane named for the area running `factoryctl watch text <build>
+  <area>`, and reports that pane's state with `herdr pane report-agent <pane> --state …`, herdr's
+  way for an agent to report itself from one of its panes:
+
+  | Event | The pane's state |
   |---|---|
-  | the area's session is running | `working` |
-  | the gate is waiting (checks, a ruling not yet read) | `idle` |
-  | the build stopped for the owner (`needs-decision`, a protected file, a tamper refusal, exit 3) | `blocked` |
+  | `session_started` | `working` |
+  | `gate_waiting` | `idle` |
+  | `stopped_for_owner` | `blocked` |
+  | `area_built`, `run_ended` | the agent released, the pane closed |
 
-  When the area is built or the run ends, the driver releases the pane's agent and closes the pane.
-- herdr has no sub-agents: one agent per pane. A session's own subagents do not get rows; at most
-  their number goes in the pane's display text, with the area and session number.
-- With `herdr machine add <host>` on the laptop, the server's areas show in the laptop's Agents
-  panel too: herdr lists agents of connected machines.
-- Display only: the pane and its state change nothing in the build, and a herdr that is not running
-  or refuses a report is logged, never a reason to stop.
+- herdr has no sub-agents (one agent per pane): a session's own subagents get no rows;
+- with `herdr machine add <host>` on the laptop, the server's areas show in the laptop's Agents
+  panel too: herdr lists the agents of connected machines.
 
-The security rule this needs is in [06, layer 1](06-safety.md#1-two-users-the-driver-and-the-sessions):
-a session never reaches herdr. *To verify* on the server's herdr: that `pane report-agent` works for
-a pane the driver opened with a command (`watch`), and that herdr's socket is readable only by its
-own user ([10](10-open-questions.md)).
+*To verify* on the server's herdr, when the adapter is written: that `pane report-agent` works for
+a pane the adapter opened with a command, and that herdr's socket is readable only by its own user
+([10](10-open-questions.md)).
 
 ## `factoryctl accept config <build>`
 
@@ -291,7 +317,7 @@ Lists the configured builds (one per config file), with each one's repository an
 whether its driver is running (in the background or the foreground), its last exit code, and
 whether a stop is pending, and of which kind.
 
-## `factoryctl status <build>` (proposed)
+## `factoryctl status <build> [--json]` (proposed)
 
 One table of the build's areas read from GitHub: built (with its PR and merge), in progress (its
 branch's last commit, how far it is behind the integration branch, its PR and checks), blocked
