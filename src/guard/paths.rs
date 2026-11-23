@@ -21,6 +21,8 @@ pub enum Location {
     },
     /// Inside a build user's Claude Code configuration.
     ClaudeConfig,
+    /// A build user's git configuration (`~/.gitconfig`, `~/.config/git/`).
+    GitConfig,
     /// Anywhere else.
     Elsewhere(PathBuf),
     /// The path could not be checked (the reason); the guard refuses it.
@@ -181,6 +183,29 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     )
 }
 
+/// The configuration in a build user's home that `abs` falls in: Claude Code's
+/// (`~/.claude/`, `~/.claude.json`) or git's (`~/.config/git/`, `~/.gitconfig`).
+/// Each is matched as written, resolved, and under the resolved home.
+fn home_config(abs: &Path, home: &Path) -> Result<Option<Location>, String> {
+    let root = Path::new("/");
+    let rhome = resolve(home, root)?;
+    let kinds = [
+        (Location::ClaudeConfig, ".claude", ".claude.json"),
+        (Location::GitConfig, ".config/git", ".gitconfig"),
+    ];
+    for (loc, dir_name, file_name) in kinds {
+        let (dir, file) = (home.join(dir_name), home.join(file_name));
+        let (rdir, rfile) = (resolve(&dir, root)?, resolve(&file, root)?);
+        let (hdir, hfile) = (rhome.join(dir_name), rhome.join(file_name));
+        for (d, f) in [(dir, file), (rdir, rfile), (hdir, hfile)] {
+            if abs.starts_with(&d) || abs == f {
+                return Ok(Some(loc));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Which form of the roots `classify` compares against.
 #[derive(Clone, Copy)]
 enum Roots {
@@ -190,7 +215,7 @@ enum Roots {
     Written,
 }
 
-/// Classify an absolute path against the builds' Claude config (always matched
+/// Classify an absolute path against the builds' Claude and git config (always matched
 /// both as written and resolved) and their roots, in the form `roots`: one
 /// `Repo` reading for every root of every build that holds the path (two builds
 /// of one repository share a checkout and the worktrees folder, and each build's
@@ -204,24 +229,10 @@ fn classify(
     let root = Path::new("/");
     for b in builds {
         if let Some(home) = homes.home(&b.build_user) {
-            let dir = home.join(".claude");
-            let file = home.join(".claude.json");
-            let (rdir, rfile) = match (resolve(&dir, root), resolve(&file, root)) {
-                (Ok(d), Ok(f)) => (d, f),
-                (Err(e), _) | (_, Err(e)) => return vec![Location::Unchecked(e)],
-            };
-            let rhome = match resolve(&home, root) {
-                Ok(h) => h,
+            match home_config(abs, &home) {
+                Ok(Some(loc)) => return vec![loc],
+                Ok(None) => {}
                 Err(e) => return vec![Location::Unchecked(e)],
-            };
-            for (d, f) in [
-                (dir, file),
-                (rdir, rfile),
-                (rhome.join(".claude"), rhome.join(".claude.json")),
-            ] {
-                if abs.starts_with(&d) || abs == f {
-                    return vec![Location::ClaudeConfig];
-                }
             }
         }
     }

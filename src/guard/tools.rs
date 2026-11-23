@@ -138,6 +138,11 @@ fn check_readings(
                     "{tool}: {path} is in the build user's Claude Code configuration"
                 ));
             }
+            Location::GitConfig => {
+                return Err(format!(
+                    "{tool}: {path} is in the build user's git configuration"
+                ));
+            }
             Location::Unchecked(why) => return Err(format!("{tool}: {path}: {why}")),
             Location::Repo { build, root, rel } => {
                 if in_git_dir(Path::new(&rel)) {

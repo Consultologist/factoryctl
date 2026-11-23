@@ -628,3 +628,78 @@ fn roots_shared_or_nested_check_every_build() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn git_config_in_a_build_users_home() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let home = t.home();
+    // A second build whose build user is `driver`: its home counts too.
+    let mut other = t.build.clone();
+    other.name = "other".into();
+    other.build_user = "driver".into();
+    let driver = t.root.join("home/driver").display().to_string();
+    // A home folder reached through a symbolic link.
+    let real = t.root.join("dotfiles/git");
+    fs::create_dir_all(&real).unwrap();
+    fs::create_dir_all(t.root.join("home/builder/.config")).unwrap();
+    std::os::unix::fs::symlink(&real, t.root.join("home/builder/.config/git")).unwrap();
+    let write = |p: String| event("Write", json!({"file_path": p, "content": ""}), &wt);
+    let rows: Vec<(&str, Value, Expect)> = vec![
+        (
+            "~/.gitconfig",
+            write("~/.gitconfig".into()),
+            Expect::Refuse("git configuration"),
+        ),
+        (
+            "home .gitconfig",
+            write(format!("{home}/.gitconfig")),
+            Expect::Refuse("git configuration"),
+        ),
+        (
+            "home .config/git/config",
+            write(format!("{home}/.config/git/config")),
+            Expect::Refuse("git configuration"),
+        ),
+        (
+            "~/.config/git/attributes",
+            write("~/.config/git/attributes".into()),
+            Expect::Refuse("git configuration"),
+        ),
+        (
+            "the target of a symlinked ~/.config/git",
+            write(format!("{}/config", real.display())),
+            Expect::Refuse("git configuration"),
+        ),
+        (
+            "another build user's .gitconfig",
+            write(format!("{driver}/.gitconfig")),
+            Expect::Refuse("git configuration"),
+        ),
+        (
+            "home notes",
+            write(format!("{home}/notes.md")),
+            Expect::Allow,
+        ),
+        (
+            "home .gitconfig.bak",
+            write(format!("{home}/.gitconfig.bak")),
+            Expect::Allow,
+        ),
+        (
+            "home .config/gitx",
+            write(format!("{home}/.config/gitx")),
+            Expect::Allow,
+        ),
+    ];
+    let builds = [t.build.clone(), other];
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(name, ev, want)| run(name, ev, &builds, &t.homes, want))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
+}
