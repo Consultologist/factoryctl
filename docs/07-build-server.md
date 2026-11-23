@@ -285,6 +285,18 @@ expiry date**: an expired key stops every commit, and so the build.
   off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
   (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`
   rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init` writes it.
+- **Only read-only MCP servers (Proposed):** the managed `allowedMcpServers` names only servers in
+  the guard's `MCP_READ_SERVERS` (`github`). The guard allows a listed server's tools whose names
+  start `get_`, `list_` or `search_`, which is safe only for a server whose tools so named only
+  read. `doctor` checks it.
+- **Git ignores bare repositories it is not pointed at (Proposed):** `safe.bareRepository=explicit`
+  in the root-owned system git config, `/etc/gitconfig`. A session could shape a folder inside a
+  worktree as a bare repository (`HEAD`, `config`, `objects/`, `refs/`), so that git run inside it
+  reads that folder's config; the guard cannot recognise every such shape. With the setting, git
+  uses a bare repository only when named with `--git-dir` or `GIT_DIR`, which the guard refuses,
+  as it refuses setting `safe.bareRepository` (**tested** on git 2.47.3, 2026-11-23: refused from
+  the system config, honoured with `GIT_DIR`, ignored in the repository's own config). `doctor`
+  checks it.
 - **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
   too. A Claude Code update mid-build can change the hook's event format, so updating is a step
