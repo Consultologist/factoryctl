@@ -1,0 +1,500 @@
+//! The gate run through `FakeGh` and a fake clock: gathering, waiting for checks, merging exactly
+//! the checked head, and never merging on doubt.
+
+mod common;
+
+use std::cell::{Cell, RefCell};
+use std::time::Duration;
+
+use factoryctl::config::{BuildConfig, MergeMethod};
+use factoryctl::gate::run::{Clock, GateOutcome, run_gate};
+use factoryctl::github::fake::FakeGh;
+use factoryctl::github::{GhError, Method, parse_time};
+use factoryctl::protected::Protected;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+const R: &str = "repos/Consultologist/Consultologist-Blazor";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const HEAD2: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const AREA: &str = "03";
+const ISSUE: u64 = 5;
+
+/// A clock whose `sleep` advances `now` and is logged.
+struct FakeClock {
+    now: Cell<OffsetDateTime>,
+    sleeps: RefCell<Vec<Duration>>,
+}
+
+impl FakeClock {
+    fn new() -> FakeClock {
+        FakeClock {
+            now: Cell::new(parse_time("2026-11-20T12:00:00Z").unwrap()),
+            sleeps: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.borrow().clone()
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> OffsetDateTime {
+        self.now.get()
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.sleeps.borrow_mut().push(d);
+        let step = time::Duration::try_from(d).unwrap();
+        self.now.set(self.now.get() + step);
+    }
+}
+
+fn started() -> OffsetDateTime {
+    parse_time("2026-11-20T10:00:00Z").unwrap()
+}
+
+fn m39() -> (tempfile::TempDir, BuildConfig, Protected) {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let protected = Protected::for_build(&cfg).unwrap();
+    (tmp, cfg, protected)
+}
+
+fn pulls_path(cfg: &BuildConfig) -> String {
+    format!(
+        "{R}/pulls?state=open&base={}&head=Consultologist%3Am39-area-03&per_page=100&page=1",
+        cfg.integration_branch
+    )
+}
+
+const DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12";
+const FILES: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/files?per_page=100&page=1";
+const MERGE: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/merge";
+const COMMENTS: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=2026-11-20T10%3A00%3A00Z&per_page=100&page=1";
+
+fn runs_path(sha: &str) -> String {
+    format!("{R}/commits/{sha}/check-runs?per_page=100&page=1")
+}
+
+fn detail(cfg: &BuildConfig, sha: &str) -> Value {
+    json!({
+        "number": 12,
+        "draft": false,
+        "head": {"sha": sha, "ref": "m39-area-03"},
+        "base": {"ref": cfg.integration_branch},
+        "labels": [{"name": "m39-area"}],
+        "changed_files": 2
+    })
+}
+
+fn runs(status: &str, conclusion: Option<&str>) -> Value {
+    json!({"total_count": 1, "check_runs": [
+        {"id": 1, "name": "test", "status": status, "conclusion": conclusion}
+    ]})
+}
+
+fn green() -> Value {
+    runs("completed", Some("success"))
+}
+
+fn pending() -> Value {
+    runs("in_progress", None)
+}
+
+fn merged() -> Value {
+    json!({"sha": "merge-commit", "merged": true, "message": "Pull Request successfully merged"})
+}
+
+type Answer = Result<Value, GhError>;
+
+/// What FakeGh answers, path by path; answers for one path are served in order, the last repeats.
+struct Script {
+    prs: Answer,
+    details: Vec<Answer>,
+    files: Answer,
+    runs: Vec<(String, Answer)>,
+    comments: Answer,
+    merge: Vec<Answer>,
+}
+
+impl Script {
+    /// A PR that passes every rule, checks green, merge succeeds.
+    fn good(cfg: &BuildConfig) -> Script {
+        Script {
+            prs: Ok(json!([{"number": 12}])),
+            details: vec![Ok(detail(cfg, HEAD))],
+            files: Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
+            runs: vec![(runs_path(HEAD), Ok(green()))],
+            comments: Ok(json!([])),
+            merge: vec![Ok(merged())],
+        }
+    }
+
+    fn fake(self, cfg: &BuildConfig) -> FakeGh {
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &pulls_path(cfg), self.prs);
+        for d in self.details {
+            gh.on(Method::Get, DETAIL, d);
+        }
+        gh.on(Method::Get, FILES, self.files);
+        for (path, r) in self.runs {
+            gh.on(Method::Get, &path, r);
+        }
+        gh.on(Method::Get, COMMENTS, self.comments);
+        for m in self.merge {
+            gh.on(Method::Put, MERGE, m);
+        }
+        gh
+    }
+}
+
+fn good(cfg: &BuildConfig) -> FakeGh {
+    Script::good(cfg).fake(cfg)
+}
+
+fn puts(gh: &FakeGh) -> Vec<Vec<(String, String)>> {
+    gh.calls()
+        .into_iter()
+        .filter(|(m, p, _)| *m == Method::Put && p == MERGE)
+        .map(|(_, _, f)| f)
+        .collect()
+}
+
+fn fields(method: &str, sha: &str) -> Vec<(String, String)> {
+    vec![
+        ("merge_method".to_string(), method.to_string()),
+        ("sha".to_string(), sha.to_string()),
+    ]
+}
+
+fn run(gh: &FakeGh, clock: &FakeClock, cfg: &BuildConfig, protected: &Protected) -> GateOutcome {
+    run_gate(gh, clock, cfg, protected, AREA, ISSUE, started())
+}
+
+fn not_yet(got: &GateOutcome, want: &str) {
+    match got {
+        GateOutcome::NotYet(s) if s.contains(want) => {}
+        other => panic!("want NotYet containing {want:?}, got {other:?}"),
+    }
+}
+
+fn http(status: u16, message: &str) -> Answer {
+    Err(GhError {
+        status: Some(status),
+        message: message.to_string(),
+    })
+}
+
+#[test]
+fn merges_with_sha() {
+    let (_t, cfg, protected) = m39();
+    let gh = good(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::Merged {
+            pr: 12,
+            sha: HEAD.to_string()
+        }
+    );
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+    assert!(clock.sleeps().is_empty());
+}
+
+#[test]
+fn uses_merge_method() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.merge_method = MergeMethod::Squash;
+    let gh = good(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Merged { .. }), "{got:?}");
+    assert_eq!(puts(&gh), [fields("squash", HEAD)]);
+}
+
+#[test]
+fn waits_then_merges() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.runs = vec![
+        (runs_path(HEAD), Ok(pending())),
+        (runs_path(HEAD), Ok(green())),
+    ];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::Merged {
+            pr: 12,
+            sha: HEAD.to_string()
+        }
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+#[test]
+fn wait_times_out() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 3;
+    let mut script = Script::good(&cfg);
+    script.runs = vec![(runs_path(HEAD), Ok(pending()))];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("checks on PR #12 did not finish in 3m".to_string())
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60); 3]);
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn head_moved_restarts() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(detail(&cfg, HEAD2))];
+    script.runs = vec![
+        (runs_path(HEAD), Ok(pending())),
+        (runs_path(HEAD2), Ok(green())),
+    ];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::Merged {
+            pr: 12,
+            sha: HEAD2.to_string()
+        }
+    );
+    let read_new = gh
+        .calls()
+        .iter()
+        .any(|(m, p, _)| *m == Method::Get && *p == runs_path(HEAD2));
+    assert!(read_new, "check runs were not read for the new head");
+    assert_eq!(puts(&gh), [fields("merge", HEAD2)]);
+    assert_eq!(clock.sleeps().len(), 1);
+}
+
+#[test]
+fn api_error_never_merges() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.files = http(502, "Bad Gateway");
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet(
+            "reading the files of PR #12: GitHub: Bad Gateway (HTTP 502)".to_string()
+        )
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+/// Every read the gate makes, failing in turn: never a merge, and the reason names the read.
+#[test]
+fn every_read_error_never_merges() {
+    let (_t, cfg, protected) = m39();
+    type Edit = fn(&mut Script);
+    let rows: [(&str, Edit, &str); 5] = [
+        (
+            "pr lookup",
+            |s| s.prs = http(403, "rate limit"),
+            "finding the PR of area 03",
+        ),
+        (
+            "detail",
+            |s| s.details = vec![http(403, "rate limit")],
+            "reading PR #12",
+        ),
+        (
+            "files",
+            |s| s.files = http(403, "rate limit"),
+            "reading the files of PR #12",
+        ),
+        (
+            "runs",
+            |s| s.runs = vec![(runs_path(HEAD), http(403, "rate limit"))],
+            "reading the check runs of PR #12 at 0123456789abcdef0123456789abcdef01234567",
+        ),
+        (
+            "comments",
+            |s| s.comments = http(403, "rate limit"),
+            "reading the comments on issue #5",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, edit, reason) in rows {
+        let mut script = Script::good(&cfg);
+        edit(&mut script);
+        let gh = script.fake(&cfg);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let want = format!("{reason}: GitHub: rate limit (HTTP 403)");
+        if got != GateOutcome::NotYet(want.clone()) || !puts(&gh).is_empty() {
+            failures.push(format!(
+                "{name}: want NotYet({want:?}), no PUT; got {got:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn unreadable_answer_never_merges() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.runs = vec![(runs_path(HEAD), Ok(json!({"message": "odd"})))];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    not_yet(&got, "reading the check runs of PR #12");
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn head_moved_is_not_yet() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.merge = vec![
+        http(
+            409,
+            "Head branch was modified. Review and try the merge again.",
+        ),
+        Ok(merged()),
+    ];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet(
+            "merging PR #12 failed: GitHub: Head branch was modified. Review and try the merge again. (HTTP 409)"
+                .to_string()
+        )
+    );
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+#[test]
+fn merge_answer_not_merged() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.merge = vec![
+        Ok(json!({"merged": false, "message": "not merged"})),
+        Ok(merged()),
+    ];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    not_yet(&got, "merging PR #12 failed");
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+#[test]
+fn changed_before_merge_not_yet() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(detail(&cfg, HEAD2))];
+    script.runs.push((runs_path(HEAD2), Ok(green())));
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("PR #12 changed while the gate was checking it".to_string())
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn retargeted_before_merge_not_yet() {
+    let (_t, cfg, protected) = m39();
+    let mut moved = detail(&cfg, HEAD);
+    moved["base"]["ref"] = json!("main");
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(moved)];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("PR #12 changed while the gate was checking it".to_string())
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn reread_before_merge_fails_not_yet() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(detail(&cfg, HEAD)), http(502, "Bad Gateway")];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("reading PR #12: GitHub: Bad Gateway (HTTP 502)".to_string())
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn needs_owner_passes_through() {
+    let (_t, cfg, protected) = m39();
+    let mut labelled = detail(&cfg, HEAD);
+    labelled["labels"] = json!([{"name": "m39-area"}, {"name": "needs-decision"}]);
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(labelled)];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NeedsOwner("PR #12 is labelled needs-decision".to_string())
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+/// The expected base and head come from the config, never from the PR read: a PR into `main`
+/// is refused even though its own detail says `main`.
+#[test]
+fn expected_branches_from_config() {
+    let (_t, cfg, protected) = m39();
+    let mut into_main = detail(&cfg, HEAD);
+    into_main["base"]["ref"] = json!("main");
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(into_main)];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(
+        matches!(&got, GateOutcome::NeedsOwner(s) if s.contains("into main")),
+        "{got:?}"
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn no_pr_is_not_yet() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.prs = Ok(json!([]));
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(got, GateOutcome::NotYet("no open PR".to_string()));
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn detail_of_another_pr_never_merges() {
+    let (_t, cfg, protected) = m39();
+    let mut other = detail(&cfg, HEAD);
+    other["number"] = json!(13);
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(other)];
+    let gh = script.fake(&cfg);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("reading PR #12: GitHub answered PR #13".to_string())
+    );
+    assert!(gh.calls().iter().all(|(m, _, _)| *m == Method::Get));
+}

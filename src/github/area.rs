@@ -100,7 +100,8 @@ fn repo(cfg: &BuildConfig) -> String {
     format!("repos/{}", cfg.repository)
 }
 
-fn area_branch(cfg: &BuildConfig, area: &str) -> String {
+/// The area's branch: `[areas] branch` with `{area}` filled.
+pub fn area_branch(cfg: &BuildConfig, area: &str) -> String {
     cfg.areas.branch.replace("{area}", area)
 }
 

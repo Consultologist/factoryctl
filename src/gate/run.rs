@@ -1,0 +1,174 @@
+//! Running the gate: gather the facts from GitHub, wait for the checks, apply [`decide`], and
+//! merge exactly the head that was checked.
+//!
+//! This is the only code in factoryctl that merges. It never merges on doubt: any GitHub error,
+//! any unreadable answer, a PR that changed between the check and the merge, or a merge answer
+//! without `"merged": true` is `NotYet`. A merge is attempted at most once per run.
+
+use std::time::Duration;
+
+use time::OffsetDateTime;
+
+use super::{GateFacts, GateStep, decide};
+use crate::config::{BuildConfig, MergeMethod};
+use crate::github::area::{
+    PrDetail, area_branch, area_pr, check_runs, owner_comment_since, pr_detail, pr_files,
+};
+use crate::github::{Gh, Method};
+use crate::protected::Protected;
+
+/// The time between two reads of the check runs (M39's).
+const POLL: Duration = Duration::from_secs(60);
+
+/// The time, and waiting. Tests use a clock whose `sleep` advances `now`.
+pub trait Clock {
+    fn now(&self) -> OffsetDateTime;
+    fn sleep(&self, d: Duration);
+}
+
+/// The real clock.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc()
+    }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// What the gate did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// PR `pr` was merged at head `sha`.
+    Merged { pr: u64, sha: String },
+    /// Not merged now: another session.
+    NotYet(String),
+    /// Stop: the owner is needed.
+    NeedsOwner(String),
+}
+
+fn method_name(m: MergeMethod) -> &'static str {
+    match m {
+        MergeMethod::Merge => "merge",
+        MergeMethod::Squash => "squash",
+        MergeMethod::Rebase => "rebase",
+    }
+}
+
+/// Runs the gate for `area`, whose issue is `issue`, after a session that started at
+/// `session_started`.
+pub fn run_gate(
+    gh: &dyn Gh,
+    clock: &dyn Clock,
+    cfg: &BuildConfig,
+    protected: &Protected,
+    area: &str,
+    issue: u64,
+    session_started: OffsetDateTime,
+) -> GateOutcome {
+    let limit = time::Duration::minutes(i64::from(cfg.gate.check_minutes));
+    let t0 = clock.now();
+    loop {
+        // The facts are gathered fresh each time, so a moved head is read at its new SHA.
+        let facts = match gather(gh, cfg, area, issue, session_started) {
+            Ok(f) => f,
+            Err(reason) => return GateOutcome::NotYet(reason),
+        };
+        match decide(&facts, &cfg.gate, &cfg.labels, protected) {
+            GateStep::Merge { pr, sha } => return merge(gh, cfg, &facts, pr, &sha),
+            GateStep::NotYet(s) => return GateOutcome::NotYet(s),
+            GateStep::NeedsOwner(s) => return GateOutcome::NeedsOwner(s),
+            GateStep::WaitForChecks(_) => {
+                if clock.now() - t0 >= limit {
+                    let n = facts.pr.as_ref().map_or(0, |p| p.number);
+                    return GateOutcome::NotYet(format!(
+                        "checks on PR #{n} did not finish in {}m",
+                        cfg.gate.check_minutes
+                    ));
+                }
+                clock.sleep(POLL);
+            }
+        }
+    }
+}
+
+/// Reads every fact `decide` needs. The expected base and head come from the config, never from
+/// the PR. An error names what was being read.
+fn gather(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    area: &str,
+    issue: u64,
+    session_started: OffsetDateTime,
+) -> Result<GateFacts, String> {
+    let mut facts = GateFacts {
+        pr: None,
+        files: Vec::new(),
+        runs: Vec::new(),
+        newer_owner_comment: false,
+        expected_base: cfg.integration_branch.clone(),
+        expected_head: area_branch(cfg, area),
+    };
+    let Some(found) =
+        area_pr(gh, cfg, area).map_err(|e| format!("finding the PR of area {area}: {e}"))?
+    else {
+        return Ok(facts);
+    };
+    let n = found.number;
+    let pr = pr_detail(gh, cfg, n).map_err(|e| format!("reading PR #{n}: {e}"))?;
+    if pr.number != n {
+        return Err(format!(
+            "reading PR #{n}: GitHub answered PR #{}",
+            pr.number
+        ));
+    }
+    facts.files = pr_files(gh, cfg, n).map_err(|e| format!("reading the files of PR #{n}: {e}"))?;
+    facts.runs = check_runs(gh, cfg, &pr.head_sha)
+        .map_err(|e| format!("reading the check runs of PR #{n} at {}: {e}", pr.head_sha))?;
+    facts.newer_owner_comment = owner_comment_since(gh, cfg, issue, session_started)
+        .map_err(|e| format!("reading the comments on issue #{issue}: {e}"))?;
+    facts.pr = Some(pr);
+    Ok(facts)
+}
+
+/// Merges PR `n` at `sha`, once. The PR is read again first: if its head or branches moved since
+/// the facts were read, or the read fails, nothing is merged.
+fn merge(gh: &dyn Gh, cfg: &BuildConfig, facts: &GateFacts, n: u64, sha: &str) -> GateOutcome {
+    let Some(approved) = &facts.pr else {
+        return GateOutcome::NotYet(format!("PR #{n} was not read"));
+    };
+    let now = match pr_detail(gh, cfg, n) {
+        Ok(d) => d,
+        Err(e) => return GateOutcome::NotYet(format!("reading PR #{n}: {e}")),
+    };
+    if !unchanged(approved, &now, sha) {
+        return GateOutcome::NotYet(format!("PR #{n} changed while the gate was checking it"));
+    }
+    let path = format!("repos/{}/pulls/{n}/merge", cfg.repository);
+    let fields = [
+        ("merge_method", method_name(cfg.gate.merge_method)),
+        ("sha", sha),
+    ];
+    match gh.call(Method::Put, &path, &fields) {
+        Ok(answer) if answer.get("merged").and_then(|m| m.as_bool()) == Some(true) => {
+            GateOutcome::Merged {
+                pr: n,
+                sha: sha.to_string(),
+            }
+        }
+        Ok(_) => GateOutcome::NotYet(format!(
+            "merging PR #{n} failed: GitHub's answer did not say \"merged\": true"
+        )),
+        Err(e) => GateOutcome::NotYet(format!("merging PR #{n} failed: {e}")),
+    }
+}
+
+fn unchanged(approved: &PrDetail, now: &PrDetail, sha: &str) -> bool {
+    approved.head_sha == sha
+        && now.head_sha == sha
+        && now.base == approved.base
+        && now.head_ref == approved.head_ref
+}
