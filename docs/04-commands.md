@@ -508,7 +508,9 @@ doctor` check that confirms it.
 factoryctl 0.1.0 (<commit>, built <date>; tested with Claude Code <version>)
 ```
 
-`factoryctl --version` and `-V` print the same line. With `--json`, the same fields as an object.
+`factoryctl --version` and `-V` print the same line. With `--json`, the same fields as an object, plus
+the config `format` and the event stream `format` this version reads and writes
+([08](08-distribution.md#what-counts-as-breaking)).
 Anyone can run it; it reads nothing but the binary itself.
 
 ## `factoryctl info [<build>] [--json]`

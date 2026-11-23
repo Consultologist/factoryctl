@@ -40,9 +40,9 @@ downloading and using are one pipeline. **Proposed:** the details below.
 
 ## Releases
 
-- **Versioning:** semantic versioning (`v0.1.0`, …). Proposed over the date-based tags the app
-  uses, because servers compare versions through apt, and a breaking change to the config should be
-  visible in the major number.
+- **Versioning: semantic versioning** (`v0.1.0`, …), **Decided (2026-11-23)**, over the date-based
+  tags the app uses: servers compare versions through apt, and a breaking change should be visible
+  in the number before anyone upgrades ([below](#what-counts-as-breaking)).
 - **Tags are the owner's**, one per release, on `main`. GitHub immutable releases mean a tag can
   never be reused: a fix is a new version.
 - **Targets:** `x86_64-unknown-linux-gnu` (the M39 server). `aarch64` if an ARM server is ever used
@@ -97,6 +97,29 @@ After that, a new release arrives with `apt upgrade`, run by the admin user.
 program with crates to vendor. A signed apt repository of our own gives the same `apt install`.
 
 ## Upgrading during a build
+
+### What counts as breaking
+
+**Decided (2026-11-23).** factoryctl's public interface is what an admin, a script or an adapter
+relies on. A release that breaks it raises the major number; one that adds to it raises the minor
+number; a fix raises the patch number.
+
+| What | Breaking (major) | Not breaking (minor or patch) |
+|---|---|---|
+| **The config** ([05](05-configuration.md)) | a key removed, renamed or changed in meaning; a new required key; a new `format` number. Every setting is required, so in practice a config change is major | none in practice |
+| **Commands and options** ([04](04-commands.md)) | a command, mode or option removed or renamed, or its meaning changed | a new command, mode or option |
+| **Exit codes** | a code's meaning changed | a new code for a new situation |
+| **`events` and `--json` output** | a field removed or changed in meaning: the stream's `format` goes up, and so does the major number | a new field or event (`format` stays) |
+| **The guard and the gate** | a rule that starts **allowing** what it refused | a rule that refuses more: safer, but it can stop a build, so the release notes say so and it is installed between builds |
+| **The managed settings and unit templates** | a change the admin must apply again (`init`) | none |
+
+- **Before 1.0, the minor number does the major number's job:** `0.2.0` for a breaking change,
+  `0.1.1` for a fix. Semantic versioning allows anything in a `0.x` minor release; factoryctl uses
+  the stricter reading. **1.0** is the release the first build after M39 has run on.
+- **Three version numbers, each moving on its own:** the tool's (semantic), the config's `format`
+  and the event stream's `format`. A new config `format` always comes with a major release; most
+  releases change neither format. `factoryctl version --json` and `factoryctl info` show all three
+  ([04](04-commands.md#factoryctl-version---json)).
 
 An upgrade replaces `/usr/bin/factoryctl` while a driver may be running. The running driver keeps the
 old binary in memory and is unaffected; the **guard** is started fresh for every tool call, so it
