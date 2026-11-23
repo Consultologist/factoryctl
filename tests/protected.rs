@@ -45,6 +45,12 @@ const REPO_PATHS: &[(&str, Option<&str>)] = &[
     (RUNBOOK, Some(RUNBOOK)),
     ("docs/customizable-workflow/other.md", None),
     ("scripts/m39-build/run-areas.sh", None),
+    // Boundaries: a directory pattern is a whole component; a file pattern is
+    // not a directory.
+    (".github-foo/x", None),
+    (".githubx", None),
+    (".claude/", Some("**/.claude/")),
+    ("CLAUDE.md/x", None),
 ];
 
 #[test]
@@ -120,8 +126,9 @@ fn matches_normalises_or_refuses() {
 /// root-anchored pattern's body after a `/`. Shell text has no working
 /// directory, so from the checkout's parent the same shape
 /// (`Consultologist-Blazor/.github/ci.yml`) names a real protected path; the M39
-/// guard refused it too.
-const SHELL_OVER_REFUSALS: &[&str] = &["src/.github/x"];
+/// guard refused it too. A file pattern's body followed by `/` (`CLAUDE.md/x`)
+/// is refused as well: the shell text cannot tell a file from a directory.
+const SHELL_OVER_REFUSALS: &[&str] = &["src/.github/x", "CLAUDE.md/x"];
 
 /// `body` occurs in `path` as whole components: after start or `/`, before end
 /// or `/` (`docs/CLAUDE.md.bak` does not name `CLAUDE.md`).
