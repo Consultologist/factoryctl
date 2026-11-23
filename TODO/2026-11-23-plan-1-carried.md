@@ -37,7 +37,9 @@ Found by the review and the security reviews of plan 1. Each fix has rows in the
       `$HOME/./.claude.json`). The shell rules now match `.claude`, `.claude.json` and `.gitconfig`
       by their last path components, anywhere.
 - [x] **A Bash command was checked only against the build whose folder it ran in.** It is now
-      checked against every loaded build, as the edit tools are.
+      checked against every build's branches, `**/` patterns and configuration paths. Rooted
+      patterns and `forbid_commands` still come only from the builds of its folder. An edit is
+      checked against its own build's full list and every build's `**/` patterns.
 - [x] **CI never started:** every run ended in `startup_failure`, because the organisation's
       Actions policy allows only GitHub-owned, verified and `Azure/*` actions, and blocked
       `dtolnay/rust-toolchain`. CI now installs the toolchain with the runner's own `rustup`
