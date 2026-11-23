@@ -29,6 +29,7 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     area_placeholders(raw, area_branch)?;
     integration_differs(raw, integration_branch)?;
     required_checks_not_empty(raw)?;
+    check_minutes_above_zero(raw)?;
     users(raw)?;
     claude_args(raw)?;
     notify(raw)?;
@@ -85,6 +86,16 @@ fn required_checks_not_empty(raw: &Raw) -> Result<(), String> {
     if raw.gate.required_checks.is_empty() {
         return Err(
             "gate.required_checks must not be empty: a gate requiring no check would merge on an empty list"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn check_minutes_above_zero(raw: &Raw) -> Result<(), String> {
+    if raw.gate.check_minutes == 0 {
+        return Err(
+            "gate.check_minutes must be above zero: the gate would give up before the checks ran"
                 .to_string(),
         );
     }

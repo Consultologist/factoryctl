@@ -397,7 +397,11 @@ fn merge_answer_not_merged() {
 fn changed_before_merge_not_yet() {
     let (_t, cfg, protected) = m39();
     let mut script = Script::good(&cfg);
-    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(detail(&cfg, HEAD2))];
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD2)),
+    ];
     script.runs.push((runs_path(HEAD2), Ok(green())));
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
@@ -414,7 +418,7 @@ fn retargeted_before_merge_not_yet() {
     let mut moved = detail(&cfg, HEAD);
     moved["base"]["ref"] = json!("main");
     let mut script = Script::good(&cfg);
-    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(moved)];
+    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(detail(&cfg, HEAD)), Ok(moved)];
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
@@ -428,7 +432,11 @@ fn retargeted_before_merge_not_yet() {
 fn reread_before_merge_fails_not_yet() {
     let (_t, cfg, protected) = m39();
     let mut script = Script::good(&cfg);
-    script.details = vec![Ok(detail(&cfg, HEAD)), http(502, "Bad Gateway")];
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        http(502, "Bad Gateway"),
+    ];
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
@@ -497,4 +505,135 @@ fn detail_of_another_pr_never_merges() {
         GateOutcome::NotYet("reading PR #12: GitHub answered PR #13".to_string())
     );
     assert!(gh.calls().iter().all(|(m, _, _)| *m == Method::Get));
+}
+
+/// Scripts a PR that passes on both reads of the gathering pass, then answers `before_merge` to
+/// the re-read just before the PUT.
+fn changed_before_merge(cfg: &BuildConfig, before_merge: Value) -> FakeGh {
+    let mut script = Script::good(cfg);
+    script.details = vec![
+        Ok(detail(cfg, HEAD)),
+        Ok(detail(cfg, HEAD)),
+        Ok(before_merge),
+    ];
+    script.fake(cfg)
+}
+
+#[test]
+fn head_ref_changed_before_merge_not_yet() {
+    let (_t, cfg, protected) = m39();
+    let mut moved = detail(&cfg, HEAD);
+    moved["head"]["ref"] = json!("m39-area-04");
+    let gh = changed_before_merge(&cfg, moved);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("PR #12 changed while the gate was checking it".to_string())
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn draft_before_merge_not_yet() {
+    let (_t, cfg, protected) = m39();
+    let mut draft = detail(&cfg, HEAD);
+    draft["draft"] = json!(true);
+    let gh = changed_before_merge(&cfg, draft);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("PR #12 is still a draft".to_string())
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+#[test]
+fn needs_decision_before_merge_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut labelled = detail(&cfg, HEAD);
+    labelled["labels"] = json!([{"name": "m39-area"}, {"name": "needs-decision"}]);
+    let gh = changed_before_merge(&cfg, labelled);
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NeedsOwner("PR #12 is labelled needs-decision".to_string())
+    );
+    assert!(puts(&gh).is_empty());
+}
+
+fn count(gh: &FakeGh, path: &str) -> usize {
+    gh.calls()
+        .iter()
+        .filter(|(m, p, _)| *m == Method::Get && p == path)
+        .count()
+}
+
+/// A push between the two detail reads of one pass: the facts of that pass are dropped and read
+/// again for the new head.
+#[test]
+fn head_moved_during_gather_regathers() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(detail(&cfg, HEAD2))];
+    script.runs.push((runs_path(HEAD2), Ok(green())));
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::Merged {
+            pr: 12,
+            sha: HEAD2.to_string()
+        }
+    );
+    assert_eq!(count(&gh, FILES), 2, "the files were not read again");
+    assert_eq!(count(&gh, &runs_path(HEAD2)), 1, "no runs for the new head");
+    assert_eq!(puts(&gh), [fields("merge", HEAD2)]);
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+}
+
+/// The head moves within every pass: the gate gives up after `check_minutes`, never merging.
+#[test]
+fn head_keeps_moving_times_out() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let mut script = Script::good(&cfg);
+    script.details = (0..20)
+        .map(|i| Ok(detail(&cfg, if i % 2 == 0 { HEAD } else { HEAD2 })))
+        .collect();
+    script.runs.push((runs_path(HEAD2), Ok(green())));
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    not_yet(&got, "PR #12");
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
+    assert!(puts(&gh).is_empty());
+}
+
+/// The wait is counted from the first read, not from the latest head move.
+#[test]
+fn wait_survives_head_move() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let mut script = Script::good(&cfg);
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD2)),
+    ];
+    script.runs = vec![
+        (runs_path(HEAD), Ok(pending())),
+        (runs_path(HEAD2), Ok(pending())),
+    ];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NotYet("checks on PR #12 did not finish in 2m".to_string())
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
+    // Passes 2 and 3 read the new head; with t0 reset there would be a third sleep.
+    assert_eq!(count(&gh, &runs_path(HEAD2)), 2);
+    assert!(puts(&gh).is_empty());
 }

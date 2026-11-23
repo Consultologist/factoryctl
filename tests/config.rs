@@ -109,6 +109,10 @@ fn invalid_configs() {
             "required_checks",
         ),
         (
+            edit("check_minutes = 120", "check_minutes = 0"),
+            "check_minutes",
+        ),
+        (
             edit(
                 "base_branch = \"main\"\n",
                 "base_branch = \"main\"\nintegration_branch = \"main\"\n",

@@ -72,38 +72,65 @@ pub fn run_gate(
     let limit = time::Duration::minutes(i64::from(cfg.gate.check_minutes));
     let t0 = clock.now();
     loop {
-        // The facts are gathered fresh each time, so a moved head is read at its new SHA.
-        let facts = match gather(gh, cfg, area, issue, session_started) {
-            Ok(f) => f,
+        // The facts are gathered fresh each time, so a moved head is read at its new SHA. `t0`
+        // stays: a head that keeps moving, like checks that never finish, ends in `NotYet`.
+        let waiting = match gather(gh, cfg, area, issue, session_started) {
             Err(reason) => return GateOutcome::NotYet(reason),
-        };
-        match decide(&facts, &cfg.gate, &cfg.labels, protected) {
-            GateStep::Merge { pr, sha } => return merge(gh, cfg, &facts, pr, &sha),
-            GateStep::NotYet(s) => return GateOutcome::NotYet(s),
-            GateStep::NeedsOwner(s) => return GateOutcome::NeedsOwner(s),
-            GateStep::WaitForChecks(_) => {
-                if clock.now() - t0 >= limit {
+            Ok(Pass::Moved(n)) => format!(
+                "PR #{n} kept changing while the gate was reading it for {}m",
+                cfg.gate.check_minutes
+            ),
+            Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
+                GateStep::Merge { pr, sha } => return merge(gh, cfg, &facts, pr, &sha),
+                GateStep::NotYet(s) => return GateOutcome::NotYet(s),
+                GateStep::NeedsOwner(s) => return GateOutcome::NeedsOwner(s),
+                GateStep::WaitForChecks(_) => {
                     let n = facts.pr.as_ref().map_or(0, |p| p.number);
-                    return GateOutcome::NotYet(format!(
+                    format!(
                         "checks on PR #{n} did not finish in {}m",
                         cfg.gate.check_minutes
-                    ));
+                    )
                 }
-                clock.sleep(POLL);
-            }
+            },
+        };
+        if clock.now() - t0 >= limit {
+            return GateOutcome::NotYet(waiting);
         }
+        clock.sleep(POLL);
     }
 }
 
-/// Reads every fact `decide` needs. The expected base and head come from the config, never from
-/// the PR. An error names what was being read.
+/// One gathering pass.
+enum Pass {
+    /// Every fact, all read for one head.
+    Read(Box<GateFacts>),
+    /// PR `n` changed between the two reads of its detail: the facts may mix two heads.
+    Moved(u64),
+}
+
+/// Reads PR `n`'s detail; an answer for another PR is an error.
+fn read_detail(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<PrDetail, String> {
+    let pr = pr_detail(gh, cfg, n).map_err(|e| format!("reading PR #{n}: {e}"))?;
+    if pr.number != n {
+        return Err(format!(
+            "reading PR #{n}: GitHub answered PR #{}",
+            pr.number
+        ));
+    }
+    Ok(pr)
+}
+
+/// Reads every fact `decide` needs. The files and comments are read per PR, not per head, so the
+/// detail is read before and after them: only if both reads agree are the facts one head's. The
+/// expected base and head come from the config, never from the PR. An error names what was being
+/// read.
 fn gather(
     gh: &dyn Gh,
     cfg: &BuildConfig,
     area: &str,
     issue: u64,
     session_started: OffsetDateTime,
-) -> Result<GateFacts, String> {
+) -> Result<Pass, String> {
     let mut facts = GateFacts {
         pr: None,
         files: Vec::new(),
@@ -115,37 +142,46 @@ fn gather(
     let Some(found) =
         area_pr(gh, cfg, area).map_err(|e| format!("finding the PR of area {area}: {e}"))?
     else {
-        return Ok(facts);
+        return Ok(Pass::Read(Box::new(facts)));
     };
     let n = found.number;
-    let pr = pr_detail(gh, cfg, n).map_err(|e| format!("reading PR #{n}: {e}"))?;
-    if pr.number != n {
-        return Err(format!(
-            "reading PR #{n}: GitHub answered PR #{}",
-            pr.number
-        ));
-    }
+    let pr = read_detail(gh, cfg, n)?;
     facts.files = pr_files(gh, cfg, n).map_err(|e| format!("reading the files of PR #{n}: {e}"))?;
     facts.runs = check_runs(gh, cfg, &pr.head_sha)
         .map_err(|e| format!("reading the check runs of PR #{n} at {}: {e}", pr.head_sha))?;
     facts.newer_owner_comment = owner_comment_since(gh, cfg, issue, session_started)
         .map_err(|e| format!("reading the comments on issue #{issue}: {e}"))?;
+    let after = read_detail(gh, cfg, n)?;
+    if !unchanged(&pr, &after, &pr.head_sha) {
+        return Ok(Pass::Moved(n));
+    }
     facts.pr = Some(pr);
-    Ok(facts)
+    Ok(Pass::Read(Box::new(facts)))
 }
 
 /// Merges PR `n` at `sha`, once. The PR is read again first: if its head or branches moved since
-/// the facts were read, or the read fails, nothing is merged.
+/// the facts were read, it became a draft or was labelled needs-decision, or the read fails,
+/// nothing is merged.
 fn merge(gh: &dyn Gh, cfg: &BuildConfig, facts: &GateFacts, n: u64, sha: &str) -> GateOutcome {
     let Some(approved) = &facts.pr else {
         return GateOutcome::NotYet(format!("PR #{n} was not read"));
     };
-    let now = match pr_detail(gh, cfg, n) {
+    let now = match read_detail(gh, cfg, n) {
         Ok(d) => d,
-        Err(e) => return GateOutcome::NotYet(format!("reading PR #{n}: {e}")),
+        Err(reason) => return GateOutcome::NotYet(reason),
     };
     if !unchanged(approved, &now, sha) {
         return GateOutcome::NotYet(format!("PR #{n} changed while the gate was checking it"));
+    }
+    // decide's draft and needs-decision rules, on what GitHub says now.
+    if now.draft {
+        return GateOutcome::NotYet(format!("PR #{n} is still a draft"));
+    }
+    if now.labels.contains(&cfg.labels.needs_decision) {
+        return GateOutcome::NeedsOwner(format!(
+            "PR #{n} is labelled {}",
+            cfg.labels.needs_decision
+        ));
     }
     let path = format!("repos/{}/pulls/{n}/merge", cfg.repository);
     let fields = [
@@ -166,6 +202,7 @@ fn merge(gh: &dyn Gh, cfg: &BuildConfig, facts: &GateFacts, n: u64, sha: &str) -
     }
 }
 
+/// Same head SHA (and that is `sha`), same base, same head branch.
 fn unchanged(approved: &PrDetail, now: &PrDetail, sha: &str) -> bool {
     approved.head_sha == sha
         && now.head_sha == sha
