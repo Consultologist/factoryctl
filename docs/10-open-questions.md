@@ -78,15 +78,16 @@ its secrets from other branches; branch and tag rulesets hold on the Free plan. 
 26.04 container the same day** (systemd 259, recorded in `reference/systemd-notes.md`): the session
 socket admits only `factoryctl-drivers`; the driver's environment does not reach the session;
 leftover processes are stopped; a session cannot leave its cgroup or start a user service; the
-sandbox holds; the root step runs as root and a refusal stops the session. Still to run:
+sandbox holds; the root step runs as root and a refusal stops the session. **Done on a throwaway public repository
+on 2026-11-23** (recorded in `reference/github-notes.md`): after a re-run the default check-run list
+drops the failed attempt; a workflow's `GITHUB_TOKEN` with `checks: write` can post a run under a
+required check's name (every run counts, so it cannot hide a failure); an `evaluate` ruleset's rules
+are not listed by `rules/branches`; a branch name with `/` works encoded and unencoded. Still to run:
 
 | What | How |
 |---|---|
 | the session sandbox with a real build: .NET, Playwright, Claude Code and git under `ProtectSystem=strict` | the server, or the test container with the toolchain, during the build |
-| whether `commits/<sha>/check-runs` (default `filter=latest`) drops a failed attempt after a successful re-run, and whether a workflow's `GITHUB_TOKEN` with `checks: write` can create a run named like a required check on a PR head | a throwaway repository |
-| whether `rules/branches/<branch>` lists rules of an `evaluate` ruleset (the code reads each ruleset's `enforcement` either way) | a throwaway repository |
-| an organisation ruleset read through `repos/<repo>/rulesets?includes_parents=true` and `repos/<repo>/rulesets/<id>` | an organisation repository |
-| a branch name with `/`, percent-encoded, in `branches/<b>` and `rules/branches/<b>` | a throwaway repository |
+| an organisation ruleset read through `repos/<repo>/rulesets?includes_parents=true` and `repos/<repo>/rulesets/<id>` | an organisation on GitHub Enterprise (organisation rulesets need it; not testable on the Free plan; a ruleset the code cannot read fails the check) |
 | that Claude Code reads `CLAUDE.md` and `CLAUDE.local.md` from the folders above its working folder | the laptop, current Claude Code version |
 | the tamper walk's time on a real checkout with `node_modules`, `bin/` and `obj/` | the server |
 

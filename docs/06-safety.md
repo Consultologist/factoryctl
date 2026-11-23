@@ -157,6 +157,10 @@ factoryctl merges an area's pull request only when **all** of these hold:
   hide a failed one. The gate also compares the distinct run ids listed with the answer's
   `total_count`, and waits while they differ: a run created while the pages are read can shift
   them, so one run is listed twice and another not at all.
+  GitHub's default list (`filter=latest`) drops a failed attempt once its job is re-run, so a re-run
+  that passes still merges; a workflow's `GITHUB_TOKEN` with `checks: write` can post a run under a
+  required check's name, beside the real one (both *tested* 2026-11-23). So no workflow in a build's
+  repositories grants `checks: write` (a step `setup` prints).
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge while a newer owner comment exists, so the next session applies it. *The owner* is the
