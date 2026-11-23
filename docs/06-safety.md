@@ -102,9 +102,12 @@ running the driver as root would make any bug in it a root bug
 status checks, blocking force pushes and **blocking deletion**, with no bypass. A **tag ruleset**
 blocks creating, updating and deleting tags for everyone but the owner. Without them the build
 user's deploy key could push straight to the integration branch around the gate, delete it, or push a
-tag. **`run` refuses to start without them** (exit 5), and `doctor` checks them. (**Decided (A6):**
-`deletion` and the tag ruleset are new; M39 required only `pull_request`, `required_status_checks`
-and `non_fast_forward`.)
+tag. **`run` refuses to start without them** (exit 5), and `doctor` checks them. A rule counts only
+when its ruleset's `enforcement` is `active` (an `evaluate` ruleset enforces nothing); each ruleset
+is read on its own to tell. **Accepted limit:** a ruleset's `bypass_actors` are visible only to an
+admin, so `run` and `doctor` cannot see a bypass; that the branch rulesets have none, and the tag
+ruleset only the owner, is a step `setup` prints. (**Decided (A6):** `deletion` and the tag ruleset
+are new; M39 required only `pull_request`, `required_status_checks` and `non_fast_forward`.)
 
 **Tested** on a throwaway public repository on the Free plan (2026-11-21): with a branch ruleset
 (`deletion`, `non_fast_forward`, `pull_request`) and a tag ruleset (`creation`, `update`, `deletion`,
@@ -124,7 +127,7 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | it is not labelled `needs-decision` | stop: the owner is needed |
 | the list of its files is complete: as many files as the PR's `changed_files` (**new, A7b**) | stop: the owner is needed |
 | none of its files, **including the old name of a renamed file**, matches a protected path | stop: the owner is needed |
-| every check run on its head has completed, within `check_minutes` | another session |
+| every check run on its head (GitHub's latest runs, `filter=latest`), all of them listed, has completed, within `check_minutes` | another session |
 | every required check is among them | (keeps waiting) |
 | every **required** check concluded `success` (**new, A7a**) | another session |
 | every other check concluded in `accepted_conclusions` | another session |
@@ -133,6 +136,14 @@ factoryctl merges an area's pull request only when **all** of these hold:
 
 - **The head SHA:** a push between the check and the merge makes GitHub refuse the merge, rather
   than merging unchecked code. The files and the check runs are read for that same SHA.
+- **One head per reading:** a PR's files and the owner's comments are read per PR, not per head, so
+  the gate reads the PR before and after them and uses what it read only if the head SHA, the base
+  and the head branch are the same both times; otherwise it reads again, within `check_minutes`.
+  Just before merging it reads the PR once more and re-applies the draft and `needs-decision`
+  rules. A head forced away and back between two reads is not seen: the guard refuses force pushes
+  (layer 4). An owner comment posted in the seconds between the last reading and the merge is not
+  seen either. A PR retargeted to another base is not found by the lookup, which filters on base
+  and head, and counts as no open PR.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
 - **The file list's limit:** GitHub's PR files endpoint returns at most 3000 files (*confirmed*). A
@@ -141,6 +152,10 @@ factoryctl merges an area's pull request only when **all** of these hold:
   so the gate reads the PR on its own (*confirmed*).
 - **Required checks must succeed:** M39 accepted a required check concluding `skipped` or `neutral`.
   A required check that did not run proves nothing. (**Deliberate change from M39.**)
+- **Every run counts:** every check run GitHub returns for the head counts, as M39 did: a later
+  success does not hide an earlier failure of the same name, so a run created by a workflow cannot
+  hide a failed one. The gate also compares the runs listed with the answer's `total_count`, and
+  waits while some are not listed.
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge while a newer owner comment exists, so the next session applies it. *The owner* is the
@@ -383,9 +398,27 @@ group-readable) and compares them with GitHub's copy:
   the build stops for the owner: on purpose, it fails safe.)
 
 Limits, all failing closed: GitHub's tree response holds at most 100,000 entries or 7 MB and says
-when it is `truncated` (*confirmed*); a truncated tree, or a file the driver cannot read, fails the
-check. Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorithm from the
-API (`GET /repos/{owner}/{repo}/hash-algorithm`, *confirmed*) and refuses anything but `sha1`.
+when it is `truncated` (*confirmed*); a truncated tree, a file or folder the driver cannot read, a
+fifo, socket or device, or a name that is not UTF-8 fails the check. A file is executable, as git
+decides it, when its owner's execute bit is set. `.gitattributes` filters (end-of-line conversion,
+LFS, `ident`, smudge) are not applied: a protected file git rewrites on checkout fails the check.
+Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorithm from the API
+(`GET /repos/{owner}/{repo}/hash-algorithm`, *confirmed*) and refuses anything but `sha1`.
+
+- **Symbolic links:** every link in the checkout, protected or not, must be in GitHub's tree as the
+  same link (mode `120000`, same target). A link that is not fails the check, unless it is at an
+  unprotected path and leads to a regular file outside any `.git` (`node_modules/.bin`); a link to
+  a folder, a missing target or anything but a regular file fails. A link to a folder would show a
+  session files the walk never sees. A link GitHub has outside the protected paths may be missing
+  from the checkout.
+- **Submodules and nested repositories** are walked like any folder, their `.git` skipped: a
+  protected file inside one (its own `CLAUDE.md` or `.claude/`) is not in GitHub's tree and fails
+  the check, on purpose. A submodule at a protected path is compared by presence only, not by its
+  commit. A repository whose submodules hold such files cannot be built.
+- **Worktrees lie outside the checkout:** one inside it would be walked as part of the checkout, and
+  its protected files would fail the check.
+- **When it runs:** after the stray-process check (layer 1). The walk resolves each folder by path,
+  so it relies on no process of the build user running while it reads.
 
 **The build user's configuration: a root step in the session service.** The files that change what
 a session does, listed in layer 5, are written by Claude Code itself with modes that shut the
@@ -398,6 +431,9 @@ verify*), which:
   `rules/`, `agents/`, `commands/`, `skills/`, `output-styles/`, `workflows/` and `plugins/`, and
   `~/.gitconfig`, and `.git/config` and `.git/hooks/` of the checkout and the worktrees, through
   which git runs commands;
+- refuses a `CLAUDE.md`, `CLAUDE.local.md` or `.claude/` in any folder above the checkout and the
+  worktrees folder, up to `/`: Claude Code reads instruction files from every folder above its
+  working folder (*to verify*), and neither the driver's walk nor the baseline covers them;
 - compares their fingerprint with the build's baseline, kept root-owned in
   `/var/lib/factoryctl/<build>/` (where neither user can write);
 - refuses to start the session when they differ, and reports the changed paths to the driver,
@@ -510,8 +546,10 @@ See [07](07-build-server.md).
 - **The root fingerprint step:** a changed, added or removed file in each fingerprinted place → the
   session refused and the paths named; `accept config` → a new baseline.
 - **The tamper check:** a table of checkouts on disk (a changed, missing, extra, ignored or
-  symlinked protected file; a nested `CLAUDE.md`; a moved `origin/main` that the check must not
-  trust; a truncated tree; an unreadable file) → pass or stop, against a fake GitHub responder.
+  symlinked protected file; a nested `CLAUDE.md`; a link not on GitHub, to a folder, dangling, or to
+  a regular file; a submodule holding a protected file; a fifo, a socket, a name that is not UTF-8;
+  a moved `origin/main` that the check must not trust; a truncated tree; an unreadable file) → pass
+  or stop, against a fake GitHub responder.
 - **The session service:** on a test server, that a process left with `nohup` is gone when the
   session ends, that the driver's environment does not reach the session, that the build user
   cannot start a user service, and that only the `factoryctl-drivers` group can open the socket.
