@@ -119,6 +119,27 @@ fn binary_refuses_stdin_left_open() {
     );
 }
 
+/// The hook runs before every tool call: the slowest of 20 runs must stay under 500 ms.
+/// Runs in debug and release alike (measured: about 10 ms and 1.4 ms at worst).
+#[test]
+fn binary_is_fast() {
+    if skip() {
+        return;
+    }
+    let mut slowest = Duration::ZERO;
+    for _ in 0..20 {
+        let start = Instant::now();
+        let out = run(READ_EVENT.as_bytes().to_vec());
+        slowest = slowest.max(start.elapsed());
+        assert_refusal(&out);
+    }
+    eprintln!("slowest of 20 runs: {slowest:?}");
+    assert!(
+        slowest < Duration::from_millis(500),
+        "slowest run {slowest:?}"
+    );
+}
+
 #[cfg(feature = "panic-test")]
 #[test]
 fn binary_refuses_on_panic() {
