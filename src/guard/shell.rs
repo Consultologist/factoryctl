@@ -28,11 +28,15 @@ const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,])"#;
 const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},])"#;
 /// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`.
 const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
+/// A long option of a git command (`--git-dir`).
+const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
 const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// The keys that make a git command do something other than it says: aliases
-/// and push settings. Git section and key names are case-insensitive.
-const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.)";
+/// and push settings, and the keys that read configuration from another file.
+/// Git section and key names are case-insensitive.
+const GIT_KEYS: &str =
+    r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.|include\.path\b|includeif\.)";
 /// The build's session socket and its runtime folder.
 pub const RUN_DIR: &str = "/run/factoryctl";
 
@@ -44,6 +48,9 @@ pub struct ShellRules {
     /// One per distinct protected pattern: its text (for the reason) and its regex.
     mentions: Vec<(String, Regex)>,
     claude_config: Regex,
+    /// Git's own files, guard-only (not in the gate's list): a `.git` path
+    /// component, the build users' `~/.gitconfig` and `~/.config/git/`.
+    git_config: Regex,
     run_dir: Regex,
     writes: Regex,
     merge: Regex,
@@ -52,7 +59,8 @@ pub struct ShellRules {
     push: Regex,
     /// `git update-ref`.
     update_ref: Regex,
-    /// `-c alias.…`, `git config … alias.…`, push settings.
+    /// `-c alias.…`, `git config … alias.…`, push settings, includes, and the
+    /// environment that points git at another configuration or git directory.
     git_keys: Regex,
     /// A GraphQL call, and the mutations that merge or move refs.
     graphql: Regex,
@@ -90,6 +98,7 @@ impl ShellRules {
         let mut integration_branches = Vec::new();
         let mut forbid_commands = Vec::new();
         let mut claude_config_paths = Vec::new();
+        let mut git_config_paths = Vec::new();
         let mut users = Vec::new();
         for b in builds {
             protected.push(Protected::for_build(b)?);
@@ -109,6 +118,11 @@ impl ShellRules {
                     claude_config_paths.push(p);
                 }
             }
+            for p in [home.join(".gitconfig"), home.join(".config/git")] {
+                if !git_config_paths.contains(&p) {
+                    git_config_paths.push(p);
+                }
+            }
             push_new(&mut users, &b.build_user);
         }
         ShellRules::compile(
@@ -117,6 +131,7 @@ impl ShellRules {
             &integration_branches,
             &forbid_commands,
             &claude_config_paths,
+            &git_config_paths,
             &users,
         )
     }
@@ -150,6 +165,18 @@ impl ShellRules {
     }
 }
 
+/// Each path as a regex matching it literally.
+fn escaped(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    paths
+        .iter()
+        .map(|p| {
+            p.to_str()
+                .map(regex::escape)
+                .ok_or_else(|| format!("the path {p:?} is not valid UTF-8"))
+        })
+        .collect()
+}
+
 fn push_new(v: &mut Vec<String>, s: &str) {
     if !v.iter().any(|x| x == s) {
         v.push(s.to_string());
@@ -163,6 +190,7 @@ impl ShellRules {
         integration_branches: &[String],
         forbid_commands: &[String],
         claude_config_paths: &[PathBuf],
+        git_config_paths: &[PathBuf],
         users: &[String],
     ) -> Result<ShellRules, String> {
         // Every protected-path regex comes from the patterns of `Protected`: one list.
@@ -176,21 +204,24 @@ impl ShellRules {
         }
 
         // The Claude config: as resolved, and as a session would spell its home.
-        let mut alts = Vec::new();
-        for p in claude_config_paths {
-            let s = p.to_str().ok_or_else(|| {
-                format!("the Claude Code configuration path {p:?} is not valid UTF-8")
-            })?;
-            alts.push(regex::escape(s));
-        }
         let mut homes = vec![
             r"~".to_string(),
             r"\$HOME".to_string(),
             r"\$\{HOME\}".to_string(),
         ];
         homes.extend(users.iter().map(|u| format!("~{}", regex::escape(u))));
-        alts.push(format!(r"(?:{})/\.claude(?:\.json)?", homes.join("|")));
+        let homes = homes.join("|");
+        let mut alts = escaped(claude_config_paths)?;
+        alts.push(format!(r"(?:{homes})/\.claude(?:\.json)?"));
         let claude_config = re(&format!("(?:{}){AFTER}", alts.join("|")))?;
+
+        // Git's own files: a `.git` component anywhere, `.config/git` anywhere,
+        // and `.gitconfig` in a build user's home, resolved or spelled.
+        let mut alts = escaped(git_config_paths)?;
+        alts.push(format!(r"(?:{homes})/\.gitconfig"));
+        alts.push(format!(r"{BEFORE}\.git"));
+        alts.push(format!(r"{BEFORE}\.config/git"));
+        let git_config = re(&format!("(?:{}){AFTER}", alts.join("|")))?;
 
         let mut branches = Vec::new();
         for (list, says) in [
@@ -218,6 +249,7 @@ impl ShellRules {
         Ok(ShellRules {
             mentions,
             claude_config,
+            git_config,
             run_dir: re(&format!("{}{AFTER}", regex::escape(RUN_DIR)))?,
             writes: re(&format!(
                 r"(?s)\b(?:tee|mv|cp|rm|truncate|chmod|patch|touch|ln|install|dd|rsync|unlink|mkdir)\b|\bsed\b.*\s(?:-[A-Za-z0-9]*i|--in-place\b)|\bperl\b.*\s-[A-Za-z0-9]*i|{GIT}(?:add|mv|rm|checkout|restore|apply|am|reset|stash)\b"
@@ -229,7 +261,7 @@ impl ShellRules {
             push: re(&format!(r"{GIT}push\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
             git_keys: re(&format!(
-                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_)"
+                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_DIR\b|{GIT_OPT}git-dir\b"
             ))?,
             graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
@@ -260,6 +292,9 @@ impl ShellRules {
         }
         if self.claude_config.is_match(text) {
             return Some("the build user's Claude Code configuration".to_string());
+        }
+        if self.git_config.is_match(text) {
+            return Some("git's configuration, hooks and refs".to_string());
         }
         None
     }
@@ -502,8 +537,10 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
         .map(|(c, _)| format!("{c} is out of scope for the build"))
 }
 
-/// Rule 11: a git alias or a push setting, given with `-c` or `git config`; it
-/// would make a later command do something other than it says.
+/// Rule 11: a git alias, a push setting or an include, given with `-c` or
+/// `git config`, or git pointed at another configuration or git directory
+/// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`,
+/// `--git-dir`); it would make a later command do something other than it says.
 fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
     re.git_keys
         .is_match(cmd)

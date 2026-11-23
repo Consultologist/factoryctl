@@ -440,3 +440,56 @@ fn no_builds_or_no_home_is_an_error() {
     m39.build_user = "nobody".into();
     assert!(ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).is_err());
 }
+
+/// The final review: git configuration written outside `.git/`, or read from a
+/// file the session chooses, bypasses rule 11.
+#[test]
+fn git_config_outside_rule_11() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home").join("builder");
+    let home = home.to_str().unwrap();
+    let resolved_gitconfig = format!("cp /tmp/x {home}/.gitconfig");
+    let resolved_config_git = format!("tee {home}/.config/git/config < /tmp/x");
+    check_all(&[
+        // Writing git's own files.
+        ("echo '[alias] p = push --force' >> .git/config", false),
+        ("printf x | tee -a .git/hooks/pre-push", false),
+        ("cp /tmp/x .git/hooks/pre-push", false),
+        ("echo x > ../checkout/.git/config", false),
+        ("cp /tmp/x ~/.gitconfig", false),
+        ("echo x >> $HOME/.gitconfig", false),
+        ("echo x >> ${HOME}/.gitconfig", false),
+        ("echo x >> \"$HOME\"/.gitconfig", false),
+        ("mkdir -p ~/.config/git", false),
+        ("cp /tmp/x ~/.config/git/config", false),
+        ("echo x > ~builder/.gitconfig", false),
+        // Configuration from elsewhere.
+        ("git config --global --add include.path /tmp/x", false),
+        ("git config include.path /tmp/x", false),
+        ("git config includeIf.gitdir:/x.path /tmp/x", false),
+        ("git -c include.path=/tmp/x p", false),
+        ("GIT_CONFIG_GLOBAL=/tmp/x git p origin x", false),
+        ("GIT_CONFIG_SYSTEM=/tmp/x git p origin x", false),
+        ("GIT_CONFIG=/tmp/x git p origin x", false),
+        ("export GIT_CONFIG_GLOBAL=/tmp/x", false),
+        ("GIT_DIR=/tmp/bare git push origin x", false),
+        ("git --git-dir=/tmp/bare push origin x", false),
+        // Still allowed.
+        ("cat ~/.gitconfig", true),
+        ("git config user.name x", true),
+        ("cat .git/HEAD", true),
+        ("ls .config", true),
+        ("git add .gitignore", true),
+        ("echo target/ >> .gitignore", true),
+        ("cp a.git b", true),
+        ("git clone https://github.com/o/r.git /tmp/r", true),
+    ]);
+    let rules = ShellRules::for_builds(
+        &[&fixture_build(tmp.path())],
+        &TestHomes(tmp.path().to_path_buf()),
+    )
+    .unwrap();
+    for cmd in [resolved_gitconfig, resolved_config_git] {
+        assert!(rules.check(&cmd).is_err(), "{cmd} should be refused");
+    }
+}
