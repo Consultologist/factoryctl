@@ -407,9 +407,12 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
 
 - **Symbolic links:** every link in the checkout, protected or not, must be in GitHub's tree as the
   same link (mode `120000`, same target). A link that is not fails the check, unless it is at an
-  unprotected path and leads to a regular file outside any `.git` (`node_modules/.bin`); a link to
-  a folder, a missing target or anything but a regular file fails. A link to a folder would show a
-  session files the walk never sees. A link GitHub has outside the protected paths may be missing
+  unprotected path and leads to a regular file inside the checkout that is not protected and not
+  in a `.git` (`node_modules/.bin`), or under `/usr` or `/opt` (a venv's `python ->
+  /usr/bin/python3`); a link to a folder, a missing target, anything but a regular file, a
+  protected file or any other file outside the checkout fails. A link to a folder would show a
+  session files the walk never sees; a link to a file outside would hand it the build user's own
+  settings or another build's files. A link GitHub has outside the protected paths may be missing
   from the checkout.
 - **Submodules and nested repositories** are walked like any folder, their `.git` skipped: a
   protected file inside one (its own `CLAUDE.md` or `.claude/`) is not in GitHub's tree and fails

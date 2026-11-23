@@ -29,10 +29,12 @@ pub fn git_blob_sha(content: &[u8]) -> String {
 /// Where a symbolic link on disk leads, followed to its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
-    /// A regular file outside any `.git` directory.
+    /// A regular file the link may lead to: in the checkout, unprotected and outside any `.git`,
+    /// or under `/usr` or `/opt`.
     RegularFile,
     /// Anything else, and why: a missing or unreadable target, a directory, a fifo, a socket, a
-    /// device, or a file inside a `.git` directory.
+    /// device, a file inside a `.git` directory, a protected file, or any other file outside the
+    /// checkout.
     Refused(String),
 }
 
@@ -64,18 +66,28 @@ pub fn disk_entries(
     protected: &Protected,
     submodules: &BTreeSet<String>,
 ) -> Result<Disk, String> {
+    let real_root =
+        fs::canonicalize(root).map_err(|e| format!("cannot resolve the checkout: {e}"))?;
+    let ctx = Walk {
+        real_root: &real_root,
+        protected,
+        submodules,
+    };
     let mut disk = Disk::default();
-    walk(root, "", protected, submodules, &mut disk)?;
+    walk(&ctx, root, "", &mut disk)?;
     Ok(disk)
 }
 
-fn walk(
-    dir: &Path,
-    prefix: &str,
-    protected: &Protected,
-    submodules: &BTreeSet<String>,
-    disk: &mut Disk,
-) -> Result<(), String> {
+/// What every step of the walk needs.
+struct Walk<'a> {
+    /// The checkout's root, resolved: where a link's target is judged from.
+    real_root: &'a Path,
+    protected: &'a Protected,
+    submodules: &'a BTreeSet<String>,
+}
+
+fn walk(ctx: &Walk, dir: &Path, prefix: &str, disk: &mut Disk) -> Result<(), String> {
+    let (protected, submodules) = (ctx.protected, ctx.submodules);
     let shown = |p: &str| {
         if p.is_empty() {
             ".".to_string()
@@ -106,7 +118,7 @@ fn walk(
         let kind = meta.file_type();
         if kind.is_symlink() {
             let target = fs::read_link(&full).map_err(|e| format!("cannot read {path}: {e}"))?;
-            disk.links.insert(path.clone(), link_target(&full));
+            disk.links.insert(path.clone(), link_target(&full, ctx));
             disk.entries
                 .insert(path, entry(SYMLINK, target.as_os_str().as_bytes()));
         } else if kind.is_file() {
@@ -134,7 +146,7 @@ fn walk(
                     },
                 );
             }
-            walk(&full, &format!("{path}/"), protected, submodules, disk)?;
+            walk(ctx, &full, &format!("{path}/"), disk)?;
         } else {
             return Err(format!(
                 "{path} is neither a file, a symlink nor a directory"
@@ -145,8 +157,11 @@ fn walk(
 }
 
 /// Follows the link at `full` to its end. Never an error: what cannot be followed is refused,
-/// with why.
-fn link_target(full: &Path) -> LinkTarget {
+/// with why. A regular file passes only inside the checkout, unprotected and outside any
+/// `.git`, or under `/usr/` or `/opt/` (a venv's `python -> /usr/bin/python3`): a link to the
+/// build user's own settings, another build's checkout or a protected file under an unprotected
+/// name is refused.
+fn link_target(full: &Path, ctx: &Walk) -> LinkTarget {
     let refused = |why: String| LinkTarget::Refused(why);
     let meta = match fs::metadata(full) {
         Ok(m) => m,
@@ -172,13 +187,27 @@ fn link_target(full: &Path) -> LinkTarget {
     if let Some(what) = what {
         return refused(format!("it leads to {what}"));
     }
-    match fs::canonicalize(full) {
-        Err(e) => refused(format!("its target cannot be read: {e}")),
-        Ok(real) if real.components().any(|c| c.as_os_str() == ".git") => {
-            refused("it leads into a .git directory".to_string())
-        }
-        Ok(_) => LinkTarget::RegularFile,
+    let real = match fs::canonicalize(full) {
+        Ok(r) => r,
+        Err(e) => return refused(format!("its target cannot be read: {e}")),
+    };
+    if real.components().any(|c| c.as_os_str() == ".git") {
+        return refused("it leads into a .git directory".to_string());
     }
+    let Ok(rel) = real.strip_prefix(ctx.real_root) else {
+        return if real.starts_with("/usr") || real.starts_with("/opt") {
+            LinkTarget::RegularFile
+        } else {
+            refused("it leads outside the checkout".to_string())
+        };
+    };
+    let Some(rel) = rel.to_str() else {
+        return refused("its target has a name that is not UTF-8".to_string());
+    };
+    if ctx.protected.matches(rel).is_some() {
+        return refused(format!("it leads to the protected file {rel}"));
+    }
+    LinkTarget::RegularFile
 }
 
 fn entry(mode: &str, content: &[u8]) -> Entry {

@@ -419,12 +419,39 @@ fn unknown_link_to_regular_file_passes() {
     c.disk_file("node_modules/tool/cli.js", b"#!/usr/bin/env node\n", 0o755);
     fs::create_dir_all(c.root().join("node_modules/.bin")).unwrap();
     symlink("../tool/cli.js", c.root().join("node_modules/.bin/tool")).unwrap();
-    // A chain of links ending at a regular file, and a file outside the checkout.
+    // A chain of links ending at a regular file, an unprotected file in the root, and a system
+    // file (a venv's `python -> /usr/bin/python3`).
     symlink("tool", c.root().join("node_modules/.bin/tool2")).unwrap();
+    symlink("../README.md", c.root().join("src/readme")).unwrap();
+    symlink("/usr/bin/env", c.root().join("src/env")).unwrap();
+    assert_eq!(c.check(), Ok(()));
+}
+
+/// A link to a regular file outside the checkout (not under `/usr` or `/opt`) or to a protected
+/// file inside it fails: it would hand a session the build user's own settings, another
+/// build's files, or a protected file under an unprotected name.
+#[test]
+fn unknown_link_to_file_outside_or_protected_fails() {
+    let c = base();
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("x.txt"), b"x").unwrap();
     symlink(outside.path().join("x.txt"), c.root().join("src/x.txt")).unwrap();
-    assert_eq!(c.check(), Ok(()));
+    let errs = c.check().unwrap_err();
+    assert_eq!(
+        errs,
+        vec![link_refused("src/x.txt", "it leads outside the checkout")]
+    );
+
+    let c = base();
+    symlink("../CLAUDE.md", c.root().join("src/rules.md")).unwrap();
+    let errs = c.check().unwrap_err();
+    assert_eq!(
+        errs,
+        vec![link_refused(
+            "src/rules.md",
+            "it leads to the protected file CLAUDE.md"
+        )]
+    );
 }
 
 /// Each refused kind of target, one link at a time, with the reason named. `outside` is a

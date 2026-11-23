@@ -19,7 +19,8 @@ const SYMLINK: &str = "120000";
 /// Each such path that is on one side only, or whose mode or blob id differs, is one message,
 /// in path order. A symlink on disk must be on GitHub as the same link, with one exception: a
 /// link GitHub does not have, at an unprotected path, passes when it leads to a regular file
-/// outside any `.git` (`node_modules/.bin`); one leading anywhere else is refused, naming why.
+/// inside the checkout that is not protected and not in a `.git` (`node_modules/.bin`), or
+/// under `/usr` or `/opt`; one leading anywhere else is refused, naming why.
 /// A symlink on GitHub outside the protected paths may be missing from the checkout. A
 /// submodule (`160000` on both sides) is compared by presence only: its commit is not read
 /// from the checkout.
@@ -74,9 +75,10 @@ pub fn compare(
 /// then `compare`. An error reading either side is the one message.
 ///
 /// Every symbolic link in the checkout must be GitHub's, except one at an unprotected path that
-/// leads to a regular file outside any `.git` (see [`compare`]): a link to a directory would
-/// show a session files the walk never sees, so it, a dangling link, and a link to a fifo,
-/// socket or device or into a `.git` fail the check.
+/// leads to an unprotected regular file in the checkout, or one under `/usr` or `/opt` (see
+/// [`compare`]): a link to a directory would show a session files the walk never sees, so it, a
+/// dangling link, a link to a fifo, socket or device, into a `.git`, to a protected file or to
+/// any other file outside the checkout fail the check.
 ///
 /// A submodule's contents are walked like any directory: a submodule holding protected files
 /// (its own `CLAUDE.md` or `.github/`, say, where those patterns match) is refused, on
