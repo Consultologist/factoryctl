@@ -91,4 +91,5 @@ are not listed by `rules/branches`; a branch name with `/` works encoded and une
 | an organisation ruleset read through `repos/<repo>/rulesets?includes_parents=true` and `repos/<repo>/rulesets/<id>` | an organisation on GitHub Enterprise (organisation rulesets need it; not testable on the Free plan; a ruleset the code cannot read fails the check) |
 | that Claude Code reads `CLAUDE.md` and `CLAUDE.local.md` from the folders above its working folder | the laptop, current Claude Code version |
 | the tamper walk's time on a real checkout with `node_modules`, `bin/` and `obj/` | the server |
+| herdr: `pane report-agent` for a pane the driver opened running `factoryctl watch`, and the herdr socket's permissions (readable only by its own user) | the server, herdr's current version |
 

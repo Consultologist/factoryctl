@@ -232,6 +232,38 @@ its `tail | jq` pipeline.
 - Starts with the last 20 entries of the current log.
 - Read-only: stopping it (Ctrl-C) never affects the build.
 
+### Sessions as herdr agents (proposed)
+
+**Proposed (2026-11-23).** With `[herdr] agents = true` ([05](05-configuration.md#herdr)), each
+running area shows in herdr's Agents panel, with a state, beside the owner's interactive agents.
+herdr cannot find a session by itself: it recognises Claude Code by reading the bottom of a pane's
+screen, and a session is `claude -p`, with no screen, running under the session service, outside any
+herdr pane ([herdr: agents, integrations](https://herdr.dev/tui/docs/agents/), read 2026-11-23,
+v0.9.5). So the **driver** reports, never the session:
+
+- When a session starts, the driver opens a herdr pane named for the area, running `factoryctl watch
+  text <build> <area>`, and reports that pane's state with `herdr pane report-agent <pane>
+  --state …` (herdr's way for an agent to report itself, from inside one of its panes):
+
+  | The driver knows | The pane's state |
+  |---|---|
+  | the area's session is running | `working` |
+  | the gate is waiting (checks, a ruling not yet read) | `idle` |
+  | the build stopped for the owner (`needs-decision`, a protected file, a tamper refusal, exit 3) | `blocked` |
+
+  When the area is built or the run ends, the driver releases the pane's agent and closes the pane.
+- herdr has no sub-agents: one agent per pane. A session's own subagents do not get rows; at most
+  their number goes in the pane's display text, with the area and session number.
+- With `herdr machine add <host>` on the laptop, the server's areas show in the laptop's Agents
+  panel too: herdr lists agents of connected machines.
+- Display only: the pane and its state change nothing in the build, and a herdr that is not running
+  or refuses a report is logged, never a reason to stop.
+
+The security rule this needs is in [06, layer 1](06-safety.md#1-two-users-the-driver-and-the-sessions):
+a session never reaches herdr. *To verify* on the server's herdr: that `pane report-agent` works for
+a pane the driver opened with a command (`watch`), and that herdr's socket is readable only by its
+own user ([10](10-open-questions.md)).
+
 ## `factoryctl accept config <build>`
 
 **Decided (2026-11-22), replacing `run --accept-config-changes`:** accepts a change to the build

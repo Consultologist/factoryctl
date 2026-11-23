@@ -91,6 +91,16 @@ running the driver as root would make any bug in it a root bug
   through the API) or by a root step that only reads files (the build user's configuration), never
   by a program running as the build user (layer 6). The build user's side of `doctor` (its Claude Code login, its keys, signing) does run
   through the service, but only as setup advice: no merge or session depends on it.
+- **A session never reaches herdr (Proposed, 2026-11-23).** herdr's socket can send input to its
+  panes and read them ([herdr: socket API](https://herdr.dev/tui/docs/socket-api/)). A session that
+  could open the driver's herdr socket could type commands into the driver's own terminal, as the
+  driver: the boundary this layer exists for. herdr runs as the driver user
+  ([07](07-build-server.md#a-terminal-that-survives-disconnects)), its socket is under that user's
+  home (`~/.config/herdr/`), and a session starts from the service's environment, so no `HERDR_*`
+  variable reaches it. When `[herdr] agents = true`, the driver alone talks to herdr
+  ([04](04-commands.md#sessions-as-herdr-agents-proposed)); `doctor` checks that the build user
+  cannot open herdr's socket, and that herdr does not run as the build user. *To verify*: the
+  socket's own permissions.
 - **No stray processes before a session (new):** the driver refuses to start a session while any
   process of the build user is running (read from `/proc`). With no lingering and no logins, any
   such process is left over or unexpected. The owner's own shell as the build user counts too: log

@@ -271,6 +271,11 @@ client disconnecting (sleep, timeout) leaves the server, its panes and the build
 multiplexer run as `<driver>` under lingering works the same way (tmux, for instance). Check that
 the server's cgroup is under `user@<uid>.service`, not a `session-N.scope`.
 
+herdr must not run as `<builder>`: its socket can type into its panes, so a session that could open
+it could act in the driver's terminal ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
+With `[herdr] agents = true` the driver shows each running area as a herdr agent
+([04](04-commands.md#sessions-as-herdr-agents-proposed)).
+
 ## GitHub access
 
 | What | How | Why |

@@ -187,6 +187,16 @@ means none.
 The topic is a shared secret: anyone who knows it can read the notifications. The file is readable
 by the build user, which is acceptable; notifications carry no secrets.
 
+### `[herdr]`
+
+**Proposed (2026-11-23).** Whether the driver shows each running area as an agent in herdr
+([04](04-commands.md#sessions-as-herdr-agents-proposed)). Required, like every setting that does not
+follow from the build name.
+
+| Key | Meaning | Default | M39 |
+|---|---|---|---|
+| `agents` | `true`: the driver opens a herdr pane per running area and reports its state; `false`: no herdr calls at all | required | `false` (M39 had no such feature) |
+
 ### `[doctor]`
 
 | Key | Meaning | Default |
@@ -258,6 +268,9 @@ claude_args = []
 "Consultologist/consultologist-package-format" = "~/Projects/consultologist-package-format"
 "Consultologist/consultologist-agents" = "~/Projects/consultologist-agents"
 "Consultologist/consultologist-provenance" = "~/Projects/consultologist-provenance"
+
+[herdr]
+agents = false
 
 [notify]
 method = "ntfy"
