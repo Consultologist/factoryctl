@@ -236,13 +236,22 @@ guard; they do not replace it.
 | an edit tool on the session sockets | a path under `/run/factoryctl/` |
 | an edit tool's path that cannot be checked | an empty path; a `~` form other than `~/`; a path no reading can be made of, or a reading that cannot be checked (a link loop, a component that is not UTF-8, roots that nest, the worktrees folder itself) |
 | an MCP tool | unless its server is in the guard's `MCP_READ_SERVERS` (`github`) and its name starts `get_`, `list_` or `search_` |
-| a shell command writing git's own files | it names a `.git` component, `~/.gitconfig` (also written `$HOME/`, `${HOME}/`, `~<user>/` or as the resolved home) or `.config/git/`, **and** a writing command or a redirection; these count for the guard only, not in the gate's list |
-| git configuration that changes what a command does (rule 11) | `git config`, `-c` or `--config-env` with an alias, a push setting (`push.*`, `remote.<r>.push`, `remote.<r>.mirror`), where a push goes (`url.*`, `remote.<r>.url`, `remote.<r>.pushurl`), `include.path`, `includeIf` or `safe.bareRepository`; the variables `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`; `git --git-dir`; `HOME` or `XDG_CONFIG_HOME` as a bare word (not `$HOME` or `${HOME}`: a shell sets a variable in many ways). Keys that only run programs (`core.pager`, hooks, filters) are not refused: a session can run programs anyway |
+| a shell command writing git's own files or the Claude Code configuration | it names a `.git` component, `.gitconfig`, `.config/git`, `.claude` or `.claude.json`, **and** a writing command or a redirection. Each is matched by its last path components, anywhere in the command, so `~//.gitconfig`, `$HOME/./.claude.json` and the resolved home all count. These count for the guard only, not in the gate's list |
+| git configuration that changes what a command does (rule 11) | `git config`, `-c` or `--config-env` with an alias, a push setting (`push.*`, `remote.<r>.push`, `remote.<r>.mirror`), where a push goes (`url.*`, `remote.<r>.url`, `remote.<r>.pushurl`, `remote.pushDefault`, `branch.<b>.pushRemote`, `branch.<b>.remote`, `branch.<b>.merge`), `include.path`, `includeIf` or `safe.bareRepository`; `git remote add`, `set-url` or `rename`; the variables `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`; `git --git-dir` and `git --work-tree`; `HOME` or `XDG_CONFIG_HOME` as a bare word (not `$HOME` or `${HOME}`: a shell sets a variable in many ways). Keys that only run programs (`core.pager`, hooks, filters) are not refused: a session can run programs anyway |
 | moving a protected ref with plumbing | `git update-ref` naming `refs/tags/`, the base branch or the integration branch (read over the whole command: it can take refs on `--stdin`) |
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
 
 Every shell rule reads the command twice: as written, and with quotes and backslashes removed
 (`"az" login`, `CLA''UDE.md`). Either reading can refuse.
+
+**Rule 11 gives one of three reasons,** by what it matched: aliases and push settings ("git aliases
+and push settings hide what a command does"); where a push goes, `git remote` included ("this
+changes where a push goes"); or another configuration, home or git directory, `safe.bareRepository`
+included ("this points git at another configuration, home or git directory").
+
+**Every build on the server counts.** A Bash command is checked against the rules of every build,
+wherever it runs: a command run in one build's folder can reach another build's repository. The
+edit tools are checked against every build too.
 
 **An edit tool's path is read in up to six ways,** and refused if any reading is protected or cannot
 be checked. The path as written and lexically cleaned (`..` applied without the file system) are each
@@ -250,8 +259,9 @@ read parent-resolved (the last component as written, so a final link is seen as 
 resolved, and matched against the resolved roots. The cleaned path is also read with no file system
 access at all, against the roots both as configured and resolved, so a refusal never depends only on
 the links as they are now. A path in a root that several builds share (two builds of one repository
-share the checkout and the worktrees folder) is checked against each build's protected list; a `~/`
-path is read under every build user's home.
+share the checkout and the worktrees folder) is checked against each build's protected list. A
+reading in any repository is also checked against every build's `**/` patterns. A `~/` path is read
+under every build user's home.
 
 **Accepted limits.** The guard cannot see:
 - a hard link to a protected file (the same file under another name);
@@ -261,6 +271,10 @@ path is read under every build user's home.
 - what shell text hides: globs (`rm CLAUDE.*`), a protected path named from a folder other than the
   repository root, a path reached through `cd`, variables, aliases defined outside the command,
   scripts, and GraphQL or API bodies read from a file (the list in `src/guard/shell.rs`);
+- commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
+  allowed because sessions rely on them: the runbook's `git worktree add -b` tracks the integration
+  branch. Git's default push mode will not push to a differently named upstream, and a push to the
+  base or integration branch by any route is refused by its ruleset (layer 2);
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
   branches and on tags; area branches are unprotected by design.
