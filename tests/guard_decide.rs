@@ -703,3 +703,50 @@ fn git_config_in_a_build_users_home() {
         failures.join("\n")
     );
 }
+
+/// A build whose protected pattern does not parse (set on a loaded config, past
+/// validation): the edit tools and Bash refuse rather than skip its list.
+#[test]
+fn an_unparseable_pattern_refuses() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let mut bad = t.build.clone();
+    bad.protected_extra = vec!["src/*.rs".into()];
+    let rows: Vec<(&str, Value, Expect)> = vec![
+        (
+            "write src",
+            event(
+                "Write",
+                json!({"file_path": format!("{wt}/src/a.rs"), "content": ""}),
+                &wt,
+            ),
+            Expect::Refuse("src/*.rs"),
+        ),
+        (
+            "edit elsewhere",
+            event("Edit", json!({"file_path": "/tmp/x"}), &wt),
+            Expect::Refuse("src/*.rs"),
+        ),
+        (
+            "bash ls",
+            event("Bash", json!({"command": "ls"}), &wt),
+            Expect::Refuse("src/*.rs"),
+        ),
+        (
+            "read still allowed",
+            event("Read", json!({"file_path": "src/a.rs"}), &wt),
+            Expect::Allow,
+        ),
+    ];
+    for builds in [vec![bad.clone()], vec![t.build.clone(), bad.clone()]] {
+        let failures: Vec<String> = rows
+            .iter()
+            .filter_map(|(name, ev, want)| run(name, ev, &builds, &t.homes, want))
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "failing rows:\n{}",
+            failures.join("\n")
+        );
+    }
+}
