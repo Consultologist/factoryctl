@@ -8,7 +8,8 @@ name (the config file's name without `.toml`).
 own user, apart from the sessions ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
 **Decided (2026-11-22):** `run` has a background and a foreground mode, `log` shows the driver's
 own events, `accept config` and `grant sessions` are commands of their own, and every command reads
-as a sentence (below). **Proposed:** `status`, `version`, and the details below.
+as a sentence (below). **Decided (2026-11-23):** `status` (with `--json`), `rulings`, `events`
+and the integrations through them. **Proposed:** `version`, and the details below unless marked.
 
 **The sentence form (Decided, 2026-11-22):**
 - **A command with more than one mode names it**, as a word after the command: `run background`,
@@ -32,9 +33,9 @@ as a sentence (below). **Proposed:** `status`, `version`, and the details below.
 | `factoryctl log follow <build>` | driver user | no |
 | `factoryctl watch text <build> [<area>]` | driver user | no |
 | `factoryctl watch raw <build> [<area>]` | driver user | no |
-| `factoryctl status <build> [--json]` (proposed) | driver user; the GitHub part needs only `gh` | no |
-| `factoryctl events <build>` (proposed) | driver user | no |
-| `factoryctl rulings <build> [<area>]` (proposed) | driver user; needs only `gh` | no |
+| `factoryctl status <build> [--json]` | driver user; the GitHub part needs only `gh` | no |
+| `factoryctl events <build>` | driver user | no |
+| `factoryctl rulings <build> [<area>]` | driver user; needs only `gh` | no |
 | `factoryctl stop session <build>` | driver user | the stop file only |
 | `factoryctl stop area <build>` | driver user | the stop file only |
 | `factoryctl stop clear <build>` | driver user | the stop file only |
@@ -81,7 +82,7 @@ area (default: the first not yet built).
 1. the config loads and validates; it is root-owned and writable by neither the driver user nor the
    build user (**new, B6**); `run` is running as the configured driver user;
 2. no other driver holds the build's lock (**new, B5**; an advisory lock in the driver user's
-   runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Proposed**, [05](05-configuration.md#which-convention-each-file-follows));
+   runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Decided** 2026-11-23, [05](05-configuration.md#which-convention-each-file-follows));
 3. no `ANTHROPIC_API_KEY` in the environment sessions will get (**new, B6**: it would move billing to
    the API);
 4. the build's checkout exists and the driver can read it; the runbook exists in it;
@@ -233,9 +234,9 @@ its `tail | jq` pipeline.
 - Starts with the last 20 entries of the current log.
 - Read-only: stopping it (Ctrl-C) never affects the build.
 
-## `factoryctl events <build>` (proposed)
+## `factoryctl events <build>`
 
-**Proposed (2026-11-23).** What the driver does, as a stream other programs can read: one JSON
+**Decided (2026-11-23, approved by the owner).** What the driver does, as a stream other programs can read: one JSON
 object per line, for as long as the build runs (it starts with the events of the current run so
 far). Read-only, like `log` and `watch`; it is the driver's log in a fixed shape, and `log show|
 follow` stay the way to read it as text.
@@ -245,15 +246,15 @@ follow` stay the way to read it as text.
 - **The events:** `run_started`; `session_started` (area, session number); `session_ended` (area,
   exit code); `gate_waiting` (area, why: checks, a ruling not yet read, …); `area_built` (area, pull
   request); `stopped_for_owner` (area, why: `needs-decision`, a protected file, a tamper refusal,
-  …); `run_ended` (exit code). The list and the fields are **Proposed**; plan 3 fixes them.
+  …); `run_ended` (exit code). The events are decided; plan 3 fixes their exact fields.
 - **What it carries:** names, numbers and reasons the driver wrote. It never carries a token, and
   text that came from GitHub (an issue title) is a string field, never something to run.
 - `factoryctl status <build> --json` gives the same snapshot as `status`, for a program that starts
   in the middle of a run.
 
-## Integrations (proposed)
+## Integrations
 
-**Proposed (2026-11-23).** factoryctl itself knows no terminal multiplexer, editor or dashboard, and
+**Decided (2026-11-23, approved by the owner).** factoryctl itself knows no terminal multiplexer, editor or dashboard, and
 runs no code of theirs. A tool that wants to show the build reads `events` and `status --json`
 through an **adapter** of its own: a plugin of that tool, a script, or anything that can run a
 command and read its output. A new tool needs a new adapter, never a change to factoryctl; a broken
@@ -317,7 +318,9 @@ Lists the configured builds (one per config file), with each one's repository an
 whether its driver is running (in the background or the foreground), its last exit code, and
 whether a stop is pending, and of which kind.
 
-## `factoryctl status <build> [--json]` (proposed)
+## `factoryctl status <build> [--json]`
+
+**Decided (2026-11-23, approved by the owner).**
 
 One table of the build's areas read from GitHub: built (with its PR and merge), in progress (its
 branch's last commit, how far it is behind the integration branch, its PR and checks), blocked
@@ -333,7 +336,9 @@ area's progress is its branch's commits, not its plan's ticked steps: a session 
 the end. An area branch is deleted when its PR merges, so a built area has no branch to compare:
 that is normal, not an error. (From `TODO/2026-11-23-check-github-proposal.md`, item 1.)
 
-## `factoryctl rulings <build> [<area>]` (proposed)
+## `factoryctl rulings <build> [<area>]`
+
+**Decided (2026-11-23, approved by the owner).**
 
 The owner's comments on each area issue (or one area's), oldest first, each marked **read** or
 **not yet read**: not yet read when its `updated_at` is later than the start of the area's last

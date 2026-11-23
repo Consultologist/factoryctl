@@ -15,7 +15,7 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | `<state>/<build>/logs/` | driver user | session logs, merge errors |
 | `<state>/<build>/stop` | driver user | the stop file |
 | `<state>/<build>/sessions.toml` | driver user | sessions used per area, across runs (B2) |
-| `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Proposed (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
+| `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init` from the templates in `/usr/share/factoryctl/` ([07](07-build-server.md#the-session-service)) |
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the baseline fingerprint of the build user's configuration, kept by the session service's root step ([06](06-safety.md#6-the-tamper-check-before-every-session)) |
 
@@ -35,7 +35,7 @@ check compared them with `main`. Root ownership replaces that for factoryctl's o
 
 ### Which convention each file follows
 
-**Proposed (2026-11-23).** The XDG Base Directory specification covers a user's own files; the
+**Decided (2026-11-23, approved by the owner).** The XDG Base Directory specification covers a user's own files; the
 Filesystem Hierarchy Standard (FHS) covers system files. factoryctl follows XDG for the driver
 user's own files and FHS for everything root-owned. It never reads an XDG environment variable to
 find a file: every path is either fixed in the code, a setting in the root-owned config, or built
@@ -120,7 +120,7 @@ present; for a list, an empty list is a valid answer.
 | `folder_links` | a link to a folder that is not in GitHub's tree: `"inside-checkout"` accepts it when its target is inside the same checkout (not in a `.git`), its own path is not protected and no root-anchored protected pattern lies under it; `"refuse"` stops the build ([06](06-safety.md#6-the-tamper-check-before-every-session)) | required | `"refuse"` |
 | `submodules` | a protected file inside a submodule: `"refuse"` stops the build; the only value for now (`"compare"`, against the submodule's own tree at its commit, if a build needs it) | required | `"refuse"` |
 
-**Proposed** (question 24, decided 2026-11-23: the choice is explicit, per build). The run log lists
+**Decided** (question 24, 2026-11-23: the choice is explicit, per build; the keys approved by the owner). The run log lists
 every folder link the check accepted. Links to files follow fixed rules, not this setting
 ([06](06-safety.md#6-the-tamper-check-before-every-session)).
 

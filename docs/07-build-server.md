@@ -274,7 +274,7 @@ the server's cgroup is under `user@<uid>.service`, not a `session-N.scope`.
 No multiplexer runs as `<builder>`: its socket can type into its panes, so a session that could
 open it could act in the driver's terminal ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
 To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
-([04](04-commands.md#integrations-proposed)).
+([04](04-commands.md#integrations)).
 
 ## GitHub access
 

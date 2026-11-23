@@ -91,12 +91,12 @@ running the driver as root would make any bug in it a root bug
   through the API) or by a root step that only reads files (the build user's configuration), never
   by a program running as the build user (layer 6). The build user's side of `doctor` (its Claude Code login, its keys, signing) does run
   through the service, but only as setup advice: no merge or session depends on it.
-- **A session never reaches the driver's terminal (Proposed, 2026-11-23).** A terminal
+- **A session never reaches the driver's terminal (Decided, 2026-11-23).** A terminal
   multiplexer (herdr, tmux, …) usually has a socket that can send input to its panes and read them
   (herdr's does: [socket API](https://herdr.dev/tui/docs/socket-api/)). A session that could open
   it could type commands into the driver's own terminal, as the driver: the boundary this layer
   exists for. So the multiplexer, and every integration adapter
-  ([04](04-commands.md#integrations-proposed)), runs as the driver user, never the build user; its
+  ([04](04-commands.md#integrations)), runs as the driver user, never the build user; its
   socket is in that user's home or runtime folder, which the build user cannot read; and a session
   starts from the service's environment, so no `HERDR_*`, `TMUX` or similar variable reaches it.
   `doctor` checks that no multiplexer runs as the build user and that the build user cannot open the
@@ -433,7 +433,7 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   session files the walk never sees, so it fails unless the build's `[tamper] folder_links` is
   `"inside-checkout"` and its target is inside the checkout (not in a `.git`), its own path is not
   protected and no root-anchored pattern lies under it (the walk already reads the target; the run
-  log lists each link accepted; **Proposed**, question 24); a link to a file outside would hand it the build user's own
+  log lists each link accepted; **Decided**, question 24); a link to a file outside would hand it the build user's own
   settings or another build's files. A link GitHub has outside the protected paths may be missing
   from the checkout.
 - **Submodules and nested repositories** are walked like any folder, their `.git` skipped: a
