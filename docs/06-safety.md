@@ -249,13 +249,15 @@ and push settings hide what a command does"); where a push goes, `git remote` in
 changes where a push goes"); or another configuration, home or git directory, `safe.bareRepository`
 included ("this points git at another configuration, home or git directory").
 
-**Every build on the server counts, where it means something.** An edit is checked against its own
-build's full protected list, and against every build's `**/` patterns. A Bash command is checked
-against every build's base and integration branches, `**/` patterns, Claude Code and git
-configuration paths, and the session-socket folder, wherever it runs: a command run in one build's
-folder can reach another build's repository. A build's rooted patterns and its `forbid_commands`
-apply only to commands run in its own folders (or in a folder that is not exactly one build's, where
-every build's apply): they mean nothing in another build's repository.
+**Every build on the server counts.** An edit tool sees the real path. It is checked against its
+own build's full protected list and against every build's `**/` patterns. A build's root-anchored
+patterns apply to edits only inside that build's repositories. A Bash command is checked against the
+rules of every build, wherever it runs: base and integration branches, protected patterns
+(root-anchored and `**/`), `forbid_commands`, the Claude Code and git configuration paths and the
+session-socket folder. Shell text cannot tell reliably which repository a command touches, and the
+working folder is the session's own (it can `cd`). So one build's `forbid_commands` and
+root-anchored patterns apply to Bash commands everywhere on the server, and builds that share a
+server should agree on them.
 
 **An edit tool's path is read in up to six ways,** and refused if any reading is protected or cannot
 be checked. The path as written and lexically cleaned (`..` applied without the file system) are each
