@@ -38,6 +38,7 @@ fn not_labelled_is_no() {
     let (_t, cfg) = cfg();
     // Another label, and the right label in the wrong case, do not count.
     let upper = cfg.labels.built.to_uppercase();
+    assert_ne!(upper, cfg.labels.built, "the wrong-case label must differ");
     for labels in [vec!["other"], vec![upper.as_str()], vec![]] {
         let gh = FakeGh::new();
         let got = is_built(&gh, &cfg, "00", &issue(&cfg, &labels)).unwrap();

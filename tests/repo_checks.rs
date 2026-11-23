@@ -373,3 +373,101 @@ fn hash_api_error_fails() {
     );
     assert!(check_hash_algorithm(&f, &c).is_err());
 }
+
+/// A malformed rule on the base branch fails closed, naming what it lacks, even when every
+/// other rule is in place.
+#[test]
+fn malformed_branch_rule_table() {
+    let c = cfg();
+    let rows: [(&str, Value, &str); 3] = [
+        (
+            "rule_without_ruleset_id",
+            json!({ "type": "deletion" }),
+            "have a rule without a ruleset_id",
+        ),
+        (
+            "rule_without_type",
+            json!({ "ruleset_id": 1 }),
+            "has no type",
+        ),
+        (
+            "status_checks_without_list",
+            json!({ "type": "required_status_checks", "ruleset_id": 1, "parameters": {} }),
+            "lists no checks",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, extra, want) in rows {
+        let mut f = FakeGh::new();
+        let mut rules: Vec<Value> = ALL.iter().map(|k| rule(k, 1, &["test"])).collect();
+        rules.push(extra);
+        f.on(
+            Method::Get,
+            &rules_path(&c, &c.base_branch),
+            Ok(Value::Array(rules)),
+        );
+        f.on(
+            Method::Get,
+            &ruleset_path(&c, 1),
+            Ok(json!({ "id": 1, "enforcement": "active" })),
+        );
+        script_branch(
+            &mut f,
+            &c,
+            &c.integration_branch,
+            2,
+            &ALL,
+            &["test"],
+            "active",
+        );
+        match check_branch_rules(&f, &c) {
+            Err(errs) if errs.iter().any(|e| e.contains(want)) => {}
+            other => failures.push(format!("row {name}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+fn tags_list_path(c: &BuildConfig) -> String {
+    format!(
+        "repos/{}/rulesets?includes_parents=true&per_page=100&page=1",
+        c.repository
+    )
+}
+
+/// An active tag ruleset in the list without an id cannot be read: a failure.
+#[test]
+fn tag_list_entry_without_id_fails() {
+    let c = cfg();
+    let mut f = FakeGh::new();
+    f.on(
+        Method::Get,
+        &tags_list_path(&c),
+        Ok(json!([{ "name": "tags", "target": "tag", "enforcement": "active" }])),
+    );
+    let errs = check_tag_ruleset(&f, &c).unwrap_err();
+    assert_eq!(errs, ["A tag ruleset in the list has no id."]);
+}
+
+/// The list calls the ruleset active but its own detail says evaluate: the detail wins.
+#[test]
+fn tag_list_active_detail_evaluate_fails() {
+    let c = cfg();
+    let t = ["creation", "update", "deletion"];
+    let mut f = FakeGh::new();
+    f.on(
+        Method::Get,
+        &tags_list_path(&c),
+        Ok(json!([{ "id": 9, "name": "tags", "target": "tag", "enforcement": "active" }])),
+    );
+    f.on(
+        Method::Get,
+        &ruleset_path(&c, 9),
+        Ok(tag_detail(&["~ALL"], &[], &t, "tag", "evaluate")),
+    );
+    let errs = check_tag_ruleset(&f, &c).unwrap_err();
+    assert!(
+        errs[0].contains("has no active tag ruleset covering all tags"),
+        "{errs:?}"
+    );
+}

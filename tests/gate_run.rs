@@ -295,11 +295,17 @@ fn runs_without_total_count_never_merge() {
     assert!(puts(&gh).is_empty());
 }
 
+/// The head moves between two passes: pass 1 reads HEAD twice with checks pending, pass 2
+/// reads HEAD2 and merges it.
 #[test]
 fn head_moved_restarts() {
     let (_t, cfg, protected) = m39();
     let mut script = Script::good(&cfg);
-    script.details = vec![Ok(detail(&cfg, HEAD)), Ok(detail(&cfg, HEAD2))];
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD2)),
+    ];
     script.runs = vec![
         (runs_path(HEAD), Ok(pending())),
         (runs_path(HEAD2), Ok(green())),
@@ -647,7 +653,12 @@ fn head_keeps_moving_times_out() {
     let gh = script.fake(&cfg);
     let clock = FakeClock::new();
     let got = run(&gh, &clock, &cfg, &protected);
-    not_yet(&got, "PR #12");
+    assert_eq!(
+        got,
+        GateOutcome::NotYet(
+            "PR #12 kept changing while the gate was reading it for 2m".to_string()
+        )
+    );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
     assert!(puts(&gh).is_empty());
 }
