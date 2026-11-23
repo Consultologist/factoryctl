@@ -24,6 +24,7 @@ const FORBIDDEN_ARGS: &[&str] = &[
 
 /// Run every rule on the raw config with `{build}` already substituted.
 pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(), String> {
+    repository_form(raw)?;
     area_ids_unique(raw)?;
     area_placeholders(raw, area_branch)?;
     integration_differs(raw, integration_branch)?;
@@ -33,6 +34,22 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     notify(raw)?;
     protected_patterns(raw)?;
     Ok(())
+}
+
+fn repository_form(raw: &Raw) -> Result<(), String> {
+    let repo = &raw.build.repository;
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    let mut parts = repo.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(o), Some(n), None) if part_ok(o) && part_ok(n) => Ok(()),
+        _ => Err(format!(
+            "build.repository must be owner/name, not \"{repo}\""
+        )),
+    }
 }
 
 fn area_ids_unique(raw: &Raw) -> Result<(), String> {

@@ -70,6 +70,41 @@ fn invalid_configs() {
             "missing field",
         ),
         (
+            edit(
+                "repository = \"Consultologist/Consultologist-Blazor\"",
+                "repository = \"noslash\"",
+            ),
+            "repository",
+        ),
+        (
+            edit(
+                "repository = \"Consultologist/Consultologist-Blazor\"",
+                "repository = \"a/b/c\"",
+            ),
+            "repository",
+        ),
+        (
+            edit(
+                "repository = \"Consultologist/Consultologist-Blazor\"",
+                "repository = \"/name\"",
+            ),
+            "repository",
+        ),
+        (
+            edit(
+                "repository = \"Consultologist/Consultologist-Blazor\"",
+                "repository = \"owner/\"",
+            ),
+            "repository",
+        ),
+        (
+            edit(
+                "repository = \"Consultologist/Consultologist-Blazor\"",
+                "repository = \"own er/x\"",
+            ),
+            "repository",
+        ),
+        (
             edit("required_checks = [\"test\"]", "required_checks = []"),
             "required_checks",
         ),

@@ -400,6 +400,46 @@ mod area_lookups {
     }
 
     #[test]
+    fn odd_field_types_are_errors() {
+        let (_t, cfg) = cfg();
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &format!("{R}/pulls/12/files?per_page=100&page=1"),
+            json!([{"filename": "a", "previous_filename": 5}]),
+        );
+        assert!(pr_files(&gh, &cfg, 12).is_err());
+        let mut gh = FakeGh::new();
+        ok(
+            &mut gh,
+            &format!("{R}/pulls/12/files?per_page=100&page=1"),
+            json!([{"filename": "a", "previous_filename": null}]),
+        );
+        assert_eq!(pr_files(&gh, &cfg, 12).unwrap()[0].previous_filename, None);
+        let runs = |c: Value| {
+            let mut gh = FakeGh::new();
+            ok(
+                &mut gh,
+                &format!("{R}/commits/abc/check-runs?per_page=100&page=1"),
+                json!({"check_runs": [{"id": 1, "name": "t", "status": "completed", "conclusion": c}]}),
+            );
+            check_runs(&gh, &cfg, "abc")
+        };
+        assert!(runs(json!({})).is_err());
+        assert_eq!(runs(Value::Null).unwrap()[0].conclusion, None);
+    }
+
+    #[test]
+    fn repository_without_owner_is_error() {
+        let (_t, mut cfg) = cfg();
+        cfg.repository = "noslash".into();
+        let gh = FakeGh::new();
+        assert!(area_pr(&gh, &cfg, "00").is_err());
+        assert!(merged_area_pr(&gh, &cfg, "00").is_err());
+        assert!(gh.calls().is_empty());
+    }
+
+    #[test]
     fn owner_comment_newer() {
         let (_t, cfg) = cfg();
         let since = parse_time("2026-11-20T10:00:00Z").unwrap();

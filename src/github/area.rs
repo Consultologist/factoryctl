@@ -77,6 +77,15 @@ fn str_of<'a>(v: &'a Value, key: &str, what: &str) -> Result<&'a str, GhError> {
         .ok_or_else(|| err(format!("{what}: no text \"{key}\"")))
 }
 
+/// Absent or null is `None`; present and not a string is an error.
+fn opt_str(v: &Value, key: &str, what: &str) -> Result<Option<String>, GhError> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(err(format!("{what}: \"{key}\" is not text"))),
+    }
+}
+
 fn labels_of(v: &Value, what: &str) -> Result<Vec<String>, GhError> {
     let list = v
         .get("labels")
@@ -96,9 +105,17 @@ fn area_branch(cfg: &BuildConfig, area: &str) -> String {
 }
 
 /// `<owner of the repository>:<area branch>`, percent-encoded for `head=`.
-fn head_param(cfg: &BuildConfig, area: &str) -> String {
-    let owner = cfg.repository.split('/').next().unwrap_or("");
-    enc(&format!("{owner}:{}", area_branch(cfg, area)))
+fn head_param(cfg: &BuildConfig, area: &str) -> Result<String, GhError> {
+    let owner = match cfg.repository.split_once('/') {
+        Some((o, n)) if !o.is_empty() && !n.is_empty() => o,
+        _ => {
+            return Err(err(format!(
+                "repository \"{}\" is not owner/name",
+                cfg.repository
+            )));
+        }
+    };
+    Ok(enc(&format!("{owner}:{}", area_branch(cfg, area))))
 }
 
 /// The area's issue: carries the area label, is not a pull request, and its title starts with the
@@ -142,7 +159,7 @@ fn area_prs(
         "{}/pulls?state={state}&base={}&head={}",
         repo(cfg),
         enc(&cfg.integration_branch),
-        head_param(cfg, area)
+        head_param(cfg, area)?
     );
     get_all(gh, &path, None)
 }
@@ -191,10 +208,7 @@ pub fn pr_files(gh: &dyn Gh, cfg: &BuildConfig, number: u64) -> Result<Vec<PrFil
         .map(|f| {
             Ok(PrFile {
                 filename: str_of(f, "filename", "a PR file")?.to_string(),
-                previous_filename: f
-                    .get("previous_filename")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                previous_filename: opt_str(f, "previous_filename", "a PR file")?,
             })
         })
         .collect()
@@ -212,10 +226,7 @@ pub fn check_runs(gh: &dyn Gh, cfg: &BuildConfig, sha: &str) -> Result<Vec<Check
             id: u64_of(c, "id", "a check run")?,
             name: str_of(c, "name", "a check run")?.to_string(),
             status: str_of(c, "status", "a check run")?.to_string(),
-            conclusion: c
-                .get("conclusion")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            conclusion: opt_str(c, "conclusion", "a check run")?,
         })
     })
     .collect()
