@@ -474,6 +474,9 @@ fn git_config_outside_rule_11() {
         ("export GIT_CONFIG_GLOBAL=/tmp/x", false),
         ("GIT_DIR=/tmp/bare git push origin x", false),
         ("git --git-dir=/tmp/bare push origin x", false),
+        // Undoing the server's `safe.bareRepository=explicit` (docs/07).
+        ("git -c safe.bareRepository=all status", false),
+        ("git config --global safe.bareRepository all", false),
         // Still allowed.
         ("cat ~/.gitconfig", true),
         ("git config user.name x", true),

@@ -33,10 +33,10 @@ const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
 const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// The keys that make a git command do something other than it says: aliases
-/// and push settings, and the keys that read configuration from another file.
-/// Git section and key names are case-insensitive.
-const GIT_KEYS: &str =
-    r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.|include\.path\b|includeif\.)";
+/// and push settings, the keys that read configuration from another file, and
+/// `safe.bareRepository` (the server sets it to `explicit`, docs/07). Git
+/// section and key names are case-insensitive.
+const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.|include\.path\b|includeif\.|safe\.barerepository\b)";
 /// The build's session socket and its runtime folder.
 pub const RUN_DIR: &str = "/run/factoryctl";
 
