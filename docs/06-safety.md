@@ -249,9 +249,13 @@ and push settings hide what a command does"); where a push goes, `git remote` in
 changes where a push goes"); or another configuration, home or git directory, `safe.bareRepository`
 included ("this points git at another configuration, home or git directory").
 
-**Every build on the server counts.** A Bash command is checked against the rules of every build,
-wherever it runs: a command run in one build's folder can reach another build's repository. The
-edit tools are checked against every build too.
+**Every build on the server counts, where it means something.** An edit is checked against its own
+build's full protected list, and against every build's `**/` patterns. A Bash command is checked
+against every build's base and integration branches, `**/` patterns, Claude Code and git
+configuration paths, and the session-socket folder, wherever it runs: a command run in one build's
+folder can reach another build's repository. A build's rooted patterns and its `forbid_commands`
+apply only to commands run in its own folders (or in a folder that is not exactly one build's, where
+every build's apply): they mean nothing in another build's repository.
 
 **An edit tool's path is read in up to six ways,** and refused if any reading is protected or cannot
 be checked. The path as written and lexically cleaned (`..` applied without the file system) are each
@@ -278,6 +282,13 @@ under every build user's home.
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
   branches and on tags; area branches are unprotected by design.
+
+**Accepted over-refusals.** The guard refuses some harmless commands, because reading the text
+cannot tell them apart:
+- `git config --get` of a refused key (`branch.main.merge`, `remote.origin.url`) is refused as well
+  as setting it. Use `git rev-parse --abbrev-ref @{u}` or `git remote get-url` instead;
+- a writing command that mentions `.claude` as a plain word anywhere (`rsync --exclude=.claude`) is
+  refused.
 
 The repository's protected paths and the build user's configuration (`~/.gitconfig`, `.git/config`
 and `.git/hooks/` included) are checked again before every session by the tamper check and the root
