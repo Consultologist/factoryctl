@@ -18,6 +18,14 @@ GitHub, each item becomes an issue there and this file is deleted.
 - [ ] **One style for messages before `run` prints them:** the gate's reasons and the tamper
       messages are lowercase fragments; `repo_checks` writes sentences with advice.
 - [ ] **The driver acts on `Built::LabelWithoutMerge`** (exit 3).
+- [ ] **A ruling holds the merge, then starts a session:** when the gate answers `NotYet` because
+      of an owner comment newer than the last session's start, the driver starts another session
+      (which reads it), never stops; a table row for it in the driver's tests
+      ([06, layer 3](../docs/06-safety.md#3-the-gate-factoryctl);
+      `TODO/2026-11-23-check-github-proposal.md`, item 3).
+- [ ] **`status` and `rulings`** ([04](../docs/04-commands.md)): build both from plan 2's lookups
+      and the driver's state; `rulings` uses `owner_comment_since`'s rule (`updated_at` against the
+      session's start).
 - [ ] **`[tamper]` in the config** (question 24, decided): `folder_links` (`"inside-checkout"` or
       `"refuse"`) and `submodules` (`"refuse"`), both required; build `"inside-checkout"` in the
       tamper check with table tests (a link to a folder in the checkout passes; one whose path is

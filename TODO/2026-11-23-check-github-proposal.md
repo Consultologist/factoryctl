@@ -1,6 +1,13 @@
 # Proposal: what "check GitHub" does, and what factoryctl could take over
 
-**Status: Proposed** (2026-11-23), for factoryctl's agent to take into the design with the owner.
+**Status: taken into the design** (2026-11-23), with the owner: items 1 and 2 are `status` and
+`rulings` in [04](../docs/04-commands.md) (proposed), built in plan 3; item 3 was already the gate's
+rule (built in plan 2, [06](../docs/06-safety.md#3-the-gate-factoryctl)), and plan 3's driver starts
+the next session; item 4 is question 27 in [10](../docs/10-open-questions.md) (open, after the first
+factoryctl build); item 5 holds: factoryctl posts only its own `built` comment. Delete this note
+when plan 3 is built.
+
+Originally **Proposed** (2026-11-23), for factoryctl's agent to take into the design with the owner.
 Written by the agent that watched the M39 build from the laptop, where the owner's "check GitHub"
 was the main way of following the build. Nothing here is decided.
 
