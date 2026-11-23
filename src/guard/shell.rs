@@ -35,9 +35,10 @@ const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// The keys that make a git command do something other than it says: aliases
 /// and push settings, where a push goes (`url.*`, `remote.<r>.url` and
 /// `pushurl`), the keys that read configuration from another file, and
-/// `safe.bareRepository` (the server sets it to `explicit`, docs/07). Git
-/// section and key names are case-insensitive.
-const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror|url|pushurl)\b|\burl\.|push\.|include\.path\b|includeif\.|safe\.barerepository\b)";
+/// `safe.bareRepository` (the server sets it to `explicit`, docs/07), and the
+/// keys that pick the remote a push goes to (`remote.pushDefault`,
+/// `branch.<b>.pushRemote`). Git section and key names are case-insensitive.
+const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror|url|pushurl)\b|\burl\.|push\.|include\.path\b|includeif\.|safe\.barerepository\b|remote\.pushdefault\b|branch\.\S+\.pushremote\b)";
 /// The build's session socket and its runtime folder.
 pub const RUN_DIR: &str = "/run/factoryctl";
 
@@ -262,7 +263,7 @@ impl ShellRules {
             push: re(&format!(r"{GIT}push\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
             git_keys: re(&format!(
-                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b"
+                r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){GIT_KEYS}|{GIT}config\b[^;&|\n]*{GIT_KEYS}|{GIT}remote(?:\s+-\S+)*\s+(?:add|set-url|rename)\b|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}git-dir\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b"
             ))?,
             graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
@@ -539,7 +540,8 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 }
 
 /// Rule 11: a git alias, a push setting or an include, given with `-c` or
-/// `git config`, or git pointed at another configuration or git directory
+/// `git config`, a remote added, renamed or pointed elsewhere with `git remote`,
+/// or git pointed at another configuration or git directory
 /// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`,
 /// `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`, `HOME` or `XDG_CONFIG_HOME`
 /// as a bare word, not `$HOME` or `${HOME}`, since a shell sets a variable in

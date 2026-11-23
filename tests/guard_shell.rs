@@ -522,6 +522,19 @@ fn where_a_push_goes() {
         ("export XDG_CONFIG_HOME=/tmp/x", false),
         ("GIT_COMMON_DIR=/tmp/x git push origin x", false),
         ("GIT_WORK_TREE=/tmp/x git add a", false),
+        // The follow-up: `git remote` writes `remote.<r>.url` too, and the
+        // keys that pick the remote a push goes to.
+        ("git remote add evil git@x:o/r", false),
+        ("git remote set-url origin git@x:o/r", false),
+        ("git remote set-url --push origin x", false),
+        ("git remote rename origin o2", false),
+        ("git -C dir remote add evil git@x:o/r", false),
+        ("git remote -v add evil git@x:o/r", false),
+        ("git config remote.pushDefault evil", false),
+        ("git -c branch.main.pushRemote=evil push", false),
+        ("git config Branch.main.PushRemote evil", false),
+        ("git remote get-url origin", true),
+        ("git remote show origin", true),
         // Still allowed.
         ("echo $HOME", true),
         ("cd $HOME", true),
