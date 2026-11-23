@@ -25,7 +25,8 @@ should be built before the owner approves the design; the next steps are:
 | Path | Holds |
 |---|---|
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
-| `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl` |
+| `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next |
+| `TODO/v2/` | ideas for a second version (role users, a review stage, other shapes of work). **Not for v1:** v1 is the M39 shape |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
 | `reference/*.md` | facts gathered while building and running M39, and checked against the official docs: Claude Code, GitHub, systemd, the run's lessons |
