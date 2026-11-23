@@ -405,6 +405,10 @@ fn reasons_name_the_rule() {
             "this changes where a push goes",
         ),
         (
+            "git config branch.main.merge refs/heads/x",
+            "this changes where a push goes",
+        ),
+        (
             "GIT_DIR=/tmp/bare git status",
             "this points git at another configuration, home or git directory",
         ),
@@ -577,6 +581,12 @@ fn where_a_push_goes() {
         ("git config remote.pushDefault evil", false),
         ("git -c branch.main.pushRemote=evil push", false),
         ("git config Branch.main.PushRemote evil", false),
+        ("git config branch.m39-area-03.remote evil", false),
+        ("git -c branch.main.merge=refs/heads/main push", false),
+        ("git config Branch.x.Merge y", false),
+        ("git --config-env=branch.main.remote=V push", false),
+        ("git branch -u origin/m39-area-03", true),
+        ("git branch --set-upstream-to=origin/m39-area-03", true),
         ("git remote get-url origin", true),
         ("git remote show origin", true),
         // Still allowed.

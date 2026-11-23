@@ -41,9 +41,9 @@ const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 const ALIAS_KEYS: &str =
     r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.|include\.path\b|includeif\.)";
 /// Where a push goes: `url.*`, `remote.<r>.url` and `pushurl`, and the keys that
-/// pick the remote (`remote.pushDefault`, `branch.<b>.pushRemote`).
-const PUSH_TARGET_KEYS: &str =
-    r"(?i:\burl\.|remote\.\S+\.(?:url|pushurl)\b|remote\.pushdefault\b|branch\.\S+\.pushremote\b)";
+/// pick the remote or the branch (`remote.pushDefault`, `branch.<b>.pushRemote`,
+/// `branch.<b>.remote` and `merge`).
+const PUSH_TARGET_KEYS: &str = r"(?i:\burl\.|remote\.\S+\.(?:url|pushurl)\b|remote\.pushdefault\b|branch\.\S+\.(?:pushremote|remote|merge)\b)";
 /// `safe.bareRepository` (the server sets it to `explicit`, docs/07): it lets
 /// git use another git directory.
 const OTHER_DIR_KEYS: &str = r"(?i:safe\.barerepository\b)";
