@@ -251,7 +251,8 @@ pub fn check_runs(gh: &dyn Gh, cfg: &BuildConfig, sha: &str) -> Result<CheckRuns
     Ok(CheckRuns { runs, total })
 }
 
-/// True if the owner commented or edited a comment on the issue after `since`.
+/// True if the owner commented or edited a comment on the issue after `since`. A comment whose
+/// `user` is absent or null (a deleted account) is not the owner's.
 pub fn owner_comment_since(
     gh: &dyn Gh,
     cfg: &BuildConfig,
@@ -268,13 +269,15 @@ pub fn owner_comment_since(
     );
     let mut found = false;
     for c in get_all(gh, &path, None)? {
-        let login = c
-            .get("user")
-            .map(|u| str_of(u, "login", "a comment's user"))
-            .transpose()?
-            .ok_or_else(|| err("a comment has no \"user\"".to_string()))?;
+        // A deleted account's comment has a null user: not the owner. A user without a text
+        // login is unreadable.
+        let login = match c.get("user") {
+            None | Some(Value::Null) => None,
+            Some(u) => Some(str_of(u, "login", "a comment's user")?),
+        };
         let updated = parse_time(str_of(&c, "updated_at", "a comment")?)?;
-        if login.eq_ignore_ascii_case(&cfg.gate.owner) && updated > since {
+        let by_owner = login.is_some_and(|l| l.eq_ignore_ascii_case(&cfg.gate.owner));
+        if by_owner && updated > since {
             found = true;
         }
     }

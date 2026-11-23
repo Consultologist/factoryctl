@@ -519,13 +519,36 @@ mod area_lookups {
                 "row {row}"
             );
         }
-        let mut bad = FakeGh::new();
+        // A deleted account's comment has a null user; an absent user is read the same way:
+        // not the owner. A user without a text login is unreadable.
+        let users: [(&str, Value, Option<bool>); 5] = [
+            ("null user", json!({"user": null}), Some(false)),
+            ("absent user", json!({}), Some(false)),
+            ("user without login", json!({"user": {}}), None),
+            ("null login", json!({"user": {"login": null}}), None),
+            ("login not text", json!({"user": {"login": 7}}), None),
+        ];
+        for (row, mut c, want) in users {
+            c["updated_at"] = json!("2026-11-20T11:00:00Z");
+            let mut gh = FakeGh::new();
+            ok(&mut gh, &path, json!([c]));
+            let got = owner_comment_since(&gh, &cfg, 5, since);
+            match want {
+                Some(w) => assert_eq!(got.ok(), Some(w), "row {row}"),
+                None => assert!(got.is_err(), "row {row}: {got:?}"),
+            }
+        }
+        // A null user does not hide the owner's comment beside it.
+        let mut both = FakeGh::new();
         ok(
-            &mut bad,
+            &mut both,
             &path,
-            json!([{"updated_at": "2026-11-20T11:00:00Z"}]),
+            json!([
+                {"user": null, "updated_at": "2026-11-20T11:00:00Z"},
+                {"user": {"login": "owner"}, "updated_at": "2026-11-20T11:00:00Z"}
+            ]),
         );
-        assert!(owner_comment_since(&bad, &cfg, 5, since).is_err());
+        assert!(owner_comment_since(&both, &cfg, 5, since).unwrap());
         let _: OffsetDateTime = since;
     }
 
