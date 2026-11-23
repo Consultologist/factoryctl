@@ -113,6 +113,17 @@ present; for a list, an empty list is a valid answer.
 | `merge_method` | `merge`, `squash` or `rebase` | required | `"merge"` |
 | `check_minutes` | how long to wait for checks to finish | required | `120` |
 
+### `[tamper]`
+
+| Key | Meaning | Default | M39 |
+|---|---|---|---|
+| `folder_links` | a link to a folder that is not in GitHub's tree: `"inside-checkout"` accepts it when its target is inside the same checkout (not in a `.git`), its own path is not protected and no root-anchored protected pattern lies under it; `"refuse"` stops the build ([06](06-safety.md#6-the-tamper-check-before-every-session)) | required | `"refuse"` |
+| `submodules` | a protected file inside a submodule: `"refuse"` stops the build; the only value for now (`"compare"`, against the submodule's own tree at its commit, if a build needs it) | required | `"refuse"` |
+
+**Proposed** (question 24, decided 2026-11-23: the choice is explicit, per build). The run log lists
+every folder link the check accepted. Links to files follow fixed rules, not this setting
+([06](06-safety.md#6-the-tamper-check-before-every-session)).
+
 ### `[protected]`
 
 | Key | Meaning | Default | M39 |
@@ -227,6 +238,10 @@ required_checks = ["test"]
 accepted_conclusions = ["success", "skipped", "neutral"]
 merge_method = "merge"
 check_minutes = 120
+
+[tamper]
+folder_links = "refuse"
+submodules = "refuse"
 
 [protected]
 extra = []

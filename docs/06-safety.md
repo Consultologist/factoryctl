@@ -160,6 +160,10 @@ factoryctl merges an area's pull request only when **all** of these hold:
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
   merge while a newer owner comment exists, so the next session applies it. *The owner* is the
   account named in the config (`[gate] owner`).
+  The tokens belong to machine accounts, never the owner's (**Decided**, question 25): a session's
+  own comment (the runbook has it post the PR's link on the issue) would otherwise count as a ruling
+  and hold every merge, and a session could write rulings the next session follows. `run` refuses a
+  driver token whose login is the owner.
 - **"Built" is checked, not trusted (A7c):** a session can set labels with its token. The driver
   treats an area as built only when its issue is labelled built **and** a merged PR from the area's
   branch into the integration branch exists. A `built` label without one stops the build (exit 3).
@@ -411,13 +415,17 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   in a `.git` (`node_modules/.bin`), or under `/usr` or `/opt` (a venv's `python ->
   /usr/bin/python3`); a link to a folder, a missing target, anything but a regular file, a
   protected file or any other file outside the checkout fails. A link to a folder would show a
-  session files the walk never sees; a link to a file outside would hand it the build user's own
+  session files the walk never sees, so it fails unless the build's `[tamper] folder_links` is
+  `"inside-checkout"` and its target is inside the checkout (not in a `.git`), its own path is not
+  protected and no root-anchored pattern lies under it (the walk already reads the target; the run
+  log lists each link accepted; **Proposed**, question 24); a link to a file outside would hand it the build user's own
   settings or another build's files. A link GitHub has outside the protected paths may be missing
   from the checkout.
 - **Submodules and nested repositories** are walked like any folder, their `.git` skipped: a
   protected file inside one (its own `CLAUDE.md` or `.claude/`) is not in GitHub's tree and fails
   the check, on purpose. A submodule at a protected path is compared by presence only, not by its
-  commit. A repository whose submodules hold such files cannot be built.
+  commit. A repository whose submodules hold such files cannot be built: `[tamper] submodules` is
+  `"refuse"`, its only value for now.
 - **Worktrees lie outside the checkout:** one inside it would be walked as part of the checkout, and
   its protected files would fail the check.
 - **When it runs:** after the stray-process check (layer 1). The walk resolves each folder by path,
