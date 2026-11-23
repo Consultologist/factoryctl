@@ -1,0 +1,463 @@
+mod common;
+
+use common::{TestHomes, fixture_build};
+use factoryctl::config::BuildConfig;
+use factoryctl::guard::event::HookEvent;
+use factoryctl::guard::tools::{Decision, decide};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+
+struct Tree {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    build: BuildConfig,
+    homes: TestHomes,
+}
+
+impl Tree {
+    fn new() -> Tree {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let build = fixture_build(&root);
+        fs::create_dir_all(build.checkout.join(".claude")).unwrap();
+        fs::create_dir_all(build.worktrees.join("m39-area-03/src")).unwrap();
+        fs::create_dir_all(build.worktrees.join("m39-area-03/docs")).unwrap();
+        fs::write(build.worktrees.join("m39-area-03/.git"), "gitdir: x").unwrap();
+        fs::create_dir_all(root.join("home/builder/.claude")).unwrap();
+        let homes = TestHomes(root.clone());
+        Tree {
+            _tmp: tmp,
+            root,
+            build,
+            homes,
+        }
+    }
+    fn wt(&self) -> String {
+        self.build
+            .worktrees
+            .join("m39-area-03")
+            .display()
+            .to_string()
+    }
+    fn checkout(&self) -> String {
+        self.build.checkout.display().to_string()
+    }
+    fn home(&self) -> String {
+        self.root.join("home/builder").display().to_string()
+    }
+}
+
+fn event(tool: &str, input: Value, cwd: &str) -> Value {
+    json!({
+        "session_id": "s",
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": input,
+        "cwd": cwd,
+    })
+}
+
+enum Expect {
+    Allow,
+    /// Refused, the reason containing this text.
+    Refuse(&'static str),
+}
+
+fn run(
+    name: &str,
+    ev: &Value,
+    builds: &[BuildConfig],
+    homes: &TestHomes,
+    want: &Expect,
+) -> Option<String> {
+    let bytes = serde_json::to_vec(ev).unwrap();
+    let parsed = match HookEvent::parse(&bytes) {
+        Ok(e) => e,
+        Err(e) => return Some(format!("{name}: parse failed: {e}")),
+    };
+    let got = decide(&parsed, builds, homes);
+    match (want, &got) {
+        (Expect::Allow, Decision::Allow) => None,
+        (Expect::Refuse(s), Decision::Refuse(r)) if r.contains(s) => None,
+        _ => Some(format!("{name}: got {got:?}")),
+    }
+}
+
+#[test]
+fn decide_table() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let co = t.checkout();
+    let home = t.home();
+    let rows: Vec<(&str, Value, Expect)> = vec![
+        // Allowed.
+        (
+            "read protected",
+            event("Read", json!({"file_path": ".github/ci.yml"}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "grep",
+            event("Grep", json!({"pattern": "x"}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "agent",
+            event("Agent", json!({"prompt": "x"}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "write src",
+            event(
+                "Write",
+                json!({"file_path": format!("{wt}/src/a.rs"), "content": ""}),
+                &wt,
+            ),
+            Expect::Allow,
+        ),
+        (
+            "edit tmp",
+            event("Edit", json!({"file_path": "/tmp/x"}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "multiedit relative src",
+            event("MultiEdit", json!({"file_path": "src/a.rs"}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "mcp get",
+            event("mcp__github__get_pull_request", json!({}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "mcp list",
+            event("mcp__github__list_commits", json!({}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "mcp search",
+            event("mcp__github__search_code", json!({}), &wt),
+            Expect::Allow,
+        ),
+        (
+            "bash cargo test",
+            event("Bash", json!({"command": "cargo test"}), &wt),
+            Expect::Allow,
+        ),
+        // Refused: edit tools on protected paths.
+        (
+            "write .github",
+            event(
+                "Write",
+                json!({"file_path": format!("{wt}/.github/ci.yml")}),
+                &wt,
+            ),
+            Expect::Refuse(".github/ci.yml is a protected path (.github/)"),
+        ),
+        (
+            "edit CLAUDE.md relative",
+            event(
+                "Edit",
+                json!({"file_path": "CLAUDE.md"}),
+                &format!("{wt}/docs"),
+            ),
+            Expect::Refuse("docs/CLAUDE.md is a protected path (**/CLAUDE.md)"),
+        ),
+        (
+            "notebook .claude in checkout",
+            event(
+                "NotebookEdit",
+                json!({"notebook_path": format!("{co}/.claude/n.ipynb")}),
+                &wt,
+            ),
+            Expect::Refuse("(**/.claude/)"),
+        ),
+        (
+            "write runbook",
+            event(
+                "Write",
+                json!({"file_path": format!("{wt}/docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md")}),
+                &wt,
+            ),
+            Expect::Refuse("BUILD-RUNBOOK.md is a protected path"),
+        ),
+        (
+            "write repo root",
+            event("Write", json!({"file_path": wt}), &wt),
+            Expect::Refuse("protected path"),
+        ),
+        (
+            "write home .claude",
+            event(
+                "Write",
+                json!({"file_path": format!("{home}/.claude/CLAUDE.md")}),
+                &wt,
+            ),
+            Expect::Refuse("Claude Code configuration"),
+        ),
+        (
+            "write ~/.claude",
+            event(
+                "Write",
+                json!({"file_path": "~/.claude/settings.json"}),
+                &wt,
+            ),
+            Expect::Refuse("Claude Code configuration"),
+        ),
+        (
+            "write ~/.claude.json",
+            event("Edit", json!({"file_path": "~/.claude.json"}), &wt),
+            Expect::Refuse("Claude Code configuration"),
+        ),
+        (
+            "write elsewhere CLAUDE.md",
+            event(
+                "Write",
+                json!({"file_path": "/tmp/elsewhere/CLAUDE.md"}),
+                &wt,
+            ),
+            Expect::Refuse("/tmp/elsewhere/CLAUDE.md is a protected path (**/CLAUDE.md)"),
+        ),
+        (
+            "write elsewhere .claude dir",
+            event(
+                "Write",
+                json!({"file_path": "/tmp/elsewhere/.claude/x"}),
+                &wt,
+            ),
+            Expect::Refuse("(**/.claude/)"),
+        ),
+        (
+            "write unexpandable ~",
+            event("Write", json!({"file_path": "~other/x"}), &wt),
+            Expect::Refuse("cannot be expanded"),
+        ),
+        // Refused: tools the guard does not know to be safe.
+        (
+            "mcp merge",
+            event("mcp__github__merge_pull_request", json!({}), &wt),
+            Expect::Refuse(
+                "mcp__github__merge_pull_request is not a tool the guard knows to be safe",
+            ),
+        ),
+        (
+            "mcp push_files",
+            event("mcp__github__push_files", json!({}), &wt),
+            Expect::Refuse("not a tool the guard knows to be safe"),
+        ),
+        (
+            "mcp create_or_update_file",
+            event("mcp__github__create_or_update_file", json!({}), &wt),
+            Expect::Refuse("not a tool the guard knows to be safe"),
+        ),
+        (
+            "mcp no server",
+            event("mcp____get_x", json!({}), &wt),
+            Expect::Refuse("not a tool the guard knows to be safe"),
+        ),
+        (
+            "mcp ambiguous name",
+            event("mcp__github__get_x__merge", json!({}), &wt),
+            Expect::Refuse("not a tool the guard knows to be safe"),
+        ),
+        (
+            "mcp bare prefix",
+            event("mcp__github__get_", json!({}), &wt),
+            Expect::Refuse("not a tool the guard knows to be safe"),
+        ),
+        (
+            "future tool",
+            event("SomeFutureTool", json!({}), &wt),
+            Expect::Refuse("SomeFutureTool is not a tool the guard knows to be safe"),
+        ),
+        (
+            "lower-case read",
+            event("read", json!({}), &wt),
+            Expect::Refuse("not a tool the guard knows to be safe"),
+        ),
+        // Refused: inputs of the wrong shape.
+        (
+            "write no file_path",
+            event("Write", json!({"content": "x"}), &wt),
+            Expect::Refuse("Write: it has no file_path"),
+        ),
+        (
+            "write file_path number",
+            event("Write", json!({"file_path": 3}), &wt),
+            Expect::Refuse("Write: its file_path is not a string"),
+        ),
+        (
+            "write empty file_path",
+            event("Write", json!({"file_path": ""}), &wt),
+            Expect::Refuse("Write: its file_path is empty"),
+        ),
+        (
+            "notebook with file_path only",
+            event(
+                "NotebookEdit",
+                json!({"file_path": format!("{wt}/src/n.ipynb")}),
+                &wt,
+            ),
+            Expect::Refuse("notebook_path"),
+        ),
+        (
+            "bash no command",
+            event("Bash", json!({}), &wt),
+            Expect::Refuse("Bash: it has no command"),
+        ),
+        (
+            "bash command number",
+            event("Bash", json!({"command": 3}), &wt),
+            Expect::Refuse("Bash: its command is not a string"),
+        ),
+        // Refused: shell rules.
+        (
+            "bash push main",
+            event("Bash", json!({"command": "git push origin main"}), &wt),
+            Expect::Refuse("main"),
+        ),
+        (
+            "bash write .github",
+            event("Bash", json!({"command": "echo x > .github/a"}), &wt),
+            Expect::Refuse(".github"),
+        ),
+    ];
+    let builds = std::slice::from_ref(&t.build);
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(name, ev, want)| run(name, ev, builds, &t.homes, want))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn no_builds_refuses_everything() {
+    let t = Tree::new();
+    let wt = t.wt();
+    let rows: Vec<(&str, Value, Expect)> = vec![
+        (
+            "read",
+            event("Read", json!({"file_path": "a"}), &wt),
+            Expect::Refuse(""),
+        ),
+        (
+            "mcp get",
+            event("mcp__github__get_pull_request", json!({}), &wt),
+            Expect::Refuse(""),
+        ),
+        (
+            "write tmp",
+            event("Write", json!({"file_path": "/tmp/x"}), &wt),
+            Expect::Refuse(""),
+        ),
+        (
+            "bash",
+            event("Bash", json!({"command": "ls"}), &wt),
+            Expect::Refuse(""),
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(name, ev, want)| run(name, ev, &[], &t.homes, want))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn parse_table() {
+    let ok = |v: Value| serde_json::to_vec(&v).unwrap();
+    let rows: Vec<(&str, Vec<u8>)> = vec![
+        ("not JSON", b"{not json".to_vec()),
+        ("empty", Vec::new()),
+        ("an array", ok(json!([1]))),
+        (
+            "missing tool_name",
+            ok(json!({"hook_event_name": "PreToolUse", "tool_input": {}, "cwd": "/"})),
+        ),
+        (
+            "tool_name a number",
+            ok(
+                json!({"hook_event_name": "PreToolUse", "tool_name": 1, "tool_input": {}, "cwd": "/"}),
+            ),
+        ),
+        (
+            "missing tool_input",
+            ok(json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": "/"})),
+        ),
+        (
+            "tool_input null",
+            ok(
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": null, "cwd": "/"}),
+            ),
+        ),
+        (
+            "tool_input a string",
+            ok(
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": "x", "cwd": "/"}),
+            ),
+        ),
+        (
+            "missing hook_event_name",
+            ok(json!({"tool_name": "Read", "tool_input": {}, "cwd": "/"})),
+        ),
+        (
+            "PostToolUse",
+            ok(
+                json!({"hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {}, "cwd": "/"}),
+            ),
+        ),
+        (
+            "missing cwd",
+            ok(json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}})),
+        ),
+        (
+            "cwd a number",
+            ok(
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}, "cwd": 1}),
+            ),
+        ),
+        (
+            "relative cwd",
+            ok(
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}, "cwd": "home/builder"}),
+            ),
+        ),
+        (
+            "empty cwd",
+            ok(
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {}, "cwd": ""}),
+            ),
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .iter()
+        .filter_map(|(name, bytes)| match HookEvent::parse(bytes) {
+            Ok(e) => Some(format!("{name}: parsed as {e:?}")),
+            Err(_) => None,
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
+
+    let e = HookEvent::parse(&ok(json!({
+        "session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_input": {"command": "ls"}, "cwd": "/home/builder"
+    })))
+    .unwrap();
+    assert_eq!(e.tool_name, "Bash");
+    assert_eq!(e.cwd, PathBuf::from("/home/builder"));
+    assert_eq!(e.tool_input.get("command"), Some(&json!("ls")));
+}
