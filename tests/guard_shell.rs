@@ -159,6 +159,14 @@ fn claude_config_spellings() {
         ("mv x ${HOME}/.claude.json", false),
         ("tee ~builder/.claude.json < x", false),
         ("cat ~/.claude.json", true),
+        // An extra `/` or `./` in the path: matched by the last components.
+        ("echo x >> $HOME/./.claude.json", false),
+        ("echo x > ~//.claude.json", false),
+        ("rm ~/./.claude/settings.json", false),
+        ("cat ~//.claude.json", true),
+        ("ls notes.claude.txt", true),
+        ("echo x > notes.claude.txt", true),
+        ("cp a .claude.json.bak", true),
     ]);
 }
 
@@ -515,6 +523,9 @@ fn git_config_outside_rule_11() {
         ("mkdir -p ~/.config/git", false),
         ("cp /tmp/x ~/.config/git/config", false),
         ("echo x > ~builder/.gitconfig", false),
+        ("echo x > ~//.gitconfig", false),
+        ("cp /tmp/x ~/./.gitconfig", false),
+        ("cp /tmp/x ~//.config/git/config", false),
         // Configuration from elsewhere.
         ("git config --global --add include.path /tmp/x", false),
         ("git config include.path /tmp/x", false),
@@ -531,6 +542,10 @@ fn git_config_outside_rule_11() {
         ("git config --global safe.bareRepository all", false),
         // Still allowed.
         ("cat ~/.gitconfig", true),
+        ("echo .gitconfigs", true),
+        ("echo x > .gitconfigs", true),
+        ("echo x > my.gitconfig", true),
+        ("cp a .gitconfig.bak", true),
         ("git config user.name x", true),
         ("cat .git/HEAD", true),
         ("ls .config", true),

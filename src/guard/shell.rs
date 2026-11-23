@@ -228,7 +228,8 @@ impl ShellRules {
             mentions.push((p.text.clone(), r));
         }
 
-        // The Claude config: as resolved, and as a session would spell its home.
+        // The Claude config: as resolved, as a session would spell its home, and
+        // by its last components anywhere (`~//.claude.json`, `$HOME/./.claude`).
         let mut homes = vec![
             r"~".to_string(),
             r"\$HOME".to_string(),
@@ -238,12 +239,15 @@ impl ShellRules {
         let homes = homes.join("|");
         let mut alts = escaped(claude_config_paths)?;
         alts.push(format!(r"(?:{homes})/\.claude(?:\.json)?"));
+        alts.push(format!(r"{BEFORE}\.claude(?:\.json)?"));
         let claude_config = re(&format!("(?:{}){AFTER}", alts.join("|")))?;
 
         // Git's own files: a `.git` component anywhere, `.config/git` anywhere,
-        // and `.gitconfig` in a build user's home, resolved or spelled.
+        // and `.gitconfig` in a build user's home, resolved or spelled, and as a
+        // last component anywhere (`~//.gitconfig`, `~/./.gitconfig`).
         let mut alts = escaped(git_config_paths)?;
         alts.push(format!(r"(?:{homes})/\.gitconfig"));
+        alts.push(format!(r"{BEFORE}\.gitconfig"));
         alts.push(format!(r"{BEFORE}\.git"));
         alts.push(format!(r"{BEFORE}\.config/git"));
         let git_config = re(&format!("(?:{}){AFTER}", alts.join("|")))?;
