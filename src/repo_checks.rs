@@ -7,8 +7,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::config::BuildConfig;
-use crate::github::area::enc;
-use crate::github::{Gh, GhError, Method, get_all};
+use crate::github::{Gh, GhError, Method, enc, get_all};
 
 const BRANCH_RULES: [&str; 4] = [
     "pull_request",

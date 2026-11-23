@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::github::area::enc;
-use crate::github::{Gh, Method};
+use crate::github::{Gh, Method, enc};
 
 /// One file (or submodule) in a git tree: `mode` as git gives it (`100644`, `100755`,
 /// `120000`, `160000`) and the object's SHA-1.

@@ -6,7 +6,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::{Gh, GhError, Method, get_all, get_pages, parse_time};
+use super::{Gh, GhError, Method, enc, get_all, get_pages, parse_time};
 use crate::config::BuildConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,19 +59,6 @@ fn err(message: String) -> GhError {
         status: None,
         message,
     }
-}
-
-/// Percent-encodes everything but the RFC 3986 unreserved characters.
-pub(crate) fn enc(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 fn u64_of(v: &Value, key: &str, what: &str) -> Result<u64, GhError> {

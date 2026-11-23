@@ -52,6 +52,19 @@ pub trait Gh {
     fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError>;
 }
 
+/// Percent-encodes everything but the RFC 3986 unreserved characters.
+pub(crate) fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 const PER_PAGE: usize = 100;
 const MAX_PAGES: usize = 100;
 

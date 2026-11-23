@@ -11,7 +11,7 @@ use std::path::Path;
 use nix::fcntl::OFlag;
 use sha1::{Digest, Sha1};
 
-use super::{Entry, SYMLINK};
+use super::{Entry, SUBMODULE, SYMLINK};
 use crate::protected::Protected;
 
 /// The git blob id of `content`: SHA-1 of `blob <len>\0<content>`, lower-case hex.
@@ -129,7 +129,7 @@ fn walk(
                 disk.entries.insert(
                     path.clone(),
                     Entry {
-                        mode: "160000".to_string(),
+                        mode: SUBMODULE.to_string(),
                         sha: String::new(),
                     },
                 );

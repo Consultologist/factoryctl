@@ -10,7 +10,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 
 use super::{GateFacts, GateStep, decide};
-use crate::config::{BuildConfig, MergeMethod};
+use crate::config::BuildConfig;
 use crate::github::area::{
     PrDetail, area_branch, area_pr, check_runs, owner_comment_since, pr_detail, pr_files,
 };
@@ -48,14 +48,6 @@ pub enum GateOutcome {
     NotYet(String),
     /// Stop: the owner is needed.
     NeedsOwner(String),
-}
-
-fn method_name(m: MergeMethod) -> &'static str {
-    match m {
-        MergeMethod::Merge => "merge",
-        MergeMethod::Squash => "squash",
-        MergeMethod::Rebase => "rebase",
-    }
 }
 
 /// Runs the gate for `area`, whose issue is `issue`, after a session that started at
@@ -188,7 +180,7 @@ fn merge(gh: &dyn Gh, cfg: &BuildConfig, facts: &GateFacts, n: u64, sha: &str) -
     }
     let path = format!("repos/{}/pulls/{n}/merge", cfg.repository);
     let fields = [
-        ("merge_method", method_name(cfg.gate.merge_method)),
+        ("merge_method", cfg.gate.merge_method.as_str()),
         ("sha", sha),
     ];
     match gh.call(Method::Put, &path, &fields) {
