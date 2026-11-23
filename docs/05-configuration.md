@@ -15,7 +15,7 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | `<state>/<build>/logs/` | driver user | session logs, merge errors |
 | `<state>/<build>/stop` | driver user | the stop file |
 | `<state>/<build>/sessions.toml` | driver user | sessions used per area, across runs (B2) |
-| `<state>/<build>/lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5) |
+| `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Proposed (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init` from the templates in `/usr/share/factoryctl/` ([07](07-build-server.md#the-session-service)) |
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the baseline fingerprint of the build user's configuration, kept by the session service's root step ([06](06-safety.md#6-the-tamper-check-before-every-session)) |
 
@@ -32,6 +32,35 @@ cannot clear the owner's stop, reset an area's session count, or start a second 
 
 (In M39 the equivalent values were hard-coded in protected files of the app repository, and a tamper
 check compared them with `main`. Root ownership replaces that for factoryctl's own config.)
+
+### Which convention each file follows
+
+**Proposed (2026-11-23).** The XDG Base Directory specification covers a user's own files; the
+Filesystem Hierarchy Standard (FHS) covers system files. factoryctl follows XDG for the driver
+user's own files and FHS for everything root-owned. It never reads an XDG environment variable to
+find a file: every path is either fixed in the code, a setting in the root-owned config, or built
+from the user's id, so a process with a different environment cannot look in a different place
+(the reason the state folder is a setting, not `XDG_STATE_HOME`, [below](#paths)).
+
+| File | Convention | Where |
+|---|---|---|
+| Stop file, session counts, `driver.log`, session logs | XDG state (the spec puts logs and history under state) | `<state>/<build>/`; `init` suggests the XDG default, `~/.local/state/factoryctl` |
+| The lock | XDG runtime | `/run/user/<driver uid>/factoryctl/<build>.lock`, built from the uid, not from `XDG_RUNTIME_DIR` |
+| A cache, if one is ever needed | XDG cache | `~/.cache/factoryctl/` (none today) |
+| Build configs | FHS, `/etc/<package>/` | `/etc/factoryctl/builds/` (not `/etc/xdg`, which is found through `XDG_CONFIG_DIRS`, an environment variable) |
+| Root step baselines | FHS, system state | `/var/lib/factoryctl/<build>/` |
+| Session sockets | FHS, system runtime | `/run/factoryctl/` |
+| Session service units | systemd, written by an administrator | `/etc/systemd/system/` |
+| The driver's user service unit | systemd, shipped by a package | `/usr/lib/systemd/user/factoryctl-driver@.service` |
+| The binary, docs, completions, unit templates | FHS, packaged | `/usr/bin/`, `/usr/share/doc/factoryctl/`, `/usr/share/bash-completion/`, `/usr/share/factoryctl/` |
+| The guard's hook | Claude Code's choice | `/etc/claude-code/managed-settings.json` |
+
+**Why the lock is in the runtime folder:** the runtime folder is emptied at every reboot, so a lock
+can never outlive the machine's uptime. The driver also holds it as an advisory lock (`flock`),
+which the kernel releases when the driver exits for any reason, so a crash cannot leave a lock that
+stops the next `run`. The folder exists while the driver user's service manager runs, which
+lingering keeps up (*to verify* on the server: that `/run/user/<uid>` exists at boot for a
+lingering user with nobody logged in); if it does not exist, `run` refuses (exit 5) and says why.
 
 ## Format
 
@@ -161,6 +190,15 @@ blocks step 6 of the runbook ([m39-run-lessons](../reference/m39-run-lessons.md#
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `state` | the driver's state folder, in the driver user's home | required | `"~/.local/state/factoryctl"` (M39: `~/m39-build-logs` and `~/m39-build.stop`) |
+
+**Decided (2026-11-23): the state folder is this setting, not `XDG_STATE_HOME`.** Every command
+(`run`, `stop`, `log`, `watch`, `status`) and the driver's systemd service read the same answer
+from the root-owned config, whatever shell or service runs them. An environment variable is set
+per process, and services do not read `~/.profile` or `~/.bashrc`: a `stop` typed in a shell whose
+`XDG_STATE_HOME` differed from the service's would write a stop file the driver never sees. To stay
+in line with XDG, `init` suggests the XDG default, `~/.local/state/factoryctl`, and `doctor` warns
+when the driver user's `XDG_STATE_HOME` is set and the configured folder is not under it
+([04](04-commands.md#factoryctl-doctor-build)).
 
 ## The M39 build as a config
 

@@ -78,7 +78,8 @@ area (default: the first not yet built).
 **Before the loop** (exit 5 if any fails, naming what to fix):
 1. the config loads and validates; it is root-owned and writable by neither the driver user nor the
    build user (**new, B6**); `run` is running as the configured driver user;
-2. no other driver holds the build's lock (**new, B5**);
+2. no other driver holds the build's lock (**new, B5**; an advisory lock in the driver user's
+   runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Proposed**, [05](05-configuration.md#which-convention-each-file-follows));
 3. no `ANTHROPIC_API_KEY` in the environment sessions will get (**new, B6**: it would move billing to
    the API);
 4. the build's checkout exists and the driver can read it; the runbook exists in it;
@@ -330,7 +331,8 @@ same validation and the same files written.
   GitHub account; the required check (offering the check names seen on the base branch's latest
   commit); the conclusions accepted for other checks; the merge method; how long to wait for
   checks; content repositories; extra protected paths; forbidden commands; session limits;
-  notifications (a topic, or none on purpose); the state folder.
+  notifications (a topic, or none on purpose); the state folder (suggesting the XDG default,
+  `~/.local/state/factoryctl`; the answer is the `state` setting, never `XDG_STATE_HOME`, [05](05-configuration.md#paths)).
 - Offers what it can read as suggestions (the remote of the checkout, the default branch, the CI
   workflow's job names), but every required setting is answered, not assumed
   ([05](05-configuration.md)).
@@ -367,7 +369,7 @@ the 2026-11-21 review are marked):
 | labels | present, or `run` will create them |
 | signing | a test commit in a temporary repository signs (`git log --show-signature` says Good) **without a passphrase prompt** (B9); the key's expiry (warning) |
 | tamper | the checkout's protected paths equal the base branch's on GitHub (the same check `run` makes, [06](06-safety.md#6-the-tamper-check-before-every-session)) |
-| state | no stale stop file (B9); no lock held by a driver that is not running |
+| state | no stale stop file (B9); the driver user's runtime folder `/run/user/<uid>` exists (lingering), since the lock lives there; a warning when the driver user's `XDG_STATE_HOME` is set and the configured `state` folder is not under it ([05](05-configuration.md#paths)) |
 | server (warnings) | lingering is on for the driver user, so the driver survives logout; disk space (B9); no automatic reboot; no pending reboot |
 | build-specific (B9) | the commands in the build's `[doctor] checks` list, each with the fix to print (**Proposed**; M39: the Playwright browser for the version the tests resolve, pointing at the copy procedure in `vps-setup`) |
 
