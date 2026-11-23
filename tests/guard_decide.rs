@@ -750,3 +750,59 @@ fn an_unparseable_pattern_refuses() {
         );
     }
 }
+
+/// A second build of another repository, in its own checkout and worktrees
+/// folder, with its own integration branch and an extra pattern at any depth.
+fn other_repository_build(t: &Tree) -> BuildConfig {
+    let mut b = t.build.clone();
+    b.name = "m40".into();
+    b.checkout = t.root.join("other/checkout");
+    b.worktrees = t.root.join("other/worktrees");
+    b.content_repositories = Vec::new();
+    b.integration_branch = "m40-build".into();
+    b.protected_extra = vec!["**/SECRET.md".into(), "scripts/".into()];
+    fs::create_dir_all(&b.checkout).unwrap();
+    fs::create_dir_all(&b.worktrees).unwrap();
+    b
+}
+
+/// One build's rules count in another build's folders: its any-depth patterns
+/// for the edit tools, and all its shell rules for Bash.
+#[test]
+fn another_builds_rules_apply() {
+    let t = Tree::new();
+    let co = t.checkout();
+    let m40 = other_repository_build(&t);
+    let write = |p: String| event("Write", json!({"file_path": p, "content": ""}), &co);
+    let cases: Vec<(&str, Value, Expect)> = vec![
+        (
+            "m40's any-depth pattern in m39's checkout",
+            write(format!("{co}/docs/SECRET.md")),
+            Expect::Refuse("**/SECRET.md"),
+        ),
+        (
+            "an ordinary file in m39's checkout",
+            write(format!("{co}/docs/notes.md")),
+            Expect::Allow,
+        ),
+        (
+            "m40's rooted pattern does not apply in m39's checkout",
+            write(format!("{co}/scripts/a.sh")),
+            Expect::Allow,
+        ),
+    ];
+    for builds in [
+        vec![t.build.clone(), m40.clone()],
+        vec![m40.clone(), t.build.clone()],
+    ] {
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(name, ev, want)| run(name, ev, &builds, &t.homes, want))
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "failing rows:\n{}",
+            failures.join("\n")
+        );
+    }
+}

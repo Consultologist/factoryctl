@@ -71,16 +71,21 @@ fn string_input<'a>(event: &'a HookEvent, key: &str) -> Result<&'a str, String> 
     }
 }
 
-/// The first any-depth pattern of any build that a path outside every repository
-/// falls under: its file name or one of its directories.
-fn elsewhere_match(path: &Path, protected: &[(&str, Protected)]) -> Option<String> {
-    let text = path.to_string_lossy();
-    let rel = text.trim_start_matches('/');
+/// The first any-depth pattern of any build that `rel` falls under: its file name
+/// or one of its directories.
+fn anywhere_match(rel: &str, protected: &[(&str, Protected)]) -> Option<String> {
     protected
         .iter()
         .flat_map(|(_, p)| p.patterns.iter())
         .find(|p| p.anywhere && p.matches(rel))
         .map(|p| p.text.clone())
+}
+
+/// The first any-depth pattern of any build that a path outside every repository
+/// falls under.
+fn elsewhere_match(path: &Path, protected: &[(&str, Protected)]) -> Option<String> {
+    let text = path.to_string_lossy();
+    anywhere_match(text.trim_start_matches('/'), protected)
 }
 
 fn check_edit(
@@ -155,16 +160,18 @@ fn check_readings(
                         "{tool}: {path}: no build named {build} to check it against"
                     ));
                 };
-                if let Some(pat) = p.matches(&rel) {
+                // Its own build's list, and every build's any-depth patterns.
+                let pat = p
+                    .matches(&rel)
+                    .map(|pat| pat.text.clone())
+                    .or_else(|| anywhere_match(&rel, protected));
+                if let Some(pat) = pat {
                     let shown = if rel.is_empty() {
                         root.display().to_string()
                     } else {
                         rel
                     };
-                    return Err(format!(
-                        "{tool}: {shown} is a protected path ({})",
-                        pat.text
-                    ));
+                    return Err(format!("{tool}: {shown} is a protected path ({pat})"));
                 }
             }
             Location::Elsewhere(p) => {
