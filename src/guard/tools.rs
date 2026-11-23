@@ -5,10 +5,10 @@
 use crate::config::{BuildConfig, HomeLookup};
 use crate::guard::event::HookEvent;
 use crate::guard::paths::{Location, builds_for_cwd, locate};
-use crate::guard::shell::ShellRules;
+use crate::guard::shell::{RUN_DIR, ShellRules};
 use crate::protected::Protected;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Tools that change nothing. Changing this list is a reviewed change.
 pub const READ_ONLY_TOOLS: &[&str] = &[
@@ -23,7 +23,11 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "Skill",
 ];
 
-/// An MCP tool whose name starts with one of these only reads.
+/// The MCP servers whose read tools are allowed (M39: the GitHub MCP server,
+/// for reading). Extending this list is a reviewed change.
+pub const MCP_READ_SERVERS: &[&str] = &["github"];
+
+/// An MCP tool of a listed server whose name starts with one of these only reads.
 pub const MCP_READ_PREFIXES: &[&str] = &["get_", "list_", "search_"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +36,7 @@ pub enum Decision {
     Refuse(String),
 }
 
-/// `mcp__<server>__<name>` with a read prefix. A name that cannot be split one way
+/// `mcp__<server>__<name>` of a listed server, with a read prefix. A name that cannot be split one way
 /// only (an empty server or name, or `__` in the name) is not a read tool.
 fn is_mcp_read(tool: &str) -> bool {
     let Some((server, name)) = tool
@@ -41,7 +45,7 @@ fn is_mcp_read(tool: &str) -> bool {
     else {
         return false;
     };
-    !server.is_empty()
+    MCP_READ_SERVERS.contains(&server)
         && !name.contains("__")
         && MCP_READ_PREFIXES
             .iter()
@@ -92,7 +96,42 @@ fn check_edit(
         let p = Protected::for_build(b).map_err(|e| format!("{tool}: build {}: {e}", b.name))?;
         protected.push((b.name.as_str(), p));
     }
-    for loc in locate(path, &event.cwd, builds, homes) {
+    check_readings(
+        tool,
+        path,
+        locate(path, &event.cwd, builds, homes),
+        &protected,
+    )
+}
+
+/// A git directory, or a worktree's `.git` file: config, hooks and refs live there.
+fn in_git_dir(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
+/// The decision on an edit tool's path from its readings: refused if any reading
+/// is protected or cannot be checked, or if there is no reading at all.
+fn check_readings(
+    tool: &str,
+    path: &str,
+    readings: Vec<Location>,
+    protected: &[(&str, Protected)],
+) -> Result<(), String> {
+    if readings.is_empty() {
+        return Err(format!("{tool}: {path}: the path could not be located"));
+    }
+    for loc in readings {
+        let full = match &loc {
+            Location::Repo { root, rel, .. } => root.join(rel),
+            Location::Elsewhere(p) => p.clone(),
+            _ => PathBuf::new(),
+        };
+        if full.starts_with(RUN_DIR) {
+            return Err(format!(
+                "{tool}: {} is in {RUN_DIR}, the build's session sockets",
+                full.display()
+            ));
+        }
         match loc {
             Location::ClaudeConfig => {
                 return Err(format!(
@@ -101,6 +140,11 @@ fn check_edit(
             }
             Location::Unchecked(why) => return Err(format!("{tool}: {path}: {why}")),
             Location::Repo { build, root, rel } => {
+                if in_git_dir(Path::new(&rel)) {
+                    return Err(format!(
+                        "{tool}: {rel} is in a .git directory or file (git config, hooks and refs)"
+                    ));
+                }
                 let Some((_, p)) = protected.iter().find(|(name, _)| *name == build) else {
                     return Err(format!(
                         "{tool}: {path}: no build named {build} to check it against"
@@ -119,7 +163,13 @@ fn check_edit(
                 }
             }
             Location::Elsewhere(p) => {
-                if let Some(pat) = elsewhere_match(&p, &protected) {
+                if in_git_dir(&p) {
+                    return Err(format!(
+                        "{tool}: {} is in a .git directory or file (git config, hooks and refs)",
+                        p.display()
+                    ));
+                }
+                if let Some(pat) = elsewhere_match(&p, protected) {
                     return Err(format!(
                         "{tool}: {} is a protected path ({pat})",
                         p.display()
@@ -160,5 +210,19 @@ pub fn decide(event: &HookEvent, builds: &[BuildConfig], homes: &dyn HomeLookup)
     match result {
         Ok(()) => Decision::Allow,
         Err(why) => Decision::Refuse(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_reading_is_refused() {
+        let got = check_readings("Write", "/x", Vec::new(), &[]);
+        assert_eq!(
+            got,
+            Err("Write: /x: the path could not be located".to_string())
+        );
     }
 }

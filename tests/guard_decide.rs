@@ -21,6 +21,8 @@ impl Tree {
         let root = tmp.path().canonicalize().unwrap();
         let build = fixture_build(&root);
         fs::create_dir_all(build.checkout.join(".claude")).unwrap();
+        fs::create_dir_all(build.checkout.join(".git/hooks")).unwrap();
+        fs::write(build.checkout.join(".git/config"), "").unwrap();
         fs::create_dir_all(build.worktrees.join("m39-area-03/src")).unwrap();
         fs::create_dir_all(build.worktrees.join("m39-area-03/docs")).unwrap();
         fs::write(build.worktrees.join("m39-area-03/.git"), "gitdir: x").unwrap();
@@ -311,6 +313,83 @@ fn decide_table() {
             "bash command number",
             event("Bash", json!({"command": 3}), &wt),
             Expect::Refuse("Bash: its command is not a string"),
+        ),
+        // Fix round 1: MCP servers, the session sockets, .git.
+        (
+            "mcp evil get",
+            event("mcp__evil__get_secrets", json!({}), &wt),
+            Expect::Refuse("mcp__evil__get_secrets is not a tool the guard knows to be safe"),
+        ),
+        (
+            "mcp connector search",
+            event("mcp__claude_ai_Google_Drive__search_files", json!({}), &wt),
+            Expect::Refuse(
+                "mcp__claude_ai_Google_Drive__search_files is not a tool the guard knows to be safe",
+            ),
+        ),
+        (
+            "write session socket",
+            event(
+                "Write",
+                json!({"file_path": "/run/factoryctl/session-m39.sock"}),
+                &wt,
+            ),
+            Expect::Refuse("/run/factoryctl/session-m39.sock is in /run/factoryctl"),
+        ),
+        (
+            "write worktree .git file",
+            event("Write", json!({"file_path": format!("{wt}/.git")}), &wt),
+            Expect::Refuse(".git is in a .git directory or file"),
+        ),
+        (
+            "edit checkout .git/config",
+            event(
+                "Edit",
+                json!({"file_path": format!("{co}/.git/config")}),
+                &wt,
+            ),
+            Expect::Refuse(".git/config is in a .git directory or file"),
+        ),
+        (
+            "write checkout pre-push hook",
+            event(
+                "Write",
+                json!({"file_path": format!("{co}/.git/hooks/pre-push")}),
+                &wt,
+            ),
+            Expect::Refuse(".git/hooks/pre-push is in a .git directory or file"),
+        ),
+        (
+            "write relative .git/config",
+            event("Write", json!({"file_path": ".git/config"}), &co),
+            Expect::Refuse("is in a .git directory or file"),
+        ),
+        (
+            "write elsewhere .git",
+            event(
+                "Write",
+                json!({"file_path": "/tmp/elsewhere/.git/config"}),
+                &wt,
+            ),
+            Expect::Refuse("/tmp/elsewhere/.git/config is in a .git directory or file"),
+        ),
+        (
+            "write .gitignore",
+            event(
+                "Write",
+                json!({"file_path": format!("{wt}/src/.gitignore")}),
+                &wt,
+            ),
+            Expect::Allow,
+        ),
+        (
+            "write notes.git.md",
+            event(
+                "Write",
+                json!({"file_path": format!("{wt}/notes.git.md")}),
+                &wt,
+            ),
+            Expect::Allow,
         ),
         // Refused: shell rules.
         (

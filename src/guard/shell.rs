@@ -34,7 +34,7 @@ const GIT: &str = r"\bgit(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// and push settings. Git section and key names are case-insensitive.
 const GIT_KEYS: &str = r"(?i:alias\.|remote\.\S+\.(?:push|mirror)\b|push\.)";
 /// The build's session socket and its runtime folder.
-const RUN_DIR: &str = "/run/factoryctl";
+pub const RUN_DIR: &str = "/run/factoryctl";
 
 /// The shell-text rules for a set of builds. The protected list, the branches,
 /// the forbidden commands and the Claude config paths are compiled into regexes
