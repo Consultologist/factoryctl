@@ -20,7 +20,7 @@ fn unknown_command_fails() {
 }
 
 #[test]
-fn guard_stub_refuses() {
+fn guard_refuses_empty_stdin() {
     let mut child = bin()
         .arg("guard")
         .stdin(Stdio::piped())
@@ -32,8 +32,14 @@ fn guard_stub_refuses() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stdout = String::from_utf8(out.stdout).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let h = &v["hookSpecificOutput"];
+    assert_eq!(h["hookEventName"], "PreToolUse", "got {stdout:?}");
+    assert_eq!(h["permissionDecision"], "deny", "got {stdout:?}");
+    assert!(h["permissionDecisionReason"].is_string(), "got {stdout:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stdout.contains("\"permissionDecision\":\"deny\""),
-        "got {stdout:?}"
+        stderr.starts_with("Refused by factoryctl guard:"),
+        "got {stderr:?}"
     );
 }
