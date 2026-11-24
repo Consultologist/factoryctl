@@ -1390,53 +1390,60 @@ fn nonce_matches_config_accepted() {
 }
 
 /// The root step installed the staged copy and accepted (`accepted <nonce> <paths>` for a
-/// request with a `staged` line): the driver removes the staged copy with the request. A request
-/// without a `staged` line, or an `accepted` for another nonce, leaves it. A removal that fails
-/// is a note in the session log, not a failure.
+/// request with a `staged` line): the driver removes the staged copy with the request, only when
+/// it is still what the request named (its normalised hash the `staged` line's); otherwise it is
+/// kept and noted. A request without a `staged` line, or an `accepted` for another nonce, leaves
+/// it. A removal that fails is a note in the session log, not a failure.
 #[test]
 fn driver_removes_staged_copy_after_install() {
+    use factoryctl::fingerprint::{collect_tree, content_hash, normalised};
     use std::os::unix::fs::PermissionsExt;
-    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    // (name, the request, the nonce the root step echoes, the copy cannot be removed, removed)
+    const OTHER_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    // (name, the staged line: Some(true) the copy's hash, Some(false) another, None no line;
+    //  the nonce the root step echoes, the copy cannot be removed, removed, the note expected)
     let rows = [
-        (
-            "installed",
-            format!("nonce {NONCE}\nstaged {HASH}\n"),
-            NONCE,
-            false,
-            true,
-        ),
-        (
-            "no staged line",
-            format!("nonce {NONCE}\n"),
-            NONCE,
-            false,
-            false,
-        ),
+        ("installed", Some(true), NONCE, false, true, None),
+        ("no staged line", None, NONCE, false, false, None),
         (
             "another nonce",
-            format!("nonce {NONCE}\nstaged {HASH}\n"),
+            Some(true),
             "ffffffffffffffffffffffffffffffff",
             false,
             false,
+            None,
         ),
         (
             "cannot be removed",
-            format!("nonce {NONCE}\nstaged {HASH}\n"),
+            Some(true),
             NONCE,
             true,
             false,
+            Some("could not be removed"),
+        ),
+        (
+            "changed since the accept",
+            Some(false),
+            NONCE,
+            false,
+            false,
+            Some("is not the copy accepted"),
         ),
     ];
-    for (name, request, echoed, stuck, removed) in rows {
+    for (name, staged_line, echoed, stuck, removed, note_has) in rows {
         let mut w = world(&["07"]);
         w.cfg.sessions.max_sessions = 1;
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
-        std::fs::write(w.paths.accept_config(), request).unwrap();
         let staged = w.paths.home_next();
         std::fs::create_dir_all(staged.join(".claude")).unwrap();
         std::fs::write(staged.join(".claude/settings.json"), "{}").unwrap();
+        let hash = content_hash(&normalised(&collect_tree(&staged).unwrap()));
+        let request = match staged_line {
+            Some(true) => format!("nonce {NONCE}\nstaged {hash}\n"),
+            Some(false) => format!("nonce {NONCE}\nstaged {OTHER_HASH}\n"),
+            None => format!("nonce {NONCE}\n"),
+        };
+        std::fs::write(w.paths.accept_config(), request).unwrap();
         if stuck {
             std::fs::set_permissions(
                 staged.join(".claude"),
@@ -1483,11 +1490,11 @@ fn driver_removes_staged_copy_after_install() {
         let text = std::fs::read_to_string(log).unwrap_or_default();
         assert_eq!(
             text.contains("factoryctl-driver: the staged copy"),
-            stuck,
+            note_has.is_some(),
             "row {name}: {text}"
         );
-        if stuck {
-            assert!(text.contains("could not be removed"), "row {name}: {text}");
+        if let Some(has) = note_has {
+            assert!(text.contains(has), "row {name}: {text}");
             assert!(text.contains("home-next"), "row {name}: {text}");
         }
     }

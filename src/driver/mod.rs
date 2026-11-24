@@ -24,6 +24,7 @@ use crate::events::{
     Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
     render_text, rfc3339,
 };
+use crate::fingerprint::{collect_tree, content_hash, normalised};
 use crate::gate::run::Clock;
 use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
@@ -32,8 +33,8 @@ use crate::session::{
     SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
 };
 use crate::state::{
-    Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_accept_request,
-    read_stop,
+    AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
+    read_accept_request, read_stop,
 };
 use crate::tamper::TamperFailure;
 
@@ -574,8 +575,11 @@ fn spend_request(
         Some(a) if matches!(&request, Ok(Some(r)) if r.nonce == a.nonce) => {
             emit(d, Event::ConfigAccepted { paths: a.paths })?;
             // The root step installed the staged copy the request named: it is spent too.
-            if matches!(&request, Ok(Some(r)) if r.staged.is_some()) {
-                remove_staged_copy(d.paths, log);
+            if let Ok(Some(AcceptRequest {
+                staged: Some(hash), ..
+            })) = &request
+            {
+                remove_staged_copy(d.paths, hash, log);
             }
             Ok(Ok(String::new()))
         }
@@ -616,11 +620,30 @@ fn ended_as(reply: &SessionReply, log: &Path) -> (i32, SessionEndReason) {
     (code, end_reason(reply, log))
 }
 
-/// Removes the staged copy (`home-next`) after the root step installed it as the template.
-/// Already gone is fine; a removal that fails is noted in the session log, not a failure: the
-/// template is installed, and the copy left only blocks the next `stage config` until removed.
-fn remove_staged_copy(paths: &StatePaths, log: &Path) {
+/// Removes the staged copy (`home-next`) after the root step installed it as the template, only
+/// when it is still the copy accepted: its normalised hash is `hash`, the request's `staged` line
+/// (as `accept config` and the root step compute it). A copy changed since, or one that cannot be
+/// read, is kept and noted in the session log: the owner's to look at. Already gone is fine; a
+/// removal that fails is noted too, not a failure: the template is installed, and the copy left
+/// only blocks the next `stage config` until removed.
+fn remove_staged_copy(paths: &StatePaths, hash: &str, log: &Path) {
     let dir = paths.home_next();
+    let now = match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        _ => collect_tree(&dir).map(|fp| content_hash(&normalised(&fp))),
+    };
+    if now.as_deref() != Ok(hash) {
+        note(
+            log,
+            &format!(
+                "factoryctl-driver: the staged copy {} is not the copy accepted (it changed \
+                 since, or cannot be read), so it is kept: look at it, and remove it before the \
+                 next `factoryctl stage config`",
+                dir.display()
+            ),
+        );
+        return;
+    }
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
