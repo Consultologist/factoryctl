@@ -278,7 +278,43 @@ const SECRET_PATTERNS: &[SecretPattern] = &[
     // git's credential store, in its two places (`~/.git-credentials`, `~/.config/git/credentials`).
     SecretPattern::Named(".git-credentials"),
     SecretPattern::At(".config/git/credentials"),
+    // The tokens the build itself hands out (its credentials): a Claude Code or Anthropic API
+    // token, and GitHub's personal, OAuth, app server, app user and fine-grained tokens.
+    SecretPattern::Token("sk-ant-"),
+    SecretPattern::Token("ghp_"),
+    SecretPattern::Token("gho_"),
+    SecretPattern::Token("ghs_"),
+    SecretPattern::Token("ghu_"),
+    SecretPattern::Token("github_pat_"),
 ];
+
+/// The fewest token characters ([`token_byte`]) after a [`SecretPattern::Token`] prefix for the
+/// text to count as a token: every real one has many more (GitHub's 36 or more, Anthropic's
+/// over 90), so that prose naming a prefix is left alone.
+const MIN_TOKEN_BODY: usize = 20;
+
+/// A byte a token is made of: `[A-Za-z0-9_-]`.
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Whether `bytes` holds `prefix` at the start of a word (the file's start, or after a byte
+/// that is not a [`token_byte`]), followed by at least [`MIN_TOKEN_BODY`] token bytes.
+fn holds_token(bytes: &[u8], prefix: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = find(&bytes[from..], prefix).map(|a| a + from) {
+        let starts_word = at == 0 || !token_byte(bytes[at - 1]);
+        let body = bytes[at + prefix.len()..]
+            .iter()
+            .take_while(|b| token_byte(**b))
+            .count();
+        if starts_word && body >= MIN_TOKEN_BODY {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
 
 /// One of [`SECRET_PATTERNS`].
 enum SecretPattern {
@@ -292,6 +328,8 @@ enum SecretPattern {
     Named(&'static str),
     /// The file at this path below the template, whatever it holds.
     At(&'static str),
+    /// A token: this prefix, at a word's start, then a token's characters ([`holds_token`]).
+    Token(&'static str),
 }
 
 /// Whether the file at `path` (below the template, as `.config/gh/hosts.yml`; a bare file name
@@ -309,6 +347,7 @@ pub fn secret_looking(path: &str, bytes: &[u8]) -> bool {
         }
         SecretPattern::Named(file) => name == *file,
         SecretPattern::At(at) => path == *at,
+        SecretPattern::Token(prefix) => holds_token(bytes, prefix.as_bytes()),
     })
 }
 
@@ -320,7 +359,9 @@ fn secret_named(path: &str) -> bool {
     SECRET_PATTERNS.iter().any(|p| match p {
         SecretPattern::NamedContaining(file, _) | SecretPattern::Named(file) => name == *file,
         SecretPattern::At(at) => path == *at,
-        SecretPattern::OnOneLine(..) | SecretPattern::Contains(_) => false,
+        SecretPattern::OnOneLine(..) | SecretPattern::Contains(_) | SecretPattern::Token(_) => {
+            false
+        }
     })
 }
 
@@ -885,8 +926,9 @@ impl Walker {
                     }
                     match below_template(&key) {
                         Some(path) if secret_looking(path, &bytes) => self.fail(format!(
-                            "{}: looks like a secret (a private key, a stored git, gh or Claude \
-                             Code login), which the template must never hold",
+                            "{}: looks like a secret (a private key, a Claude or GitHub token, \
+                             a stored git, gh or Claude Code login), which the template must \
+                             never hold",
                             shown(&key)
                         )),
                         _ => self.record(key, entry),

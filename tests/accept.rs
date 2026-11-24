@@ -306,6 +306,32 @@ fn accept_refuses_secret() {
     assert!(fx.events().is_empty());
 }
 
+/// A staged file holding one of the build's own tokens (a Claude Code token in `env`) is
+/// refused by name, the token never printed nor logged, and nothing is written.
+#[test]
+fn accept_refuses_token() {
+    // Made here, so that the repository holds no token-like text.
+    let token = format!("sk-ant-oat01-{}", "Zq7_x".repeat(12));
+    let fx = Fx::new();
+    fx.stage().unwrap();
+    fs::write(
+        fx.staged().join(".claude/settings.json"),
+        format!("{{\"env\": {{\"CLAUDE_CODE_OAUTH_TOKEN\": \"{token}\"}}}}\n"),
+    )
+    .unwrap();
+    let (r, out, err) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    let e = r.unwrap_err();
+    assert!(e.contains("~/.claude/settings.json"), "{e}");
+    assert!(e.contains("looks like a secret"), "{e}");
+    for t in [&e, &out, &err] {
+        assert!(!t.contains("Zq7_x"), "the token printed: {t}");
+    }
+    let log = fs::read(fx.paths.driver_log()).unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&log).contains("Zq7_x"));
+    assert_eq!(fx.request(), None);
+    assert!(fx.events().is_empty());
+}
+
 fn secret_never_printed(fx: &Fx, texts: &[&str]) {
     for t in texts {
         assert!(!t.contains(KEY_BYTES), "the key's bytes printed: {t}");

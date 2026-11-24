@@ -1967,6 +1967,13 @@ fn template_git_config_allow_list() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A token-like text: `prefix` and `n` token characters, made at run time so that the
+/// repository holds no token-like text.
+fn token(prefix: &str, n: usize) -> String {
+    let body: String = "aB3_x-Q9".chars().cycle().take(n).collect();
+    format!("{prefix}{body}")
+}
+
 /// A file that looks like a secret is refused, named and never shown.
 #[test]
 fn secret_looking_refused() {
@@ -2007,6 +2014,31 @@ fn secret_looking_refused() {
             ".config/git/credentials",
             format!("https://x:{BODY}@github.com\n"),
         ),
+        // The build's own tokens, made here so that no token-like text is in the repository.
+        (
+            ".claude/settings.json",
+            format!(
+                "{{\"env\": {{\"ANTHROPIC_API_KEY\": \"{}\", \"GH_TOKEN\": \"{}\"}}}}",
+                token("sk-ant-", 40),
+                token("ghp_", 36)
+            ),
+        ),
+        (
+            ".claude/settings.local.json",
+            format!(
+                "{{\"env\": {{\"GH_TOKEN\": \"{}\"}}}}",
+                token("github_pat_", 82)
+            ),
+        ),
+        (
+            ".bashrc",
+            format!("export GH_TOKEN={}\n", token("gho_", 36)),
+        ),
+        ("notes.md", format!("token {}\n", token("ghs_", 36))),
+        (
+            ".config/x.toml",
+            format!("url = \"https://x:{}@github.com\"\n", token("ghu_", 36)),
+        ),
     ];
     let mut failures = Vec::new();
     for (path, contents) in &rows {
@@ -2026,7 +2058,7 @@ fn secret_looking_refused() {
                 }
                 if errors
                     .iter()
-                    .any(|e| e.contains(BODY) || e.contains("-----"))
+                    .any(|e| e.contains(BODY) || e.contains("-----") || e.contains("aB3_x"))
                 {
                     failures.push(format!("{path}: shows the file's bytes"));
                 }
@@ -2064,6 +2096,31 @@ fn secret_looking_refused() {
         ("credentials", b"x", false),
         ("x/.config/git/credentials", b"x", false),
     ];
+    // The tokens' prefixes, followed by at least 20 token characters, at a word's start; and
+    // what they leave alone.
+    let token_rows: Vec<(String, bool)> = vec![
+        (token("sk-ant-", 20), true),
+        (token("ghp_", 36), true),
+        (token("gho_", 36), true),
+        (token("ghs_", 36), true),
+        (token("ghu_", 36), true),
+        (token("github_pat_", 82), true),
+        (format!("\"{}\"", token("ghp_", 36)), true),
+        (format!("x:{}@h", token("ghp_", 36)), true),
+        (format!("A={}", token("sk-ant-", 30)), true),
+        (token("sk-ant-", 19), false),
+        (token("ghp_", 19), false),
+        (format!("x{}", token("ghp_", 36)), false),
+        (format!("my_{}", token("ghp_", 36)), false),
+        ("sk-ant- is the key's prefix".into(), false),
+        ("ghp_ tokens are classic".into(), false),
+        ("ghx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), false),
+    ];
+    for (text, want) in &token_rows {
+        if secret_looking("f", text.as_bytes()) != *want {
+            failures.push(format!("secret_looking(f, {text:?}) is not {want}"));
+        }
+    }
     for (name, bytes, want) in pattern_rows {
         if secret_looking(name, bytes) != want {
             failures.push(format!(
