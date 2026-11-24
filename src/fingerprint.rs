@@ -580,6 +580,11 @@ impl Walker {
         let Ok(target) = target.into_string() else {
             return self.fail(refused(&key));
         };
+        if is_git_config(&key) {
+            return self.fail(format!(
+                "{key}: a link where git reads a config, which the check would not have parsed"
+            ));
+        }
         if !lexically_within(dir, &key, &target, item) {
             return self.fail(refused(&key));
         }
@@ -949,51 +954,100 @@ fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), S
     Ok(())
 }
 
-/// The git config keys that make git read or run something outside the fingerprinted files,
-/// as `(section, key)`, lower case. A build needs none of them: its hooks are in `.git/hooks/`.
-/// A subsection does not matter (`[includeIf "gitdir:…"]`, and, strictly, `[core "x"]` too).
-const GIT_REDIRECTS: &[(&str, &str)] = &[
-    ("include", "path"),
-    ("includeif", "path"),
-    ("core", "hookspath"),
-    ("core", "fsmonitor"),
+/// A git config key a build refuses, matched on the section and key in lower case, whatever the
+/// subsection (`[includeIf "gitdir:…"]`, `[credential "https://…"]`, `[gpg "ssh"]`; strictly,
+/// `[core "x"]` too).
+#[derive(Clone, Copy)]
+enum GitRule {
+    /// `section.key`, with or without a subsection.
+    Key(&'static str, &'static str),
+    /// Any key of the section.
+    Section(&'static str),
+    /// An `alias.*` whose value starts with `!` (a shell command).
+    ShellAlias,
+}
+
+/// The git config keys refused in a fingerprinted config: every key that runs a program, names
+/// a program git runs, or makes git read config or hooks from elsewhere. A build needs none:
+/// its hooks are in `.git/hooks/`, fingerprinted. It is a refusal list, not an allow list,
+/// because a build's real configs carry many harmless keys (the owner's: `user.*`,
+/// `commit.gpgsign`, `tag.gpgsign`, and `url.*.insteadOf` for the server's per-repository
+/// deploy-key aliases), which an allow list would have to name one by one.
+const GIT_REFUSED: &[GitRule] = &[
+    GitRule::Key("include", "path"),
+    GitRule::Key("includeif", "path"),
+    GitRule::Key("core", "hookspath"),
+    GitRule::Key("core", "fsmonitor"),
+    GitRule::Key("core", "sshcommand"),
+    GitRule::Key("core", "pager"),
+    GitRule::Key("core", "editor"),
+    GitRule::Key("core", "askpass"),
+    GitRule::Section("filter"),
+    GitRule::Key("diff", "external"),
+    GitRule::Key("diff", "textconv"),
+    GitRule::Key("diff", "command"),
+    GitRule::Key("merge", "driver"),
+    GitRule::Key("credential", "helper"),
+    GitRule::Key("gpg", "program"),
+    GitRule::Key("sequence", "editor"),
+    GitRule::Section("uploadpack"),
+    GitRule::ShellAlias,
 ];
+
+/// Whether `section.key` (lower case) is refused whatever its value.
+fn git_key_refused(section: &str, key: &str) -> bool {
+    GIT_REFUSED.iter().any(|rule| match rule {
+        GitRule::Key(s, k) => *s == section && *k == key,
+        GitRule::Section(s) => *s == section,
+        GitRule::ShellAlias => false,
+    })
+}
 
 /// Reads a git config with a strict parser of git's syntax (sections `[name]`, `[name "sub"]`
 /// and `[name.sub]`; `key`, `key = value` with quotes, escapes and `\` continuations; `#` and
-/// `;` comments) and refuses one that sets a [`GIT_REDIRECTS`] key, or a line it cannot parse
+/// `;` comments) and refuses one that sets a [`GIT_REFUSED`] key, or a line it cannot parse
 /// (rather than run git as root to read it).
 fn git_config_check(content: &[u8]) -> Result<(), String> {
     let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
     let mut section: Option<String> = None;
     let mut value = ValueState::default();
+    // The alias whose value is being read, to see if it starts with `!`.
+    let mut alias: Option<String> = None;
     let mut found = Vec::new();
     for (n, raw) in content.split(|b| *b == b'\n').enumerate() {
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         let bad = || format!("line {} cannot be parsed as git config", n + 1);
         if value.continued {
             value.read(line).map_err(|_| bad())?;
-            continue;
-        }
-        let line = trim_start(line);
-        match line.first() {
-            None | Some(b'#') | Some(b';') => {}
-            Some(b'[') => section = Some(section_header(line).ok_or_else(bad)?),
-            Some(_) => {
-                let Some(sec) = &section else {
-                    return Err(bad());
-                };
-                let (key, rest) = key_name(line).ok_or_else(bad)?;
-                let rest = trim_start(rest);
-                match rest.first() {
-                    None | Some(b'#') | Some(b';') => {}
-                    Some(b'=') => value.read(&rest[1..]).map_err(|_| bad())?,
-                    Some(_) => return Err(bad()),
-                }
-                if GIT_REDIRECTS.contains(&(sec.as_str(), key.as_str())) {
-                    found.push(format!("{sec}.{key}"));
+        } else {
+            let line = trim_start(line);
+            match line.first() {
+                None | Some(b'#') | Some(b';') => {}
+                Some(b'[') => section = Some(section_header(line).ok_or_else(bad)?),
+                Some(_) => {
+                    let Some(sec) = &section else {
+                        return Err(bad());
+                    };
+                    let (key, rest) = key_name(line).ok_or_else(bad)?;
+                    let rest = trim_start(rest);
+                    value = ValueState::default();
+                    match rest.first() {
+                        None | Some(b'#') | Some(b';') => {}
+                        Some(b'=') => value.read(&rest[1..]).map_err(|_| bad())?,
+                        Some(_) => return Err(bad()),
+                    }
+                    if git_key_refused(sec, &key) {
+                        found.push(format!("{sec}.{key}"));
+                    }
+                    alias = (sec == "alias").then(|| format!("{sec}.{key}"));
                 }
             }
+        }
+        if !value.continued
+            && let Some(name) = alias.take()
+            && trim_start(&value.text).first() == Some(&b'!')
+        {
+            found.push(format!("{name} (a shell alias)"));
         }
     }
     if value.continued || value.quoted {
@@ -1003,17 +1057,19 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "sets {}, which points git elsewhere (not allowed in a build)",
+            "sets {}, which runs a program or points git elsewhere (not allowed in a build)",
             found.join(", ")
         ))
     }
 }
 
-/// Where a value stands at the end of a line: inside quotes, continued on the next line.
+/// Where a value stands at the end of a line: inside quotes, continued on the next line, and
+/// its text so far (quotes taken away, an escaped character kept as itself).
 #[derive(Default)]
 struct ValueState {
     quoted: bool,
     continued: bool,
+    text: Vec<u8>,
 }
 
 impl ValueState {
@@ -1028,12 +1084,13 @@ impl ValueState {
                         self.continued = true;
                         return Ok(());
                     }
+                    self.text.push(bytes[i + 1]);
                     i += 2;
                     continue;
                 }
                 b'"' => self.quoted = !self.quoted,
                 b'#' | b';' if !self.quoted => break,
-                _ => {}
+                b => self.text.push(b),
             }
             i += 1;
         }

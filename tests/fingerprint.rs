@@ -1038,14 +1038,104 @@ fn git_config_redirects_refused() {
 }
 
 #[test]
+fn git_config_programs_refused() {
+    // One row per family of keys that runs a program, names one git runs, or redirects git.
+    let rows: Vec<(&str, &str)> = vec![
+        ("[core]\n\tsshCommand = ssh -i k\n", "core.sshcommand"),
+        ("[core]\n\tpager = less\n", "core.pager"),
+        ("[core]\n\teditor = vi\n", "core.editor"),
+        ("[core]\n\taskPass = /bin/x\n", "core.askpass"),
+        (
+            "[filter \"lfs\"]\n\tclean = git-lfs clean\n",
+            "filter.clean",
+        ),
+        ("[filter \"lfs\"]\n\trequired = true\n", "filter.required"),
+        ("[diff]\n\texternal = /bin/x\n", "diff.external"),
+        ("[diff \"pdf\"]\n\ttextconv = pdftotext\n", "diff.textconv"),
+        ("[diff \"x\"]\n\tcommand = /bin/x\n", "diff.command"),
+        (
+            "[merge \"x\"]\n\tdriver = /bin/x %O %A %B\n",
+            "merge.driver",
+        ),
+        ("[credential]\n\thelper = store\n", "credential.helper"),
+        (
+            "[credential \"https://example.invalid\"]\n\thelper = store\n",
+            "credential.helper",
+        ),
+        ("[gpg]\n\tprogram = /bin/x\n", "gpg.program"),
+        ("[gpg \"ssh\"]\n\tprogram = /bin/x\n", "gpg.program"),
+        ("[sequence]\n\teditor = vi\n", "sequence.editor"),
+        (
+            "[uploadpack]\n\tpackObjectsHook = /bin/x\n",
+            "uploadpack.packobjectshook",
+        ),
+        ("[alias]\n\tx = !sh -c id\n", "alias.x"),
+        ("[alias]\n\tx = \"!sh\"\n", "alias.x"),
+        ("[alias]\n\tx =   !sh\n", "alias.x"),
+        ("[alias]\n\tx = \\\n!sh\n", "alias.x"),
+        ("[ALIAS]\n\tX = !sh\n", "alias.x"),
+    ];
+    let mut failures = Vec::new();
+    for (contents, what) in rows {
+        let f = Fixture::new();
+        fs::write(f.home().join(".gitconfig"), contents).unwrap();
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{what}: accepted")),
+            Err(errors) => {
+                if !errors
+                    .iter()
+                    .any(|e| e.starts_with("home/.gitconfig: ") && e.contains(what))
+                {
+                    failures.push(format!("{what}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn git_config_link_refused() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.home().join(".config/git")).unwrap();
+    fs::write(
+        f.home().join(".config/git/other"),
+        "[core]\n\thooksPath = h\n",
+    )
+    .unwrap();
+    // Relative and inside its item, yet git would read a file the check never parsed.
+    symlink("other", f.home().join(".config/git/config")).unwrap();
+    let errors = f.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("home/.config/git/config: ") && e.contains("link")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+#[test]
 fn harmless_git_config_passes() {
+    // Exactly the keys the owner's real config uses.
     let f = Fixture::new();
     fs::write(
         f.home().join(".gitconfig"),
-        "\u{feff}# hooksPath = x, in a comment\n[user]\n\tname = \"A \\\"B\\\" ; not a comment\"\n\temail = a@example.invalid ; hooksPath\n[core]\n\tautocrlf = input\n\teditor = vi \\\n\t  -n\n[alias]\n\tst = status\n[remote \"origin\"]\n\turl = https://example.invalid/r.git\n[credential]\n\thelper\n\n",
+        "[user]\n\tname = A\n\temail = a@example.invalid\n\tsigningkey = 0000\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[url \"git@github-x:o/x\"]\n\tinsteadOf = git@github.com:o/x\n",
     )
     .unwrap();
-    fs::write(f.checkout().join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    fs::write(
+        f.checkout().join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+    )
+    .unwrap();
+    f.collect();
+    // The parser's harder corners, with harmless keys only; an alias that is not a shell one.
+    fs::write(
+        f.home().join(".gitconfig"),
+        "\u{feff}# hooksPath = x, in a comment\n[user]\n\tname = \"A \\\"B\\\" ; not a comment\"\n\temail = a@example.invalid ; hooksPath\n\tsigningkey = a \\\n\t  b\n[alias]\n\tst = status\n\tbang = log --grep=!x\n",
+    )
+    .unwrap();
     f.collect();
 }
 
