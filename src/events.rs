@@ -210,12 +210,14 @@ impl EventLog {
         };
         let mut line = serde_json::to_string(&env).map_err(io::Error::other)?;
         line.push('\n');
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("driver log lock poisoned"))?;
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| io::Error::other("driver log lock poisoned"))?;
+            file.write_all(line.as_bytes())?;
+            file.flush()?;
+        }
         if let Ok(mut last) = self.last.lock() {
             *last = time;
         }

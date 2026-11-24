@@ -19,6 +19,7 @@ use crate::protected::Protected;
 use crate::session::SocketStarter;
 use crate::state::{Mode, RunLock, StatePaths, lock, write_atomic};
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -44,7 +45,17 @@ pub fn systemctl_args(action: &str, build: &str) -> Vec<String> {
 /// An environment lookup for `preflight` over `get` (`std::env::var_os` in production). A value
 /// that is not UTF-8 still counts as set, so a key hidden that way is refused all the same.
 pub fn env_with(get: impl Fn(&str) -> Option<OsString>) -> impl Fn(&str) -> Option<String> {
-    move |k| get(k).map(|v| v.to_string_lossy().into_owned())
+    move |k| get(k).map(env_text)
+}
+
+/// The text of an environment value; bytes that are not UTF-8 become U+FFFD, the value is kept.
+pub fn env_text(v: OsString) -> String {
+    v.to_string_lossy().into_owned()
+}
+
+/// The production lookup `preflight` gets.
+pub fn real_env(k: &str) -> Option<String> {
+    std::env::var_os(k).map(env_text)
 }
 
 /// `--from` must name a configured area; otherwise the usage error clap would print (exit 2).
@@ -78,24 +89,27 @@ pub fn take_from(paths: &StatePaths) -> Result<Option<String>, String> {
     }
 }
 
-/// The part of `run foreground` after the checks: runs the driver and, in a background run,
-/// disables the service at the end (a failure is printed, never fatal). Holds `lock` until the
+/// The part of `run foreground` after the checks: runs the driver, holding `lock` until the
 /// run ends. Returns the exit code.
-pub fn run_with(
-    d: &Driver,
-    from: Option<&str>,
-    lock: RunLock,
-    disable: Option<&dyn Fn() -> Result<(), String>>,
-    err: &mut dyn std::io::Write,
-) -> u8 {
+pub fn run_with(d: &Driver, from: Option<&str>, lock: RunLock) -> u8 {
     let end: RunEnd = run_driver(d, from);
-    if let Some(disable) = disable
-        && let Err(e) = disable()
-    {
-        let _ = writeln!(err, "factoryctl: {e}");
-    }
     drop(lock);
     end.code
+}
+
+/// Runs `body`, then, in a background run, disables the service whatever the body returned
+/// (a failure is printed, never fatal): the service must not start again at the next boot.
+pub fn with_disable(
+    background: bool,
+    disable: &dyn Fn() -> Result<(), String>,
+    err: &mut dyn std::io::Write,
+    body: impl FnOnce() -> u8,
+) -> u8 {
+    let code = body();
+    if background && let Err(e) = disable() {
+        let _ = writeln!(err, "factoryctl: {e}");
+    }
+    code
 }
 
 fn systemctl(action: &str, build: &str) -> Result<(), String> {
@@ -133,11 +147,7 @@ fn real_preflight(
         config_path: &config_path,
         lock_dir: &lock_dir,
     };
-    preflight(
-        &p,
-        &env_with(|k| std::env::var_os(k)),
-        &SystemMeta as &dyn ConfigMeta,
-    )
+    preflight(&p, &real_env, &SystemMeta as &dyn ConfigMeta)
 }
 
 fn print_problems(problems: &[String]) {
@@ -146,9 +156,48 @@ fn print_problems(problems: &[String]) {
     }
 }
 
+type Loader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), String>;
+type Checker<'a> =
+    &'a dyn Fn(&BuildConfig, &StatePaths, &GhCli, &Protected) -> Result<RunLock, Vec<String>>;
+
 /// `run foreground`. The exit code.
 pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
-    let (cfg, paths) = match super::load(build) {
+    let background = std::env::var_os(MODE_VAR).is_some_and(|v| v == "background");
+    foreground_with(
+        build,
+        from_arg,
+        background,
+        &|b| super::load(b),
+        &real_preflight,
+        &|| systemctl("disable", build),
+        &mut std::io::stderr(),
+    )
+}
+
+/// `run foreground` with its system parts passed in. In a background run the service is
+/// disabled on every path out, including every early one.
+pub fn foreground_with(
+    build: &str,
+    from_arg: Option<&str>,
+    background: bool,
+    load: Loader,
+    check: Checker,
+    disable: &dyn Fn() -> Result<(), String>,
+    err: &mut dyn std::io::Write,
+) -> u8 {
+    with_disable(background, disable, err, || {
+        foreground_inner(build, from_arg, background, load, check)
+    })
+}
+
+fn foreground_inner(
+    build: &str,
+    from_arg: Option<&str>,
+    background: bool,
+    load: Loader,
+    check: Checker,
+) -> u8 {
+    let (cfg, paths) = match load(build) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("factoryctl: {e}");
@@ -159,7 +208,6 @@ pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
         eprintln!("{e}");
         return 2;
     }
-    let background = std::env::var_os(MODE_VAR).is_some_and(|v| v == "background");
     let from = match (from_arg, background) {
         (Some(a), _) => Some(a.to_string()),
         (None, true) => match take_from(&paths) {
@@ -179,7 +227,7 @@ pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
         }
     };
     let gh = GhCli;
-    let lock = match real_preflight(&cfg, &paths, &gh, &protected) {
+    let lock = match check(&cfg, &paths, &gh, &protected) {
         Ok(l) => l,
         Err(problems) => {
             print_problems(&problems);
@@ -187,7 +235,10 @@ pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
         }
     };
     let log = match EventLog::open(&paths, &cfg.name, time::OffsetDateTime::now_utc()) {
-        Ok(l) => l.with_echo(|line| println!("{}", plain(line))),
+        // A closed pipe is not an error of the build: the line is dropped.
+        Ok(l) => l.with_echo(|line| {
+            let _ = writeln!(std::io::stdout(), "{}", plain(line));
+        }),
         Err(e) => {
             eprintln!("factoryctl: {}: {e}", paths.driver_log().display());
             return 5;
@@ -238,19 +289,29 @@ pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
             Mode::Foreground
         },
     };
-    let disable = || systemctl("disable", build);
-    run_with(
-        &d,
-        from.as_deref(),
-        lock,
-        background.then_some(&disable as &dyn Fn() -> Result<(), String>),
-        &mut std::io::stderr(),
-    )
+    run_with(&d, from.as_deref(), lock)
 }
 
 /// `run background`. The exit code.
 pub fn background(build: &str, from_arg: Option<&str>) -> u8 {
-    let (cfg, paths) = match super::load(build) {
+    background_with(
+        build,
+        from_arg,
+        &|b| super::load(b),
+        &real_preflight,
+        &|| systemctl("enable", build),
+    )
+}
+
+/// `run background` with its system parts passed in.
+pub fn background_with(
+    build: &str,
+    from_arg: Option<&str>,
+    load: Loader,
+    check: Checker,
+    enable: &dyn Fn() -> Result<(), String>,
+) -> u8 {
+    let (cfg, paths) = match load(build) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("factoryctl: {e}");
@@ -269,7 +330,7 @@ pub fn background(build: &str, from_arg: Option<&str>) -> u8 {
         }
     };
     let gh = GhCli;
-    let lock = match real_preflight(&cfg, &paths, &gh, &protected) {
+    let lock = match check(&cfg, &paths, &gh, &protected) {
         Ok(l) => l,
         Err(problems) => {
             print_problems(&problems);
@@ -278,6 +339,11 @@ pub fn background(build: &str, from_arg: Option<&str>) -> u8 {
     };
     // The service takes the lock itself: release it first.
     drop(lock);
+    // A first run has no state folder yet, and `from` is written into it.
+    if let Err(e) = paths.ensure() {
+        eprintln!("factoryctl: {}: {e}", paths.dir.display());
+        return 5;
+    }
     let file = from_file(&paths);
     let left = match from_arg {
         Some(a) => write_atomic(&file, a.as_bytes()),
@@ -290,7 +356,7 @@ pub fn background(build: &str, from_arg: Option<&str>) -> u8 {
         eprintln!("factoryctl: {}: {e}", file.display());
         return 5;
     }
-    if let Err(e) = systemctl("enable", build) {
+    if let Err(e) = enable() {
         eprintln!("factoryctl: {e}");
         let _ = std::fs::remove_file(&file);
         return 5;

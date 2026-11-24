@@ -1527,7 +1527,7 @@ fn foreground_wiring() {
         protected: &protected,
         paths: &fx.paths,
         log: &log,
-        mode: Mode::Foreground,
+        mode: Mode::Background,
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);
@@ -1536,7 +1536,7 @@ fn foreground_wiring() {
         Ok(())
     };
     let mut err = Vec::new();
-    let code = run::run_with(&d, None, lock, Some(&disable), &mut err);
+    let code = run::with_disable(true, &disable, &mut err, || run::run_with(&d, None, lock));
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     let lines = printed.lock().unwrap().clone();
     let all = lines.join("\n");
@@ -1907,4 +1907,130 @@ fn watch_prints_the_old_logs_last_lines_before_switching() {
             "→ Edit: src/a.rs",
         ]
     );
+}
+
+fn disable_counter() -> (Mutex<u32>, impl Fn(&Mutex<u32>) -> Result<(), String>) {
+    (Mutex::new(0), |c| {
+        *c.lock().unwrap() += 1;
+        Ok(())
+    })
+}
+
+/// Runs `foreground_with` over the fixture, with `load` and `check` as given; the exit code and
+/// how often the service was disabled.
+fn foreground_case(
+    fx: &Fx,
+    background: bool,
+    from: Option<&str>,
+    load_fails: bool,
+    check_fails: bool,
+) -> (u8, u32) {
+    let (count, f) = disable_counter();
+    let disable = || f(&count);
+    let load = |_: &str| {
+        if load_fails {
+            Err("the config is bad".to_string())
+        } else {
+            Ok((fx.cfg.clone(), fx.paths.clone()))
+        }
+    };
+    let check =
+        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
+            if check_fails {
+                Err(vec!["a check failed".to_string()])
+            } else {
+                panic!("the check is meant to fail")
+            }
+        };
+    let code = run::foreground_with(
+        "m39",
+        from,
+        background,
+        &load,
+        &check,
+        &disable,
+        &mut Vec::new(),
+    );
+    let n = *count.lock().unwrap();
+    (code, n)
+}
+
+#[test]
+fn background_run_disables_its_service_on_every_early_exit() {
+    let fx = Fx::new();
+    // (name, load fails, check fails, from, code)
+    let rows = [
+        ("bad config", true, false, None, 5),
+        ("failing preflight", false, true, None, 5),
+        ("unknown --from", false, false, Some("99"), 2),
+    ];
+    for (name, load_fails, check_fails, from, code) in rows {
+        assert_eq!(
+            foreground_case(&fx, true, from, load_fails, check_fails),
+            (code, 1),
+            "row {name}"
+        );
+    }
+    // A foreground run has no service of its own to disable.
+    assert_eq!(foreground_case(&fx, false, None, false, true), (5, 0));
+}
+
+fn background_case(fx: &Fx, from: Option<&str>, enable: Result<(), String>) -> (u8, bool, bool) {
+    let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
+    let check =
+        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
+            RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| vec![e.to_string()])
+        };
+    let seen = std::cell::Cell::new(false);
+    let enable = || {
+        seen.set(run::from_file(&fx.paths).exists());
+        enable.clone()
+    };
+    let code = run::background_with("m39", from, &load, &check, &enable);
+    (code, seen.get(), run::from_file(&fx.paths).exists())
+}
+
+#[test]
+fn background_from_on_a_first_run_creates_the_state_folder() {
+    let fx = Fx::new();
+    assert!(!fx.paths.dir.exists());
+    let first = fx.cfg.areas.ids[0].clone();
+    let (code, existed_at_enable, left) = background_case(&fx, Some(&first), Ok(()));
+    assert_eq!(code, 0);
+    assert!(existed_at_enable);
+    assert!(left, "the service reads and deletes it");
+    assert_eq!(
+        std::fs::read_to_string(run::from_file(&fx.paths)).unwrap(),
+        first
+    );
+    assert!(!RunLock::is_held_in(&fx.lock_dir, "m39").unwrap());
+}
+
+#[test]
+fn background_failed_enable_removes_the_from_file() {
+    let fx = Fx::new();
+    let first = fx.cfg.areas.ids[0].clone();
+    let (code, seen, left) = background_case(&fx, Some(&first), Err("no bus".into()));
+    assert_eq!(code, 5);
+    assert!(seen, "the file was there when enable ran");
+    assert!(!left);
+}
+
+#[test]
+fn background_unknown_from_exits_2_and_writes_nothing() {
+    let fx = Fx::new();
+    let (code, seen, left) = background_case(&fx, Some("99"), Ok(()));
+    assert_eq!((code, seen, left), (2, false, false));
+}
+
+#[test]
+fn real_env_conversion_keeps_a_non_utf8_value() {
+    use std::os::unix::ffi::OsStringExt;
+    // `real_env` is `var_os` then `env_text`; setting a variable here would be `unsafe` and
+    // racy with other tests' threads, so the conversion is tested on the value itself.
+    assert_eq!(
+        run::env_text(std::ffi::OsString::from_vec(vec![b's', 0xff])),
+        "s\u{fffd}"
+    );
+    assert_eq!(run::real_env("FACTORYCTL_TEST_SURELY_UNSET_VARIABLE"), None);
 }
