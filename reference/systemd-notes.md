@@ -103,3 +103,30 @@ Also seen:
   128): and the repository exists.`: the last line of git's two-line message, which does not say
   what failed.
 - Instance names were like `factoryctl-session-m39@0-7-119_41236-1002.service`, as on 2026-11-21.
+
+**Correction, 2026-11-24 (later the same day).** Some sentences above are corrected here; the
+section above is left as it was written.
+
+- *"two runs, 35 of 35 rows passed in each"* was true of commit `aeba95d`. After `5fecbec`,
+  `ed6e8b1`, `fe6dd8a` and `55933ee` changed what is checked, the test was re-run at `55d4b57`, with
+  the same Ubuntu 26.04.1, systemd 259 (259.9-0ubuntu0.1) and git 2.53.0: **42 of 42** rows passed.
+- The row for the link to `/etc/shadow` showed `home/.claude/rules/x` and `home/.claude/rules`.
+  Since `ed6e8b1` and `55933ee`, the run at `55d4b57` shows `factoryctl: refused cannot check the
+  build user's configuration: ~/.claude/rules/x: a link in the build user's configuration may point
+  only within ~/.claude/rules`.
+- *"The driver's reader … notes the read error in the session log"* was read from the code, not
+  observed: the container's client was socat, not the driver. Since `5fecbec`, the driver does not
+  note a read error that follows a first line that refused, and the reply stays a refusal. This is
+  checked by `tests/session.rs` `reset_after_refusal_not_noted`, on a real Unix socket closed with
+  the request unread. The container does not check it, because socat still prints its own `Connection
+  reset by peer`.
+- *"the last line of git's two-line message"*: git's message has four lines (with a blank line
+  between them), not two. Since `fe6dd8a`, the run at `55d4b57` shows the whole message: `housekeeping:
+  git fetch --prune origin failed (exit 128): fatal: 'origin' does not appear to be a git repository
+  / fatal: Could not read from remote repository. / Please make sure you have the correct access
+  rights / and the repository exists.`
+- The environment `ExecStopPost=+` sees was printed by hand at first. It is now a row of `run.sh`,
+  and at `55d4b57` it gave `SERVICE_RESULT=exit-code` alone after a refusal, and `EXIT_CODE=exited
+  EXIT_STATUS=0 SERVICE_RESULT=success` after a session that exited 0. Also new at `55d4b57`: an
+  accepted link retargeted to another file in its item (`a -> c`) is refused, naming `~/.claude/rules/a
+  (changed)`; a connection that sends nothing ends 30.2 s after it was made, timed inside the container.
