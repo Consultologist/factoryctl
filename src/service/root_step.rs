@@ -14,8 +14,8 @@
 use crate::config::{HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in};
 use crate::fingerprint::{
     self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
-    collect_tree, content_hash, kind, list, normalised, open_dir, open_source, sha256_hex, shown,
-    template_file_mode, worktree_git_file,
+    collect_tree, collect_tree_in, content_hash, kind, list, normalised, open_canonical_dir,
+    open_dir, open_source, sha256_hex, shown, template_file_mode, worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
@@ -77,8 +77,8 @@ struct BaselineFormat {
 #[serde(deny_unknown_fields)]
 struct BaselineIn {
     // Checked first, through `BaselineFormat`; here so that it is not an unknown field.
-    #[allow(dead_code)]
-    format: u32,
+    #[serde(rename = "format")]
+    _format: u32,
     fingerprint: Fingerprint,
     nonce: String,
 }
@@ -396,6 +396,9 @@ pub struct RootEnv<'a> {
     /// The user id of a user name (the driver user, who must own the accept request), `None`
     /// for no such user: the account database in [`root_main`].
     pub uid_of: &'a dyn Fn(&str) -> Option<u32>,
+    /// Called after the staged copy was read for the decision and before it is copied: a test's
+    /// change in that window. `None` in [`root_main`].
+    pub before_install: Option<&'a dyn Fn()>,
 }
 
 /// The root step: its control line and exit code. On `Accept` the new baseline is recorded
@@ -486,43 +489,50 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
             env.above_stop,
         )
     };
-    let staged = staged_hash
-        .as_ref()
-        .map(|_| read_staged(&staged_path, above_with(&staged_path)));
-    // The first template, staged from nothing: an empty one stands until the staged copy is
-    // installed over it, so that the rest is checked as at any other session.
-    if staged_hash.is_some()
-        && matches!(fs::symlink_metadata(&template), Err(e) if e.kind() == ErrorKind::NotFound)
-        && let Err(e) = DirBuilder::new()
-            .recursive(true)
-            .mode(TEMPLATE_DIR_MODE)
-            .create(&template)
-    {
-        return Refuse(format!(
-            "the template {} could not be created: {e}",
-            template.display()
-        ));
-    }
+    // The staged copy, opened once from `/` one component at a time without following a link
+    // (the driver user owns the folders on its path): read for the decision, then copied, from
+    // this descriptor.
+    let staged_dir = staged_hash.as_ref().map(|_| {
+        open_canonical_dir(&staged_path).map_err(|e| {
+            vec![format!(
+                "the staged copy {}: cannot open it without following a link: {e}",
+                staged_path.display()
+            )]
+        })
+    });
+    let staged = staged_dir.as_ref().map(|dir| match dir {
+        Ok(fd) => read_staged(fd, &staged_path, above_with(&staged_path)),
+        Err(e) => Err(e.clone()),
+    });
+    // The first template, staged from nothing: until it is installed the template is absent,
+    // and the rest is checked as at any other session.
+    let first_template = staged_hash.is_some()
+        && matches!(fs::symlink_metadata(&template), Err(e) if e.kind() == ErrorKind::NotFound);
     let above = above_with(&template);
-    let collect_now = || {
+    let collect_now = |template_absent: bool| {
         let worktrees = find_worktrees(&cfg.worktrees);
         let repositories = find_repositories(&cfg.home.binds, &cfg.checkout, &cfg.worktrees);
         match (worktrees, repositories) {
             (Ok(w), Ok(repositories)) => {
                 let mut checkouts = vec![cfg.checkout.clone()];
                 checkouts.extend(w);
-                fingerprint::collect(&Sources {
+                let sources = Sources {
                     template: template.clone(),
                     template_owner: env.baseline_owner,
                     checkouts,
                     home: home.clone(),
                     repositories,
-                })
+                };
+                if template_absent {
+                    fingerprint::collect_template_absent(&sources)
+                } else {
+                    fingerprint::collect(&sources)
+                }
             }
             (w, r) => Err(w.err().into_iter().chain(r.err()).flatten().collect()),
         }
     };
-    let now = collect_now();
+    let now = collect_now(first_template);
     // The baseline the installed template is compared with, after the install.
     let prior = match (&staged_hash, &baseline) {
         (Some(_), Ok(Some(b))) => Some(b.fingerprint.clone()),
@@ -548,14 +558,58 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     } = &mut d
     {
         if *install {
-            // Installed, collected again, and only then recorded: a crash before the record
-            // leaves a template that differs from the baseline, which the next session refuses.
-            if let Err(e) = install_template(&staged_path, env.templates_root, &cfg.name) {
+            // Copied to a root-owned folder, checked there (what the driver user changed after
+            // the read above is in the copy, and only the copy is installed), swapped in,
+            // collected again, and only then recorded: a crash before the record leaves a
+            // template that differs from the baseline, which the next session refuses.
+            if let Some(hook) = env.before_install {
+                hook();
+            }
+            let Some(Ok(staged_fd)) = &staged_dir else {
+                return Refuse("the staged copy the accept request names was not read".into());
+            };
+            let check_copy = |copy: &Path| {
+                let mut errors = Vec::new();
+                match collect_tree(copy) {
+                    Ok(fp) if staged_hash.as_deref() == Some(&content_hash(&normalised(&fp))) => {}
+                    Ok(_) => errors.push(format!(
+                        "the staged copy changed after accept config: run factoryctl accept \
+                         config {} again",
+                        cfg.name
+                    )),
+                    Err(e) => errors.extend(e),
+                }
+                match above_with(copy) {
+                    Ok(found) if found.is_empty() => {}
+                    Ok(found) => {
+                        let files: Vec<String> =
+                            found.iter().map(|p| p.display().to_string()).collect();
+                        errors.push(format!(
+                            "Claude Code instruction files a session would see above the \
+                             checkout: {}",
+                            named(&files, ", ")
+                        ));
+                    }
+                    Err(e) => errors.extend(e),
+                }
+                if errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(named(&errors, "; "))
+                }
+            };
+            if let Err(e) = install_from(
+                staged_fd,
+                &staged_path,
+                env.templates_root,
+                &cfg.name,
+                &check_copy,
+            ) {
                 return Refuse(format!(
                     "the staged copy could not be installed as the template: {e}"
                 ));
             }
-            let installed = match collect_now() {
+            let installed = match collect_now(false) {
                 Ok(f) => f,
                 Err(e) => {
                     return Refuse(format!(
@@ -620,17 +674,18 @@ fn template_part(fp: &Fingerprint) -> Fingerprint {
     )
 }
 
-/// The staged copy at `path`, read as the template is ([`collect_tree`]: its secret and git
-/// config checks, its link rule), with no link on its path, and passing the template's mount
-/// point and instruction file check (`above`, [`instruction_files_above`] run with it as the
-/// template). Every error names the staged copy and a path in it, never what a file holds.
+/// The staged copy open as `dir` (at `path`, for messages), read as the template is
+/// ([`collect_tree`]: its secret and git config checks, its link rule), and passing the
+/// template's mount point and instruction file check (`above`, [`instruction_files_above`] run
+/// with it as the template). Every error names the staged copy and a path in it, never what a
+/// file holds. This read decides; the root-owned copy is checked again before it is installed.
 fn read_staged(
+    dir: &std::os::fd::OwnedFd,
     path: &Path,
     above: Result<Vec<PathBuf>, Vec<String>>,
 ) -> Result<Fingerprint, Vec<String>> {
     let err = |why: String| format!("the staged copy {}: {why}", path.display());
-    no_link_on_path(path).map_err(|e| vec![err(e)])?;
-    let fp = collect_tree(path).map_err(|e| e.into_iter().map(err).collect::<Vec<_>>())?;
+    let fp = collect_tree_in(dir, path).map_err(|e| e.into_iter().map(err).collect::<Vec<_>>())?;
     match above {
         Ok(found) if found.is_empty() => Ok(fp),
         Ok(found) => {
@@ -642,23 +697,6 @@ fn read_staged(
         }
         Err(e) => Err(e.into_iter().map(err).collect()),
     }
-}
-
-/// No component of `path` (absolute) is a link, by `symlink_metadata`. The first that is, or
-/// cannot be looked at, otherwise.
-fn no_link_on_path(path: &Path) -> Result<(), String> {
-    let mut parts: Vec<&Path> = path.ancestors().collect();
-    parts.reverse();
-    for part in parts {
-        match fs::symlink_metadata(part) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!("{} is a link, never followed", part.display()));
-            }
-            Ok(_) => {}
-            Err(e) => return Err(format!("{}: {e}", part.display())),
-        }
-    }
-    Ok(())
 }
 
 /// A read-only bind's `source` (absolute), checked at every session: it exists, and it and every
@@ -709,17 +747,37 @@ pub fn check_read_only_source(source: &Path, owner: u32, stop: &Path) -> Result<
     Ok(())
 }
 
-/// Installs the staged copy `staged` as the template `<templates_root>/<build>`, atomically:
+/// Installs the staged copy `staged` (opened from `/` without following a link) as the template
+/// `<templates_root>/<build>`, as [`install_from`] does, with no check of the copy.
+pub fn install_template(staged: &Path, templates_root: &Path, build: &str) -> Result<(), String> {
+    let dir = open_canonical_dir(staged).map_err(|e| {
+        format!(
+            "the staged copy {}: cannot open it without following a link: {e}",
+            staged.display()
+        )
+    })?;
+    install_from(&dir, staged, templates_root, build, &|_| Ok(()))
+}
+
+/// Installs the staged copy open as `src` (at `staged`, for messages) as the template
+/// `<templates_root>/<build>`, atomically:
 /// 1. copies it, never following a link, to `<templates_root>/.<build>.new-<32 hex>`, owned by
 ///    whoever runs this (root), folders `0755`, files `0755` with any execute bit else `0644`
 ///    ([`template_file_mode`]), links kept as links, each file and folder synced;
-/// 2. exchanges it with `<build>` (`renameat2(RENAME_EXCHANGE)`), or with no template yet renames
+/// 2. runs `check` on that copy: an error removes it, and the template stands as it was;
+/// 3. exchanges it with `<build>` (`renameat2(RENAME_EXCHANGE)`), or with no template yet renames
 ///    it into place, then syncs `templates_root`;
-/// 3. removes the old template, now under the temporary name.
+/// 4. removes the old template, now under the temporary name.
 ///
-/// Before step 2 a failure leaves the template as it was (the copy is removed); after it, the
+/// Before step 3 a failure leaves the template as it was (the copy is removed); after it, the
 /// new template stands and the error says so. Errors name paths, never what a file holds.
-pub fn install_template(staged: &Path, templates_root: &Path, build: &str) -> Result<(), String> {
+pub fn install_from(
+    src: &std::os::fd::OwnedFd,
+    staged: &Path,
+    templates_root: &Path,
+    build: &str,
+    check: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     use nix::errno::Errno;
     use nix::fcntl::{RenameFlags, renameat2};
     let suffix =
@@ -735,8 +793,6 @@ pub fn install_template(staged: &Path, templates_root: &Path, build: &str) -> Re
         .create(templates_root)
         .map_err(|e| root_err(&e))?;
     let root = open_source(templates_root).map_err(|e| root_err(&e))?;
-    let src = open_source(staged)
-        .map_err(|e| format!("the staged copy {}: cannot open: {e}", staged.display()))?;
     nix::sys::stat::mkdirat(&root, new_name.as_str(), dir_mode())
         .map_err(|e| format!("{}: {e}", new_path.display()))?;
     let copied = (|| {
@@ -745,8 +801,10 @@ pub fn install_template(staged: &Path, templates_root: &Path, build: &str) -> Re
         nix::sys::stat::fchmod(&dst, dir_mode())
             .map_err(|e| format!("{}: {e}", new_path.display()))?;
         let mut count = 0;
-        copy_tree(&src, &dst, staged, 1, &mut count)?;
-        nix::unistd::fsync(&dst).map_err(|e| format!("{}: {e}", new_path.display()))
+        copy_tree(src, &dst, staged, 1, &mut count)?;
+        nix::unistd::fsync(&dst).map_err(|e| format!("{}: {e}", new_path.display()))?;
+        check(&new_path)
+            .map_err(|e| format!("it is not what was accepted, and the template is as it was: {e}"))
     })();
     if let Err(e) = copied {
         let _ = fs::remove_dir_all(&new_path);
@@ -910,6 +968,7 @@ pub fn root_main() -> ExitCode {
                 .flatten()
                 .map(|u| u.uid.as_raw())
         },
+        before_install: None,
     });
     let mut out = io::stdout().lock();
     if out

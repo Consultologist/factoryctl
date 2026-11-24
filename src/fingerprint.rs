@@ -147,11 +147,42 @@ pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
     w.finish()
 }
 
+/// The fingerprint of everything in `s` but the template, which does not exist yet: recorded
+/// as absent (`template`), for the root step installing the first template.
+pub fn collect_template_absent(s: &Sources) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    w.record(TEMPLATE.to_string(), Entry::Absent);
+    w.checkouts(&s.checkouts);
+    w.repositories(&s.home, &s.repositories);
+    w.finish()
+}
+
 /// The fingerprint of the folder `root` walked as the template is (same keys, `template/…`, and
 /// same checks): for a staged copy of the template.
 pub fn collect_tree(root: &Path) -> Result<Fingerprint, Vec<String>> {
     let mut w = Walker::default();
     w.tree(root);
+    w.finish()
+}
+
+/// [`collect_tree`] of the folder already open as `dir` (shown as `path`): walked from that
+/// descriptor, so that what its path leads to now does not matter.
+pub(crate) fn collect_tree_in(dir: &OwnedFd, path: &Path) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    match dir
+        .try_clone()
+        .map_err(|e| e.to_string())
+        .and_then(|fd| fstat(&fd).map(|st| (fd, st)).map_err(|e| e.to_string()))
+    {
+        Ok((fd, st)) => w.tree_in(
+            Folder {
+                fd,
+                path: path.to_path_buf(),
+            },
+            &st,
+        ),
+        Err(e) => w.fail(format!("the template: cannot open {}: {e}", path.display())),
+    }
     w.finish()
 }
 
@@ -444,7 +475,12 @@ impl Walker {
                 return self.fail(format!("the template: cannot open {}: {e}", path.display()));
             }
         };
-        let meta = Meta::of(&st);
+        self.tree_in(root, &st);
+    }
+
+    /// [`Walker::tree`] of the folder `root`, already open, its `lstat` being `st`.
+    fn tree_in(&mut self, root: Folder, st: &FileStat) {
+        let meta = Meta::of(st);
         self.check_owned(TEMPLATE, meta.uid, meta.mode);
         self.record(
             TEMPLATE.to_string(),
@@ -1073,7 +1109,7 @@ pub(crate) fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
 
 /// Opens the folder at a clean absolute path one component at a time from `/`, never following
 /// a link: a link anywhere on the path is an error.
-fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
     let mut fd = open_source(Path::new("/"))?;
     for part in path.components() {
         match part {

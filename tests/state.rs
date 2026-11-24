@@ -321,8 +321,9 @@ fn ensure_creates_private_folders() {
     }
 }
 
-/// The accept request's first line is `nonce <32 lowercase hex>` (the staged line: tests/root_step.rs); no file is no request; anything
-/// else is an error naming the file. A link is not followed, a FIFO is not read.
+/// The accept request's first line is `nonce <32 lowercase hex>` (its staged line is tested in
+/// tests/root_step.rs); no file is no request; anything else is an error naming the file. A link
+/// is not followed, a FIFO is not read.
 #[test]
 fn read_accept_request_rows() {
     let hex = "0123456789abcdef0123456789abcdef";

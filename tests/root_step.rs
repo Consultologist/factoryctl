@@ -563,13 +563,29 @@ impl World {
     }
     fn run_as(&self, euid: u32, build: Option<&str>, key: bool) -> (String, ExitCode) {
         let me = nix::unistd::geteuid().as_raw();
-        self.run_full(euid, build, key, &move |u: &str| {
-            (u == "driver").then_some(me)
-        })
+        self.run_full(
+            euid,
+            build,
+            key,
+            &move |u: &str| (u == "driver").then_some(me),
+            None,
+        )
     }
     /// A run in which the driver user's id is looked up by `uid_of`.
     fn run_uid(&self, uid_of: &dyn Fn(&str) -> Option<u32>) -> (String, ExitCode) {
-        self.run_full(0, Some("m39"), false, uid_of)
+        self.run_full(0, Some("m39"), false, uid_of, None)
+    }
+    /// A run in which `hook` runs after the staged copy was read for the decision, before it is
+    /// copied: what the driver user could do in that window.
+    fn run_hooked(&self, hook: &dyn Fn()) -> (String, ExitCode) {
+        let me = nix::unistd::geteuid().as_raw();
+        self.run_full(
+            0,
+            Some("m39"),
+            false,
+            &move |u: &str| (u == "driver").then_some(me),
+            Some(hook),
+        )
     }
     fn run_full(
         &self,
@@ -577,6 +593,7 @@ impl World {
         build: Option<&str>,
         key: bool,
         uid_of: &dyn Fn(&str) -> Option<u32>,
+        before_install: Option<&dyn Fn()>,
     ) -> (String, ExitCode) {
         let etc = self.tmp.path().join("etc");
         let var = self.var();
@@ -593,6 +610,7 @@ impl World {
             above_stop: self.tmp.path(),
             homes: &homes,
             uid_of,
+            before_install,
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -2090,4 +2108,112 @@ fn decide_staged() {
         matches!(&got, RootDecision::Refuse(r) if r.contains("already used")),
         "{got:?}"
     );
+}
+
+/// The staged copy changed after the root step read it for the decision, before it is copied:
+/// the checks run again on the root-owned copy, before the swap, so the template is never
+/// replaced by what was not accepted.
+#[test]
+fn staged_copy_changed_before_the_copy_refused_template_intact() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, &[&str])> = vec![
+        (
+            "a changed file",
+            |w| fs::write(w.staged().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap(),
+            &["the staged copy changed after accept config"],
+        ),
+        (
+            "an instruction file added",
+            |w| fs::write(w.staged().join("CLAUDE.md"), "x").unwrap(),
+            &["CLAUDE.md", "the staged copy changed after accept config"],
+        ),
+        (
+            "a mount point filled",
+            |w| fs::create_dir_all(w.staged().join("Projects/x")).unwrap(),
+            &["mount point", "the staged copy changed after accept config"],
+        ),
+        (
+            "a secret added",
+            |w| {
+                fs::write(
+                    w.staged().join("key"),
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRETBODY\n",
+                )
+                .unwrap()
+            },
+            &["key: looks like a secret"],
+        ),
+        (
+            "the staged copy swapped for a link",
+            |w| {
+                let real = w.tmp.path().join("elsewhere");
+                fs::create_dir_all(&real).unwrap();
+                fs::rename(w.staged(), w.tmp.path().join("old-staged")).unwrap();
+                symlink(&real, w.staged()).unwrap();
+            },
+            // The copy is made from the folder opened for the decision: the link is never read,
+            // and what was accepted is what is installed.
+            &[],
+        ),
+    ];
+    for (name, spoil, parts) in rows {
+        let w = World::new().accepted();
+        w.stage();
+        fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+        let nonce = NONCE.replace('0', "a");
+        w.request_staged(&nonce, &w.staged_hash());
+        let got = w.run_hooked(&|| spoil(&w));
+        if parts.is_empty() {
+            assert_eq!(got.1, ExitCode::SUCCESS, "{name}: {got:?}");
+            assert_eq!(
+                fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+                r#"{"b":2}"#,
+                "{name}"
+            );
+            w.assert_no_leftover();
+            continue;
+        }
+        for part in parts {
+            assert!(
+                got.0.starts_with("factoryctl: refused ") && got.0.contains(part),
+                "{name}: {got:?} lacks {part:?}"
+            );
+        }
+        assert!(!got.0.contains("SECRETBODY"), "{name}: {got:?}");
+        assert_eq!(got.1, ExitCode::from(3), "{name}");
+        assert_eq!(
+            fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+            r#"{"a":1}"#,
+            "{name}: the template stands"
+        );
+        assert!(!w.template().join("CLAUDE.md").exists(), "{name}");
+        assert_eq!(w.baseline_nonce(), NONCE, "{name}");
+        w.assert_no_leftover();
+        // Nothing was swapped: with the request withdrawn, the session is ready as before.
+        w.unrequest();
+        assert_eq!(
+            w.run(),
+            ("factoryctl: ready\n".into(), ExitCode::SUCCESS),
+            "{name}"
+        );
+    }
+}
+
+/// With no template yet, a staged copy that is refused leaves no template behind.
+#[test]
+fn refused_staged_copy_with_no_template_leaves_none() {
+    let w = World::new();
+    fs::remove_dir_all(w.template()).unwrap();
+    fs::create_dir_all(w.staged().join(".claude")).unwrap();
+    fs::set_permissions(w.staged(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), "{}").unwrap();
+    w.request_staged(NONCE, STAGED_HEX);
+    assert_refused(&w.run(), "the staged copy changed after accept config");
+    assert!(!w.template().exists());
+    let hash = w.staged_hash();
+    w.request_staged(NONCE, &hash);
+    let got = w.run_hooked(&|| fs::write(w.staged().join("CLAUDE.md"), "x").unwrap());
+    assert_refused(&got, "CLAUDE.md");
+    assert!(!w.template().exists());
+    assert_eq!(fs::read_dir(w.templates()).unwrap().count(), 0);
 }
