@@ -31,6 +31,8 @@ const R: &str = "repos/Consultologist/Consultologist-Blazor";
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
+/// The longest a test waits on another thread before it fails.
+const WAIT_AT_MOST: Duration = Duration::from_secs(10);
 
 // ---- fakes ----
 
@@ -1825,7 +1827,9 @@ fn stop_file_read_before_the_retry() {
 /// `driver.json` shows no session.
 #[test]
 fn driver_json_cleared_when_the_log_fails_after_the_session() {
-    use std::io::BufRead;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::Instant;
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
@@ -1836,23 +1840,46 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         nix::sys::stat::Mode::from_bits_truncate(0o600),
     )
     .unwrap();
+    // No wait here may block for ever: the read end is opened non-blocking (it does not wait
+    // for a writer), before the run opens the write end (which then does not wait either);
+    // the reader polls up to a deadline; the starter waits with a timeout.
+    let fifo = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+        .open(w.paths.driver_log())
+        .unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let fifo = w.paths.driver_log();
-    let reader = std::thread::spawn(move || {
-        let mut lines = std::io::BufReader::new(std::fs::File::open(fifo).unwrap()).lines();
-        let mut seen = Vec::new();
-        for line in lines.by_ref() {
-            let line = line.unwrap();
-            let started = line.contains("\"session_started\"");
-            seen.push(line);
-            if started {
-                break;
+    let reader = std::thread::spawn(move || -> Result<Vec<String>, String> {
+        let mut fifo = fifo;
+        let deadline = Instant::now() + WAIT_AT_MOST;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+            if lines
+                .iter()
+                .any(|l| l.ends_with('\n') && l.contains("\"session_started\""))
+            {
+                // Closed: the next write to the pipe fails.
+                drop(fifo);
+                let _ = tx.send(());
+                return Ok(lines);
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "no session_started in the pipe within {WAIT_AT_MOST:?}: {text:?}"
+                ));
+            }
+            match fifo.read(&mut chunk) {
+                Ok(0) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => return Err(format!("reading the pipe: {e}")),
             }
         }
-        // Closed: the next write to the pipe fails.
-        drop(lines);
-        tx.send(()).unwrap();
-        seen
     });
     /// Waits, during the call, until the pipe's reader has gone.
     struct AfterReaderGone<'a> {
@@ -1863,7 +1890,9 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
     }
     impl SessionStarter for AfterReaderGone<'_> {
         fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
-            self.gone.recv().unwrap();
+            self.gone
+                .recv_timeout(WAIT_AT_MOST)
+                .expect("the pipe's reader did not go away in time");
             *self.status_during.borrow_mut() =
                 Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
             self.inner.session(build, area, log)
@@ -1886,7 +1915,8 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         &[],
     );
     let got = run(&w, gh, &starter, &Parts::good(), None);
-    let seen = reader.join().unwrap();
+    // The reader ends by its deadline, so this join is bounded too.
+    let seen = reader.join().unwrap().unwrap();
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert_eq!(got, end(3, RunEndReason::Owner));
     assert_eq!(*starter.status_during.borrow(), Some(Some(1)));
