@@ -276,7 +276,7 @@ fn gate(
             "base": {"ref": cfg.integration_branch},
             "labels": [{"name": cfg.labels.area}],
             "changed_files": 2,
-            "merge_commit_sha": HEAD
+            "merge_commit_sha": MERGE_SHA
         })),
     );
     gh.on(
@@ -311,8 +311,11 @@ fn gate(
     );
 }
 
+/// The merge commit the merge call answers with (not the head that was checked).
+const MERGE_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
 fn merged_ok() -> Result<Value, GhError> {
-    Ok(json!({"sha": HEAD, "merged": true}))
+    Ok(json!({"sha": MERGE_SHA, "merged": true}))
 }
 
 // ---- the harness ----
@@ -502,7 +505,8 @@ fn session_then_merge() {
         == Event::AreaBuilt {
             area: "07".into(),
             pr: 17,
-            merge_sha: HEAD.into()
+            merge_sha: MERGE_SHA.into(),
+            head_sha: HEAD.into()
         }));
     assert!(evs.iter().any(|e| e.event
         == Event::SessionEnded {
@@ -1080,7 +1084,8 @@ fn merge_failed_retried_once() {
         == Event::AreaBuilt {
             area: "07".into(),
             pr: 17,
-            merge_sha: HEAD.into()
+            merge_sha: MERGE_SHA.into(),
+            head_sha: HEAD.into()
         }));
     let sent = parts.notifier.sent.lock().unwrap().clone();
     assert!(

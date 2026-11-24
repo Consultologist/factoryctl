@@ -125,7 +125,10 @@ pub enum Event {
     AreaBuilt {
         area: String,
         pr: u64,
+        /// The merge commit.
         merge_sha: String,
+        /// The head that was checked and merged.
+        head_sha: String,
     },
     StoppedForOwner {
         area: String,
@@ -343,7 +346,8 @@ pub fn render_text(e: &Envelope) -> String {
             area,
             pr,
             merge_sha,
-        } => format!("area {area}: built, PR #{pr} merged as {merge_sha}"),
+            head_sha,
+        } => format!("area {area}: built, PR #{pr} merged as {merge_sha} (head {head_sha})"),
         Event::StoppedForOwner {
             area,
             pr,

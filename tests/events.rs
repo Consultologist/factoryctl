@@ -93,9 +93,10 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 area: "07".into(),
                 pr: 12,
                 merge_sha: "abc123".into(),
+                head_sha: "def456".into(),
             },
-            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123"}"#,
-            "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123",
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123","head_sha":"def456"}"#,
+            "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123 (head def456)",
         ),
         (
             "stopped_for_owner",

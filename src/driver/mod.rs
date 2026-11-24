@@ -197,13 +197,23 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             Next::Built { .. } => return Ok(()),
             // Merged here, or found merged without its label and marked now (a merge whose
             // answer was lost): both are logged and notified.
-            Next::Merged { pr, sha } | Next::Repaired { pr, sha } => {
+            Next::Merged {
+                pr,
+                merge_sha,
+                head_sha,
+            }
+            | Next::Repaired {
+                pr,
+                merge_sha,
+                head_sha,
+            } => {
                 emit(
                     d,
                     Event::AreaBuilt {
                         area: area.to_string(),
                         pr,
-                        merge_sha: sha,
+                        merge_sha,
+                        head_sha,
                     },
                 )?;
                 return Ok(());

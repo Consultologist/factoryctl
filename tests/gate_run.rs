@@ -206,7 +206,8 @@ fn merges_with_sha() {
         got,
         GateOutcome::Merged {
             pr: 12,
-            sha: HEAD.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
         }
     );
     assert_eq!(puts(&gh), [fields("merge", HEAD)]);
@@ -238,7 +239,8 @@ fn waits_then_merges() {
         got,
         GateOutcome::Merged {
             pr: 12,
-            sha: HEAD.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -284,7 +286,8 @@ fn runs_not_all_listed_waits() {
         got,
         GateOutcome::Merged {
             pr: 12,
-            sha: HEAD.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -329,7 +332,8 @@ fn head_moved_restarts() {
         got,
         GateOutcome::Merged {
             pr: 12,
-            sha: HEAD2.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD2.to_string(),
         }
     );
     let read_new = gh
@@ -518,7 +522,8 @@ fn reread_error_before_merge_retried() {
         got,
         GateOutcome::Merged {
             pr: 12,
-            sha: HEAD.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -538,7 +543,8 @@ fn gate_read_error_then_success_merges() {
         got,
         GateOutcome::Merged {
             pr: 12,
-            sha: HEAD.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
@@ -740,7 +746,8 @@ fn head_moved_during_gather_regathers() {
         got,
         GateOutcome::Merged {
             pr: 12,
-            sha: HEAD2.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD2.to_string(),
         }
     );
     assert_eq!(count(&gh, FILES), 2, "the files were not read again");
@@ -802,4 +809,18 @@ fn wait_survives_head_move() {
     // Passes 2 and 3 read the new head; with t0 reset there would be a third sleep.
     assert_eq!(count(&gh, &runs_path(HEAD2)), 2);
     assert!(puts(&gh).is_empty());
+}
+
+/// GitHub said merged but named no merge commit: the merge stands, but `merge_sha` is never
+/// filled with a guess; the owner is told (the next run finds it merged and marks it).
+#[test]
+fn merged_without_a_merge_commit_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.merge = vec![Ok(json!({"merged": true}))];
+    let gh = script.fake(&cfg);
+    match run(&gh, &FakeClock::new(), &cfg, &protected) {
+        GateOutcome::NeedsOwner(OwnerReason::GithubError, s) if s.contains("merge commit") => {}
+        other => panic!("want NeedsOwner(github_error), got {other:?}"),
+    }
 }

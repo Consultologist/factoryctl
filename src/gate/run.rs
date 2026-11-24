@@ -45,8 +45,13 @@ impl Clock for SystemClock {
 /// What the gate did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOutcome {
-    /// PR `pr` was merged at head `sha`.
-    Merged { pr: u64, sha: String },
+    /// PR `pr` was merged at head `head_sha` (the head that was checked), as merge commit
+    /// `merge_sha` (GitHub's answer).
+    Merged {
+        pr: u64,
+        merge_sha: String,
+        head_sha: String,
+    },
     /// Not merged now: another session.
     NotYet(WaitReason, String),
     /// Stop: the owner is needed.
@@ -232,9 +237,25 @@ fn merge_checked(
     ];
     match gh.call(Method::Put, &path, &fields) {
         Ok(answer) if answer.get("merged").and_then(|m| m.as_bool()) == Some(true) => {
-            GateOutcome::Merged {
-                pr: n,
-                sha: sha.to_string(),
+            match answer
+                .get("sha")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                Some(merge_sha) => GateOutcome::Merged {
+                    pr: n,
+                    merge_sha: merge_sha.to_string(),
+                    head_sha: sha.to_string(),
+                },
+                // Merged, but not said as what: never filled with a guess. The next run finds
+                // the PR merged and marks it from its `merge_commit_sha`.
+                None => GateOutcome::NeedsOwner(
+                    OwnerReason::GithubError,
+                    format!(
+                        "PR #{n} was merged at head {sha}, but GitHub's answer named no merge \
+                         commit; run again to mark it built"
+                    ),
+                ),
             }
         }
         Ok(_) => GateOutcome::NotYet(

@@ -422,6 +422,7 @@ fn built(area: &str, pr: u64) -> Event {
         area: area.into(),
         pr,
         merge_sha: "abc1234".into(),
+        head_sha: "def5678".into(),
     }
 }
 
@@ -1038,7 +1039,7 @@ fn status_json_shape() {
                 "stop": "area",
                 "accept_config_pending": true,
                 "grants": {"01": 2},
-                "last_event": "2026-11-23 09:00:00Z  area 00: built, PR #12 merged as abc1234",
+                "last_event": "2026-11-23 09:00:00Z  area 00: built, PR #12 merged as abc1234 (head def5678)",
                 "unreadable": {}
             },
             "areas": [
@@ -1567,7 +1568,7 @@ fn append(path: &Path, text: &str) {
     f.write_all(text.as_bytes()).unwrap();
 }
 
-const EVENT_LINE: &str = r#"{"format":1,"time":"2026-11-23T09:00:00Z","build":"m39","run":"2026-11-23T08:00:00Z","event":"area_built","area":"00","pr":12,"merge_sha":"abc1234"}"#;
+const EVENT_LINE: &str = r#"{"format":1,"time":"2026-11-23T09:00:00Z","build":"m39","run":"2026-11-23T08:00:00Z","event":"area_built","area":"00","pr":12,"merge_sha":"abc1234","head_sha":"def5678"}"#;
 
 #[test]
 fn events_and_watch_raw_print_a_split_line_once_when_whole() {

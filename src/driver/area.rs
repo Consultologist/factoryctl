@@ -40,8 +40,9 @@ fn tried<T>(clock: &dyn Clock, mut read: impl FnMut() -> Result<T, GhError>) -> 
     }
 }
 
-/// The merge commit of merged PR `n`; an answer for another PR, or without one, is an error.
-fn merge_commit(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<String, GhError> {
+/// The merge commit and head of merged PR `n`; an answer for another PR, or without them, is an
+/// error.
+fn merge_commit(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<(String, String), GhError> {
     let v: Value = gh.call(Method::Get, &format!("{}/pulls/{n}", repo(cfg)), &[])?;
     if v.get("number").and_then(Value::as_u64) != Some(n) {
         return Err(GhError {
@@ -49,7 +50,12 @@ fn merge_commit(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<String, GhErro
             message: "GitHub answered another PR".to_string(),
         });
     }
-    Ok(str_of(&v, "merge_commit_sha", "the answer")?.to_string())
+    let merge = str_of(&v, "merge_commit_sha", "the answer")?.to_string();
+    let head = v.get("head").ok_or_else(|| GhError {
+        status: None,
+        message: format!("PR #{n}'s answer has no head"),
+    })?;
+    Ok((merge, str_of(head, "sha", "the answer's head")?.to_string()))
 }
 
 /// What the driver does next for an area.
@@ -57,11 +63,21 @@ fn merge_commit(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<String, GhErro
 pub enum Next {
     /// The area was already built: PR `pr` is merged. Move on.
     Built { pr: u64 },
-    /// The gate merged PR `pr` at `sha` and the area's issue is marked built. Move on.
-    Merged { pr: u64, sha: String },
-    /// PR `pr` was found merged (at merge commit `sha`) without the built label, and is now
-    /// marked built: a merge whose answer was lost, in this run or an earlier one. Move on.
-    Repaired { pr: u64, sha: String },
+    /// The gate merged PR `pr` (head `head_sha`, as merge commit `merge_sha`) and the area's
+    /// issue is marked built. Move on.
+    Merged {
+        pr: u64,
+        merge_sha: String,
+        head_sha: String,
+    },
+    /// PR `pr` was found merged (head `head_sha`, as merge commit `merge_sha`) without the built
+    /// label, and is now marked built: a merge whose answer was lost, in this run or an earlier
+    /// one. Move on.
+    Repaired {
+        pr: u64,
+        merge_sha: String,
+        head_sha: String,
+    },
     /// Stop: the owner is needed; the PR concerned, when one is known.
     NeedsOwner(OwnerReason, Option<u64>, String),
     /// Another session; `Some` with the gate's reason and the PR it read (when there is one)
@@ -128,13 +144,21 @@ pub fn area_pass(
     // 5. the gate.
     let since = last_session_start.unwrap_or(OffsetDateTime::UNIX_EPOCH);
     match run_gate(gh, clock, cfg, protected, area, n, since) {
-        GateOutcome::Merged { pr, sha } => match mark_built(gh, clock, cfg, n, pr, &sha) {
-            Ok(()) => Next::Merged { pr, sha },
+        GateOutcome::Merged {
+            pr,
+            merge_sha,
+            head_sha,
+        } => match mark_built(gh, clock, cfg, n, pr, &merge_sha, &head_sha) {
+            Ok(()) => Next::Merged {
+                pr,
+                merge_sha,
+                head_sha,
+            },
             // The merge stands; only the marking is the owner's to finish.
             Err(e) => Next::NeedsOwner(
                 OwnerReason::GithubError,
                 Some(pr),
-                format!("PR #{pr} merged at {sha}, but marking issue #{n} built failed: {e}"),
+                format!("PR #{pr} merged as {merge_sha}, but marking issue #{n} built failed: {e}"),
             ),
         },
         // The gate reads the open PR again: a "no PR" from it names none.
@@ -159,15 +183,19 @@ fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, iss
         }
         Err(e) => return github(None, format!("looking for a merged PR of area {area}: {e}")),
     };
-    let sha = match tried(clock, || merge_commit(gh, cfg, pr)) {
-        Ok(sha) => sha,
+    let (merge_sha, head_sha) = match tried(clock, || merge_commit(gh, cfg, pr)) {
+        Ok(shas) => shas,
         Err(e) => return github(Some(pr), format!("reading PR #{pr}: {e}")),
     };
-    match mark_built(gh, clock, cfg, issue, pr, &sha) {
-        Ok(()) => Next::Repaired { pr, sha },
+    match mark_built(gh, clock, cfg, issue, pr, &merge_sha, &head_sha) {
+        Ok(()) => Next::Repaired {
+            pr,
+            merge_sha,
+            head_sha,
+        },
         Err(e) => github(
             Some(pr),
-            format!("PR #{pr} merged at {sha}, but marking issue #{issue} built failed: {e}"),
+            format!("PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}"),
         ),
     }
 }

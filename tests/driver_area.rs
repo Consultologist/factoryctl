@@ -27,6 +27,7 @@ const COMMENT: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comme
 const COMMENTS_SINCE_START: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=2026-11-20T10%3A00%3A00Z&per_page=100&page=1";
 const MERGED_DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/22";
 const MERGE_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
+const REPAIRED_HEAD: &str = "1111111111111111111111111111111111111111";
 const COMMENTS_SINCE_EPOCH: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=1970-01-01T00%3A00%3A00Z&per_page=100&page=1";
 
 /// A clock whose `sleep` advances `now` and is logged.
@@ -289,7 +290,8 @@ fn gate_merges_then_marks_built() {
         pass(&gh, &cfg, &protected),
         Next::Merged {
             pr: 12,
-            sha: HEAD.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
         }
     );
     let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
@@ -312,7 +314,10 @@ fn gate_merges_then_marks_built() {
             (
                 Method::Post,
                 COMMENT.to_string(),
-                kv("body", &format!("Built: PR #12 merged at {HEAD}."))
+                kv(
+                    "body",
+                    &format!("Built: PR #12 merged as merge-commit (head {HEAD}).")
+                )
             ),
         ]
     );
@@ -332,7 +337,7 @@ fn mark_built_failure_needs_owner() {
             OwnerReason::GithubError,
             Some(12),
             format!(
-                "PR #12 merged at {HEAD}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
+                "PR #12 merged as merge-commit, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
             )
         )
     );
@@ -473,7 +478,7 @@ fn merged_pr(cfg: &BuildConfig, edit: impl FnOnce(&mut Script)) -> FakeGh {
     gh.on(
         Method::Get,
         MERGED_DETAIL,
-        Ok(json!({"number": 22, "merge_commit_sha": MERGE_COMMIT})),
+        Ok(json!({"number": 22, "merge_commit_sha": MERGE_COMMIT, "head": {"sha": REPAIRED_HEAD}})),
     );
     gh
 }
@@ -488,7 +493,8 @@ fn merged_without_label_repaired() {
         pass(&gh, &cfg, &protected),
         Next::Repaired {
             pr: 22,
-            sha: MERGE_COMMIT.to_string()
+            merge_sha: MERGE_COMMIT.to_string(),
+            head_sha: REPAIRED_HEAD.to_string(),
         }
     );
     let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
@@ -503,7 +509,10 @@ fn merged_without_label_repaired() {
             (
                 Method::Post,
                 COMMENT.to_string(),
-                kv("body", &format!("Built: PR #22 merged at {MERGE_COMMIT}."))
+                kv(
+                    "body",
+                    &format!("Built: PR #22 merged as {MERGE_COMMIT} (head {REPAIRED_HEAD}).")
+                )
             ),
         ]
     );
@@ -519,7 +528,7 @@ fn repair_label_failure_needs_owner() {
             OwnerReason::GithubError,
             Some(22),
             format!(
-                "PR #22 merged at {MERGE_COMMIT}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
+                "PR #22 merged as {MERGE_COMMIT}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
             )
         )
     );
@@ -575,7 +584,8 @@ fn area_lookup_retried_then_ok() {
         got,
         Next::Merged {
             pr: 12,
-            sha: HEAD.to_string()
+            merge_sha: "merge-commit".to_string(),
+            head_sha: HEAD.to_string(),
         }
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);

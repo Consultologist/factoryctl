@@ -181,7 +181,7 @@ fn mark_built_labels_then_comments() {
         &format!("{REPO}/issues/7/comments"),
         Ok(json!({})),
     );
-    mark_built(&gh, &Sleeps::default(), &cfg, 7, 12, "abc123").unwrap();
+    mark_built(&gh, &Sleeps::default(), &cfg, 7, 12, "abc123", "def456").unwrap();
     let p = posts(&gh);
     assert_eq!(p.len(), 2);
     assert_eq!(p[0].0, format!("{REPO}/issues/7/labels"));
@@ -194,7 +194,7 @@ fn mark_built_labels_then_comments() {
         p[1].1,
         vec![(
             "body".to_string(),
-            "Built: PR #12 merged at abc123.".to_string()
+            "Built: PR #12 merged as abc123 (head def456).".to_string()
         )]
     );
 }
@@ -210,7 +210,7 @@ fn mark_built_stops_when_labelling_fails() {
         Err(fail(500)),
     );
     let clock = Sleeps::default();
-    assert!(mark_built(&gh, &clock, &cfg, 7, 12, "abc").is_err());
+    assert!(mark_built(&gh, &clock, &cfg, 7, 12, "abc", "def").is_err());
     // The label is tried three times, a minute apart; the comment never.
     assert_eq!(posts(&gh).len(), 3);
     assert_eq!(*clock.0.borrow(), [Duration::from_secs(60); 2]);
@@ -230,7 +230,7 @@ fn mark_built_retries_the_label_not_the_comment() {
     gh.on(Method::Post, &comments, Err(fail(502)));
     gh.on(Method::Post, &comments, Ok(json!({})));
     let clock = Sleeps::default();
-    assert!(mark_built(&gh, &clock, &cfg, 7, 12, "abc").is_err());
+    assert!(mark_built(&gh, &clock, &cfg, 7, 12, "abc", "def").is_err());
     let paths: Vec<String> = posts(&gh).into_iter().map(|(p, _)| p).collect();
     assert_eq!(paths, [labels.clone(), labels, comments]);
     assert_eq!(*clock.0.borrow(), [Duration::from_secs(60)]);

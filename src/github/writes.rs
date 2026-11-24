@@ -84,7 +84,8 @@ pub fn ensure_integration_branch(gh: &dyn Gh, cfg: &BuildConfig) -> Result<bool,
     Ok(true)
 }
 
-/// Labels the area's issue as built, then comments `Built: PR #<pr> merged at <sha>.` The
+/// Labels the area's issue as built, then comments
+/// `Built: PR #<pr> merged as <merge_sha> (head <head_sha>).` The
 /// label is tried up to three times, a minute apart (adding it again changes nothing); the
 /// comment once, since a second try could post it twice.
 pub fn mark_built(
@@ -94,6 +95,7 @@ pub fn mark_built(
     issue: u64,
     pr: u64,
     merge_sha: &str,
+    head_sha: &str,
 ) -> Result<(), GhError> {
     let base = format!("{}/issues/{issue}", repo(cfg));
     let mut tries = 1;
@@ -108,7 +110,7 @@ pub fn mark_built(
         clock.sleep(std::time::Duration::from_secs(60));
         tries += 1;
     }
-    let body = format!("Built: PR #{pr} merged at {merge_sha}.");
+    let body = format!("Built: PR #{pr} merged as {merge_sha} (head {head_sha}).");
     gh.call(
         Method::Post,
         &format!("{base}/comments"),

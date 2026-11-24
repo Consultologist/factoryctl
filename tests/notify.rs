@@ -56,6 +56,7 @@ fn notifies_table() {
                 area: "1".into(),
                 pr: 1,
                 merge_sha: "s".into(),
+                head_sha: "h".into(),
             },
             true,
         ),
