@@ -66,7 +66,10 @@ the integration branch into `main`.
                   │              │ no
                   │         an open, ready PR? ──yes──▶ the gate
                   │              │ no                    │ merged ──▶ label built, comment ──▶ next area
-                  │              ▼                       │ needs the owner ──▶ exit 3
+                  │              │                       │ merge call failed ──▶ wait a poll, check again (once)
+                  │         a merged PR without the label? ──yes──▶ label built, comment ──▶ next area
+                  │              │ no                    │ needs the owner ──▶ exit 3
+                  │              ▼                       │
                   │        run a session ◀───────────────┘ not yet (no PR, red checks, …)
                   │              │
                   │   session failed (often a usage limit) ──▶ wait, then loop
@@ -82,7 +85,11 @@ the integration branch into `main`.
    area stands (the runbook's first step is to orient).
 3. **The gate** runs whenever an area issue exists ([06](06-safety.md) lists its rules). It merges,
    or says why not. A ruling the owner posted after the last session started holds the merge, so
-   the next session applies it.
+   the next session applies it. With no open PR, a merged PR from the area's branch without the
+   `built` label (a run that merged but did not mark it, or a merge call that timed out after
+   merging) is labelled built then, and the area is done; with none, another session. After a
+   failed merge call the driver waits one poll and looks at the area once more before giving it a
+   session, so a merge that went through is found and marked.
 4. **Every session counts** against `max_sessions`, across runs: restarting the driver does not
    reset the count. A failed session (non-zero exit, usually a usage limit) first waits
    `wait_minutes`.

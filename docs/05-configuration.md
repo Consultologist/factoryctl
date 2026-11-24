@@ -12,14 +12,21 @@ name, and every other setting is required (an empty list is a choice, a missing 
 |---|---|---|
 | `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config |
 | `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); the path is *confirmed*). Readable by the build user, and valid JSON |
-| `<state>/<build>/logs/` | driver user | session logs, merge errors |
+| `<state>/<build>/driver.log` | driver user | the events, one JSON object per line ([04](04-commands.md#factoryctl-events-build)) |
+| `<state>/<build>/driver.json` | driver user | what the driver is doing: the run, its mode, the area and session, `last_exit` |
+| `<state>/<build>/logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl` | driver user | one session's log |
 | `<state>/<build>/stop` | driver user | the stop file |
-| `<state>/<build>/sessions.toml` | driver user | sessions used per area, across runs (B2) |
+| `<state>/<build>/sessions.toml` | driver user | sessions used **and granted** per area, across runs (B2) |
+| `<state>/<build>/sessions.toml.lock` | driver user | held while the driver or `grant sessions` updates the counts |
+| `<state>/<build>/accept-config` | driver user | `accept config`'s request, removed after the next session |
+| `<state>/<build>/from` | driver user | `run background --from`'s area, read and removed by the service |
 | `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init` from the templates in `/usr/share/factoryctl/` ([07](07-build-server.md#the-session-service)) |
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the baseline fingerprint of the build user's configuration, kept by the session service's root step ([06](06-safety.md#6-the-tamper-check-before-every-session)) |
 
-`<state>` is `[paths] state`, in the driver user's home.
+`<state>` is `[paths] state`, in the driver user's home. State folders are `0700`, files `0600`,
+every write atomic (a temporary file in the same folder, then a rename), except the appends to
+`driver.log` and the session logs.
 
 **Why root-owned:** the config names the protected paths and the rules the gate applies. If the
 build user could edit it, so could an agent session, and the protection would be advisory (an
@@ -40,7 +47,9 @@ Filesystem Hierarchy Standard (FHS) covers system files. factoryctl follows XDG 
 user's own files and FHS for everything root-owned. It never reads an XDG environment variable to
 find a file: every path is either fixed in the code, a setting in the root-owned config, or built
 from the user's id, so a process with a different environment cannot look in a different place
-(the reason the state folder is a setting, not `XDG_STATE_HOME`, [below](#paths)).
+(the reason the state folder is a setting, not `XDG_STATE_HOME`, [below](#paths)). The driver's
+unit sets `FACTORYCTL_MODE=background`; it names a mode, never a path, and is the only variable
+`run` reads besides the API-key check.
 
 | File | Convention | Where |
 |---|---|---|
@@ -71,6 +80,10 @@ lingering user with nobody logged in); if it does not exist, `run` refuses (exit
 
 `{build}` and `{area}` are filled in wherever a pattern allows them. "Required" means the key must be
 present; for a list, an empty list is a valid answer.
+
+| Key (top level) | What it is | Default |
+|---|---|---|
+| `format` | the config format | required, must be `1` (a v2 config is never misread) |
 
 ### `[build]`
 
@@ -216,6 +229,8 @@ when the driver user's `XDG_STATE_HOME` is set and the configured folder is not 
 
 ```toml
 # /etc/factoryctl/builds/m39.toml
+format = 1
+
 [build]
 title = "Milestone 39: specVersion 31"
 repository = "Consultologist/Consultologist-Blazor"
@@ -280,6 +295,9 @@ The integration branch, the area branches and the three derived labels take thei
 ## Validation (proposed)
 
 - Required keys present, unknown keys refused.
+- `format = 1`.
+- `[areas] ids` not empty; each id and the build name match `[A-Za-z0-9][A-Za-z0-9._-]*` (they
+  become file names).
 - Area ids unique; `--from` must name one of them.
 - Every pattern that should hold `{area}` does.
 - The integration branch is not the base branch.
@@ -290,6 +308,8 @@ The integration branch, the area branches and the three derived labels take thei
   `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`
   and `--output-format`, in any spelling (`--x=y` and `--x y`).
 - `ntfy_topic` and `ntfy_server` are set exactly when `method = "ntfy"`.
+- `silent_hours` at least 1, required with `ntfy`, refused with `none`.
+- `checkout` and `worktrees` not inside one another, either way, nor equal.
 - Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`
   and the content repositories against the build user's; `state` against the driver user's. Never
   root's.

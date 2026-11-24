@@ -73,12 +73,12 @@ built, and installed by the `.deb` ([08](08-distribution.md)).
 | `factoryctl status <build> [--json]` | driver user; the GitHub part needs only `gh` | no |
 | `factoryctl events <build>` | driver user | no |
 | `factoryctl rulings <build> [<area>]` | driver user; needs only `gh` | no |
-| `factoryctl stop session <build>` | driver user | the stop file only |
-| `factoryctl stop area <build>` | driver user | the stop file only |
-| `factoryctl stop clear <build>` | driver user | the stop file only |
+| `factoryctl stop session <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
+| `factoryctl stop area <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
+| `factoryctl stop clear <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop status <build>` | driver user | no |
-| `factoryctl accept config <build>` | driver user | the build user's configuration baseline, at the next session |
-| `factoryctl grant sessions <build> <area> --count <n>` | driver user | the area's session limit |
+| `factoryctl accept config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the build user's configuration baseline, at the next session |
+| `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
 | `factoryctl list [--json]` | anyone | no |
 | `factoryctl init ask <build>` | admin user (`sudo`) | writes the config files |
 | `factoryctl init file <build> <file>` | admin user (`sudo`) | writes the config files |
@@ -108,7 +108,7 @@ two modes and does nothing.
 
 | Mode | What happens |
 |---|---|
-| `background` | runs the checks below in this terminal (so a setup error shows at once, exit 5), then starts the driver as the driver user's systemd service `factoryctl-driver@<build>.service` and returns, saying how to follow it. The terminal is free; logging out or closing the laptop leaves the build running |
+| `background` | runs the checks below in this terminal (so a setup error shows at once, exit 5), then starts the driver as the driver user's systemd service `factoryctl-driver@<build>.service` and returns, saying how to follow it. The terminal is free; logging out or closing the laptop leaves the build running. The unit is `/usr/lib/systemd/user/factoryctl-driver@.service`: `ExecStart=/usr/bin/factoryctl run foreground %i`, `Environment=FACTORYCTL_MODE=background` (the mode only, never a path; the driver then writes `background` in `driver.json` and disables the unit on every exit), `Restart=no`, `WantedBy=default.target`. The service runs the checks again. `--from` reaches it through `<state>/<build>/from`, which the driver reads and removes. Run it from the driver user's own session: `systemctl --user` needs its runtime folder (*to verify* under `sudo -u`) |
 | `foreground` | runs the driver in this terminal until it ends, printing its events as they happen, and exits with the driver's exit code: the M39 behaviour, for debugging and for the first run of a new build |
 
 **Decided (2026-11-22):** both modes run the same driver. `background` is `run foreground` under
@@ -117,12 +117,14 @@ so a build has at most one driver, whichever way it was started. `--from <area>`
 area (default: the first not yet built).
 
 **Before the loop** (exit 5 if any fails, naming what to fix):
-1. the config loads and validates; it is root-owned and writable by neither the driver user nor the
-   build user (**new, B6**); `run` is running as the configured driver user;
+1. the config loads and validates; it is a plain file (not a symbolic link), owned by root and not
+   writable by its group or others, in a folder and parent folder (`/etc/factoryctl/builds`,
+   `/etc/factoryctl`) owned by root and not writable by group or others (**new, B6**); `run` runs as
+   the configured driver user (by uid);
 2. no other driver holds the build's lock (**new, B5**; an advisory lock in the driver user's
    runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Decided** 2026-11-23, [05](05-configuration.md#which-convention-each-file-follows));
-3. no `ANTHROPIC_API_KEY` in the environment sessions will get (**new, B6**: it would move billing to
-   the API);
+3. no `ANTHROPIC_API_KEY` in the environment sessions will get, set at all, even empty or not UTF-8
+   (**new, B6**: it would move billing to the API);
 4. the build's checkout exists and the driver can read it; the runbook exists in it;
 5. the session socket answers, and the build user's side of `doctor` passes through it (`claude`
    on its `PATH`, logged in; `gh` can read the repository with the session token); the driver's
@@ -141,6 +143,13 @@ area (default: the first not yet built).
     build user's configuration is checked by the session service's root step before each session;
 11. the labels exist (created if missing).
 
+Order: check 1, then the lock (2). If either fails, that is the only message, and nothing else is
+read or written. Then 3, 4, 5, 6, 8, 9, 10, the driver token's login (question 25) and the session
+counts (readable, never taken as zero), with every failure listed. Only when all pass, 7 and 11,
+the two that write to GitHub. Nothing is written to the state folder before the lock is held. A
+failure after the lock writes `run_ended` (`setup`, with the problems) and notifies; a background
+run retries transient failures (GitHub, the socket) for up to ten minutes first.
+
 Every check that decides anything is made by the driver (reading the build user's repository files
 and asking GitHub) or by the session service's root step (the build user's configuration); only
 `doctor`'s setup advice comes from the build user's side
@@ -149,9 +158,13 @@ and asking GitHub) or by the session service's root step (the build user's confi
 **The loop:** for each area from `--from` to the last, as in
 [03](03-build-model.md#one-area-start-to-finish).
 
-**Sessions:** before each one, the driver checks again that no process of the build user is running,
-and runs the tamper check. Then it connects to the session socket and asks for a session of this
-build and area. Systemd starts `factoryctl session` as the build user, in its own service instance
+**Sessions:** before each one, in this order: the session limit (counted across runs, with
+grants), no process of the build user, the tamper check (a GitHub read error is retried three times
+a minute apart, then `github_error`); then the session is counted, `driver.json` and
+`session_started` are written, and the driver connects. A socket that cannot be reached is tried
+again after a minute, then stops for the owner (`config`); a failure after the request was sent
+counts as a session that ran, is never retried, and stops for the owner (`config`). It asks for a
+session of this build and area. Systemd starts `factoryctl session` as the build user, in its own service instance
 ([below](#factoryctl-session)), which fetches and fast-forwards the checkout's `main` if it is on
 `main` and clean (housekeeping, not a check), and then runs:
 ```
@@ -172,7 +185,7 @@ runbook path and the owner's account filled in; it says to follow only the owner
 ([06](06-safety.md#9-comments-from-strangers)).
 
 **Output:** one line per event, UTC timestamps: session started (with its log file), gate result,
-merged (with the merge SHA), stop, block, exit. The driver writes every line to `<state>/<build>/driver.log`,
+merged (with the merge commit and the head that was checked), stop, block, exit. The driver writes every line to `<state>/<build>/driver.log`,
 in either mode, which `log show` and `log follow` read; in `foreground` it also prints them. Lines
 that matter also go to the notifier.
 
@@ -181,7 +194,7 @@ that matter also go to the notifier.
 | Code | Meaning |
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file |
-| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, or the tamper check failed mid-run |
+| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
@@ -196,7 +209,8 @@ root-owned ([06](06-safety.md)).
 **Surviving a reboot (Decided, B3):** a reboot must not end a build silently. **Decided
 (2026-11-23):** `run background` enables the service for the driver user's start-up (`WantedBy=default.target`,
 under lingering), so after a reboot systemd starts it again, and the driver resumes from what was
-pushed and sends a notification saying so. When the driver ends for any reason (built, stopped,
+pushed; its `run_started` notification says so, and a run whose checks fail after a reboot
+writes `run_ended` (`setup`) and notifies. When the driver ends for any reason (built, stopped,
 blocked, out of sessions, setup error), it disables the service again, so it does not start at the
 next boot, and never restarts in a loop (`Restart=no`). A **silence notification** goes out when
 the driver has written no log line for `[notify] silent_hours` hours
@@ -231,13 +245,15 @@ after the point where the build stops.
 **How it works (Decided, 2026-11-23):** the stop file, `<state>/<build>/stop`, holds one word, the
 mode (`session` or `area`); it is the driver user's, so a session cannot write or remove it. `stop
 session|area` writes it (a second `stop` replaces the mode), `stop clear` removes it, `stop status`
-reads it. The driver checks it at the top of each area's loop. A `session` stop takes effect there.
+reads it. The driver reads it before every gate pass: after each session and after every wait. A
+stop file it cannot read stops the run for the owner (`config`). A `session` stop takes effect there.
 An `area` stop takes effect only before a new area starts, so the current area keeps getting
 sessions until its gate merges it. A block, the session limit or a refused PR still stop the driver
 whatever the mode. **The driver removes the stop file when it stops on it**, and logs which stop it
 obeyed, so the next `run` starts cleanly; a stop file found when `run` starts was therefore written
 while no driver ran, and `run` refuses it (check 6 above). `run` exits 0 on either stop. The area
-may be left unfinished after a `session` stop; `run` resumes it from what was pushed.
+may be left unfinished after a `session` stop; `run` resumes it from what was pushed. An `area` stop
+still pending when a block ends the run stays; the next `run` refuses it until `stop clear`.
 
 **Why both modes:** M39's driver had only the `session` behaviour, while its own header said "stop
 after the current area"; its owner expected an area boundary. The two modes answer different needs:
@@ -263,6 +279,9 @@ run.
 
 `journalctl --user -u factoryctl-driver@<build>` shows the same lines for a background run.
 
+Every text view shows text from sessions and GitHub with its control characters made visible
+(Control Pictures; `\xNN` for C1).
+
 ## `factoryctl watch text|raw <build> [<area>]`
 
 Follows what the sessions say and do, what `build-watch` printed in M39. Replaces `build-watch` and
@@ -271,7 +290,7 @@ its `tail | jq` pipeline.
 | Mode | What it prints |
 |---|---|
 | `text` | for each assistant message, its text and one line per tool call (`→ <tool>: <command \| file path \| description>`); skips any line that is not JSON (error output is captured in the same file) |
-| `raw` | the session log's lines as they are |
+| `raw` | the session log's lines as they are when piped; on a terminal, control characters are shown as visible symbols |
 
 - Follows the newest session log (all areas, or the area named), and switches to the next log when
   a new session starts, printing a `=== <file> ===` header.
@@ -294,18 +313,20 @@ follow` stay the way to read it as text.
   | `event` | Fields |
   |---|---|
   | `run_started` | `version` (factoryctl's), `from_area`, `areas` (the list still to build) |
-  | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file) |
-  | `session_ended` | `area`, `session`, `exit_code`, `reason`: `finished`, `usage_limit`, `failed` |
+  | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file), `folder_links` (the folder links the tamper check accepted, by repository path; omitted when none) |
+  | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, or never started), `reason`: `finished`, `usage_limit`, `failed`; `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
-  | `area_built` | `area`, `pr`, `merge_sha` |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`; `detail` |
-  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `owner`, `sessions_used_up`, `setup` |
+  | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, or the session socket cannot be reached), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
+  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
+  | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request) |
 
   A new `reason` word or a new field is added without a new `format`
   ([08](08-distribution.md#what-counts-as-breaking)); a program meeting a word it does not know
-  treats it as `detail` only.
+  treats it as `detail` only. Event `detail` texts are short lowercase fragments; messages printed
+  to a terminal are sentences that say what to do.
 - **What it carries:** names, numbers and reasons the driver wrote. It never carries a token, and
   text that came from GitHub (an issue title) is a string field, never something to run.
 - `factoryctl status <build> --json` gives the same snapshot as `status`, for a program that starts
@@ -357,7 +378,10 @@ user's Claude Code or git configuration (a plugin update, a new skill), which ot
 build before the next session ([06](06-safety.md#6-the-tamper-check-before-every-session)). It
 leaves a request in the driver's state, which a session cannot write; at the next session the root
 step prints the changed paths, records them as the new baseline, and starts the session. The log
-and a notification record it.
+and a notification record it. The root step (3b) only reads the request; when its first line says
+`accepted <paths>`, the driver removes the request and writes `config_accepted`, notified. A request
+the session did not use is withdrawn after it all the same, so one request accepts at most one
+change: run `accept config` again.
 
 Accepting is a safety decision, so it is its own command, never an option of `run`. `accept` is a
 verb that can take more objects later; **noted for later:** `factoryctl accept claude-version
@@ -386,7 +410,7 @@ One table of the build's areas read from GitHub: built (with its PR and merge), 
 branch's last commit, how far it is behind the integration branch, its PR and checks), blocked
 (`needs-decision`), not started; and how far the integration branch is behind `main`. Above it, the
 driver: running or not, the running session, any pending stop, any pending `accept config` or
-`grant sessions`, and the last gate result and exit code. What the owner otherwise checks by hand
+`grant sessions`, and the last event and exit code. What the owner otherwise checks by hand
 each morning.
 
 The driver part also shows when the running session started and the driver's last log line. "Is it
@@ -402,8 +426,7 @@ that is normal, not an error. (From `TODO/2026-11-23-check-github-proposal.md`, 
 
 The owner's comments on each area issue (or one area's), oldest first, each marked **read** or
 **not yet read**: not yet read when its `updated_at` is later than the start of the area's last
-session (an edited ruling counts as new), with when the session that will read it starts, or that
-none is running. The gate holds such an area's merge until a session has read it
+session (an edited ruling counts as new), and whether a driver is running to start that session. The gate holds such an area's merge until a session has read it
 ([06](06-safety.md#3-the-gate-factoryctl)), so this shows why an area is waiting. Read-only:
 factoryctl never posts a ruling; rulings are the owner's
 (`TODO/2026-11-23-check-github-proposal.md`, items 2 and 5).
@@ -459,7 +482,8 @@ Only the first line comes from a step the session cannot reach; the final line i
   whatever follows.
 - **The last line before the connection closes** may be `factoryctl: exit <n>` (the session's or
   doctor's exit code, `n` a 32-bit signed integer in canonical form: `exit +5`, `exit 007` and
-  `exit -0` are output) or `factoryctl: refused <reason>` (the service refused the request). A last
+  `exit -0` are output) or `factoryctl: refused <reason>` (the service said it refused). A final-line `refused` is advisory:
+  the session is counted as failed, the text logged as unverified, and `exit_code` is -1. A last
   line with no `\n` is output, not control. A connection that closes without an exit line, or whose
   reading fails, is a failed session (a read error is noted in the log).
 - **The final exit line is advisory.** The session runs as the same user as the `factoryctl session`
@@ -469,7 +493,7 @@ Only the first line comes from a step the session cannot reach; the final line i
 - **A control line anywhere other than the places above is output**: logged and ignored.
 - **The log** gets every line, in order, except the final control line. Output is written as it
   arrives; a control-shaped line is held until the next line arrives, and reaches the log then.
-  The log file is opened only once the socket has answered.
+  The log file is opened only once connected, and created `0600`.
 - **Timeouts:** connecting gives up after 10 seconds; a session has no timeout, since it can run
   for hours. `doctor` gives up after 120 seconds without a byte, and a `doctor` reply without a
   final exit line is an error.

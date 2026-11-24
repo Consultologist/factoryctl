@@ -34,7 +34,7 @@ A plain account with no sudo is the simplest of the three and gives the least aw
 | Account | Purpose | Rights |
 |---|---|---|
 | `<admin>` | you, administering the server | sudo **with a password**; SSH with key + password + TOTP |
-| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `watch`, `status`, `doctor`) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (`<builder>`'s Claude Code and git configuration is read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
+| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (`<builder>`'s Claude Code and git configuration is read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
 | `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); the deploy keys, the signing key, the Claude Code login, the session token |
 
 ```bash
@@ -73,7 +73,10 @@ cannot read a file of a checkout, the tamper check fails and the build stops: it
 **Getting a shell as `<builder>` or `<driver>`:** `machinectl shell <builder>@` as `<admin>`, without
 `sudo` (polkit asks for `<admin>`'s password). The package is `systemd-container`. Log out of a
 `<builder>` shell before the next session: the driver refuses to start one while any `<builder>`
-process runs ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
+process runs ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)). A login of the owner's as
+`<builder>` (or any process of it) stops the build before the next session: log out first.
+`hidepid` must not hide pid 1 from `<driver>`: the driver reads `/proc` to find `<builder>`'s
+processes, and a check that cannot tell stops the build (`stray_process`).
 
 ## The session service
 
@@ -264,6 +267,28 @@ terminals (Warp) define their own `ssh` shell function; use `command ssh` in ali
 `<builder>` no longer lingers. The driver runs as a systemd user service of `<driver>` when started with `factoryctl run
 background` (**Decided**, question 12), so the terminal is only for following and steering it:
 `log follow`, `watch text`, `status`, `stop`. `run foreground` keeps M39's way, for debugging.
+
+The driver's user unit, shipped by the package as `/usr/lib/systemd/user/factoryctl-driver@.service`:
+
+```ini
+[Unit]
+Description=factoryctl driver of build %i
+
+[Service]
+Type=simple
+Environment=FACTORYCTL_MODE=background
+ExecStart=/usr/bin/factoryctl run foreground %i
+Restart=no
+
+[Install]
+WantedBy=default.target
+```
+
+`factoryctl run background <build>` runs the checks in the terminal, then
+`systemctl --user enable --now factoryctl-driver@<build>.service`; the driver disables the unit when
+it ends, whatever the reason. `systemctl --user` needs `<driver>`'s runtime folder
+(`/run/user/<uid>`): run it from `<driver>`'s own session (`machinectl shell <driver>@`), or with
+`XDG_RUNTIME_DIR=/run/user/<uid>` set (*to verify* under `sudo -u <driver>`).
 
 The M39 build ran in **herdr**, whose server (`herdr-core serve`) ran as `<builder>` under
 lingering, started at boot by a user service; with factoryctl the same setup runs as `<driver>`. Laptop clients attach through the jump above; a

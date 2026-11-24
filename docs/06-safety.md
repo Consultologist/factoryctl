@@ -49,7 +49,7 @@ running the driver as root would make any bug in it a root bug
 
 | User | Runs | Holds | Cannot |
 |---|---|---|---|
-| **driver user** (`<driver>`) | `factoryctl run`, `stop`, `watch`, `status`; every safety check | the token that can merge; the stop file; the logs; the build's state (the session counts, the fingerprints); **read** access to the build user's checkouts and `~/.claude/` | be reached by a session: a session runs as another user and cannot read its files, signal its processes or use its token |
+| **driver user** (`<driver>`) | `factoryctl run`, `stop`, `grant`, `accept`, `log`, `watch`, `events`, `status`, `rulings`; every safety check (`stop`, `grant` and `accept` refuse any other user) | the token that can merge; the stop file; the logs; the build's state (the session counts, the fingerprints); **read** access to the build user's checkouts and `~/.claude/` | be reached by a session: a session runs as another user and cannot read its files, signal its processes or use its token |
 | **build user** (`<builder>`) | the Claude Code sessions, and `factoryctl guard` inside them | the deploy keys; a token that can file issues, comment, label and open PRs, **but cannot merge** | merge, write the stop file, reset the session count, start a session, or vouch for a safety check |
 
 - The session token is fine-grained without the permission merging needs: merging a pull request
@@ -104,7 +104,8 @@ running the driver as root would make any bug in it a root bug
 - **No stray processes before a session (new):** the driver refuses to start a session while any
   process of the build user is running (read from `/proc`). With no lingering and no logins, any
   such process is left over or unexpected. The owner's own shell as the build user counts too: log
-  out first.
+  out first. A check that cannot tell (`/proc` mounted `hidepid=`, so pid 1's status is unreadable;
+  an unreadable status; an unknown build user) counts as stray processes (`stray_process`).
 
 ### 2. Branch and tag rulesets (GitHub)
 
@@ -182,6 +183,12 @@ factoryctl merges an area's pull request only when **all** of these hold:
 - **"Built" is checked, not trusted (A7c):** a session can set labels with its token. The driver
   treats an area as built only when its issue is labelled built **and** a merged PR from the area's
   branch into the integration branch exists. A `built` label without one stops the build (exit 3).
+- **GitHub errors:** a read is never taken as "built", "no PR" or "not yet". The gate reads again at
+  the next poll within `check_minutes`; the driver's own lookups, the tamper check's tree read and
+  the `built` label are tried three times, a minute apart; an error that lasts stops for the owner
+  (`github_error`). A failed merge call is followed, after one poll, by one more pass, so a merge
+  that went through is found and marked rather than given a session. A PR found merged without the
+  `built` label is labelled then (repaired) and logged as `area_built`.
 
 ### 4. The guard (`factoryctl guard`, a Claude Code hook)
 
@@ -434,7 +441,11 @@ Files are hashed as SHA-1 git objects; `run` reads the repository's hash algorit
   `"inside-checkout"` and its target is inside the checkout (not in a `.git`), its own path is not
   protected and no root-anchored pattern lies under it (the walk already reads the target; the run
   log lists each link accepted; **Decided**, question 24); a link to a file outside would hand it the build user's own
-  settings or another build's files. A link GitHub has outside the protected paths may be missing
+  settings or another build's files. `inside-checkout` also refuses a folder link whose target is
+  the checkout's root, a protected folder or inside one, a folder holding a root-anchored protected
+  pattern (file or folder), or a folder whose last path segments are the leading segments of a
+  multi-segment `**/` pattern; and a link whose own path ends with such leading segments. An
+  accepted link is not walked through; its target is compared where it lies. A link GitHub has outside the protected paths may be missing
   from the checkout.
 - **Submodules and nested repositories** are walked like any folder, their `.git` skipped: a
   protected file inside one (its own `CLAUDE.md` or `.claude/`) is not in GitHub's tree and fails
@@ -472,7 +483,9 @@ After that, a change (a plugin update, a new skill) is accepted only by `factory
 paths and records the new baseline. A session cannot run it (the guard refuses `factoryctl run` and `accept`, and
 the build user cannot open the session socket). Taking a fresh baseline at every run start, as first
 written (question 19), would have accepted a change a session made in the run before; this closes
-that.
+that. The root step only reads an `accept config` request; the driver removes it once the root step
+reports `accepted`, and logs and notifies the paths, so one request accepts one change. A request
+the session did not use is withdrawn after it all the same.
 
 ### 7. factoryctl itself is out of reach
 
