@@ -184,17 +184,19 @@ fn writes(gh: &FakeGh) -> Vec<Call> {
         .collect()
 }
 
-fn owner(got: &Next, reason: OwnerReason, want: &str) {
+fn owner(got: &Next, reason: OwnerReason, pr: Option<u64>, want: &str) {
     match got {
-        Next::NeedsOwner(r, s) if *r == reason && s.contains(want) => {}
-        other => panic!("want NeedsOwner({reason:?}) containing {want:?}, got {other:?}"),
+        Next::NeedsOwner(r, p, s) if *r == reason && *p == pr && s.contains(want) => {}
+        other => panic!("want NeedsOwner({reason:?}, {pr:?}) containing {want:?}, got {other:?}"),
     }
 }
 
-fn session(got: &Next, reason: WaitReason, want: &str) {
+fn session(got: &Next, reason: WaitReason, pr: Option<u64>, want: &str) {
     match got {
-        Next::Session(Some((r, s))) if *r == reason && s.contains(want) => {}
-        other => panic!("want Session(Some({reason:?})) containing {want:?}, got {other:?}"),
+        Next::Session(Some((r, p, s))) if *r == reason && *p == pr && s.contains(want) => {}
+        other => {
+            panic!("want Session(Some({reason:?}, {pr:?})) containing {want:?}, got {other:?}")
+        }
     }
 }
 
@@ -230,6 +232,7 @@ fn label_without_merge_needs_owner() {
     owner(
         &got,
         OwnerReason::LabelWithoutMerge,
+        None,
         &format!("issue #5 is labelled {}", cfg.labels.built),
     );
     assert!(writes(&gh).is_empty());
@@ -246,6 +249,7 @@ fn needs_decision_needs_owner() {
         got,
         Next::NeedsOwner(
             OwnerReason::NeedsDecision,
+            None,
             "issue #5 is labelled needs-decision".to_string()
         )
     );
@@ -272,7 +276,7 @@ fn no_pr_means_session() {
     let gh = script.fake(&cfg);
     assert_eq!(
         pass(&gh, &cfg, &protected),
-        Next::Session(Some((WaitReason::NoPr, "no open PR".to_string())))
+        Next::Session(Some((WaitReason::NoPr, None, "no open PR".to_string())))
     );
     assert!(writes(&gh).is_empty());
 }
@@ -326,6 +330,7 @@ fn mark_built_failure_needs_owner() {
         got,
         Next::NeedsOwner(
             OwnerReason::GithubError,
+            Some(12),
             format!(
                 "PR #12 merged at {HEAD}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
             )
@@ -348,7 +353,12 @@ fn ruling_means_session() {
     );
     let gh = script.fake(&cfg);
     let got = pass(&gh, &cfg, &protected);
-    session(&got, WaitReason::RulingUnread, "a ruling was posted");
+    session(
+        &got,
+        WaitReason::RulingUnread,
+        Some(12),
+        "a ruling was posted",
+    );
     assert!(writes(&gh).is_empty());
 }
 
@@ -359,7 +369,7 @@ fn red_checks_mean_session() {
     script.runs = Ok(runs("failure"));
     let gh = script.fake(&cfg);
     let got = pass(&gh, &cfg, &protected);
-    session(&got, WaitReason::ChecksFailed, "test=failure");
+    session(&got, WaitReason::ChecksFailed, Some(12), "test=failure");
     assert!(writes(&gh).is_empty());
 }
 
@@ -374,7 +384,12 @@ fn no_session_yet_counts_every_ruling() {
     );
     let gh = script.fake(&cfg);
     let got = area_pass(&gh, &FakeClock::new(), &cfg, &protected, AREA, None);
-    session(&got, WaitReason::RulingUnread, "a ruling was posted");
+    session(
+        &got,
+        WaitReason::RulingUnread,
+        Some(12),
+        "a ruling was posted",
+    );
     assert!(writes(&gh).is_empty());
 }
 
@@ -388,6 +403,7 @@ fn protected_path_needs_owner() {
     owner(
         &got,
         OwnerReason::ProtectedPath,
+        Some(12),
         "PR #12 changes protected paths: CLAUDE.md",
     );
     assert!(writes(&gh).is_empty());
@@ -399,11 +415,12 @@ fn protected_path_needs_owner() {
 fn github_error_needs_owner() {
     let (_t, cfg, protected) = m39();
     type Edit = fn(&mut Script, &BuildConfig);
-    let rows: [(&str, Edit, &str); 4] = [
+    let rows: [(&str, Edit, &str, Option<u64>); 4] = [
         (
             "issue lookup",
             |s, _| s.issues = http(403, "rate limit"),
             "finding the issue of area 03",
+            None,
         ),
         (
             "built check",
@@ -412,26 +429,30 @@ fn github_error_needs_owner() {
                 s.closed = http(403, "rate limit");
             },
             "checking whether area 03 is built",
+            None,
         ),
         (
             "pr lookup",
             |s, _| s.open = http(403, "rate limit"),
             "finding the PR of area 03",
+            None,
         ),
         (
             "gate read",
             |s, _| s.files = http(403, "rate limit"),
             "reading the files of PR #12",
+            Some(12),
         ),
     ];
     let mut failures = Vec::new();
-    for (name, edit, read) in rows {
+    for (name, edit, read, pr) in rows {
         let mut script = Script::good(&cfg);
         edit(&mut script, &cfg);
         let gh = script.fake(&cfg);
         let got = pass(&gh, &cfg, &protected);
         let want = Next::NeedsOwner(
             OwnerReason::GithubError,
+            pr,
             format!("{read}: GitHub: rate limit (HTTP 403)"),
         );
         if got != want || !writes(&gh).is_empty() {
@@ -496,6 +517,7 @@ fn repair_label_failure_needs_owner() {
         pass(&gh, &cfg, &protected),
         Next::NeedsOwner(
             OwnerReason::GithubError,
+            Some(22),
             format!(
                 "PR #22 merged at {MERGE_COMMIT}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
             )
@@ -514,6 +536,7 @@ fn merged_lookup_error_needs_owner() {
         pass(&gh, &cfg, &protected),
         Next::NeedsOwner(
             OwnerReason::GithubError,
+            None,
             "looking for a merged PR of area 03: GitHub: Bad Gateway (HTTP 502)".to_string()
         )
     );
@@ -531,7 +554,8 @@ fn merge_commit_read_error_needs_owner() {
     gh.on(Method::Get, MERGED_DETAIL, Ok(json!({"number": 22})));
     let got = pass(&gh, &cfg, &protected);
     match &got {
-        Next::NeedsOwner(OwnerReason::GithubError, s) if s.contains("reading PR #22") => {}
+        Next::NeedsOwner(OwnerReason::GithubError, Some(22), s) if s.contains("reading PR #22") => {
+        }
         other => panic!("want NeedsOwner(GithubError) reading PR #22, got {other:?}"),
     }
     assert!(writes(&gh).is_empty());
@@ -570,6 +594,7 @@ fn area_lookup_three_failures_needs_owner() {
         got,
         Next::NeedsOwner(
             OwnerReason::GithubError,
+            None,
             "finding the issue of area 03: GitHub: Bad Gateway (HTTP 502)".to_string()
         )
     );

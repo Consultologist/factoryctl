@@ -62,11 +62,11 @@ pub enum Next {
     /// PR `pr` was found merged (at merge commit `sha`) without the built label, and is now
     /// marked built: a merge whose answer was lost, in this run or an earlier one. Move on.
     Repaired { pr: u64, sha: String },
-    /// Stop: the owner is needed.
-    NeedsOwner(OwnerReason, String),
-    /// Another session; `Some` with the gate's reason when it said "not yet" (the
-    /// `gate_waiting` event), `None` when there is no area issue yet.
-    Session(Option<(WaitReason, String)>),
+    /// Stop: the owner is needed; the PR concerned, when one is known.
+    NeedsOwner(OwnerReason, Option<u64>, String),
+    /// Another session; `Some` with the gate's reason and the PR it read (when there is one)
+    /// when it said "not yet" (the `gate_waiting` event), `None` when there is no area issue yet.
+    Session(Option<(WaitReason, Option<u64>, String)>),
 }
 
 /// One pass over `area`. `last_session_start` is when the area's last session started; `None`
@@ -79,7 +79,7 @@ pub fn area_pass(
     area: &str,
     last_session_start: Option<OffsetDateTime>,
 ) -> Next {
-    let github = |what: String| Next::NeedsOwner(OwnerReason::GithubError, what);
+    let github = |what: String| Next::NeedsOwner(OwnerReason::GithubError, None, what);
 
     // 1. no issue yet: the runbook's first session creates it, as in M39.
     let issue = match tried(clock, || area_issue(gh, cfg, area)) {
@@ -95,6 +95,7 @@ pub fn area_pass(
         Ok(Built::LabelWithoutMerge) => {
             return Next::NeedsOwner(
                 OwnerReason::LabelWithoutMerge,
+                None,
                 format!(
                     "issue #{n} is labelled {}, but no PR from {} into {} is merged",
                     cfg.labels.built,
@@ -111,17 +112,18 @@ pub fn area_pass(
     if issue.labels.contains(&cfg.labels.needs_decision) {
         return Next::NeedsOwner(
             OwnerReason::NeedsDecision,
+            None,
             format!("issue #{n} is labelled {}", cfg.labels.needs_decision),
         );
     }
 
     // 4. no open PR: merged without the label (a run that failed to mark it, or a merge call
     // that timed out after merging) is repaired; otherwise another session.
-    match tried(clock, || area_pr(gh, cfg, area)) {
-        Ok(Some(_)) => {}
+    let open = match tried(clock, || area_pr(gh, cfg, area)) {
+        Ok(Some(pr)) => pr.number,
         Ok(None) => return no_open_pr(gh, clock, cfg, area, n),
         Err(e) => return github(format!("finding the PR of area {area}: {e}")),
-    }
+    };
 
     // 5. the gate.
     let since = last_session_start.unwrap_or(OffsetDateTime::UNIX_EPOCH);
@@ -129,12 +131,18 @@ pub fn area_pass(
         GateOutcome::Merged { pr, sha } => match mark_built(gh, cfg, n, pr, &sha) {
             Ok(()) => Next::Merged { pr, sha },
             // The merge stands; only the marking is the owner's to finish.
-            Err(e) => github(format!(
-                "PR #{pr} merged at {sha}, but marking issue #{n} built failed: {e}"
-            )),
+            Err(e) => Next::NeedsOwner(
+                OwnerReason::GithubError,
+                Some(pr),
+                format!("PR #{pr} merged at {sha}, but marking issue #{n} built failed: {e}"),
+            ),
         },
-        GateOutcome::NotYet(r, text) => Next::Session(Some((r, text))),
-        GateOutcome::NeedsOwner(r, text) => Next::NeedsOwner(r, text),
+        // The gate reads the open PR again: a "no PR" from it names none.
+        GateOutcome::NotYet(WaitReason::NoPr, text) => {
+            Next::Session(Some((WaitReason::NoPr, None, text)))
+        }
+        GateOutcome::NotYet(r, text) => Next::Session(Some((r, Some(open), text))),
+        GateOutcome::NeedsOwner(r, text) => Next::NeedsOwner(r, Some(open), text),
     }
 }
 
@@ -142,20 +150,24 @@ pub fn area_pass(
 /// branch means the area was built but not marked: it is marked now (the label, then the
 /// comment with the merge commit). Without one, another session.
 fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, issue: u64) -> Next {
-    let github = |what: String| Next::NeedsOwner(OwnerReason::GithubError, what);
+    let github =
+        |pr: Option<u64>, what: String| Next::NeedsOwner(OwnerReason::GithubError, pr, what);
     let pr = match tried(clock, || merged_area_pr(gh, cfg, area)) {
         Ok(Some(pr)) => pr,
-        Ok(None) => return Next::Session(Some((WaitReason::NoPr, "no open PR".to_string()))),
-        Err(e) => return github(format!("looking for a merged PR of area {area}: {e}")),
+        Ok(None) => {
+            return Next::Session(Some((WaitReason::NoPr, None, "no open PR".to_string())));
+        }
+        Err(e) => return github(None, format!("looking for a merged PR of area {area}: {e}")),
     };
     let sha = match tried(clock, || merge_commit(gh, cfg, pr)) {
         Ok(sha) => sha,
-        Err(e) => return github(format!("reading PR #{pr}: {e}")),
+        Err(e) => return github(Some(pr), format!("reading PR #{pr}: {e}")),
     };
     match mark_built(gh, cfg, issue, pr, &sha) {
         Ok(()) => Next::Repaired { pr, sha },
-        Err(e) => github(format!(
-            "PR #{pr} merged at {sha}, but marking issue #{issue} built failed: {e}"
-        )),
+        Err(e) => github(
+            Some(pr),
+            format!("PR #{pr} merged at {sha}, but marking issue #{issue} built failed: {e}"),
+        ),
     }
 }

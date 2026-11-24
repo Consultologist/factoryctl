@@ -239,6 +239,19 @@ fn built_on_github(gh: &mut FakeGh, cfg: &BuildConfig, area: &str) {
 /// Area `area`'s open PR passes the gate: green checks, no ruling, the merge and the marking
 /// succeed. `merge` is the merge call's answers.
 fn gate_passes(gh: &mut FakeGh, cfg: &BuildConfig, area: &str, merge: Vec<Result<Value, GhError>>) {
+    gate(gh, cfg, area, merge, "src/b.rs", "success");
+}
+
+/// Area `area`'s open PR, changing `src/a.rs` and `second`, its check `test` concluded
+/// `conclusion`; the rest as `gate_passes`.
+fn gate(
+    gh: &mut FakeGh,
+    cfg: &BuildConfig,
+    area: &str,
+    merge: Vec<Result<Value, GhError>>,
+    second: &str,
+    conclusion: &str,
+) {
     let (n, pr) = (issue_no(area), pr_no(area));
     gh.on(
         Method::Get,
@@ -261,13 +274,13 @@ fn gate_passes(gh: &mut FakeGh, cfg: &BuildConfig, area: &str, merge: Vec<Result
     gh.on(
         Method::Get,
         &format!("{R}/pulls/{pr}/files?per_page=100&page=1"),
-        Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
+        Ok(json!([{"filename": "src/a.rs"}, {"filename": second}])),
     );
     gh.on(
         Method::Get,
         &format!("{R}/commits/{HEAD}/check-runs?per_page=100&page=1"),
         Ok(json!({"total_count": 1, "check_runs": [
-            {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+            {"id": 1, "name": "test", "status": "completed", "conclusion": conclusion}
         ]})),
     );
     gh.on(
@@ -1173,5 +1186,54 @@ fn proc_probe_real() {
         ProcProbe
             .build_user_processes("no-such-user-factoryctl")
             .is_err()
+    );
+}
+
+/// Where the gate read a PR, `gate_waiting` and `stopped_for_owner` name it.
+#[test]
+fn pr_in_gate_and_owner_events() {
+    // red checks: a wait on PR #17, then the limit (none left) ends the run.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 0;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![merged_ok()],
+        "src/b.rs",
+        "failure",
+    );
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    let pr = events(&w).iter().find_map(|e| match &e.event {
+        Event::GateWaiting { pr, .. } => Some(*pr),
+        _ => None,
+    });
+    assert_eq!(pr, Some(Some(17)), "gate_waiting");
+
+    // a protected path: the owner, for PR #17.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![merged_ok()],
+        "CLAUDE.md",
+        "success",
+    );
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let pr = events(&w).iter().find_map(|e| match &e.event {
+        Event::StoppedForOwner { pr, reason, .. } => Some((reason.clone(), *pr)),
+        _ => None,
+    });
+    assert_eq!(
+        pr,
+        Some((OwnerReason::ProtectedPath, Some(17))),
+        "stopped_for_owner"
     );
 }

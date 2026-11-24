@@ -190,16 +190,16 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 )?;
                 return Ok(());
             }
-            Next::NeedsOwner(r, text) => return owner(d, area, r, text),
+            Next::NeedsOwner(r, pr, text) => return owner_pr(d, area, r, pr, text),
             Next::Session(wait) => wait,
         };
-        if let Some((reason, detail)) = wait {
+        if let Some((reason, pr, detail)) = wait {
             let retry = reason == WaitReason::MergeFailed && !merge_retried;
             emit(
                 d,
                 Event::GateWaiting {
                     area: area.to_string(),
-                    pr: None,
+                    pr,
                     reason,
                     detail,
                 },
@@ -226,13 +226,24 @@ fn obey(d: &Driver, reason: RunEndReason) -> Step {
     Err(Halt::End(reason))
 }
 
-/// Writes `stopped_for_owner` and ends the run for the owner.
+/// Writes `stopped_for_owner` (no PR) and ends the run for the owner.
 fn owner<T>(d: &Driver, area: &str, reason: OwnerReason, detail: String) -> Step<T> {
+    owner_pr(d, area, reason, None, detail)
+}
+
+/// Writes `stopped_for_owner` for PR `pr` and ends the run for the owner.
+fn owner_pr<T>(
+    d: &Driver,
+    area: &str,
+    reason: OwnerReason,
+    pr: Option<u64>,
+    detail: String,
+) -> Step<T> {
     emit(
         d,
         Event::StoppedForOwner {
             area: area.to_string(),
-            pr: None,
+            pr,
             reason,
             detail,
         },
