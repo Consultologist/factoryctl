@@ -36,8 +36,7 @@ What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; star
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
 | `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next (`*-plan-<n>-carried.md`) |
 | `docs/superpowers/plans/` | the implementation plans, one per plan number, each approved by the owner before it was built |
-| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`,
-`state`, `events`, `notify`, `commands`; every gate, guard and tamper rule has a table test |
+| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`, `state`, `events`, `notify`, `commands`; every gate, guard and tamper rule has a table test |
 | `TODO/v2/` | ideas for a second version (role users, a review stage, other shapes of work). **Not for v1:** v1 is the M39 shape |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
