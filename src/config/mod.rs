@@ -81,10 +81,17 @@ pub struct Home {
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
 }
 
+/// The template of the build `build` under the templates' parent `root`: `<root>/<build>`. The one
+/// place the path is made, for [`BuildConfig::template_dir`] (with [`TEMPLATES_ROOT`]) and the
+/// root step (with the root it is given).
+pub fn template_dir_in(root: &Path, build: &str) -> PathBuf {
+    root.join(build)
+}
+
 impl BuildConfig {
     /// `/etc/factoryctl/templates/<name>`: the root-owned template the home is filled from.
     pub fn template_dir(&self) -> PathBuf {
-        Path::new(TEMPLATES_ROOT).join(&self.name)
+        template_dir_in(Path::new(TEMPLATES_ROOT), &self.name)
     }
 
     /// `/etc/factoryctl/credentials/<name>`: the root-only credentials.

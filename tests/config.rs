@@ -615,6 +615,11 @@ fn fixed_paths() {
         c.credentials_dir(),
         PathBuf::from("/etc/factoryctl/credentials/m39")
     );
+    // The one helper both the config and the root step name the template with.
+    assert_eq!(
+        factoryctl::config::template_dir_in(Path::new("/tmp/t"), "m39"),
+        PathBuf::from("/tmp/t/m39")
+    );
     assert_eq!(
         factoryctl::config::TEMPLATES_ROOT,
         "/etc/factoryctl/templates"

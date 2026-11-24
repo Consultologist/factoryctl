@@ -9,7 +9,7 @@
 //! It never fails open: anything it cannot read, check or record is a refusal. It makes no
 //! network call and runs nothing it reads.
 
-use crate::config::{HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build};
+use crate::config::{HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in};
 use crate::fingerprint::{
     self, Entry, Fingerprint, MAX_ENTRIES, Sources, sha256_hex, shown, worktree_git_file,
 };
@@ -383,7 +383,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         let mut checkouts = vec![cfg.checkout.clone()];
         checkouts.extend(w);
         fingerprint::collect(&Sources {
-            template: env.templates_root.join(&cfg.name),
+            template: template_dir_in(env.templates_root, &cfg.name),
             checkouts,
             repositories: Vec::new(),
         })
