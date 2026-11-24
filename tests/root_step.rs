@@ -2200,6 +2200,67 @@ fn decide_staged() {
         ..clean()
     });
     assert!(matches!(&got, RootDecision::Refuse(_)), "{got:?}");
+    // A change outside the template was not part of the staged copy the owner saw: refused,
+    // named, with what to run; the same change with a nonce-only request is accepted (3b).
+    let mut git_changed = base();
+    git_changed
+        .0
+        .insert("checkout/.git/config".into(), file("dd"));
+    git_changed
+        .0
+        .insert("checkout/.git/hooks/pre-commit".into(), file("ee"));
+    let got = decide(RootInputs {
+        request: Ok(Some(with(&hash))),
+        staged: Some(Ok(staged.clone())),
+        now: Ok(git_changed.clone()),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Refuse(r) if r.contains(
+            "changes outside the template were not part of the staged copy: "
+        ) && r.contains(".git/config (changed)")
+            && r.contains(".git/hooks/pre-commit (added)")
+            && r.contains(
+                "; accept them first with factoryctl accept config m39 (no staged copy)"
+            )),
+        "{got:?}"
+    );
+    let got = decide(RootInputs {
+        request: Ok(Some(req(NONCE))),
+        now: Ok(git_changed),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Accept { install: false, .. }),
+        "{got:?}"
+    );
+    // A change to the template alone, and a standard new worktree, are no such change.
+    let mut template_changed = with_worktree(GIT_FILE, GITDIR, "../..\n");
+    template_changed
+        .0
+        .insert("template/.claude/settings.json".into(), file("ff"));
+    let got = decide(RootInputs {
+        request: Ok(Some(with(&hash))),
+        staged: Some(Ok(staged.clone())),
+        now: Ok(template_changed),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Accept { install: true, .. }),
+        "{got:?}"
+    );
+    // The first template, with no baseline: nothing to compare with, accepted as 3c's first
+    // install.
+    let got = decide(RootInputs {
+        request: Ok(Some(with(&hash))),
+        staged: Some(Ok(staged.clone())),
+        baseline: Ok(None),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Accept { install: true, .. }),
+        "{got:?}"
+    );
     // A used nonce is refused before anything is installed.
     let got = decide(RootInputs {
         request: Ok(Some(AcceptRequest {
@@ -2213,6 +2274,29 @@ fn decide_staged() {
         matches!(&got, RootDecision::Refuse(r) if r.contains("already used")),
         "{got:?}"
     );
+}
+
+/// A hook planted in the checkout while a staged accept is pending: the staged accept is
+/// refused naming it, the template left as it was, the baseline unchanged.
+#[test]
+fn staged_accept_with_a_planted_hook_refused() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.checkout().join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    w.request_staged(&NONCE.replace('0', "8"), &w.staged_hash());
+    let got = w.run();
+    assert_refused(
+        &got,
+        "changes outside the template were not part of the staged copy",
+    );
+    assert_refused(&got, ".git/hooks/pre-commit (added)");
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"a":1}"#
+    );
+    assert_eq!(w.baseline_nonce(), NONCE);
+    w.assert_no_leftover();
 }
 
 /// The staged copy changed after the root step read it for the decision, before it is copied:

@@ -131,7 +131,8 @@ pub enum RootDecision {
 /// The decision, in this order: an API key in the service's environment; anything that could
 /// not be read (the staged copy, when the request names one, included: it is checked as the
 /// template is); an accept request already used; instruction files above the checkout; a staged
-/// copy whose hash is not the request's; no baseline; a changed configuration; none of these.
+/// copy whose hash is not the request's; no baseline; with a staged copy, a change outside the
+/// template ([`unseen_changes`]); a changed configuration; none of these.
 pub fn decide(i: RootInputs) -> RootDecision {
     use RootDecision::{Accept, Ready, Refuse};
     if i.env_api_key {
@@ -218,6 +219,10 @@ pub fn decide(i: RootInputs) -> RootDecision {
         };
     };
     let changes = changes(&baseline.fingerprint, &now, &shape);
+    if install && let Some(refused) = unseen_changes(&baseline.fingerprint, &now, &shape, &i.build)
+    {
+        return Refuse(refused);
+    }
     match (nonce, changes.is_empty()) {
         (Some(nonce), _) => Accept {
             nonce,
@@ -248,6 +253,39 @@ fn changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<Stri
         })
         .map(|k| shown(k))
         .collect()
+}
+
+/// With a staged copy, what the owner reviewed is the template's change alone: a change outside
+/// the template (in the checkout's or a persistent folder's git, a standard new worktree aside)
+/// was never shown, so the staged accept is refused naming it, until a nonce-only accept takes
+/// it. `None` when there is none.
+fn unseen_changes(
+    baseline: &Fingerprint,
+    now: &Fingerprint,
+    shape: &Shape,
+    build: &str,
+) -> Option<String> {
+    let outside = |f: &Fingerprint| {
+        Fingerprint(
+            f.0.iter()
+                .filter(|(k, _)| !is_template_key(k))
+                .map(|(k, e)| (k.clone(), e.clone()))
+                .collect(),
+        )
+    };
+    let unseen = changes(&outside(baseline), &outside(now), shape);
+    (!unseen.is_empty()).then(|| {
+        format!(
+            "changes outside the template were not part of the staged copy: {}; accept them \
+             first with factoryctl accept config {build} (no staged copy)",
+            named(&unseen, ", ")
+        )
+    })
+}
+
+/// A key of the template: `template` or `template/…`.
+fn is_template_key(key: &str) -> bool {
+    key == "template" || key.starts_with("template/")
 }
 
 /// The paths an accept names: `first baseline` with none before, the changes, or `no change`.
@@ -616,6 +654,15 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                 checkout: &cfg.checkout,
                 worktrees: &cfg.worktrees,
             };
+            // What changed outside the template while the copy was installed was not seen either.
+            if let Some(prior) = &prior
+                && let Some(refused) = unseen_changes(prior, &installed, &shape, &cfg.name)
+            {
+                return Refuse(format!(
+                    "the staged copy was installed as the template, but the baseline is not \
+                     recorded: {refused}"
+                ));
+            }
             *paths = accepted_paths(prior.as_ref(), &installed, &shape);
             *new = installed;
         }
@@ -651,7 +698,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
 fn template_part(fp: &Fingerprint) -> Fingerprint {
     Fingerprint(
         fp.0.iter()
-            .filter(|(k, _)| *k == "template" || k.starts_with("template/"))
+            .filter(|(k, _)| is_template_key(k))
             .map(|(k, e)| (k.clone(), e.clone()))
             .collect(),
     )
