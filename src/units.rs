@@ -2,7 +2,7 @@
 //! `packaging/systemd/`. systemd reads `%`, `\`, quotes and whitespace in unit files, so every
 //! value is checked before it is put in.
 
-use crate::config::{BuildConfig, valid_name};
+use crate::config::{BuildConfig, valid_credential_id, valid_name};
 use std::path::Path;
 
 const SOCKET: &str = include_str!("../packaging/systemd/factoryctl-session@.socket.in");
@@ -49,22 +49,9 @@ fn check_user(user: &str) -> Result<(), UnitError> {
     }
 }
 
-/// Absolute, only `[A-Za-z0-9._/-]`, no `..` component.
+/// The build user's home: an absolute, clean path, not `/`.
 fn check_home(home: &Path) -> Result<&str, UnitError> {
-    let s = home.to_str().unwrap_or("");
-    let ok = s.starts_with('/')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
-        && !s.split('/').any(|p| p == "..");
-    if ok {
-        Ok(s)
-    } else {
-        Err(bad(
-            "the build user's home",
-            &home.to_string_lossy(),
-            "must be absolute, use only letters, digits and . _ / -, and have no \"..\"",
-        ))
-    }
+    check_path("the build user's home", home)
 }
 
 pub fn render_socket(cfg: &BuildConfig) -> Result<String, UnitError> {
@@ -75,13 +62,98 @@ pub fn render_socket(cfg: &BuildConfig) -> Result<String, UnitError> {
         .replace("@BUILD@", &cfg.name))
 }
 
-/// `home` is the build user's home directory.
-pub fn render_service(cfg: &BuildConfig, home: &Path) -> Result<String, UnitError> {
+/// Absolute and clean (no empty, `.` or `..` component, no trailing `/`), only `[A-Za-z0-9._/-]`.
+fn check_path<'a>(what: &'static str, path: &'a Path) -> Result<&'a str, UnitError> {
+    let s = path.to_str().unwrap_or("");
+    let clean = s.starts_with('/') && s.split('/').skip(1).all(|p| !matches!(p, "" | "." | ".."));
+    let chars = s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    if clean && chars {
+        Ok(s)
+    } else {
+        Err(bad(
+            what,
+            &path.to_string_lossy(),
+            "must be absolute and clean, and use only letters, digits and . _ / -",
+        ))
+    }
+}
+
+/// The shared rule, [`valid_credential_id`].
+fn check_credential_id(id: &str) -> Result<(), UnitError> {
+    if valid_credential_id(id) {
+        Ok(())
+    } else {
+        Err(bad(
+            "a credential id",
+            id,
+            "must be claude-token, gh-token, signing-key or ssh-<host alias> (letters, digits and \
+             . _ -, not starting with '.', not a name ssh reads in ~/.ssh such as config), at \
+             most 255 long",
+        ))
+    }
+}
+
+/// The file a credential id names under the build's credentials folder: `ssh-<alias>` is
+/// `ssh/<alias>`, any other id is the file of that name.
+fn credential_file(id: &str) -> String {
+    match id.strip_prefix("ssh-") {
+        Some(alias) if !alias.is_empty() => format!("ssh/{alias}"),
+        _ => id.to_string(),
+    }
+}
+
+/// `home` is the build user's home directory; `uid` and `gid` own the session's tmpfs home;
+/// `credentials` are the ids to load, one `LoadCredential=` each.
+pub fn render_service(
+    cfg: &BuildConfig,
+    home: &Path,
+    uid: u32,
+    gid: u32,
+    credentials: &[String],
+) -> Result<String, UnitError> {
     check_build(&cfg.name)?;
     check_user(&cfg.build_user)?;
     let home = check_home(home)?;
+    if uid == 0 || gid == 0 {
+        return Err(bad(
+            "the session home's owner",
+            &format!("{uid}:{gid}"),
+            "must not be root",
+        ));
+    }
+    let mut lines = vec![format!(
+        "TemporaryFileSystem={home}:mode=0700,uid={uid},gid={gid}"
+    )];
+    let mut writable = Vec::new();
+    for bind in &cfg.home.binds {
+        let b = check_path("a bind path", bind)?;
+        lines.push(format!("BindPaths={b}"));
+        writable.push(format!("ReadWritePaths={b}"));
+    }
+    for (target, source) in &cfg.home.read_only_binds {
+        let t = check_path("a read-only bind target", target)?;
+        let s = check_path("a read-only bind source", source)?;
+        lines.push(format!("BindReadOnlyPaths={s}:{t}"));
+    }
+    let dir = cfg.credentials_dir();
+    let dir = check_path("the credentials folder", &dir)?;
+    for (n, id) in credentials.iter().enumerate() {
+        check_credential_id(id)?;
+        if credentials[..n].contains(id) {
+            return Err(bad("a credential id", id, "is given twice"));
+        }
+        let file = credential_file(id);
+        let path = format!("{dir}/{file}");
+        check_path("a credential path", Path::new(&path))?;
+        lines.push(format!("LoadCredential={id}:{path}"));
+    }
+    lines.push("# only the binds are writable".to_string());
+    lines.extend(writable);
+    let settings = lines.join("\n");
     Ok(SERVICE
         .replace("@BUILD_USER@", &cfg.build_user)
         .replace("@BUILD@", &cfg.name)
-        .replace("@HOME@", home))
+        .replace("@HOME_SETTINGS@", &settings))
 }

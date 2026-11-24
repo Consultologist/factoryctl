@@ -133,10 +133,26 @@ fn help_exits_0() {
 
 #[test]
 fn stop_without_mode_exits_2() {
-    for args in [&["stop"][..], &["stop", "m39"], &["grant"], &["accept"]] {
+    for args in [
+        &["stop"][..],
+        &["stop", "m39"],
+        &["grant"],
+        &["accept"],
+        &["stage"],
+    ] {
         let out = bin().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
+}
+
+/// There is no `--yes`: every acceptance of a staged copy is confirmed at a terminal.
+#[test]
+fn accept_config_yes_is_a_usage_error() {
+    let out = bin()
+        .args(["accept", "config", "m39", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]

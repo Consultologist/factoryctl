@@ -406,3 +406,299 @@ fn load_all_names_a_file_with_a_bad_stem() {
     let err = load_all(dir.path(), &Homes).unwrap_err();
     assert!(err.to_string().contains(".hidden.toml"), "{err}");
 }
+
+fn with_home(home_table: &str) -> String {
+    edit(
+        "[home]\nbinds = [\"~/Projects\"]\nread_only_binds = {}\n",
+        home_table,
+    )
+}
+
+fn problem(text: &str) -> String {
+    load_text(text).expect_err("must be refused").to_string()
+}
+
+#[test]
+fn home_table_required() {
+    let e = problem(&with_home(""));
+    assert!(e.contains("missing field `home`"), "{e}");
+}
+
+#[test]
+fn binds_resolved_against_build_user_home() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
+    assert!(c.home.read_only_binds.is_empty());
+    let c = load_text(&with_home(
+        "[home]\nbinds = [\"~/Projects/./\"]\nread_only_binds = {}\n",
+    ))
+    .unwrap();
+    assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
+}
+
+#[test]
+fn binds_must_be_under_home() {
+    for (row, bind) in [
+        ("outside", "/srv/x"),
+        ("home itself", "~/"),
+        ("dotdot", "~/../x"),
+        ("other user's home", "/home/driver/Projects"),
+    ] {
+        let e = problem(&with_home(&format!(
+            "[home]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
+        )));
+        assert!(e.contains("home.binds"), "{row}: {e}");
+    }
+}
+
+#[test]
+fn binds_not_nested() {
+    for list in ["[\"~/a\", \"~/a\"]", "[\"~/a\", \"~/a/\"]"] {
+        let e = problem(&with_home(&format!(
+            "[home]\nbinds = {list}\nread_only_binds = {{}}\n"
+        )));
+        assert!(
+            e.contains("home.binds") && e.contains("nested"),
+            "{list}: {e}"
+        );
+    }
+}
+
+/// systemd makes the folders on the way to a bind's mount point in the session's home root's
+/// (`root:root 0755`), so the session could write nothing there: every bind and read-only bind
+/// target is a folder directly in the home.
+#[test]
+fn binds_directly_in_the_home() {
+    for list in [
+        "[\"~/a/b\"]",
+        "[\"~/a\", \"~/a/b\"]",
+        "[\"~/a/b\", \"~/a\"]",
+        "[\"~/Projects/x\"]",
+    ] {
+        let e = problem(&with_home(&format!(
+            "[home]\nbinds = {list}\nread_only_binds = {{}}\n"
+        )));
+        assert!(
+            e.contains("home.binds") && e.contains("directly in the build user's home"),
+            "{list}: {e}"
+        );
+    }
+    for target in ["~/tools/x", "~/a/b/c", "~/Projects/x"] {
+        let e = ro(
+            "[\"~/Projects\"]",
+            &format!("\"{target}\" = \"/var/cache/x\"\n"),
+        );
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("directly in the build user's home"),
+            "{target}: {e}"
+        );
+    }
+}
+
+#[test]
+fn checkout_worktrees_content_inside_a_bind() {
+    for (row, text, name) in [
+        (
+            "checkout",
+            edit("checkout = \"~/Projects/", "checkout = \"~/Elsewhere/"),
+            "build.checkout",
+        ),
+        (
+            "worktrees",
+            edit("worktrees = \"~/Projects/", "worktrees = \"~/Elsewhere/"),
+            "build.worktrees",
+        ),
+        (
+            "content",
+            edit(
+                "= \"~/Projects/consultologist-agents\"",
+                "= \"~/Elsewhere/consultologist-agents\"",
+            ),
+            "consultologist-agents",
+        ),
+    ] {
+        let e = problem(&text);
+        assert!(e.contains(name) && e.contains("home.binds"), "{row}: {e}");
+    }
+}
+
+#[test]
+fn read_only_binds_source_absolute_target_under_home() {
+    let good = load_text(&with_home(
+        "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"~/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        good.home.read_only_binds,
+        [(
+            PathBuf::from("/home/builder/nuget"),
+            PathBuf::from("/var/cache/factoryctl/m39/nuget")
+        )]
+    );
+    for (row, target, source) in [
+        ("relative source", "~/nuget", "cache/nuget"),
+        ("tilde source", "~/nuget", "~/cache"),
+        ("target outside home", "/opt/x", "/var/cache/x"),
+        ("target is home", "~/", "/var/cache/x"),
+        ("target dotdot", "~/../x", "/var/cache/x"),
+        ("source dotdot", "~/nuget", "/var/cache/../x"),
+    ] {
+        let e = problem(&with_home(&format!(
+            "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
+        )));
+        assert!(e.contains("home.read_only_binds"), "{row}: {e}");
+    }
+}
+
+fn ro(binds: &str, entries: &str) -> String {
+    problem(&with_home(&format!(
+        "[home]\nbinds = {binds}\n[home.read_only_binds]\n{entries}"
+    )))
+}
+
+#[test]
+fn read_only_bind_target_not_in_a_bind() {
+    for target in ["~/Projects", "~/Projects/"] {
+        let e = ro(
+            "[\"~/Projects\"]",
+            &format!("\"{target}\" = \"/var/cache/x\"\n"),
+        );
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("overlaps"),
+            "{target}: {e}"
+        );
+    }
+}
+
+#[test]
+fn bare_tilde_target_refused() {
+    let e = ro("[\"~/Projects\"]", "\"~\" = \"/var/cache/x\"\n");
+    assert!(
+        e.contains("home.read_only_binds") && e.contains("must start with ~/"),
+        "{e}"
+    );
+}
+
+#[test]
+fn read_only_targets_not_duplicated_or_nested() {
+    for (row, entries) in [
+        (
+            "duplicate",
+            "\"~/n\" = \"/var/cache/x\"\n\"~/n/\" = \"/var/cache/y\"\n",
+        ),
+        (
+            "same folder",
+            "\"~/n\" = \"/var/cache/x\"\n\"~/./n\" = \"/var/cache/y\"\n",
+        ),
+    ] {
+        let e = ro("[\"~/Projects\"]", entries);
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("nested"),
+            "{row}: {e}"
+        );
+    }
+}
+
+#[test]
+fn read_only_source_not_in_the_home() {
+    for (row, source) in [
+        ("in the home", "/home/builder/cache"),
+        ("in a bind", "/home/builder/Projects/cache"),
+        ("the home itself", "/home/builder"),
+    ] {
+        let e = ro("[\"~/Projects\"]", &format!("\"~/n\" = \"{source}\"\n"));
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("inside the build user's home"),
+            "{row}: {e}"
+        );
+    }
+}
+
+#[test]
+fn binds_not_configuration_paths() {
+    for bind in [
+        "~/.config",
+        "~/Projects/.x",
+        "~/.local/share/x",
+        "~/.cache/x",
+    ] {
+        let e = problem(&with_home(&format!(
+            "[home]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
+        )));
+        assert!(
+            e.contains("home.binds") && e.contains("configuration"),
+            "{bind}: {e}"
+        );
+    }
+}
+
+#[test]
+fn read_only_targets_not_configuration_paths() {
+    for target in [
+        "~/.config/git",
+        "~/.gitconfig",
+        "~/.nuget",
+        "~/.cache",
+        "~/.cache/ms-playwright",
+        "~/.cache/a/.b",
+        "~/tools/.x",
+        "~/.local/share/x",
+    ] {
+        let e = ro(
+            "[\"~/Projects\"]",
+            &format!("\"{target}\" = \"/var/cache/x\"\n"),
+        );
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("configuration"),
+            "{target}: {e}"
+        );
+    }
+    for (target, want) in [
+        ("~/ms-playwright", "/home/builder/ms-playwright"),
+        ("~/tools", "/home/builder/tools"),
+    ] {
+        let c = load_text(&with_home(&format!(
+            "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
+        )))
+        .unwrap_or_else(|e| panic!("{target}: {e}"));
+        assert_eq!(
+            c.home.read_only_binds,
+            [(PathBuf::from(want), PathBuf::from("/var/cache/x"))],
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn home_unknown_key_refused() {
+    let e = problem(&with_home(
+        "[home]\nbinds = [\"~/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
+    ));
+    assert!(e.contains("unknown field"), "{e}");
+}
+
+#[test]
+fn fixed_paths() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(
+        c.template_dir(),
+        PathBuf::from("/etc/factoryctl/templates/m39")
+    );
+    assert_eq!(
+        c.credentials_dir(),
+        PathBuf::from("/etc/factoryctl/credentials/m39")
+    );
+    // The one helper both the config and the root step name the template with.
+    assert_eq!(
+        factoryctl::config::template_dir_in(Path::new("/tmp/t"), "m39"),
+        PathBuf::from("/tmp/t/m39")
+    );
+    assert_eq!(
+        factoryctl::config::TEMPLATES_ROOT,
+        "/etc/factoryctl/templates"
+    );
+    assert_eq!(
+        factoryctl::config::CREDENTIALS_ROOT,
+        "/etc/factoryctl/credentials"
+    );
+}

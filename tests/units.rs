@@ -29,8 +29,8 @@ CollectMode=inactive-or-failed
 [Service]
 User=builder
 Environment=FACTORYCTL_BUILD=m39
-# the system PATH does not include ~/.local/bin, where claude is installed
-Environment=PATH=/home/builder/.local/bin:/usr/local/bin:/usr/bin
+# the system's tools alone: nothing of the home is on the PATH
+Environment=PATH=/usr/local/bin:/usr/bin
 # as root (\"+\"): fingerprint the build user's configuration, refuse on a change
 ExecStartPre=+/usr/bin/factoryctl session --fingerprint
 ExecStart=/usr/bin/factoryctl session
@@ -43,10 +43,40 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
-# the whole system read-only, /home included; then the build user's home writable again
+# the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
-ReadWritePaths=/home/builder
+TemporaryFileSystem=/home/builder:mode=0700,uid=1001,gid=1002
+BindPaths=/home/builder/Projects
+BindReadOnlyPaths=/opt/m39-ro:/home/builder/.cache/ro
+LoadCredential=claude-token:/etc/factoryctl/credentials/m39/claude-token
+LoadCredential=ssh-example-one:/etc/factoryctl/credentials/m39/ssh/example-one
+# only the binds are writable
+ReadWritePaths=/home/builder/Projects
 ";
+
+const IDS: &[&str] = &["claude-token", "ssh-example-one"];
+
+fn ids() -> Vec<String> {
+    IDS.iter().map(|s| s.to_string()).collect()
+}
+
+fn with_home(c: &mut factoryctl::config::BuildConfig, binds: &[&str], ro: &[(&str, &str)]) {
+    c.home.binds = binds.iter().map(std::path::PathBuf::from).collect();
+    c.home.read_only_binds = ro
+        .iter()
+        .map(|(t, s)| (std::path::PathBuf::from(t), std::path::PathBuf::from(s)))
+        .collect();
+}
+
+fn service_cfg() -> factoryctl::config::BuildConfig {
+    let mut c = cfg_as("builder", "m39");
+    with_home(
+        &mut c,
+        &["/home/builder/Projects"],
+        &[("/home/builder/.cache/ro", "/opt/m39-ro")],
+    );
+    c
+}
 
 fn cfg_as(user: &str, name: &str) -> factoryctl::config::BuildConfig {
     let t = tempfile::tempdir().unwrap();
@@ -64,15 +94,180 @@ fn socket_unit_exact() {
 
 #[test]
 fn service_unit_exact() {
-    let c = cfg_as("builder", "m39");
-    let got = render_service(&c, Path::new("/home/builder")).unwrap();
+    let c = service_cfg();
+    let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
     assert_eq!(got, SERVICE);
     assert!(!got.contains('@'), "an unreplaced placeholder");
-    // U4: no secrets named in the unit.
+    // no secret in the unit: credential paths only
     assert!(!got.contains("ANTHROPIC_API_KEY"));
-    assert!(!got.to_lowercase().contains("token"));
 }
 
+#[test]
+fn no_home_local_bin_in_path() {
+    let c = service_cfg();
+    let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+    assert!(!got.contains(".local/bin"));
+    let paths: Vec<&str> = got.lines().filter(|l| l.contains("PATH=")).collect();
+    assert_eq!(paths, ["Environment=PATH=/usr/local/bin:/usr/bin"]);
+}
+
+#[test]
+fn render_refuses_bad_bind() {
+    let bad = [
+        "relative/x",
+        "/home/b/a b",
+        "/home/b/a%h",
+        "/home/b/a\\b",
+        "/home/b/\"x\"",
+        "/home/b/../etc",
+        "/home/b//x",
+        "/home/b/./x",
+        "/home/b/x/",
+        "/home/b/a\nb",
+        "/home/b/é",
+        "",
+    ];
+    let mut failures = Vec::new();
+    for b in bad {
+        let mut c = service_cfg();
+        with_home(&mut c, &[b], &[]);
+        if render_service(&c, Path::new("/home/builder"), 1, 2, &[]).is_ok() {
+            failures.push(format!("bind {b:?}"));
+        }
+        let mut c = service_cfg();
+        with_home(&mut c, &[], &[("/home/builder/.cache/ro", b)]);
+        if render_service(&c, Path::new("/home/builder"), 1, 2, &[]).is_ok() {
+            failures.push(format!("read-only source {b:?}"));
+        }
+        let mut c = service_cfg();
+        with_home(&mut c, &[], &[(b, "/opt/ro")]);
+        if render_service(&c, Path::new("/home/builder"), 1, 2, &[]).is_ok() {
+            failures.push(format!("read-only target {b:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "rendered:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn render_refuses_bad_credential_id() {
+    let mut failures = Vec::new();
+    let long = format!("ssh-{}", "a".repeat(252));
+    let refused: Vec<&str> = vec![
+        "",
+        ".x",
+        &long,
+        "ssh-a b",
+        "ssh-a%b",
+        "ssh-a:b",
+        "ssh-a/b",
+        "ssh-a\\b",
+        "ssh-a\"b",
+        "ssh-a\nb",
+        "ssh-é",
+        "ssh-",
+        "ssh-.x",
+        "ssh-..",
+        // Only the kinds the wrapper knows (claude-token, gh-token, signing-key, ssh-<alias>).
+        "ssh",
+        "aws-token",
+        "a.b",
+        "A_b",
+        "claude-token2",
+        "Gh-token",
+        // The files ssh reads in ~/.ssh by name, never a host alias.
+        "ssh-config",
+        "ssh-known_hosts",
+        "ssh-known_hosts2",
+        "ssh-authorized_keys",
+        "ssh-authorized_keys2",
+        "ssh-rc",
+        "ssh-environment",
+    ];
+    for id in refused {
+        let c = service_cfg();
+        let r = render_service(&c, Path::new("/home/builder"), 1, 2, &[id.to_string()]);
+        if r.is_ok() {
+            failures.push(format!("rendered id {id:?}"));
+        }
+    }
+    let long_ok = format!("ssh-{}", "a".repeat(251));
+    for id in [
+        "claude-token",
+        "gh-token",
+        "signing-key",
+        "ssh-host.example.invalid",
+        "ssh-github-Repo",
+        "ssh-config.x",
+        "ssh-rc2",
+        &long_ok,
+    ] {
+        let c = service_cfg();
+        let r = render_service(&c, Path::new("/home/builder"), 1, 2, &[id.to_string()]);
+        if r.is_err() {
+            failures.push(format!("refused id {id:?}"));
+        }
+    }
+    // the unit and the wrapper accept the same set
+    for id in [
+        "a.b", ".x", "ssh-.x", "ssh-", "A_b", "a b", "ssh", "ssh-rc", "gh-token", "ssh-x",
+    ] {
+        let c = service_cfg();
+        let unit = render_service(&c, Path::new("/home/builder"), 1, 2, &[id.to_string()]);
+        if unit.is_ok() != factoryctl::config::valid_credential_id(id) {
+            failures.push(format!("unit and shared check differ on {id:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "failing:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn dotted_alias_exact() {
+    let c = service_cfg();
+    let got = render_service(
+        &c,
+        Path::new("/home/builder"),
+        1001,
+        1002,
+        &["ssh-host.example.invalid".to_string()],
+    )
+    .unwrap();
+    assert!(got.contains(
+        "\nLoadCredential=ssh-host.example.invalid:/etc/factoryctl/credentials/m39/ssh/host.example.invalid\n"
+    ));
+}
+
+#[test]
+fn no_binds_exact() {
+    let mut c = service_cfg();
+    with_home(&mut c, &[], &[]);
+    let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &[]).unwrap();
+    let want = SERVICE
+        .replace("BindPaths=/home/builder/Projects\n", "")
+        .replace(
+            "BindReadOnlyPaths=/opt/m39-ro:/home/builder/.cache/ro\n",
+            "",
+        )
+        .replace(
+            "LoadCredential=claude-token:/etc/factoryctl/credentials/m39/claude-token\n",
+            "",
+        )
+        .replace(
+            "LoadCredential=ssh-example-one:/etc/factoryctl/credentials/m39/ssh/example-one\n",
+            "",
+        )
+        .replace("ReadWritePaths=/home/builder/Projects\n", "");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn render_refuses_duplicates_and_root_ids() {
+    let c = service_cfg();
+    let h = Path::new("/home/builder");
+    let dup = vec!["a".to_string(), "a".to_string()];
+    assert!(render_service(&c, h, 1, 2, &dup).is_err());
+    assert!(render_service(&c, h, 0, 2, &[]).is_err());
+    assert!(render_service(&c, h, 1, 0, &[]).is_err());
+}
 #[test]
 fn render_refuses_bad_values() {
     let mut failures = Vec::new();
@@ -102,10 +297,14 @@ fn render_refuses_bad_values() {
         ("home with ..", "builder", "m39", "/home/../etc"),
         ("home with newline", "builder", "m39", "/home/a\nb"),
         ("home empty", "builder", "m39", ""),
+        ("home is /", "builder", "m39", "/"),
+        ("home trailing /", "builder", "m39", "/home/builder/"),
+        ("home //", "builder", "m39", "/home//builder"),
+        ("home with .", "builder", "m39", "/home/./x"),
     ];
     for (name, user, build, home) in rows {
         let c = cfg_as(user, build);
-        if render_service(&c, Path::new(home)).is_ok() {
+        if render_service(&c, Path::new(home), 1001, 1002, &[]).is_ok() {
             failures.push(format!("{name}: service rendered"));
         }
         if home == &ok_home && render_socket(&c).is_ok() {
@@ -114,7 +313,7 @@ fn render_refuses_bad_values() {
     }
     // Good values pass.
     let c = cfg_as("_b-1", "m3.9_x-y");
-    if render_service(&c, Path::new("/home/_b-1/a.b")).is_err() {
+    if render_service(&c, Path::new("/home/_b-1/a.b"), 1001, 1002, &[]).is_err() {
         failures.push("good values refused".into());
     }
     assert!(

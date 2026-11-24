@@ -1389,6 +1389,117 @@ fn nonce_matches_config_accepted() {
     );
 }
 
+/// The root step installed the staged copy and accepted (`accepted <nonce> <paths>` for a
+/// request with a `staged` line): the driver removes the staged copy with the request, only when
+/// it is still what the request named (its normalised hash the `staged` line's); otherwise it is
+/// kept and noted. A request without a `staged` line, or an `accepted` for another nonce, leaves
+/// it. A removal that fails is a note in the session log, not a failure.
+#[test]
+fn driver_removes_staged_copy_after_install() {
+    use factoryctl::fingerprint::{collect_tree, content_hash, normalised};
+    use std::os::unix::fs::PermissionsExt;
+    const OTHER_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    // (name, the staged line: Some(true) the copy's hash, Some(false) another, None no line;
+    //  the nonce the root step echoes, the copy cannot be removed, removed, the note expected)
+    let rows = [
+        ("installed", Some(true), NONCE, false, true, None),
+        ("no staged line", None, NONCE, false, false, None),
+        (
+            "another nonce",
+            Some(true),
+            "ffffffffffffffffffffffffffffffff",
+            false,
+            false,
+            None,
+        ),
+        (
+            "cannot be removed",
+            Some(true),
+            NONCE,
+            true,
+            false,
+            Some("could not be removed"),
+        ),
+        (
+            "changed since the accept",
+            Some(false),
+            NONCE,
+            false,
+            false,
+            Some("is not the copy accepted"),
+        ),
+    ];
+    for (name, staged_line, echoed, stuck, removed, note_has) in rows {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let staged = w.paths.home_next();
+        std::fs::create_dir_all(staged.join(".claude")).unwrap();
+        std::fs::write(staged.join(".claude/settings.json"), "{}").unwrap();
+        let hash = content_hash(&normalised(&collect_tree(&staged).unwrap()));
+        let request = match staged_line {
+            Some(true) => format!("nonce {NONCE}\nstaged {hash}\n"),
+            Some(false) => format!("nonce {NONCE}\nstaged {OTHER_HASH}\n"),
+            None => format!("nonce {NONCE}\n"),
+        };
+        std::fs::write(w.paths.accept_config(), request).unwrap();
+        if stuck {
+            std::fs::set_permissions(
+                staged.join(".claude"),
+                std::fs::Permissions::from_mode(0o500),
+            )
+            .unwrap();
+        }
+        let starter = FakeStarter::new();
+        starter.push_session(
+            SessionRun {
+                reply: SessionReply::Exited(0),
+                accepted: accepted(echoed, ".claude/settings.json"),
+            },
+            &[],
+        );
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        if stuck {
+            std::fs::set_permissions(
+                staged.join(".claude"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        assert!(
+            !w.paths.accept_config().exists(),
+            "row {name}: request removed"
+        );
+        assert_eq!(staged.exists(), !removed, "row {name}");
+        if echoed == NONCE {
+            // Accepted: the run carries on to its end, a failed removal included.
+            assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "row {name}");
+            assert!(
+                events(&w).iter().any(|e| e.event
+                    == Event::ConfigAccepted {
+                        paths: ".claude/settings.json".into()
+                    }),
+                "row {name}"
+            );
+        }
+        let log = w
+            .paths
+            .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        assert_eq!(
+            text.contains("factoryctl-driver: the staged copy"),
+            note_has.is_some(),
+            "row {name}: {text}"
+        );
+        if let Some(has) = note_has {
+            assert!(text.contains(has), "row {name}: {text}");
+            assert!(text.contains("home-next"), "row {name}: {text}");
+        }
+    }
+}
+
 /// The root step echoed a nonce the request removed does not hold (a leftover request, a
 /// race, a request that cannot be read): stop for the owner (`config`), the request still
 /// removed, nothing accepted.
@@ -1401,8 +1512,16 @@ fn nonce_mismatch_needs_owner() {
             b"nonce ffffffffffffffffffffffffffffffff\n",
             None,
         ),
-        ("3a's request", b"accept\n", Some("does not hold one line")),
-        ("garbage", b"nonce \xff\n", Some("does not hold one line")),
+        (
+            "3a's request",
+            b"accept\n",
+            Some("does not hold the line `nonce"),
+        ),
+        (
+            "garbage",
+            b"nonce \xff\n",
+            Some("does not hold the line `nonce"),
+        ),
     ];
     for (name, request, unreadable) in rows {
         let w = world(&["07"]);

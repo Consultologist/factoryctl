@@ -5,6 +5,8 @@ says where it lands. When the `factoryctl` repository is on GitHub, each item be
 and this file is deleted. Plan 3a's note
 ([2026-11-23-plan-3a-carried.md](2026-11-23-plan-3a-carried.md)) and plan 2's
 ([2026-11-23-plan-2-carried.md](2026-11-23-plan-2-carried.md)) still hold the items they gave plan 4.
+Plan 3c's items below are done; what plan 3c leaves is in
+[2026-11-24-plan-3c-carried.md](2026-11-24-plan-3c-carried.md).
 
 ## For the plan that writes `init`, `doctor` and `setup` (plan 4)
 
@@ -29,13 +31,14 @@ and this file is deleted. Plan 3a's note
       ([10](../docs/10-open-questions.md#still-to-test)).
 - [ ] **The checks still to run on the build server before the first real build**
       ([10](../docs/10-open-questions.md#still-to-test)), each *to verify* with real Claude Code:
-      whether `~/.claude.json` churns (a `projects.<path>` per new worktree, caches refreshed at
-      start; either would refuse every session until the list of keys left out grows); whether the
+      whether `~/.claude.json` churns (no longer needed since plan 3c: a session's copy vanishes);
+      whether the
       server's real git config passes the allow list (a branch whose remote is in another file is
       refused today); whether `extensions.worktreeConfig` makes `git worktree add` write
       `config.worktree` (every area would stop); whether `claude auth status` exits 0 when logged
-      in; the signing check under `PrivateTmp=`; whether the `~/.claude/` list covers every file
-      Claude Code reads there.
+      in (now with a long-lived token); the signing check under `PrivateTmp=`; whether the
+      `~/.claude/` list covers every file Claude Code reads there (no longer needed since plan 3c:
+      the whole template is fingerprinted).
 
 ## For plan 3c (the persistence gap; decided 2026-11-24)
 
@@ -45,36 +48,43 @@ unit's `PATH` (`~/.local/bin`), shell startup files (`~/.bashrc`, `~/.profile`, 
 `~/.ssh/config` (`ProxyCommand`, `LocalCommand`, `Match exec`), `~/.gnupg/*.conf`
 (`pinentry-program`), a crontab or `at` job. Such a program could change Claude Code's
 configuration after the check and put it back before the next. Found by the final review of plan
-3b; written in [06](../docs/06-safety.md#the-persistence-gap-open) and
+3b; written in [06](../docs/06-safety.md#the-persistence-gap-closed-except-cron-and-at) and
 [10](../docs/10-open-questions.md), question 28.
 
 **Decided:** staged, in plan 3c, design B as the target; no stopgap fingerprint entries in 3b
 (nothing runs on `factoryctl` before then); not a longer list of files (the refusal-list pattern the
 git checks abandoned for an allow list).
 
-- [ ] **Design B (Proposed):** a fresh home per session from a root-owned template
+- [x] **Design B (Proposed):** a fresh home per session from a root-owned template
       (`TemporaryFileSystem=` for the home, `BindReadOnlyPaths=` for the template, `BindPaths=`
       for the islands; exact behaviour *to verify* in a container test). Writes outside the
       islands vanish. The root step fingerprints only the islands. `claude` root-owned outside the
       home; the unit's `PATH` system-only; `git`, `ssh`, `gh`, `claude` by absolute root-owned
       paths. Cron and `at` denied to the build user (a `doctor` check and a `setup` step, plan 4).
-- [ ] **Fallback, design A:** a root-owned home with a named list of writable islands. Risk: Claude
+      Built in plan 3c, the template fingerprinted whole and the template copied, not mounted;
+      cron and `at` carried in the 3c note.
+- [x] **Fallback, design A:** a root-owned home with a named list of writable islands. Risk: Claude
       Code may need to write somewhere not listed (a new login file renamed into a root-owned
-      `~/.claude/`; *to verify*).
-- [ ] **Solve first:** `ExecStartPre=+` runs outside the unit's namespacing, so the root step sees
-      a different filesystem view from the session's.
-- [ ] **Islands to decide:** `~/.claude/.credentials.json` (tokens rotate), `~/.claude.json`'s
+      `~/.claude/`; *to verify*). Not needed: design B's mounts worked.
+- [x] **Solve first:** `ExecStartPre=+` runs outside the unit's namespacing, so the root step sees
+      a different filesystem view from the session's. Answered: systemd 259 applies the home's
+      mounts to `+` commands, so the root step sees the session's view
+      ([06](../docs/06-safety.md#6-the-tamper-check-before-every-session)).
+- [x] **Islands to decide:** `~/.claude/.credentials.json` (tokens rotate), `~/.claude.json`'s
       per-project state, the plugin caches if kept, the SSH known-hosts file, gh's login, the
-      checkout and the worktrees.
-- [ ] **Interactive logins** as the build user see the real home, not the session's: `doctor` must
-      account for it.
-- [ ] **The container test** in [10](../docs/10-open-questions.md), question 28.
+      checkout and the worktrees. Decided: a long-lived token in a root-owned credentials folder;
+      `~/.claude.json` from the template; known hosts in the template, a session's additions
+      vanish; gh's login a token; the checkout and worktrees in `[home] binds`.
+- [x] **Interactive logins** as the build user see the real home, not the session's: `doctor` must
+      account for it. Carried to plan 4's `doctor` (the 3c note).
+- [x] **The container test** in [10](../docs/10-open-questions.md), question 28. Run on
+      2026-11-24, 109 of 109 rows; a real `claude` (row 13) still *to verify*.
 
 ## Parked minors of the final re-review (2026-11-24)
 
 - [ ] docs/05: `checkout` and `worktrees` must be real paths with no link (every session after the
       first worktree is refused otherwise); plan 4's `doctor` checks it.
-- [ ] Two over-long lines in docs/06 to wrap.
+- [x] Two over-long lines in docs/06 to wrap (wrapped with plan 3c's docs).
 - [ ] Area ids that git renames for its admin dir (`x.lock`, `a..b`): plan 4's `init` and `doctor`
       refuse them.
 - [x] The orphaned doc line above `worktree_git_file` in `src/fingerprint.rs` (removed).

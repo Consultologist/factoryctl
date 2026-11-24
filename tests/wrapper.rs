@@ -2,94 +2,21 @@ mod common;
 
 use common::{FIXTURE, TestHomes, fixture_build};
 use factoryctl::service::MAX_CONTROL_LINE;
+#[path = "common/runner.rs"]
+mod runner;
+
+use factoryctl::service::home::{SYSTEM_TOOLS, place_credentials};
 use factoryctl::service::wrapper::{
-    Captured, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SystemRunner, WrapperEnv, check_request,
-    claude_command, doctor, housekeeping, prompt, read_request, wrapper,
+    Captured, ChildEnv, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SYSTEM_PATH, SystemRunner,
+    WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request, wrapper,
 };
-use std::cell::RefCell;
+use runner::*;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-// ---- a scripted runner ----
-
-/// What the fake answers for a command line.
-#[derive(Clone)]
-enum Ans {
-    /// Exits with this code, having printed this output.
-    Code(i32, &'static str),
-    /// Never ends: the runner's timeout ends it.
-    Hang,
-    /// Cannot be started: no such program.
-    Missing,
-}
-
-/// One call: `run` (inherited output) or `capture` (with its timeout).
-#[derive(Debug, Clone, PartialEq)]
-struct Call {
-    cwd: PathBuf,
-    argv: String,
-    timeout: Option<Duration>,
-}
-
-/// Answers each command line (its words joined by one space) with `answer`, and records it.
-struct Fake {
-    answer: Box<dyn Fn(&str) -> Ans>,
-    calls: RefCell<Vec<Call>>,
-}
-
-impl Fake {
-    fn new(answer: impl Fn(&str) -> Ans + 'static) -> Self {
-        Fake {
-            answer: Box::new(answer),
-            calls: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn argvs(&self) -> Vec<String> {
-        self.calls.borrow().iter().map(|c| c.argv.clone()).collect()
-    }
-}
-
-impl Runner for Fake {
-    fn run(&self, cwd: &Path, argv: &[String]) -> io::Result<i32> {
-        let argv = argv.join(" ");
-        self.calls.borrow_mut().push(Call {
-            cwd: cwd.to_path_buf(),
-            argv: argv.clone(),
-            timeout: None,
-        });
-        match (self.answer)(&argv) {
-            Ans::Code(c, _) => Ok(c),
-            Ans::Hang => Err(io::Error::other("a run with no timeout would hang")),
-            Ans::Missing => Err(io::Error::from_raw_os_error(2)),
-        }
-    }
-
-    fn capture(&self, cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Captured> {
-        let argv = argv.join(" ");
-        self.calls.borrow_mut().push(Call {
-            cwd: cwd.to_path_buf(),
-            argv: argv.clone(),
-            timeout: Some(timeout),
-        });
-        Ok(match (self.answer)(&argv) {
-            Ans::Code(code, out) => Captured::Exited {
-                code,
-                output: out.as_bytes().to_vec(),
-            },
-            Ans::Hang => Captured::TimedOut,
-            Ans::Missing => return Err(io::Error::from_raw_os_error(2)),
-        })
-    }
-}
-
-fn s(v: &[&str]) -> Vec<String> {
-    v.iter().map(|x| x.to_string()).collect()
-}
 
 // ---- the request ----
 
@@ -271,7 +198,7 @@ fn prompt_exact() {
 fn claude_argv_exact() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fixture_build(tmp.path());
-    let (cwd, argv) = claude_command(&cfg, "03");
+    let (cwd, argv) = claude_command(&cfg, "03", "claude");
     assert_eq!(cwd, cfg.checkout);
     let mut want = s(&[
         "claude",
@@ -286,7 +213,7 @@ fn claude_argv_exact() {
     ]);
     assert_eq!(argv, want);
     cfg.sessions.claude_args = s(&["--model", "opus"]);
-    let (_, argv) = claude_command(&cfg, "03");
+    let (_, argv) = claude_command(&cfg, "03", "claude");
     want.extend(s(&["--model", "opus"]));
     assert_eq!(argv, want);
 }
@@ -444,7 +371,7 @@ fn housekeeping_only_on_clean_main() {
                 .unwrap_or(Ans::Code(0, ""))
         });
         let mut out = Vec::new();
-        housekeeping(&fake, checkout, base, &mut out);
+        housekeeping(&fake, "git", checkout, base, &mut out);
         let out = String::from_utf8(out).unwrap();
         let argvs = fake.argvs();
         if argvs.first().map(String::as_str) != Some(FETCH) {
@@ -483,7 +410,7 @@ fn housekeeping_fetch_message_bounded() {
         }
     });
     let mut out = Vec::new();
-    housekeeping(&fake, Path::new("/c"), "main", &mut out);
+    housekeeping(&fake, "git", Path::new("/c"), "main", &mut out);
     let out = String::from_utf8(out).unwrap();
     let first = out.split_inclusive('\n').next().unwrap();
     assert!(first.len() <= MAX_CONTROL_LINE, "{} bytes", first.len());
@@ -507,6 +434,8 @@ const GREETING: &str =
 fn all_pass(argv: &str) -> Ans {
     if argv == "claude auth status" {
         Ans::Code(0, LOGGED_IN)
+    } else if argv == "gh api user --jq .login" {
+        Ans::Code(0, "machine-account\n")
     } else if argv.starts_with("ssh ") {
         Ans::Code(1, GREETING)
     } else {
@@ -555,7 +484,19 @@ fn doctor_lines_and_code() {
         ),
         (
             "gh logged out",
-            &[("gh auth status", Ans::Code(1, ""))],
+            &[("gh api user --jq .login", Ans::Code(1, ""))],
+            1,
+            vec![(1, "✗ gh login: ")],
+        ),
+        (
+            "gh exits 0 with no login (gh 2.46.0's auth status, with an invalid token)",
+            &[("gh api user --jq .login", Ans::Code(0, ""))],
+            1,
+            vec![(1, "✗ gh login: ")],
+        ),
+        (
+            "gh exits 0 with a blank login",
+            &[("gh api user --jq .login", Ans::Code(0, " \n"))],
             1,
             vec![(1, "✗ gh login: ")],
         ),
@@ -627,7 +568,7 @@ fn doctor_lines_and_code() {
         ),
         (
             "a hung check is timed out",
-            &[("gh auth status", Ans::Hang)],
+            &[("gh api user --jq .login", Ans::Hang)],
             1,
             vec![(1, "✗ gh login: timed out after 15 s")],
         ),
@@ -641,7 +582,7 @@ fn doctor_lines_and_code() {
                 .unwrap_or_else(|| all_pass(argv))
         });
         let mut out = Vec::new();
-        let got = doctor(&fake, &cfg, &mut out);
+        let got = doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
         let out = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         let mut want: Vec<String> = pass.iter().map(|l| l.to_string()).collect();
@@ -672,7 +613,7 @@ fn doctor_signing_in_a_removed_temp_repository() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
     let fake = Fake::new(all_pass);
-    doctor(&fake, &cfg, &mut Vec::new());
+    doctor(&fake, &cfg, &BARE, &tokens(), &mut Vec::new());
     let calls = fake.calls.borrow();
     let signing: Vec<&Call> = calls
         .iter()
@@ -702,7 +643,7 @@ fn doctor_total_bounded() {
     cfg.doctor_checks = (0..8).map(|_| check.clone()).collect();
     let fake = Fake::new(|_| Ans::Hang);
     let mut out = Vec::new();
-    assert_eq!(doctor(&fake, &cfg, &mut out), 1);
+    assert_eq!(doctor(&fake, &cfg, &BARE, &tokens(), &mut out), 1);
     let out = String::from_utf8(out).unwrap();
     let total: Duration = fake.calls.borrow().iter().filter_map(|c| c.timeout).sum();
     assert!(total <= DOCTOR_BUDGET, "{total:?}");
@@ -740,6 +681,9 @@ fn children_get_no_stdin() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "stdin_helper", "--nocapture", "--test-threads=1"])
         .env("FACTORYCTL_TEST_STDIN_HELPER", tmp.path())
+        // Tokens in the wrapper's own environment never reach a child (housekeeping's git).
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "inherited")
+        .env("GH_TOKEN", "inherited")
         .env("PATH", path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -771,15 +715,42 @@ fn stdin_helper() {
     };
     let dir = PathBuf::from(dir);
     let argv = s(&["claude"]);
-    assert_eq!(SystemRunner.run(&dir, &argv).unwrap(), 0);
+    assert_eq!(
+        SystemRunner.run(&dir, &argv, &ChildEnv::default()).unwrap(),
+        0
+    );
     let got = SystemRunner
-        .capture(&dir, &s(&["claude", "say"]), Duration::from_secs(10))
+        .capture(
+            &dir,
+            &s(&["claude", "say"]),
+            &ChildEnv::default(),
+            Duration::from_secs(10),
+        )
         .unwrap();
     assert_eq!(
         got,
         Captured::Exited {
             code: 0,
             output: b"done\n".to_vec()
+        }
+    );
+    let got = SystemRunner
+        .capture(
+            &dir,
+            &s(&[
+                "/bin/sh",
+                "-c",
+                "echo ${CLAUDE_CODE_OAUTH_TOKEN-unset} ${GH_TOKEN-unset}",
+            ]),
+            &ChildEnv::default(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        Captured::Exited {
+            code: 0,
+            output: b"unset unset\n".to_vec()
         }
     );
     fs::write(dir.join("helper-ran"), b"").unwrap();
@@ -792,6 +763,7 @@ fn real_capture_output_and_timeout() {
         .capture(
             tmp.path(),
             &s(&["/bin/sh", "-c", "pwd; echo err >&2; exit 3"]),
+            &ChildEnv::default(),
             Duration::from_secs(10),
         )
         .unwrap();
@@ -810,6 +782,7 @@ fn real_capture_output_and_timeout() {
         .capture(
             tmp.path(),
             &s(&["/bin/sh", "-c", "sleep 30 & sleep 30"]),
+            &ChildEnv::default(),
             Duration::from_millis(300),
         )
         .unwrap();
@@ -824,6 +797,7 @@ fn real_capture_output_and_timeout() {
         .capture(
             tmp.path(),
             &s(&["/bin/sh", "-c", "sleep 30 & exit 0"]),
+            &ChildEnv::default(),
             Duration::from_millis(300),
         )
         .unwrap();
@@ -834,10 +808,19 @@ fn real_capture_output_and_timeout() {
         start.elapsed()
     );
 
-    assert!(SystemRunner.run(tmp.path(), &[]).is_err());
     assert!(
         SystemRunner
-            .capture(tmp.path(), &[], Duration::from_secs(1))
+            .run(tmp.path(), &[], &ChildEnv::default())
+            .is_err()
+    );
+    assert!(
+        SystemRunner
+            .capture(
+                tmp.path(),
+                &[],
+                &ChildEnv::default(),
+                Duration::from_secs(1)
+            )
             .is_err()
     );
 }
@@ -855,6 +838,7 @@ fn real_capture_drain_grace() {
                 "-c",
                 "sleep 0.8; (sleep 0.3; echo late) & echo early",
             ]),
+            &ChildEnv::default(),
             Duration::from_secs(1),
         )
         .unwrap();
@@ -875,12 +859,19 @@ struct Wrapped {
     argvs: Vec<String>,
 }
 
+/// [`all_pass`] for command lines that name the tools under `tmp`.
+fn pass_in(tmp: &Path) -> impl Fn(&str) -> Ans + 'static {
+    let prefix = tools_prefix(tmp);
+    move |argv| all_pass(&argv.replace(&prefix, ""))
+}
+
 fn wrap(tmp: &Path, build: Option<&str>, uid: u32, input: &[u8], fake: &Fake) -> Wrapped {
     wrap_with(tmp, build, uid, input, false, Duration::from_secs(30), fake)
 }
 
 /// The wrapper with `input` on a pipe, as the socket is; with `keep_open`, the writer stays
-/// open after it (a client that sends no more and does not close).
+/// open after it (a client that sends no more and does not close). The view is [`prepare`]d
+/// unless the test made one already.
 fn wrap_with(
     tmp: &Path,
     build: Option<&str>,
@@ -890,17 +881,63 @@ fn wrap_with(
     deadline: Duration,
     fake: &Fake,
 ) -> Wrapped {
+    let private = |_: &Path| Ok(());
+    wrap_full(tmp, build, uid, input, keep_open, deadline, fake, &private)
+}
+
+/// [`wrap`] for build m39 as the build user, with `private_home` checking the home.
+fn wrap_seamed(
+    tmp: &Path,
+    input: &[u8],
+    fake: &Fake,
+    private_home: &dyn Fn(&Path) -> Result<(), String>,
+) -> Wrapped {
+    let deadline = Duration::from_secs(30);
+    wrap_full(
+        tmp,
+        Some("m39"),
+        1001,
+        input,
+        false,
+        deadline,
+        fake,
+        private_home,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_full(
+    tmp: &Path,
+    build: Option<&str>,
+    uid: u32,
+    input: &[u8],
+    keep_open: bool,
+    deadline: Duration,
+    fake: &Fake,
+    private_home: &dyn Fn(&Path) -> Result<(), String>,
+) -> Wrapped {
+    if !tmp.join("tools").exists() {
+        prepare(tmp);
+    }
     let dir = tmp.join("etc");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
     let homes = TestHomes(tmp.to_path_buf());
     let uid_of = |user: &str| (user == "builder").then_some(1001);
+    let set = toolset(tmp);
+    let tools = set.tools();
+    let templates = tmp.join("templates");
+    let creds = tmp.join("creds");
     let env = WrapperEnv {
         build: build.map(OsStr::new),
         config_dir: &dir,
         uid,
         homes: &homes,
         uid_of: &uid_of,
+        template_root: &templates,
+        credentials: Some(creds.as_os_str()),
+        tools: &tools,
+        private_home,
     };
     let (mut reader, mut writer) = io::pipe().unwrap();
     writer.write_all(input).unwrap();
@@ -943,7 +980,7 @@ fn request_deadline_refused() {
         }
     }
     let tmp = tempfile::tempdir().unwrap();
-    let fake = Fake::new(all_pass);
+    let fake = Fake::new(pass_in(tmp.path()));
     let w = wrap_with(
         tmp.path(),
         Some("m39"),
@@ -1040,7 +1077,10 @@ fn refusals_run_nothing() {
 fn session_runs_housekeeping_then_claude() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
-    let fake = Fake::new(|argv| {
+    let prefix = tools_prefix(tmp.path());
+    let p = prefix.clone();
+    let fake = Fake::new(move |argv| {
+        let argv = argv.replace(&p, "");
         if argv.starts_with("claude ") {
             Ans::Code(7, "")
         } else if argv == "git branch --show-current" {
@@ -1051,14 +1091,14 @@ fn session_runs_housekeeping_then_claude() {
     });
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 7, "{:?}", w.out);
-    let (_, claude) = claude_command(&cfg, "03");
+    let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"));
     assert_eq!(
         w.argvs,
         [
-            "git fetch --prune origin".to_string(),
-            "git branch --show-current".into(),
-            "git status --porcelain".into(),
-            "git merge --ff-only origin/main".into(),
+            format!("{prefix}git fetch --prune origin"),
+            format!("{prefix}git branch --show-current"),
+            format!("{prefix}git status --porcelain"),
+            format!("{prefix}git merge --ff-only origin/main"),
             claude.join(" "),
         ]
     );
@@ -1072,16 +1112,19 @@ fn session_runs_housekeeping_then_claude() {
 #[test]
 fn doctor_request_runs_doctor() {
     let tmp = tempfile::tempdir().unwrap();
-    let fake = Fake::new(all_pass);
+    let fake = Fake::new(pass_in(tmp.path()));
     let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
     assert_eq!(w.code, 0, "{:?}", w.out);
     assert!(w.out.starts_with("✓ claude login\n"), "{:?}", w.out);
-    assert!(!w.argvs.iter().any(|a| a.starts_with("claude -p")));
-    let fake = Fake::new(|argv| {
-        if argv == "gh auth status" {
+    assert!(!w.argvs.iter().any(|a| a.contains("claude -p")));
+    let tmp = tempfile::tempdir().unwrap();
+    let pass = pass_in(tmp.path());
+    let prefix = tools_prefix(tmp.path());
+    let fake = Fake::new(move |argv| {
+        if argv.replace(&prefix, "") == "gh api user --jq .login" {
             Ans::Code(1, "")
         } else {
-            all_pass(argv)
+            pass(argv)
         }
     });
     let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
@@ -1258,4 +1301,574 @@ fn report_exit_command() {
     let out = run(None, None);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, b"factoryctl: exit -1\n");
+}
+/// Git, gpg and claude by what the wrapper ran: the tokens are in `claude`'s environment and
+/// nowhere else, never in an argument; and when a check refuses, nothing gets them.
+#[test]
+fn tokens_in_claude_env_only_after_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let creds = tmp.path().join("creds");
+    fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
+    fs::write(creds.join("ssh-github-x"), SSH_KEY).unwrap();
+    let prefix = tools_prefix(tmp.path());
+    let p = prefix.clone();
+    let fake = Fake::new(move |argv| {
+        if argv == format!("{p}git branch --show-current") {
+            Ans::Code(0, "main\n")
+        } else {
+            Ans::Code(0, "")
+        }
+    });
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let calls = fake.calls.borrow();
+    let firsts: Vec<&str> = calls
+        .iter()
+        .map(|c| c.argv.split(' ').next().unwrap())
+        .collect();
+    let want: Vec<String> = ["gpg", "git", "git", "git", "git", "claude"]
+        .iter()
+        .map(|n| format!("{prefix}{n}"))
+        .collect();
+    assert_eq!(firsts, want);
+    for c in calls.iter() {
+        assert!(!MARKERS.iter().any(|m| c.argv.contains(m)), "{}", c.argv);
+        if c.argv.starts_with(&format!("{prefix}claude ")) {
+            assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
+            assert_eq!(c.var("GH_TOKEN"), Some(GH_TOKEN));
+        } else {
+            assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), None, "{}", c.argv);
+            assert_eq!(c.var("GH_TOKEN"), None, "{}", c.argv);
+        }
+    }
+    drop(calls);
+
+    type Setup = fn(&Path);
+    let rows: Vec<(&str, Setup)> = vec![
+        ("no gh token", |t| {
+            fs::remove_file(t.join("creds/gh-token")).unwrap()
+        }),
+        ("claude writable by its group", |t| {
+            chmod(&t.join("tools/claude"), 0o775)
+        }),
+        ("a template link out of the template", |t| {
+            std::os::unix::fs::symlink("../../etc", t.join("templates/m39/x")).unwrap()
+        }),
+        ("a home not empty", |t| {
+            fs::write(t.join("home/builder/.profile"), "x").unwrap()
+        }),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
+        setup(tmp.path());
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+        let calls = fake.calls.borrow();
+        let tokened = calls
+            .iter()
+            .any(|c| c.var("CLAUDE_CODE_OAUTH_TOKEN").is_some() || c.var("GH_TOKEN").is_some());
+        let claude = calls.iter().any(|c| c.argv.contains("claude"));
+        let git = calls.iter().any(|c| c.argv.contains("/git "));
+        if w.code != 1 || !w.out.starts_with("factoryctl: refused ") || tokened || claude || git {
+            bad.push(format!(
+                "{name}: exit {}, {:?}, ran {:?}",
+                w.code, w.out, w.argvs
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn missing_claude_token_refused() {
+    type Setup = fn(&Path);
+    let rows: Vec<(&str, Setup, &str)> = vec![
+        (
+            "no claude token",
+            |c| fs::remove_file(c.join("claude-token")).unwrap(),
+            "claude-token",
+        ),
+        (
+            "no gh token",
+            |c| fs::remove_file(c.join("gh-token")).unwrap(),
+            "gh-token",
+        ),
+        (
+            "an empty claude token",
+            |c| fs::write(c.join("claude-token"), "\n").unwrap(),
+            "claude-token",
+        ),
+        (
+            "a claude token that is a folder",
+            |c| {
+                fs::remove_file(c.join("claude-token")).unwrap();
+                fs::create_dir(c.join("claude-token")).unwrap();
+            },
+            "claude-token",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup, has) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+        setup(&creds);
+        let set = toolset(tmp.path());
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let got = place_credentials(&creds, &home, &fake, &set.tools());
+        if !got.as_ref().is_err_and(|e| e.contains(has)) {
+            bad.push(format!("{name}: {:?}", got.map(|_| "placed")));
+        }
+        // Through the wrapper: refused, nothing run.
+        for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+            let fake = Fake::new(|_| Ans::Code(0, ""));
+            let tmp2 = tempfile::tempdir().unwrap();
+            prepare(tmp2.path());
+            setup(&tmp2.path().join("creds"));
+            let w = wrap(tmp2.path(), Some("m39"), 1001, req, &fake);
+            if w.code != 1
+                || !w.out.starts_with("factoryctl: refused ")
+                || !w.out.contains(has)
+                || !w.argvs.is_empty()
+            {
+                bad.push(format!(
+                    "{name}, wrapper: exit {}, {:?}, ran {:?}",
+                    w.code, w.out, w.argvs
+                ));
+            }
+        }
+    }
+    // No credentials folder at all.
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    fs::remove_dir_all(tmp.path().join("creds")).unwrap();
+    let fake = Fake::new(|_| Ans::Code(0, ""));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    if w.code != 1 || !w.out.starts_with("factoryctl: refused ") || !w.argvs.is_empty() {
+        bad.push(format!("no folder: exit {}, {:?}", w.code, w.out));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// No output line, refusal or error ever holds a credential's bytes, whatever went wrong.
+#[test]
+fn credentials_never_logged() {
+    /// What the fake answers: every check passes; gpg's import answers this, the rest pass; or
+    /// gpg's import passes and everything else answers this.
+    #[derive(Clone)]
+    enum Script {
+        Pass,
+        Gpg(Ans),
+        AllButGpg(Ans),
+    }
+    type Setup = fn(&Path);
+    let ok: Setup = |_| {};
+    const SESSION: &[u8] = b"session m39 03\n";
+    const DOCTOR: &[u8] = b"doctor m39\n";
+    // (name, request, setup, script, what the output must hold, so the row reached its point)
+    let rows: Vec<(&str, &[u8], Setup, Script, &str)> = vec![
+        ("a session", SESSION, ok, Script::Pass, ""),
+        (
+            "a doctor, all passing",
+            DOCTOR,
+            ok,
+            Script::Pass,
+            "✓ claude login\n",
+        ),
+        (
+            "a doctor, all failing",
+            DOCTOR,
+            ok,
+            Script::AllButGpg(Ans::Code(1, "no")),
+            "✗ claude login: ",
+        ),
+        (
+            "a doctor, every check timing out",
+            DOCTOR,
+            ok,
+            Script::AllButGpg(Ans::Hang),
+            "✗ claude login: timed out after ",
+        ),
+        (
+            "a doctor, no tool can run",
+            DOCTOR,
+            ok,
+            Script::AllButGpg(Ans::Missing),
+            "✗ claude login: cannot run ",
+        ),
+        (
+            "gpg echoes the key and fails",
+            SESSION,
+            ok,
+            Script::Gpg(Ans::Code(2, SIGNING_KEY)),
+            "factoryctl: refused ",
+        ),
+        (
+            "a claude token with a control byte",
+            SESSION,
+            |t| fs::write(t.join("creds/claude-token"), "XYZZYCLAUDE\x01x\n").unwrap(),
+            Script::Pass,
+            "factoryctl: refused ",
+        ),
+        (
+            "a gh token with a space",
+            SESSION,
+            |t| fs::write(t.join("creds/gh-token"), "XYZZYGH two\n").unwrap(),
+            Script::Pass,
+            "factoryctl: refused ",
+        ),
+        (
+            "a claude token not UTF-8",
+            DOCTOR,
+            |t| fs::write(t.join("creds/claude-token"), b"XYZZYCLAUDE\xff\n").unwrap(),
+            Script::Pass,
+            "factoryctl: refused ",
+        ),
+        (
+            "a claude token too long",
+            SESSION,
+            |t| {
+                let long = format!("XYZZYCLAUDE{}", "a".repeat(1 << 20));
+                fs::write(t.join("creds/claude-token"), long).unwrap()
+            },
+            Script::Pass,
+            "factoryctl: refused ",
+        ),
+        (
+            "an ssh key where the template has a file",
+            SESSION,
+            |t| fs::write(t.join("templates/m39/.ssh/github-x"), "x").unwrap(),
+            Script::Pass,
+            "factoryctl: refused ",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, req, setup, script, has) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
+        fs::write(tmp.path().join("creds/ssh-github-x"), SSH_KEY).unwrap();
+        setup(tmp.path());
+        let pass = pass_in(tmp.path());
+        let gpg = format!("{}gpg --batch --import", tools_prefix(tmp.path()));
+        let fake = Fake::new(move |argv| match (&script, argv == gpg) {
+            (Script::Pass, _) => pass(argv),
+            (Script::Gpg(ans), true) | (Script::AllButGpg(ans), false) => ans.clone(),
+            _ => pass(argv),
+        });
+        let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
+        if !w.out.contains(has) {
+            bad.push(format!("{name}: the output lacks {has:?}: {:?}", w.out));
+        }
+        if let Some(m) = MARKERS.iter().find(|m| w.out.contains(*m)) {
+            bad.push(format!("{name}: the output holds {m}: {:?}", w.out));
+        }
+        if w.out.contains("BEGIN") {
+            bad.push(format!("{name}: the output holds a key's header"));
+        }
+        if let Some(a) = w
+            .argvs
+            .iter()
+            .find(|a| MARKERS.iter().any(|m| a.contains(m)))
+        {
+            bad.push(format!("{name}: a command line holds a credential: {a}"));
+        }
+    }
+    // Nor does a debug print of what holds them.
+    let debug = format!(
+        "{:?} {:?}",
+        tokens(),
+        ChildEnv {
+            vars: vec![("CLAUDE_CODE_OAUTH_TOKEN", CLAUDE_TOKEN.into())],
+            stdin: None,
+        }
+    );
+    if MARKERS.iter().any(|m| debug.contains(m)) {
+        bad.push(format!("debug: {debug}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A tool, or its folder, that someone other than root could change is refused before anything
+/// runs.
+#[test]
+fn writable_tool_refused() {
+    type Setup = fn(&Path);
+    let rows: Vec<(&str, Setup, &str)> = vec![
+        (
+            "claude writable by its group",
+            |t| chmod(&t.join("tools/claude"), 0o775),
+            "claude",
+        ),
+        (
+            "git writable by others",
+            |t| chmod(&t.join("tools/git"), 0o757),
+            "git",
+        ),
+        (
+            "ssh missing",
+            |t| fs::remove_file(t.join("tools/ssh")).unwrap(),
+            "ssh",
+        ),
+        (
+            "the tools' folder writable by its group",
+            |t| chmod(&t.join("tools"), 0o775),
+            "tools",
+        ),
+        (
+            "the tools' folder writable by others",
+            |t| chmod(&t.join("tools"), 0o757),
+            "tools",
+        ),
+        (
+            "gh a link to a group-writable file",
+            |t| {
+                let tools = t.join("tools");
+                fs::remove_file(tools.join("gh")).unwrap();
+                fs::write(tools.join("real-gh"), b"\x7fELF\x02\x01\x01\0").unwrap();
+                chmod(&tools.join("real-gh"), 0o775);
+                std::os::unix::fs::symlink("real-gh", tools.join("gh")).unwrap();
+            },
+            "real-gh",
+        ),
+        (
+            "gpg writable by its group, with a signing key",
+            |t| {
+                fs::write(t.join("creds/signing-key"), SIGNING_KEY).unwrap();
+                chmod(&t.join("tools/gpg"), 0o775);
+            },
+            "gpg",
+        ),
+        (
+            "gpg writable by its group, with no signing key (git runs it for -S)",
+            |t| chmod(&t.join("tools/gpg"), 0o775),
+            "gpg",
+        ),
+        (
+            "the doctor's shell writable by its group",
+            |t| chmod(&t.join("tools/sh"), 0o775),
+            "sh",
+        ),
+        (
+            "a folder above the tools writable by its group",
+            |t| chmod(t, 0o775),
+            "tools",
+        ),
+        (
+            "a tool refused and a bad template: the tool first",
+            |t| {
+                std::os::unix::fs::symlink("../../etc", t.join("templates/m39/x")).unwrap();
+                chmod(&t.join("tools/claude"), 0o775);
+            },
+            "claude",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup, has) in rows {
+        for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            prepare(tmp.path());
+            setup(tmp.path());
+            let fake = Fake::new(|_| Ans::Code(0, ""));
+            let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
+            // Checked before the home is filled: nothing of the template is in it.
+            let filled = tmp.path().join("home/builder/.gitconfig").exists();
+            if w.code != 1
+                || !w.out.starts_with("factoryctl: refused ")
+                || !w.out.contains(has)
+                || !w.argvs.is_empty()
+                || filled
+            {
+                bad.push(format!(
+                    "{name}: exit {}, {:?}, ran {:?}",
+                    w.code, w.out, w.argvs
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A home that is not the unit's private tmpfs is refused before the template is copied.
+#[test]
+fn home_not_tmpfs_refused() {
+    for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let refuse = |home: &Path| -> Result<(), String> {
+            Err(format!(
+                "the session's home {} is not the unit's private home",
+                home.display()
+            ))
+        };
+        let w = wrap_seamed(tmp.path(), req, &fake, &refuse);
+        assert_eq!(w.code, 1, "{:?}", w.out);
+        assert!(w.out.starts_with("factoryctl: refused "), "{:?}", w.out);
+        assert!(w.out.contains("not the unit's private home"), "{:?}", w.out);
+        assert!(w.argvs.is_empty(), "{:?}", w.argvs);
+        assert!(!tmp.path().join("home/builder/.gitconfig").exists());
+    }
+}
+
+#[test]
+fn claude_run_by_absolute_path() {
+    assert_eq!(SYSTEM_TOOLS.owner, 0);
+    assert_eq!(SYSTEM_TOOLS.stop, "/");
+    assert_eq!(SYSTEM_TOOLS.sh, "/usr/bin/sh");
+    assert_eq!(SYSTEM_TOOLS.claude, "/usr/local/bin/claude");
+    assert_eq!(SYSTEM_TOOLS.git, "/usr/bin/git");
+    assert_eq!(SYSTEM_TOOLS.ssh, "/usr/bin/ssh");
+    assert_eq!(SYSTEM_TOOLS.gh, "/usr/bin/gh");
+    assert_eq!(SYSTEM_TOOLS.gpg, "/usr/bin/gpg");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude);
+    assert_eq!(argv[0], "/usr/local/bin/claude");
+    assert_eq!(argv[1], "-p");
+
+    let fake = Fake::new(|_| Ans::Code(0, ""));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let prefix = tools_prefix(tmp.path());
+    assert!(
+        w.argvs.iter().all(|a| a.starts_with(&prefix)),
+        "{:?}",
+        w.argvs
+    );
+    assert!(
+        w.argvs
+            .last()
+            .unwrap()
+            .starts_with(&format!("{prefix}claude -p ")),
+        "{:?}",
+        w.argvs
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(pass_in(tmp.path()));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let prefix = tools_prefix(tmp.path());
+    assert!(
+        w.argvs.iter().all(|a| a.starts_with(&prefix)),
+        "{:?}",
+        w.argvs
+    );
+}
+
+#[test]
+fn path_is_system_only() {
+    assert_eq!(SYSTEM_PATH, "/usr/local/bin:/usr/bin");
+    for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
+        let fake = Fake::new(pass_in(tmp.path()));
+        let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
+        assert_eq!(w.code, 0, "{:?}", w.out);
+        let calls = fake.calls.borrow();
+        assert!(calls.len() > 3);
+        for c in calls.iter() {
+            assert_eq!(c.var("PATH"), Some(SYSTEM_PATH), "{}", c.argv);
+        }
+    }
+}
+
+#[test]
+fn doctor_gets_the_same_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let creds = tmp.path().join("creds");
+    fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
+    fs::write(creds.join("ssh-github-x"), SSH_KEY).unwrap();
+    let fake = Fake::new(pass_in(tmp.path()));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let home = tmp.path().join("home/builder");
+    assert_eq!(
+        fs::read_to_string(home.join(".gitconfig")).unwrap(),
+        "[user]\n\tname = builder\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".ssh/github-x")).unwrap(),
+        SSH_KEY
+    );
+    assert_eq!(mode(&home.join(".ssh/github-x")), 0o600);
+    let prefix = tools_prefix(tmp.path());
+    let calls = fake.calls.borrow();
+    assert_eq!(calls[0].argv, format!("{prefix}gpg --batch --import"));
+    let find = |line: &str| {
+        calls
+            .iter()
+            .find(|c| c.argv == format!("{prefix}{line}"))
+            .unwrap_or_else(|| panic!("{line} not run: {:?}", w.argvs))
+    };
+    let claude = find("claude auth status");
+    assert_eq!(claude.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
+    assert_eq!(claude.var("GH_TOKEN"), None);
+    let gh = find("gh api user --jq .login");
+    assert_eq!(gh.var("GH_TOKEN"), Some(GH_TOKEN));
+    assert_eq!(gh.var("CLAUDE_CODE_OAUTH_TOKEN"), None);
+    for c in calls.iter() {
+        let tokened = c.var("GH_TOKEN").is_some() || c.var("CLAUDE_CODE_OAUTH_TOKEN").is_some();
+        let allowed = std::ptr::eq(c, claude) || std::ptr::eq(c, gh);
+        assert!(!tokened || allowed, "{} has a token", c.argv);
+    }
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.argv.starts_with(&format!("{prefix}ssh -T ")))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.argv.starts_with(&format!("{prefix}git -c ")))
+    );
+}
+
+/// The real runner applies a child's variables and its stdin file.
+#[test]
+fn real_runner_env_and_stdin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("in");
+    fs::write(&input, "from the file\n").unwrap();
+    let env = ChildEnv {
+        vars: vec![("FACTORYCTL_TEST_VAR", "set".into())],
+        stdin: Some(input),
+    };
+    let got = SystemRunner
+        .capture(
+            tmp.path(),
+            &s(&["/bin/sh", "-c", "echo $FACTORYCTL_TEST_VAR; cat"]),
+            &env,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        Captured::Exited {
+            code: 0,
+            output: b"set\nfrom the file\n".to_vec()
+        }
+    );
+    // A stdin file that is a link is not opened.
+    std::os::unix::fs::symlink("in", tmp.path().join("link")).unwrap();
+    let env = ChildEnv {
+        vars: vec![],
+        stdin: Some(tmp.path().join("link")),
+    };
+    assert!(
+        SystemRunner
+            .capture(
+                tmp.path(),
+                &s(&["/bin/true"]),
+                &env,
+                Duration::from_secs(10)
+            )
+            .is_err()
+    );
 }

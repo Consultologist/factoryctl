@@ -1,0 +1,228 @@
+//! The wrapper's scripted runner and the session's view under a temporary folder, shared by
+//! `tests/wrapper.rs` and `tests/home.rs` (included with `#[path]`).
+#![allow(dead_code)]
+
+use factoryctl::service::home::{SessionEnv, Tools};
+use factoryctl::service::wrapper::{Captured, ChildEnv, Runner};
+use std::cell::RefCell;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+// ---- a scripted runner ----
+
+/// What the fake answers for a command line.
+#[derive(Clone)]
+pub enum Ans {
+    /// Exits with this code, having printed this output.
+    Code(i32, &'static str),
+    /// Never ends: the runner's timeout ends it.
+    Hang,
+    /// Cannot be started: no such program.
+    Missing,
+}
+
+/// One call: `run` (inherited output) or `capture` (with its timeout), with the variables it
+/// was given on top of the wrapper's environment and the file it got as stdin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub cwd: PathBuf,
+    pub argv: String,
+    pub timeout: Option<Duration>,
+    pub env: Vec<(String, String)>,
+    pub stdin: Option<PathBuf>,
+}
+
+impl Call {
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+pub fn vars_of(env: &ChildEnv) -> Vec<(String, String)> {
+    env.vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// Answers each command line (its words joined by one space) with `answer`, and records it.
+pub struct Fake {
+    answer: Box<dyn Fn(&str) -> Ans>,
+    pub calls: RefCell<Vec<Call>>,
+}
+
+impl Fake {
+    pub fn new(answer: impl Fn(&str) -> Ans + 'static) -> Self {
+        Fake {
+            answer: Box::new(answer),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub fn argvs(&self) -> Vec<String> {
+        self.calls.borrow().iter().map(|c| c.argv.clone()).collect()
+    }
+}
+
+impl Runner for Fake {
+    fn run(&self, cwd: &Path, argv: &[String], env: &ChildEnv) -> io::Result<i32> {
+        let argv = argv.join(" ");
+        self.calls.borrow_mut().push(Call {
+            cwd: cwd.to_path_buf(),
+            argv: argv.clone(),
+            timeout: None,
+            env: vars_of(env),
+            stdin: env.stdin.clone(),
+        });
+        match (self.answer)(&argv) {
+            Ans::Code(c, _) => Ok(c),
+            Ans::Hang => Err(io::Error::other("a run with no timeout would hang")),
+            Ans::Missing => Err(io::Error::from_raw_os_error(2)),
+        }
+    }
+
+    fn capture(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<Captured> {
+        let argv = argv.join(" ");
+        self.calls.borrow_mut().push(Call {
+            cwd: cwd.to_path_buf(),
+            argv: argv.clone(),
+            timeout: Some(timeout),
+            env: vars_of(env),
+            stdin: env.stdin.clone(),
+        });
+        Ok(match (self.answer)(&argv) {
+            Ans::Code(code, out) => Captured::Exited {
+                code,
+                output: out.as_bytes().to_vec(),
+            },
+            Ans::Hang => Captured::TimedOut,
+            Ans::Missing => return Err(io::Error::from_raw_os_error(2)),
+        })
+    }
+}
+
+pub fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+/// The tools by bare name: for calling `doctor` and `housekeeping` directly, where the scripts
+/// match command lines as 3b wrote them.
+pub const BARE: Tools<'static> = Tools {
+    owner: 0,
+    stop: "/",
+    claude: "claude",
+    git: "git",
+    ssh: "ssh",
+    gh: "gh",
+    gpg: "gpg",
+    sh: "/bin/sh",
+};
+
+// Dummy credentials, each with a marker no output may ever hold.
+pub const CLAUDE_TOKEN: &str = "test-claude-token-XYZZYCLAUDE-7f3a9c";
+pub const GH_TOKEN: &str = "test-gh-token-XYZZYGH-51b2e8";
+pub const SIGNING_KEY: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nXYZZYSIGNINGKEY-c41d\n-----END PGP PRIVATE KEY BLOCK-----\n";
+pub const SSH_KEY: &str =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nXYZZYSSHKEY-9e07\n-----END OPENSSH PRIVATE KEY-----\n";
+pub const MARKERS: [&str; 4] = ["XYZZYCLAUDE", "XYZZYGH", "XYZZYSIGNINGKEY", "XYZZYSSHKEY"];
+
+pub fn tokens() -> SessionEnv {
+    SessionEnv {
+        claude_token: CLAUDE_TOKEN.into(),
+        gh_token: GH_TOKEN.into(),
+    }
+}
+
+pub fn mode(p: &Path) -> u32 {
+    fs::symlink_metadata(p).unwrap().mode() & 0o7777
+}
+
+pub fn chmod(p: &Path, m: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+}
+
+pub fn my_uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+/// The session's view under `tmp`, as the unit makes it and the root step leaves it: an empty
+/// home holding only the bind's mount point (`~/Projects`), the template
+/// (`templates/m39`), the credentials folder (`creds`, the two tokens) and the tools
+/// (`tools/`, owned by us: the tests' stand-in for root, see [`toolset`]).
+pub fn prepare(tmp: &Path) {
+    // The tools' checks start here: not writable by group or others, whatever the umask.
+    chmod(tmp, 0o755);
+    let home = tmp.join("home/builder");
+    fs::create_dir_all(home.join("Projects")).unwrap();
+    let t = tmp.join("templates/m39");
+    fs::create_dir_all(t.join(".ssh")).unwrap();
+    chmod(&t.join(".ssh"), 0o755);
+    fs::write(t.join(".gitconfig"), "[user]\n\tname = builder\n").unwrap();
+    fs::write(t.join(".ssh/config"), "Host github-x\n").unwrap();
+    let c = tmp.join("creds");
+    fs::create_dir_all(&c).unwrap();
+    fs::write(c.join("claude-token"), format!("{CLAUDE_TOKEN}\n")).unwrap();
+    fs::write(c.join("gh-token"), format!("{GH_TOKEN}\n")).unwrap();
+    let tools = tmp.join("tools");
+    fs::create_dir(&tools).unwrap();
+    chmod(&tools, 0o755);
+    for n in TOOL_NAMES {
+        // Never run (the runner is a fake); a compiled tool's start, never `#!`.
+        fs::write(tools.join(n), b"\x7fELF\x02\x01\x01\0").unwrap();
+        chmod(&tools.join(n), 0o755);
+    }
+}
+
+/// The tools' names under `tmp/tools`, in [`ToolSet::paths`]' order.
+pub const TOOL_NAMES: [&str; 6] = ["claude", "git", "ssh", "gh", "gpg", "sh"];
+
+/// The tools under `tmp/tools`, owned by the user running the tests, checked from `tmp` down
+/// (the root step's tests stop the same way).
+pub struct ToolSet {
+    pub owner: u32,
+    pub stop: String,
+    pub paths: [String; 6],
+}
+
+impl ToolSet {
+    pub fn tools(&self) -> Tools<'_> {
+        Tools {
+            owner: self.owner,
+            stop: &self.stop,
+            claude: &self.paths[0],
+            git: &self.paths[1],
+            ssh: &self.paths[2],
+            gh: &self.paths[3],
+            gpg: &self.paths[4],
+            sh: &self.paths[5],
+        }
+    }
+}
+
+pub fn toolset(tmp: &Path) -> ToolSet {
+    let p = |n: &str| tmp.join("tools").join(n).display().to_string();
+    ToolSet {
+        owner: my_uid(),
+        stop: tmp.display().to_string(),
+        paths: TOOL_NAMES.map(p),
+    }
+}
+
+/// The tools' folder with its slash: removed from a command line, it leaves the line as 3b's
+/// scripts match it.
+pub fn tools_prefix(tmp: &Path) -> String {
+    format!("{}/", tmp.join("tools").display())
+}

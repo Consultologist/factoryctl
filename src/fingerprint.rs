@@ -1,6 +1,8 @@
-//! The fingerprint of the build user's configuration: the files through which Claude Code and git
-//! change what a session does, hashed so that the session service's root step can refuse a session
-//! whose configuration changed since the owner accepted it (docs/06-safety.md, layer 6).
+//! The fingerprint of a build's configuration: the whole template every session's home is filled
+//! from, and what git reads in the checkout, its worktrees and every git repository of the
+//! persistent folders, hashed so that the session service's root step can refuse a session whose
+//! configuration changed since the owner accepted it (docs/06-safety.md, layer 6). The build
+//! user's real home is never read.
 //!
 //! It runs as root on files the build user, and so any session, controls. So it never follows a
 //! link (a link must point, by its text alone, within its item, and is recorded by its target
@@ -31,36 +33,30 @@ pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The largest `.git` file (a worktree's `gitdir:` line) read.
 pub const MAX_GITDIR_FILE: u64 = 4096;
 
-/// The items of the build user's home fingerprinted, as path components below the home. A folder
-/// item records the folder and everything below it.
-const HOME_ITEMS: &[&[&str]] = &[
-    &[".claude.json"],
-    &[".claude", "CLAUDE.md"],
-    &[".claude", "settings.json"],
-    &[".claude", "settings.local.json"],
-    &[".claude", "rules"],
-    &[".claude", "agents"],
-    &[".claude", "commands"],
-    &[".claude", "skills"],
-    &[".claude", "output-styles"],
-    &[".claude", "workflows"],
-    &[".claude", "plugins"],
-    &[".gitconfig"],
-    &[".config", "git"],
-];
-
 /// Where the configuration is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sources {
-    /// The build user's home.
-    pub home: PathBuf,
+    /// The build's template (`/etc/factoryctl/templates/<build>`), walked whole: the session's
+    /// home is filled from it.
+    pub template: PathBuf,
+    /// Who must own every entry of the template, its folder included: root (0), or the test's
+    /// user in tests. No entry of it may be writable by group or others.
+    pub template_owner: u32,
     /// The checkout first, then every worktree folder found under the worktrees folder (each
     /// holding a `.git`).
     pub checkouts: Vec<PathBuf>,
+    /// The build user's home. Never read: a repository's key is its path below it
+    /// (`repo:Projects/x/.git/…`).
+    pub home: PathBuf,
+    /// The git repositories found in the persistent folders (`binds`,
+    /// [`crate::service::repos::find_repositories`]): each repository's `.git` is read as the
+    /// main checkout's is, as its own item.
+    pub repositories: Vec<PathBuf>,
 }
 
 /// Every entry fingerprinted, by key: a path relative to its source, prefixed by where it came
-/// from (`home/`, `checkout/`, `worktree:<name>/`).
+/// from (`template` itself and `template/<path>`, `checkout/`, `worktree:<name>/`,
+/// `repo:<path below the home>/`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint(pub BTreeMap<String, Entry>);
 
@@ -141,23 +137,245 @@ impl TryFrom<RawEntry> for Entry {
 
 /// The fingerprint of everything in `s`, or every problem met, each naming the key and why.
 pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
-    let mut w = Walker::default();
-    w.home(&s.home);
+    let mut w = Walker {
+        template_owner: Some(s.template_owner),
+        ..Walker::default()
+    };
+    w.tree(&s.template);
     w.checkouts(&s.checkouts);
-    if w.errors.is_empty() {
-        Ok(Fingerprint(w.entries))
-    } else {
-        Err(w.errors)
-    }
+    w.repositories(&s.home, &s.repositories);
+    w.finish()
 }
 
-/// A key as shown to people: `home/<path>` is `~/<path>`; any other key as it is. Every error
-/// that names a key names it this way, as the root step's change list does.
+/// The fingerprint of everything in `s` but the template, which does not exist yet: recorded
+/// as absent (`template`), for the root step installing the first template.
+pub fn collect_template_absent(s: &Sources) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    w.record(TEMPLATE.to_string(), Entry::Absent);
+    w.checkouts(&s.checkouts);
+    w.repositories(&s.home, &s.repositories);
+    w.finish()
+}
+
+/// The fingerprint of the folder `root` walked as the template is (same keys, `template/…`, and
+/// same checks): for a staged copy of the template.
+pub fn collect_tree(root: &Path) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    w.tree(root);
+    w.finish()
+}
+
+/// [`collect_tree`] of the folder already open as `dir` (shown as `path`): walked from that
+/// descriptor, so that what its path leads to now does not matter.
+pub(crate) fn collect_tree_in(dir: &OwnedFd, path: &Path) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    match dir
+        .try_clone()
+        .map_err(|e| e.to_string())
+        .and_then(|fd| fstat(&fd).map(|st| (fd, st)).map_err(|e| e.to_string()))
+    {
+        Ok((fd, st)) => w.tree_in(
+            Folder {
+                fd,
+                path: path.to_path_buf(),
+            },
+            &st,
+        ),
+        Err(e) => w.fail(format!("the template: cannot open {}: {e}", path.display())),
+    }
+    w.finish()
+}
+
+/// The key of the template's own folder; its entries are `template/<path>`.
+const TEMPLATE: &str = "template";
+
+/// A key as shown to people: the template is the session's home, so `template/<path>` is
+/// `~/<path>` and `template` is `~`; any other key as it is. Every error that names a key names
+/// it this way, as the root step's change list does.
 pub fn shown(key: &str) -> String {
-    match key.strip_prefix("home/") {
+    if key == TEMPLATE {
+        return "~".to_string();
+    }
+    match key.strip_prefix("template/") {
         Some(rest) => format!("~/{rest}"),
         None => key.to_string(),
     }
+}
+
+/// The hex SHA-256 of `fp`'s canonical form (keys sorted, no spacing) with every owner and group
+/// left out: what a staged copy holds, whoever owns it, so it can be compared with the template
+/// it is installed as. Modes, contents, link targets and the keys themselves all count.
+pub fn content_hash(fp: &Fingerprint) -> String {
+    use serde_json::{Map, Value, json};
+    let mut map = Map::new();
+    for (key, entry) in &fp.0 {
+        let value = match entry {
+            Entry::File { mode, sha256, .. } => {
+                json!({"kind": "file", "mode": mode, "sha256": sha256})
+            }
+            Entry::Link { target } => json!({"kind": "link", "target": target}),
+            Entry::Dir { mode, .. } => json!({"kind": "dir", "mode": mode}),
+            Entry::Absent => json!({"kind": "absent"}),
+        };
+        map.insert(key.clone(), value);
+    }
+    let mut out = Vec::new();
+    write_canonical(&Value::Object(map), &mut out);
+    sha256_hex(&out)
+}
+
+/// The mode a folder is installed with in the template.
+pub const TEMPLATE_DIR_MODE: u32 = 0o755;
+
+/// The mode a file of mode `mode` is installed with in the template: `0755` with any execute
+/// bit, else `0644`.
+pub fn template_file_mode(mode: u32) -> u32 {
+    if mode & 0o111 != 0 { 0o755 } else { 0o644 }
+}
+
+/// `fp` with every mode as the install makes it (folders, the top one included,
+/// [`TEMPLATE_DIR_MODE`]; files [`template_file_mode`]): what a staged copy is hashed as, by
+/// `accept config` and the root step alike, so that the modes the driver user's umask left in it
+/// do not count, and the template it is installed as hashes the same.
+pub fn normalised(fp: &Fingerprint) -> Fingerprint {
+    let entries = fp.0.iter().map(|(key, entry)| {
+        let entry = match entry {
+            Entry::File {
+                mode,
+                uid,
+                gid,
+                sha256,
+            } => Entry::File {
+                mode: template_file_mode(*mode),
+                uid: *uid,
+                gid: *gid,
+                sha256: sha256.clone(),
+            },
+            Entry::Dir { uid, gid, .. } => Entry::Dir {
+                mode: TEMPLATE_DIR_MODE,
+                uid: *uid,
+                gid: *gid,
+            },
+            other => other.clone(),
+        };
+        (key.clone(), entry)
+    });
+    Fingerprint(entries.collect())
+}
+
+/// What makes a file look like a secret, so that the template, readable by all and copied into
+/// every session, is refused while it holds one. Kept narrow, and listed in the docs: a match
+/// is a refusal naming the file, never showing it.
+const SECRET_PATTERNS: &[SecretPattern] = &[
+    // A PEM private key of any kind: RSA, EC, OpenSSH, PKCS#8, encrypted.
+    SecretPattern::OnOneLine("-----BEGIN", "PRIVATE KEY-----"),
+    // An armoured gpg secret key.
+    SecretPattern::Contains("-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+    // gh's hosts file holding a token.
+    SecretPattern::NamedContaining("hosts.yml", "oauth_token:"),
+    // Claude Code's stored login.
+    SecretPattern::Named(".credentials.json"),
+    // git's credential store, in its two places (`~/.git-credentials`, `~/.config/git/credentials`).
+    SecretPattern::Named(".git-credentials"),
+    SecretPattern::At(".config/git/credentials"),
+    // The tokens the build itself hands out (its credentials): a Claude Code or Anthropic API
+    // token, and GitHub's personal, OAuth, app server, app user and fine-grained tokens.
+    SecretPattern::Token("sk-ant-"),
+    SecretPattern::Token("ghp_"),
+    SecretPattern::Token("gho_"),
+    SecretPattern::Token("ghs_"),
+    SecretPattern::Token("ghu_"),
+    SecretPattern::Token("github_pat_"),
+];
+
+/// The fewest token characters ([`token_byte`]) after a [`SecretPattern::Token`] prefix for the
+/// text to count as a token: every real one has many more (GitHub's 36 or more, Anthropic's
+/// over 90), so that prose naming a prefix is left alone.
+const MIN_TOKEN_BODY: usize = 20;
+
+/// A byte a token is made of: `[A-Za-z0-9_-]`.
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Whether `bytes` holds `prefix` at the start of a word (the file's start, or after a byte
+/// that is not a [`token_byte`]), followed by at least [`MIN_TOKEN_BODY`] token bytes.
+fn holds_token(bytes: &[u8], prefix: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = find(&bytes[from..], prefix).map(|a| a + from) {
+        let starts_word = at == 0 || !token_byte(bytes[at - 1]);
+        let body = bytes[at + prefix.len()..]
+            .iter()
+            .take_while(|b| token_byte(**b))
+            .count();
+        if starts_word && body >= MIN_TOKEN_BODY {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+/// One of [`SECRET_PATTERNS`].
+enum SecretPattern {
+    /// A line holding the first text, then (later on the same line) the second.
+    OnOneLine(&'static str, &'static str),
+    /// The text anywhere in the file.
+    Contains(&'static str),
+    /// A file of this name holding the text.
+    NamedContaining(&'static str, &'static str),
+    /// A file of this name, whatever it holds.
+    Named(&'static str),
+    /// The file at this path below the template, whatever it holds.
+    At(&'static str),
+    /// A token: this prefix, at a word's start, then a token's characters ([`holds_token`]).
+    Token(&'static str),
+}
+
+/// Whether the file at `path` (below the template, as `.config/gh/hosts.yml`; a bare file name
+/// serves the patterns by name) holding `bytes` looks like a secret, by [`SECRET_PATTERNS`].
+pub fn secret_looking(path: &str, bytes: &[u8]) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    SECRET_PATTERNS.iter().any(|p| match p {
+        SecretPattern::OnOneLine(first, then) => bytes.split(|b| *b == b'\n').any(|line| {
+            find(line, first.as_bytes())
+                .is_some_and(|at| find(&line[at + first.len()..], then.as_bytes()).is_some())
+        }),
+        SecretPattern::Contains(text) => find(bytes, text.as_bytes()).is_some(),
+        SecretPattern::NamedContaining(file, text) => {
+            name == *file && find(bytes, text.as_bytes()).is_some()
+        }
+        SecretPattern::Named(file) => name == *file,
+        SecretPattern::At(at) => path == *at,
+        SecretPattern::Token(prefix) => holds_token(bytes, prefix.as_bytes()),
+    })
+}
+
+/// Whether the entry at `path` (below the template) is named as a secret by
+/// [`SECRET_PATTERNS`], whatever it holds: a link of that name is refused, since a tool reads it
+/// by its name.
+fn secret_named(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    SECRET_PATTERNS.iter().any(|p| match p {
+        SecretPattern::NamedContaining(file, _) | SecretPattern::Named(file) => name == *file,
+        SecretPattern::At(at) => path == *at,
+        SecretPattern::OnOneLine(..) | SecretPattern::Contains(_) | SecretPattern::Token(_) => {
+            false
+        }
+    })
+}
+
+/// The path of a key below the template (`template/a/b` is `a/b`), or `None` for any other key.
+fn below_template(key: &str) -> Option<&str> {
+    key.strip_prefix("template/")
+}
+
+/// Where `needle` first starts in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The keys that differ from `baseline` in `now`, sorted: `"<key> (added)"`, `"(removed)"` or
@@ -182,7 +400,7 @@ pub fn compare(baseline: &Fingerprint, now: &Fingerprint) -> Vec<String> {
 
 /// An entry's permission bits, owner and group.
 #[derive(Clone, Copy)]
-struct Meta {
+pub(crate) struct Meta {
     mode: u32,
     uid: u32,
     gid: u32,
@@ -199,7 +417,7 @@ impl Meta {
 }
 
 /// What a file system entry is, read with `lstat`.
-enum Kind {
+pub(crate) enum Kind {
     Missing,
     Link,
     File,
@@ -233,6 +451,9 @@ struct Walker {
     /// joined with `.git`): the only common dir a worktree may name, and the start of the only
     /// `gitdir:` line a worktree's `.git` file may hold.
     main_git: Option<PathBuf>,
+    /// Who must own every entry of the template, none writable by group or others; `None` for a
+    /// staged copy, which is the driver user's.
+    template_owner: Option<u32>,
 }
 
 impl Walker {
@@ -255,16 +476,76 @@ impl Walker {
         self.entries.insert(key, entry);
     }
 
-    fn home(&mut self, home: &Path) {
-        let root = match open_source(home) {
-            Ok(fd) => Folder {
-                fd,
-                path: home.to_path_buf(),
-            },
-            Err(e) => return self.fail(format!("home: cannot open {}: {e}", home.display())),
+    /// An entry of the template, when the template's owner is checked: owned by that owner, and
+    /// not writable by group or others. Anything outside the template is left alone.
+    fn check_owned(&mut self, key: &str, uid: u32, mode: u32) {
+        let Some(owner) = self.template_owner else {
+            return;
         };
-        for item in HOME_ITEMS {
-            self.item(&root, "home", item);
+        if key != TEMPLATE && below_template(key).is_none() {
+            return;
+        }
+        if uid != owner {
+            self.fail(format!("{}: owned by user id {uid}, not root", shown(key)));
+        }
+        if mode & 0o022 != 0 {
+            self.fail(format!("{}: writable by group or others", shown(key)));
+        }
+    }
+
+    fn finish(self) -> Result<Fingerprint, Vec<String>> {
+        if self.errors.is_empty() {
+            Ok(Fingerprint(self.entries))
+        } else {
+            Err(self.errors)
+        }
+    }
+
+    /// The whole folder `path` as the template: the folder itself as `template`, everything in
+    /// it as `template/<path>`, one item for the link rule.
+    fn tree(&mut self, path: &Path) {
+        let (root, st) = match open_source(path).and_then(|fd| fstat(&fd).map(|st| (fd, st))) {
+            Ok((fd, st)) => (
+                Folder {
+                    fd,
+                    path: path.to_path_buf(),
+                },
+                st,
+            ),
+            Err(e) => {
+                return self.fail(format!("the template: cannot open {}: {e}", path.display()));
+            }
+        };
+        self.tree_in(root, &st);
+    }
+
+    /// [`Walker::tree`] of the folder `root`, already open, its `lstat` being `st`.
+    fn tree_in(&mut self, root: Folder, st: &FileStat) {
+        let meta = Meta::of(st);
+        self.check_owned(TEMPLATE, meta.uid, meta.mode);
+        self.record(
+            TEMPLATE.to_string(),
+            Entry::Dir {
+                mode: meta.mode,
+                uid: meta.uid,
+                gid: meta.gid,
+            },
+        );
+        let names = match list(&root.fd) {
+            Ok(names) => names,
+            Err(e) => return self.fail(format!("{}: {e}", shown(TEMPLATE))),
+        };
+        for child in names {
+            let Some(text) = child.to_str() else {
+                self.fail(format!(
+                    "{}/{}: a name that is not UTF-8",
+                    shown(TEMPLATE),
+                    child.to_string_lossy()
+                ));
+                continue;
+            };
+            let key = format!("{TEMPLATE}/{text}");
+            self.node(&root, &child, key, TEMPLATE, 1);
         }
     }
 
@@ -299,11 +580,61 @@ impl Walker {
         }
     }
 
+    /// Each repository's `.git`, as the main checkout's is (config, hooks, `config.worktree`, no
+    /// `commondir`, its own `.git/worktrees/<n>/` naming it as their common dir), keyed
+    /// `repo:<path below home>`.
+    fn repositories(&mut self, home: &Path, repos: &[PathBuf]) {
+        let mut seen = BTreeSet::new();
+        for repo in repos {
+            let below = match repo.strip_prefix(home) {
+                Ok(below) if is_clean_absolute(repo) && below.as_os_str() != "" => below,
+                _ => {
+                    self.fail(format!(
+                        "repository {}: not inside the build user's home {} as a clean absolute \
+                         path",
+                        repo.display(),
+                        home.display()
+                    ));
+                    continue;
+                }
+            };
+            let Some(below) = below.to_str() else {
+                self.fail(format!("repository {}: not UTF-8", repo.display()));
+                continue;
+            };
+            let prefix = format!("repo:{below}");
+            if !seen.insert(prefix.clone()) {
+                self.fail(format!("{prefix}: named twice"));
+                continue;
+            }
+            // Opened from `/` one component at a time: a folder on the way swapped for a link is
+            // refused, not followed.
+            let root = match open_canonical_dir(repo) {
+                Ok(fd) => Folder {
+                    fd,
+                    path: repo.clone(),
+                },
+                Err(e) => {
+                    self.fail(format!(
+                        "{prefix}: cannot open {} without following a link: {e}",
+                        repo.display()
+                    ));
+                    continue;
+                }
+            };
+            // Its own worktrees' `commondir` must name this repository's `.git`: the main
+            // `.git` for the time of this repository, then the checkout's again.
+            let checkout_git = self.main_git.replace(repo.join(".git"));
+            self.checkout_in(&root, &prefix, None);
+            self.main_git = checkout_git;
+        }
+    }
+
     /// A checkout's `.git/config` and `.git/hooks/` (through a `.git` file's `gitdir:` line when
-    /// it is one), and for the main checkout (`worktree` `None`; otherwise the worktree folder's
-    /// name) every `.git/worktrees/<n>/config`.
+    /// it is one), and for a `.git` folder (the main checkout's, `worktree` `None`; or a worktree
+    /// folder's, named `worktree`, which is then a full repository) every
+    /// `.git/worktrees/<n>/config`.
     fn checkout(&mut self, folder: &Path, prefix: &str, worktree: Option<&str>) {
-        let main = worktree.is_none();
         let root = match open_source(folder) {
             Ok(fd) => Folder {
                 fd,
@@ -317,6 +648,12 @@ impl Walker {
                 ));
             }
         };
+        self.checkout_in(&root, prefix, worktree);
+    }
+
+    /// [`Walker::checkout`] in the folder `root`, already open.
+    fn checkout_in(&mut self, root: &Folder, prefix: &str, worktree: Option<&str>) {
+        let main = worktree.is_none();
         let git_key = format!("{prefix}/.git");
         match kind(&root.fd, ".git") {
             Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&git_key))),
@@ -333,9 +670,23 @@ impl Walker {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&git_key))),
                 };
-                self.git_dir(&git, &git_key, main);
-                if main {
-                    self.main_worktrees(&git, &git_key);
+                // A worktree folder holding a `.git` folder is a full repository, not a worktree:
+                // read with the main checkout's rules, its own `worktrees/<n>` naming it as their
+                // common dir for the time of it.
+                let own = if main {
+                    None
+                } else if is_clean_absolute(&root.path) {
+                    Some(self.main_git.replace(root.path.join(".git")))
+                } else {
+                    return self.fail(format!(
+                        "{}: not a clean absolute path (no `.`, `..`, `//` or trailing `/`)",
+                        shown(prefix)
+                    ));
+                };
+                self.git_dir(&git, &git_key, true);
+                self.main_worktrees(&git, &git_key);
+                if let Some(checkout_git) = own {
+                    self.main_git = checkout_git;
                 }
             }
             Ok(Kind::File) => {
@@ -345,7 +696,7 @@ impl Walker {
                         shown(&git_key)
                     ));
                 };
-                let git = match self.gitdir(&root, &git_key, name) {
+                let git = match self.gitdir(root, &git_key, name) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{}: {e}", shown(&git_key))),
                 };
@@ -393,7 +744,7 @@ impl Walker {
         for name in GIT_DIR_ITEMS {
             self.item(git, git_key, &[name]);
         }
-        self.check_commondir(git, git_key, main);
+        self.check_commondir(git, git_key, main, false);
     }
 
     /// A folder of the main checkout's `.git/worktrees/`: what git reads from it, but its `hooks/`
@@ -406,18 +757,27 @@ impl Walker {
         // Anything but a folder was recorded, or refused, by `item`.
         if let Ok(Kind::Dir(_)) = kind(&worktrees.fd, name) {
             match worktrees.open(OsStr::new(name)) {
-                Ok(dir) => self.check_commondir(&dir, &dir_key, false),
+                Ok(dir) => self.check_commondir(&dir, &dir_key, false, true),
                 Err(e) => self.fail(format!("{}: cannot open: {e}", shown(&dir_key))),
             }
         }
     }
 
-    /// A git dir's `commondir`, if there is one: one line, naming (relative to the git dir, with
-    /// no link on the way) the main checkout's `.git`, and never in the main `.git` itself.
-    fn check_commondir(&mut self, git: &Folder, git_key: &str, main: bool) {
+    /// A git dir's `commondir`, if there is one (`required` for a `.git/worktrees/<n>` admin
+    /// folder: without one git uses it as a git dir of its own, hooks included): one line,
+    /// naming (relative to the git dir, with no link on the way) the main checkout's `.git`, and
+    /// never in the main `.git` itself.
+    fn check_commondir(&mut self, git: &Folder, git_key: &str, main: bool, required: bool) {
         let key = format!("{git_key}/commondir");
         match kind(&git.fd, "commondir") {
             Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
+            Ok(Kind::Missing) if required => {
+                return self.fail(format!(
+                    "{}: missing, so git would use the worktree admin folder as a git dir of \
+                     its own, hooks included",
+                    shown(&key)
+                ));
+            }
             Ok(Kind::Missing) => return,
             Ok(Kind::File) => {}
             Ok(_) => return self.fail(format!("{}: not a regular file", shown(&key))),
@@ -560,13 +920,27 @@ impl Walker {
             Ok(Kind::Link) => self.link(dir, name, key, item),
             Ok(Kind::Other(what)) => self.fail(format!("{}: {what}, never read", shown(&key))),
             Ok(Kind::File) => match hash_regular(&dir.fd, name, Treat::of(&key)) {
-                Ok(entry) => self.record(key, entry),
+                Ok((entry, bytes)) => {
+                    if let Entry::File { mode, uid, .. } = &entry {
+                        self.check_owned(&key, *uid, *mode);
+                    }
+                    match below_template(&key) {
+                        Some(path) if secret_looking(path, &bytes) => self.fail(format!(
+                            "{}: looks like a secret (a private key, a Claude or GitHub token, \
+                             a stored git, gh or Claude Code login), which the template must \
+                             never hold",
+                            shown(&key)
+                        )),
+                        _ => self.record(key, entry),
+                    }
+                }
                 Err(e) => self.fail(format!("{}: {e}", shown(&key))),
             },
             Ok(Kind::Dir(meta)) => {
                 if depth >= MAX_DEPTH {
                     return self.fail(format!("{}: deeper than {MAX_DEPTH} levels", shown(&key)));
                 }
+                self.check_owned(&key, meta.uid, meta.mode);
                 let sub = match dir.open(name) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
@@ -603,13 +977,37 @@ impl Walker {
     /// stays strictly inside `item` ([`lexically_within`]). Nothing outside the item is read and
     /// the target is never resolved: a refusal names only the link.
     fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String, item: &str) {
+        let below = below_template(&key);
+        let place = if below.is_some() {
+            "the template"
+        } else {
+            "a git dir"
+        };
         let refused = |key: &str| {
             format!(
-                "{}: a link in the build user's configuration may point only within {}",
+                "{}: a link in {place} may point only within {}",
                 shown(key),
                 shown(item)
             )
         };
+        if below.is_some() {
+            match fstatat(
+                dir.fd.as_fd(),
+                Path::new(name.as_ref()),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            ) {
+                // A link's own mode means nothing: only its owner is checked.
+                Ok(st) => self.check_owned(&key, st.st_uid, 0),
+                Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
+            }
+        }
+        if below.is_some_and(secret_named) {
+            return self.fail(format!(
+                "{}: looks like a secret by its name (a stored git, gh or Claude Code login), \
+                 which the template must never hold, even as a link",
+                shown(&key)
+            ));
+        }
         let target = match readlinkat(dir.fd.as_fd(), Path::new(name.as_ref())) {
             Ok(target) => target,
             Err(e) => return self.fail(format!("{}: cannot read the link: {e}", shown(&key))),
@@ -623,11 +1021,106 @@ impl Walker {
                 shown(&key)
             ));
         }
-        if !lexically_within(dir, &key, &target, item) {
+        if GIT_CONFIG_PARENTS.contains(&key.as_str()) {
+            return self.fail(format!(
+                "{}: a link on the way to where git reads a config, which the check would not \
+                 have parsed",
+                shown(&key)
+            ));
+        }
+        if !lexically_within(&dir.fd, &key, &target, item) {
             return self.fail(refused(&key));
+        }
+        if below.is_some() && !no_link_chain(&dir.fd, &target) {
+            return self.fail(format!(
+                "{}: a link in the template through another of its links, which the kernel \
+                 would follow where no check looked",
+                shown(&key)
+            ));
         }
         self.record(key, Entry::Link { target });
     }
+}
+
+/// The template's link rule, as the fingerprint judges it, for a copy of the template made after
+/// it: whether the link at `rel` (its `/`-separated path in the template), in the folder open as
+/// `dir`, whose text is `target`, stays strictly inside the template ([`lexically_within`]),
+/// through no other link ([`no_link_chain`]).
+pub(crate) fn template_link_within(dir: &OwnedFd, rel: &str, target: &str) -> bool {
+    lexically_within(dir, &format!("{TEMPLATE}/{rel}"), target, TEMPLATE)
+        && no_link_chain(dir, target)
+}
+
+/// The persistent folder (one of `points`: the mount points of `home.binds` and
+/// `home.read_only_binds`, relative to the home) that the template's link at `rel` (its
+/// `/`-separated path in the template, the session's home), whose text is `target`, reaches:
+/// one its walk is ever at or below, `.` and `..` taken by the text on a stack of names from the
+/// link's folder ([`lexically_within`]'s walk), or one its end is above (the home itself, or a
+/// folder holding a mount point, through which a path reaches the bind). A session would read a
+/// bind's file through such a link, which no check of the template saw. `None` for a link that
+/// reaches none, and for one the link rule refuses anyway (absolute, or out of the home).
+pub fn template_link_into<'p>(
+    rel: &str,
+    target: &str,
+    points: &'p [PathBuf],
+) -> Option<&'p PathBuf> {
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    stack.pop(); // the link's own name: the stack is its folder
+    let path = |stack: &[&str]| stack.iter().collect::<PathBuf>();
+    let into = |stack: &[&str]| {
+        let at = path(stack);
+        points
+            .iter()
+            .find(|p| !stack.is_empty() && at.starts_with(p))
+    };
+    if let Some(p) = into(&stack) {
+        return Some(p);
+    }
+    for part in target.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                stack.pop()?;
+            }
+            name => stack.push(name),
+        }
+        if let Some(p) = into(&stack) {
+            return Some(p);
+        }
+    }
+    // The end, above a point: the home (an empty stack) holds every one.
+    let end = path(&stack);
+    points
+        .iter()
+        .find(|p| stack.is_empty() || (p.starts_with(&end) && **p != end))
+}
+
+/// Whether the link's text `target`, from its folder open as `dir` in the template, goes through
+/// no other link: every component but the last that names an entry is a real folder, so the
+/// kernel walks exactly the path the text names (a chain of links would be resolved where no
+/// check looked). A missing entry ends the walk (nothing further exists to be followed). Run
+/// after [`lexically_within`], so the walk stays in the template.
+fn no_link_chain(dir: &OwnedFd, target: &str) -> bool {
+    let parts: Vec<&str> = target.split('/').filter(|p| !p.is_empty()).collect();
+    let Some((_, walked)) = parts.split_last() else {
+        return true;
+    };
+    let mut at: Vec<&str> = Vec::new();
+    for part in walked {
+        at.push(part);
+        if matches!(*part, "." | "..") {
+            continue;
+        }
+        match kind(dir, &at.join("/")) {
+            Ok(Kind::Dir(_)) => {}
+            Ok(Kind::Missing) => return true,
+            Ok(_) | Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Whether the link at `key` (in the folder `dir`) whose text is `target` stays strictly inside
@@ -637,7 +1130,7 @@ impl Walker {
 /// name the target itself added is allowed only when every such name so far is a real folder
 /// (checked in the item, without following): otherwise the kernel would take the `..` from where
 /// a link leads.
-fn lexically_within(dir: &Folder, key: &str, target: &str, item: &str) -> bool {
+fn lexically_within(dir: &OwnedFd, key: &str, target: &str, item: &str) -> bool {
     if target.is_empty() || target.starts_with('/') {
         return false;
     }
@@ -660,7 +1153,7 @@ fn lexically_within(dir: &Folder, key: &str, target: &str, item: &str) -> bool {
                     let real = (1..=own.len()).all(|n| {
                         let mut path = vec![".."; ups];
                         path.extend_from_slice(&own[..n]);
-                        matches!(kind(&dir.fd, &path.join("/")), Ok(Kind::Dir(_)))
+                        matches!(kind(dir, &path.join("/")), Ok(Kind::Dir(_)))
                     });
                     if !real {
                         return false;
@@ -706,7 +1199,7 @@ fn read_small_stat(dir: &OwnedFd, name: &str) -> Result<(Vec<u8>, FileStat), Str
 }
 
 /// What `name` in `dir` is, without following it.
-fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
+pub(crate) fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
     let st = match fstatat(
         dir.as_fd(),
         Path::new(name.as_ref()),
@@ -731,8 +1224,8 @@ fn kind_of(st: &FileStat) -> Kind {
     }
 }
 
-/// Opens a source folder (the home, a checkout or a worktree folder), refusing a link.
-fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
+/// Opens a source folder (the template, a checkout or a worktree folder), refusing a link.
+pub(crate) fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
     let fd = open(
         path,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
@@ -746,7 +1239,7 @@ fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
 
 /// Opens the folder at a clean absolute path one component at a time from `/`, never following
 /// a link: a link anywhere on the path is an error.
-fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
     let mut fd = open_source(Path::new("/"))?;
     for part in path.components() {
         match part {
@@ -759,7 +1252,10 @@ fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
 }
 
 /// Opens the folder `name` in `dir` without following a link.
-fn open_dir<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_dir<P: AsRef<OsStr> + ?Sized>(
+    dir: &OwnedFd,
+    name: &P,
+) -> Result<OwnedFd, Errno> {
     let fd = openat(
         dir.as_fd(),
         Path::new(name.as_ref()),
@@ -792,35 +1288,41 @@ fn open_regular<P: AsRef<OsStr> + ?Sized>(
     Ok((File::from(fd), st))
 }
 
-/// How a file's contents are taken.
+/// How a file's contents are taken. Every file is hashed as it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Treat {
-    /// Hashed as they are.
+    /// Hashed only.
     Plain,
-    /// A git config: hashed as it is, and refused if it sets a key a build may not use
-    /// ([`git_config_check`]).
+    /// In the template: also kept, to be checked for a secret ([`secret_looking`]).
+    Template,
+    /// A git config: also refused if it sets a key a build may not use ([`git_config_check`]),
+    /// and kept when in the template.
     GitConfig,
-    /// `~/.claude.json`: its projection is hashed ([`claude_json_projection`]).
-    ClaudeJson,
 }
 
 impl Treat {
     fn of(key: &str) -> Treat {
-        if key == "home/.claude.json" {
-            Treat::ClaudeJson
-        } else if is_git_config(key) {
+        if is_git_config(key) {
             Treat::GitConfig
+        } else if key.starts_with("template/") {
+            Treat::Template
         } else {
             Treat::Plain
         }
     }
 }
 
-/// Whether the file at `key` is a git config git reads: `~/.gitconfig`, `~/.config/git/config`,
-/// and a git dir's `config` and `config.worktree` (the main `.git`, a worktree's, and each of
-/// the main `.git/worktrees/<n>/`).
+/// The folders of the template on the way to a config git reads (`~/.config/git/config`): a link
+/// at any of them is refused, as a link at the config itself is, since git would follow it to a
+/// file the check never parsed.
+const GIT_CONFIG_PARENTS: &[&str] = &["template/.config", "template/.config/git"];
+
+/// Whether the file at `key` is a git config git reads: the template's `.gitconfig` and
+/// `.config/git/config` (the session's `~/.gitconfig` and `~/.config/git/config`), and a git
+/// dir's `config` and `config.worktree` (the main `.git`, a worktree's, and each of the main
+/// `.git/worktrees/<n>/`).
 fn is_git_config(key: &str) -> bool {
-    if key == "home/.gitconfig" || key == "home/.config/git/config" {
+    if key == "template/.gitconfig" || key == "template/.config/git/config" {
         return true;
     }
     if key.ends_with("/.git/config") || key.ends_with("/.git/config.worktree") {
@@ -835,9 +1337,10 @@ fn is_git_config(key: &str) -> bool {
     }
 }
 
-/// The entry of the regular file `name` in `dir`, its contents hashed as they are read (or, for
-/// a file `treat` must look into, read whole within the same bound, checked, then hashed).
-fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<Entry, String> {
+/// The entry of the regular file `name` in `dir`, its contents hashed as they are read; and, for a
+/// file `treat` must look into, its contents (read whole within the same bound; a git config
+/// checked), otherwise nothing.
+fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<(Entry, Vec<u8>), String> {
     let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
     let too_large = || format!("too large to fingerprint (over {MAX_FILE} bytes)");
     if st.st_size as u64 > MAX_FILE {
@@ -864,104 +1367,20 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<Entry, Stri
             kept.extend_from_slice(&buf[..n]);
         }
     }
-    let sha256 = match treat {
-        Treat::Plain => hex(&hasher.finalize()),
-        Treat::GitConfig => {
-            git_config_check(&kept)?;
-            hex(&hasher.finalize())
-        }
-        Treat::ClaudeJson => hex(&Sha256::digest(claude_json_projection(&kept)?)),
-    };
-    Ok(Entry::File {
+    if treat == Treat::GitConfig {
+        git_config_check(&kept)?;
+    }
+    let entry = Entry::File {
         mode: st.st_mode & 0o7777,
         uid: st.st_uid,
         gid: st.st_gid,
-        sha256,
-    })
-}
-
-/// Key paths of `~/.claude.json` that Claude Code rewrites on its own (counters, timestamps,
-/// usage, the last session's figures), left out of its fingerprint; `*` is any key. Every other
-/// key counts, a new one included.
-///
-/// Observed on Claude Code 2.1.330 on 2026-11-23, *to verify*: two snapshots of the owner's file
-/// (key paths and value hashes only) a few minutes apart, during one session, changed the first
-/// group. The second group did not change in that window; it is kept from the key names, as
-/// rewritten when a session starts or ends (to verify on the build server, across sessions).
-/// Remote caches (`cachedGrowthBookFeatures`, `cachedFeatureFlags`, …) are not left out.
-const CLAUDE_JSON_VOLATILE: &[&[&str]] = &[
-    // Seen to change within one session.
-    &["cachedFeatureFlagsAt"],
-    &["cachedGrowthBookFeaturesAt"],
-    &["promptQueueUseCount"],
-    &["pluginUsage"],
-    // Not seen to change, kept from their names (to verify).
-    &["numStartups"],
-    &["tipsHistory"],
-    &["tipsHistoryByCommand"],
-    &["tipLifetimeShownCounts"],
-    &["promoStartupSeenCount"],
-    &["changelogLastFetched"],
-    &["closedIssuesLastChecked"],
-    &["toolUsage"],
-    &["skillUsage"],
-    &["agentLastUsed"],
-    &["projects", "*", "lastAPIDuration"],
-    &["projects", "*", "lastAPIDurationWithoutRetries"],
-    &["projects", "*", "lastCost"],
-    &["projects", "*", "lastDuration"],
-    &["projects", "*", "lastFpsAverage"],
-    &["projects", "*", "lastFpsLow1Pct"],
-    &["projects", "*", "lastGracefulShutdown"],
-    &["projects", "*", "lastLinesAdded"],
-    &["projects", "*", "lastLinesRemoved"],
-    &["projects", "*", "lastModelUsage"],
-    &["projects", "*", "lastSessionId"],
-    &["projects", "*", "lastSessionMetrics"],
-    &["projects", "*", "lastStartTime"],
-    &["projects", "*", "lastToolDuration"],
-    &["projects", "*", "lastTotalCacheCreationInputTokens"],
-    &["projects", "*", "lastTotalCacheReadInputTokens"],
-    &["projects", "*", "lastTotalInputTokens"],
-    &["projects", "*", "lastTotalOutputTokens"],
-    &["projects", "*", "lastTotalWebSearchRequests"],
-];
-
-/// What of `~/.claude.json` is fingerprinted: the parsed JSON without the
-/// [`CLAUDE_JSON_VOLATILE`] key paths, written canonically (keys sorted, no spacing). A file that
-/// is not JSON is an error.
-fn claude_json_projection(content: &[u8]) -> Result<Vec<u8>, String> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(content).map_err(|e| format!("not valid JSON: {e}"))?;
-    for path in CLAUDE_JSON_VOLATILE {
-        remove_path(&mut value, path);
-    }
-    let mut out = Vec::new();
-    write_canonical(&value, &mut out)?;
-    Ok(out)
-}
-
-fn remove_path(value: &mut serde_json::Value, path: &[&str]) {
-    let (Some((first, rest)), serde_json::Value::Object(map)) = (path.split_first(), value) else {
-        return;
+        sha256: hex(&hasher.finalize()),
     };
-    if rest.is_empty() {
-        if *first == "*" {
-            map.clear();
-        } else {
-            map.remove(*first);
-        }
-    } else if *first == "*" {
-        for v in map.values_mut() {
-            remove_path(v, rest);
-        }
-    } else if let Some(v) = map.get_mut(*first) {
-        remove_path(v, rest);
-    }
+    Ok((entry, kept))
 }
 
 /// JSON with every object's keys sorted, whatever order the map keeps them in.
-fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), String> {
+fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) {
     use serde_json::Value;
     match value {
         Value::Object(map) => {
@@ -972,9 +1391,9 @@ fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), S
                 if i > 0 {
                     out.push(b',');
                 }
-                out.extend(serde_json::to_vec(k).map_err(|e| e.to_string())?);
+                out.extend(serde_json::Value::from(k.as_str()).to_string().as_bytes());
                 out.push(b':');
-                write_canonical(&map[k.as_str()], out)?;
+                write_canonical(&map[k.as_str()], out);
             }
             out.push(b'}');
         }
@@ -984,13 +1403,12 @@ fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), S
                 if i > 0 {
                     out.push(b',');
                 }
-                write_canonical(v, out)?;
+                write_canonical(v, out);
             }
             out.push(b']');
         }
-        leaf => out.extend(serde_json::to_vec(leaf).map_err(|e| e.to_string())?),
+        leaf => out.extend(leaf.to_string().as_bytes()),
     }
-    Ok(())
 }
 
 /// Whether an allowed key has a subsection: `[user] name`, or `[remote "origin"] url`.
@@ -1151,7 +1569,7 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
                         Some(_) => return Err(bad()),
                     }
                     let shown = match sub {
-                        Some(sub) => format!("{sec}.{sub}.{key}"),
+                        Some(sub) => format!("{sec}.{}.{key}", without_userinfo(sub)),
                         None => format!("{sec}.{key}"),
                     };
                     pending = Some(PendingKey {
@@ -1196,13 +1614,28 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
     }
     for name in named_remotes.difference(&remotes) {
         found.push(format!(
-            "remote.{name} has no url in this file, so git would use its name as a path"
+            "remote.{} has no url in this file, so git would use its name as a path",
+            without_userinfo(name)
         ));
     }
     if found.is_empty() {
         Ok(())
     } else {
         Err(found.join("; "))
+    }
+}
+
+/// A subsection as an error may show it: a `scheme://` URL's user and password (before the last
+/// `@` of its host part) become `…`, so a refusal never prints a token. (`user@host:path` names
+/// a user, never a password: shown as it is.)
+fn without_userinfo(sub: &str) -> String {
+    let Some(start) = sub.find("://").map(|at| at + 3) else {
+        return sub.to_string();
+    };
+    let host_end = sub[start..].find('/').map_or(sub.len(), |end| start + end);
+    match sub[start..host_end].rfind('@') {
+        Some(at) => format!("{}…{}", &sub[..start], &sub[start + at..]),
+        None => sub.to_string(),
     }
 }
 
@@ -1348,10 +1781,16 @@ fn key_name(line: &[u8]) -> Option<(String, &[u8])> {
 }
 
 /// The names in the folder `dir`, sorted, without `.` and `..`; an error past [`MAX_ENTRIES`]
-/// names, so a huge folder is never held in memory. The folder is opened anew (`.`), not
+/// names ([`list_at_most`]).
+pub(crate) fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
+    list_at_most(dir, MAX_ENTRIES)
+}
+
+/// The names in the folder `dir`, sorted, without `.` and `..`; an error past `max` names, so a
+/// huge folder is never held in memory. The folder is opened anew (`.`), not
 /// duplicated: a duplicate would share the caller's file offset, so a second listing would
 /// depend on the first having rewound it.
-fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
+pub(crate) fn list_at_most(dir: &OwnedFd, max: usize) -> Result<Vec<OsString>, String> {
     let own = open_dir(dir, ".").map_err(|e| format!("cannot list: {e}"))?;
     let mut d = nix::dir::Dir::from_fd(own).map_err(|e| format!("cannot list: {e}"))?;
     let mut names = Vec::new();
@@ -1362,8 +1801,8 @@ fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
         if bytes == b"." || bytes == b".." {
             continue;
         }
-        if names.len() >= MAX_ENTRIES {
-            return Err(format!("holds more than {MAX_ENTRIES} entries"));
+        if names.len() >= max {
+            return Err(format!("holds more than {max} entries"));
         }
         names.push(OsStr::from_bytes(bytes).to_os_string());
     }

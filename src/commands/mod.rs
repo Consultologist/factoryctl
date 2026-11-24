@@ -7,6 +7,7 @@ pub mod list;
 pub mod log;
 pub mod rulings;
 pub mod run;
+pub mod stage;
 pub mod status;
 pub mod stop;
 pub mod version;

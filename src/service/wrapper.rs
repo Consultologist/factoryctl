@@ -1,22 +1,36 @@
 //! `factoryctl session`: the session wrapper. systemd runs it as the build user, with the
 //! connection as its standard input and output, after the root step has sent the first line.
-//! It reads one request, checks it against the root-owned config, and runs either the session
-//! (housekeeping in the checkout, then `claude -p`) or the build user's side of `doctor`.
+//! It reads one request, checks it against the root-owned config, checks the tools it runs and
+//! that its home is the unit's private tmpfs, fills that home from the root-owned template,
+//! places the credentials systemd loaded (all in [`crate::service::home`]), and runs either the
+//! session (housekeeping in the checkout, then `claude -p`) or the build user's side of
+//! `doctor`.
 //!
 //! The request comes over a socket and the session it starts is unattended, so: the request is
 //! exact words, bounded, and checked before anything runs; every child runs from an argv (never
 //! a shell built from the request) with `/dev/null` as its stdin; and every doctor check is
 //! bounded in time. It does not print the final exit line (`--report-exit` does).
+//!
+//! No credential is ever printed: errors name the credential's id, never its content, and what
+//! holds a token prints only its name when debugged.
 
-use crate::config::{BuildConfig, HomeLookup, SystemHomes, load_build};
+use crate::config::{
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in,
+};
+use crate::service::home::{
+    CLAUDE_TOKEN_ID, GH_TOKEN_ID, SIGNING_KEY_ID, SYSTEM_TOOLS, SessionEnv, Tools,
+    check_tool_owned_by, fill_home, home_is_private, place_credentials,
+};
 use crate::service::{MAX_CONTROL_LINE, build_from_env, control_line, escape_into};
+use nix::fcntl::OFlag;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
-use std::ffi::OsStr;
-use std::fs::{self, DirBuilder};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -56,6 +70,49 @@ const MAX_CAPTURE: usize = 64 * 1024;
 
 /// The exit code of a refusal.
 const REFUSED: u8 = 1;
+
+/// Every child's `PATH`, as the unit's: the system's folders alone, never one in the home.
+pub const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin";
+
+/// The variables that carry the tokens. They are removed from every child's environment, then
+/// given only to the children that need them (`claude`; `doctor`'s login checks).
+const CLAUDE_TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+const GH_TOKEN_VAR: &str = "GH_TOKEN";
+const TOKEN_VARS: [&str; 2] = [CLAUDE_TOKEN_VAR, GH_TOKEN_VAR];
+
+/// What a child gets besides its argv: variables set on top of the wrapper's own environment
+/// (from which the token variables are first removed), and a file as its stdin instead of
+/// `/dev/null`. Values may be secrets: its `Debug` shows only their names.
+#[derive(Default, Clone)]
+pub struct ChildEnv {
+    pub vars: Vec<(&'static str, OsString)>,
+    pub stdin: Option<PathBuf>,
+}
+
+impl fmt::Debug for ChildEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.vars.iter().map(|(k, _)| *k).collect();
+        f.debug_struct("ChildEnv")
+            .field("vars", &names)
+            .field("stdin", &self.stdin)
+            .finish()
+    }
+}
+
+impl ChildEnv {
+    /// `PATH` the system's ([`SYSTEM_PATH`]), and nothing else.
+    pub(crate) fn system() -> Self {
+        ChildEnv {
+            vars: vec![("PATH", SYSTEM_PATH.into())],
+            stdin: None,
+        }
+    }
+
+    pub(crate) fn with(mut self, name: &'static str, value: impl Into<OsString>) -> Self {
+        self.vars.push((name, value.into()));
+        self
+    }
+}
 
 /// The one request the wrapper serves per connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,10 +277,10 @@ pub fn prompt(cfg: &BuildConfig, area: &str) -> String {
     )
 }
 
-/// Where the session runs (the checkout) and its command line.
-pub fn claude_command(cfg: &BuildConfig, area: &str) -> (PathBuf, Vec<String>) {
+/// Where the session runs (the checkout) and its command line, `claude` being the program run.
+pub fn claude_command(cfg: &BuildConfig, area: &str, claude: &str) -> (PathBuf, Vec<String>) {
     let mut argv: Vec<String> = [
-        "claude",
+        claude,
         "-p",
         &prompt(cfg, area),
         "--dangerously-skip-permissions",
@@ -254,26 +311,58 @@ pub enum Captured {
 /// Runs the wrapper's children. Every child gets `/dev/null` as its stdin (the wrapper's stdin
 /// is the socket: `claude -p` would append what it reads to the prompt), and runs from its argv,
 /// never through a shell.
+///
+/// A child's environment is the wrapper's, without the token variables, plus `env`'s variables;
+/// its stdin is `env`'s file when it names one (opened without following a link), `/dev/null`
+/// otherwise.
 pub trait Runner {
     /// Runs `argv` in `cwd` with stdout and stderr inherited (the socket), and no timeout (a
     /// session can run for hours). Its exit code, 128 + the signal when a signal ended it.
-    fn run(&self, cwd: &Path, argv: &[String]) -> io::Result<i32>;
+    fn run(&self, cwd: &Path, argv: &[String], env: &ChildEnv) -> io::Result<i32>;
     /// Runs `argv` in `cwd`, capturing its stdout and stderr together, and kills it (with its
     /// process group) after `timeout`. Once it is reaped, its output is drained for what is
     /// left of the timeout or [`DRAIN_GRACE`], whichever is longer, so a call takes at most
     /// `timeout + DRAIN_GRACE`.
-    fn capture(&self, cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Captured>;
+    fn capture(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<Captured>;
 }
 
 /// The real runner.
 pub struct SystemRunner;
 
-fn command(cwd: &Path, argv: &[String]) -> io::Result<Command> {
+/// Opens a regular file to read, without following a link (and without blocking on a FIFO).
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+fn command(cwd: &Path, argv: &[String], env: &ChildEnv) -> io::Result<Command> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an empty command line"))?;
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(cwd).stdin(Stdio::null());
+    cmd.args(args).current_dir(cwd);
+    for name in TOKEN_VARS {
+        cmd.env_remove(name);
+    }
+    for (name, value) in &env.vars {
+        cmd.env(name, value);
+    }
+    match &env.stdin {
+        Some(path) => cmd.stdin(open_regular(path)?),
+        None => cmd.stdin(Stdio::null()),
+    };
     Ok(cmd)
 }
 
@@ -284,14 +373,20 @@ fn code_of(status: ExitStatus) -> i32 {
 }
 
 impl Runner for SystemRunner {
-    fn run(&self, cwd: &Path, argv: &[String]) -> io::Result<i32> {
-        Ok(code_of(command(cwd, argv)?.status()?))
+    fn run(&self, cwd: &Path, argv: &[String], env: &ChildEnv) -> io::Result<i32> {
+        Ok(code_of(command(cwd, argv, env)?.status()?))
     }
 
-    fn capture(&self, cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Captured> {
+    fn capture(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<Captured> {
         let start = Instant::now();
         let (mut reader, writer) = io::pipe()?;
-        let mut cmd = command(cwd, argv)?;
+        let mut cmd = command(cwd, argv, env)?;
         cmd.stdout(writer.try_clone()?)
             .stderr(writer)
             .process_group(0);
@@ -349,7 +444,7 @@ impl Runner for SystemRunner {
     }
 }
 
-fn words(argv: &[&str]) -> Vec<String> {
+pub(crate) fn words(argv: &[&str]) -> Vec<String> {
     argv.iter().map(|s| s.to_string()).collect()
 }
 
@@ -387,7 +482,8 @@ fn git(
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let shown = argv.join(" ");
-    match r.capture(checkout, &words(argv), timeout) {
+    // SSH keys only: housekeeping's git gets no token.
+    match r.capture(checkout, &words(argv), &ChildEnv::system(), timeout) {
         Ok(Captured::Exited { code: 0, output }) => Ok(output),
         Ok(Captured::Exited { code, output }) => {
             let head = format!("housekeeping: {shown} failed (exit {code}): ");
@@ -406,12 +502,18 @@ fn git(
 /// Before a session: `git fetch --prune origin` (as M39 did), then, only when the checkout is on
 /// `base_branch` and `git status --porcelain` is empty, `git merge --ff-only
 /// origin/<base_branch>`. A failure or a skip is an output line, never a refusal: the session
-/// starts either way, from whatever the checkout holds.
-pub fn housekeeping(r: &dyn Runner, checkout: &Path, base_branch: &str, out: &mut dyn Write) {
+/// starts either way, from whatever the checkout holds. `git_path` is the program run.
+pub fn housekeeping(
+    r: &dyn Runner,
+    git_path: &str,
+    checkout: &Path,
+    base_branch: &str,
+    out: &mut dyn Write,
+) {
     if let Err(line) = git(
         r,
         checkout,
-        &["git", "fetch", "--prune", "origin"],
+        &[git_path, "fetch", "--prune", "origin"],
         FETCH_TIMEOUT,
     ) {
         say(out, &line);
@@ -421,7 +523,7 @@ pub fn housekeeping(r: &dyn Runner, checkout: &Path, base_branch: &str, out: &mu
     let branch = match git(
         r,
         checkout,
-        &["git", "branch", "--show-current"],
+        &[git_path, "branch", "--show-current"],
         LOCAL_GIT_TIMEOUT,
     ) {
         Ok(o) => String::from_utf8_lossy(&o).trim_end().to_string(),
@@ -430,7 +532,7 @@ pub fn housekeeping(r: &dyn Runner, checkout: &Path, base_branch: &str, out: &mu
     let status = match git(
         r,
         checkout,
-        &["git", "status", "--porcelain"],
+        &[git_path, "status", "--porcelain"],
         LOCAL_GIT_TIMEOUT,
     ) {
         Ok(o) => o,
@@ -452,7 +554,7 @@ pub fn housekeeping(r: &dyn Runner, checkout: &Path, base_branch: &str, out: &mu
     if let Err(line) = git(
         r,
         checkout,
-        &["git", "merge", "--ff-only", &upstream],
+        &[git_path, "merge", "--ff-only", &upstream],
         MERGE_TIMEOUT,
     ) {
         say(out, &line);
@@ -494,6 +596,7 @@ impl Budget {
         r: &dyn Runner,
         cwd: &Path,
         argv: &[String],
+        env: &ChildEnv,
         own: Duration,
     ) -> Option<Step> {
         let timeout = own.min(self.left().saturating_sub(DRAIN_GRACE));
@@ -501,7 +604,7 @@ impl Budget {
             return None;
         }
         let start = Instant::now();
-        let got = r.capture(cwd, argv, timeout);
+        let got = r.capture(cwd, argv, env, timeout);
         let most = timeout + DRAIN_GRACE;
         self.spent += match got {
             Ok(Captured::TimedOut) => most,
@@ -552,7 +655,7 @@ fn temp_folder() -> io::Result<PathBuf> {
 /// a fixed name and address, so it tests signing, not the user's identity), then
 /// `git verify-commit HEAD`. stdin is `/dev/null`, so a passphrase prompt fails or times out.
 /// The folder is removed after.
-fn signing(r: &dyn Runner, b: &mut Budget) -> Option<Found> {
+fn signing(r: &dyn Runner, git: &str, b: &mut Budget) -> Option<Found> {
     let dir = match temp_folder() {
         Ok(d) => d,
         Err(e) => {
@@ -562,10 +665,10 @@ fn signing(r: &dyn Runner, b: &mut Budget) -> Option<Found> {
         }
     };
     let steps: [(&[&str], Duration); 3] = [
-        (&["git", "init", "-q", "."], SIGN_INIT_TIMEOUT),
+        (&[git, "init", "-q", "."], SIGN_INIT_TIMEOUT),
         (
             &[
-                "git",
+                git,
                 "-c",
                 "user.name=factoryctl-doctor",
                 "-c",
@@ -579,11 +682,11 @@ fn signing(r: &dyn Runner, b: &mut Budget) -> Option<Found> {
             ],
             SIGN_COMMIT_TIMEOUT,
         ),
-        (&["git", "verify-commit", "HEAD"], SIGN_VERIFY_TIMEOUT),
+        (&[git, "verify-commit", "HEAD"], SIGN_VERIFY_TIMEOUT),
     ];
     let mut found = Some(Found::Pass);
     for (argv, own) in steps {
-        match b.capture(r, &dir, &words(argv), own) {
+        match b.capture(r, &dir, &words(argv), &ChildEnv::system(), own) {
             None => {
                 found = None;
                 break;
@@ -612,16 +715,25 @@ fn repo_name(full: &str) -> &str {
     full.rsplit('/').next().unwrap_or(full)
 }
 
-/// The build user's side of `doctor`: Claude Code's login, `gh`'s, signing without a prompt,
-/// each repository's deploy key (`ssh -T` through its host alias `github-<repo>`), and the
-/// build's `[doctor] checks`. One line per check, `✓ <name>` or `✗ <name>: <fix>`, written as
-/// each ends; 0 when every check passed, 1 otherwise. Every check is bounded: each by its own
-/// timeout, all together by [`DOCTOR_BUDGET`].
+/// The build user's side of `doctor`, in the same fresh home as a session (the wrapper filled
+/// it and placed the credentials first): Claude Code's login with the long-lived token, `gh`'s
+/// with `GH_TOKEN`, signing with the imported key, each repository's deploy key (`ssh -T`
+/// through its host alias `github-<repo>`, from the template's `.ssh/config`), and the build's
+/// `[doctor] checks`. Each tool is run from `tools`, with `PATH` the system's ([`SYSTEM_PATH`]);
+/// a token goes only to the check that needs it. One line per check, `✓ <name>` or `✗ <name>:
+/// <fix>`, written as each ends; 0 when every check passed, 1 otherwise. Every check is
+/// bounded: each by its own timeout, all together by [`DOCTOR_BUDGET`].
 ///
-/// The `[doctor] checks` commands are the one place a shell runs: each is `/bin/sh -c
+/// The `[doctor] checks` commands are the one place a shell runs: each is `<tools.sh> -c
 /// <command>`, its text from the root-owned config (never from the request), as the owner
 /// wrote it there (`~`, globs).
-pub fn doctor(r: &dyn Runner, cfg: &BuildConfig, out: &mut dyn Write) -> i32 {
+pub fn doctor(
+    r: &dyn Runner,
+    cfg: &BuildConfig,
+    tools: &Tools,
+    session: &SessionEnv,
+    out: &mut dyn Write,
+) -> i32 {
     let root = Path::new("/");
     let mut b = Budget {
         spent: Duration::ZERO,
@@ -651,12 +763,17 @@ pub fn doctor(r: &dyn Runner, cfg: &BuildConfig, out: &mut dyn Write) -> i32 {
             Step::CannotRun(why) => Found::CannotRun(why),
         })
     };
+    let creds = cfg.credentials_dir();
+    let creds = creds.display();
 
-    let user = &cfg.build_user;
+    // To verify (Task 10, in the container): what `claude auth status` says when logged in with
+    // CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token` (loggedIn, and which authMethod).
+    let env = ChildEnv::system().with(CLAUDE_TOKEN_VAR, session.claude_token.as_str());
     let got = b.capture(
         r,
         root,
-        &words(&["claude", "auth", "status"]),
+        &words(&[tools.claude, "auth", "status"]),
+        &env,
         CLAUDE_TIMEOUT,
     );
     report(
@@ -664,35 +781,53 @@ pub fn doctor(r: &dyn Runner, cfg: &BuildConfig, out: &mut dyn Write) -> i32 {
         "claude login",
         judge(got, &claude_logged_in),
         &format!(
-            "log Claude Code in as {user} with the subscription (`claude auth status` must say \
-             loggedIn, authMethod claude.ai)"
+            "check the credential {CLAUDE_TOKEN_ID} ({creds}/{CLAUDE_TOKEN_ID}, a long-lived \
+             token from `claude setup-token`): `claude auth status` with it must say loggedIn, \
+             authMethod claude.ai"
         ),
     );
 
-    let got = b.capture(r, root, &words(&["gh", "auth", "status"]), GH_TIMEOUT);
+    // `gh api user` with the token: it must answer with the account's login. Not `gh auth
+    // status`, which gh 2.46.0 (Ubuntu 26.04's) exits 0 on with an invalid token (container
+    // test, 2026-11-24). To verify on the server: a valid machine-account token passes.
+    let env = ChildEnv::system().with(GH_TOKEN_VAR, session.gh_token.as_str());
+    let got = b.capture(
+        r,
+        root,
+        &words(&[tools.gh, "api", "user", "--jq", ".login"]),
+        &env,
+        GH_TIMEOUT,
+    );
     report(
         out,
         "gh login",
-        judge(got, &|code, _| code == 0),
-        &format!("log gh in as {user} with the session token (gh auth login)"),
+        judge(got, &|code, output| {
+            code == 0 && !String::from_utf8_lossy(output).trim().is_empty()
+        }),
+        &format!(
+            "check the credential {GH_TOKEN_ID} ({creds}/{GH_TOKEN_ID}, the machine account's \
+             token): `gh api user` with it as GH_TOKEN must answer with the account's login"
+        ),
     );
 
-    let found = signing(r, &mut b);
+    let found = signing(r, tools.git, &mut b);
     report(
         out,
         "signing",
         found,
         &format!(
-            "set up {user}'s commit signing so it needs no passphrase prompt (docs/07, Signing)"
+            "check the credential {SIGNING_KEY_ID} ({creds}/{SIGNING_KEY_ID}, an ASCII-armoured \
+             key with no passphrase) and the template's git signing settings (docs/07, Signing)"
         ),
     );
 
     let repos =
         std::iter::once(&cfg.repository).chain(cfg.content_repositories.iter().map(|(r, _)| r));
     for full in repos {
-        let alias = format!("git@github-{}", repo_name(full));
+        let name = repo_name(full);
+        let alias = format!("git@github-{name}");
         let argv = words(&[
-            "ssh",
+            tools.ssh,
             "-T",
             "-o",
             "BatchMode=yes",
@@ -700,7 +835,7 @@ pub fn doctor(r: &dyn Runner, cfg: &BuildConfig, out: &mut dyn Write) -> i32 {
             "ConnectTimeout=10",
             &alias,
         ]);
-        let got = b.capture(r, root, &argv, SSH_TIMEOUT);
+        let got = b.capture(r, root, &argv, &ChildEnv::system(), SSH_TIMEOUT);
         // GitHub greets a working key and exits 1: it gives no shell.
         let greeted = |code: i32, output: &[u8]| {
             matches!(code, 0 | 1)
@@ -711,16 +846,15 @@ pub fn doctor(r: &dyn Runner, cfg: &BuildConfig, out: &mut dyn Write) -> i32 {
             &format!("deploy key {full}"),
             judge(got, &greeted),
             &format!(
-                "set up {full}'s deploy key and the SSH host alias github-{} for {user} \
-                 (docs/07, Git over SSH)",
-                repo_name(full)
+                "check {full}'s deploy key ({creds}/ssh/github-{name}) and the host alias \
+                 github-{name} in the template's .ssh/config (docs/07, Git over SSH)"
             ),
         );
     }
 
     for check in &cfg.doctor_checks {
-        let argv = words(&["/bin/sh", "-c", &check.command]);
-        let got = b.capture(r, root, &argv, CHECK_TIMEOUT);
+        let argv = words(&[tools.sh, "-c", &check.command]);
+        let got = b.capture(r, root, &argv, &ChildEnv::system(), CHECK_TIMEOUT);
         report(
             out,
             &check.name,
@@ -742,11 +876,22 @@ pub struct WrapperEnv<'a> {
     pub homes: &'a dyn HomeLookup,
     /// A user's id by name.
     pub uid_of: &'a dyn Fn(&str) -> Option<u32>,
+    /// The templates' parent (`/etc/factoryctl/templates`): the build's is `<it>/<build>`.
+    pub template_root: &'a Path,
+    /// `$CREDENTIALS_DIRECTORY`, where systemd put the credentials it loaded.
+    pub credentials: Option<&'a OsStr>,
+    /// The programs run ([`SYSTEM_TOOLS`]).
+    pub tools: &'a Tools<'a>,
+    /// Whether the home is the unit's private one ([`home_is_private`]).
+    pub private_home: &'a dyn Fn(&Path) -> Result<(), String>,
 }
 
 /// Reads and checks the request, whose whole line must arrive within `deadline`, then serves
-/// it; its exit code. A refusal is one control line (`factoryctl: refused <reason>`, advisory:
-/// the root step sent the first line) and 1, and nothing is run.
+/// it; its exit code. In order: the request and its checks; [`check_tool_owned_by`] for every
+/// tool ([`Tools::all`]); `private_home` ([`home_is_private`]); [`fill_home`] from the build's
+/// template; [`place_credentials`]; then for a session, housekeeping and `claude` (with the
+/// tokens in its environment), for a doctor request, [`doctor`]. A refusal is one control line (`factoryctl: refused <reason>`,
+/// advisory: the root step sent the first line) and 1, and nothing more is run.
 pub fn wrapper(
     env: &WrapperEnv,
     input: &mut dyn RequestInput,
@@ -761,9 +906,36 @@ pub fn wrapper(
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;
         check_request(&req, &build, &cfg, env.uid, build_uid)?;
-        Ok::<_, String>((req, cfg))
+        let t = env.tools;
+        for tool in t.all() {
+            check_tool_owned_by(Path::new(tool), t.owner, Path::new(t.stop))?;
+        }
+        let home = env
+            .homes
+            .home(&cfg.build_user)
+            .ok_or_else(|| format!("the build user {} has no home", cfg.build_user))?;
+        let credentials = env.credentials.map(Path::new).ok_or_else(|| {
+            "CREDENTIALS_DIRECTORY is not set: the unit loads the credentials with \
+             LoadCredential="
+                .to_string()
+        })?;
+        (env.private_home)(&home)?;
+        let mount_points: Vec<PathBuf> = cfg
+            .home
+            .binds
+            .iter()
+            .chain(cfg.home.read_only_binds.iter().map(|(target, _)| target))
+            .cloned()
+            .collect();
+        fill_home(
+            &template_dir_in(env.template_root, &build),
+            &home,
+            &mount_points,
+        )?;
+        let session = place_credentials(credentials, &home, r, env.tools)?;
+        Ok::<_, String>((req, cfg, session))
     })();
-    let (req, cfg) = match checked {
+    let (req, cfg, session) = match checked {
         Ok(v) => v,
         Err(reason) => {
             let line = control_line("refused ", reason.as_bytes());
@@ -773,14 +945,18 @@ pub fn wrapper(
     };
     match req {
         Request::Doctor { .. } => {
-            let code = doctor(r, &cfg, out);
+            let code = doctor(r, &cfg, env.tools, &session, out);
             u8::try_from(code).unwrap_or(1)
         }
         Request::Session { area, .. } => {
-            housekeeping(r, &cfg.checkout, &cfg.base_branch, out);
-            let (cwd, argv) = claude_command(&cfg, &area);
+            housekeeping(r, env.tools.git, &cfg.checkout, &cfg.base_branch, out);
+            let (cwd, argv) = claude_command(&cfg, &area, env.tools.claude);
+            // Never printed: the environment holds the tokens.
+            let child = ChildEnv::system()
+                .with(CLAUDE_TOKEN_VAR, session.claude_token)
+                .with(GH_TOKEN_VAR, session.gh_token);
             let _ = out.flush();
-            match r.run(&cwd, &argv) {
+            match r.run(&cwd, &argv, &child) {
                 Ok(code) => u8::try_from(code).unwrap_or(1),
                 Err(e) => {
                     say(out, &format!("session: cannot run claude: {e}"));
@@ -794,6 +970,7 @@ pub fn wrapper(
 /// `factoryctl session`, as systemd runs it: stdin and stdout are the connection.
 pub fn wrapper_main() -> ExitCode {
     let build = std::env::var_os("FACTORYCTL_BUILD");
+    let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
     let uid_of = |user: &str| {
         nix::unistd::User::from_name(user)
             .ok()
@@ -806,6 +983,10 @@ pub fn wrapper_main() -> ExitCode {
         uid: nix::unistd::geteuid().as_raw(),
         homes: &SystemHomes,
         uid_of: &uid_of,
+        template_root: Path::new(TEMPLATES_ROOT),
+        credentials: credentials.as_deref(),
+        tools: &SYSTEM_TOOLS,
+        private_home: &home_is_private,
     };
     // The socket itself, not `io::stdin()`: its buffer would hold bytes that a poll on the
     // descriptor cannot see.

@@ -72,6 +72,8 @@ fn table() {
         ("factoryctl run background m39", false),
         ("/usr/bin/factoryctl stop clear m39", false),
         ("factoryctl grant sessions m39 07 --count 9", false),
+        ("factoryctl accept config m39", false),
+        ("factoryctl stage config m39", false),
         (
             "socat - UNIX-CONNECT:/run/factoryctl/session-m39.sock",
             false,
