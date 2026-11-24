@@ -475,11 +475,26 @@ fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
                 "{key}: the source \"{source}\" of {target} must not hold . or .. parts"
             ));
         }
+        if clean(src).starts_with(clean(build_home)) {
+            return Err(format!(
+                "{key}: the source \"{source}\" of {target} is inside the build user's home, where a session could write it"
+            ));
+        }
         if let Some(b) = binds.iter().find(|b| t.starts_with(b) || b.starts_with(&t)) {
             return Err(format!(
                 "{key}: the target {} overlaps the bind {} in home.binds",
                 t.display(),
                 b.display()
+            ));
+        }
+        if let Some((other, _)) = read_only_binds
+            .iter()
+            .find(|(o, _): &&(PathBuf, PathBuf)| t.starts_with(o) || o.starts_with(&t))
+        {
+            return Err(format!(
+                "{key}: the targets {} and {} are nested (equal or one inside the other)",
+                other.display(),
+                t.display()
             ));
         }
         read_only_binds.push((t, PathBuf::from(source)));

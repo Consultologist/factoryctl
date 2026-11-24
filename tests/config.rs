@@ -421,7 +421,7 @@ fn problem(text: &str) -> String {
 #[test]
 fn home_table_required() {
     let e = problem(&with_home(""));
-    assert!(e.contains("home"), "{e}");
+    assert!(e.contains("missing field `home`"), "{e}");
 }
 
 #[test]
@@ -523,20 +523,77 @@ fn read_only_binds_source_absolute_target_under_home() {
     }
 }
 
+fn ro(binds: &str, entries: &str) -> String {
+    problem(&with_home(&format!(
+        "[home]\nbinds = {binds}\n[home.read_only_binds]\n{entries}"
+    )))
+}
+
 #[test]
 fn read_only_bind_target_not_in_a_bind() {
-    for target in ["~/Projects", "~/Projects/x", "~"] {
-        let target = if target == "~" { "~/" } else { target };
-        let e = problem(&with_home(&format!(
-            "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
-        )));
-        assert!(e.contains("home.read_only_binds"), "{target}: {e}");
+    for target in ["~/Projects", "~/Projects/x"] {
+        let e = ro(
+            "[\"~/Projects\"]",
+            &format!("\"{target}\" = \"/var/cache/x\"\n"),
+        );
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("overlaps"),
+            "{target}: {e}"
+        );
     }
-    // a target that holds a bind is just as wrong
-    let e = problem(&with_home(
-        "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"~/.cache\" = \"/var/cache/x\"\n\"~/Projects\" = \"/var/cache/y\"\n",
-    ));
-    assert!(e.contains("home.read_only_binds"), "{e}");
+}
+
+#[test]
+fn read_only_bind_target_holding_a_bind_refused() {
+    let e = ro("[\"~/a/b\"]", "\"~/a\" = \"/var/cache/x\"\n");
+    assert!(
+        e.contains("home.read_only_binds") && e.contains("overlaps"),
+        "{e}"
+    );
+}
+
+#[test]
+fn bare_tilde_target_refused() {
+    let e = ro("[\"~/Projects\"]", "\"~\" = \"/var/cache/x\"\n");
+    assert!(
+        e.contains("home.read_only_binds") && e.contains("must start with ~/"),
+        "{e}"
+    );
+}
+
+#[test]
+fn read_only_targets_not_duplicated_or_nested() {
+    for (row, entries) in [
+        (
+            "duplicate",
+            "\"~/.n\" = \"/var/cache/x\"\n\"~/.n/\" = \"/var/cache/y\"\n",
+        ),
+        (
+            "nested",
+            "\"~/a\" = \"/var/cache/x\"\n\"~/a/b\" = \"/var/cache/y\"\n",
+        ),
+    ] {
+        let e = ro("[\"~/Projects\"]", entries);
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("nested"),
+            "{row}: {e}"
+        );
+    }
+}
+
+#[test]
+fn read_only_source_not_in_the_home() {
+    for (row, source) in [
+        ("in the home", "/home/builder/cache"),
+        ("in a bind", "/home/builder/Projects/cache"),
+        ("the home itself", "/home/builder"),
+    ] {
+        let e = ro("[\"~/Projects\"]", &format!("\"~/.n\" = \"{source}\"\n"));
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("inside the build user's home"),
+            "{row}: {e}"
+        );
+    }
 }
 
 #[test]
