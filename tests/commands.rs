@@ -2298,6 +2298,64 @@ fn foreground_with_records_a_failure_after_the_lock() {
     );
 }
 
+/// A notifier that can be handed out as a `Box<dyn Notifier>` and still read afterwards.
+#[derive(Clone, Default)]
+struct SharedRec(std::sync::Arc<Mutex<Vec<(String, String)>>>);
+
+impl Notifier for SharedRec {
+    fn notify(&self, title: &str, message: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((title.to_string(), message.to_string()));
+        Ok(())
+    }
+}
+
+/// A run is never silent: when the event log cannot be opened after the lock, a background
+/// run notifies the error (nobody is at a terminal); a foreground run prints it, as before.
+/// Both exit 5.
+#[test]
+fn log_not_opened_after_the_lock_notifies_in_the_background() {
+    for (row, background, notified) in [("background", true, 1), ("foreground", false, 0)] {
+        let fx = Fx::new();
+        fx.paths.ensure().unwrap();
+        // A folder in the log's place: opening it to append fails.
+        std::fs::create_dir_all(fx.paths.driver_log()).unwrap();
+        let rec = SharedRec::default();
+        let factory = {
+            let rec = rec.clone();
+            move |_: &BuildConfig| Box::new(rec.clone()) as Box<dyn Notifier>
+        };
+        let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
+        let check =
+            |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
+                Ok(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap())
+            };
+        let w = run::Wiring {
+            load: &load,
+            check: &check,
+            notifier: &factory,
+            clock: &WiringClock,
+        };
+        let mut err = Vec::new();
+        let code = run::foreground_with("m39", None, background, &w, &|| Ok(()), &mut err);
+        assert_eq!(code, 5, "row {row}");
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("driver.log"), "row {row}: {err}");
+        let sent = rec.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), notified, "row {row}: {sent:?}");
+        if notified == 1 {
+            assert_eq!(sent[0].0, "factoryctl m39", "row {row}");
+            assert!(sent[0].1.contains("driver.log"), "row {row}: {sent:?}");
+        }
+        assert!(
+            !RunLock::is_held_in(&fx.lock_dir, "m39").unwrap(),
+            "row {row}"
+        );
+    }
+}
+
 // ---- grant and accept when the event cannot be written ----
 
 /// The change was made, but the event could not be written: said as such, and an error.

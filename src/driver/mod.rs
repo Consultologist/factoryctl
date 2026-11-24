@@ -682,7 +682,8 @@ fn note(log: &Path, line: &str) {
 }
 
 /// Writes one event, then notifies when it is one that notifies. A failed notification is
-/// printed and the run goes on; a failed write ends the run.
+/// printed and the run goes on; a failed write ends the run, after the notification is still
+/// sent (a run is never silent, even when its log cannot be written).
 fn emit(d: &Driver, event: Event) -> Step {
     let time = d.clock.now();
     let message = notifies(&event).then(|| {
@@ -694,12 +695,12 @@ fn emit(d: &Driver, event: Event) -> Step {
             event: event.clone(),
         })
     });
-    if let Err(e) = d.log.write_at(time, event) {
+    let written = d.log.write_at(time, event);
+    if let Err(e) = &written {
         eprintln!(
             "factoryctl: cannot write {}: {e}",
             d.paths.driver_log().display()
         );
-        return Err(Halt::LogFailed);
     }
     if let Some(message) = message
         && let Err(e) = d
@@ -708,5 +709,5 @@ fn emit(d: &Driver, event: Event) -> Step {
     {
         eprintln!("factoryctl: the notification failed: {e}");
     }
-    Ok(())
+    written.map_err(|_| Halt::LogFailed)
 }

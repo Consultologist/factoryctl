@@ -396,8 +396,12 @@ fn foreground_inner(
         Ok(l) => l.with_echo(|line| {
             let _ = writeln!(std::io::stdout(), "{}", plain(line));
         }),
+        // No log to write `run_ended` to: printed, and notified in a background run, which
+        // nobody watches, so it is never silent. The lock is released on return.
         Err(e) => {
-            let _ = writeln!(err, "factoryctl: {}: {e}", paths.driver_log().display());
+            let problems = [format!("{}: {e}", paths.driver_log().display())];
+            print_problems(err, &problems);
+            notify_early(&setup, &problems, err);
             return 5;
         }
     };

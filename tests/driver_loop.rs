@@ -1163,6 +1163,28 @@ fn event_write_failure_exits_3() {
     );
 }
 
+/// A run is never silent: an event that notifies still notifies when it cannot be written
+/// (here `run_started`, then `run_ended`), and the run still ends for the owner.
+#[test]
+fn event_write_failure_still_notifies() {
+    let w = world(&["07"]);
+    std::os::unix::fs::symlink("/dev/full", w.paths.driver_log()).unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|(t, _)| t == "factoryctl m39"), "{sent:?}");
+    assert!(
+        sent[0].1.contains("07"),
+        "run_started names its areas: {sent:?}"
+    );
+    assert!(sent[1].1.contains("owner"), "run_ended: {sent:?}");
+}
+
 // ---- the process probe ----
 
 fn proc_entry(root: &Path, pid: &str, status: &str) {
