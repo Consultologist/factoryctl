@@ -175,11 +175,17 @@ fn symlink_not_followed() {
     fs::create_dir_all(f.home().join(".claude/rules/sub")).unwrap();
     symlink("../style.md", f.home().join(".claude/rules/sub/up.md")).unwrap();
     symlink("sub", f.home().join(".claude/rules/folder")).unwrap();
+    symlink("sub/../style.md", f.home().join(".claude/rules/back.md")).unwrap();
+    fs::create_dir_all(f.home().join(".claude/plugins/p/q")).unwrap();
+    fs::write(f.home().join(".claude/plugins/r"), "r").unwrap();
+    symlink("../../r", f.home().join(".claude/plugins/p/q/l")).unwrap();
     let got = f.collect();
     for (key, target) in [
         ("home/.claude/rules/alias.md", "style.md"),
         ("home/.claude/rules/sub/up.md", "../style.md"),
         ("home/.claude/rules/folder", "sub"),
+        ("home/.claude/rules/back.md", "sub/../style.md"),
+        ("home/.claude/plugins/p/q/l", "../../r"),
     ] {
         assert_eq!(
             got.0[key],
@@ -229,10 +235,40 @@ fn links_leaving_their_item_refused() {
             "home/.claude/rules",
         ),
         (
-            "a .. after a name of its own (that name could be a link)",
+            "a .. after a name of its own that is a link",
             ".claude/rules/c.md",
-            "sub/../style.md",
+            "lnk/../style.md",
             "home/.claude/rules",
+        ),
+        (
+            "a .. after a name of its own that is a link, one folder up",
+            ".claude/rules/sub/e.md",
+            "../lnk/../style.md",
+            "home/.claude/rules",
+        ),
+        (
+            "a .. after a name of its own that does not exist",
+            ".claude/rules/d.md",
+            "none/../style.md",
+            "home/.claude/rules",
+        ),
+        (
+            "out of the item root's own folder",
+            ".claude/plugins/l",
+            "../x",
+            "home/.claude/plugins",
+        ),
+        (
+            "out of the item and back in",
+            ".claude/plugins/l2",
+            "../plugins/x",
+            "home/.claude/plugins",
+        ),
+        (
+            "one level too far",
+            ".claude/plugins/p/l",
+            "../../r",
+            "home/.claude/plugins",
         ),
         (
             "dangling out of the item",
@@ -258,6 +294,10 @@ fn links_leaving_their_item_refused() {
         let f = Fixture::new();
         fs::create_dir_all(f.home().join(".claude/rules/sub")).unwrap();
         fs::create_dir_all(f.home().join(".claude/agents")).unwrap();
+        fs::create_dir_all(f.home().join(".claude/plugins/p")).unwrap();
+        symlink("sub", f.home().join(".claude/rules/lnk")).unwrap();
+        // A real folder of the same name one level down, where a wrong base would look.
+        fs::create_dir_all(f.home().join(".claude/rules/sub/lnk")).unwrap();
         let link = f.home().join(path);
         let _ = fs::remove_file(&link);
         symlink(target, &link).unwrap();

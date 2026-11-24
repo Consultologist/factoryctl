@@ -566,10 +566,9 @@ impl Walker {
         }
     }
 
-    /// A link inside the item `item` (a key): accepted only when its target text is relative and,
-    /// taken lexically from the link's folder, stays strictly inside `item` without a `..` that
-    /// undoes a name of its own (which could itself be a link). Nothing about the target is read:
-    /// a refusal names only the link.
+    /// A link inside the item `item` (a key): accepted only when its target text is relative and
+    /// stays strictly inside `item` ([`lexically_within`]). Nothing outside the item is read and
+    /// the target is never resolved: a refusal names only the link.
     fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String, item: &str) {
         let refused = |key: &str| {
             format!("{key}: a link in the build user's configuration may point only within {item}")
@@ -581,44 +580,61 @@ impl Walker {
         let Ok(target) = target.into_string() else {
             return self.fail(refused(&key));
         };
-        if !lexically_within(&key, &target, item) {
+        if !lexically_within(dir, &key, &target, item) {
             return self.fail(refused(&key));
         }
         self.record(key, Entry::Link { target });
     }
 }
 
-/// Whether the link at `key` whose text is `target` stays, by text alone, strictly inside the
-/// item `item`: relative, and every `..` taken from the link's own folder (real folders, walked
-/// without following), never from a name the target itself added.
-fn lexically_within(key: &str, target: &str, item: &str) -> bool {
+/// Whether the link at `key` (in the folder `dir`) whose text is `target` stays strictly inside
+/// the item `item`, by its text alone: it must be relative, and its `.` and `..` are taken on a
+/// stack of the folders **below the item root** only, starting at the link's own folder; a `..`
+/// that would pop from an empty stack refuses the link, whatever follows. A `..` that undoes a
+/// name the target itself added is allowed only when every such name so far is a real folder
+/// (checked in the item, without following): otherwise the kernel would take the `..` from where
+/// a link leads.
+fn lexically_within(dir: &Folder, key: &str, target: &str, item: &str) -> bool {
     if target.is_empty() || target.starts_with('/') {
         return false;
     }
-    let Some((folder, _)) = key.rsplit_once('/') else {
+    let Some(below) = key.strip_prefix(item).and_then(|r| r.strip_prefix('/')) else {
         return false;
     };
-    let mut parts: Vec<&str> = folder.split('/').collect();
-    let mut own = 0;
+    let mut stack: Vec<&str> = below.split('/').collect();
+    stack.pop(); // the link's own name: the stack is its folder
+    // The target's path from the link's folder as the kernel walks it: `ups` leading `..`
+    // (physical parents of real folders), then the names it added.
+    let mut ups = 0;
+    let mut own: Vec<&str> = Vec::new();
     for part in target.split('/') {
         match part {
             "" | "." => {}
             ".." => {
-                if own > 0 {
+                if own.is_empty() {
+                    ups += 1;
+                } else {
+                    let real = (1..=own.len()).all(|n| {
+                        let mut path = vec![".."; ups];
+                        path.extend_from_slice(&own[..n]);
+                        matches!(kind(&dir.fd, &path.join("/")), Ok(Kind::Dir(_)))
+                    });
+                    if !real {
+                        return false;
+                    }
+                    own.pop();
+                }
+                if stack.pop().is_none() {
                     return false;
                 }
-                parts.pop();
             }
             name => {
-                parts.push(name);
-                own += 1;
+                stack.push(name);
+                own.push(name);
             }
         }
     }
-    let resolved = parts.join("/");
-    resolved
-        .strip_prefix(item)
-        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    !stack.is_empty()
 }
 
 /// The files and folders of a git dir that git reads.
