@@ -756,6 +756,48 @@ as_root "rm -r $TEMPLATE/ms-playwright"
 session mount-gone
 check "6. removed: ready again" [ "$(first mount-gone)" = "factoryctl: ready" ]
 
+# Row 6, the final review's additions: a template link into ~/Projects, a staged token, and a
+# staged accept while a hook is planted in a persistent folder's repository.
+as_root "ln -s ../Projects/m39/evil.json $TEMPLATE/.claude/evil.json"
+r0=$(runs)
+session link-bind
+check "6. a template link into ~/Projects put there by root: refused naming it and the bind" \
+    sh -c "head -n1 '$WORK/link-bind.out' | grep -q '^factoryctl: refused.*~/.claude/evil.json: a link in the template that reaches the persistent folder ~/Projects'"
+check "6. the link into ~/Projects: no session" [ "$(runs)" = "$r0" ]
+as_root "rm $TEMPLATE/.claude/evil.json"
+as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
+as_driver "ln -s ../Projects/m39/evil.json $STATE/home-next/.claude/evil.json"
+accept_staged y accept-link
+check "6. a staged link into ~/Projects: refused (exit 1), naming it, no request written" \
+    sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/evil.json: a link in the template that reaches the persistent folder ~/Projects' '$WORK/accept-link.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
+unstage
+# A placeholder token of the Claude Code shape, made here (never a real one).
+tok="sk-ant-oat01-$(printf 'Zq7x%.0s' $(seq 12))"
+as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
+as_driver "printf '{\n  \"env\": { \"CLAUDE_CODE_OAUTH_TOKEN\": \"$tok\" }\n}\n' > $STATE/home-next/.claude/settings.json"
+accept_staged y accept-token
+check "6. a staged file holding an sk-ant- token: refused (exit 1), naming the file" \
+    sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/settings.json: looks like a secret' '$WORK/accept-token.out'"
+check "6. the token: never printed, and no request written" \
+    sh -c "! grep -q Zq7x '$WORK/accept-token.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
+unstage
+as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
+as_driver "printf '# a staged rule\n' > $STATE/home-next/.claude/rules/staged.md"
+accept_staged y accept-unseen
+check "6. a staged accept: confirmed (exit 0)" [ "$ACC_RC" = 0 ]
+as_builder 'printf "#!/bin/sh\n" > ~/Projects/Repo.x/.git/hooks/post-checkout && chmod +x ~/Projects/Repo.x/.git/hooks/post-checkout'
+r0=$(runs)
+session unseen
+check "6. a hook planted in a bind repository with a staged accept pending: refused naming the hook" \
+    sh -c "head -n1 '$WORK/unseen.out' | grep -q '^factoryctl: refused.*changes outside the template were not part of the staged copy: .*Repo.x/.git/hooks/post-checkout (added); accept them first with factoryctl accept config m39 (no staged copy)'"
+check "6. the unseen change: no session, the staged rule not installed" \
+    sh -c "[ '$(runs)' = '$r0' ] && ! docker exec '$NAME' test -e $TEMPLATE/.claude/rules/staged.md"
+withdraw
+unstage
+as_builder 'rm ~/Projects/Repo.x/.git/hooks/post-checkout'
+session unseen-gone
+check "6. the hook removed, the request withdrawn: ready again" [ "$(first unseen-gone)" = "factoryctl: ready" ]
+
 # ---------------------------------------------------------------------------------------------
 # 3b's rows, adjusted for the template.
 as_root "printf '[Service]\nExecStopPost=\n' > '$DROPINS/nopost.conf' && systemctl daemon-reload"
@@ -835,7 +877,7 @@ as_builder 'cd Projects/m39 && git worktree add -q ../worktrees/area-01 -b area-
 r0=$(runs)
 session proc-gitdir
 check "12. a worktree .git through /proc/self/cwd: refused, naming the planted worktree (the reason may differ from 3b's)" \
-    glob "$(first proc-gitdir)" 'factoryctl: refused *worktrees/area-01*'
+    glob "$(first proc-gitdir)" 'factoryctl: refused *worktrees/area-01[!b]*'
 check "12. a worktree .git through /proc/self/cwd: no session, nothing planted ran" \
     sh -c "[ '$(runs)' = '$r0' ] && ! docker exec '$NAME' test -e /home/builder/Projects/planted-ran-fsmonitor"
 as_builder 'rm -rf Projects/worktrees/area-01 && cd Projects/m39 && git worktree prune && git branch -q -D area-01'

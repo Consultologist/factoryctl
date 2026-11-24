@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# HISTORICAL: Task 1's probe of the mounts (plan 3c, 2026-11-24), kept as the evidence for the
+# design. Its read-only bind target `~/.cache/ro` is now refused by the config (every bind and
+# read-only target must be a folder directly in the home, not starting with `.`; ruling F1), so it
+# renders its own unit by hand and no longer matches a config factoryctl accepts. The current test
+# is run.sh.
+#
 # The per-session home's mounts under systemd, probed (plan 3c, Task 1). Standalone: no factoryctl
 # code. Builds tests/container/Dockerfile with placeholder files where it expects factoryctl's
 # binary, config and units, starts it privileged with its own cgroup namespace, installs a

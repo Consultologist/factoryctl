@@ -382,3 +382,9 @@ NuGet folder comes from `ProtectSystem=strict` (only the error was seen, not whi
 and that it was OpenSSH's `UpdateHostKeys` that added the two keys to `~/.ssh/known_hosts` (the
 added keys were seen, not the mechanism). The correction paragraph's re-run used the binary
 `run.sh` built from the tree at `3c09b2a`, whose `src/` is that of `64c39a9`.
+- Re-run 2026-11-24 after the final review's fix wave, with the binary `run.sh` built from the
+  tree at `e8519fa` plus the new rows: `tests/container/run.sh` **118 passed, 0 failed** (new rows in
+  row 6: a template link into `~/Projects` refused, by the root step and by `accept config`; a
+  staged file holding an `sk-ant-` placeholder token refused, never printed; a staged accept
+  refused while a hook is planted in `~/Projects/Repo.x`, naming it; and the `/proc/self/cwd`
+  row's pattern tightened to `area-01` alone); `tests/container/home-probe.sh` 17 of 17.
