@@ -19,6 +19,7 @@ fn call(
         &[],
         &[],
         stop,
+        None,
     )
 }
 
@@ -216,6 +217,7 @@ impl World {
             &self.binds,
             &[],
             self.tmp.path(),
+            None,
         )
     }
 }
@@ -356,6 +358,7 @@ fn read_only_target_mount_point_checked() {
         &w.binds,
         &[w.home.join(".ssh")],
         w.tmp.path(),
+        None,
     )
     .unwrap_err();
     assert!(errs.iter().any(|e| e.ends_with("tpl/.ssh")), "{errs:?}");
@@ -372,6 +375,7 @@ fn relative_bind_refused() {
         &[PathBuf::from("Projects")],
         &[],
         w.tmp.path(),
+        None,
     )
     .unwrap_err();
     assert!(errs.iter().any(|e| e.contains("relative")), "{errs:?}");
@@ -396,6 +400,7 @@ fn worktrees_under_a_bind_levels_checked() {
         &w.binds,
         &[],
         w.tmp.path(),
+        None,
     );
     let mut want = vec![t, real];
     want.sort();
@@ -413,6 +418,40 @@ fn template_itself_a_link_refused() {
     assert!(
         errs.iter()
             .any(|e| e.contains("a link in the template") && e.ends_with("tpl")),
+        "{errs:?}"
+    );
+}
+
+/// With `skipped` (`accept config`, as the driver user), a persistent folder that cannot be looked
+/// at for lack of permission is skipped and named, not an error; without it (the root step) it
+/// stays an error. A level of the template is still checked.
+#[test]
+fn unreadable_bind_skipped_only_when_asked() {
+    if unsafe { libc_geteuid() } == 0 {
+        return; // root ignores the mode
+    }
+    let w = world();
+    fs::write(w.template.join("CLAUDE.md"), "rules").unwrap();
+    fs::set_permissions(&w.home, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut skipped = Vec::new();
+    let asked = instruction_files_above(
+        &w.checkout,
+        None,
+        &w.home,
+        &w.template,
+        &w.binds,
+        &[],
+        w.tmp.path(),
+        Some(&mut skipped),
+    );
+    let root = w.run();
+    fs::set_permissions(&w.home, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(asked, Ok(vec![w.template.join("CLAUDE.md")]));
+    skipped.sort();
+    assert_eq!(skipped, vec![w.home.join("Projects"), w.checkout.clone()]);
+    let errs = root.unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("Permission denied")),
         "{errs:?}"
     );
 }

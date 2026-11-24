@@ -145,8 +145,28 @@ fn review_staged(
     // Opened and read exactly as the root step reads it, so the hash is the one it checks.
     let dir = open_staged(&path).map_err(refused)?;
     let above_worktrees = nearest_existing(&cfg.worktrees);
-    let above = instruction_files_with(cfg, &home, &above_worktrees, &path, staging.above_stop);
+    // Run as the driver user, who may not read the build user's home (`0750`, as `useradd` makes
+    // it on Ubuntu): a persistent folder it cannot read is skipped and named; the root step, as
+    // root, checks it at the install. The template's levels are checked here either way.
+    let mut skipped = Vec::new();
+    let above = instruction_files_with(
+        cfg,
+        &home,
+        &above_worktrees,
+        &path,
+        staging.above_stop,
+        Some(&mut skipped),
+    );
     let fp = read_staged(&dir, &path, above).map_err(refused)?;
+    skipped.sort();
+    for folder in &skipped {
+        writeln!(
+            out,
+            "{}: not readable by the driver user; checked by the root step at install",
+            folder.display()
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let hash = content_hash(&normalised(&fp));
     let template = staging.template;
     let current = match std::fs::symlink_metadata(template) {

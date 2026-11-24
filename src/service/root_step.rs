@@ -467,7 +467,14 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     // Found once, for the three checks below.
     let above_worktrees = nearest_existing(&cfg.worktrees);
     let above_with = |template: &Path| {
-        instruction_files_with(&cfg, &home, &above_worktrees, template, env.above_stop)
+        instruction_files_with(
+            &cfg,
+            &home,
+            &above_worktrees,
+            template,
+            env.above_stop,
+            None,
+        )
     };
     // The staged copy, opened once from `/` one component at a time without following a link
     // (the driver user owns the folders on its path): read for the decision, then copied, from
@@ -664,13 +671,16 @@ pub(crate) fn nearest_existing(worktrees: &Path) -> PathBuf {
 /// The instruction files a session of `cfg` would see above the checkout and the worktrees
 /// folder (`above_worktrees`, from [`nearest_existing`]) with `template` as its home (`home` the
 /// build user's), searched up to `stop` ([`instruction_files_above`]): for the template, and for
-/// a staged copy (by the root step and by `accept config` alike).
+/// a staged copy (by the root step and by `accept config` alike). `skipped`: `None` for the root
+/// step; `accept config`'s list of the persistent folders it may not read
+/// ([`instruction_files_above`]).
 pub(crate) fn instruction_files_with(
     cfg: &BuildConfig,
     home: &Path,
     above_worktrees: &Path,
     template: &Path,
     stop: &Path,
+    skipped: Option<&mut Vec<PathBuf>>,
 ) -> Result<Vec<PathBuf>, Vec<String>> {
     let read_only_targets: Vec<PathBuf> = cfg
         .home
@@ -686,6 +696,7 @@ pub(crate) fn instruction_files_with(
         &cfg.home.binds,
         &read_only_targets,
         stop,
+        skipped,
     )
 }
 

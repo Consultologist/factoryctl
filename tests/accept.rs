@@ -499,3 +499,50 @@ fn stage_and_accept_require_driver_user() {
     );
     assert!(!fx.paths.accept_config().exists());
 }
+
+/// The build user's home as `useradd` makes it on Ubuntu (`0750`) is closed to the driver user,
+/// so `accept config` cannot read the real persistent folders above the checkout. It skips each
+/// with a note (the root step, as root, checks them at the install), and still checks the
+/// template's levels. Closed here with mode `0600`: the owner cannot pass through either.
+#[test]
+fn accept_skips_persistent_folders_the_driver_cannot_read() {
+    if nix::unistd::geteuid().is_root() {
+        return; // root ignores the mode
+    }
+    let fx = Fx::new();
+    fx.stage().unwrap();
+    fs::write(fx.staged().join(".claude/settings.json"), "{\"a\":2}\n").unwrap();
+    let home = fx.tmp.path().join("home/builder");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o600)).unwrap();
+    let (r, out, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    r.unwrap();
+    let note = format!(
+        "{}: not readable by the driver user; checked by the root step at install",
+        home.join("Projects").display()
+    );
+    assert!(out.contains(&note), "{out}");
+    assert!(fx.request().unwrap().staged.is_some());
+}
+
+/// With the persistent folders closed to the driver user, an instruction file at a template level
+/// above the checkout is still refused.
+#[test]
+fn accept_still_checks_the_template_levels_when_folders_are_closed() {
+    if nix::unistd::geteuid().is_root() {
+        return; // root ignores the mode
+    }
+    let fx = Fx::new();
+    fx.stage().unwrap();
+    fs::write(fx.staged().join("CLAUDE.md"), "rules").unwrap();
+    let home = fx.tmp.path().join("home/builder");
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o600)).unwrap();
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("Claude Code instruction files a session would see above the checkout"),
+        "{e}"
+    );
+    assert_eq!(fx.request(), None);
+}

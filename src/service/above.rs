@@ -31,6 +31,13 @@ const NAMES: [&str; 4] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude"
 /// link would show Claude Code other parent folders than the path text does. A folder not under
 /// `stop_at`, or a candidate that cannot be checked for a reason other than being absent, is an
 /// error naming it.
+///
+/// With `skipped` (`accept config`, run as the driver user), a real folder at or under one of
+/// `binds` that cannot be looked at for lack of permission (`EACCES`: the build user's home is
+/// closed to the driver user, as `useradd` makes it on Ubuntu) is not an error: it is added to
+/// `skipped`, once, and not searched. The root step passes `None`: as root it reads them all, and
+/// every such error stays an error. The template's levels are checked either way.
+#[allow(clippy::too_many_arguments)]
 pub fn instruction_files_above(
     checkout: &Path,
     worktrees: Option<&Path>,
@@ -39,6 +46,7 @@ pub fn instruction_files_above(
     binds: &[PathBuf],
     read_only_targets: &[PathBuf],
     stop_at: &Path,
+    mut skipped: Option<&mut Vec<PathBuf>>,
 ) -> Result<Vec<PathBuf>, Vec<String>> {
     let mut dirs = vec![(checkout, 1)];
     dirs.extend(worktrees.map(|w| (w, 0)));
@@ -114,6 +122,7 @@ pub fn instruction_files_above(
                     component.display()
                 )),
                 Ok(_) => {}
+                Err(e) if denied_in_a_bind(&e, component, &binds_abs, &mut skipped) => {}
                 Err(e) => errors.push(format!(
                     "{}: {} (in the path of {})",
                     component.display(),
@@ -143,7 +152,9 @@ pub fn instruction_files_above(
                 Ok(rel) => {
                     let at_top = rel.as_os_str().is_empty();
                     match template_level(template, rel) {
-                        Ok(true) => scan(&template.join(rel), !at_top, &mut found, &mut errors),
+                        Ok(true) => {
+                            scan(&template.join(rel), !at_top, false, &mut found, &mut errors);
+                        }
                         Ok(false) => {}
                         Err(e) => push_once(&mut errors, e),
                     }
@@ -151,7 +162,19 @@ pub fn instruction_files_above(
                 }
             };
             if let Some((folder, claude)) = level {
-                scan(&folder, claude, &mut found, &mut errors);
+                if let Some(s) = skipped.as_deref()
+                    && s.iter().any(|p| folder.starts_with(p))
+                {
+                    continue;
+                }
+                // A candidate the driver user may not look at: the folder is skipped as a whole.
+                let may_skip = skipped.is_some() && binds_abs.iter().any(|b| folder.starts_with(b));
+                if scan(&folder, claude, may_skip, &mut found, &mut errors)
+                    && let Some(s) = skipped.as_deref_mut()
+                    && !s.contains(&folder)
+                {
+                    s.push(folder);
+                }
             }
         }
     }
@@ -160,6 +183,26 @@ pub fn instruction_files_above(
     } else {
         Err(errors)
     }
+}
+
+/// Whether `e`, met at `path`, is a lack of permission at or under one of `binds` while
+/// `skipped` is given: then `path` is added to it (once).
+fn denied_in_a_bind(
+    e: &std::io::Error,
+    path: &Path,
+    binds: &[PathBuf],
+    skipped: &mut Option<&mut Vec<PathBuf>>,
+) -> bool {
+    let Some(s) = skipped.as_deref_mut() else {
+        return false;
+    };
+    if e.kind() != ErrorKind::PermissionDenied || !binds.iter().any(|b| path.starts_with(b)) {
+        return false;
+    }
+    if !s.iter().any(|p| p == path) {
+        s.push(path.to_path_buf());
+    }
+    true
 }
 
 fn push_once(errors: &mut Vec<String>, e: String) {
@@ -215,13 +258,15 @@ fn template_level(template: &Path, rel: &Path) -> Result<bool, String> {
 }
 
 /// Looks at each instruction file's name in `folder`: any present entry is found, an error other
-/// than not-found is an error. Nothing is followed or opened.
+/// than not-found is an error. Nothing is followed or opened. With `skip_denied`, a lack of
+/// permission stops the scan and returns `true` (the folder is skipped), instead of an error.
 fn scan(
     folder: &Path,
     count_dot_claude: bool,
+    skip_denied: bool,
     found: &mut BTreeSet<PathBuf>,
     errors: &mut Vec<String>,
-) {
+) -> bool {
     for name in NAMES {
         if name == ".claude" && !count_dot_claude {
             continue;
@@ -232,7 +277,9 @@ fn scan(
                 found.insert(candidate);
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if skip_denied && e.kind() == ErrorKind::PermissionDenied => return true,
             Err(e) => errors.push(format!("{}: {e}", candidate.display())),
         }
     }
+    false
 }
