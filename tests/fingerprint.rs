@@ -2410,11 +2410,19 @@ fn template_link_into_table() {
         ("l", ".cache/ro", Some(".cache/ro")),
         // Through a mount point and back out: the walk was in it.
         ("l", "Projects/../.gitconfig", Some("Projects")),
+        // Above a mount point: the home itself, or a folder holding one.
+        ("a", ".", Some("Projects")),
+        ("d/a", "..", Some("Projects")),
+        ("d/e/a", "../..", Some("Projects")),
+        ("l", ".cache", Some(".cache/ro")),
+        ("d/l", "../.cache", Some(".cache/ro")),
+        (".cache/l", ".", Some(".cache/ro")),
+        // Through the home on the way to a file beside the points: fine.
+        ("d/l", "../.gitconfig", None),
         ("l", ".gitconfig", None),
         ("l", "Projects2", None),
-        ("l", ".cache", None),
         ("l", ".cache/rox", None),
-        ("d/l", "../.cache", None),
+        ("d/l", ".", None),
         // Out of the home: the link rule refuses it on its own.
         ("l", "../Projects", None),
         ("l", "/home/builder/Projects", None),
@@ -2424,6 +2432,40 @@ fn template_link_into_table() {
         let got = template_link_into(rel, target, &points);
         if got.map(|p| p.to_str().unwrap()) != want {
             failures.push(format!("{rel} -> {target}: {got:?}, not {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A template link whose text goes through another link of the template (a chain) is refused
+/// by the fingerprint: the kernel would resolve it where no check looked.
+#[test]
+fn template_link_chain_refused() {
+    let rows: Vec<(&str, &str, bool)> = vec![
+        ("r", "c/x", false),
+        ("d/r", "../c/x", false),
+        ("r", "d/x", true),
+        // The last component a link: a link to a link, each judged on its own.
+        ("r", "c", true),
+    ];
+    let mut failures = Vec::new();
+    for (link, target, ok) in rows {
+        let f = Fixture::new();
+        let t = f.template();
+        fs::create_dir_all(t.join("d")).unwrap();
+        fs::write(t.join("d/x"), "x").unwrap();
+        symlink("d", t.join("c")).unwrap();
+        symlink(target, t.join(link)).unwrap();
+        let got = collect(&f.sources());
+        let fine = match (&got, ok) {
+            (Ok(_), true) => true,
+            (Err(e), false) => e.iter().any(|e| {
+                e.starts_with(&format!("~/{link}: ")) && e.contains("through another of its links")
+            }),
+            _ => false,
+        };
+        if !fine {
+            failures.push(format!("{link} -> {target}: {got:?}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

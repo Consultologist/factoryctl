@@ -911,7 +911,7 @@ fn template_link_into_a_bind_refused() {
     symlink("../Projects/evil/settings.json", &at).unwrap();
     assert_refused(
         &w.run(),
-        "~/.claude/settings.json: a link in the template into the persistent folder ~/Projects",
+        "~/.claude/settings.json: a link in the template that reaches the persistent folder ~/Projects",
     );
 }
 
@@ -1864,13 +1864,32 @@ fn staged_copy_failing_template_checks_refused() {
                 fs::remove_file(&at).unwrap();
                 symlink("../Projects/evil/settings.json", &at).unwrap();
             },
-            "~/.claude/settings.json: a link in the template into the persistent folder \
+            "~/.claude/settings.json: a link in the template that reaches the persistent folder \
              ~/Projects",
+        ),
+        (
+            "a link to the home itself",
+            |w| symlink(".", w.staged().join("a")).unwrap(),
+            // The home holds ~/Projects; the link rule refuses it already (it leaves no name).
+            "~/a: a link in the template",
+        ),
+        (
+            "a link in a folder up to the home",
+            |w| symlink("..", w.staged().join(".claude/a")).unwrap(),
+            "~/.claude/a: a link in the template",
+        ),
+        (
+            "a two-link chain",
+            |w| {
+                symlink(".claude", w.staged().join("c")).unwrap();
+                symlink("c/rules", w.staged().join("r")).unwrap();
+            },
+            "~/r: a link in the template through another of its links",
         ),
         (
             "a link to a persistent folder itself",
             |w| symlink("Projects", w.staged().join("p")).unwrap(),
-            "~/p: a link in the template into the persistent folder ~/Projects",
+            "~/p: a link in the template that reaches the persistent folder ~/Projects",
         ),
         (
             "a link",

@@ -780,7 +780,7 @@ pub(crate) fn links_into_binds(fp: &Fingerprint, points: &[PathBuf]) -> Vec<Stri
                 (Some(rel), Entry::Link { target }) => {
                     template_link_into(rel, target, points).map(|p| {
                         format!(
-                            "{}: a link in the template into the persistent folder ~/{}, whose \
+                            "{}: a link in the template that reaches the persistent folder ~/{}, whose \
                          files no check of the template sees",
                             shown(key),
                             p.display()

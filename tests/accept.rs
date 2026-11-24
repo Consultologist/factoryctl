@@ -319,7 +319,7 @@ fn accept_refuses_link_into_a_bind() {
     let e = r.unwrap_err();
     assert!(
         e.contains(
-            "~/.claude/settings.json: a link in the template into the persistent folder \
+            "~/.claude/settings.json: a link in the template that reaches the persistent folder \
              ~/Projects"
         ),
         "{e}"

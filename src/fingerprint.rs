@@ -1031,24 +1031,34 @@ impl Walker {
         if !lexically_within(&dir.fd, &key, &target, item) {
             return self.fail(refused(&key));
         }
+        if below.is_some() && !no_link_chain(&dir.fd, &target) {
+            return self.fail(format!(
+                "{}: a link in the template through another of its links, which the kernel \
+                 would follow where no check looked",
+                shown(&key)
+            ));
+        }
         self.record(key, Entry::Link { target });
     }
 }
 
 /// The template's link rule, as the fingerprint judges it, for a copy of the template made after
 /// it: whether the link at `rel` (its `/`-separated path in the template), in the folder open as
-/// `dir`, whose text is `target`, stays strictly inside the template ([`lexically_within`]).
+/// `dir`, whose text is `target`, stays strictly inside the template ([`lexically_within`]),
+/// through no other link ([`no_link_chain`]).
 pub(crate) fn template_link_within(dir: &OwnedFd, rel: &str, target: &str) -> bool {
     lexically_within(dir, &format!("{TEMPLATE}/{rel}"), target, TEMPLATE)
+        && no_link_chain(dir, target)
 }
 
 /// The persistent folder (one of `points`: the mount points of `home.binds` and
 /// `home.read_only_binds`, relative to the home) that the template's link at `rel` (its
-/// `/`-separated path in the template, the session's home), whose text is `target`, leads into:
-/// the first its walk is ever at or below, `.` and `..` taken by the text on a stack of names
-/// from the link's folder ([`lexically_within`]'s walk). A session would read a bind's file
-/// through such a link, which no check of the template saw. `None` for a link that stays out of
-/// every point, and for one the link rule refuses anyway (absolute, or out of the home).
+/// `/`-separated path in the template, the session's home), whose text is `target`, reaches:
+/// one its walk is ever at or below, `.` and `..` taken by the text on a stack of names from the
+/// link's folder ([`lexically_within`]'s walk), or one its end is above (the home itself, or a
+/// folder holding a mount point, through which a path reaches the bind). A session would read a
+/// bind's file through such a link, which no check of the template saw. `None` for a link that
+/// reaches none, and for one the link rule refuses anyway (absolute, or out of the home).
 pub fn template_link_into<'p>(
     rel: &str,
     target: &str,
@@ -1059,8 +1069,9 @@ pub fn template_link_into<'p>(
     }
     let mut stack: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
     stack.pop(); // the link's own name: the stack is its folder
+    let path = |stack: &[&str]| stack.iter().collect::<PathBuf>();
     let into = |stack: &[&str]| {
-        let at: PathBuf = stack.iter().collect();
+        let at = path(stack);
         points
             .iter()
             .find(|p| !stack.is_empty() && at.starts_with(p))
@@ -1080,7 +1091,36 @@ pub fn template_link_into<'p>(
             return Some(p);
         }
     }
-    None
+    // The end, above a point: the home (an empty stack) holds every one.
+    let end = path(&stack);
+    points
+        .iter()
+        .find(|p| stack.is_empty() || (p.starts_with(&end) && **p != end))
+}
+
+/// Whether the link's text `target`, from its folder open as `dir` in the template, goes through
+/// no other link: every component but the last that names an entry is a real folder, so the
+/// kernel walks exactly the path the text names (a chain of links would be resolved where no
+/// check looked). A missing entry ends the walk (nothing further exists to be followed). Run
+/// after [`lexically_within`], so the walk stays in the template.
+fn no_link_chain(dir: &OwnedFd, target: &str) -> bool {
+    let parts: Vec<&str> = target.split('/').filter(|p| !p.is_empty()).collect();
+    let Some((_, walked)) = parts.split_last() else {
+        return true;
+    };
+    let mut at: Vec<&str> = Vec::new();
+    for part in walked {
+        at.push(part);
+        if matches!(*part, "." | "..") {
+            continue;
+        }
+        match kind(dir, &at.join("/")) {
+            Ok(Kind::Dir(_)) => {}
+            Ok(Kind::Missing) => return true,
+            Ok(_) | Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Whether the link at `key` (in the folder `dir`) whose text is `target` stays strictly inside

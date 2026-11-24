@@ -292,7 +292,7 @@ impl Fill<'_> {
                 && let Some(p) = template_link_into(r, t, self.points)
             {
                 return Err(format!(
-                    "the template's {shown}: a link in the template into the persistent folder \
+                    "the template's {shown}: a link in the template that reaches the persistent folder \
                      ~/{}, whose files no check of the template sees",
                     p.display()
                 ));

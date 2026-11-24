@@ -124,7 +124,12 @@ fn fill_home_refuses_escaping_link() {
         ("d/l", "./x/../../y", false),
         // Beside a mount point, not into it: allowed.
         ("l", "Projects2", true),
-        ("d/l", "../.cache", true),
+        // At or above a mount point (the home, or a folder holding one): refused.
+        ("a", ".", false),
+        ("d/a", "..", false),
+        ("d/l", "../.cache", false),
+        // A link through another link of the template: refused, whatever it reaches.
+        ("l", "c/.gitconfig", false),
     ];
     let mut bad = Vec::new();
     for (link, target, ok) in rows {
@@ -132,6 +137,9 @@ fn fill_home_refuses_escaping_link() {
         let (t, h, points) = home_and_template(tmp.path());
         fs::write(t.join(".gitconfig"), "").unwrap();
         fs::create_dir(t.join("d")).unwrap();
+        // `c`: a link of the template's own to the folder `d`.
+        std::os::unix::fs::symlink("d", t.join("c")).unwrap();
+        fs::write(t.join("d/.gitconfig"), "").unwrap();
         std::os::unix::fs::symlink(target, t.join(link)).unwrap();
         let got = fill_home(&t, &h, &points);
         let fine = match (&got, ok) {
@@ -199,12 +207,12 @@ fn fill_home_refuses_mount_point_content() {
                 )
                 .unwrap();
             },
-            "into the persistent folder ~/Projects",
+            "reaches the persistent folder ~/Projects",
         ),
         (
             "a link at a bind",
             |t, _| std::os::unix::fs::symlink("Projects", t.join("p")).unwrap(),
-            "into the persistent folder ~/Projects",
+            "reaches the persistent folder ~/Projects",
         ),
         (
             "a link into a read-only bind",
@@ -212,7 +220,7 @@ fn fill_home_refuses_mount_point_content() {
                 fs::create_dir(t.join(".cache")).unwrap();
                 std::os::unix::fs::symlink("ro/x", t.join(".cache/l")).unwrap();
             },
-            "into the persistent folder ~/.cache/ro",
+            "reaches the persistent folder ~/.cache/ro",
         ),
         (
             "the home holds a file already",
