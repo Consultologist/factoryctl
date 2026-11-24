@@ -43,6 +43,7 @@ printf '# placeholder: the home probe uses no factoryctl config\n' >"$CTX/m39.to
 printf '[Socket]\nListenStream=/run/factoryctl/placeholder.sock\nAccept=yes\nSocketMode=0600\n\n[Install]\nWantedBy=sockets.target\n' \
     >"$CTX/factoryctl-session-m39.socket"
 printf '[Service]\nExecStart=/bin/false\nStandardInput=socket\n' >"$CTX/factoryctl-session-m39@.service"
+printf 'placeholder: not the stub claude\n' >"$CTX/claude-stub"
 docker build --quiet -t "$IMAGE" -f "$HERE/Dockerfile" "$CTX" >/dev/null
 
 say "== starting systemd in the container"
@@ -56,13 +57,15 @@ say "versions: $(in_c sh -c '. /etc/os-release; echo "$PRETTY_NAME"'); $(in_c sy
 say "image: $(docker image inspect --format '{{.Id}}' "$IMAGE"); base: $(docker image inspect --format '{{.Id}}' ubuntu:26.04)"
 say "system state: $state"
 
+# The Dockerfile leaves ~/Projects empty for run.sh's clones; the probe needs a folder in it.
+docker exec -u builder "$NAME" mkdir -p /home/builder/Projects/m39
+
 BUID=$(in_c id -u builder)
 BGID=$(in_c id -g builder)
 
 # ---------------------------------------------------------------------------------------------
 say "== setting up: the read-only source, the credentials, the root-owned claude, the unit"
 
-# The read-only bind's source, root-owned.
 # The read-only bind's source, owned by builder, so that only the read-only bind can refuse the
 # session a write (row 4); a control write by builder outside any unit shows the source writable.
 as_root 'mkdir -p /opt/probe-ro && printf "read-only content\n" > /opt/probe-ro/file && chmod 0755 /opt/probe-ro && chmod 0644 /opt/probe-ro/file && chown -R builder:builder /opt/probe-ro'

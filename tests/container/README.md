@@ -1,11 +1,13 @@
 # The session service under systemd, in a container
 
 What only systemd can show about `factoryctl session`: the root step (`ExecStartPre=+`) refusing or
-accepting, the session running as the build user, the final exit line from `ExecStopPost=+`
+accepting, the session running as the build user in an empty private home filled from the
+root-owned template, the persistent folders bound in and the read-only binds read-only, the
+credentials loaded by `LoadCredential=` and placed, the final exit line from `ExecStopPost=+`
 reaching the socket, the socket's permissions, and no process left behind. It runs the real
 release binary and the units `factoryctl` renders (`src/units.rs`), in an Ubuntu 26.04 container
-running systemd, privileged, with its own cgroup namespace (as in `reference/systemd-notes.md`).
-It is not part of `cargo test`.
+running systemd, privileged, with its own cgroup namespace and no network (as in
+`reference/systemd-notes.md`). It is not part of `cargo test`.
 
 ## How to run
 
@@ -14,11 +16,14 @@ tests/container/run.sh
 ```
 
 It needs Docker and the Rust toolchain. It builds the release binary, renders the two units with a
-throwaway program that calls `factoryctl::units` (built under `target/container-render/`), builds
-the image `factoryctl-session-test` from `Dockerfile`, starts it, and checks each row. Every row
-prints `PASS` or `FAIL`, and every connection prints the raw lines it received (indented, after
-`|`). It exits 1 if any row fails, and removes its container either way. A run takes about a
-minute and a half, half a minute of it the request-deadline row.
+throwaway program that calls `factoryctl::units` and compiles the stub `claude`
+(`claude-stub.rs`), both under `target/container-render/`, builds the image
+`factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
+Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, or the item it
+settles, C1 to C5), and every connection prints the raw lines it received (indented, after `|`).
+It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
+a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
+of 100,000 entries.
 
 If `docker` fails on a missing credential helper, point it at an empty configuration folder:
 
@@ -26,24 +31,58 @@ If `docker` fails on a missing credential helper, point it at an empty configura
 mkdir -p /tmp/docker-empty && DOCKER_CONFIG=/tmp/docker-empty tests/container/run.sh
 ```
 
+### Row 13: a real `claude` (the owner's)
+
+```sh
+FACTORYCTL_REAL_TOKEN=<path of a file holding a token from claude setup-token> \
+FACTORYCTL_REAL_CLAUDE=<path of the native claude binary; default: the one on PATH> \
+    tests/container/run.sh
+```
+
+After the other rows, the stub is replaced by the real `claude`, the token is written into the
+credentials folder from its file by standard input, and one session and one `doctor` request run.
+The container then has a network. The token is never printed: a reply that holds it is withheld
+and fails its row.
+
 ## What is in the container
 
-- users `builder` (the build user) and `driver` (in the group `factoryctl-drivers`);
+- users `builder` (the build user, `1001:1002`, as the units are rendered), `driver` (in the group
+  `factoryctl-drivers`) and `git` (the ssh server's account, `git-shell`);
 - `/usr/bin/factoryctl`, the release binary; `/etc/factoryctl/builds/m39.toml`, root-owned, written
-  by `run.sh` (placeholders only, `notify.method = "none"`);
+  by `run.sh` (placeholders only, `notify.method = "none"`, `binds = ["~/Projects"]`, two
+  `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright` and `~/.cache/nuget-prefilled`
+  from `/var/cache/factoryctl/m39/nuget`, both root's);
 - `/etc/systemd/system/factoryctl-session-m39.socket` and `factoryctl-session-m39@.service`, as
-  `factoryctl` renders them, under the names `docs/07-build-server.md` gives; the socket enabled;
-- the build user's configuration: `~/.claude/settings.json`, `~/.claude/rules/`, a `~/.gitconfig`
-  holding only keys `factoryctl` allows, and the checkout `~/Projects/m39` (one commit, no remote,
-  so housekeeping's fetch fails and says so);
-- a stub `claude` in `~builder/.local/bin` (on the unit's `PATH`): it prints two stream-json lines
-  (the first with its uid, user and folder), counts its runs in `~builder/stub-runs.log`, leaves a
-  `setsid sleep` behind, and exits with the code in `/etc/stub-claude-exit` (0 when absent).
+  `factoryctl` renders them, under the names `docs/07-build-server.md` gives, with one
+  `LoadCredential=` per credential (`claude-token`, `gh-token`, `signing-key`,
+  `ssh-github-m39`, `ssh-github-Repo.x`); the socket enabled;
+- the tools a session runs, root-owned: `git`, `ssh`, `gh`, `gpg` from Ubuntu, and the stub
+  `claude` at `/usr/local/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
+  stream-json lines (the first with its uid, user and folder), counts its runs in
+  `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
+  for each row) with `/usr/bin/sh`, as Claude Code's Bash tool would, and exits with the code in
+  `/etc/stub-claude-exit` (0 when absent); for `claude auth status` it says it is not logged in;
+- made by `run.sh` at the start:
+  - the credentials folder `/etc/factoryctl/credentials/m39/` (root `0700`, files `0600`):
+    placeholder tokens, two deploy keys and an unprotected signing key generated in the container;
+  - the template `/etc/factoryctl/templates/m39/` (root's, `0755`/`0644`): `.claude/settings.json`,
+    `.claude/rules/`, `.claude.json`, `.gitconfig` (signing on), `.ssh/config` (the host aliases
+    `github-m39` and `github-Repo.x`, to `git@localhost`) and `.ssh/known_hosts`;
+  - two bare repositories of `git`, and the checkout `~/Projects/m39` and the second repository
+    `~/Projects/Repo.x`, cloned by `builder` over ssh through the host aliases;
+- the build user's real home, which a session must not see: its own `.gitconfig` and
+  `.claude/settings.json`, and a planted `claude` and `git` in `~/.local/bin`.
 
-During the rows, a drop-in adds a second `ExecStopPost=+` that writes the environment systemd gives
-it to `/run/stoppost-env`, so the rows can check `EXIT_CODE`, `EXIT_STATUS` and `SERVICE_RESULT`
-after a refusal and after a session.
+During the rows, two drop-ins are kept: a second `ExecStopPost=+` that writes the environment
+systemd gives it to `/run/stoppost-env` (the rows check `EXIT_CODE`, `EXIT_STATUS` and
+`SERVICE_RESULT`), and a second `ExecStartPre=+` that writes, as the root step's context sees
+them, the hashes of the template and of each repository's `.git` config and hooks (row 9).
 
 Connections are made with `socat` as `driver` (or `builder`), sending the exact request line
-`session m39 00`; the accept request is written by the real `factoryctl accept config m39`, run as
-`driver`. Nothing reaches the network but the image's package installation.
+`session m39 00` (or `doctor m39`); accept requests are written by the real `factoryctl accept
+config m39`, run as `driver` (at a pseudo-terminal from `script` when a staged copy is confirmed),
+and staged copies by `factoryctl stage config m39`. Nothing reaches the network but the image's
+package installation (and row 13, when it is run).
+
+`home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
+the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).

@@ -1,19 +1,27 @@
 # The session service under systemd: an Ubuntu 26.04 container running systemd, with the real
-# factoryctl binary, a root-owned config for build m39 and the units factoryctl renders.
-# Built and run by tests/container/run.sh (see README.md); the build context is the folder
-# run.sh assembles: factoryctl, m39.toml, factoryctl-session-m39.socket,
-# factoryctl-session-m39@.service.
+# factoryctl binary, a root-owned config for build m39, the units factoryctl renders, the tools a
+# session runs (git, ssh, gh, gpg) and a root-owned stub claude. An ssh server on localhost stands
+# in for GitHub. Built and run by tests/container/run.sh (see README.md); the build context is the
+# folder run.sh assembles: factoryctl, m39.toml, factoryctl-session-m39.socket,
+# factoryctl-session-m39@.service, claude-stub. Also built by home-probe.sh, with placeholders.
 FROM ubuntu:26.04
 
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      systemd systemd-sysv dbus procps socat git ca-certificates >/dev/null \
+      systemd systemd-sysv dbus procps socat git ca-certificates gnupg openssh-client \
+      openssh-server gh >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 
-# The accounts: the build user, the driver user and the group that may open the socket.
+# The accounts: the build user, the driver user and the group that may open the socket; and
+# `git`, the ssh server's account holding the bare repositories (GitHub's stand-in), with
+# git-shell as its shell and a password field that is not "locked" (sshd refuses those).
 RUN groupadd factoryctl-drivers \
  && useradd -m -s /bin/bash builder \
- && useradd -m -s /bin/bash -G factoryctl-drivers driver
+ && useradd -m -s /bin/bash -G factoryctl-drivers driver \
+ && echo /usr/bin/git-shell >> /etc/shells \
+ && useradd -m -s /usr/bin/git-shell git \
+ && usermod -p '*' git \
+ && systemctl enable ssh.socket
 
 # The binary and the root-owned config.
 COPY factoryctl /usr/bin/factoryctl
@@ -26,22 +34,13 @@ COPY factoryctl-session-m39.socket factoryctl-session-m39@.service /etc/systemd/
 RUN chmod 0644 /etc/systemd/system/factoryctl-session-m39* \
  && systemctl enable factoryctl-session-m39.socket
 
-# The stub claude, on the build user's PATH (~/.local/bin, as the unit sets it). It prints two
-# stream-json lines (the first says who and where it runs), counts its runs in
-# ~/stub-runs.log, leaves a process behind (to show the unit stops it), and exits with the code
-# in /etc/stub-claude-exit (0 when absent).
-COPY --chmod=0755 <<'EOF' /home/builder/.local/bin/claude
-#!/bin/sh
-code=$(cat /etc/stub-claude-exit 2>/dev/null || echo 0)
-setsid sleep 300 &
-echo "run uid=$(id -u) stray=$!" >> "$HOME/stub-runs.log"
-printf '{"type":"system","subtype":"init","uid":%s,"user":"%s","cwd":"%s"}\n' "$(id -u)" "$(id -un)" "$PWD"
-printf '{"type":"result","subtype":"success","is_error":false,"result":"stub"}\n'
-exit "$code"
-EOF
+# The stub claude (claude-stub.rs, compiled), root-owned, where factoryctl runs it from.
+COPY claude-stub /usr/local/bin/claude
+RUN chown root:root /usr/local/bin/claude && chmod 0755 /usr/local/bin/claude
 
-# The build user's configuration: a settings file, a rules folder, a git config holding only
-# keys factoryctl allows, and the checkout (a git repository with one commit, no remote).
+# The build user's real home, which a session must never see: a configuration of its own, and a
+# planted `claude` and `git` early on a PATH, each of which would leave a mark in ~/Projects if it
+# ever ran. ~/Projects (the persistent folder) is filled by run.sh.
 COPY --chown=builder:builder <<'EOF' /home/builder/.gitconfig
 [user]
 	name = Builder
@@ -49,12 +48,12 @@ COPY --chown=builder:builder <<'EOF' /home/builder/.gitconfig
 [init]
 	defaultBranch = main
 EOF
-RUN chown -R builder:builder /home/builder \
- && su builder -c 'set -e; umask 022; cd; \
-      mkdir -p .claude/rules Projects/m39; \
-      printf "{}\n" > .claude/settings.json; \
-      cd Projects/m39; git init -q; \
-      printf "m39\n" > README.md; git add README.md; git commit -q -m "First commit"'
+RUN su builder -c 'set -e; umask 022; cd; mkdir -p .claude .local/bin Projects; \
+      printf "{\"real-home\": true}\n" > .claude/settings.json; \
+      for t in claude git; do \
+        printf "#!/bin/sh\ntouch /home/builder/Projects/planted-ran-real-home-%s\nexit 1\n" "$t" > .local/bin/$t; \
+        chmod 0755 .local/bin/$t; \
+      done'
 
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
