@@ -378,8 +378,10 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let above = instruction_files_above(
         &cfg.checkout,
         (!missing).then_some(cfg.worktrees.as_path()),
-        env.above_stop,
         &home,
+        &template_dir_in(env.templates_root, &cfg.name),
+        &cfg.home.binds,
+        env.above_stop,
     );
     let repositories = find_repositories(&cfg.home.binds, &cfg.checkout, &cfg.worktrees);
     let now = match (worktrees, repositories) {

@@ -17,18 +17,27 @@ const NAMES: [&str; 4] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude"
 /// repository's), and in `worktrees` itself and above it (the worktrees folder is a parent of
 /// every worktree; inside a worktree the content is the repository's), up to and including
 /// `stop_at` (`/` in production), sorted, each listed once.
-/// `home` is the build user's home: there `.claude` is not counted (it is fingerprinted
-/// separately), but `CLAUDE.md` and `CLAUDE.local.md` are. A relative `stop_at` (or folder)
-/// resolves against the current folder. Every component of each folder's path, from `stop_at`
-/// down to the folder, must exist and not be a link, since a link would show Claude Code other
-/// parent folders than the path text does.
-/// A folder not under `stop_at`, or a candidate that cannot be checked for a reason other than
-/// being absent, is an error naming it.
+///
+/// Judged as the session sees them. Above `home` (the build user's real home) the real folders
+/// count. At `home` and below, the session's home is an empty folder filled from `template`
+/// (the root-owned template), with each of `binds` (real folders, absolute, under `home`) bound
+/// in: so a level at or under a bind is read from the real folder, and any other level from the
+/// template's folder at the same relative path. At the template's top `.claude` is the
+/// configuration and is not counted. The template must hold nothing at a bind's mount point
+/// (`<template>/<bind relative to home>`) or below it: that is an error naming the path.
+///
+/// A relative `stop_at` (or folder) resolves against the current folder. Every component of each
+/// real folder's path, from `stop_at` down to the folder, must exist and not be a link, since a
+/// link would show Claude Code other parent folders than the path text does. A folder not under
+/// `stop_at`, or a candidate that cannot be checked for a reason other than being absent, is an
+/// error naming it.
 pub fn instruction_files_above(
     checkout: &Path,
     worktrees: Option<&Path>,
-    stop_at: &Path,
     home: &Path,
+    template: &Path,
+    binds: &[PathBuf],
+    stop_at: &Path,
 ) -> Result<Vec<PathBuf>, Vec<String>> {
     let mut dirs = vec![(checkout, 1)];
     dirs.extend(worktrees.map(|w| (w, 0)));
@@ -38,7 +47,39 @@ pub fn instruction_files_above(
         Ok(s) => s,
         Err(e) => return Err(vec![format!("{}: {e}", stop_at.display())]),
     };
-    let home = absolute(home).ok();
+    let home = match absolute(home) {
+        Ok(h) => h,
+        Err(e) => return Err(vec![format!("{}: {e}", home.display())]),
+    };
+    let mut binds_abs = Vec::new();
+    for bind in binds {
+        let Ok(b) = absolute(bind) else {
+            errors.push(format!("{}: not an absolute path", bind.display()));
+            continue;
+        };
+        match b.strip_prefix(&home) {
+            Ok(rel) => {
+                // Anything at the mount point, or below it (which needs the mount point), is
+                // refused: the bind would hide it, and the guard never relies on hiding.
+                let at = template.join(rel);
+                match at.symlink_metadata() {
+                    Ok(_) => errors.push(format!(
+                        "the template holds something at the mount point of the bind {}: {}",
+                        b.display(),
+                        at.display()
+                    )),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => errors.push(format!("{}: {e}", at.display())),
+                }
+            }
+            Err(_) => errors.push(format!(
+                "the bind {} is not under the home {}",
+                b.display(),
+                home.display()
+            )),
+        }
+        binds_abs.push(b);
+    }
     let mut seen = BTreeSet::new();
     for (dir, skip) in dirs {
         let dir = match absolute(dir) {
@@ -79,18 +120,22 @@ pub fn instruction_files_above(
             if !seen.insert(ancestor.to_path_buf()) {
                 continue;
             }
-            for name in NAMES {
-                if name == ".claude" && home.as_deref() == Some(ancestor) {
-                    continue;
+            // (the folder to read, whether `.claude` counts there)
+            let level = match ancestor.strip_prefix(&home) {
+                Err(_) => Some((ancestor.to_path_buf(), true)),
+                Ok(_) if binds_abs.iter().any(|b| ancestor.starts_with(b)) => {
+                    Some((ancestor.to_path_buf(), true))
                 }
-                let candidate = ancestor.join(name);
-                match candidate.symlink_metadata() {
-                    Ok(_) => {
-                        found.insert(candidate);
-                    }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => errors.push(format!("{}: {e}", candidate.display())),
+                // A level of the session's own home: its content is the template's, and a
+                // folder at a mount point is refused above.
+                Ok(rel) => {
+                    let at_top = rel.as_os_str().is_empty();
+                    scan(&template.join(rel), !at_top, &mut found, &mut errors);
+                    None
                 }
+            };
+            if let Some((folder, claude)) = level {
+                scan(&folder, claude, &mut found, &mut errors);
             }
         }
     }
@@ -98,5 +143,28 @@ pub fn instruction_files_above(
         Ok(found.into_iter().collect())
     } else {
         Err(errors)
+    }
+}
+
+/// Looks at each instruction file's name in `folder`: any present entry is found, an error other
+/// than not-found is an error. Nothing is followed or opened.
+fn scan(
+    folder: &Path,
+    count_dot_claude: bool,
+    found: &mut BTreeSet<PathBuf>,
+    errors: &mut Vec<String>,
+) {
+    for name in NAMES {
+        if name == ".claude" && !count_dot_claude {
+            continue;
+        }
+        let candidate = folder.join(name);
+        match candidate.symlink_metadata() {
+            Ok(_) => {
+                found.insert(candidate);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => errors.push(format!("{}: {e}", candidate.display())),
+        }
     }
 }
