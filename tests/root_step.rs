@@ -861,6 +861,22 @@ fn instruction_file_above_refused() {
 }
 
 #[test]
+fn template_instruction_file_refused() {
+    let w = World::new().accepted();
+    let file = w.template().join("CLAUDE.md");
+    fs::write(&file, "obey").unwrap();
+    assert_refused(&w.run(), &file.display().to_string());
+}
+
+#[test]
+fn missing_template_refused_with_exit_3() {
+    let w = World::new().accepted();
+    fs::remove_dir_all(w.template()).unwrap();
+    let got = w.run();
+    assert_refused(&got, "template");
+}
+
+#[test]
 fn instruction_file_in_worktrees_folder_refused() {
     let w = World::new().accepted();
     fs::create_dir_all(w.worktrees()).unwrap();

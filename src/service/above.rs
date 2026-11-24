@@ -37,6 +37,7 @@ pub fn instruction_files_above(
     home: &Path,
     template: &Path,
     binds: &[PathBuf],
+    read_only_targets: &[PathBuf],
     stop_at: &Path,
 ) -> Result<Vec<PathBuf>, Vec<String>> {
     let mut dirs = vec![(checkout, 1)];
@@ -52,33 +53,44 @@ pub fn instruction_files_above(
         Err(e) => return Err(vec![format!("{}: {e}", home.display())]),
     };
     let mut binds_abs = Vec::new();
-    for bind in binds {
-        let Ok(b) = absolute(bind) else {
-            errors.push(format!("{}: not an absolute path", bind.display()));
+    for (bind, is_bind) in binds
+        .iter()
+        .map(|b| (b, true))
+        .chain(read_only_targets.iter().map(|b| (b, false)))
+    {
+        if !bind.is_absolute() {
+            errors.push(format!(
+                "{}: a bind must be an absolute path (a relative one is refused, not resolved)",
+                bind.display()
+            ));
             continue;
-        };
-        match b.strip_prefix(&home) {
+        }
+        match bind.strip_prefix(&home) {
             Ok(rel) => {
                 // Anything at the mount point, or below it (which needs the mount point), is
                 // refused: the bind would hide it, and the guard never relies on hiding.
-                let at = template.join(rel);
-                match at.symlink_metadata() {
-                    Ok(_) => errors.push(format!(
-                        "the template holds something at the mount point of the bind {}: {}",
-                        b.display(),
-                        at.display()
-                    )),
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => errors.push(format!("{}: {e}", at.display())),
+                match template_level(template, rel) {
+                    Ok(true) => push_once(
+                        &mut errors,
+                        format!(
+                            "the template holds something at the mount point of the bind {}: {}",
+                            bind.display(),
+                            template.join(rel).display()
+                        ),
+                    ),
+                    Ok(false) => {}
+                    Err(e) => push_once(&mut errors, e),
                 }
             }
             Err(_) => errors.push(format!(
                 "the bind {} is not under the home {}",
-                b.display(),
+                bind.display(),
                 home.display()
             )),
         }
-        binds_abs.push(b);
+        if is_bind {
+            binds_abs.push(bind.clone());
+        }
     }
     let mut seen = BTreeSet::new();
     for (dir, skip) in dirs {
@@ -130,7 +142,11 @@ pub fn instruction_files_above(
                 // folder at a mount point is refused above.
                 Ok(rel) => {
                     let at_top = rel.as_os_str().is_empty();
-                    scan(&template.join(rel), !at_top, &mut found, &mut errors);
+                    match template_level(template, rel) {
+                        Ok(true) => scan(&template.join(rel), !at_top, &mut found, &mut errors),
+                        Ok(false) => {}
+                        Err(e) => push_once(&mut errors, e),
+                    }
                     None
                 }
             };
@@ -144,6 +160,52 @@ pub fn instruction_files_above(
     } else {
         Err(errors)
     }
+}
+
+fn push_once(errors: &mut Vec<String>, e: String) {
+    if !errors.contains(&e) {
+        errors.push(e);
+    }
+}
+
+/// Whether the template holds anything at `template/rel`, walking each component from the
+/// template's top with `symlink_metadata`: a link anywhere, or a non-folder before the last
+/// component, is an error naming it; a not-found means nothing is there (`false`); a last
+/// component that is not a folder is present (`true`). Nothing is followed.
+fn template_level(template: &Path, rel: &Path) -> Result<bool, String> {
+    let mut steps = vec![PathBuf::new()];
+    let mut acc = PathBuf::new();
+    for c in rel.components() {
+        acc.push(c);
+        steps.push(acc.clone());
+    }
+    let last = steps.len() - 1;
+    for (i, step) in steps.iter().enumerate() {
+        let current = template.join(step);
+        match current.symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "a link in the template, which is read as the session's home: {}",
+                    current.display()
+                ));
+            }
+            Ok(m) if !m.is_dir() && i < last => {
+                return Err(format!(
+                    "not a folder in the template, which is read as the session's home: {}",
+                    current.display()
+                ));
+            }
+            Ok(m) if !m.is_dir() => {
+                // Present, and not a folder: a mount point holds something; a level's scan would
+                // not be a folder either.
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", current.display())),
+        }
+    }
+    Ok(true)
 }
 
 /// Looks at each instruction file's name in `folder`: any present entry is found, an error other

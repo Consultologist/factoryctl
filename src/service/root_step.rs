@@ -372,15 +372,29 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         .and_then(|d| read_baseline(d, owner));
 
     let worktrees = find_worktrees(&cfg.worktrees);
-    // A missing worktrees folder holds no worktrees; anything else at that path is checked.
-    let missing =
-        matches!(fs::symlink_metadata(&cfg.worktrees), Err(e) if e.kind() == ErrorKind::NotFound);
+    // A missing worktrees folder holds no worktrees, but the folders above it are still parents
+    // of any worktree made there: the nearest existing one stands in for it.
+    let mut above_worktrees = cfg.worktrees.as_path();
+    while matches!(fs::symlink_metadata(above_worktrees), Err(e) if e.kind() == ErrorKind::NotFound)
+    {
+        match above_worktrees.parent() {
+            Some(p) => above_worktrees = p,
+            None => break,
+        }
+    }
+    let read_only_targets: Vec<PathBuf> = cfg
+        .home
+        .read_only_binds
+        .iter()
+        .map(|(t, _)| t.clone())
+        .collect();
     let above = instruction_files_above(
         &cfg.checkout,
-        (!missing).then_some(cfg.worktrees.as_path()),
+        Some(above_worktrees),
         &home,
         &template_dir_in(env.templates_root, &cfg.name),
         &cfg.home.binds,
+        &read_only_targets,
         env.above_stop,
     );
     let repositories = find_repositories(&cfg.home.binds, &cfg.checkout, &cfg.worktrees);

@@ -17,6 +17,7 @@ fn call(
         home,
         &stop.join("no-such-template"),
         &[],
+        &[],
         stop,
     )
 }
@@ -213,6 +214,7 @@ impl World {
             &self.home,
             &self.template,
             &self.binds,
+            &[],
             self.tmp.path(),
         )
     }
@@ -225,8 +227,8 @@ fn nothing_anywhere_is_clean() {
 
 #[test]
 fn template_projects_claude_md_refused() {
-    // The bind is `~/Projects/x`'s parent only when it is `~/Projects/x` itself or elsewhere:
-    // here the bind is a deeper folder, so `~/Projects` is a level of the template.
+    // The bind is the checkout itself, so `~/Projects` is a level of the template, not a bind.
+    // (`decide` turns a found file into the refusal.)
     let mut w = world();
     w.binds = vec![w.checkout.clone()];
     fs::create_dir_all(w.template.join("Projects")).unwrap();
@@ -237,6 +239,7 @@ fn template_projects_claude_md_refused() {
 
 #[test]
 fn template_top_claude_md_refused() {
+    // (`decide` turns a found file into the refusal.)
     let w = world();
     let f = w.template.join("CLAUDE.md");
     fs::write(&f, "x").unwrap();
@@ -302,9 +305,94 @@ fn template_content_at_mount_point_refused() {
 }
 
 #[test]
-fn template_error_other_than_absent_refused() {
+fn template_a_file_gives_a_real_error() {
     let w = world();
-    fs::write(w.template.join("Projects"), "x").unwrap();
-    // `Projects` is a file: the mount point itself is present.
+    fs::remove_dir(&w.template).unwrap();
+    fs::write(&w.template, "x").unwrap();
+    let errs = w.run().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("Not a directory")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn template_link_on_the_way_refused() {
+    let mut w = world();
+    w.binds = vec![w.checkout.clone()];
+    let elsewhere = w.tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("CLAUDE.md"), "x").unwrap();
+    symlink(&elsewhere, w.template.join("Projects")).unwrap();
+    let errs = w.run().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("a link in the template") && e.ends_with("tpl/Projects")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn template_link_on_the_way_to_a_mount_point_refused() {
+    let mut w = world();
+    w.binds = vec![w.checkout.clone()];
+    symlink("/nonexistent", w.template.join("Projects")).unwrap();
     assert!(w.run().is_err());
+}
+
+#[test]
+fn read_only_target_mount_point_checked() {
+    let w = world();
+    fs::create_dir_all(w.template.join(".ssh")).unwrap();
+    let errs = instruction_files_above(
+        &w.checkout,
+        None,
+        &w.home,
+        &w.template,
+        &w.binds,
+        &[w.home.join(".ssh")],
+        w.tmp.path(),
+    )
+    .unwrap_err();
+    assert!(errs.iter().any(|e| e.ends_with("tpl/.ssh")), "{errs:?}");
+}
+
+#[test]
+fn relative_bind_refused() {
+    let w = world();
+    let errs = instruction_files_above(
+        &w.checkout,
+        None,
+        &w.home,
+        &w.template,
+        &[PathBuf::from("Projects")],
+        &[],
+        w.tmp.path(),
+    )
+    .unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("relative")), "{errs:?}");
+}
+
+/// The worktrees folder under a bind: a template-level file and a bind-level file are both found.
+#[test]
+fn worktrees_under_a_bind_levels_checked() {
+    let w = world();
+    let worktrees = w.home.join("Projects/wt");
+    fs::create_dir_all(&worktrees).unwrap();
+    let t = w.template.join("CLAUDE.md");
+    fs::write(&t, "x").unwrap();
+    let real = w.home.join("Projects/AGENTS.md");
+    fs::write(&real, "x").unwrap();
+    let got = instruction_files_above(
+        &w.checkout,
+        Some(&worktrees),
+        &w.home,
+        &w.template,
+        &w.binds,
+        &[],
+        w.tmp.path(),
+    );
+    let mut want = vec![t, real];
+    want.sort();
+    assert_eq!(got, Ok(want));
 }
