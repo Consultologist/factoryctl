@@ -1076,8 +1076,8 @@ struct PendingKey {
 /// `;` comments) and refuses every key not on [`GIT_ALLOWED`] (or whose value is refused), a
 /// control character other than a tab, and a line it cannot parse (rather than run git as root
 /// to read it). A `branch.<x>.remote` must name a `remote.<name>` with a `url` in the same file:
-/// git reads a name it does not know as a URL or a path, and a remote without a `url` as a
-/// path of its own name.
+/// git reads a name it does not know as a URL or a path. And every `remote.<name>` with a key
+/// must have a `url` in the same file: git reads a remote without one as a path of its own name.
 fn git_config_check(content: &[u8]) -> Result<(), String> {
     let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
     let mut section: Option<(String, Option<String>)> = None;
@@ -1085,6 +1085,7 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
     let mut pending: Option<PendingKey> = None;
     let mut found = Vec::new();
     let mut remotes = BTreeSet::new();
+    let mut named_remotes = BTreeSet::new();
     let mut branch_remotes = Vec::new();
     for (n, line) in content.split(|b| *b == b'\n').enumerate() {
         let bad = || format!("line {} cannot be parsed as git config", n + 1);
@@ -1131,8 +1132,13 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
         {
             let allowed = git_key_allowed(&k.section, k.sub.as_deref(), &k.key)
                 && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &value.text);
+            if k.section == "remote"
+                && let Some(sub) = &k.sub
+            {
+                named_remotes.insert(sub.clone());
+            }
             if !allowed {
-                found.push(k.shown);
+                found.push(not_allowed(&k.shown));
             } else if let Some(sub) = k.sub {
                 match (k.section.as_str(), k.key.as_str()) {
                     ("remote", "url") => {
@@ -1149,18 +1155,23 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
     }
     for (shown, name) in branch_remotes {
         if !remotes.contains(String::from_utf8_lossy(&name).as_ref()) {
-            found.push(shown);
+            found.push(not_allowed(&shown));
         }
+    }
+    for name in named_remotes.difference(&remotes) {
+        found.push(format!(
+            "remote.{name} has no url in this file, so git would use its name as a path"
+        ));
     }
     if found.is_empty() {
         Ok(())
     } else {
-        Err(found
-            .iter()
-            .map(|k| format!("{k} is not a git setting a factoryctl build may use"))
-            .collect::<Vec<_>>()
-            .join("; "))
+        Err(found.join("; "))
     }
+}
+
+fn not_allowed(key: &str) -> String {
+    format!("{key} is not a git setting a factoryctl build may use")
 }
 
 /// Where a value stands at the end of a line: inside quotes, continued on the next line, and

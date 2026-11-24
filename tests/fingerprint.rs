@@ -1218,6 +1218,36 @@ fn git_config_outside_the_allow_list_refused() {
 }
 
 #[test]
+fn git_remote_without_url_refused() {
+    // git reads a remote without a url as a path of its own name.
+    let rows: Vec<(&str, &str)> = vec![
+        (
+            "[remote \"x\"]\n\tfetch = +refs/heads/*:refs/remotes/x/*\n",
+            "remote.x",
+        ),
+        (
+            "[remote \"o\"]\n\turl = git@h:o/x\n[remote \"x\"]\n\tfetch = +refs/heads/*:refs/remotes/x/*\n",
+            "remote.x",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (contents, what) in rows {
+        let f = Fixture::new();
+        fs::write(f.checkout().join(".git/config"), contents).unwrap();
+        let want = format!("checkout/.git/config: {what} has no url in this file");
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{contents}: accepted")),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.contains(&want)) {
+                    failures.push(format!("{contents}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn git_config_control_characters_refused() {
     let rows: Vec<(&str, &str)> = vec![
         ("a carriage return", "[user]\r\n\tname = a\n"),
