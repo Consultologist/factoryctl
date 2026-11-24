@@ -25,16 +25,23 @@ const API_KEY: &str = "ANTHROPIC_API_KEY";
 
 /// What preflight needs to know about the config file and the users.
 pub trait ConfigMeta {
-    /// The file's owner uid and its mode (`st_mode`, with the file type bits).
+    /// The owner uid and the mode (`st_mode`, with the file type bits) of a file or folder,
+    /// following symbolic links.
     fn owner_and_mode(&self, path: &Path) -> io::Result<(u32, u32)>;
+    /// Whether `path` itself is a symbolic link (`lstat`). The default asks the file system,
+    /// so an implementation that does not override it still gets the real answer, never a
+    /// pass.
+    fn is_symlink(&self, path: &Path) -> io::Result<bool> {
+        std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink())
+    }
     /// The uid of a user by name; `None` when there is no such user (or it cannot be told).
     fn uid_of(&self, user: &str) -> Option<u32>;
     /// The uid this process runs as.
     fn current_uid(&self) -> u32;
 }
 
-/// The real metadata: `stat` (following links, as reading the config does), the user database
-/// and `getuid`.
+/// The real metadata: `stat` (following links, as reading the config does), `lstat` for links
+/// (the trait's default), the user database and `getuid`.
 pub struct SystemMeta;
 
 impl ConfigMeta for SystemMeta {
@@ -103,23 +110,28 @@ pub fn preflight(
     sessions_side(p, &mut problems);
     stop_file(p, &mut problems);
     processes(p, &mut problems);
-    for check in [check_branch_rules, check_tag_ruleset] {
+    let rule_checks: [(&str, RuleCheck); 2] = [
+        ("branch ruleset check", check_branch_rules),
+        ("tag ruleset check", check_tag_ruleset),
+    ];
+    for (what, check) in rule_checks {
         if let Err(e) = check(p.gh, cfg) {
-            problems.extend(e);
+            named_or_unnamed(what, e, &mut problems);
         }
     }
     if let Err(e) = check_hash_algorithm(p.gh, cfg) {
         problems.push(e);
     }
     if let Err(e) = p.tamper.check() {
-        problems.extend(e.into_iter().map(|e| {
+        let named: Vec<String> = e.into_iter().map(|e| {
             format!(
                 "The tamper check of {} failed: {e}. Restore the checkout's protected files from \
                  {} on GitHub and find out what changed them.",
                 cfg.checkout.display(),
                 cfg.base_branch
             )
-        }));
+        }).collect();
+        named_or_unnamed("tamper check", named, &mut problems);
     }
     driver_token(p, &mut problems);
     if let Err(e) = Counts::load(p.paths) {
@@ -157,29 +169,46 @@ pub fn preflight(
     Ok(lock)
 }
 
-/// Check 1: the config is root's and writable by no one else; `run` is the driver user.
+/// A check of plan 2's: `Err` with its problems.
+type RuleCheck = fn(&dyn Gh, &BuildConfig) -> Result<(), Vec<String>>;
+
+/// A failed check's problems; a failure that names none still fails.
+fn named_or_unnamed(what: &str, found: Vec<String>, problems: &mut Vec<String>) {
+    if found.is_empty() {
+        problems.push(format!(
+            "The {what} failed without naming a problem: the build does not start. \
+             This is a fault in factoryctl: report it."
+        ));
+    }
+    problems.extend(found);
+}
+
+/// Check 1: the config is a plain file, root's and writable by no one else, in a folder and a
+/// parent folder that are root's and writable by no one else (else whoever could write them
+/// could put another file in its place); `run` is the driver user.
 fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
     let mut problems = Vec::new();
     let path = p.config_path.display();
-    match meta.owner_and_mode(p.config_path) {
-        Ok((owner, mode)) => {
-            if owner != 0 {
-                problems.push(format!(
-                    "{path} is owned by uid {owner}, not root: whoever owns it could weaken the \
-                     build's protection. Make it root's: `sudo chown root:root {path}`."
-                ));
-            }
-            if mode & 0o022 != 0 {
-                problems.push(format!(
-                    "{path} can be written by its group or by others (mode {:04o}): a user other \
-                     than root could weaken the build's protection. `sudo chmod go-w {path}`.",
-                    mode & 0o7777
-                ));
-            }
-        }
+    match meta.is_symlink(p.config_path) {
+        Ok(false) => {}
+        Ok(true) => problems.push(format!(
+            "{path} is a symbolic link; the config must be a plain file owned by root. Replace \
+             the link with the file itself."
+        )),
         Err(e) => problems.push(format!(
-            "Cannot read the owner and mode of {path}: {e}. Check that the file exists and the \
-             driver user can read it."
+            "Cannot read {path}: {e}. Check that the file exists and the driver user can read it."
+        )),
+    }
+    root_only(meta, p.config_path, &mut problems);
+    let folder = p.config_path.parent();
+    let parent = folder.and_then(Path::parent);
+    match (folder, parent) {
+        (Some(folder), Some(parent)) => {
+            root_only(meta, folder, &mut problems);
+            root_only(meta, parent, &mut problems);
+        }
+        _ => problems.push(format!(
+            "{path} has no folder and parent folder to check: give the config's full path."
         )),
     }
     let user = &p.cfg.driver_user;
@@ -196,6 +225,33 @@ fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
         )),
     }
     problems
+}
+
+/// `path` (the config or one of its folders) is owned by root and writable by neither its group
+/// nor others.
+fn root_only(meta: &dyn ConfigMeta, path: &Path, problems: &mut Vec<String>) {
+    let shown = path.display();
+    match meta.owner_and_mode(path) {
+        Ok((owner, mode)) => {
+            if owner != 0 {
+                problems.push(format!(
+                    "{shown} is owned by uid {owner}, not root: whoever owns it could weaken the \
+                     build's protection. Make it root's: `sudo chown root:root {shown}`."
+                ));
+            }
+            if mode & 0o022 != 0 {
+                problems.push(format!(
+                    "{shown} can be written by its group or by others (mode {:04o}): a user other \
+                     than root could weaken the build's protection. `sudo chmod go-w {shown}`.",
+                    mode & 0o7777
+                ));
+            }
+        }
+        Err(e) => problems.push(format!(
+            "Cannot read the owner and mode of {shown}: {e}. Check that it exists and the driver \
+             user can read it."
+        )),
+    }
 }
 
 /// Check 3: no API key, set at all (even empty): sessions would bill the API.

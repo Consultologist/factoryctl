@@ -23,10 +23,15 @@ const BASE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 // ---- fakes ----
 
 struct FakeMeta {
+    /// The config file's owner and mode.
     owner: u32,
     mode: u32,
     current: u32,
     driver_known: bool,
+    /// The config file is a symbolic link.
+    symlink: bool,
+    /// Other paths' owner and mode (the config's folders); any path not here is root's, 0755.
+    folders: Vec<(PathBuf, (u32, u32))>,
 }
 
 impl FakeMeta {
@@ -36,13 +41,25 @@ impl FakeMeta {
             mode: 0o100644,
             current: DRIVER_UID,
             driver_known: true,
+            symlink: false,
+            folders: Vec::new(),
         }
     }
 }
 
 impl ConfigMeta for FakeMeta {
-    fn owner_and_mode(&self, _path: &Path) -> io::Result<(u32, u32)> {
-        Ok((self.owner, self.mode))
+    fn owner_and_mode(&self, path: &Path) -> io::Result<(u32, u32)> {
+        if let Some((_, om)) = self.folders.iter().find(|(p, _)| p == path) {
+            return Ok(*om);
+        }
+        if path.extension().is_some_and(|e| e == "toml") {
+            Ok((self.owner, self.mode))
+        } else {
+            Ok((0, 0o040755))
+        }
+    }
+    fn is_symlink(&self, _path: &Path) -> io::Result<bool> {
+        Ok(self.symlink)
     }
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver" && self.driver_known).then_some(DRIVER_UID)
@@ -252,7 +269,16 @@ impl World {
     }
 
     fn refused_with(&self, gh: FakeGh, meta: &FakeMeta) -> (Vec<String>, FakeGh) {
-        let errs = match self.run(&gh, &no_env, meta) {
+        self.refused_env(gh, &no_env, meta)
+    }
+
+    fn refused_env(
+        &self,
+        gh: FakeGh,
+        env: &dyn Fn(&str) -> Option<String>,
+        meta: &FakeMeta,
+    ) -> (Vec<String>, FakeGh) {
+        let errs = match self.run(&gh, env, meta) {
             Ok(_) => panic!("preflight passed; it should have refused"),
             Err(e) => e,
         };
@@ -321,6 +347,54 @@ fn config_writable_by_group() {
 }
 
 #[test]
+fn config_symlink_refused() {
+    let w = World::new();
+    let meta = FakeMeta {
+        symlink: true,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    named(
+        &errs,
+        &["m39.toml", "symbolic link", "plain file owned by root"],
+    );
+}
+
+#[test]
+fn config_folders_refused() {
+    let w = World::new();
+    let folder = w.config_path.parent().unwrap().to_path_buf();
+    let parent = folder.parent().unwrap().to_path_buf();
+    let rows: Vec<(&str, PathBuf, (u32, u32), &str)> = vec![
+        (
+            "folder_group_writable",
+            folder.clone(),
+            (0, 0o040775),
+            "chmod",
+        ),
+        (
+            "folder_others_writable",
+            folder.clone(),
+            (0, 0o040757),
+            "chmod",
+        ),
+        ("parent_not_root", parent.clone(), (1000, 0o040755), "chown"),
+    ];
+    for (row, path, om, fix) in rows {
+        let meta = FakeMeta {
+            folders: vec![(path.clone(), om)],
+            ..FakeMeta::good()
+        };
+        let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+        let shown = path.display().to_string();
+        assert!(
+            errs.iter().any(|e| e.contains(&shown) && e.contains(fix)),
+            "row {row}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
 fn wrong_user() {
     let w = World::new();
     let meta = FakeMeta {
@@ -375,13 +449,12 @@ fn api_key_refused() {
     for (row, value) in [("set", "sk-test"), ("empty", "")] {
         let gh = good_gh(&w.cfg, &GhOpts::default());
         let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| value.to_string());
-        let errs = w.run(&gh, &env, &FakeMeta::good()).unwrap_err();
+        let (errs, _) = w.refused_env(gh, &env, &FakeMeta::good());
         assert!(
             errs.iter()
                 .any(|e| e.contains("ANTHROPIC_API_KEY") && e.contains("unset")),
             "row {row}: {errs:#?}"
         );
-        assert_no_writes(&gh);
         // The doctor answer was used; script the next row's.
         w.starter.push_doctor(Ok((vec![], 0)));
     }
@@ -535,6 +608,14 @@ fn tamper_refused() {
     let (errs, _) = w.refused();
     named(&errs, &["tamper", "CLAUDE.md differs from main"]);
     named(&errs, &["tamper", ".claude/settings.json is missing"]);
+}
+
+#[test]
+fn tamper_empty_failure_refused() {
+    let mut w = World::new();
+    w.tamper = FakeTamper(Err(vec![]));
+    let (errs, _) = w.refused();
+    named(&errs, &["tamper check", "without naming a problem"]);
 }
 
 #[test]
