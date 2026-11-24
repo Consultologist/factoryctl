@@ -456,7 +456,8 @@ fn accept_refuses_instruction_file_above_the_checkout() {
 }
 
 /// With a staged copy: on a terminal it asks, and writes only on `y`; with no terminal it
-/// refuses (there is no `--yes`: every acceptance is confirmed at a terminal). Nothing is written unless accepted.
+/// refuses (there is no `--yes`: every acceptance is confirmed at a terminal). Nothing is
+/// written unless accepted.
 #[test]
 fn accept_needs_confirmation() {
     // (name, the answer typed, or None for no terminal, accepted)
@@ -581,14 +582,17 @@ fn stage_and_accept_require_driver_user() {
     assert!(!fx.paths.accept_config().exists());
 }
 
-/// The build user's home as `useradd` makes it on Ubuntu (`0750`) is closed to the driver user,
-/// so `accept config` cannot read the real persistent folders above the checkout. It skips each
-/// with a note (the root step, as root, checks them at the install), and still checks the
+/// The build user's home as the container's `useradd` made it (Ubuntu 26.04, `0750`) is closed
+/// to the driver user, so `accept config` cannot read the real persistent folders above the
+/// checkout. It skips each with a note (the root step, as root, checks them at the install), and still checks the
 /// template's levels. Closed here with mode `0600`: the owner cannot pass through either.
 #[test]
 fn accept_skips_persistent_folders_the_driver_cannot_read() {
     if nix::unistd::geteuid().is_root() {
-        return; // root ignores the mode
+        eprintln!(
+            "accept_skips_persistent_folders_the_driver_cannot_read: skipped as root: root ignores the mode"
+        );
+        return;
     }
     let fx = Fx::new();
     fx.stage().unwrap();
@@ -611,7 +615,10 @@ fn accept_skips_persistent_folders_the_driver_cannot_read() {
 #[test]
 fn accept_still_checks_the_template_levels_when_folders_are_closed() {
     if nix::unistd::geteuid().is_root() {
-        return; // root ignores the mode
+        eprintln!(
+            "accept_still_checks_the_template_levels_when_folders_are_closed: skipped as root: root ignores the mode"
+        );
+        return;
     }
     let fx = Fx::new();
     fx.stage().unwrap();

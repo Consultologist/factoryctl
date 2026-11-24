@@ -892,6 +892,7 @@ fn log_without_a_file_says_so_and_unreadable_says_whose() {
 fn unreadable_state_says_not_readable_as_the_user() {
     use std::os::unix::fs::PermissionsExt;
     if nix::unistd::getuid().is_root() {
+        eprintln!("unreadable_state_says_not_readable_as_the_user: skipped as root: root reads it");
         return;
     }
     let fx = list_fx();

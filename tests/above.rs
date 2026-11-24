@@ -181,7 +181,8 @@ fn agents_md_above_found() {
     );
 }
 
-/// `<tmp>/home/Projects/x` is the checkout, `<tmp>/home/Projects` the bind, `<tmp>/tpl` the template.
+/// `<tmp>/home/Projects/x` is the checkout, `<tmp>/home/Projects` the bind, `<tmp>/tpl` the
+/// template.
 struct World {
     tmp: tempfile::TempDir,
     checkout: PathBuf,

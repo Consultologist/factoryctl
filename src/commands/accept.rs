@@ -148,8 +148,8 @@ fn review_staged(
     // Opened and read exactly as the root step reads it, so the hash is the one it checks.
     let dir = open_staged(&path).map_err(refused)?;
     let above_worktrees = nearest_existing(&cfg.worktrees);
-    // Run as the driver user, who may not read the build user's home (`0750`, as `useradd` makes
-    // it on Ubuntu): a persistent folder it cannot read is skipped and named; the root step, as
+    // Run as the driver user, who may not read the build user's home (`0750`, as the container's
+    // `useradd` made it on Ubuntu 26.04): a persistent folder it cannot read is skipped and named; the root step, as
     // root, checks it at the install. The template's levels are checked here either way.
     let mut skipped = Vec::new();
     let above = instruction_files_with(

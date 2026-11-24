@@ -1240,7 +1240,10 @@ fn worktrees_folder_link_refused() {
 #[test]
 fn unreadable_worktrees_folder_refused() {
     if nix::unistd::geteuid().is_root() {
-        return; // root reads a mode-000 folder
+        eprintln!(
+            "unreadable_worktrees_folder_refused: skipped as root: root reads a mode-000 folder"
+        );
+        return;
     }
     let w = World::new().accepted();
     fs::create_dir_all(w.worktrees()).unwrap();
@@ -1464,7 +1467,10 @@ fn session_fingerprint_command() {
             .unwrap()
     };
     if nix::unistd::geteuid().is_root() {
-        return; // the not-root refusal needs a user
+        eprintln!(
+            "session_fingerprint_command: skipped as root: the not-root refusal needs a user"
+        );
+        return;
     }
     let out = run(&["session", "--fingerprint"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
@@ -1693,9 +1699,9 @@ fn staged_install_accepted() {
     assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
 }
 
-/// `stage config` and `accept config` (answered `y`) as the driver user gives them, then the root step: the
-/// hash `accept config` writes is the one the root step computes over the same staged copy, so
-/// the copy is installed and accepted.
+/// `stage config` and `accept config` (answered `y`) as the driver user gives them, then the
+/// root step: the hash `accept config` writes is the one the root step computes over the same
+/// staged copy, so the copy is installed and accepted.
 #[test]
 fn accept_config_hash_matches_the_root_step() {
     use factoryctl::commands::accept::{self, Confirm, Staging};

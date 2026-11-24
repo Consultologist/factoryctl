@@ -392,7 +392,8 @@ fn link_not_followed() {
 #[test]
 fn unreadable_folder_refused() {
     if nix::unistd::geteuid().is_root() {
-        return; // root reads any folder
+        eprintln!("unreadable_folder_refused: skipped as root: root reads any folder");
+        return;
     }
     let h = Home::new();
     let locked = h.bind().join("a/locked");
