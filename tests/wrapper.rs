@@ -867,6 +867,41 @@ fn wrap_with(
     deadline: Duration,
     fake: &Fake,
 ) -> Wrapped {
+    let private = |_: &Path| Ok(());
+    wrap_full(tmp, build, uid, input, keep_open, deadline, fake, &private)
+}
+
+/// [`wrap`] for build m39 as the build user, with `private_home` checking the home.
+fn wrap_seamed(
+    tmp: &Path,
+    input: &[u8],
+    fake: &Fake,
+    private_home: &dyn Fn(&Path) -> Result<(), String>,
+) -> Wrapped {
+    let deadline = Duration::from_secs(30);
+    wrap_full(
+        tmp,
+        Some("m39"),
+        1001,
+        input,
+        false,
+        deadline,
+        fake,
+        private_home,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_full(
+    tmp: &Path,
+    build: Option<&str>,
+    uid: u32,
+    input: &[u8],
+    keep_open: bool,
+    deadline: Duration,
+    fake: &Fake,
+    private_home: &dyn Fn(&Path) -> Result<(), String>,
+) -> Wrapped {
     if !tmp.join("tools").exists() {
         prepare(tmp);
     }
@@ -888,6 +923,7 @@ fn wrap_with(
         template_root: &templates,
         credentials: Some(creds.as_os_str()),
         tools: &tools,
+        private_home,
     };
     let (mut reader, mut writer) = io::pipe().unwrap();
     writer.write_all(input).unwrap();
@@ -1641,6 +1677,27 @@ fn writable_tool_refused() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A home that is not the unit's private tmpfs is refused before the template is copied.
+#[test]
+fn home_not_tmpfs_refused() {
+    for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let refuse = |home: &Path| -> Result<(), String> {
+            Err(format!(
+                "the session's home {} is not the unit's private home",
+                home.display()
+            ))
+        };
+        let w = wrap_seamed(tmp.path(), req, &fake, &refuse);
+        assert_eq!(w.code, 1, "{:?}", w.out);
+        assert!(w.out.starts_with("factoryctl: refused "), "{:?}", w.out);
+        assert!(w.out.contains("not the unit's private home"), "{:?}", w.out);
+        assert!(w.argvs.is_empty(), "{:?}", w.argvs);
+        assert!(!tmp.path().join("home/builder/.gitconfig").exists());
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! `factoryctl session`: the session wrapper. systemd runs it as the build user, with the
 //! connection as its standard input and output, after the root step has sent the first line.
-//! It reads one request, checks it against the root-owned config, checks the tools it runs,
-//! fills its home (the unit's private tmpfs) from the root-owned template,
+//! It reads one request, checks it against the root-owned config, checks the tools it runs and
+//! that its home is the unit's private tmpfs, fills that home from the root-owned template,
 //! places the credentials systemd loaded (all in [`crate::service::home`]), and runs either the
 //! session (housekeeping in the checkout, then `claude -p`) or the build user's side of
 //! `doctor`.
@@ -19,7 +19,7 @@ use crate::config::{
 };
 use crate::service::home::{
     CLAUDE_TOKEN_ID, GH_TOKEN_ID, SIGNING_KEY_ID, SYSTEM_TOOLS, SessionEnv, Tools,
-    check_tool_owned_by, fill_home, place_credentials,
+    check_tool_owned_by, fill_home, home_is_private, place_credentials,
 };
 use crate::service::{MAX_CONTROL_LINE, build_from_env, control_line, escape_into};
 use nix::fcntl::OFlag;
@@ -878,11 +878,13 @@ pub struct WrapperEnv<'a> {
     pub credentials: Option<&'a OsStr>,
     /// The programs run ([`SYSTEM_TOOLS`]).
     pub tools: &'a Tools<'a>,
+    /// Whether the home is the unit's private one ([`home_is_private`]).
+    pub private_home: &'a dyn Fn(&Path) -> Result<(), String>,
 }
 
 /// Reads and checks the request, whose whole line must arrive within `deadline`, then serves
 /// it; its exit code. In order: the request and its checks; [`check_tool_owned_by`] for every
-/// tool ([`Tools::all`]); [`fill_home`] from the build's
+/// tool ([`Tools::all`]); `private_home` ([`home_is_private`]); [`fill_home`] from the build's
 /// template; [`place_credentials`]; then for a session, housekeeping and `claude` (with the
 /// tokens in its environment), for a doctor request, [`doctor`]. A refusal is one control line (`factoryctl: refused <reason>`,
 /// advisory: the root step sent the first line) and 1, and nothing more is run.
@@ -913,6 +915,7 @@ pub fn wrapper(
              LoadCredential="
                 .to_string()
         })?;
+        (env.private_home)(&home)?;
         let mount_points: Vec<PathBuf> = cfg
             .home
             .binds
@@ -979,6 +982,7 @@ pub fn wrapper_main() -> ExitCode {
         template_root: Path::new(TEMPLATES_ROOT),
         credentials: credentials.as_deref(),
         tools: &SYSTEM_TOOLS,
+        private_home: &home_is_private,
     };
     // The socket itself, not `io::stdin()`: its buffer would hold bytes that a poll on the
     // descriptor cannot see.

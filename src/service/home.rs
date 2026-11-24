@@ -3,6 +3,7 @@
 //!
 //! - [`check_tool_owned_by`]: every tool the session runs, and every folder on its way, is
 //!   root's and writable only by root.
+//! - [`home_is_private`]: the home is the unit's private tmpfs.
 //! - [`fill_home`]: the empty home is filled from the root-owned template.
 //! - [`place_credentials`]: the credentials systemd loaded are placed for the session.
 //!
@@ -13,6 +14,7 @@ use crate::fingerprint::{MAX_DEPTH, MAX_ENTRIES, MAX_FILE, template_link_within}
 use crate::service::wrapper::{Captured, ChildEnv, Runner, open_regular, words};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
+use nix::sys::statfs::{TMPFS_MAGIC, statfs};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
@@ -605,4 +607,19 @@ fn follow(folder: &Path, target: &Path) -> Option<PathBuf> {
         }
     }
     Some(at)
+}
+
+/// The session's home is the unit's private home: a tmpfs (`TemporaryFileSystem=`), which
+/// [`fill_home`] then finds empty. Anything else (the real home, a mount gone wrong) is refused.
+pub fn home_is_private(home: &Path) -> Result<(), String> {
+    let st = statfs(home)
+        .map_err(|e| format!("cannot check the session's home {}: {e}", home.display()))?;
+    if st.filesystem_type() != TMPFS_MAGIC {
+        return Err(format!(
+            "the session's home {} is not the unit's private home: it is not a tmpfs (check the \
+             unit's TemporaryFileSystem= line)",
+            home.display()
+        ));
+    }
+    Ok(())
 }

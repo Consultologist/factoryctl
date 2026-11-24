@@ -4,7 +4,9 @@
 #[path = "common/runner.rs"]
 mod runner;
 
-use factoryctl::service::home::{check_tool, check_tool_owned_by, fill_home, place_credentials};
+use factoryctl::service::home::{
+    check_tool, check_tool_owned_by, fill_home, home_is_private, place_credentials,
+};
 use factoryctl::service::wrapper::SYSTEM_PATH;
 use runner::*;
 use std::fs;
@@ -594,4 +596,27 @@ fn check_tool_table() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The home must be the unit's private tmpfs: anything else is refused.
+#[test]
+fn home_is_private_requires_tmpfs() {
+    use nix::sys::statfs::{TMPFS_MAGIC, statfs};
+    let mut seen = Vec::new();
+    for p in ["/dev/shm", "/tmp", "/run", env!("CARGO_MANIFEST_DIR")] {
+        let Ok(st) = statfs(p) else { continue };
+        let tmpfs = st.filesystem_type() == TMPFS_MAGIC;
+        let got = home_is_private(Path::new(p));
+        match (&got, tmpfs) {
+            (Ok(()), true) => {}
+            (Err(e), false) if e.contains("not the unit's private home") => {}
+            _ => panic!("{p} (tmpfs: {tmpfs}): {got:?}"),
+        }
+        seen.push(tmpfs);
+    }
+    assert!(
+        seen.contains(&false),
+        "no file system that is not a tmpfs was tried"
+    );
+    assert!(home_is_private(Path::new("/nonexistent-factoryctl-home")).is_err());
 }
