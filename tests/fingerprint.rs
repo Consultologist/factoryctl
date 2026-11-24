@@ -681,6 +681,60 @@ fn worktree_with_git_folder_read_as_a_main_checkout() {
     );
 }
 
+/// Where a row plants a folder.
+type Where = fn(&Fixture) -> PathBuf;
+
+/// A `.git/worktrees/<n>` admin folder without a regular-file `commondir` is a git dir of its
+/// own, with its own `hooks/`, that git would use: refused, naming it, in the checkout's `.git`,
+/// a worktree repository's and a bind repository's.
+#[test]
+fn admin_folder_without_commondir_refused() {
+    let rows: Vec<(&str, Where, &str)> = vec![
+        (
+            "the checkout's",
+            |f| f.checkout().join(".git/worktrees/evil"),
+            "checkout/.git/worktrees/evil/commondir: missing",
+        ),
+        (
+            "a bind repository's",
+            |f| f.repo("x").join(".git/worktrees/evil"),
+            "repo:Projects/x/.git/worktrees/evil/commondir: missing",
+        ),
+        (
+            "a worktree repository's",
+            |f| {
+                let git = f.worktree("w").join(".git");
+                fs::create_dir_all(&git).unwrap();
+                git.join("worktrees/evil")
+            },
+            "worktree:w/.git/worktrees/evil/commondir: missing",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, plant, want) in rows {
+        let f = Fixture::new();
+        let admin = plant(&f);
+        fs::create_dir_all(admin.join("objects")).unwrap();
+        fs::create_dir_all(admin.join("refs")).unwrap();
+        fs::create_dir_all(admin.join("hooks")).unwrap();
+        fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(admin.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let mut s = f.sources();
+        if name == "a bind repository's" {
+            s.repositories = vec![f.home().join("Projects/x")];
+        }
+        match collect(&s) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.starts_with(want)) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn repo_config_allow_list() {
     let rows: Vec<(&str, Change, &str)> = vec![
@@ -813,6 +867,8 @@ fn hooks_and_git_config_covered() {
     fs::write(f.template().join(".config/git/config"), "[alias]\n").unwrap();
     fs::create_dir_all(f.checkout().join(".git/worktrees/w1")).unwrap();
     fs::write(f.checkout().join(".git/worktrees/w1/config"), "[x]\n").unwrap();
+    // As `git worktree add` writes it: without it, the admin folder is refused.
+    fs::write(f.checkout().join(".git/worktrees/w1/commondir"), "../..\n").unwrap();
     // A linked worktree: its .git file points into the main checkout's .git/worktrees.
     let wt = f.worktree("w1");
     fs::create_dir_all(&wt).unwrap();

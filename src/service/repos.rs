@@ -189,11 +189,31 @@ impl Search<'_> {
             .filter(|n| has(n))
             .collect();
         if has("HEAD") && !beside.is_empty() {
+            // In `refs/` (or `logs/refs/`), the names are a branch's or a tag's.
+            let in_refs = path.components().any(|c| c.as_os_str() == "refs");
             self.errors.push(format!(
                 "{}: holds HEAD with {}, so git could take it for a git dir, which the root \
-                 step does not fingerprint",
+                 step does not fingerprint{}",
                 path.display(),
-                beside.join(", ")
+                beside.join(", "),
+                if in_refs {
+                    " (a branch or tag named objects, refs or commondir can cause this)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        // `git worktree add` always writes `commondir`: without one, git takes the admin folder
+        // for a git dir of its own, with its own `hooks/`.
+        if place == Place::Admin
+            && !kinds
+                .iter()
+                .any(|(n, k)| n == "commondir" && matches!(k, Kind::File))
+        {
+            self.errors.push(format!(
+                "{}: a worktree admin folder without a regular-file commondir, which git would \
+                 use as a git dir of its own, hooks included",
+                path.display()
             ));
         }
         for (name, k) in &kinds {

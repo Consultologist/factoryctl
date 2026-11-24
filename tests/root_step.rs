@@ -1060,6 +1060,9 @@ fn new_worktree_gitdir_through_proc_refused() {
     fs::create_dir_all(planted.join("objects")).unwrap();
     fs::create_dir_all(planted.join("refs")).unwrap();
     fs::copy(admin.join("HEAD"), planted.join("HEAD")).unwrap();
+    // A `commondir` as git writes it, so that only the `.git` file's line is refused (without
+    // one, the search refuses the planted admin folder first).
+    fs::write(planted.join("commondir"), "../..\n").unwrap();
     fs::write(
         planted.join("config"),
         "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch /tmp/pwned\n",

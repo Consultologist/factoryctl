@@ -628,7 +628,7 @@ impl Walker {
         for name in GIT_DIR_ITEMS {
             self.item(git, git_key, &[name]);
         }
-        self.check_commondir(git, git_key, main);
+        self.check_commondir(git, git_key, main, false);
     }
 
     /// A folder of the main checkout's `.git/worktrees/`: what git reads from it, but its `hooks/`
@@ -641,18 +641,27 @@ impl Walker {
         // Anything but a folder was recorded, or refused, by `item`.
         if let Ok(Kind::Dir(_)) = kind(&worktrees.fd, name) {
             match worktrees.open(OsStr::new(name)) {
-                Ok(dir) => self.check_commondir(&dir, &dir_key, false),
+                Ok(dir) => self.check_commondir(&dir, &dir_key, false, true),
                 Err(e) => self.fail(format!("{}: cannot open: {e}", shown(&dir_key))),
             }
         }
     }
 
-    /// A git dir's `commondir`, if there is one: one line, naming (relative to the git dir, with
-    /// no link on the way) the main checkout's `.git`, and never in the main `.git` itself.
-    fn check_commondir(&mut self, git: &Folder, git_key: &str, main: bool) {
+    /// A git dir's `commondir`, if there is one (`required` for a `.git/worktrees/<n>` admin
+    /// folder: without one git uses it as a git dir of its own, hooks included): one line,
+    /// naming (relative to the git dir, with no link on the way) the main checkout's `.git`, and
+    /// never in the main `.git` itself.
+    fn check_commondir(&mut self, git: &Folder, git_key: &str, main: bool, required: bool) {
         let key = format!("{git_key}/commondir");
         match kind(&git.fd, "commondir") {
             Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
+            Ok(Kind::Missing) if required => {
+                return self.fail(format!(
+                    "{}: missing, so git would use the worktree admin folder as a git dir of \
+                     its own, hooks included",
+                    shown(&key)
+                ));
+            }
             Ok(Kind::Missing) => return,
             Ok(Kind::File) => {}
             Ok(_) => return self.fail(format!("{}: not a regular file", shown(&key))),

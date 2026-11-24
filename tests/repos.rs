@@ -265,6 +265,69 @@ fn git_dir_by_names_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A `.git/worktrees/<n>` admin folder without a regular-file `commondir` is a git dir of its
+/// own to git, with its own `hooks/`: refused, naming it, in every `.git` the search enters.
+#[test]
+fn admin_folder_without_commondir_refused() {
+    let rows: Vec<(&str, Plant)> = vec![
+        ("in the checkout's .git", |h| {
+            h.checkout().join(".git/worktrees/evil")
+        }),
+        ("in a found repository's .git", |h| {
+            h.repo("r").join(".git/worktrees/evil")
+        }),
+        ("in a worktree repository's .git", |h| {
+            h.repo("wt/full").join(".git/worktrees/evil")
+        }),
+        ("commondir a folder", |h| {
+            let admin = h.checkout().join(".git/worktrees/evil");
+            fs::create_dir_all(admin.join("commondir")).unwrap();
+            admin
+        }),
+        ("commondir a link", |h| {
+            let admin = h.checkout().join(".git/worktrees/evil");
+            fs::create_dir_all(&admin).unwrap();
+            write(h.tmp.path().join("cd"), "../..\n");
+            symlink(h.tmp.path().join("cd"), admin.join("commondir")).unwrap();
+            admin
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (name, plant) in rows {
+        let h = Home::new();
+        h.repo("co");
+        let admin = plant(&h);
+        write(admin.join("HEAD"), "ref: refs/heads/main\n");
+        fs::create_dir_all(admin.join("objects")).unwrap();
+        fs::create_dir_all(admin.join("refs")).unwrap();
+        write(admin.join("hooks/pre-commit"), "#!/bin/sh\n");
+        let want = format!("{}: a worktree admin folder", admin.display());
+        match h.find() {
+            Ok(found) => failures.push(format!("{name}: accepted, {found:?}")),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.contains(&want)) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// In `refs/`, the names rule says a branch or tag may be the cause; still a refusal.
+#[test]
+fn names_rule_in_refs_explained() {
+    let h = Home::new();
+    let origin = h.repo("r").join(".git/refs/remotes/origin");
+    write(origin.join("HEAD"), "ref: refs/remotes/origin/main\n");
+    write(origin.join("objects"), "0\n");
+    refused(
+        &h,
+        &origin,
+        "a branch or tag named objects, refs or commondir",
+    );
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
