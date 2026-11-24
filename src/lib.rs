@@ -4,6 +4,7 @@ pub mod commands;
 pub mod config;
 pub mod driver;
 pub mod events;
+pub mod fingerprint;
 pub mod gate;
 pub mod github;
 pub mod guard;

@@ -1,0 +1,564 @@
+//! The fingerprint of the build user's configuration: the files through which Claude Code and git
+//! change what a session does, hashed so that the session service's root step can refuse a session
+//! whose configuration changed since the owner accepted it (docs/06-safety.md, layer 6).
+//!
+//! It runs as root on files the build user, and so any session, controls. So it never follows a
+//! link (a link is recorded by its target text), never opens anything but a regular file or a
+//! folder (a fifo, socket or device is an error, never a read that can hang), reads within bounds,
+//! and reports every problem rather than passing what it could not read.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, OsStr, OsString};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
+use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// The most entries one fingerprint holds.
+pub const MAX_ENTRIES: usize = 100_000;
+/// The deepest a folder is walked, counted from the item's folder.
+pub const MAX_DEPTH: usize = 64;
+/// The largest file hashed. A larger one is an error, never hashed in part.
+pub const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// The largest `.git` file (a worktree's `gitdir:` line) read.
+pub const MAX_GITDIR_FILE: u64 = 4096;
+
+/// The items of the build user's home fingerprinted, as path components below the home. A folder
+/// item records the folder and everything below it.
+const HOME_ITEMS: &[&[&str]] = &[
+    &[".claude.json"],
+    &[".claude", "CLAUDE.md"],
+    &[".claude", "settings.json"],
+    &[".claude", "settings.local.json"],
+    &[".claude", "rules"],
+    &[".claude", "agents"],
+    &[".claude", "commands"],
+    &[".claude", "skills"],
+    &[".claude", "output-styles"],
+    &[".claude", "workflows"],
+    &[".claude", "plugins"],
+    &[".gitconfig"],
+    &[".config", "git"],
+];
+
+/// Where the configuration is read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    /// The build user's home.
+    pub home: PathBuf,
+    /// The checkout first, then every worktree folder found under the worktrees folder (each
+    /// holding a `.git`).
+    pub checkouts: Vec<PathBuf>,
+}
+
+/// Every entry fingerprinted, by key: a path relative to its source, prefixed by where it came
+/// from (`home/`, `checkout/`, `worktree:<name>/`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint(pub BTreeMap<String, Entry>);
+
+/// One entry, as read without following it.
+///
+/// Written as JSON tagged by `kind` (`{"kind":"file","mode":420,"sha256":"…"}`); read back
+/// strictly: an unknown kind, a missing field or a field the kind does not have is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", try_from = "RawEntry")]
+pub enum Entry {
+    /// A regular file: its permission bits (`mode & 0o7777`) and the hex SHA-256 of its contents.
+    File { mode: u32, sha256: String },
+    /// A symbolic link: the text of its target, never followed.
+    Link { target: String },
+    /// A folder: its permission bits.
+    Dir { mode: u32 },
+    /// An item that does not exist, so that adding it later is a change.
+    Absent,
+}
+
+/// An [`Entry`] as written, before its fields are checked against its kind. (A unit variant of an
+/// internally tagged enum would accept any extra field: this refuses them.)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEntry {
+    kind: RawKind,
+    mode: Option<u32>,
+    sha256: Option<String>,
+    target: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawKind {
+    File,
+    Link,
+    Dir,
+    Absent,
+}
+
+impl TryFrom<RawEntry> for Entry {
+    type Error = String;
+
+    fn try_from(raw: RawEntry) -> Result<Self, String> {
+        let wrong = || "an entry's fields do not match its kind".to_string();
+        match (raw.kind, raw.mode, raw.sha256, raw.target) {
+            (RawKind::File, Some(mode), Some(sha256), None) => Ok(Entry::File { mode, sha256 }),
+            (RawKind::Link, None, None, Some(target)) => Ok(Entry::Link { target }),
+            (RawKind::Dir, Some(mode), None, None) => Ok(Entry::Dir { mode }),
+            (RawKind::Absent, None, None, None) => Ok(Entry::Absent),
+            _ => Err(wrong()),
+        }
+    }
+}
+
+/// The fingerprint of everything in `s`, or every problem met, each naming the key and why.
+pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    w.home(&s.home);
+    w.checkouts(&s.checkouts);
+    if w.errors.is_empty() {
+        Ok(Fingerprint(w.entries))
+    } else {
+        Err(w.errors)
+    }
+}
+
+/// The keys that differ from `baseline` in `now`, sorted: `"<key> (added)"`, `"(removed)"` or
+/// `"(changed)"`. An absent item that appears is added; one that disappears is removed.
+pub fn compare(baseline: &Fingerprint, now: &Fingerprint) -> Vec<String> {
+    let keys: BTreeSet<&String> = baseline.0.keys().chain(now.0.keys()).collect();
+    let absent = |e: Option<&Entry>| matches!(e, None | Some(Entry::Absent));
+    let mut changes = Vec::new();
+    for key in keys {
+        let (before, after) = (baseline.0.get(key), now.0.get(key));
+        let what = match (absent(before), absent(after)) {
+            (true, true) => continue,
+            (true, false) => "added",
+            (false, true) => "removed",
+            (false, false) if before == after => continue,
+            (false, false) => "changed",
+        };
+        changes.push(format!("{key} ({what})"));
+    }
+    changes
+}
+
+/// What a file system entry is, read with `lstat`.
+enum Kind {
+    Missing,
+    Link,
+    File,
+    Dir(u32),
+    Other(&'static str),
+}
+
+#[derive(Default)]
+struct Walker {
+    entries: BTreeMap<String, Entry>,
+    errors: Vec<String>,
+    /// Set once the entry limit is passed: nothing more is recorded.
+    full: bool,
+}
+
+impl Walker {
+    fn fail(&mut self, error: String) {
+        self.errors.push(error);
+    }
+
+    fn record(&mut self, key: String, entry: Entry) {
+        if self.full {
+            return;
+        }
+        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
+            self.full = true;
+            self.fail(format!(
+                "more than {MAX_ENTRIES} entries to fingerprint (at {key})"
+            ));
+            return;
+        }
+        self.entries.insert(key, entry);
+    }
+
+    fn home(&mut self, home: &Path) {
+        let root = match open_source(home) {
+            Ok(fd) => fd,
+            Err(e) => return self.fail(format!("home: cannot open {}: {e}", home.display())),
+        };
+        for item in HOME_ITEMS {
+            self.item(&root, "home", item);
+        }
+    }
+
+    fn checkouts(&mut self, checkouts: &[PathBuf]) {
+        let Some((main, worktrees)) = checkouts.split_first() else {
+            return self.fail("no checkout to fingerprint".to_string());
+        };
+        let main_worktrees = fs_canonical(main).map(|m| m.join(".git").join("worktrees"));
+        self.checkout(main, "checkout", true, main_worktrees.as_deref());
+        let mut seen = BTreeSet::new();
+        for folder in worktrees {
+            let Some(name) = folder.file_name().and_then(OsStr::to_str) else {
+                self.fail(format!(
+                    "worktree {}: its name is missing or not UTF-8",
+                    folder.display()
+                ));
+                continue;
+            };
+            let prefix = format!("worktree:{name}");
+            if !seen.insert(name.to_string()) {
+                self.fail(format!("{prefix}: named twice"));
+                continue;
+            }
+            self.checkout(folder, &prefix, false, main_worktrees.as_deref());
+        }
+    }
+
+    /// A checkout's `.git/config` and `.git/hooks/` (through a `.git` file's `gitdir:` line when
+    /// it is one), and for the main checkout every `.git/worktrees/<n>/config`.
+    fn checkout(&mut self, folder: &Path, prefix: &str, main: bool, main_worktrees: Option<&Path>) {
+        let root = match open_source(folder) {
+            Ok(fd) => fd,
+            Err(e) => return self.fail(format!("{prefix}: cannot open {}: {e}", folder.display())),
+        };
+        let git_key = format!("{prefix}/.git");
+        match kind(&root, ".git") {
+            Err(e) => self.fail(format!("{git_key}: cannot read: {e}")),
+            Ok(Kind::Missing) => self.fail(format!("{git_key}: missing, so not a checkout")),
+            Ok(Kind::Link) => self.fail(format!(
+                "{git_key}: a symbolic link, which git would follow"
+            )),
+            Ok(Kind::Other(what)) => self.fail(format!("{git_key}: {what}")),
+            Ok(Kind::Dir(_)) => {
+                let git = match open_dir(&root, ".git") {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{git_key}: cannot open: {e}")),
+                };
+                self.item(&git, &git_key, &["config"]);
+                self.item(&git, &git_key, &["hooks"]);
+                if main {
+                    self.main_worktrees(&git, &git_key);
+                }
+            }
+            Ok(Kind::File) => {
+                let git = match self.gitdir(&root, folder, &git_key, main_worktrees) {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{git_key}: {e}")),
+                };
+                self.item(&git, &git_key, &["config"]);
+                self.item(&git, &git_key, &["hooks"]);
+            }
+        }
+    }
+
+    /// The `config` of every folder in the main checkout's `.git/worktrees/`, if there is one.
+    fn main_worktrees(&mut self, git: &OwnedFd, git_key: &str) {
+        let key = format!("{git_key}/worktrees");
+        match kind(git, "worktrees") {
+            Err(e) => self.fail(format!("{key}: cannot read: {e}")),
+            Ok(Kind::Missing) => {}
+            Ok(Kind::Dir(_)) => {
+                let dir = match open_dir(git, "worktrees") {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
+                };
+                let names = match list(&dir) {
+                    Ok(names) => names,
+                    Err(e) => return self.fail(format!("{key}: {e}")),
+                };
+                for name in names {
+                    match name.to_str() {
+                        Some(n) => self.item(&dir, &key, &[n, "config"]),
+                        None => self.fail(format!(
+                            "{key}/{}: a name that is not UTF-8",
+                            name.to_string_lossy()
+                        )),
+                    }
+                }
+            }
+            // A link or a file is recorded as what it is; anything else is an error.
+            Ok(_) => self.item(git, git_key, &["worktrees"]),
+        }
+    }
+
+    /// Reads a `.git` file's `gitdir:` line (recording the file itself) and opens the git dir it
+    /// names, only if it resolves inside the main checkout's `.git/worktrees/` or inside `folder`.
+    fn gitdir(
+        &mut self,
+        root: &OwnedFd,
+        folder: &Path,
+        git_key: &str,
+        main_worktrees: Option<&Path>,
+    ) -> Result<OwnedFd, String> {
+        let (mut file, st) = open_regular(root, ".git").map_err(|e| format!("cannot open: {e}"))?;
+        if st.st_size as u64 > MAX_GITDIR_FILE {
+            return Err(format!("larger than {MAX_GITDIR_FILE} bytes"));
+        }
+        let mut content = Vec::new();
+        file.by_ref()
+            .take(MAX_GITDIR_FILE + 1)
+            .read_to_end(&mut content)
+            .map_err(|e| format!("cannot read: {e}"))?;
+        if content.len() as u64 > MAX_GITDIR_FILE {
+            return Err(format!("larger than {MAX_GITDIR_FILE} bytes"));
+        }
+        self.record(
+            git_key.to_string(),
+            Entry::File {
+                mode: st.st_mode & 0o7777,
+                sha256: hex(&Sha256::digest(&content)),
+            },
+        );
+        let line = content.strip_suffix(b"\n").unwrap_or(&content);
+        let Some(target) = line.strip_prefix(b"gitdir: ") else {
+            return Err("no `gitdir: <path>` line".to_string());
+        };
+        if target.is_empty() || target.contains(&b'\n') || target.contains(&0) {
+            return Err("its `gitdir:` line is not one path".to_string());
+        }
+        let target = Path::new(OsStr::from_bytes(target));
+        let joined = folder.join(target);
+        let real = std::fs::canonicalize(&joined)
+            .map_err(|e| format!("cannot resolve its git dir {}: {e}", joined.display()))?;
+        let own = fs_canonical(folder);
+        let in_worktrees = main_worktrees.is_some_and(|w| real.starts_with(w) && real != w);
+        let in_folder = own.as_deref().is_some_and(|o| real.starts_with(o));
+        if !in_worktrees && !in_folder {
+            return Err(format!(
+                "its git dir {} is outside the checkout's .git/worktrees and the folder itself",
+                real.display()
+            ));
+        }
+        open_canonical_dir(&real).map_err(|e| format!("cannot open {}: {e}", real.display()))
+    }
+
+    /// One item of a source: `rel` is its path below `root`. Folders on the way that are missing
+    /// make the item absent; a link on the way is recorded as a link and not entered.
+    fn item(&mut self, root: &OwnedFd, prefix: &str, rel: &[&str]) {
+        let Some((last, parents)) = rel.split_last() else {
+            return;
+        };
+        let mut key = prefix.to_string();
+        let mut owned: Option<OwnedFd> = None;
+        for part in parents {
+            key = format!("{key}/{part}");
+            let dir = owned.as_ref().unwrap_or(root);
+            match kind(dir, part) {
+                Err(e) => return self.fail(format!("{key}: cannot read: {e}")),
+                Ok(Kind::Missing) => {
+                    return self.record(format!("{prefix}/{}", rel.join("/")), Entry::Absent);
+                }
+                Ok(Kind::Link) => return self.link(dir, part, key),
+                Ok(Kind::Dir(_)) => match open_dir(dir, part) {
+                    Ok(fd) => owned = Some(fd),
+                    Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
+                },
+                Ok(Kind::File) => return self.fail(format!("{key}: a file, not a folder")),
+                Ok(Kind::Other(what)) => return self.fail(format!("{key}: {what}")),
+            }
+        }
+        let dir = owned.as_ref().unwrap_or(root);
+        self.node(dir, OsStr::new(last), format!("{key}/{last}"), 0, true);
+    }
+
+    /// The entry `name` in `dir`, and everything below it if it is a folder.
+    fn node(&mut self, dir: &OwnedFd, name: &OsStr, key: String, depth: usize, top: bool) {
+        if self.full {
+            return;
+        }
+        match kind(dir, name) {
+            Err(e) => self.fail(format!("{key}: cannot read: {e}")),
+            Ok(Kind::Missing) if top => self.record(key, Entry::Absent),
+            Ok(Kind::Missing) => self.fail(format!("{key}: vanished while it was read")),
+            Ok(Kind::Link) => self.link(dir, name, key),
+            Ok(Kind::Other(what)) => self.fail(format!("{key}: {what}, never read")),
+            Ok(Kind::File) => match hash_regular(dir, name) {
+                Ok(entry) => self.record(key, entry),
+                Err(e) => self.fail(format!("{key}: {e}")),
+            },
+            Ok(Kind::Dir(mode)) => {
+                if depth >= MAX_DEPTH {
+                    return self.fail(format!("{key}: deeper than {MAX_DEPTH} levels"));
+                }
+                let sub = match open_dir(dir, name) {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
+                };
+                self.record(key.clone(), Entry::Dir { mode });
+                let names = match list(&sub) {
+                    Ok(names) => names,
+                    Err(e) => return self.fail(format!("{key}: {e}")),
+                };
+                for child in names {
+                    let Some(text) = child.to_str() else {
+                        self.fail(format!(
+                            "{key}/{}: a name that is not UTF-8",
+                            child.to_string_lossy()
+                        ));
+                        continue;
+                    };
+                    let child_key = format!("{key}/{text}");
+                    self.node(&sub, &child, child_key, depth + 1, false);
+                }
+            }
+        }
+    }
+
+    fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &OwnedFd, name: &P, key: String) {
+        match readlinkat(dir.as_fd(), Path::new(name.as_ref())) {
+            Ok(target) => match target.into_string() {
+                Ok(target) => self.record(key, Entry::Link { target }),
+                Err(_) => self.fail(format!("{key}: a link whose target is not UTF-8")),
+            },
+            Err(e) => self.fail(format!("{key}: cannot read the link: {e}")),
+        }
+    }
+}
+
+/// What `name` in `dir` is, without following it.
+fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
+    let st = match fstatat(
+        dir.as_fd(),
+        Path::new(name.as_ref()),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => st,
+        Err(Errno::ENOENT) => return Ok(Kind::Missing),
+        Err(e) => return Err(e),
+    };
+    Ok(kind_of(&st))
+}
+
+fn kind_of(st: &FileStat) -> Kind {
+    let mode = st.st_mode & 0o7777;
+    match SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT {
+        SFlag::S_IFLNK => Kind::Link,
+        SFlag::S_IFREG => Kind::File,
+        SFlag::S_IFDIR => Kind::Dir(mode),
+        SFlag::S_IFIFO => Kind::Other("a fifo"),
+        SFlag::S_IFSOCK => Kind::Other("a socket"),
+        SFlag::S_IFCHR | SFlag::S_IFBLK => Kind::Other("a device"),
+        _ => Kind::Other("not a file, a link nor a folder"),
+    }
+}
+
+/// Opens a source folder (the home, a checkout or a worktree folder), refusing a link.
+fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
+    let fd = open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    if !matches!(kind_of(&fstat(&fd)?), Kind::Dir(_)) {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(fd)
+}
+
+/// Opens the folder at a canonical path one component at a time from `/`, never following a
+/// link: one that appeared since the path was resolved is an error.
+fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
+    let mut fd = open_source(Path::new("/"))?;
+    for part in path.components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => fd = open_dir(&fd, name)?,
+            _ => return Err(Errno::EINVAL),
+        }
+    }
+    Ok(fd)
+}
+
+/// Opens the folder `name` in `dir` without following a link.
+fn open_dir<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<OwnedFd, Errno> {
+    let fd = openat(
+        dir.as_fd(),
+        Path::new(name.as_ref()),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    if !matches!(kind_of(&fstat(&fd)?), Kind::Dir(_)) {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(fd)
+}
+
+/// Opens `name` in `dir` without following a link and without blocking on a fifo, and keeps it
+/// only if what was opened is a regular file.
+fn open_regular<P: AsRef<OsStr> + ?Sized>(
+    dir: &OwnedFd,
+    name: &P,
+) -> Result<(File, FileStat), String> {
+    let fd = openat(
+        dir.as_fd(),
+        Path::new(name.as_ref()),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| e.to_string())?;
+    let st = fstat(&fd).map_err(|e| e.to_string())?;
+    if !matches!(kind_of(&st), Kind::File) {
+        return Err("changed while it was read".to_string());
+    }
+    Ok((File::from(fd), st))
+}
+
+/// The entry of the regular file `name` in `dir`, its contents hashed as they are read.
+fn hash_regular(dir: &OwnedFd, name: &OsStr) -> Result<Entry, String> {
+    let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
+    let too_large = || format!("too large to fingerprint (over {MAX_FILE} bytes)");
+    if st.st_size as u64 > MAX_FILE {
+        return Err(too_large());
+    }
+    let mut hasher = Sha256::new();
+    let mut reader = file.take(MAX_FILE + 1);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_FILE {
+            return Err(too_large());
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Entry::File {
+        mode: st.st_mode & 0o7777,
+        sha256: hex(&hasher.finalize()),
+    })
+}
+
+/// The names in the folder `dir`, sorted, without `.` and `..`.
+fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
+    let dup = dir.try_clone().map_err(|e| format!("cannot list: {e}"))?;
+    let mut d = nix::dir::Dir::from_fd(dup).map_err(|e| format!("cannot list: {e}"))?;
+    let mut names = Vec::new();
+    for entry in d.iter() {
+        let entry = entry.map_err(|e| format!("cannot list: {e}"))?;
+        let name: &CStr = entry.file_name();
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(OsStr::from_bytes(bytes).to_os_string());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// `path` resolved, or `None` if it cannot be.
+fn fs_canonical(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

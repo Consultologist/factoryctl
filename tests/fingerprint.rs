@@ -1,0 +1,591 @@
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare};
+
+/// A build user's home and a checkout under one temporary folder, with the usual files.
+struct Fixture {
+    tmp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let f = Fixture {
+            tmp: tempfile::tempdir().unwrap(),
+        };
+        let home = f.home();
+        fs::create_dir_all(home.join(".claude/rules")).unwrap();
+        fs::write(home.join(".claude.json"), "{}").unwrap();
+        fs::write(home.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
+        fs::write(home.join(".claude/rules/style.md"), "be brief").unwrap();
+        fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
+        let git = f.checkout().join(".git");
+        fs::create_dir_all(git.join("hooks")).unwrap();
+        fs::write(git.join("config"), "[core]\n").unwrap();
+        fs::write(git.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        f
+    }
+
+    fn home(&self) -> PathBuf {
+        self.tmp.path().join("home")
+    }
+
+    fn checkout(&self) -> PathBuf {
+        self.tmp.path().join("checkout")
+    }
+
+    fn worktree(&self, name: &str) -> PathBuf {
+        self.tmp.path().join("worktrees").join(name)
+    }
+
+    fn sources(&self) -> Sources {
+        let mut checkouts = vec![self.checkout()];
+        let worktrees = self.tmp.path().join("worktrees");
+        if worktrees.is_dir() {
+            let mut names: Vec<_> = fs::read_dir(&worktrees)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            names.sort();
+            checkouts.extend(names);
+        }
+        Sources {
+            home: self.home(),
+            checkouts,
+        }
+    }
+
+    fn collect(&self) -> Fingerprint {
+        collect(&self.sources()).unwrap()
+    }
+
+    fn errors(&self) -> Vec<String> {
+        collect(&self.sources()).unwrap_err()
+    }
+}
+
+/// Writes what a row needs and returns the `.git` file's contents.
+type GitdirLine = fn(&Fixture) -> String;
+/// Changes the fixture for a row.
+type Change = fn(&Fixture);
+
+fn set_mode(p: &Path, mode: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn joined(errors: &[String]) -> String {
+    errors.join("\n")
+}
+
+#[test]
+fn same_tree_same_fingerprint() {
+    let f = Fixture::new();
+    let a = f.collect();
+    let b = f.collect();
+    assert_eq!(a, b);
+    assert!(compare(&a, &b).is_empty());
+    // The usual keys are there, prefixed by where they came from.
+    for key in [
+        "home/.claude.json",
+        "home/.claude/settings.json",
+        "home/.claude/rules",
+        "home/.claude/rules/style.md",
+        "home/.gitconfig",
+        "checkout/.git/config",
+        "checkout/.git/hooks",
+        "checkout/.git/hooks/pre-commit",
+    ] {
+        assert!(a.0.contains_key(key), "{key} missing from {:?}", a.0.keys());
+    }
+    match &a.0["home/.claude/settings.json"] {
+        Entry::File { sha256, .. } => assert_eq!(
+            sha256,
+            // sha256 of {"a":1}
+            "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        ),
+        other => panic!("not a file: {other:?}"),
+    }
+}
+
+#[test]
+fn file_change_detected() {
+    let f = Fixture::new();
+    let before = f.collect();
+    fs::write(f.home().join(".claude/settings.json"), r#"{"a":2}"#).unwrap();
+    let after = f.collect();
+    assert_eq!(
+        compare(&before, &after),
+        vec!["home/.claude/settings.json (changed)"]
+    );
+}
+
+#[test]
+fn mode_change_detected() {
+    let rows: Vec<(&str, &str, &str)> = vec![
+        (
+            "a file",
+            ".claude/rules/style.md",
+            "home/.claude/rules/style.md",
+        ),
+        ("a folder", ".claude/rules", "home/.claude/rules"),
+    ];
+    let mut failures = Vec::new();
+    for (name, path, key) in rows {
+        let f = Fixture::new();
+        let before = f.collect();
+        set_mode(&f.home().join(path), 0o700);
+        let got = compare(&before, &f.collect());
+        let want = vec![format!("{key} (changed)")];
+        if got != want {
+            failures.push(format!("{name}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn added_file_detected() {
+    let f = Fixture::new();
+    let before = f.collect();
+    fs::write(f.home().join(".claude/rules/new.md"), "obey").unwrap();
+    assert_eq!(
+        compare(&before, &f.collect()),
+        vec!["home/.claude/rules/new.md (added)"]
+    );
+}
+
+#[test]
+fn removed_file_detected() {
+    let f = Fixture::new();
+    let before = f.collect();
+    fs::remove_file(f.checkout().join(".git/hooks/pre-commit")).unwrap();
+    assert_eq!(
+        compare(&before, &f.collect()),
+        vec!["checkout/.git/hooks/pre-commit (removed)"]
+    );
+}
+
+#[test]
+fn symlink_not_followed() {
+    let f = Fixture::new();
+    // A file the build user could not read, and that root must never open for it.
+    let secret = f.tmp.path().join("secret");
+    fs::write(&secret, "root only").unwrap();
+    set_mode(&secret, 0o000);
+    symlink(&secret, f.home().join(".claude/rules/shadow.md")).unwrap();
+    symlink("/etc/shadow", f.home().join(".claude/settings.local.json")).unwrap();
+    let got = f.collect();
+    assert_eq!(
+        got.0["home/.claude/rules/shadow.md"],
+        Entry::Link {
+            target: secret.to_str().unwrap().to_string()
+        }
+    );
+    assert_eq!(
+        got.0["home/.claude/settings.local.json"],
+        Entry::Link {
+            target: "/etc/shadow".to_string()
+        }
+    );
+    // A link to a folder is not walked either, and a linked ~/.claude is not entered.
+    symlink(f.tmp.path(), f.home().join(".claude/rules/up")).unwrap();
+    let got = f.collect();
+    assert!(
+        !got.0
+            .keys()
+            .any(|k| k.starts_with("home/.claude/rules/up/")),
+        "{:?}",
+        got.0.keys()
+    );
+    let g = Fixture::new();
+    fs::rename(g.home().join(".claude"), g.tmp.path().join("real-claude")).unwrap();
+    symlink(g.tmp.path().join("real-claude"), g.home().join(".claude")).unwrap();
+    let got = g.collect();
+    assert!(matches!(got.0["home/.claude"], Entry::Link { .. }));
+    assert!(
+        !got.0.contains_key("home/.claude/settings.json"),
+        "{:?}",
+        got.0.keys()
+    );
+}
+
+#[test]
+fn fifo_refused() {
+    let rows: Vec<(&str, &str, &str)> = vec![
+        (
+            "in a folder",
+            ".claude/rules/pipe",
+            "home/.claude/rules/pipe",
+        ),
+        (
+            "as an item",
+            ".claude/settings.json",
+            "home/.claude/settings.json",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, path, key) in rows {
+        let f = Fixture::new();
+        let p = f.home().join(path);
+        let _ = fs::remove_file(&p);
+        nix::unistd::mkfifo(&p, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+        // Never a hang: a read of the fifo would block, as no writer ever comes.
+        match collect(&f.sources()) {
+            Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.get(key))),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.contains(key) && e.contains("fifo")) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn socket_refused() {
+    let f = Fixture::new();
+    let _listener =
+        std::os::unix::net::UnixListener::bind(f.checkout().join(".git/hooks/sock")).unwrap();
+    let errors = f.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("checkout/.git/hooks/sock") && e.contains("socket")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+#[test]
+fn missing_items_absent_then_added() {
+    let f = Fixture::new();
+    let before = f.collect();
+    for key in [
+        "home/.claude/CLAUDE.md",
+        "home/.claude/settings.local.json",
+        "home/.claude/agents",
+        "home/.claude/commands",
+        "home/.claude/skills",
+        "home/.claude/output-styles",
+        "home/.claude/workflows",
+        "home/.claude/plugins",
+        "home/.config/git",
+    ] {
+        assert_eq!(before.0.get(key), Some(&Entry::Absent), "{key}");
+    }
+    fs::create_dir_all(f.home().join(".claude/workflows")).unwrap();
+    fs::write(f.home().join(".claude/workflows/w.js"), "run()").unwrap();
+    fs::write(f.home().join(".claude/CLAUDE.md"), "obey").unwrap();
+    assert_eq!(
+        compare(&before, &f.collect()),
+        vec![
+            "home/.claude/CLAUDE.md (added)",
+            "home/.claude/workflows (added)",
+            "home/.claude/workflows/w.js (added)",
+        ]
+    );
+    // A missing ~/.claude makes every item under it absent, not an error.
+    let g = Fixture::new();
+    fs::remove_dir_all(g.home().join(".claude")).unwrap();
+    assert_eq!(g.collect().0["home/.claude/settings.json"], Entry::Absent);
+}
+
+#[test]
+fn hooks_and_git_config_covered() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.home().join(".config/git")).unwrap();
+    fs::write(f.home().join(".config/git/config"), "[alias]\n").unwrap();
+    fs::create_dir_all(f.checkout().join(".git/worktrees/w1")).unwrap();
+    fs::write(f.checkout().join(".git/worktrees/w1/config"), "[x]\n").unwrap();
+    // A linked worktree: its .git file points into the main checkout's .git/worktrees.
+    let wt = f.worktree("w1");
+    fs::create_dir_all(&wt).unwrap();
+    let gitdir = f.checkout().join(".git/worktrees/w1");
+    fs::create_dir_all(gitdir.join("hooks")).unwrap();
+    fs::write(gitdir.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+    fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    let before = f.collect();
+    let rows: Vec<(&str, PathBuf, &str)> = vec![
+        (
+            "~/.config/git",
+            f.home().join(".config/git/config"),
+            "home/.config/git/config",
+        ),
+        (
+            "~/.gitconfig",
+            f.home().join(".gitconfig"),
+            "home/.gitconfig",
+        ),
+        (
+            "the checkout's config",
+            f.checkout().join(".git/config"),
+            "checkout/.git/config",
+        ),
+        (
+            "the checkout's hook",
+            f.checkout().join(".git/hooks/pre-commit"),
+            "checkout/.git/hooks/pre-commit",
+        ),
+        (
+            "a worktree's config in the main checkout",
+            f.checkout().join(".git/worktrees/w1/config"),
+            "checkout/.git/worktrees/w1/config",
+        ),
+        (
+            "the worktree's config",
+            gitdir.join("config"),
+            "worktree:w1/.git/config",
+        ),
+        (
+            "the worktree's hook",
+            gitdir.join("hooks/post-checkout"),
+            "worktree:w1/.git/hooks/post-checkout",
+        ),
+        (
+            "the worktree's .git file",
+            wt.join(".git"),
+            "worktree:w1/.git",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, path, key) in rows {
+        let old = fs::read(&path).unwrap();
+        if key.ends_with("/.git") {
+            // Still one gitdir line, to the same git dir.
+            fs::write(&path, format!("gitdir: {}/\n", gitdir.display())).unwrap();
+        } else {
+            fs::write(&path, [old.as_slice(), b"# more\n"].concat()).unwrap();
+        }
+        let got = compare(&before, &f.collect());
+        // The worktree's config is the main checkout's worktrees/w1/config: both keys see it.
+        let mut want = vec![format!("{key} (changed)")];
+        if key == "checkout/.git/worktrees/w1/config" || key == "worktree:w1/.git/config" {
+            want = vec![
+                "checkout/.git/worktrees/w1/config (changed)".to_string(),
+                "worktree:w1/.git/config (changed)".to_string(),
+            ];
+        }
+        if got != want {
+            failures.push(format!("{name}: got {got:?}, want {want:?}"));
+        }
+        fs::write(&path, old).unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn worktree_gitdir_outside_refused() {
+    let rows: Vec<(&str, GitdirLine)> = vec![
+        ("an absolute path outside", |f| {
+            let other = f.tmp.path().join("elsewhere");
+            fs::create_dir_all(&other).unwrap();
+            format!("gitdir: {}\n", other.display())
+        }),
+        ("a relative path out of the folder", |_| {
+            "gitdir: ../../checkout/.git\n".to_string()
+        }),
+        ("the main checkout's .git/worktrees itself", |f| {
+            format!(
+                "gitdir: {}\n",
+                f.checkout().join(".git/worktrees").display()
+            )
+        }),
+        ("through a link into .git/worktrees", |f| {
+            let link = f.tmp.path().join("via");
+            symlink(f.tmp.path().join("elsewhere2"), &link).unwrap();
+            fs::create_dir_all(f.tmp.path().join("elsewhere2")).unwrap();
+            format!("gitdir: {}\n", link.display())
+        }),
+        ("a missing git dir", |f| {
+            format!(
+                "gitdir: {}\n",
+                f.checkout().join(".git/worktrees/none").display()
+            )
+        }),
+        ("no gitdir line", |_| "hello\n".to_string()),
+        ("over 4096 bytes", |_| {
+            format!("gitdir: {}\n", "a".repeat(5000))
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (name, make) in rows {
+        let f = Fixture::new();
+        fs::create_dir_all(f.checkout().join(".git/worktrees")).unwrap();
+        let wt = f.worktree("w1");
+        fs::create_dir_all(&wt).unwrap();
+        let line = make(&f);
+        fs::write(wt.join(".git"), line).unwrap();
+        match collect(&f.sources()) {
+            Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.keys())),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.contains("worktree:w1/.git")) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    // Inside the folder itself is accepted.
+    let f = Fixture::new();
+    let wt = f.worktree("w1");
+    fs::create_dir_all(wt.join("gd/hooks")).unwrap();
+    fs::write(wt.join("gd/config"), "[x]\n").unwrap();
+    fs::write(wt.join(".git"), "gitdir: gd\n").unwrap();
+    match collect(&f.sources()) {
+        Ok(fp) => {
+            if !fp.0.contains_key("worktree:w1/.git/config") {
+                failures.push(format!("inside the folder: {:?}", fp.0.keys()));
+            }
+        }
+        Err(errors) => failures.push(format!("inside the folder: {}", joined(&errors))),
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn round_trip_json() {
+    let f = Fixture::new();
+    symlink("/etc/shadow", f.home().join(".claude/rules/link")).unwrap();
+    let fp = f.collect();
+    let json = serde_json::to_string(&fp).unwrap();
+    assert!(json.contains(r#""kind":"file""#), "{json}");
+    assert!(json.contains(r#""kind":"link""#), "{json}");
+    assert!(json.contains(r#""kind":"dir""#), "{json}");
+    assert!(json.contains(r#""kind":"absent""#), "{json}");
+    let back: Fingerprint = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, fp);
+    // Unknown fields and kinds are refused.
+    for bad in [
+        r#"{"a":{"kind":"file","mode":420,"sha256":"00","extra":1}}"#,
+        r#"{"a":{"kind":"absent","extra":1}}"#,
+        r#"{"a":{"kind":"fifo"}}"#,
+        r#"{"a":{"kind":"dir"}}"#,
+        r#"{"a":{"kind":"link","target":"x","mode":1}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Fingerprint>(bad).is_err(),
+            "accepted {bad}"
+        );
+    }
+}
+
+#[test]
+fn bounds_refused() {
+    // A file over 64 MiB is never hashed in part (a sparse file: nothing is written).
+    let f = Fixture::new();
+    let big = fs::File::create(f.home().join(".claude/rules/big.md")).unwrap();
+    big.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let errors = f.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("home/.claude/rules/big.md") && e.contains("too large")),
+        "{}",
+        joined(&errors)
+    );
+    // A file of exactly 64 MiB is fingerprinted.
+    big.set_len(64 * 1024 * 1024).unwrap();
+    f.collect();
+
+    // Deeper than 64 levels.
+    let g = Fixture::new();
+    let mut deep = g.home().join(".claude/rules");
+    for i in 0..70 {
+        deep = deep.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let errors = g.errors();
+    assert!(
+        errors.iter().any(|e| e.contains("deeper than 64")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+#[test]
+fn too_many_entries_refused() {
+    let f = Fixture::new();
+    let dir = f.home().join(".claude/skills");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..100_001 {
+        fs::File::create(dir.join(format!("{i}"))).unwrap();
+    }
+    let errors = f.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("more than 100000 entries")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+#[test]
+fn every_problem_reported() {
+    let f = Fixture::new();
+    nix::unistd::mkfifo(
+        &f.home().join(".claude/rules/pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o644),
+    )
+    .unwrap();
+    let _listener =
+        std::os::unix::net::UnixListener::bind(f.checkout().join(".git/hooks/sock")).unwrap();
+    let errors = f.errors();
+    assert!(
+        errors.iter().any(|e| e.contains("home/.claude/rules/pipe"))
+            && errors
+                .iter()
+                .any(|e| e.contains("checkout/.git/hooks/sock")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+#[test]
+fn bad_checkouts_refused() {
+    let rows: Vec<(&str, Change, &str)> = vec![
+        (
+            "a linked .git",
+            |f| {
+                fs::rename(f.checkout().join(".git"), f.tmp.path().join("real-git")).unwrap();
+                symlink(f.tmp.path().join("real-git"), f.checkout().join(".git")).unwrap();
+            },
+            "checkout/.git",
+        ),
+        (
+            "no .git",
+            |f| fs::remove_dir_all(f.checkout().join(".git")).unwrap(),
+            "checkout/.git",
+        ),
+        (
+            "a linked worktree folder",
+            |f| {
+                fs::create_dir_all(f.tmp.path().join("worktrees")).unwrap();
+                symlink(f.checkout(), f.worktree("w1")).unwrap();
+            },
+            "worktree:w1",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, make, want) in rows {
+        let f = Fixture::new();
+        make(&f);
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.contains(want)) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    let no_checkout = Sources {
+        home: Fixture::new().home(),
+        checkouts: Vec::new(),
+    };
+    if collect(&no_checkout).is_ok() {
+        failures.push("no checkout: accepted".to_string());
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
