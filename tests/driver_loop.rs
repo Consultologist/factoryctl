@@ -1155,6 +1155,7 @@ fn proc_entry(root: &Path, pid: &str, status: &str) {
 fn proc_processes_by_real_uid() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    proc_entry(root, "1", "Name:\tinit\nUid:\t0\t0\t0\t0\n");
     proc_entry(root, "10", "Name:\ta\nUid:\t1001\t1001\t1001\t1001\n");
     // The real uid is the first field: an effective 1001 is not the user's.
     proc_entry(root, "11", "Name:\tb\nUid:\t0\t1001\t1001\t1001\n");
@@ -1170,16 +1171,34 @@ fn proc_processes_by_real_uid() {
 #[test]
 fn proc_processes_errors_fail_closed() {
     let tmp = tempfile::tempdir().unwrap();
+    proc_entry(tmp.path(), "1", "Name:\tinit\nUid:\t0\t0\t0\t0\n");
     proc_entry(tmp.path(), "10", "Name:\ta\n");
     assert!(proc_processes(tmp.path(), 1001).is_err(), "no Uid line");
     assert!(proc_processes(&tmp.path().join("missing"), 1001).is_err());
 }
 
+/// `/proc` mounted with `hidepid=`: pid 1's status cannot be read, so the probe cannot see
+/// another user's processes. It fails closed, naming the option.
+#[test]
+fn proc_processes_hidepid_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    // hidepid=2: pid 1 is not listed at all.
+    proc_entry(tmp.path(), "10", "Name:\ta\nUid:\t1001\t1001\t1001\t1001\n");
+    let err = proc_processes(tmp.path(), 1001).unwrap_err();
+    assert!(err.contains("hidepid"), "{err}");
+    assert!(err.contains("1/status"), "{err}");
+    // hidepid=1: listed, but its status unreadable (a folder stands in for the denied file).
+    std::fs::create_dir_all(tmp.path().join("1").join("status")).unwrap();
+    let err = proc_processes(tmp.path(), 1001).unwrap_err();
+    assert!(err.contains("hidepid"), "{err}");
+}
+
 #[test]
 fn proc_probe_real() {
-    let me = nix::unistd::User::from_uid(nix::unistd::getuid())
-        .unwrap()
-        .unwrap();
+    let Some(me) = nix::unistd::User::from_uid(nix::unistd::getuid()).unwrap() else {
+        eprintln!("skipped: this uid has no passwd entry");
+        return;
+    };
     let got = ProcProbe.build_user_processes(&me.name).unwrap();
     assert!(got.contains(&std::process::id()), "{got:?}");
     assert!(

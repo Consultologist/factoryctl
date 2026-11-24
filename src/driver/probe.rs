@@ -35,9 +35,18 @@ impl ProcessProbe for ProcProbe {
 /// `status` without a readable `Uid:` line, is an error: the probe never answers "none" when
 /// it could not tell.
 ///
-/// Not seen: processes `/proc` hides from the driver user (`hidepid=`): the build server must
-/// not mount `/proc` that way.
+/// `/proc` mounted with `hidepid=` hides other users' processes from the driver user, so the
+/// scan would find none: pid 1's `status` (root's) must be readable first, or the probe fails
+/// naming the option.
 pub fn proc_processes(proc: &Path, uid: u32) -> Result<Vec<u32>, String> {
+    let init = proc.join("1").join("status");
+    if let Err(e) = std::fs::read_to_string(&init) {
+        return Err(format!(
+            "cannot read {} ({e}): is /proc mounted with hidepid=? Other users' processes \
+             would be hidden from the driver",
+            init.display()
+        ));
+    }
     let entries =
         std::fs::read_dir(proc).map_err(|e| format!("cannot list {}: {e}", proc.display()))?;
     let mut found = Vec::new();
