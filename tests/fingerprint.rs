@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare};
+use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare, trusted_owner};
 
 /// A build user's home and a checkout under one temporary folder, with the usual files.
 struct Fixture {
@@ -168,46 +168,134 @@ fn removed_file_detected() {
 
 #[test]
 fn symlink_not_followed() {
+    // A link to a root-owned file (every folder on the way root's, none writable by others) is
+    // recorded by its target text and the target's mode and owner: the target is never opened.
     let f = Fixture::new();
-    // A file the build user could not read, and that root must never open for it.
-    let secret = f.tmp.path().join("secret");
-    fs::write(&secret, "root only").unwrap();
-    set_mode(&secret, 0o000);
-    symlink(&secret, f.home().join(".claude/rules/shadow.md")).unwrap();
     symlink("/etc/shadow", f.home().join(".claude/settings.local.json")).unwrap();
+    let shadow = fs::symlink_metadata("/etc/shadow").unwrap();
     let got = f.collect();
-    assert_eq!(
-        got.0["home/.claude/rules/shadow.md"],
-        Entry::Link {
-            target: secret.to_str().unwrap().to_string()
-        }
-    );
+    use std::os::unix::fs::MetadataExt;
     assert_eq!(
         got.0["home/.claude/settings.local.json"],
         Entry::Link {
-            target: "/etc/shadow".to_string()
+            target: "/etc/shadow".to_string(),
+            mode: shadow.mode() & 0o7777,
+            uid: 0,
+            gid: shadow.gid(),
         }
     );
-    // A link to a folder is not walked either, and a linked ~/.claude is not entered.
-    symlink(f.tmp.path(), f.home().join(".claude/rules/up")).unwrap();
-    let got = f.collect();
-    assert!(
-        !got.0
-            .keys()
-            .any(|k| k.starts_with("home/.claude/rules/up/")),
-        "{:?}",
-        got.0.keys()
-    );
-    let g = Fixture::new();
-    fs::rename(g.home().join(".claude"), g.tmp.path().join("real-claude")).unwrap();
-    symlink(g.tmp.path().join("real-claude"), g.home().join(".claude")).unwrap();
-    let got = g.collect();
-    assert!(matches!(got.0["home/.claude"], Entry::Link { .. }));
-    assert!(
-        !got.0.contains_key("home/.claude/settings.json"),
-        "{:?}",
-        got.0.keys()
-    );
+}
+
+#[test]
+fn trusted_owner_decision() {
+    let rows: Vec<(&str, u32, u32, bool)> = vec![
+        ("root, 0644", 0, 0o644, true),
+        ("root, 0755", 0, 0o755, true),
+        ("root, 0640", 0, 0o640, true),
+        ("root, setuid 04755", 0, 0o4755, true),
+        ("root, group-writable", 0, 0o664, false),
+        ("root, writable by others", 0, 0o646, false),
+        ("root, sticky and writable by all", 0, 0o1777, false),
+        ("the build user, 0644", 1000, 0o644, false),
+        ("another user, 0444", 1, 0o444, false),
+    ];
+    let mut failures = Vec::new();
+    for (name, uid, mode, want) in rows {
+        if trusted_owner(uid, mode) != want {
+            failures.push(format!("{name}: want {want}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn untrusted_links_refused() {
+    let rows: Vec<(&str, Change, &str, &str)> = vec![
+        (
+            "to a build-user file (mode 000: never opened)",
+            |f| {
+                let secret = f.tmp.path().join("secret");
+                fs::write(&secret, "x").unwrap();
+                set_mode(&secret, 0o000);
+                symlink(&secret, f.home().join(".claude/rules/shadow.md")).unwrap();
+            },
+            "home/.claude/rules/shadow.md",
+            "not root's alone",
+        ),
+        (
+            "dangling",
+            |f| symlink("/nonexistent/x", f.home().join(".claude/rules/gone.md")).unwrap(),
+            "home/.claude/rules/gone.md",
+            "cannot be read",
+        ),
+        (
+            "relative, so through the build user's folders",
+            |f| {
+                fs::write(f.home().join(".claude/rules/real.md"), "x").unwrap();
+                symlink("real.md", f.home().join(".claude/rules/rel.md")).unwrap();
+            },
+            "home/.claude/rules/rel.md",
+            "not root's alone",
+        ),
+        (
+            "through a build-user link to a root file",
+            |f| {
+                let hop = f.tmp.path().join("hop");
+                symlink("/etc/passwd", &hop).unwrap();
+                symlink(&hop, f.home().join(".claude/rules/hop.md")).unwrap();
+            },
+            "home/.claude/rules/hop.md",
+            "not root's alone",
+        ),
+        (
+            "to a root folder",
+            |f| symlink("/etc", f.home().join(".claude/rules/etc")).unwrap(),
+            "home/.claude/rules/etc",
+            "a folder",
+        ),
+        (
+            "to a device",
+            |f| symlink("/dev/null", f.home().join(".claude/rules/null")).unwrap(),
+            "home/.claude/rules/null",
+            "a device",
+        ),
+        (
+            "a loop",
+            |f| {
+                let a = f.home().join(".claude/rules/l1");
+                symlink(f.home().join(".claude/rules/l2"), &a).unwrap();
+                symlink(&a, f.home().join(".claude/rules/l2")).unwrap();
+            },
+            "home/.claude/rules/l1",
+            "",
+        ),
+        (
+            "~/.claude itself a link",
+            |f| {
+                fs::rename(f.home().join(".claude"), f.tmp.path().join("real-claude")).unwrap();
+                symlink(f.tmp.path().join("real-claude"), f.home().join(".claude")).unwrap();
+            },
+            "home/.claude",
+            "not root's alone",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, make, key, why) in rows {
+        let f = Fixture::new();
+        make(&f);
+        match collect(&f.sources()) {
+            Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.get(key))),
+            Err(errors) => {
+                if !errors
+                    .iter()
+                    .any(|e| e.starts_with(&format!("{key}: ")) && e.contains(why))
+                {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -463,6 +551,7 @@ fn round_trip_json() {
         r#"{"a":{"kind":"fifo"}}"#,
         r#"{"a":{"kind":"dir"}}"#,
         r#"{"a":{"kind":"link","target":"x","mode":1}}"#,
+        r#"{"a":{"kind":"link","target":"x","mode":1,"uid":0,"gid":0,"sha256":"00"}}"#,
     ] {
         assert!(
             serde_json::from_str::<Fingerprint>(bad).is_err(),

@@ -78,8 +78,14 @@ pub enum Entry {
         gid: u32,
         sha256: String,
     },
-    /// A symbolic link: the text of its target, never followed.
-    Link { target: String },
+    /// A symbolic link to a file out of the build user's reach: the text of its target, and the
+    /// final target's permission bits, owner and group. The target is never opened.
+    Link {
+        target: String,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    },
     /// A folder: its permission bits, its owner and group.
     Dir { mode: u32, uid: u32, gid: u32 },
     /// An item that does not exist, so that adding it later is a change.
@@ -121,7 +127,12 @@ impl TryFrom<RawEntry> for Entry {
                 gid,
                 sha256,
             }),
-            (RawKind::Link, None, None, None, Some(target)) => Ok(Entry::Link { target }),
+            (RawKind::Link, Some(mode), Some((uid, gid)), None, Some(target)) => Ok(Entry::Link {
+                target,
+                mode,
+                uid,
+                gid,
+            }),
             (RawKind::Dir, Some(mode), Some((uid, gid)), None, None) => {
                 Ok(Entry::Dir { mode, uid, gid })
             }
@@ -192,6 +203,22 @@ enum Kind {
     Other(&'static str),
 }
 
+/// An open folder and the path it was opened at (where a link in it is resolved from).
+struct Folder {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl Folder {
+    /// The folder `name` in this one, opened without following a link.
+    fn open(&self, name: &OsStr) -> Result<Folder, Errno> {
+        Ok(Folder {
+            fd: open_dir(&self.fd, name)?,
+            path: self.path.join(name),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Walker {
     entries: BTreeMap<String, Entry>,
@@ -221,7 +248,10 @@ impl Walker {
 
     fn home(&mut self, home: &Path) {
         let root = match open_source(home) {
-            Ok(fd) => fd,
+            Ok(fd) => Folder {
+                fd,
+                path: home.to_path_buf(),
+            },
             Err(e) => return self.fail(format!("home: cannot open {}: {e}", home.display())),
         };
         for item in HOME_ITEMS {
@@ -257,11 +287,14 @@ impl Walker {
     /// it is one), and for the main checkout every `.git/worktrees/<n>/config`.
     fn checkout(&mut self, folder: &Path, prefix: &str, main: bool, main_worktrees: Option<&Path>) {
         let root = match open_source(folder) {
-            Ok(fd) => fd,
+            Ok(fd) => Folder {
+                fd,
+                path: folder.to_path_buf(),
+            },
             Err(e) => return self.fail(format!("{prefix}: cannot open {}: {e}", folder.display())),
         };
         let git_key = format!("{prefix}/.git");
-        match kind(&root, ".git") {
+        match kind(&root.fd, ".git") {
             Err(e) => self.fail(format!("{git_key}: cannot read: {e}")),
             Ok(Kind::Missing) => self.fail(format!("{git_key}: missing, so not a checkout")),
             Ok(Kind::Link) => self.fail(format!(
@@ -269,7 +302,7 @@ impl Walker {
             )),
             Ok(Kind::Other(what)) => self.fail(format!("{git_key}: {what}")),
             Ok(Kind::Dir(_)) => {
-                let git = match open_dir(&root, ".git") {
+                let git = match root.open(OsStr::new(".git")) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{git_key}: cannot open: {e}")),
                 };
@@ -291,17 +324,17 @@ impl Walker {
     }
 
     /// The `config` of every folder in the main checkout's `.git/worktrees/`, if there is one.
-    fn main_worktrees(&mut self, git: &OwnedFd, git_key: &str) {
+    fn main_worktrees(&mut self, git: &Folder, git_key: &str) {
         let key = format!("{git_key}/worktrees");
-        match kind(git, "worktrees") {
+        match kind(&git.fd, "worktrees") {
             Err(e) => self.fail(format!("{key}: cannot read: {e}")),
             Ok(Kind::Missing) => {}
             Ok(Kind::Dir(_)) => {
-                let dir = match open_dir(git, "worktrees") {
+                let dir = match git.open(OsStr::new("worktrees")) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
                 };
-                let names = match list(&dir) {
+                let names = match list(&dir.fd) {
                     Ok(names) => names,
                     Err(e) => return self.fail(format!("{key}: {e}")),
                 };
@@ -324,12 +357,13 @@ impl Walker {
     /// names, only if it resolves inside the main checkout's `.git/worktrees/` or inside `folder`.
     fn gitdir(
         &mut self,
-        root: &OwnedFd,
+        root: &Folder,
         folder: &Path,
         git_key: &str,
         main_worktrees: Option<&Path>,
-    ) -> Result<OwnedFd, String> {
-        let (mut file, st) = open_regular(root, ".git").map_err(|e| format!("cannot open: {e}"))?;
+    ) -> Result<Folder, String> {
+        let (mut file, st) =
+            open_regular(&root.fd, ".git").map_err(|e| format!("cannot open: {e}"))?;
         if st.st_size as u64 > MAX_GITDIR_FILE {
             return Err(format!("larger than {MAX_GITDIR_FILE} bytes"));
         }
@@ -370,27 +404,30 @@ impl Walker {
                 real.display()
             ));
         }
-        open_canonical_dir(&real).map_err(|e| format!("cannot open {}: {e}", real.display()))
+        match open_canonical_dir(&real) {
+            Ok(fd) => Ok(Folder { fd, path: real }),
+            Err(e) => Err(format!("cannot open {}: {e}", real.display())),
+        }
     }
 
     /// One item of a source: `rel` is its path below `root`. Folders on the way that are missing
     /// make the item absent; a link on the way is recorded as a link and not entered.
-    fn item(&mut self, root: &OwnedFd, prefix: &str, rel: &[&str]) {
+    fn item(&mut self, root: &Folder, prefix: &str, rel: &[&str]) {
         let Some((last, parents)) = rel.split_last() else {
             return;
         };
         let mut key = prefix.to_string();
-        let mut owned: Option<OwnedFd> = None;
+        let mut owned: Option<Folder> = None;
         for part in parents {
             key = format!("{key}/{part}");
             let dir = owned.as_ref().unwrap_or(root);
-            match kind(dir, part) {
+            match kind(&dir.fd, part) {
                 Err(e) => return self.fail(format!("{key}: cannot read: {e}")),
                 Ok(Kind::Missing) => {
                     return self.record(format!("{prefix}/{}", rel.join("/")), Entry::Absent);
                 }
                 Ok(Kind::Link) => return self.link(dir, part, key),
-                Ok(Kind::Dir(_)) => match open_dir(dir, part) {
+                Ok(Kind::Dir(_)) => match dir.open(OsStr::new(part)) {
                     Ok(fd) => owned = Some(fd),
                     Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
                 },
@@ -403,17 +440,17 @@ impl Walker {
     }
 
     /// The entry `name` in `dir`, and everything below it if it is a folder.
-    fn node(&mut self, dir: &OwnedFd, name: &OsStr, key: String, depth: usize, top: bool) {
+    fn node(&mut self, dir: &Folder, name: &OsStr, key: String, depth: usize, top: bool) {
         if self.full {
             return;
         }
-        match kind(dir, name) {
+        match kind(&dir.fd, name) {
             Err(e) => self.fail(format!("{key}: cannot read: {e}")),
             Ok(Kind::Missing) if top => self.record(key, Entry::Absent),
             Ok(Kind::Missing) => self.fail(format!("{key}: vanished while it was read")),
             Ok(Kind::Link) => self.link(dir, name, key),
             Ok(Kind::Other(what)) => self.fail(format!("{key}: {what}, never read")),
-            Ok(Kind::File) => match hash_regular(dir, name) {
+            Ok(Kind::File) => match hash_regular(&dir.fd, name) {
                 Ok(entry) => self.record(key, entry),
                 Err(e) => self.fail(format!("{key}: {e}")),
             },
@@ -421,7 +458,7 @@ impl Walker {
                 if depth >= MAX_DEPTH {
                     return self.fail(format!("{key}: deeper than {MAX_DEPTH} levels"));
                 }
-                let sub = match open_dir(dir, name) {
+                let sub = match dir.open(name) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
                 };
@@ -433,7 +470,7 @@ impl Walker {
                         gid: meta.gid,
                     },
                 );
-                let names = match list(&sub) {
+                let names = match list(&sub.fd) {
                     Ok(names) => names,
                     Err(e) => return self.fail(format!("{key}: {e}")),
                 };
@@ -452,14 +489,145 @@ impl Walker {
         }
     }
 
-    fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &OwnedFd, name: &P, key: String) {
-        match readlinkat(dir.as_fd(), Path::new(name.as_ref())) {
-            Ok(target) => match target.into_string() {
-                Ok(target) => self.record(key, Entry::Link { target }),
-                Err(_) => self.fail(format!("{key}: a link whose target is not UTF-8")),
-            },
-            Err(e) => self.fail(format!("{key}: cannot read the link: {e}")),
+    /// A link is accepted only when what it leads to is out of the build user's reach (see
+    /// [`resolve_link`]); it is recorded by its target text and that target's mode and owner.
+    fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String) {
+        let target = match readlinkat(dir.fd.as_fd(), Path::new(name.as_ref())) {
+            Ok(target) => target,
+            Err(e) => return self.fail(format!("{key}: cannot read the link: {e}")),
+        };
+        let meta = match resolve_link(&dir.path, Path::new(&target), trusted_owner) {
+            Ok(meta) => meta,
+            Err(e) => return self.fail(format!("{key}: a link refused: {e}")),
+        };
+        match target.into_string() {
+            Ok(target) => self.record(
+                key,
+                Entry::Link {
+                    target,
+                    mode: meta.mode,
+                    uid: meta.uid,
+                    gid: meta.gid,
+                },
+            ),
+            Err(_) => self.fail(format!("{key}: a link whose target is not UTF-8")),
         }
+    }
+}
+
+/// The most links followed resolving one link (as Linux's `MAXSYMLINKS`).
+pub const MAX_LINKS: usize = 40;
+
+/// Whether an entry with this owner and mode is out of the build user's reach: root's, and not
+/// writable by its group or others. A link is accepted only when its final target and every
+/// folder on the way to it pass.
+pub fn trusted_owner(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
+
+/// Resolves, as root and without opening anything, the link found in the folder `dir` whose
+/// text is `target`: every folder entered on the way (from `/`, the link's own folder included
+/// for a relative target) and the final target must pass `trusted`, and the final target must be
+/// a regular file. Every further link on the way is followed the same way, at most
+/// [`MAX_LINKS`]. The final target's mode and owner, or why the link is refused.
+fn resolve_link(dir: &Path, target: &Path, trusted: fn(u32, u32) -> bool) -> Result<Meta, String> {
+    use std::collections::VecDeque;
+    use std::os::unix::fs::MetadataExt;
+    fn parts(p: &Path) -> Vec<OsString> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                _ => None,
+            })
+            .collect()
+    }
+    let start = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        dir.join(target)
+    };
+    let mut pending: VecDeque<OsString> = parts(&start).into();
+    let mut real = PathBuf::from("/");
+    let check_dir = |p: &Path| -> Result<(), String> {
+        let m = std::fs::symlink_metadata(p)
+            .map_err(|e| format!("its way through {} cannot be read: {e}", p.display()))?;
+        if trusted(m.uid(), m.mode() & 0o7777) {
+            Ok(())
+        } else {
+            Err(format!(
+                "its way passes through {}, which is not root's alone",
+                p.display()
+            ))
+        }
+    };
+    check_dir(&real)?;
+    let mut hops = 1;
+    while let Some(part) = pending.pop_front() {
+        if part == ".." {
+            real.pop();
+            continue;
+        }
+        let next = real.join(&part);
+        let m = std::fs::symlink_metadata(&next)
+            .map_err(|e| format!("its target {} cannot be read: {e}", next.display()))?;
+        let kind = m.file_type();
+        if kind.is_symlink() {
+            hops += 1;
+            if hops > MAX_LINKS {
+                return Err(format!("more than {MAX_LINKS} links to follow"));
+            }
+            let t = std::fs::read_link(&next)
+                .map_err(|e| format!("its target {} cannot be read: {e}", next.display()))?;
+            if t.is_absolute() {
+                real = PathBuf::from("/");
+            }
+            for p in parts(&t).into_iter().rev() {
+                pending.push_front(p);
+            }
+        } else if kind.is_dir() {
+            check_dir(&next)?;
+            real = next;
+        } else if !pending.is_empty() {
+            return Err(format!(
+                "its way passes through {}, not a folder",
+                next.display()
+            ));
+        } else {
+            let what = kind_of_meta(&m);
+            if what != "a regular file" {
+                return Err(format!("it leads to {what}: {}", next.display()));
+            }
+            if !trusted(m.uid(), m.mode() & 0o7777) {
+                return Err(format!(
+                    "it leads to {}, which is not root's alone",
+                    next.display()
+                ));
+            }
+            return Ok(Meta {
+                mode: m.mode() & 0o7777,
+                uid: m.uid(),
+                gid: m.gid(),
+            });
+        }
+    }
+    Err(format!("it leads to a folder: {}", real.display()))
+}
+
+/// What a resolved target is, for a refusal.
+fn kind_of_meta(m: &std::fs::Metadata) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    let t = m.file_type();
+    if t.is_file() {
+        "a regular file"
+    } else if t.is_fifo() {
+        "a fifo"
+    } else if t.is_socket() {
+        "a socket"
+    } else if t.is_block_device() || t.is_char_device() {
+        "a device"
+    } else {
+        "something that is not a regular file"
     }
 }
 
