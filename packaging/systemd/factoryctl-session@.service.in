@@ -1,0 +1,24 @@
+[Unit]
+Description=factoryctl session of build @BUILD@
+CollectMode=inactive-or-failed
+
+[Service]
+User=@BUILD_USER@
+Environment=FACTORYCTL_BUILD=@BUILD@
+# the system PATH does not include ~/.local/bin, where claude is installed
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin
+# as root ("+"): fingerprint the build user's configuration, refuse on a change
+ExecStartPre=+/usr/bin/factoryctl session --fingerprint
+ExecStart=/usr/bin/factoryctl session
+# as root ("+"), after the session's processes are stopped: the final advisory exit line
+ExecStopPost=+/usr/bin/factoryctl session --report-exit
+StandardInput=socket
+StandardOutput=socket
+StandardError=socket
+# when the session ends, stop every process it started
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+# the whole system read-only, /home included; then the build user's home writable again
+ProtectSystem=strict
+ReadWritePaths=@HOME@

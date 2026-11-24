@@ -722,3 +722,13 @@ fn session_log_created_0600() {
         0o600
     );
 }
+
+#[test]
+fn exit_three_is_not_a_refusal() {
+    // claude may exit 3, as the root step does when it refuses: only the first line tells them apart.
+    let (run, _) = session_with(&ready(b"out\nfactoryctl: exit 3\n"));
+    assert_eq!(run.reply, SessionReply::Exited(3));
+    // ExecStopPost runs after a refused ExecStartPre as well: the refusal wins.
+    let (run, _) = session_with(b"factoryctl: refused x\nfactoryctl: exit 3\n");
+    assert_eq!(run.reply, SessionReply::Refused("x".into()));
+}

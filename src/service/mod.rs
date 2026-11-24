@@ -2,6 +2,7 @@
 //! Shared here: the build named by the service (`FACTORYCTL_BUILD`), and the control lines.
 
 pub mod above;
+pub mod exit_line;
 pub mod root_step;
 pub mod wrapper;
 

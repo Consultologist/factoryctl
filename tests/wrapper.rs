@@ -1085,3 +1085,128 @@ fn session_command() {
         );
     }
 }
+
+#[test]
+fn exit_line_table() {
+    use factoryctl::service::exit_line::exit_line;
+    let rows: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+        (
+            "exited 0",
+            Some("exited"),
+            Some("0"),
+            "factoryctl: exit 0\n",
+        ),
+        (
+            "exited 3",
+            Some("exited"),
+            Some("3"),
+            "factoryctl: exit 3\n",
+        ),
+        (
+            "exited 137",
+            Some("exited"),
+            Some("137"),
+            "factoryctl: exit 137\n",
+        ),
+        (
+            "exited 255",
+            Some("exited"),
+            Some("255"),
+            "factoryctl: exit 255\n",
+        ),
+        (
+            "killed TERM",
+            Some("killed"),
+            Some("TERM"),
+            "factoryctl: exit -1\n",
+        ),
+        (
+            "dumped",
+            Some("dumped"),
+            Some("SEGV"),
+            "factoryctl: exit -1\n",
+        ),
+        ("no code", None, Some("0"), "factoryctl: exit -1\n"),
+        ("no status", Some("exited"), None, "factoryctl: exit -1\n"),
+        ("both missing", None, None, "factoryctl: exit -1\n"),
+        (
+            "exited abc",
+            Some("exited"),
+            Some("abc"),
+            "factoryctl: exit -1\n",
+        ),
+        (
+            "exited 256",
+            Some("exited"),
+            Some("256"),
+            "factoryctl: exit -1\n",
+        ),
+        (
+            "exited 03",
+            Some("exited"),
+            Some("03"),
+            "factoryctl: exit -1\n",
+        ),
+        (
+            "exited +3",
+            Some("exited"),
+            Some("+3"),
+            "factoryctl: exit -1\n",
+        ),
+        (
+            "exited -1",
+            Some("exited"),
+            Some("-1"),
+            "factoryctl: exit -1\n",
+        ),
+        (
+            "exited empty",
+            Some("exited"),
+            Some(""),
+            "factoryctl: exit -1\n",
+        ),
+        (
+            "exited newline",
+            Some("exited"),
+            Some("3\nx"),
+            "factoryctl: exit -1\n",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, code, status, want) in rows {
+        let got = exit_line(*code, *status, Some("success"));
+        if got != *want {
+            failures.push(format!("{name}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn report_exit_command() {
+    use std::process::{Command, Stdio};
+    let run = |code: Option<&str>, status: Option<&str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_factoryctl"));
+        c.args(["session", "--report-exit"])
+            .env_remove("EXIT_CODE")
+            .env_remove("EXIT_STATUS")
+            .stdin(Stdio::null());
+        if let Some(v) = code {
+            c.env("EXIT_CODE", v);
+        }
+        if let Some(v) = status {
+            c.env("EXIT_STATUS", v);
+        }
+        c.output().unwrap()
+    };
+    let out = run(Some("exited"), Some("3"));
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"factoryctl: exit 3\n");
+    let out = run(None, None);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"factoryctl: exit -1\n");
+}
