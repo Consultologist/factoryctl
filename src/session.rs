@@ -367,6 +367,47 @@ fn read_reply<R: BufRead>(
     })
 }
 
+/// The most bytes of one log line `end_reason` reads; a longer line is skipped.
+const MAX_LOG_LINE: usize = 1024 * 1024;
+
+/// The next line of `reader` (without its `\n`): `Some(Some(line))`, `Some(None)` for a line
+/// over [`MAX_LOG_LINE`] (skipped without being held), `None` at the end or on a read error.
+fn bounded_line<R: BufRead>(reader: &mut R) -> Option<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if buf.is_empty() {
+            if line.is_empty() && !too_long {
+                return None;
+            }
+            break;
+        }
+        let (piece, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (&buf[..i], Some(i + 1)),
+            None => (buf, None),
+        };
+        if !too_long {
+            if line.len() + piece.len() > MAX_LOG_LINE {
+                too_long = true;
+                line = Vec::new();
+            } else {
+                line.extend_from_slice(piece);
+            }
+        }
+        let used = done.unwrap_or(buf.len());
+        reader.consume(used);
+        if done.is_some() {
+            break;
+        }
+    }
+    Some((!too_long).then_some(line))
+}
+
 /// Why a session ended, for the `session_ended` event.
 ///
 /// `Exited(0)` is `Finished`. A non-zero exit is `UsageLimit` when the log's last `result`
@@ -403,7 +444,11 @@ pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
     // One pass: keep only the last `result` object and whether any retry was on a limit.
     let mut last_result: Option<serde_json::Value> = None;
     let mut retried_on_limit = false;
-    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+    let mut reader = BufReader::new(file);
+    while let Some(line) = bounded_line(&mut reader) {
+        let Some(line) = line else {
+            continue;
+        };
         let Ok(object) = serde_json::from_slice::<serde_json::Value>(&line) else {
             continue;
         };

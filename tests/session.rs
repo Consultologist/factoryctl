@@ -531,3 +531,29 @@ fn fake_starter_scripts_and_records() {
         ]
     );
 }
+
+/// `end_reason` reads the log with a bounded reader: a line over 1 MiB is skipped, never held
+/// whole, and the lines after it are still read.
+#[test]
+fn end_reason_skips_huge_lines() {
+    let t = tempfile::tempdir().unwrap();
+    let limit = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"usage limit reached"}"#;
+    // A 3 MiB line (a success result, padded), then the failed one: the failed one is read.
+    let huge = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"{}"}}"#,
+        "x".repeat(3 * 1024 * 1024)
+    );
+    let path = t.path().join("a.jsonl");
+    fs::write(&path, format!("{huge}\n{limit}\n")).unwrap();
+    assert_eq!(
+        end_reason(&SessionReply::Exited(1), &path),
+        SessionEndReason::UsageLimit
+    );
+    // The other way round: the huge line is skipped, so it is not the last result read.
+    let path = t.path().join("b.jsonl");
+    fs::write(&path, format!("{limit}\n{huge}\n")).unwrap();
+    assert_eq!(
+        end_reason(&SessionReply::Exited(1), &path),
+        SessionEndReason::UsageLimit
+    );
+}
