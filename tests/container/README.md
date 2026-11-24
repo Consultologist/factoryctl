@@ -40,6 +40,10 @@ mkdir -p /tmp/docker-empty && DOCKER_CONFIG=/tmp/docker-empty tests/container/ru
   (the first with its uid, user and folder), counts its runs in `~builder/stub-runs.log`, leaves a
   `setsid sleep` behind, and exits with the code in `/etc/stub-claude-exit` (0 when absent).
 
+During the rows, a drop-in adds a second `ExecStopPost=+` that writes the environment systemd gives
+it to `/run/stoppost-env`, so the rows can check `EXIT_CODE`, `EXIT_STATUS` and `SERVICE_RESULT`
+after a refusal and after a session.
+
 Connections are made with `socat` as `driver` (or `builder`), sending the exact request line
 `session m39 00`; the accept request is written by the real `factoryctl accept config m39`, run as
 `driver`. Nothing reaches the network but the image's package installation.
