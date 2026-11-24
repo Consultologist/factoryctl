@@ -11,8 +11,9 @@ use crate::gate::run::Clock;
 /// How many times the built label is tried (it is idempotent), a minute apart.
 const LABEL_TRIES: u32 = 3;
 
-/// Creates the labels of `cfg.labels` that the repository lacks , in the
-/// order area, parent, built, needs_decision (GitHub treats label names case-insensitively). Returns the names created, in that order.
+/// Creates the labels of `cfg.labels` that the repository lacks, in the order area, parent,
+/// built, needs_decision (GitHub treats label names case-insensitively). Returns the names
+/// created, in that order.
 pub fn ensure_labels(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<String>, GhError> {
     let path = format!("{}/labels", repo(cfg));
     let existing = get_all(gh, &path, None)?;

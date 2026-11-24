@@ -2,8 +2,9 @@
 //! merge exactly the head that was checked.
 //!
 //! This is the only code in factoryctl that merges. It never merges on doubt. A GitHub read error
-//! or unreadable answer is read again at the next poll, within the same `check_minutes`; one that
-//! lasts the whole wait needs the owner (`github_error`). A PR that changed between the check and
+//! or unreadable answer is read again at the next poll, within the same `check_minutes`; when the
+//! **last** poll's read fails at the end of `check_minutes`, the owner is needed
+//! (`github_error`), even if earlier polls read. A PR that changed between the check and
 //! the merge, or a merge call that fails or answers without `"merged": true`, is `NotYet`. A
 //! merge is attempted at most once per run.
 

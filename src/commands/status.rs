@@ -70,13 +70,9 @@ pub struct Status {
 }
 
 fn take<T>(into: &mut BTreeMap<String, String>, user: &str, field: &str, r: Read<T>) -> Option<T> {
-    match r.value(user) {
-        Ok(v) => Some(v),
-        Err(why) => {
-            into.insert(field.to_string(), why);
-            None
-        }
-    }
+    r.or_note(user, |why| {
+        into.insert(field.to_string(), why);
+    })
 }
 
 fn driver_part(env: &Env, user: &str) -> DriverPart {
@@ -165,7 +161,8 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
     }
 }
 
-/// `passing` only when every required check is there and every run is finished and accepted.
+/// `passing` only when every required check is there and succeeded, and every other run is
+/// finished and accepted; `failing` as soon as one finished run is not.
 fn checks_summary(cfg: &BuildConfig, runs: &CheckRuns) -> &'static str {
     let done = |r: &crate::github::area::CheckRun| r.status == "completed";
     let accepted = |r: &crate::github::area::CheckRun| {
@@ -173,7 +170,17 @@ fn checks_summary(cfg: &BuildConfig, runs: &CheckRuns) -> &'static str {
             .as_ref()
             .is_some_and(|c| cfg.gate.accepted_conclusions.contains(c))
     };
-    if runs.runs.iter().any(|r| done(r) && !accepted(r)) {
+    // As the gate: a required check must conclude `success`; any other run, in
+    // `accepted_conclusions`.
+    let required = |r: &crate::github::area::CheckRun| cfg.gate.required_checks.contains(&r.name);
+    let red = |r: &crate::github::area::CheckRun| {
+        if required(r) {
+            r.conclusion.as_deref() != Some("success")
+        } else {
+            !accepted(r)
+        }
+    };
+    if runs.runs.iter().any(|r| done(r) && red(r)) {
         return "failing";
     }
     let complete = runs.runs.len() as u64 == runs.total;
@@ -336,8 +343,9 @@ pub fn gather(env: &Env, gh: &dyn Gh, user: &str) -> Status {
     }
 }
 
-fn short(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
+/// The first seven characters of a SHA from GitHub, made plain.
+fn short(sha: &str) -> String {
+    plain(sha.get(..7).unwrap_or(sha))
 }
 
 pub fn run(
@@ -358,7 +366,7 @@ pub fn run(
     let said = |field: &str| {
         d.unreadable
             .get(field)
-            .map(|w| style.yellow(w))
+            .map(|w| style.yellow(&plain(w)))
             .unwrap_or_default()
     };
     writeln!(out, "Build {} ({})", env.cfg.name, env.cfg.repository).map_err(io)?;
@@ -369,7 +377,7 @@ pub fn run(
     }
     .map_err(io)?;
     if let Some(why) = d.unreadable.get("driver.json") {
-        writeln!(out, "  run: {}", style.yellow(why)).map_err(io)?;
+        writeln!(out, "  run: {}", style.yellow(&plain(why))).map_err(io)?;
     } else if let Some(run) = &d.run {
         let when = if d.running == Some(true) {
             "now"
@@ -395,7 +403,7 @@ pub fn run(
         writeln!(out, "{line}").map_err(io)?;
     }
     match (&d.stop, d.unreadable.get("stop")) {
-        (_, Some(why)) => writeln!(out, "  stop: {}", style.yellow(why)),
+        (_, Some(why)) => writeln!(out, "  stop: {}", style.yellow(&plain(why))),
         (Some(m), None) => writeln!(out, "  stop: {} pending", style.yellow(m)),
         (None, None) => writeln!(out, "  stop: none pending"),
     }
@@ -404,7 +412,7 @@ pub fn run(
         d.accept_config_pending,
         d.unreadable.get("accept_config_pending"),
     ) {
-        (_, Some(why)) => writeln!(out, "  accept config: {}", style.yellow(why)),
+        (_, Some(why)) => writeln!(out, "  accept config: {}", style.yellow(&plain(why))),
         (Some(true), None) => writeln!(
             out,
             "  accept config: requested, applies at the next session"
@@ -413,7 +421,7 @@ pub fn run(
     }
     .map_err(io)?;
     match (&d.grants, d.unreadable.get("grants")) {
-        (_, Some(why)) => writeln!(out, "  grants: {}", style.yellow(why)),
+        (_, Some(why)) => writeln!(out, "  grants: {}", style.yellow(&plain(why))),
         (Some(g), None) if !g.is_empty() => {
             let list: Vec<String> = g
                 .iter()
@@ -425,7 +433,7 @@ pub fn run(
     }
     .map_err(io)?;
     match (&d.last_event, d.unreadable.get("last_event")) {
-        (_, Some(why)) => writeln!(out, "  last event: {}", style.yellow(why)),
+        (_, Some(why)) => writeln!(out, "  last event: {}", style.yellow(&plain(why))),
         (Some(e), None) => writeln!(out, "  last event: {e}"),
         (None, None) => writeln!(out, "  last event: none yet"),
     }

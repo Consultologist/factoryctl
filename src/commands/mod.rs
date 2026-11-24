@@ -218,6 +218,17 @@ impl<T> Read<T> {
         }
     }
 
+    /// The value; otherwise `None`, with what to say instead handed to `noted`.
+    pub fn or_note(self, user: &str, noted: impl FnOnce(String)) -> Option<T> {
+        match self.value(user) {
+            Ok(v) => Some(v),
+            Err(why) => {
+                noted(why);
+                None
+            }
+        }
+    }
+
     /// The value, or what to say instead of it.
     pub fn value(self, user: &str) -> Result<T, String> {
         match self {

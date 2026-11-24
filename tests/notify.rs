@@ -210,8 +210,8 @@ fn no_notify_is_ok() {
 
 struct Rec(std::sync::Mutex<Vec<String>>);
 impl Notifier for Rec {
-    fn notify(&self, title: &str, _m: &str) -> Result<(), String> {
-        self.0.lock().unwrap().push(title.to_string());
+    fn notify(&self, title: &str, m: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("{title}|{m}"));
         Ok(())
     }
 }
@@ -229,6 +229,7 @@ fn silence_watch_ticks_once_and_stops_on_drop() {
     let rec = Arc::new(Rec(Default::default()));
     let last = t("2026-11-23T00:00:00Z");
     let watch = SilenceWatch::start(
+        "m39",
         rec.clone(),
         Arc::new(move || last),
         6,
@@ -236,7 +237,11 @@ fn silence_watch_ticks_once_and_stops_on_drop() {
         Arc::new(|_| {}),
     );
     drop(watch); // joins: the first check has run, the thread has ended
-    assert_eq!(rec.0.lock().unwrap().len(), 1);
+    let sent = rec.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    // The build's title, as every other notification, and the build named in the text.
+    assert!(sent[0].starts_with("factoryctl m39|"), "{sent:?}");
+    assert!(sent[0].contains("build m39"), "{sent:?}");
 }
 
 struct Failing;
@@ -253,6 +258,7 @@ fn silence_failure_reported() {
     let sink = errors.clone();
     let last = t("2026-11-23T00:00:00Z");
     let watch = SilenceWatch::start(
+        "m39",
         Arc::new(Failing),
         Arc::new(move || last),
         6,

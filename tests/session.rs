@@ -580,3 +580,18 @@ fn failure_after_connect_is_after_connect() {
     }
     let _ = handle.join();
 }
+
+/// The session log is the driver user's alone: created `0600`.
+#[test]
+fn session_log_created_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), &ready(b"out\nfactoryctl: exit 0\n"));
+    let log = t.path().join("area-a1.jsonl");
+    SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    handle.join().unwrap();
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}

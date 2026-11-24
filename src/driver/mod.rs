@@ -13,16 +13,16 @@ pub use preflight::{ConfigMeta, Preflight, Refusal, SystemMeta, preflight};
 pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
 
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use crate::config::BuildConfig;
 use crate::events::{
     Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
-    render_text,
+    render_text, rfc3339,
 };
 use crate::gate::run::Clock;
 use crate::github::Gh;
@@ -673,6 +673,7 @@ fn note(log: &Path, line: &str) {
     let result = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(log)
         .and_then(|mut f| writeln!(f, "{line}"));
     if let Err(e) = result {
@@ -708,11 +709,4 @@ fn emit(d: &Driver, event: Event) -> Step {
         eprintln!("factoryctl: the notification failed: {e}");
     }
     Ok(())
-}
-
-fn rfc3339(t: OffsetDateTime) -> String {
-    // A UTC time in years 0..=9999 always formats; the fallback keeps this total.
-    t.to_offset(time::UtcOffset::UTC)
-        .format(&Rfc3339)
-        .unwrap_or_default()
 }

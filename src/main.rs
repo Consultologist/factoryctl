@@ -141,9 +141,17 @@ fn main() -> ExitCode {
         }),
         Some(Command::Rulings { build, area }) => {
             commands::load(&build).and_then(|(cfg, paths)| {
+                // A missing driver user is shown as "cannot tell", not as an error of the command.
                 let running = commands::lock_dir_for(&cfg, &SystemMeta).and_then(|dir| {
-                    factoryctl::state::RunLock::is_held_in(&dir, &cfg.name)
-                        .map_err(|e| e.to_string())
+                    Env {
+                        cfg: &cfg,
+                        paths: &paths,
+                        meta: &SystemMeta,
+                        lock_dir: &dir,
+                        notifier: &factoryctl::notify::NoNotify,
+                        now: time::OffsetDateTime::now_utc(),
+                    }
+                    .driver_running()
                 });
                 rulings::run(
                     &cfg,

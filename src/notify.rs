@@ -126,6 +126,7 @@ pub struct SilenceWatch {
 
 impl SilenceWatch {
     pub fn start(
+        build: &str,
         notifier: Arc<dyn Notifier>,
         last_event: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
         silent_hours: u32,
@@ -133,14 +134,19 @@ impl SilenceWatch {
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> SilenceWatch {
         let (tx, rx) = mpsc::channel::<()>();
+        let title = format!("factoryctl {build}");
+        let build = build.to_string();
         let handle = std::thread::spawn(move || {
             let mut state = SilenceState::default();
             loop {
                 let last = last_event();
                 if state.tick(clock.now(), last, silent_hours)
                     && let Err(e) = notifier.notify(
-                        "factoryctl: silent",
-                        &format!("The driver has written no event for {silent_hours} hours."),
+                        &title,
+                        &format!(
+                            "The driver of build {build} has written no event for \
+                             {silent_hours} hours."
+                        ),
                     )
                 {
                     on_error(e);

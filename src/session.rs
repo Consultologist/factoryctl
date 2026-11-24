@@ -13,6 +13,7 @@
 use crate::events::SessionEndReason;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -213,6 +214,7 @@ impl SessionStarter for SocketStarter {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(log)
             .map_err(|e| {
                 StartError::AfterConnect(format!(

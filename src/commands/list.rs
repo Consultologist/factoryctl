@@ -3,7 +3,7 @@
 
 use super::{Read, Style, not_readable};
 use crate::config::{BuildConfig, HomeLookup, load_all};
-use crate::state::{DriverStatus, RunLock, StatePaths, read_stop};
+use crate::state::{DriverStatus, Mode, RunLock, StatePaths, read_stop};
 use serde_json::{Map, Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ struct Row {
     build: String,
     repository: String,
     running: Option<bool>,
+    /// How the last driver was started (`driver.json`), when there is one.
+    mode: Option<Option<String>>,
     last_exit: Option<Option<i32>>,
     stop: Option<Option<String>>,
     unreadable: Vec<(&'static str, String)>,
@@ -24,13 +26,7 @@ fn note<T>(
     user: &str,
     into: &mut Vec<(&'static str, String)>,
 ) -> Option<T> {
-    match r.value(user) {
-        Ok(v) => Some(v),
-        Err(why) => {
-            into.push((field, why));
-            None
-        }
-    }
+    r.or_note(user, |why| into.push((field, why)))
 }
 
 fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row {
@@ -48,13 +44,21 @@ fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row 
             None
         }
     };
-    let last_exit = note(
+    let status = note(
         Read::from_state(DriverStatus::read(&paths)),
         "last_exit",
         user,
         &mut unreadable,
-    )
-    .map(|s| s.and_then(|s| s.last_exit));
+    );
+    let last_exit = status
+        .as_ref()
+        .map(|s| s.as_ref().and_then(|s| s.last_exit));
+    let mode = status.map(|s| {
+        s.map(|s| match s.mode {
+            Mode::Background => "background".to_string(),
+            Mode::Foreground => "foreground".to_string(),
+        })
+    });
     let stop = note(
         Read::from_state(read_stop(&paths)),
         "stop",
@@ -66,6 +70,7 @@ fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row 
         build: cfg.name.clone(),
         repository: cfg.repository.clone(),
         running,
+        mode,
         last_exit,
         stop,
         unreadable,
@@ -83,6 +88,7 @@ impl Row {
             "build": self.build,
             "repository": self.repository,
             "driver_running": self.running,
+            "mode": self.mode.clone().flatten(),
             "last_exit": self.last_exit.flatten(),
             "stop": self.stop.clone().flatten(),
             "unreadable": unreadable,
@@ -130,7 +136,10 @@ pub fn run(
             "driver_running",
             r.running.map(|b| {
                 if b {
-                    style.green("running")
+                    match r.mode.clone().flatten() {
+                        Some(m) => format!("{} ({m})", style.green("running")),
+                        None => style.green("running"),
+                    }
                 } else {
                     "not running".to_string()
                 }

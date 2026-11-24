@@ -207,7 +207,13 @@ fn invalid_configs() {
         ),
         (edit("format = 1\n", ""), "format"),
         (edit("format = 1", "format = 2"), "format"),
-        (edit("[tamper]\n", "[tampr]\n"), "tamper"),
+        (
+            edit(
+                "[tamper]\nfolder_links = \"refuse\"\nsubmodules = \"refuse\"\n",
+                "",
+            ),
+            "missing field `tamper`",
+        ),
         (
             edit("folder_links = \"refuse\"", "folder_links = \"sometimes\""),
             "folder_links",

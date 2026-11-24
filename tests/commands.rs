@@ -885,7 +885,7 @@ fn list_shows_running_and_stop() {
     factoryctl::state::write_stop(&fx.paths, StopMode::Area).unwrap();
     let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let busy = list_out(&fx, false);
-    assert!(busy.contains("driver: running"), "{busy}");
+    assert!(busy.contains("driver: running (background)"), "{busy}");
     assert!(busy.contains("last exit: 3"), "{busy}");
     assert!(busy.contains("stop: area pending"), "{busy}");
 }
@@ -903,6 +903,7 @@ fn list_json_shape() {
             "build": "m39",
             "repository": "Consultologist/Consultologist-Blazor",
             "driver_running": false,
+            "mode": "background",
             "last_exit": 0,
             "stop": "session",
             "unreadable": {}
@@ -1160,6 +1161,14 @@ fn status_checks_summary_table() {
             2,
             "pending",
         ),
+        // The gate wants `success` from a required check; `skipped` is accepted only for
+        // the others.
+        (
+            "required check skipped",
+            vec![done("skipped")],
+            1,
+            "failing",
+        ),
         (
             "required check absent",
             vec![json!({"id": 1, "name": "lint", "status": "completed", "conclusion": "success"})],
@@ -1387,7 +1396,8 @@ fn env_lookup_counts_a_non_utf8_value_as_set() {
         "EMPTY" => Some(std::ffi::OsString::new()),
         _ => None,
     };
-    let env = run::env_with(get);
+    // The lookup `real_env` makes: `var_os`, then `env_text`.
+    let env = |k: &str| get(k).map(run::env_text);
     assert!(env("ANTHROPIC_API_KEY").is_some());
     assert_eq!(env("EMPTY").as_deref(), Some(""));
     assert_eq!(env("OTHER"), None);
@@ -2320,4 +2330,48 @@ fn accept_made_but_event_not_written() {
         "{e}"
     );
     assert!(fx.paths.accept_config().exists());
+}
+
+// ---- the final wave's minors ----
+
+/// What `status` could not read is printed through `plain()`: a state path holding an escape
+/// cannot reach the terminal raw.
+#[test]
+fn status_unreadable_text_is_plain() {
+    let mut fx = status_fx();
+    fx.cfg.state = fx.root().join("st\x1bate");
+    fx.paths = StatePaths::for_build(&fx.cfg);
+    fx.paths.ensure().unwrap();
+    std::fs::write(fx.paths.status(), "not json").unwrap();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(!text.contains('\x1b'), "{text:?}");
+    assert!(text.contains("st\u{241b}ate"), "{text}");
+}
+
+/// A panic in the body still disables a background run's service.
+#[test]
+fn with_disable_runs_on_panic() {
+    let disabled = std::sync::atomic::AtomicU32::new(0);
+    let disable = || {
+        disabled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    };
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run::with_disable(true, &disable, &mut Vec::new(), |_| {
+            panic!("the driver panicked")
+        })
+    }));
+    assert!(got.is_err());
+    assert_eq!(disabled.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// `systemctl --user` without the driver user's runtime folder: the error says how to run it.
+#[test]
+fn systemctl_error_hints_the_runtime_folder() {
+    let hint = run::runtime_hint("Failed to connect to bus: No medium found", "driver", 1001);
+    assert!(hint.contains("machinectl shell driver@"), "{hint}");
+    assert!(hint.contains("XDG_RUNTIME_DIR=/run/user/1001"), "{hint}");
+    assert_eq!(run::runtime_hint("Unit not found", "driver", 1001), "");
 }

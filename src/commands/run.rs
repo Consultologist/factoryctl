@@ -51,12 +51,6 @@ pub fn systemctl_args(action: &str, build: &str) -> Vec<String> {
     args
 }
 
-/// An environment lookup for `preflight` over `get` (`std::env::var_os` in production). A value
-/// that is not UTF-8 still counts as set, so a key hidden that way is refused all the same.
-pub fn env_with(get: impl Fn(&str) -> Option<OsString>) -> impl Fn(&str) -> Option<String> {
-    move |k| get(k).map(env_text)
-}
-
 /// The text of an environment value; bytes that are not UTF-8 become U+FFFD, the value is kept.
 pub fn env_text(v: OsString) -> String {
     v.to_string_lossy().into_owned()
@@ -106,31 +100,77 @@ pub fn run_with(d: &Driver, from: Option<&str>, lock: RunLock) -> u8 {
     end.code
 }
 
-/// Runs `body`, then, in a background run, disables the service whatever the body returned
-/// (a failure is printed, never fatal): the service must not start again at the next boot.
+/// Runs `body`, then, in a background run, disables the service whatever the body returned,
+/// and also when it panics (a drop guard; a failure is printed, never fatal): the service must
+/// not start again at the next boot.
 pub fn with_disable(
     background: bool,
     disable: &dyn Fn() -> Result<(), String>,
     err: &mut dyn std::io::Write,
     body: impl FnOnce(&mut dyn std::io::Write) -> u8,
 ) -> u8 {
+    /// Disables on drop while armed: only reached armed when a panic unwinds through `body`.
+    struct Disable<'a> {
+        armed: bool,
+        disable: &'a dyn Fn() -> Result<(), String>,
+    }
+    impl Drop for Disable<'_> {
+        fn drop(&mut self) {
+            if self.armed
+                && let Err(e) = (self.disable)()
+            {
+                eprintln!("factoryctl: {e}");
+            }
+        }
+    }
+    let mut guard = Disable {
+        armed: background,
+        disable,
+    };
     let code = body(err);
+    // Returned normally: disabled here, so a failure goes to `err`.
+    guard.armed = false;
     if background && let Err(e) = disable() {
         let _ = writeln!(err, "factoryctl: {e}");
     }
     code
 }
 
+/// What to add to a `systemctl --user` failure that comes from a missing runtime folder (no
+/// user bus): how to run it from the driver user's own session. Empty for any other failure.
+pub fn runtime_hint(stderr: &str, user: &str, uid: u32) -> String {
+    let s = stderr.to_lowercase();
+    let no_bus = s.contains("bus") || s.contains("xdg_runtime_dir") || s.contains("/run/user");
+    if !no_bus {
+        return String::new();
+    }
+    format!(
+        " `systemctl --user` needs the driver user's runtime folder (/run/user/{uid}): run this \
+         from {user}'s own session (`sudo machinectl shell {user}@`), or with \
+         `XDG_RUNTIME_DIR=/run/user/{uid}` set, and make sure {user} lingers \
+         (`sudo loginctl enable-linger {user}`)."
+    )
+}
+
 fn systemctl(action: &str, build: &str) -> Result<(), String> {
     let args = systemctl_args(action, build);
     let shown = format!("systemctl {}", args.join(" "));
+    let uid = nix::unistd::getuid().as_raw();
+    let runtime = Path::new("/run/user").join(uid.to_string());
     match Command::new("systemctl").args(&args).output() {
         Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "`{shown}` failed ({}): {}",
-            o.status,
-            plain(String::from_utf8_lossy(&o.stderr).trim())
-        )),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let mut hint = runtime_hint(&stderr, &super::current_user(), uid);
+            if hint.is_empty() && !runtime.exists() {
+                hint = runtime_hint("/run/user", &super::current_user(), uid);
+            }
+            Err(format!(
+                "`{shown}` failed ({}): {}.{hint}",
+                o.status,
+                plain(stderr.trim())
+            ))
+        }
         Err(e) => Err(format!("cannot run `{shown}`: {e}")),
     }
 }
@@ -371,6 +411,7 @@ fn foreground_inner(
         } => {
             let last = Arc::clone(&log);
             Some(SilenceWatch::start(
+                &cfg.name,
                 Arc::new(Ntfy {
                     server: server.clone(),
                     topic: topic.clone(),

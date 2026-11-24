@@ -1621,3 +1621,21 @@ fn failure_after_connect_stops_without_retry() {
     assert_eq!(ended.0, factoryctl::events::SessionEndReason::Failed);
     assert!(ended.1.contains("disk full"), "{}", ended.1);
 }
+
+/// A note the driver writes into a session log creates it `0600`.
+#[test]
+fn driver_notes_create_the_log_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect");
+    starter.push_session_err("cannot connect");
+    run(&w, gh, &starter, &Parts::good(), None);
+    let log = w
+        .paths
+        .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
+    let mode = std::fs::metadata(log).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
