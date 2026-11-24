@@ -26,7 +26,7 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the folder of the build's baseline, made by the root step if missing |
 | `/var/lib/factoryctl/<build>/baseline.json` | root, `0600` | the baseline fingerprint of the build user's configuration (the template, and the `.git` of every repository in the persistent folders) and the nonce of the accept request it was accepted with, format 2, written atomically by the session service's root step ([06](06-safety.md#the-root-steps-decision)) |
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template every session's home is filled from: a home folder's contents, no secret; installed by the root step from a staged copy, or edited by an admin ([06](06-safety.md#the-template-and-its-checks)) |
-| `/etc/factoryctl/credentials/<build>/` | root, `0700`; files `0600` | `claude-token`, `gh-token`, `signing-key`, `ssh/<host-alias>`: loaded into each session by systemd (`LoadCredential=`, [07](07-build-server.md#the-sessions-home-and-its-credentials)) |
+| `/etc/factoryctl/credentials/<build>/` | root, `0700`; files `0600` | `claude-token`, `gh-token`, `signing-key`, `ssh/<host-alias>`: loaded into each session by systemd (`LoadCredential=`, [07](07-build-server.md#the-sessions-home-and-its-credentials)); no other kind, and no alias ssh reads in `~/.ssh` by name (`config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`) (**Decided**, plan 3c build, 2026-11-24) |
 
 `<state>` is `[paths] state`, in the driver user's home. State folders are `0700`, files `0600`,
 every write atomic (a temporary file in the same folder, then a rename), except the appends to
@@ -213,6 +213,9 @@ everything else a session writes there vanishes when it ends
   be absolute, without `.` or `..`, and outside the build user's home; the root step checks at each
   session that it, and every folder above it, is root's, not writable by group or others, and not a
   link.
+- **No template link may reach a persistent folder** (**Decided**, plan 3c build, 2026-11-24): a link in the template whose
+  text leads into a `binds` folder or a read-only target, or to a folder above one, is refused
+  ([06](06-safety.md#the-template-and-its-checks)).
 - **Caches and toolchains** are pointed at root-owned folders outside the home through the
   template's settings, not bound under `~/.cache`: for example `PLAYWRIGHT_BROWSERS_PATH` in the
   template's `.claude/settings.json` `env`, or NuGet's fallback folder in its `NuGet.Config` (the

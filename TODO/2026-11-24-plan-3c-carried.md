@@ -39,6 +39,10 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
       - the login checks' pass rules with real tokens (`claude auth status` with a long-lived
         token; `gh api user` with a valid machine-account token), *to verify*
         ([10](../docs/10-open-questions.md#still-to-test)).
+- [ ] **`doctor` and a pending accept request** (the final review of plan 3c, I5): a `doctor`
+      connection runs the root step, which spends an accept request the owner gave, with neither
+      the driver's log of it (`config_accepted`) nor its cleanup (the request and the staged copy
+      removed). `doctor` must refuse while a request exists, or spend it exactly as the driver does.
 - [ ] **A real `claude` with a long-lived token,** one session end to end under the session's home
       (the container test's row 13): the owner's to run, `FACTORYCTL_REAL_TOKEN=<path>
       tests/container/run.sh`.
@@ -50,7 +54,8 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
 
 - [ ] **Network egress** ([10](../docs/10-open-questions.md), question 29, **Open**): an
       allow-listing proxy or a local package feed; not in 3c (the owner, 2026-11-24).
-- [ ] **The guard does not refuse `factoryctl stage`** (its rule lists `run`, `stop`, `accept`,
+- [x] **The guard does not refuse `factoryctl stage`** (done in the final wave, 2026-11-24: the rule
+      now lists `stage`, with a table row) (its rule lists `run`, `stop`, `accept`,
       `grant` and `session`). Harmless as it stands: as the build user `stage config` refuses
       (driver user only) and cannot write the driver's state; but "driving the build" in
       [06](../docs/06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook) should name it.
@@ -65,13 +70,17 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
       - (Task 4) `in_refs` matches a `refs` component anywhere in the path (the hint's wording only);
       - (Task 8) the "(through its link…)" suffix is missing for a link chain back to its start
         (the message only);
-      - (Task 9) a missing blank line in `tests/units.rs`; an unreachable alias error branch in
-        `place_credentials`.
-- [ ] **Given to the final review's fix wave** (until the final review):
+      - (Task 9) a missing blank line in `tests/units.rs`; ~~an unreachable alias error branch in
+        `place_credentials`~~ (gone in the final wave: the shared id check runs first).
+- [x] **Given to the final review's fix wave** (all done in the final wave, 2026-11-24, with the
+      final review's own findings: a template link into or above a persistent folder or through
+      another link, a staged accept with changes outside the template, the build's tokens as
+      secrets, the template's path root's up to `/`, the staged copy removed only while it is the
+      one accepted, staged entries the driver user's with no hard links, reserved ssh aliases):
       - (Task 6) `install_template` is `pub` and installs with no check (tests only): restrict it;
       - (Task 6) errors on the `.new` copy name its temporary paths: name `~/…` instead;
       - (Task 7) two test doc comments over 100 columns;
       - (Task 9) the unit accepts any valid credential id (a bare `ssh`, unknown kinds) that the
         wrapper later refuses: one rule, the known kinds only;
       - (ruling after Task 8) a tool must be an executable binary, not a script: the tool check is
-        to refuse a file starting `#!` (its interpreter is not checked); not built yet.
+        to refuse a file starting `#!` (its interpreter is not checked): built.

@@ -373,3 +373,12 @@ section above is left as it was written.
   through `NuGet.Config`, `gh login` failing); `tests/container/home-probe.sh` 17 of 17. Everything
   else as above (the root step 0.31–0.32 s with 100,000 entries; gpg-agent killed at the unit's
   end).
+
+**Marked 2026-11-24 (final review of plan 3c).** Three statements in the section above are
+inference, not observation, and are *to verify*: that pip, Playwright's default and other tools
+write their caches under `~/.cache` (finding 1's "(pip, Playwright's default, and others)": only
+`mkdir ~/.cache/pkgs` was tried); that the `Read-only file system` the session got on the pre-filled
+NuGet folder comes from `ProtectSystem=strict` (only the error was seen, not which setting made it);
+and that it was OpenSSH's `UpdateHostKeys` that added the two keys to `~/.ssh/known_hosts` (the
+added keys were seen, not the mechanism). The correction paragraph's re-run used the binary
+`run.sh` built from the tree at `3c09b2a`, whose `src/` is that of `64c39a9`.

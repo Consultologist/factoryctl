@@ -488,7 +488,9 @@ it never reads the build user's real home. It:
   folder (*to verify*; `AGENTS.md` and `.claude/AGENTS.md` from v2.1.277, per its memory docs,
   checked 2026-11-24), and neither the driver's walk nor the baseline covers them;
 - checks that every `read_only_binds` source, and every folder above it up to `/`, is root's, not
-  writable by group or others, and not a link;
+  writable by group or others, and not a link; and the same of the template's path
+  (`/etc/factoryctl/templates/<build>`, or with no template yet the nearest folder of it that
+  exists) (**Decided**, plan 3c build, 2026-11-24);
 - compares the fingerprint with the build's baseline, kept root-owned in
   `/var/lib/factoryctl/<build>/baseline.json` (where neither user can write);
 - installs a staged template the owner accepted ([installing a staged
@@ -589,6 +591,16 @@ files the build user, the driver user, or any session controls:
   A link where git reads a config, **or at any folder on the way to one** (`.config`,
   `.config/git`), is refused: the config check would not have parsed it. The checkout's `.git`
   being a link is refused.
+- **No template link reaches a persistent folder** (**Decided**, plan 3c build, 2026-11-24): a link whose target, walked
+  by its text from the link's folder, is ever at or below a `home.binds` folder or a
+  `home.read_only_binds` target, or ends above one (the home itself, or a folder holding a mount
+  point), is refused, naming the link and the folder: in the session it would read a bind's file,
+  which no check of the template saw (`.claude/settings.json -> ../Projects/x/settings.json`). The
+  root step, `accept config` and the wrapper's copy apply the one rule.
+- **No chain of links in the template** (**Decided**, plan 3c build, 2026-11-24): every component of a link's target but the
+  last that names an entry of the template must be a real folder, never another link, so the
+  kernel walks exactly the path the text names. The root step, `accept config` and the wrapper's
+  copy apply it.
 - **Bounds:** at most 100,000 entries, folders 64 levels deep, 64 MiB a file (a larger file is
   refused, never hashed in part).
 - **Git dirs.** `commondir`, `gitdir` and `config.worktree` are recorded in every git dir: git reads
@@ -608,7 +620,10 @@ files the build user, the driver user, or any session controls:
   showing it. The patterns are kept narrow: a line holding `-----BEGIN` and then `PRIVATE
   KEY-----` (a PEM private key of any kind); `-----BEGIN PGP PRIVATE KEY BLOCK-----` anywhere; a
   `hosts.yml` holding `oauth_token:` (gh's login); a file named `.credentials.json` (Claude Code's
-  stored login) or `.git-credentials`, or `.config/git/credentials` (git's credential store). **A
+  stored login) or `.git-credentials`, or `.config/git/credentials` (git's credential store); and
+  **the build's own tokens** (**Decided**, plan 3c build, 2026-11-24): `sk-ant-` (a Claude Code or Anthropic token), `ghp_`,
+  `gho_`, `ghs_`, `ghu_` and `github_pat_` (GitHub's), each at the start of a word and followed by at
+  least 20 token characters (`[A-Za-z0-9_-]`), anywhere in any file, a JSON `env` included. **A
   link named like one** (`.credentials.json`, `hosts.yml`, the credential stores) is refused too:
   a tool reads it by its name.
 - **Git configs** (the template's `.gitconfig` and `.config/git/config`, and each git dir's `config`
@@ -700,7 +715,9 @@ config left in any git repository there would run in a later session. The root s
 
 1. **reads the staged copy once,** opened from `/` one component at a time without following a
    link (the driver user owns the folders on its path), and checks it as the template is
-   checked;
+   checked; besides, every entry of it must be the driver user's, and no file may have another
+   hard link (its other name could change it), each refused naming the path only
+   (**Decided**, plan 3c build, 2026-11-24);
 2. **copies it** from that one descriptor into a root-owned temporary folder beside the template
    (`.<build>.new-<random>`), as root's (folders `0755`, files `0644`, or `0755` where executable);
 3. **checks the copy there:** its hash, over a view with the modes normalised as the install makes
@@ -711,13 +728,23 @@ config left in any git repository there would run in a later session. The root s
 4. **swaps it in atomically** (`renameat2` with `RENAME_EXCHANGE`), syncs, collects the
    configuration again and checks the installed template's hash once more;
 5. **records the baseline** (format 2), and names the changes against the earlier baseline, so an
-   admin's direct edit that rode along is still named to the owner.
+   admin's direct edit of the template that rode along is still named to the owner.
+
+**A staged accept takes the template's change alone** (**Decided**, plan 3c build, 2026-11-24); stricter than the
+design's ride-along: the owner reviewed only the staged copy's differences, so any change outside
+the template (a git config or hook in the checkout or a persistent folder; a standard new worktree
+aside) refuses the session: `changes outside the template were not part of the staged copy:
+<list>; accept them first with factoryctl accept config <build> (no staged copy)`. It is checked
+at the decision and again after the install (then the baseline is not recorded). A nonce-only
+accept takes them as in 3b.
 
 A crash before the record leaves a template that differs from the baseline, which the next session
 refuses. **A template whose own check fails** (a link out of it, a secret-looking file) **cannot be
 repaired by a staged request**: the root step refuses before it decides anything. An admin must fix
 the template, then the owner accepts it with `accept config` (no staged copy). The driver removes
-the staged copy after a successful install.
+the staged copy after a successful install, **only while it is still the copy accepted** (its
+normalised hash the request's `staged` line) (**Decided**, plan 3c build, 2026-11-24); a copy changed since, or one it
+cannot read, is kept and noted in the session log.
 
 #### The wrapper (plan 3c)
 
@@ -728,16 +755,23 @@ runs ([04](04-commands.md#factoryctl-session)):
   (`/usr/local/bin/claude`, `/usr/bin/…`): each, and every folder on its way up to `/`, root-owned
   and not writable by group or others; a tool that is a link must be root's, at most 8 hops, each
   target and its folders checked the same way. `PATH` is `/usr/local/bin:/usr/bin`, so nothing in
-  the home is ever run by name. `claude` must be root-owned outside the home (*to verify*: how its
+  the home is ever run by name. **A tool must be a compiled program:** a file starting with `#!` is
+  refused, naming it, since its interpreter would run unchecked (**Decided**, plan 3c build, 2026-11-24). `claude` must be
+  root-owned outside the home (*to verify*: how its
   native single binary is installed so, [10](10-open-questions.md#still-to-test));
 - **checks the home is the unit's tmpfs** (its file system type) and holds only the mount points,
   so a wrongly rendered unit never fills or runs in the real home;
-- **fills the home** from the template, by the link rule, keeping modes;
+- **fills the home** from the template, by the link rule (no link into or above a persistent
+  folder, no chain of links), keeping modes;
 - **places the credentials:** each deploy key at `~/.ssh/<host-alias>` (`0600`, `~/.ssh` `0700`);
   the signing key imported into `~/.gnupg` (`0700`) with `gpg --batch --import`, **the key on
   standard input**, never an argument; and the two tokens, `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN`,
   **given to `claude` only** (and to `doctor`'s login checks), never to housekeeping's git. No
-  credential is ever printed: errors name its id, never its content.
+  credential is ever printed: errors name its id, never its content. **Only the known kinds**
+  (**Decided**, plan 3c build, 2026-11-24): `claude-token`, `gh-token`, `signing-key` and `ssh-<host alias>`, the alias a plain
+  name (`[A-Za-z0-9._-]`, not starting with `.`) and **not a file ssh reads in `~/.ssh` by name**
+  (`config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`,
+  `environment`); one rule for the unit and the wrapper.
 
 **A session can read its tokens and keys.** gh runs as a child of `claude`'s Bash tool and inherits
 its environment, and the keys are in the session's home. That is no worse than 3b, where the login
@@ -765,8 +799,8 @@ until then, layer 6 does not protect against a session that plants one.
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
 runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that the build user has a
-home, and that every `read_only_binds` source is root's all the way up (each a refusal naming
-it); then it decides, in this order, the first that applies:
+home, and that every `read_only_binds` source and the template's path are root's all the way up
+(each a refusal naming it); then it decides, in this order, the first that applies:
 
 | # | When | First line |
 |---|---|---|
@@ -777,6 +811,7 @@ it); then it decides, in this order, the first that applies:
 | 5 | the request names a staged copy whose hash is not the request's | `refused the staged copy changed after accept config: run factoryctl accept config <build> again` |
 | 6 | no baseline: with an accept request, it is recorded | `accepted <nonce> first baseline` |
 | 6 | no baseline, no request | ``refused no baseline: run `factoryctl accept config <build>` `` |
+| 7 | a change outside the template, with an accept request naming a staged copy (**Decided**, plan 3c build) | `refused changes outside the template were not part of the staged copy: <list>; accept them first with factoryctl accept config <build> (no staged copy)` |
 | 7 | a change, with an accept request (a staged copy is installed first, [above](#installing-a-staged-template)) | `accepted <nonce> <the changed paths>` |
 | 7 | a change, no request | `refused`, naming the changed paths |
 | 8 | no change, with an accept request | `accepted <nonce> no change` |

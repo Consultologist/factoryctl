@@ -418,11 +418,14 @@ nothing (a `driver.json` that cannot be read under the lock is refused too).
 **With a staged copy (Decided, plan 3c build, 2026-11-24).** When `stage config`'s copy exists,
 `accept config`:
 
-- reads and checks it as the root step will: no secret-looking file, no git setting outside the
-  allow list, nothing at a persistent folder's mount point, no instruction file a session would see
-  above the checkout. A refusal names the files, never shows them; exit 1, nothing written;
+- reads and checks it as the root step will: no secret-looking file (the build's own Claude and
+  GitHub tokens included), no git setting outside the allow list, nothing at a persistent folder's
+  mount point, no link into or above a persistent folder and no chain of links, every entry the
+  driver user's and no file with another hard link, no instruction file a session would see above
+  the checkout (**Decided**, plan 3c build, 2026-11-24). A refusal names the files, never shows them; exit 1, nothing
+  written;
 - **a persistent folder the driver user cannot read** (the build user's home is `0750`, as
-  `useradd` makes it on Ubuntu) is skipped with a note, `<folder>: not readable by the driver user;
+  the container's `useradd` made it (Ubuntu 26.04)) is skipped with a note, `<folder>: not readable by the driver user;
   checked by the root step at install`; the template's levels are still checked, and the root
   step's check at install decides;
 - prints, file by file, what differs from the template now (added, removed, changed; a text file's
@@ -435,7 +438,12 @@ nothing (a `driver.json` that cannot be read under the lock is refused too).
   read, with its modes normalised as the install makes them. At the next session the root step
   installs the copy only if it still has that hash
   ([06](06-safety.md#installing-a-staged-template)); a copy edited after the `y` is refused (`the
-  staged copy changed after accept config`), and the template stays as it was.
+  staged copy changed after accept config`), and the template stays as it was. **A staged accept
+  takes the template's change alone** (**Decided**, plan 3c build, 2026-11-24): if anything outside the template changed
+  too (a hook in a repository of a persistent folder, say), the session is refused naming it, and
+  the owner accepts that first with `accept config` and no staged copy
+  ([06](06-safety.md#installing-a-staged-template)). The driver removes the staged copy after the
+  install only while it is still the copy accepted.
 
 **Without a staged copy** it writes only the nonce line, as in 3b, asking nothing: the template is
 accepted as it is now. That serves the first baseline over a template set up by hand, and an admin's

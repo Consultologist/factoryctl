@@ -373,3 +373,12 @@ its heading); the docs describe what was built ([06](../../06-safety.md#the-sess
   "T4 round 2 concern 1" (Task 4).
 - **A worktree admin folder must hold a regular-file `commondir`,** else refused (an empty or
   leftover one included). Ruling "T4 fix round 3" (Task 4).
+- **A staged accept takes the template's change alone** (stricter than this design's ride-along):
+  any change outside the template, a standard new worktree aside, refuses the session naming it,
+  until a nonce-only accept takes it. Ruling "final" I2 (final review).
+- **No template link reaches a persistent folder:** a link whose text is ever at or below a bind or
+  read-only target, or ends above one, is refused; and no link's target goes through another link
+  of the template. Ruling "final" I1 (final review), with the security review's addition.
+- **The build's own tokens look like secrets:** `sk-ant-`, `ghp_`, `gho_`, `ghs_`, `ghu_` and
+  `github_pat_`, at a word's start with at least 20 token characters. Ruling "final" I3 (final
+  review).

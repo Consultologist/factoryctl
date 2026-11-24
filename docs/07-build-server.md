@@ -161,8 +161,11 @@ ReadWritePaths=/home/<builder>/Projects
 
 **The session's home in the unit (Decided, plan 3c; rendered by `src/units.rs`, tested in the
 container on 2026-11-24).** The `PATH` holds no folder of the home, so a planted `git` or `claude`
-is never found. Every value is checked before rendering, as below; a credential id is
-`[A-Za-z0-9._-]+`, not starting with `.`, at most 255 long, given once (`ssh-<host-alias>` loads
+is never found. Every value is checked before rendering, as below; a credential id is one of the
+kinds the wrapper knows, `claude-token`, `gh-token`, `signing-key` or `ssh-<host-alias>`, the alias
+`[A-Za-z0-9._-]+`, not starting with `.`, not a file ssh reads in `~/.ssh` by name (`config`,
+`known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`;
+(**Decided**, plan 3c build, 2026-11-24)), the id at most 255 long, given once (`ssh-<host-alias>` loads
 `ssh/<host-alias>`; an alias with capitals and dots, `github-Repo.x`, loaded); the session home's
 owner must not be root. One `LoadCredential=` line per file, with these ids, not systemd's folder
 form (which names each file `<id>_<file>`), so each credential is named explicitly.
@@ -272,7 +275,9 @@ does:
 - **The tools are checked on every session:** `/usr/local/bin/claude`, `/usr/bin/git`,
   `/usr/bin/ssh`, `/usr/bin/gh`, `/usr/bin/gpg` and `/usr/bin/sh`, and every folder up to `/`, are
   root-owned and not writable by group or others (on Ubuntu 26.04 `/usr/local` and `/usr/local/bin`
-  are `root:root 0755`; an older Debian's `2775 root:staff` would be refused). `/usr/bin/sh`, not
+  are `root:root 0755`, as the container test's C2 check observed in `ubuntu:26.04`,
+  [systemd notes](../reference/systemd-notes.md); that an older Debian makes them `2775 root:staff`,
+  which would be refused, is *to verify*). `/usr/bin/sh`, not
   `/bin/sh`: on a merged-`/usr` system `/bin` is a link.
 - **What a session gets:** the deploy keys in `~/.ssh/<host-alias>` (`0600`), the signing key
   imported into `~/.gnupg` from standard input, and the two tokens in `claude`'s environment only
