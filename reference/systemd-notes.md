@@ -347,3 +347,29 @@ Also seen:
 test itself, corrected while writing it and not counted above: row 9 first hashed the session's
 `known_hosts` after ssh had written it; 3b's `/proc/self/cwd` row matched 3b's reason, which now
 differs (row 12).
+
+**Correction, 2026-11-24 (later the same day), after the three findings above were fixed.** The
+section above is left as it was written.
+
+- **Finding 1** (`298c8d9`): every `home.binds` folder and every `home.read_only_binds` target must
+  now be a folder directly in the home, not starting with `.`; the earlier allowance for
+  `~/.cache/…` targets is gone. The container no longer binds the pre-filled cache: the template's
+  `.nuget/NuGet/NuGet.Config` names `/var/cache/factoryctl/m39/nuget` as a fallback folder (the
+  setting's real name is still *to verify*), which the session read in place (`pre-filled package`)
+  and could not write (`Read-only file system`, from `ProtectSystem=strict`). `~/.cache` is no
+  longer made by systemd; the session created `~/.cache/pkgs/…` (`write-cache ok`), and it did not
+  survive into the next session.
+- **Finding 2** (`4ec904c`): `accept config` as the driver user, with the build user's home as
+  `useradd` made it (`builder:builder 750`), now accepts the staged copy, printing before the
+  differences `/home/builder/Projects: not readable by the driver user; checked by the root step at
+  install` (and the same for `/home/builder/Projects/m39` and `/home/builder/Projects/worktrees`);
+  the template's levels are still checked. No change of the home's mode was needed: rows 4 and 6
+  ran with it at `0750`.
+- **Finding 3** (`64c39a9`): `doctor`'s `gh login` check runs `gh api user --jq .login` and passes
+  only on exit 0 with a non-empty login. In the container (no network, a placeholder token) it is
+  now `✗ gh login: …`. That a valid machine-account token passes is *to verify* on the server.
+- Re-run at `3c09b2a`: `tests/container/run.sh` **109 passed, 0 failed** (the two
+  failing rows now pass; new rows: the home at `0750`, the skipped-folder note, the pre-filled cache
+  through `NuGet.Config`, `gh login` failing); `tests/container/home-probe.sh` 17 of 17. Everything
+  else as above (the root step 0.31–0.32 s with 100,000 entries; gpg-agent killed at the unit's
+  end).
