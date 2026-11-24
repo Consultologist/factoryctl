@@ -144,12 +144,7 @@ pub fn runtime_hint(stderr: &str, user: &str, uid: u32) -> String {
     if !no_bus {
         return String::new();
     }
-    format!(
-        " `systemctl --user` needs the driver user's runtime folder (/run/user/{uid}): run this \
-         from {user}'s own session (`sudo machinectl shell {user}@`), or with \
-         `XDG_RUNTIME_DIR=/run/user/{uid}` set, and make sure {user} lingers \
-         (`sudo loginctl enable-linger {user}`)."
-    )
+    crate::state::lock::runtime_folder_hint(user, uid)
 }
 
 fn systemctl(action: &str, build: &str) -> Result<(), String> {

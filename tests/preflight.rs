@@ -487,6 +487,53 @@ fn second_run_refused() {
     assert!(RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
 }
 
+/// Every refusal says how to fix it: a lock that cannot be taken because the driver user's
+/// runtime folder (`/run/user/<uid>`, the lock folder's parent) is missing carries the same
+/// hint as a `systemctl --user` failure. Before the lock, so nothing is handed back.
+#[test]
+fn lock_without_the_runtime_folder_hints_how_to_fix_it() {
+    let mut w = World::new();
+    // The runtime folder cannot exist: a file stands where its parent should be.
+    let blocker = w._tmp.path().join("user");
+    std::fs::write(&blocker, "not a folder").unwrap();
+    w.lock_dir = blocker.join(DRIVER_UID.to_string()).join("factoryctl");
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let refusal = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+    assert!(refusal.lock.is_none());
+    assert_eq!(refusal.problems.len(), 1, "{:#?}", refusal.problems);
+    named(
+        &refusal.problems,
+        &[
+            "Cannot take the run lock",
+            "machinectl shell driver@",
+            "XDG_RUNTIME_DIR=/run/user/1001",
+            "loginctl enable-linger driver",
+        ],
+    );
+    assert!(gh.calls().is_empty(), "GitHub was asked: {:?}", gh.calls());
+}
+
+/// A lock that cannot be taken for another reason, with the runtime folder there, gets no
+/// runtime hint (it would send the owner the wrong way).
+#[test]
+fn lock_failure_with_the_runtime_folder_has_no_runtime_hint() {
+    let mut w = World::new();
+    let runtime = w._tmp.path().join("rt");
+    std::fs::create_dir_all(&runtime).unwrap();
+    // A file where the lock folder should be: the runtime folder is there and writable.
+    std::fs::write(runtime.join("factoryctl"), "not a folder").unwrap();
+    w.lock_dir = runtime.join("factoryctl");
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let refusal = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+    assert_eq!(refusal.problems.len(), 1, "{:#?}", refusal.problems);
+    named(&refusal.problems, &["Cannot take the run lock"]);
+    assert!(
+        !refusal.problems[0].contains("machinectl"),
+        "{:#?}",
+        refusal.problems
+    );
+}
+
 // ---- checks 3 to 10 ----
 
 #[test]

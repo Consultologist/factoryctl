@@ -18,7 +18,7 @@ use crate::github::writes::{ensure_integration_branch, ensure_labels, token_logi
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
 use crate::session::{SessionStarter, socket_path};
-use crate::state::{Counts, RunLock, StateError, StatePaths, read_stop};
+use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_stop};
 use crate::tamper::TamperFailure;
 
 use super::{ProcessProbe, Tamper};
@@ -195,11 +195,19 @@ pub fn preflight(
                  end, or stop it with `factoryctl stop session {b}`; never start a second one.",
                 file.display()
             ),
-            other => format!(
-                "Cannot take the run lock: {other}. Check that {} is the driver user's and \
-                 writable by it.",
-                p.lock_dir.display()
-            ),
+            other => {
+                // No runtime folder (no login session, no lingering): say how to get one.
+                let hint = if lock::runtime_folder_unusable(p.lock_dir) {
+                    lock::runtime_folder_hint(&cfg.driver_user, meta.current_uid())
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Cannot take the run lock: {other}. Check that {} is the driver user's and \
+                     writable by it.{hint}",
+                    p.lock_dir.display()
+                )
+            }
         }])
     })?;
     let mut problems = Found::default();

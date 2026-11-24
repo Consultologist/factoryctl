@@ -18,6 +18,33 @@ pub fn dir_for(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}/factoryctl"))
 }
 
+/// How to give `user` (uid `uid`) its runtime folder, `/run/user/<uid>`: what a refusal adds
+/// when `systemctl --user` or the run lock fails for want of it.
+pub fn runtime_folder_hint(user: &str, uid: u32) -> String {
+    format!(
+        " `systemctl --user` and the run lock need the driver user's runtime folder \
+         (/run/user/{uid}): run this from {user}'s own session (`sudo machinectl shell {user}@`), \
+         or with `XDG_RUNTIME_DIR=/run/user/{uid}` set, and make sure {user} lingers \
+         (`sudo loginctl enable-linger {user}`)."
+    )
+}
+
+/// Whether the runtime folder that holds lock folder `dir` (its parent) is missing, not a
+/// folder or not writable: then the run lock cannot be taken, and the runtime hint applies.
+pub fn runtime_folder_unusable(dir: &Path) -> bool {
+    match dir.parent() {
+        Some(parent) => {
+            nix::unistd::access(
+                parent,
+                nix::unistd::AccessFlags::W_OK | nix::unistd::AccessFlags::X_OK,
+            )
+            .is_err()
+                || !parent.is_dir()
+        }
+        None => true,
+    }
+}
+
 fn file_in(dir: &Path, build: &str) -> PathBuf {
     dir.join(format!("{build}.lock"))
 }
