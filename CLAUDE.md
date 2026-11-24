@@ -9,8 +9,8 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-24): plans 1, 2, 3a and 3b built and merged; plan 3c (the session's home) built
-on branch `plan-3c-session-home`, awaiting the owner's merge; plan 4 next.** The
+**Status (2026-11-24): plans 1, 2, 3a, 3b and 3c built and merged; plan 4 (`init`, `doctor`,
+`setup`) next, not yet written.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -22,7 +22,7 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 2 | the GitHub client, the gate, the "built" check, the repository checks, the tamper check | built, merged (#7) |
 | 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | built (subagent-driven), reviewed, merged (#20) (plan: `docs/superpowers/plans/2026-11-23-3a-driver-and-commands.md`) |
 | 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#21) (plan: `docs/superpowers/plans/2026-11-23-3b-session-service.md`; tested in an Ubuntu 26.04 container on 2026-11-24, `tests/container/`) |
-| 3c | the session's home: closing the persistence gap (a fresh home per session from a root-owned template, `stage config` and `accept config`, the persistent `[home] binds`, credentials through `LoadCredential=`, tools by root-owned absolute paths, `PATH` system-only). Tested in a container with systemd | built (subagent-driven), reviewed; PR not yet opened (design: `docs/superpowers/specs/2026-11-24-3c-session-home-design.md`; plan: `docs/superpowers/plans/2026-11-24-3c-session-home.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 109 of 109 rows) |
+| 3c | the session's home: closing the persistence gap (a fresh home per session from a root-owned template, `stage config` and `accept config`, the persistent `[home] binds`, credentials through `LoadCredential=`, tools by root-owned absolute paths, `PATH` system-only). Tested in a container with systemd | built (subagent-driven), reviewed, merged (#23) (design: `docs/superpowers/specs/2026-11-24-3c-session-home-design.md`; plan: `docs/superpowers/plans/2026-11-24-3c-session-home.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 118 of 118 rows) |
 | 4 | `init`, `doctor`, `setup` | not written |
 | 5 | the `.deb` and the apt repository | not written |
 
