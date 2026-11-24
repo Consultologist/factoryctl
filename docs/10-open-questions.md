@@ -108,4 +108,10 @@ worktree add` write pass the allow list. Still to run:
 | that `/run/user/<uid>` exists at boot for a lingering user with nobody logged in | the server, or the test container |
 | a lingering user unit at boot against network availability (the driver's first GitHub calls) | the server, a reboot during a run |
 | `systemctl --user` from `sudo -u <driver>` (without the user's own session) | the server |
+| whether Claude Code adds a `projects.<path>` to `~/.claude.json` the first time it runs in each new worktree, or refreshes caches such as `cachedGrowthBookFeatures` at every start: either would refuse every session until the root step's list of keys it leaves out grows ([06](06-safety.md#6-the-tamper-check-before-every-session); *to verify*) | the build server, real Claude Code, two sessions in two new worktrees, comparing the file's key paths before and after |
+| whether the server's real git config, the build user's and the checkout's, passes the root step's allow list, including a branch whose remote is defined in another file (refused today) (*to verify*) | the build server: the root step against the real files |
+| whether `extensions.worktreeConfig` makes `git worktree add` write `config.worktree`: a new worktree would then not be of the standard shape, and every area would stop for the owner (fails closed; *to verify*) | the build server, or the test container with `extensions.worktreeConfig` set |
+| whether `claude auth status` exits 0 when logged in (`doctor` requires exit 0 and `loggedIn`, `authMethod` `claude.ai`; *to verify*) | the build server, real Claude Code, logged in |
+| `doctor`'s signing check under the service's `PrivateTmp=` (a fresh repository in the private `/tmp`, the build user's key with no prompt; *to verify*) | the build server, a `doctor` request over the socket |
+| whether the root step's `~/.claude/` list covers every file Claude Code reads there (*to verify*, against Claude Code's docs, naming the version checked) | Claude Code's docs, then the build server's Claude Code |
 
