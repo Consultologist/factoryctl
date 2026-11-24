@@ -10,7 +10,8 @@ use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::protected::Protected;
 use factoryctl::tamper::{
-    Disk, Entry, LinkTarget, branch_tree, compare, disk_entries, git_blob_sha, tamper_check,
+    Disk, Entry, LinkTarget, TamperFailure, branch_tree, compare, disk_entries, git_blob_sha,
+    tamper_check,
 };
 use serde_json::{Value, json};
 
@@ -281,6 +282,10 @@ impl Case {
             protected,
             folder_links,
         )
+        .map_err(|f| match f {
+            TamperFailure::Problems(p) => p,
+            TamperFailure::Read(e) => panic!("GitHub's tree was not read: {e}"),
+        })
     }
 
     fn fails_naming(&self, name: &str, path: &str, wording: &str) {
@@ -979,7 +984,9 @@ fn unprotected_symlink_compared() {
     );
     assert_eq!(
         tamper_check(&gh, REPO, BRANCH, c2.root(), &m39(), REFUSE),
-        Err(vec![format!("src/lib.rs {DIFFERS}")])
+        Err(TamperFailure::Problems(vec![format!(
+            "src/lib.rs {DIFFERS}"
+        )]))
     );
     // GitHub has a regular file there.
     let c3 = base();
@@ -1055,17 +1062,22 @@ fn truncated_tree_fails_the_check() {
         "m39-integration",
         json!({ "truncated": true, "tree": c.tree }),
     );
-    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39(), REFUSE).unwrap_err();
-    assert_eq!(errs.len(), 1, "{errs:?}");
-    assert!(errs[0].contains("truncated"), "{errs:?}");
+    // A tree GitHub only half gave is GitHub's fault, not the checkout's: a read failure.
+    match tamper_check(&gh, REPO, BRANCH, c.root(), &m39(), REFUSE) {
+        Err(TamperFailure::Read(e)) => assert!(e.contains("truncated"), "{e}"),
+        other => panic!("want a read failure, got {other:?}"),
+    }
 }
 
 #[test]
 fn github_error_fails_the_check() {
     let c = base();
     let gh = FakeGh::new();
-    let errs = tamper_check(&gh, REPO, BRANCH, c.root(), &m39(), REFUSE).unwrap_err();
-    assert_eq!(errs.len(), 1, "{errs:?}");
+    // A GitHub error is a read failure, never a comparison problem (`tamper`).
+    match tamper_check(&gh, REPO, BRANCH, c.root(), &m39(), REFUSE) {
+        Err(TamperFailure::Read(e)) => assert!(e.contains("cannot read branch"), "{e}"),
+        other => panic!("want a read failure, got {other:?}"),
+    }
 }
 
 #[test]

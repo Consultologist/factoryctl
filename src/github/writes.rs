@@ -6,6 +6,10 @@ use serde_json::Value;
 use super::area::{err, repo, str_of};
 use super::{Gh, GhError, Method, enc, get_all};
 use crate::config::BuildConfig;
+use crate::gate::run::Clock;
+
+/// How many times the built label is tried (it is idempotent), a minute apart.
+const LABEL_TRIES: u32 = 3;
 
 /// Creates the labels of `cfg.labels` that the repository lacks , in the
 /// order area, parent, built, needs_decision (GitHub treats label names case-insensitively). Returns the names created, in that order.
@@ -80,20 +84,30 @@ pub fn ensure_integration_branch(gh: &dyn Gh, cfg: &BuildConfig) -> Result<bool,
     Ok(true)
 }
 
-/// Labels the area's issue as built, then comments `Built: PR #<pr> merged at <sha>.`
+/// Labels the area's issue as built, then comments `Built: PR #<pr> merged at <sha>.` The
+/// label is tried up to three times, a minute apart (adding it again changes nothing); the
+/// comment once, since a second try could post it twice.
 pub fn mark_built(
     gh: &dyn Gh,
+    clock: &dyn Clock,
     cfg: &BuildConfig,
     issue: u64,
     pr: u64,
     merge_sha: &str,
 ) -> Result<(), GhError> {
     let base = format!("{}/issues/{issue}", repo(cfg));
-    gh.call(
+    let mut tries = 1;
+    while let Err(e) = gh.call(
         Method::Post,
         &format!("{base}/labels"),
         &[("labels[]", cfg.labels.built.as_str())],
-    )?;
+    ) {
+        if tries >= LABEL_TRIES {
+            return Err(e);
+        }
+        clock.sleep(std::time::Duration::from_secs(60));
+        tries += 1;
+    }
     let body = format!("Built: PR #{pr} merged at {merge_sha}.");
     gh.call(
         Method::Post,

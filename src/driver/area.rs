@@ -128,7 +128,7 @@ pub fn area_pass(
     // 5. the gate.
     let since = last_session_start.unwrap_or(OffsetDateTime::UNIX_EPOCH);
     match run_gate(gh, clock, cfg, protected, area, n, since) {
-        GateOutcome::Merged { pr, sha } => match mark_built(gh, cfg, n, pr, &sha) {
+        GateOutcome::Merged { pr, sha } => match mark_built(gh, clock, cfg, n, pr, &sha) {
             Ok(()) => Next::Merged { pr, sha },
             // The merge stands; only the marking is the owner's to finish.
             Err(e) => Next::NeedsOwner(
@@ -163,7 +163,7 @@ fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, iss
         Ok(sha) => sha,
         Err(e) => return github(Some(pr), format!("reading PR #{pr}: {e}")),
     };
-    match mark_built(gh, cfg, issue, pr, &sha) {
+    match mark_built(gh, clock, cfg, issue, pr, &sha) {
         Ok(()) => Next::Repaired { pr, sha },
         Err(e) => github(
             Some(pr),

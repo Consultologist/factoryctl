@@ -14,6 +14,7 @@ use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, p
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
+use factoryctl::tamper::TamperFailure;
 use serde_json::{Value, json};
 
 const R: &str = "repos/Consultologist/Consultologist-Blazor";
@@ -82,10 +83,10 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
-struct FakeTamper(Result<Vec<String>, Vec<String>>);
+struct FakeTamper(Result<Vec<String>, TamperFailure>);
 
 impl Tamper for FakeTamper {
-    fn check(&self) -> Result<Vec<String>, Vec<String>> {
+    fn check(&self) -> Result<Vec<String>, TamperFailure> {
         self.0.clone()
     }
 }
@@ -646,10 +647,10 @@ fn sha256_refused() {
 #[test]
 fn tamper_refused() {
     let mut w = World::new();
-    w.tamper = FakeTamper(Err(vec![
+    w.tamper = FakeTamper(Err(TamperFailure::Problems(vec![
         "CLAUDE.md differs from main".to_string(),
         ".claude/settings.json is missing".to_string(),
-    ]));
+    ])));
     let (errs, _) = w.refused();
     named(&errs, &["tamper", "CLAUDE.md differs from main"]);
     named(&errs, &["tamper", ".claude/settings.json is missing"]);
@@ -658,7 +659,7 @@ fn tamper_refused() {
 #[test]
 fn tamper_empty_failure_refused() {
     let mut w = World::new();
-    w.tamper = FakeTamper(Err(vec![]));
+    w.tamper = FakeTamper(Err(TamperFailure::Problems(vec![])));
     let (errs, _) = w.refused();
     named(&errs, &["tamper check", "without naming a problem"]);
 }
@@ -860,4 +861,23 @@ fn transient_failures_classified() {
             refusal.problems
         );
     }
+}
+
+/// GitHub's tree not read: a GitHub error, named as one (not "restore the checkout"), and one
+/// that may clear by itself.
+#[test]
+fn tamper_read_error_is_a_github_error() {
+    let mut w = World::new();
+    w.tamper = FakeTamper(Err(TamperFailure::Read(
+        "cannot read branch main: HTTP 502".to_string(),
+    )));
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let refusal = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+    named(&refusal.problems, &["GitHub", "HTTP 502"]);
+    assert!(
+        !refusal.problems.iter().any(|p| p.contains("Restore")),
+        "{:#?}",
+        refusal.problems
+    );
+    assert!(refusal.transient);
 }

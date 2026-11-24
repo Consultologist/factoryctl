@@ -32,12 +32,19 @@ use crate::session::{SessionReply, SessionStarter, end_reason};
 use crate::state::{
     Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_stop,
 };
+use crate::tamper::TamperFailure;
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
 pub const NO_EXIT_CODE: i32 = -1;
 
 /// The wait after a failed merge before the area is looked at once more (one gate poll).
 const MERGE_RETRY: Duration = Duration::from_secs(60);
+
+/// The wait between two tries of something that may clear by itself (a GitHub read).
+const RETRY: Duration = Duration::from_secs(60);
+
+/// How many times the tamper check is tried when GitHub's tree cannot be read.
+const TAMPER_TRIES: u32 = 3;
 
 /// What the driver runs with. Every dependency is a reference, so tests pass fakes.
 pub struct Driver<'a> {
@@ -296,9 +303,28 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         }
     }
     // 3. the tamper check.
-    let folder_links = match d.tamper.check() {
-        Ok(links) => links,
-        Err(problems) => return owner(d, area, OwnerReason::Tamper, problems.join("; ")),
+    // GitHub's tree not read is no tamper: tried three times, a minute apart, then
+    // `github_error`.
+    let mut tries = 1;
+    let folder_links = loop {
+        match d.tamper.check() {
+            Ok(links) => break links,
+            Err(TamperFailure::Problems(problems)) => {
+                return owner(d, area, OwnerReason::Tamper, problems.join("; "));
+            }
+            Err(TamperFailure::Read(e)) if tries >= TAMPER_TRIES => {
+                return owner(
+                    d,
+                    area,
+                    OwnerReason::GithubError,
+                    format!("the tamper check could not read GitHub's tree, {tries} tries: {e}"),
+                );
+            }
+            Err(TamperFailure::Read(_)) => {
+                d.clock.sleep(RETRY);
+                tries += 1;
+            }
+        }
     };
     // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
     // and the record are one update under the counts lock, so a grant written meanwhile is

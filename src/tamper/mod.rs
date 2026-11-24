@@ -13,6 +13,16 @@ use crate::protected::{Pattern, Protected};
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
 pub use tree::{Entry, branch_tree};
 
+/// Why the tamper check did not pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TamperFailure {
+    /// GitHub's tree of the branch could not be read (an error, or an answer that is
+    /// truncated or malformed): nothing was compared. Tried again, then `github_error`.
+    Read(String),
+    /// The checkout differs from GitHub, or cannot be read: `tamper`.
+    Problems(Vec<String>),
+}
+
 const SUBMODULE: &str = "160000";
 const SYMLINK: &str = "120000";
 
@@ -124,7 +134,8 @@ fn any_depth_under<'a>(protected: &'a Protected, path: &str) -> Option<&'a Patte
 
 /// The checkout at `root` holds exactly `branch`'s protected files on GitHub, byte for byte
 /// and mode for mode: `branch_tree`, then `disk_entries` (with GitHub's submodule paths),
-/// then `compare`. An error reading either side is the one message.
+/// then `compare`. An error reading GitHub's side is [`TamperFailure::Read`]; one reading the
+/// checkout is the one problem.
 ///
 /// Every symbolic link in the checkout must be GitHub's, except one at an unprotected path that
 /// leads to an unprotected regular file in the checkout, or one under `/usr` or `/opt`, and,
@@ -149,13 +160,14 @@ pub fn tamper_check(
     root: &Path,
     protected: &Protected,
     folder_links: FolderLinks,
-) -> Result<Vec<String>, Vec<String>> {
-    let github = branch_tree(gh, repo, branch).map_err(|e| vec![e])?;
+) -> Result<Vec<String>, TamperFailure> {
+    let github = branch_tree(gh, repo, branch).map_err(TamperFailure::Read)?;
     let submodules: BTreeSet<String> = github
         .iter()
         .filter(|(_, e)| e.mode == SUBMODULE)
         .map(|(p, _)| p.clone())
         .collect();
-    let disk = disk_entries(root, protected, &submodules).map_err(|e| vec![e])?;
-    compare(&github, &disk, protected, branch, folder_links)
+    let disk =
+        disk_entries(root, protected, &submodules).map_err(|e| TamperFailure::Problems(vec![e]))?;
+    compare(&github, &disk, protected, branch, folder_links).map_err(TamperFailure::Problems)
 }

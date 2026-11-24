@@ -19,6 +19,7 @@ use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
 use crate::session::{SessionStarter, socket_path};
 use crate::state::{Counts, RunLock, StateError, StatePaths, read_stop};
+use crate::tamper::TamperFailure;
 
 use super::{ProcessProbe, Tamper};
 
@@ -222,16 +223,27 @@ pub fn preflight(
     if let Err(e) = check_hash_algorithm(&gh, cfg) {
         problems.extend(vec![e], gh.failed.get());
     }
-    if let Err(e) = p.tamper.check() {
-        let named: Vec<String> = e.into_iter().map(|e| {
-            format!(
-                "The tamper check of {} failed: {e}. Restore the checkout's protected files from \
-                 {} on GitHub and find out what changed them.",
-                cfg.checkout.display(),
-                cfg.base_branch
-            )
-        }).collect();
-        named_or_unnamed("tamper check", named, false, &mut problems);
+    match p.tamper.check() {
+        Ok(_) => {}
+        Err(TamperFailure::Read(e)) => problems.push_transient(format!(
+            "The tamper check could not read {} from GitHub: {e}. This is a GitHub error, not a \
+             change in the checkout: check GitHub's status and the driver token, then run again.",
+            cfg.base_branch
+        )),
+        Err(TamperFailure::Problems(found)) => {
+            let named: Vec<String> = found
+                .into_iter()
+                .map(|e| {
+                    format!(
+                        "The tamper check of {} failed: {e}. Restore the checkout's protected \
+                         files from {} on GitHub and find out what changed them.",
+                        cfg.checkout.display(),
+                        cfg.base_branch
+                    )
+                })
+                .collect();
+            named_or_unnamed("tamper check", named, false, &mut problems);
+        }
     }
     driver_token(p, &mut problems);
     if let Err(e) = Counts::load(p.paths) {

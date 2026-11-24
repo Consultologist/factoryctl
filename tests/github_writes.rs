@@ -1,11 +1,27 @@
+use factoryctl::gate::run::Clock;
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::writes::{
     ensure_integration_branch, ensure_labels, mark_built, token_login,
 };
 use factoryctl::github::{GhError, Method};
 use serde_json::json;
+use std::cell::RefCell;
+use std::time::Duration;
 
 mod common;
+
+/// A clock that logs its sleeps and does not wait.
+#[derive(Default)]
+struct Sleeps(RefCell<Vec<Duration>>);
+
+impl Clock for Sleeps {
+    fn now(&self) -> time::OffsetDateTime {
+        time::OffsetDateTime::UNIX_EPOCH
+    }
+    fn sleep(&self, d: Duration) {
+        self.0.borrow_mut().push(d);
+    }
+}
 
 const REPO: &str = "repos/Consultologist/Consultologist-Blazor";
 
@@ -165,7 +181,7 @@ fn mark_built_labels_then_comments() {
         &format!("{REPO}/issues/7/comments"),
         Ok(json!({})),
     );
-    mark_built(&gh, &cfg, 7, 12, "abc123").unwrap();
+    mark_built(&gh, &Sleeps::default(), &cfg, 7, 12, "abc123").unwrap();
     let p = posts(&gh);
     assert_eq!(p.len(), 2);
     assert_eq!(p[0].0, format!("{REPO}/issues/7/labels"));
@@ -193,8 +209,31 @@ fn mark_built_stops_when_labelling_fails() {
         &format!("{REPO}/issues/7/labels"),
         Err(fail(500)),
     );
-    assert!(mark_built(&gh, &cfg, 7, 12, "abc").is_err());
-    assert_eq!(posts(&gh).len(), 1);
+    let clock = Sleeps::default();
+    assert!(mark_built(&gh, &clock, &cfg, 7, 12, "abc").is_err());
+    // The label is tried three times, a minute apart; the comment never.
+    assert_eq!(posts(&gh).len(), 3);
+    assert_eq!(*clock.0.borrow(), [Duration::from_secs(60); 2]);
+}
+
+/// The label is idempotent, so a failed POST is tried again; the comment is not (it would be
+/// posted twice).
+#[test]
+fn mark_built_retries_the_label_not_the_comment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let mut gh = FakeGh::new();
+    let labels = format!("{REPO}/issues/7/labels");
+    let comments = format!("{REPO}/issues/7/comments");
+    gh.on(Method::Post, &labels, Err(fail(502)));
+    gh.on(Method::Post, &labels, Ok(json!([])));
+    gh.on(Method::Post, &comments, Err(fail(502)));
+    gh.on(Method::Post, &comments, Ok(json!({})));
+    let clock = Sleeps::default();
+    assert!(mark_built(&gh, &clock, &cfg, 7, 12, "abc").is_err());
+    let paths: Vec<String> = posts(&gh).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(paths, [labels.clone(), labels, comments]);
+    assert_eq!(*clock.0.borrow(), [Duration::from_secs(60)]);
 }
 
 #[test]

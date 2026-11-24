@@ -23,6 +23,7 @@ use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
 use factoryctl::session::{SessionReply, SessionRun, SessionStarter};
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
+use factoryctl::tamper::TamperFailure;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -112,10 +113,10 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
-struct FakeTamper(Scripted<Result<Vec<String>, Vec<String>>>);
+struct FakeTamper(Scripted<Result<Vec<String>, TamperFailure>>);
 
 impl Tamper for FakeTamper {
-    fn check(&self) -> Result<Vec<String>, Vec<String>> {
+    fn check(&self) -> Result<Vec<String>, TamperFailure> {
         self.0.next().unwrap_or(Ok(vec![]))
     }
 }
@@ -889,10 +890,10 @@ fn tamper_failure_exits_3() {
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = FakeStarter::new();
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Err(vec![
+        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Problems(vec![
             "CLAUDE.md differs from main on GitHub".into(),
             ".github/x is not in main on GitHub".into(),
-        ])])),
+        ]))])),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -1455,4 +1456,54 @@ fn unused_accept_request_withdrawn() {
             "row {name}"
         );
     }
+}
+
+/// GitHub's tree not read is not a tamper: tried again a minute later, and the session starts
+/// once it reads.
+#[test]
+fn tamper_read_error_retried() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![
+            Err(TamperFailure::Read(
+                "cannot read branch main: HTTP 502".into(),
+            )),
+            Ok(vec![]),
+        ])),
+        ..Parts::good()
+    };
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(w.clock.sleeps()[0], MINUTE);
+    assert_eq!(parts.tamper.0.calls(), 2);
+}
+
+/// A read error that lasts three tries stops for the owner as `github_error`, never `tamper`,
+/// and no session is started or counted.
+#[test]
+fn tamper_read_error_lasting_is_a_github_error() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Read(
+            "cannot read branch main: HTTP 502".into(),
+        ))])),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::GithubError);
+    assert!(detail.contains("HTTP 502"), "{detail}");
+    assert_eq!(parts.tamper.0.calls(), 3);
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
 }
