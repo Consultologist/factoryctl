@@ -527,7 +527,7 @@ impl Walker {
             Ok(Kind::Missing) => self.fail(format!("{key}: vanished while it was read")),
             Ok(Kind::Link) => self.link(dir, name, key, item),
             Ok(Kind::Other(what)) => self.fail(format!("{key}: {what}, never read")),
-            Ok(Kind::File) => match hash_regular(&dir.fd, name) {
+            Ok(Kind::File) => match hash_regular(&dir.fd, name, Treat::of(&key)) {
                 Ok(entry) => self.record(key, entry),
                 Err(e) => self.fail(format!("{key}: {e}")),
             },
@@ -733,14 +733,54 @@ fn open_regular<P: AsRef<OsStr> + ?Sized>(
     Ok((File::from(fd), st))
 }
 
-/// The entry of the regular file `name` in `dir`, its contents hashed as they are read.
-fn hash_regular(dir: &OwnedFd, name: &OsStr) -> Result<Entry, String> {
+/// How a file's contents are taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Treat {
+    /// Hashed as they are.
+    Plain,
+    /// A git config: hashed as it is, and refused if it points git elsewhere ([`git_config_check`]).
+    GitConfig,
+}
+
+impl Treat {
+    fn of(key: &str) -> Treat {
+        if is_git_config(key) {
+            Treat::GitConfig
+        } else {
+            Treat::Plain
+        }
+    }
+}
+
+/// Whether the file at `key` is a git config git reads: `~/.gitconfig`, `~/.config/git/config`,
+/// and a git dir's `config` and `config.worktree` (the main `.git`, a worktree's, and each of
+/// the main `.git/worktrees/<n>/`).
+fn is_git_config(key: &str) -> bool {
+    if key == "home/.gitconfig" || key == "home/.config/git/config" {
+        return true;
+    }
+    if key.ends_with("/.git/config") || key.ends_with("/.git/config.worktree") {
+        return true;
+    }
+    match key.split_once("/.git/worktrees/") {
+        Some((_, rest)) => matches!(
+            rest.split_once('/'),
+            Some((_, file)) if file == "config" || file == "config.worktree"
+        ),
+        None => false,
+    }
+}
+
+/// The entry of the regular file `name` in `dir`, its contents hashed as they are read (or, for
+/// a file `treat` must look into, read whole within the same bound, checked, then hashed).
+fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<Entry, String> {
     let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
     let too_large = || format!("too large to fingerprint (over {MAX_FILE} bytes)");
     if st.st_size as u64 > MAX_FILE {
         return Err(too_large());
     }
     let mut hasher = Sha256::new();
+    let mut kept = Vec::new();
     let mut reader = file.take(MAX_FILE + 1);
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -756,6 +796,12 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr) -> Result<Entry, String> {
             return Err(too_large());
         }
         hasher.update(&buf[..n]);
+        if treat != Treat::Plain {
+            kept.extend_from_slice(&buf[..n]);
+        }
+    }
+    if treat == Treat::GitConfig {
+        git_config_check(&kept)?;
     }
     Ok(Entry::File {
         mode: st.st_mode & 0o7777,
@@ -763,6 +809,158 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr) -> Result<Entry, String> {
         gid: st.st_gid,
         sha256: hex(&hasher.finalize()),
     })
+}
+
+/// The git config keys that make git read or run something outside the fingerprinted files,
+/// as `(section, key)`, lower case. A build needs none of them: its hooks are in `.git/hooks/`.
+/// A subsection does not matter (`[includeIf "gitdir:…"]`, and, strictly, `[core "x"]` too).
+const GIT_REDIRECTS: &[(&str, &str)] = &[
+    ("include", "path"),
+    ("includeif", "path"),
+    ("core", "hookspath"),
+    ("core", "fsmonitor"),
+];
+
+/// Reads a git config with a strict parser of git's syntax (sections `[name]`, `[name "sub"]`
+/// and `[name.sub]`; `key`, `key = value` with quotes, escapes and `\` continuations; `#` and
+/// `;` comments) and refuses one that sets a [`GIT_REDIRECTS`] key, or a line it cannot parse
+/// (rather than run git as root to read it).
+fn git_config_check(content: &[u8]) -> Result<(), String> {
+    let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
+    let mut section: Option<String> = None;
+    let mut value = ValueState::default();
+    let mut found = Vec::new();
+    for (n, raw) in content.split(|b| *b == b'\n').enumerate() {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let bad = || format!("line {} cannot be parsed as git config", n + 1);
+        if value.continued {
+            value.read(line).map_err(|_| bad())?;
+            continue;
+        }
+        let line = trim_start(line);
+        match line.first() {
+            None | Some(b'#') | Some(b';') => {}
+            Some(b'[') => section = Some(section_header(line).ok_or_else(bad)?),
+            Some(_) => {
+                let Some(sec) = &section else {
+                    return Err(bad());
+                };
+                let (key, rest) = key_name(line).ok_or_else(bad)?;
+                let rest = trim_start(rest);
+                match rest.first() {
+                    None | Some(b'#') | Some(b';') => {}
+                    Some(b'=') => value.read(&rest[1..]).map_err(|_| bad())?,
+                    Some(_) => return Err(bad()),
+                }
+                if GIT_REDIRECTS.contains(&(sec.as_str(), key.as_str())) {
+                    found.push(format!("{sec}.{key}"));
+                }
+            }
+        }
+    }
+    if value.continued || value.quoted {
+        return Err("its last value is not closed".to_string());
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "sets {}, which points git elsewhere (not allowed in a build)",
+            found.join(", ")
+        ))
+    }
+}
+
+/// Where a value stands at the end of a line: inside quotes, continued on the next line.
+#[derive(Default)]
+struct ValueState {
+    quoted: bool,
+    continued: bool,
+}
+
+impl ValueState {
+    /// Reads the rest of a value from `bytes` (one line, without its newline).
+    fn read(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        self.continued = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    if i + 1 == bytes.len() {
+                        self.continued = true;
+                        return Ok(());
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'"' => self.quoted = !self.quoted,
+                b'#' | b';' if !self.quoted => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if self.quoted {
+            // git ends a value at the end of a line: an open quote there is an error.
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+fn trim_start(line: &[u8]) -> &[u8] {
+    let start = line
+        .iter()
+        .position(|b| *b != b' ' && *b != b'\t')
+        .unwrap_or(line.len());
+    &line[start..]
+}
+
+/// The section of a `[...]` line, lower case (a subsection is dropped: see [`GIT_REDIRECTS`]);
+/// only blanks or a comment may follow the `]`.
+fn section_header(line: &[u8]) -> Option<String> {
+    let rest = line.strip_prefix(b"[")?;
+    let end = rest
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.'))?;
+    let (name, mut rest) = rest.split_at(end);
+    if name.is_empty() || name.starts_with(b".") {
+        return None;
+    }
+    if rest.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+        // `[name "subsection"]`: the dotted form takes no quoted subsection.
+        if name.contains(&b'.') {
+            return None;
+        }
+        rest = trim_start(rest).strip_prefix(b"\"")?;
+        let mut i = 0;
+        loop {
+            match rest.get(i)? {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
+            }
+        }
+        rest = &rest[i + 1..];
+    }
+    let rest = trim_start(rest.strip_prefix(b"]")?);
+    if !matches!(rest.first(), None | Some(b'#') | Some(b';')) {
+        return None;
+    }
+    let base = name.split(|b| *b == b'.').next()?;
+    Some(String::from_utf8_lossy(base).to_ascii_lowercase())
+}
+
+/// A key's name, lower case, and what follows it: a letter, then letters, digits and `-`.
+fn key_name(line: &[u8]) -> Option<(String, &[u8])> {
+    if !line.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let end = line
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-'))
+        .unwrap_or(line.len());
+    let (name, rest) = line.split_at(end);
+    Some((String::from_utf8_lossy(name).to_ascii_lowercase(), rest))
 }
 
 /// The names in the folder `dir`, sorted, without `.` and `..`; an error past [`MAX_ENTRIES`]

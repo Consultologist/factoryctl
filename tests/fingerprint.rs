@@ -849,3 +849,162 @@ fn commondir_elsewhere_refused() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn git_config_redirects_refused() {
+    // (row, file, contents, the error's key, what it names)
+    let rows: Vec<(&str, &str, &str, &str, &str)> = vec![
+        (
+            "include.path",
+            ".gitconfig",
+            "[include]\n\tpath = x\n",
+            "home/.gitconfig",
+            "include.path",
+        ),
+        (
+            "includeIf with a subsection",
+            ".gitconfig",
+            "[includeIf \"gitdir:~/x\"]\n\tpath = y\n",
+            "home/.gitconfig",
+            "includeif.path",
+        ),
+        (
+            "includeIf, the dotted spelling",
+            ".gitconfig",
+            "[includeif.gitdir]\n\tpath = y\n",
+            "home/.gitconfig",
+            "includeif.path",
+        ),
+        (
+            "core.hooksPath",
+            ".gitconfig",
+            "[core]\n\thooksPath = /tmp/h\n",
+            "home/.gitconfig",
+            "core.hookspath",
+        ),
+        (
+            "any case",
+            ".gitconfig",
+            "[CORE]\n\tHOOKSPATH=/tmp/h\n",
+            "home/.gitconfig",
+            "core.hookspath",
+        ),
+        (
+            "core.fsmonitor",
+            ".gitconfig",
+            "[core]\n\tfsmonitor = /tmp/m\n",
+            "home/.gitconfig",
+            "core.fsmonitor",
+        ),
+        (
+            "core.fsmonitor, no value",
+            ".gitconfig",
+            "[core]\n\tfsmonitor\n",
+            "home/.gitconfig",
+            "core.fsmonitor",
+        ),
+        (
+            "after a continued value",
+            ".gitconfig",
+            "[user]\n\tname = a \\\nb\n[core]\n\thooksPath = h\n",
+            "home/.gitconfig",
+            "core.hookspath",
+        ),
+        (
+            "~/.config/git/config",
+            ".config/git/config",
+            "[core]\n\thooksPath = h\n",
+            "home/.config/git/config",
+            "core.hookspath",
+        ),
+        (
+            "a key on the section line",
+            ".gitconfig",
+            "[core] hooksPath = h\n",
+            "home/.gitconfig",
+            "cannot be parsed",
+        ),
+        (
+            "an unclosed section",
+            ".gitconfig",
+            "[core\n",
+            "home/.gitconfig",
+            "cannot be parsed",
+        ),
+        (
+            "an unclosed quote",
+            ".gitconfig",
+            "[user]\n\tname = \"a\n",
+            "home/.gitconfig",
+            "cannot be parsed",
+        ),
+        (
+            "a key before any section",
+            ".gitconfig",
+            "path = x\n",
+            "home/.gitconfig",
+            "cannot be parsed",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, file, contents, key, what) in rows {
+        let f = Fixture::new();
+        let p = f.home().join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, contents).unwrap();
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                if !errors
+                    .iter()
+                    .any(|e| e.starts_with(&format!("{key}: ")) && e.contains(what))
+                {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    // The checkout's and a worktree's configs are read the same way.
+    let checkout_rows: Vec<(&str, &str, &str)> = vec![
+        (".git/config", "checkout/.git/config", "core.hookspath"),
+        (
+            ".git/config.worktree",
+            "checkout/.git/config.worktree",
+            "core.hookspath",
+        ),
+        (
+            ".git/worktrees/w1/config.worktree",
+            "checkout/.git/worktrees/w1/config.worktree",
+            "core.hookspath",
+        ),
+    ];
+    for (file, key, what) in checkout_rows {
+        let f = Fixture::new();
+        git_worktree(&f, "w1");
+        fs::write(f.checkout().join(file), "[core]\n\thooksPath = h\n").unwrap();
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{file}: accepted")),
+            Err(errors) => {
+                if !errors
+                    .iter()
+                    .any(|e| e.starts_with(&format!("{key}: ")) && e.contains(what))
+                {
+                    failures.push(format!("{file}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn harmless_git_config_passes() {
+    let f = Fixture::new();
+    fs::write(
+        f.home().join(".gitconfig"),
+        "\u{feff}# hooksPath = x, in a comment\n[user]\n\tname = \"A \\\"B\\\" ; not a comment\"\n\temail = a@example.invalid ; hooksPath\n[core]\n\tautocrlf = input\n\teditor = vi \\\n\t  -n\n[alias]\n\tst = status\n[remote \"origin\"]\n\turl = https://example.invalid/r.git\n[credential]\n\thelper\n\n",
+    )
+    .unwrap();
+    fs::write(f.checkout().join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    f.collect();
+}
