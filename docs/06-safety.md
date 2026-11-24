@@ -613,8 +613,7 @@ decides, in this order, the first that applies:
   and ended with `…`. At most 20 paths or problems are named, then `and N more`. Paths in the
   home are shown as `~/…`.
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
-  link, writable by no one else (created `0755` if missing; the `.deb` creates it `0700`,
-  [08](08-distribution.md)); `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
+  link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md)); `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
   `0700` (created so if missing). `baseline.json` is read without following a link, must
   be a regular file owned by root that no one else can read or write, at most a bound derived from
   the 100,000 entries, and hold exactly `{"format": 1, "fingerprint": …, "nonce": "<32 hex>"}`;

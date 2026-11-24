@@ -576,7 +576,12 @@ fn no_baseline_refused_then_first_recorded() {
     let w = World::new();
     assert_refused(&w.run(), "no baseline: run `factoryctl accept config m39`");
     let w = w.accepted();
-    // The baseline: root's (here the test's user), 0600 in a 0700 folder, with the nonce.
+    // The baseline: root's (here the test's user), 0600 in a 0700 folder in a 0700 folder, with
+    // the nonce.
+    assert_eq!(
+        fs::metadata(w.var()).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
     let dir = w.baseline_dir();
     assert_eq!(
         fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
@@ -977,6 +982,13 @@ fn baseline_folder_checked() {
     let rows: Vec<(&str, Spoil)> = vec![
         ("mode_0750", |w| {
             fs::set_permissions(w.baseline_dir(), fs::Permissions::from_mode(0o750)).unwrap()
+        }),
+        // `/var/lib/factoryctl` itself: exactly 0700, as the .deb makes it (docs/08).
+        ("root_mode_0755", |w| {
+            fs::set_permissions(w.var(), fs::Permissions::from_mode(0o755)).unwrap()
+        }),
+        ("root_mode_0711", |w| {
+            fs::set_permissions(w.var(), fs::Permissions::from_mode(0o711)).unwrap()
         }),
         ("a_link", |w| {
             let real = w.tmp.path().join("real");

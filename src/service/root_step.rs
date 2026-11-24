@@ -490,18 +490,13 @@ pub fn find_worktrees(folder: &Path) -> Result<Vec<PathBuf>, Vec<String>> {
     }
 }
 
-/// `<root>/<build>/`, created `0700` if missing (and `<root>` `0755`); either, when it exists,
-/// must be a folder (not a link) owned by `owner`, `<root>` writable by no one else and the
-/// build's folder mode `0700`. The folder, or why it cannot be used.
+/// `<root>/<build>/`, each created `0700` if missing; each, when it exists, must be a folder (not
+/// a link) owned by `owner`, mode exactly `0700` (as the `.deb` makes `<root>`, docs/08). The
+/// folder, or why it cannot be used.
 pub fn ensure_baseline_dir(root: &Path, build: &str, owner: u32) -> Result<PathBuf, String> {
     let dir = root.join(build);
-    make_dir(root, 0o755, true)?;
-    check_dir(
-        root,
-        owner,
-        |mode| mode & 0o022 == 0,
-        "writable by no one else",
-    )?;
+    make_dir(root, 0o700, true)?;
+    check_dir(root, owner, |mode| mode == 0o700, "mode 0700")?;
     make_dir(&dir, 0o700, false)?;
     check_dir(&dir, owner, |mode| mode == 0o700, "mode 0700")?;
     Ok(dir)
