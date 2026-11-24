@@ -349,7 +349,18 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         eprintln!("factoryctl: {e}");
     }
     let reply = match result {
-        Ok(run) => run.reply,
+        Ok(run) => {
+            // The root step accepted the build user's configuration: the request is spent.
+            if let Some(paths) = run.accepted {
+                if let Err(e) = remove_accept_request(d.paths) {
+                    let (code, reason) = ended_as(&run.reply, &log);
+                    emit(d, ended(code, reason))?;
+                    return owner(d, area, OwnerReason::Config, e);
+                }
+                emit(d, Event::ConfigAccepted { paths })?;
+            }
+            run.reply
+        }
         Err(e) => {
             note(&log, &format!("factoryctl: the session did not run: {e}"));
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
@@ -367,14 +378,35 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             Ok(())
         }
         other => {
-            let code = match other {
-                SessionReply::Exited(c) => c,
-                _ => NO_EXIT_CODE,
-            };
-            emit(d, ended(code, end_reason(&other, &log)))?;
+            let (code, reason) = ended_as(&other, &log);
+            emit(d, ended(code, reason))?;
             wait(d);
             Ok(())
         }
+    }
+}
+
+/// `session_ended`'s exit code and reason for a reply.
+fn ended_as(reply: &SessionReply, log: &Path) -> (i32, SessionEndReason) {
+    let code = match reply {
+        SessionReply::Exited(c) => *c,
+        _ => NO_EXIT_CODE,
+    };
+    (code, end_reason(reply, log))
+}
+
+/// Removes `accept config`'s request once the root step has accepted it, so one request
+/// accepts one change. Already gone is fine; any other failure is the owner's.
+fn remove_accept_request(paths: &StatePaths) -> Result<(), String> {
+    let file = paths.accept_config();
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "the build user's configuration was accepted, but removing the request {} \
+             failed: {e}; remove it, or the next change is accepted too",
+            file.display()
+        )),
     }
 }
 

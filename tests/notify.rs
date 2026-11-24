@@ -90,6 +90,13 @@ fn notifies_table() {
             Event::ConfigAcceptRequested {},
             true,
         ),
+        (
+            "config_accepted",
+            Event::ConfigAccepted {
+                paths: ".claude/settings.json".into(),
+            },
+            true,
+        ),
     ];
     for (name, ev, want) in rows {
         assert_eq!(notifies(&ev), want, "row {name}");

@@ -142,6 +142,14 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accept_requested"}"#,
             "2026-11-23 10:15:00Z  build user's configuration accepted, applies at the next session",
         ),
+        (
+            "config_accepted",
+            Event::ConfigAccepted {
+                paths: ".claude/settings.json".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accepted","paths":".claude/settings.json"}"#,
+            "2026-11-23 10:15:00Z  build user's configuration accepted as the new baseline: .claude/settings.json",
+        ),
     ]
 }
 

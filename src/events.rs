@@ -140,6 +140,9 @@ pub enum Event {
     SessionsGranted { area: String, count: u32 },
     /// `accept config` asked for the build user's configuration to become the new baseline.
     ConfigAcceptRequested {},
+    /// The session service's root step accepted the build user's configuration (these paths)
+    /// as the new baseline, and the driver removed the request.
+    ConfigAccepted { paths: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +363,9 @@ pub fn render_text(e: &Envelope) -> String {
         }
         Event::ConfigAcceptRequested {} => {
             "build user's configuration accepted, applies at the next session".to_string()
+        }
+        Event::ConfigAccepted { paths } => {
+            format!("build user's configuration accepted as the new baseline: {paths}")
         }
     };
     format!("{when}  {what}")

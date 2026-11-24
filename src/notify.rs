@@ -88,6 +88,7 @@ pub fn notifies(e: &Event) -> bool {
             | Event::RunEnded { .. }
             | Event::SessionsGranted { .. }
             | Event::ConfigAcceptRequested { .. }
+            | Event::ConfigAccepted { .. }
     )
 }
 

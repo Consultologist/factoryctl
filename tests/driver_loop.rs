@@ -1302,3 +1302,62 @@ fn state_folder_unusable_exits_5() {
     assert_eq!(names(&w), ["run_ended"]);
     assert!(starter.calls().is_empty());
 }
+
+// ---- the final fix wave ----
+
+/// The root step accepted the build user's configuration (`accepted <paths>`): the driver
+/// removes the request, so one request accepts one change, and logs and notifies the paths.
+#[test]
+fn accepted_removes_the_request() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    std::fs::write(w.paths.accept_config(), "accept\n").unwrap();
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: Some(".claude/settings.json".into()),
+        },
+        &[],
+    );
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert!(!w.paths.accept_config().exists(), "the request is removed");
+    assert!(events(&w).iter().any(|e| e.event
+        == Event::ConfigAccepted {
+            paths: ".claude/settings.json".into()
+        }));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, m)| m.contains("accepted") && m.contains(".claude/settings.json")),
+        "{sent:?}"
+    );
+}
+
+/// A request that cannot be removed would accept the next change too: stop for the owner.
+#[test]
+fn accepted_request_not_removed_needs_owner() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    // A folder in its place: removing it as a file fails.
+    std::fs::create_dir_all(w.paths.accept_config().join("x")).unwrap();
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: Some(".claude/settings.json".into()),
+        },
+        &[],
+    );
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("accept-config"), "{detail}");
+    assert_eq!(starter.calls().len(), 1);
+}
