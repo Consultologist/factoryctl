@@ -6,7 +6,7 @@
 //! is the root step's (`ready`, `accepted <nonce> <paths>` or `refused <reason>`), sent before
 //! the session starts, so the session cannot write it. `<nonce>` (32 lowercase hex characters)
 //! echoes the accept request's, so the driver can check the request it removes is the one the
-//! root step used; `<paths>` is never empty (it may be `no change`). The last line (`exit <n>`,
+//! root step used; `<paths>` is never blank (it may be `no change`). The last line (`exit <n>`,
 //! or `refused`) is **advisory**: the session runs as the same user as the `factoryctl session`
 //! wrapper and could write it. It decides only whether the driver waits `wait_minutes` and the
 //! event's reason word; nothing that affects safety reads it (merging is the gate's, from
@@ -315,7 +315,7 @@ fn first_line(line: &[u8]) -> First {
         First::Ready
     } else if let Some(rest) = control(line, "accepted") {
         match rest.split_once(' ') {
-            Some((nonce, paths)) if is_nonce(nonce) && !paths.is_empty() => {
+            Some((nonce, paths)) if is_nonce(nonce) && !paths.trim().is_empty() => {
                 First::Accepted(Accepted {
                     nonce: nonce.to_string(),
                     paths: paths.to_string(),

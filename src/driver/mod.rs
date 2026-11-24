@@ -574,9 +574,16 @@ fn spend_request(
             emit(d, Event::ConfigAccepted { paths: a.paths })?;
             Ok(Ok(String::new()))
         }
-        Some(_) => Ok(Err(
-            "the root step accepted a request that is not the one given".to_string(),
-        )),
+        Some(_) => {
+            // Why the request could not be read is the owner's to see: the event says only
+            // that it was not the one given.
+            if let Err(e) = &nonce {
+                note(log, &format!("factoryctl-driver: {e}"));
+            }
+            Ok(Err(
+                "the root step accepted a request that is not the one given".to_string(),
+            ))
+        }
         None if existed => {
             let w = format!(
                 "the accept request was not used and was withdrawn: run `factoryctl accept \

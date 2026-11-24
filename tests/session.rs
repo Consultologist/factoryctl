@@ -139,6 +139,10 @@ fn first_line_is_mandatory() {
             b"factoryctl: accepted 0123456789abcdef0123456789abcdef \nfactoryctl: exit 0\n",
         ),
         (
+            "accepted with a nonce, blank paths",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcdef   \nfactoryctl: exit 0\n",
+        ),
+        (
             "accepted without a nonce",
             b"factoryctl: accepted ~/.claude/settings.json\nfactoryctl: exit 0\n",
         ),

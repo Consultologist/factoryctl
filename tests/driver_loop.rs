@@ -1394,13 +1394,17 @@ fn nonce_matches_config_accepted() {
 /// removed, nothing accepted.
 #[test]
 fn nonce_mismatch_needs_owner() {
-    // (name, the request's bytes)
-    let rows: [(&str, &[u8]); 3] = [
-        ("another nonce", b"nonce ffffffffffffffffffffffffffffffff\n"),
-        ("3a's request", b"accept\n"),
-        ("garbage", b"nonce \xff\n"),
+    // (name, the request's bytes, the reason it cannot be read, noted in the session log)
+    let rows: [(&str, &[u8], Option<&str>); 3] = [
+        (
+            "another nonce",
+            b"nonce ffffffffffffffffffffffffffffffff\n",
+            None,
+        ),
+        ("3a's request", b"accept\n", Some("does not hold one line")),
+        ("garbage", b"nonce \xff\n", Some("does not hold one line")),
     ];
-    for (name, request) in rows {
+    for (name, request, unreadable) in rows {
         let w = world(&["07"]);
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
@@ -1414,6 +1418,19 @@ fn nonce_mismatch_needs_owner() {
             &[],
         );
         assert_accepted_needs_owner(&w, gh, &starter, name);
+        let log = w
+            .paths
+            .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        match unreadable {
+            Some(why) => assert!(
+                text.contains("factoryctl-driver: the accept request")
+                    && text.contains("accept-config")
+                    && text.contains(why),
+                "row {name}: {text}"
+            ),
+            None => assert!(!text.contains("accept-config"), "row {name}: {text}"),
+        }
     }
 }
 
