@@ -394,6 +394,8 @@ fn signing_key_imported_from_stdin() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// A tool, every folder from the stop (`/` for real) down to it, and every link's target with
+/// its folders: owned by the owner, not writable by group or others, no link on the way.
 #[test]
 fn check_tool_table() {
     use std::os::unix::fs::symlink;
@@ -403,105 +405,180 @@ fn check_tool_table() {
         chmod(&p, m);
         p
     }
+    fn folder(p: &Path, m: u32) -> PathBuf {
+        fs::create_dir_all(p).unwrap();
+        chmod(p, m);
+        p.to_path_buf()
+    }
+    // Each gets the stop `s`, holding `s/bin` (0755), and returns the tool's path.
     type Setup = fn(&Path) -> PathBuf;
     let rows: Vec<(&str, Setup, bool)> = vec![
         (
             "a 0755 file in a 0755 folder",
-            |d| file(d, "t", 0o755),
+            |s| file(&s.join("bin"), "t", 0o755),
             true,
         ),
-        ("a 0745 file", |d| file(d, "t", 0o745), true),
-        ("group-writable", |d| file(d, "t", 0o775), false),
-        ("other-writable", |d| file(d, "t", 0o757), false),
+        ("a 0745 file", |s| file(&s.join("bin"), "t", 0o745), true),
         (
-            "the folder group-writable",
-            |d| {
-                chmod(d, 0o775);
-                file(d, "t", 0o755)
+            "group-writable",
+            |s| file(&s.join("bin"), "t", 0o775),
+            false,
+        ),
+        (
+            "other-writable",
+            |s| file(&s.join("bin"), "t", 0o757),
+            false,
+        ),
+        (
+            "its folder group-writable",
+            |s| {
+                chmod(&s.join("bin"), 0o775);
+                file(&s.join("bin"), "t", 0o755)
             },
             false,
         ),
         (
-            "the folder other-writable",
-            |d| {
-                chmod(d, 0o757);
-                file(d, "t", 0o755)
+            "its folder other-writable",
+            |s| {
+                chmod(&s.join("bin"), 0o757);
+                file(&s.join("bin"), "t", 0o755)
             },
             false,
         ),
-        ("missing", |d| d.join("none"), false),
+        (
+            "the stop itself group-writable",
+            |s| {
+                chmod(s, 0o775);
+                file(&s.join("bin"), "t", 0o755)
+            },
+            false,
+        ),
+        (
+            "a folder further up other-writable",
+            |s| {
+                folder(&s.join("a"), 0o757);
+                file(&folder(&s.join("a/bin"), 0o755), "t", 0o755)
+            },
+            false,
+        ),
+        (
+            "a folder further up, all well",
+            |s| {
+                folder(&s.join("a"), 0o755);
+                file(&folder(&s.join("a/bin"), 0o755), "t", 0o755)
+            },
+            true,
+        ),
+        (
+            "a folder further up is a link",
+            |s| {
+                folder(&s.join("real/bin"), 0o755);
+                chmod(&s.join("real"), 0o755);
+                file(&s.join("real/bin"), "t", 0o755);
+                symlink("real", s.join("a")).unwrap();
+                s.join("a/bin/t")
+            },
+            false,
+        ),
+        ("missing", |s| s.join("bin/none"), false),
         (
             "a folder, not a file",
-            |d| {
-                fs::create_dir(d.join("t")).unwrap();
-                d.join("t")
-            },
+            |s| folder(&s.join("bin/t"), 0o755),
             false,
         ),
         (
             "a link to a good file",
-            |d| {
-                file(d, "real", 0o755);
-                symlink("real", d.join("t")).unwrap();
-                d.join("t")
+            |s| {
+                file(&s.join("bin"), "real", 0o755);
+                symlink("real", s.join("bin/t")).unwrap();
+                s.join("bin/t")
             },
             true,
         ),
         (
-            "a link to a good file in another folder",
-            |d| {
-                fs::create_dir(d.join("lib")).unwrap();
-                chmod(&d.join("lib"), 0o755);
-                file(&d.join("lib"), "real", 0o755);
-                symlink("lib/real", d.join("t")).unwrap();
-                d.join("t")
+            "a link up and into another folder",
+            |s| {
+                file(&folder(&s.join("lib/x"), 0o755), "real", 0o755);
+                chmod(&s.join("lib"), 0o755);
+                symlink("../lib/x/real", s.join("bin/t")).unwrap();
+                s.join("bin/t")
             },
             true,
         ),
         (
             "a link to a group-writable file",
-            |d| {
-                file(d, "real", 0o775);
-                symlink("real", d.join("t")).unwrap();
-                d.join("t")
+            |s| {
+                file(&s.join("bin"), "real", 0o775);
+                symlink("real", s.join("bin/t")).unwrap();
+                s.join("bin/t")
             },
             false,
         ),
         (
-            "a link into a writable folder",
-            |d| {
-                fs::create_dir(d.join("lib")).unwrap();
-                file(&d.join("lib"), "real", 0o755);
-                chmod(&d.join("lib"), 0o777);
-                symlink("lib/real", d.join("t")).unwrap();
-                d.join("t")
+            "a link whose target's folder further up is writable",
+            |s| {
+                file(&folder(&s.join("lib/x"), 0o755), "real", 0o755);
+                chmod(&s.join("lib"), 0o777);
+                symlink("../lib/x/real", s.join("bin/t")).unwrap();
+                s.join("bin/t")
             },
+            false,
+        ),
+        (
+            "a link whose target goes through a linked folder",
+            |s| {
+                file(&folder(&s.join("lib"), 0o755), "real", 0o755);
+                symlink("lib", s.join("via")).unwrap();
+                symlink("../via/real", s.join("bin/t")).unwrap();
+                s.join("bin/t")
+            },
+            false,
+        ),
+        (
+            "a link out of the stop",
+            |s| {
+                symlink("/usr/bin/env", s.join("bin/t")).unwrap();
+                s.join("bin/t")
+            },
+            false,
+        ),
+        (
+            "a link climbing out of the stop",
+            |s| {
+                symlink("../../../../../../../../usr/bin/env", s.join("bin/t")).unwrap();
+                s.join("bin/t")
+            },
+            false,
+        ),
+        (
+            "a tool outside the stop",
+            |_| PathBuf::from("/usr/bin/env"),
             false,
         ),
         (
             "a link loop",
-            |d| {
-                symlink("t", d.join("t")).unwrap();
-                d.join("t")
+            |s| {
+                symlink("t", s.join("bin/t")).unwrap();
+                s.join("bin/t")
             },
             false,
         ),
-        ("a relative path", |_| PathBuf::from("t"), false),
+        ("a relative path", |_| PathBuf::from("bin/t"), false),
     ];
     let mut bad = Vec::new();
     for (name, setup, ok) in rows {
         let tmp = tempfile::tempdir().unwrap();
-        let d = tmp.path().join("bin");
-        fs::create_dir(&d).unwrap();
-        chmod(&d, 0o755);
-        let path = setup(&d);
-        let got = check_tool_owned_by(&path, my_uid());
+        let stop = tmp.path().join("stop");
+        folder(&stop, 0o755);
+        folder(&stop.join("bin"), 0o755);
+        let path = setup(&stop);
+        let got = check_tool_owned_by(&path, my_uid(), &stop);
         if got.is_ok() != ok {
             bad.push(format!("{name}: {got:?}"));
         }
         if ok {
             // Owned by someone else: refused. Root is someone else, here.
-            if check_tool_owned_by(&path, my_uid() + 1).is_ok() {
+            if check_tool_owned_by(&path, my_uid() + 1, &stop).is_ok() {
                 bad.push(format!("{name}: accepted for another owner"));
             }
             if my_uid() != 0 && check_tool(&path).is_ok() {
@@ -509,10 +586,12 @@ fn check_tool_table() {
             }
         }
     }
-    // A real root-owned tool, where the laptop has one.
-    let env = Path::new("/usr/bin/env");
-    if fs::symlink_metadata(env).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0) {
-        assert_eq!(check_tool(env), Ok(()));
+    // Real root-owned tools, where the system has them: `/usr/bin/sh` is a link on most.
+    for real in ["/usr/bin/env", "/usr/bin/sh"] {
+        let p = Path::new(real);
+        if fs::metadata(p).is_ok_and(|m| m.uid() == 0) {
+            assert_eq!(check_tool(p), Ok(()), "{real}");
+        }
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }

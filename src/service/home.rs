@@ -1,9 +1,10 @@
 //! The session's home, its credentials and its tools: what the wrapper (`factoryctl session`)
 //! does after the request's checks and before anything runs.
 //!
+//! - [`check_tool_owned_by`]: every tool the session runs, and every folder on its way, is
+//!   root's and writable only by root.
 //! - [`fill_home`]: the empty home is filled from the root-owned template.
 //! - [`place_credentials`]: the credentials systemd loaded are placed for the session.
-//! - [`check_tool_owned_by`]: every tool the session runs is root's and writable only by root.
 //!
 //! No credential is ever printed: errors name the credential's id, never its content; gpg's
 //! output is never shown; and what holds a token prints only its name when debugged.
@@ -16,7 +17,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// The credentials' ids in `$CREDENTIALS_DIRECTORY` (one `LoadCredential=` line each), besides
@@ -35,27 +36,44 @@ const GPG_IMPORT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The most links a tool's path is followed through.
 const MAX_TOOL_LINKS: usize = 8;
 
-/// The programs the wrapper runs, by absolute path, and who must own them and their folders.
+/// The programs the wrapper and its children run, by absolute path, and who must own them and
+/// every folder above them ([`check_tool_owned_by`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Tools<'a> {
-    /// The user id that must own each tool and its folder: root ([`SYSTEM_TOOLS`]); another
+    /// The user id that must own each tool and its folders: root ([`SYSTEM_TOOLS`]); another
     /// only in tests.
     pub owner: u32,
+    /// Where the folders' check starts: `/` ([`SYSTEM_TOOLS`]); a test's folder only in tests,
+    /// as the root step's check of the read-only bind sources.
+    pub stop: &'a str,
     pub claude: &'a str,
     pub git: &'a str,
     pub ssh: &'a str,
     pub gh: &'a str,
+    /// Run by the wrapper to import the signing key, and by git for `-S`.
     pub gpg: &'a str,
+    /// `doctor`'s shell, for the `[doctor] checks`.
+    pub sh: &'a str,
 }
 
-/// The tools the session service runs.
+impl Tools<'_> {
+    /// Every tool, checked on every run before anything else.
+    pub fn all(&self) -> [&str; 6] {
+        [self.claude, self.git, self.ssh, self.gh, self.gpg, self.sh]
+    }
+}
+
+/// The tools the session service runs. `/usr/bin/sh`, not `/bin/sh`: on a merged-`/usr`
+/// system `/bin` is a link, which the check refuses on a tool's way.
 pub const SYSTEM_TOOLS: Tools<'static> = Tools {
     owner: 0,
+    stop: "/",
     claude: "/usr/local/bin/claude",
     git: "/usr/bin/git",
     ssh: "/usr/bin/ssh",
     gh: "/usr/bin/gh",
     gpg: "/usr/bin/gpg",
+    sh: "/usr/bin/sh",
 };
 
 /// The tokens a session's `claude` gets in its environment. Its `Debug` shows no token.
@@ -351,8 +369,9 @@ fn plain_alias(alias: &str) -> bool {
 ///
 /// - `claude-token` and `gh-token` are required, each one word of printable ASCII;
 /// - each `ssh-<alias>` is written to `~/.ssh/<alias>`, `0600` (`~/.ssh` made `0700`);
-/// - `signing-key`, when present, is imported by `gpg --batch --import` (`tools.gpg`, checked
-///   first like every tool) from stdin, into `~/.gnupg` (`0700`), bounded in time;
+/// - `signing-key`, when present, is imported by `gpg --batch --import` (`tools.gpg`, which the
+///   wrapper checked with every tool before this) from stdin, into `~/.gnupg` (`0700`), bounded
+///   in time;
 /// - any other credential is refused.
 ///
 /// No error quotes a credential's content, nor gpg's output (it could echo key material): only
@@ -420,7 +439,6 @@ pub fn place_credentials(
     }
 
     if ids.iter().any(|i| i == SIGNING_KEY_ID) {
-        check_tool_owned_by(Path::new(tools.gpg), tools.owner)?;
         let key = dir.join(SIGNING_KEY_ID);
         open_regular(&key)
             .map_err(|e| format!("cannot open the credential {SIGNING_KEY_ID}: {e}"))?;
@@ -454,16 +472,19 @@ pub fn place_credentials(
     Ok(session)
 }
 
-/// [`check_tool_owned_by`] root.
+/// [`check_tool_owned_by`] root, from `/`.
 pub fn check_tool(path: &Path) -> Result<(), String> {
-    check_tool_owned_by(path, 0)
+    check_tool_owned_by(path, 0, Path::new("/"))
 }
 
-/// The tool at `path` (absolute) and its folder are owned by `owner` (root, but in tests) and
-/// not writable by group or others, read without following a link. A tool that is a link (owned
-/// by `owner`) is followed, up to [`MAX_TOOL_LINKS`] links, only to a target that passes the
-/// same check, with its own folder.
-pub fn check_tool_owned_by(path: &Path, owner: u32) -> Result<(), String> {
+/// The tool at `path` is safe to run: it, every folder from `stop` (`/`, but in tests) down to it,
+/// and — when it is a link — the link's target with every one of its folders, are owned by
+/// `owner` (root, but in tests) and not writable by group or others, read without following a
+/// link. No folder on the way may be a link; the tool itself may be a link (owned by `owner`),
+/// followed up to [`MAX_TOOL_LINKS`] times. A link's text may hold `..` only before its first
+/// name, so the folders checked are the ones the kernel walks. Everything checked must be under
+/// `stop`. The same rule as the root step's for the read-only bind sources.
+pub fn check_tool_owned_by(path: &Path, owner: u32, stop: &Path) -> Result<(), String> {
     let whose = |uid: u32| {
         if uid == 0 {
             "root".to_string()
@@ -472,6 +493,11 @@ pub fn check_tool_owned_by(path: &Path, owner: u32) -> Result<(), String> {
         }
     };
     let tool = path.display();
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(format!(
+            "the tool {tool} is not an absolute path without .."
+        ));
+    }
     let mut at = path.to_path_buf();
     for _ in 0..=MAX_TOOL_LINKS {
         let here = if at == path {
@@ -480,30 +506,41 @@ pub fn check_tool_owned_by(path: &Path, owner: u32) -> Result<(), String> {
             format!(" (through its link, {})", at.display())
         };
         let folder = match at.parent() {
-            Some(f) if at.is_absolute() => f.to_path_buf(),
-            _ => return Err(format!("the tool {tool}{here} is not an absolute path")),
+            Some(f) if at.starts_with(stop) && at != stop => f.to_path_buf(),
+            _ => {
+                return Err(format!(
+                    "the tool {tool}{here} is not under {}",
+                    stop.display()
+                ));
+            }
         };
-        let fm = fs::symlink_metadata(&folder).map_err(|e| {
-            format!(
-                "the tool {tool}: cannot read its folder {}: {e}",
-                folder.display()
-            )
-        })?;
-        if !fm.is_dir() {
-            return Err(format!(
-                "the tool {tool}: its folder {} is not a folder (or is a link)",
-                folder.display()
-            ));
-        }
-        if fm.uid() != owner || fm.mode() & 0o022 != 0 {
-            return Err(format!(
-                "the tool {tool}: its folder {} is owned by {} with mode {:04o}: it must be \
-                 {}'s and not writable by group or others",
-                folder.display(),
-                whose(fm.uid()),
-                fm.mode() & 0o7777,
-                whose(owner)
-            ));
+        let mut parts: Vec<&Path> = folder
+            .ancestors()
+            .take_while(|a| a.starts_with(stop))
+            .collect();
+        parts.reverse();
+        for part in parts {
+            let shown = part.display();
+            let m = fs::symlink_metadata(part)
+                .map_err(|e| format!("the tool {tool}{here}: cannot read {shown}: {e}"))?;
+            if m.file_type().is_symlink() {
+                return Err(format!(
+                    "the tool {tool}{here}: the folder {shown} on its way is a link"
+                ));
+            }
+            if !m.is_dir() {
+                return Err(format!("the tool {tool}{here}: {shown} is not a folder"));
+            }
+            if m.uid() != owner || m.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "the tool {tool}{here}: the folder {shown} is owned by {} with mode {:04o}: \
+                     every folder on a tool's way must be {}'s and not writable by group or \
+                     others",
+                    whose(m.uid()),
+                    m.mode() & 0o7777,
+                    whose(owner)
+                ));
+            }
         }
         let m = fs::symlink_metadata(&at)
             .map_err(|e| format!("the tool {tool}{here} cannot be read: {e}"))?;
@@ -517,8 +554,12 @@ pub fn check_tool_owned_by(path: &Path, owner: u32) -> Result<(), String> {
         if m.file_type().is_symlink() {
             let target = fs::read_link(&at)
                 .map_err(|e| format!("the tool {tool}{here}: cannot read the link: {e}"))?;
-            // An absolute target replaces the folder.
-            at = folder.join(target);
+            at = follow(&folder, &target).ok_or_else(|| {
+                format!(
+                    "the tool {tool}{here}: its link's text {} holds .. after a name",
+                    target.display()
+                )
+            })?;
             continue;
         }
         if !m.is_file() {
@@ -537,4 +578,31 @@ pub fn check_tool_owned_by(path: &Path, owner: u32) -> Result<(), String> {
     Err(format!(
         "the tool {tool} goes through more than {MAX_TOOL_LINKS} links"
     ))
+}
+
+/// Where a link in `folder` (absolute, without `..`) with the text `target` leads, as a path
+/// without `.` or `..`: `None` when the text holds `..` after a name (it would be taken from
+/// wherever that name leads). A `..` at `/` stays there, as the kernel's.
+fn follow(folder: &Path, target: &Path) -> Option<PathBuf> {
+    let mut at = if target.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        folder.to_path_buf()
+    };
+    let mut named = false;
+    for part in target.components() {
+        match part {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir if named => return None,
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                named = true;
+                at.push(name);
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(at)
 }

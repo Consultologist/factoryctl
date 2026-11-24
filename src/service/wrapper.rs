@@ -1,9 +1,10 @@
 //! `factoryctl session`: the session wrapper. systemd runs it as the build user, with the
 //! connection as its standard input and output, after the root step has sent the first line.
-//! It reads one request, checks it against the root-owned config, fills the session's empty home
-//! (a tmpfs the unit mounts) from the root-owned template, places the credentials systemd loaded,
-//! checks the tools it runs (all in [`crate::service::home`]), and runs either the session
-//! (housekeeping in the checkout, then `claude -p`) or the build user's side of `doctor`.
+//! It reads one request, checks it against the root-owned config, checks the tools it runs,
+//! fills its home (the unit's private tmpfs) from the root-owned template,
+//! places the credentials systemd loaded (all in [`crate::service::home`]), and runs either the
+//! session (housekeeping in the checkout, then `claude -p`) or the build user's side of
+//! `doctor`.
 //!
 //! The request comes over a socket and the session it starts is unattended, so: the request is
 //! exact words, bounded, and checked before anything runs; every child runs from an argv (never
@@ -723,7 +724,7 @@ fn repo_name(full: &str) -> &str {
 /// <fix>`, written as each ends; 0 when every check passed, 1 otherwise. Every check is
 /// bounded: each by its own timeout, all together by [`DOCTOR_BUDGET`].
 ///
-/// The `[doctor] checks` commands are the one place a shell runs: each is `/bin/sh -c
+/// The `[doctor] checks` commands are the one place a shell runs: each is `<tools.sh> -c
 /// <command>`, its text from the root-owned config (never from the request), as the owner
 /// wrote it there (`~`, globs).
 pub fn doctor(
@@ -848,7 +849,7 @@ pub fn doctor(
     }
 
     for check in &cfg.doctor_checks {
-        let argv = words(&["/bin/sh", "-c", &check.command]);
+        let argv = words(&[tools.sh, "-c", &check.command]);
         let got = b.capture(r, root, &argv, &ChildEnv::system(), CHECK_TIMEOUT);
         report(
             out,
@@ -880,10 +881,10 @@ pub struct WrapperEnv<'a> {
 }
 
 /// Reads and checks the request, whose whole line must arrive within `deadline`, then serves
-/// it; its exit code. In order: the request and its checks; [`fill_home`] from the build's
-/// template; [`place_credentials`]; [`check_tool_owned_by`] for `claude`, `git`, `ssh` and `gh`; then
-/// for a session, housekeeping and `claude` (with the tokens in its environment), for a doctor
-/// request, [`doctor`]. A refusal is one control line (`factoryctl: refused <reason>`,
+/// it; its exit code. In order: the request and its checks; [`check_tool_owned_by`] for every
+/// tool ([`Tools::all`]); [`fill_home`] from the build's
+/// template; [`place_credentials`]; then for a session, housekeeping and `claude` (with the
+/// tokens in its environment), for a doctor request, [`doctor`]. A refusal is one control line (`factoryctl: refused <reason>`,
 /// advisory: the root step sent the first line) and 1, and nothing more is run.
 pub fn wrapper(
     env: &WrapperEnv,
@@ -899,6 +900,10 @@ pub fn wrapper(
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;
         check_request(&req, &build, &cfg, env.uid, build_uid)?;
+        let t = env.tools;
+        for tool in t.all() {
+            check_tool_owned_by(Path::new(tool), t.owner, Path::new(t.stop))?;
+        }
         let home = env
             .homes
             .home(&cfg.build_user)
@@ -921,10 +926,6 @@ pub fn wrapper(
             &mount_points,
         )?;
         let session = place_credentials(credentials, &home, r, env.tools)?;
-        let t = env.tools;
-        for tool in [t.claude, t.git, t.ssh, t.gh] {
-            check_tool_owned_by(Path::new(tool), t.owner)?;
-        }
         Ok::<_, String>((req, cfg, session))
     })();
     let (req, cfg, session) = match checked {

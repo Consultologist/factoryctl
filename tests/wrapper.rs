@@ -1593,6 +1593,29 @@ fn writable_tool_refused() {
             },
             "gpg",
         ),
+        (
+            "gpg writable by its group, with no signing key (git runs it for -S)",
+            |t| chmod(&t.join("tools/gpg"), 0o775),
+            "gpg",
+        ),
+        (
+            "the doctor's shell writable by its group",
+            |t| chmod(&t.join("tools/sh"), 0o775),
+            "sh",
+        ),
+        (
+            "a folder above the tools writable by its group",
+            |t| chmod(t, 0o775),
+            "tools",
+        ),
+        (
+            "a tool refused and a bad template: the tool first",
+            |t| {
+                std::os::unix::fs::symlink("../../etc", t.join("templates/m39/x")).unwrap();
+                chmod(&t.join("tools/claude"), 0o775);
+            },
+            "claude",
+        ),
     ];
     let mut bad = Vec::new();
     for (name, setup, has) in rows {
@@ -1602,10 +1625,13 @@ fn writable_tool_refused() {
             setup(tmp.path());
             let fake = Fake::new(|_| Ans::Code(0, ""));
             let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
+            // Checked before the home is filled: nothing of the template is in it.
+            let filled = tmp.path().join("home/builder/.gitconfig").exists();
             if w.code != 1
                 || !w.out.starts_with("factoryctl: refused ")
                 || !w.out.contains(has)
                 || !w.argvs.is_empty()
+                || filled
             {
                 bad.push(format!(
                     "{name}: exit {}, {:?}, ran {:?}",
@@ -1616,9 +1642,12 @@ fn writable_tool_refused() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
 #[test]
 fn claude_run_by_absolute_path() {
     assert_eq!(SYSTEM_TOOLS.owner, 0);
+    assert_eq!(SYSTEM_TOOLS.stop, "/");
+    assert_eq!(SYSTEM_TOOLS.sh, "/usr/bin/sh");
     assert_eq!(SYSTEM_TOOLS.claude, "/usr/local/bin/claude");
     assert_eq!(SYSTEM_TOOLS.git, "/usr/bin/git");
     assert_eq!(SYSTEM_TOOLS.ssh, "/usr/bin/ssh");
@@ -1654,9 +1683,7 @@ fn claude_run_by_absolute_path() {
     assert_eq!(w.code, 0, "{:?}", w.out);
     let prefix = tools_prefix(tmp.path());
     assert!(
-        w.argvs
-            .iter()
-            .all(|a| a.starts_with(&prefix) || a.starts_with("/bin/sh -c ")),
+        w.argvs.iter().all(|a| a.starts_with(&prefix)),
         "{:?}",
         w.argvs
     );

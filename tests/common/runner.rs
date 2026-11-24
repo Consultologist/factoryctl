@@ -122,11 +122,13 @@ pub fn s(v: &[&str]) -> Vec<String> {
 /// match command lines as 3b wrote them.
 pub const BARE: Tools<'static> = Tools {
     owner: 0,
+    stop: "/",
     claude: "claude",
     git: "git",
     ssh: "ssh",
     gh: "gh",
     gpg: "gpg",
+    sh: "/bin/sh",
 };
 
 // Dummy credentials, each with a marker no output may ever hold.
@@ -161,6 +163,8 @@ pub fn my_uid() -> u32 {
 /// (`templates/m39`), the credentials folder (`creds`, the two tokens) and the tools
 /// (`tools/`, owned by us: the tests' stand-in for root, see [`toolset`]).
 pub fn prepare(tmp: &Path) {
+    // The tools' checks start here: not writable by group or others, whatever the umask.
+    chmod(tmp, 0o755);
     let home = tmp.join("home/builder");
     fs::create_dir_all(home.join("Projects")).unwrap();
     let t = tmp.join("templates/m39");
@@ -175,27 +179,34 @@ pub fn prepare(tmp: &Path) {
     let tools = tmp.join("tools");
     fs::create_dir(&tools).unwrap();
     chmod(&tools, 0o755);
-    for n in ["claude", "git", "ssh", "gh", "gpg"] {
+    for n in TOOL_NAMES {
         fs::write(tools.join(n), "#!/bin/sh\n").unwrap();
         chmod(&tools.join(n), 0o755);
     }
 }
 
-/// The tools under `tmp/tools`, owned by the user running the tests.
+/// The tools' names under `tmp/tools`, in [`ToolSet::paths`]' order.
+pub const TOOL_NAMES: [&str; 6] = ["claude", "git", "ssh", "gh", "gpg", "sh"];
+
+/// The tools under `tmp/tools`, owned by the user running the tests, checked from `tmp` down
+/// (the root step's tests stop the same way).
 pub struct ToolSet {
     pub owner: u32,
-    pub paths: [String; 5],
+    pub stop: String,
+    pub paths: [String; 6],
 }
 
 impl ToolSet {
     pub fn tools(&self) -> Tools<'_> {
         Tools {
             owner: self.owner,
+            stop: &self.stop,
             claude: &self.paths[0],
             git: &self.paths[1],
             ssh: &self.paths[2],
             gh: &self.paths[3],
             gpg: &self.paths[4],
+            sh: &self.paths[5],
         }
     }
 }
@@ -204,7 +215,8 @@ pub fn toolset(tmp: &Path) -> ToolSet {
     let p = |n: &str| tmp.join("tools").join(n).display().to_string();
     ToolSet {
         owner: my_uid(),
-        paths: [p("claude"), p("git"), p("ssh"), p("gh"), p("gpg")],
+        stop: tmp.display().to_string(),
+        paths: TOOL_NAMES.map(p),
     }
 }
 
