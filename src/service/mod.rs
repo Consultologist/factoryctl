@@ -3,6 +3,7 @@
 
 pub mod above;
 pub mod root_step;
+pub mod wrapper;
 
 use std::ffi::OsStr;
 
