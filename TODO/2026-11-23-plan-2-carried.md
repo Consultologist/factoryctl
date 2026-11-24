@@ -13,25 +13,28 @@ Each item names the one that takes it.
 - [ ] (3b) **The root step refuses instruction files above the checkout:** a `CLAUDE.md`,
       `CLAUDE.local.md` or `.claude/` in any folder above the checkout and the worktrees folder, up
       to `/` ([06, layer 6](../docs/06-safety.md#6-the-tamper-check-before-every-session)).
-- [ ] (3a) **A merge that may have happened:** when the merge call fails without an answer (the PUT
+- [x] (3a) **A merge that may have happened:** when the merge call fails without an answer (the PUT
       timed out), the gate reports `NotYet`, though GitHub may have merged. Before starting another
       session after a `NotYet` that followed a PUT, check `merged_area_pr`, or give the gate a
       `MergeUncertain` outcome.
-- [ ] (3a) **Config validation refuses `worktrees` inside `checkout`:** the tamper walk would read a
+- [x] (3a) **Config validation refuses `worktrees` inside `checkout`:** the tamper walk would read a
       worktree as part of the checkout, and its protected files would fail the check.
 - [ ] (3a) **One style for messages before `run` prints them:** the gate's reasons and the tamper
-      messages are lowercase fragments; `repo_checks` writes sentences with advice.
-- [ ] (3a) **The driver acts on `Built::LabelWithoutMerge`** (exit 3).
-- [ ] (3a) **A ruling holds the merge, then starts a session:** when the gate answers `NotYet` because
+      messages are lowercase fragments; `repo_checks` writes sentences with advice. Settled as a
+      rule in [04](../docs/04-commands.md#factoryctl-events-build): event `detail` texts are short
+      lowercase fragments, messages printed to a terminal are sentences that say what to do; the
+      existing texts are not all rewritten to it yet.
+- [x] (3a) **The driver acts on `Built::LabelWithoutMerge`** (exit 3).
+- [x] (3a) **A ruling holds the merge, then starts a session:** when the gate answers `NotYet` because
       of an owner comment newer than the last session's start, the driver starts another session
       (which reads it), never stops; a table row for it in the driver's tests
       ([06, layer 3](../docs/06-safety.md#3-the-gate-factoryctl);
       `TODO/2026-11-23-check-github-proposal.md`, item 3).
-- [ ] (3a) **`format = 1` in each build's config**, refused if missing or another number, so a v2
+- [x] (3a) **`format = 1` in each build's config**, refused if missing or another number, so a v2
       config is never misread ([v2](v2/2026-11-23-v2-plan.md), seam 1).
 - [ ] (3b) **The session service's user stays a setting of the service**, not baked into the request or
       the code, so a later role user is one more service ([v2](v2/2026-11-23-v2-plan.md), seam 3).
-- [ ] (3a) **`events` and `status --json`** (decided 2026-11-23): the driver's log as a versioned JSON event
+- [x] (3a) **`events` and `status --json`** (decided 2026-11-23): the driver's log as a versioned JSON event
       stream for integration adapters ([04](../docs/04-commands.md#factoryctl-events-build)).
       No integration in the core; `doctor` (plan 4) checks that no multiplexer runs as the build user
       and the build user cannot open the driver user's multiplexer sockets
@@ -39,19 +42,19 @@ Each item names the one that takes it.
 - [ ] (after 3a, outside the core) **A herdr adapter** (optional, outside the core): a herdr plugin for the driver user that
       reads `events` and shows each running area as an agent
       ([04](../docs/04-commands.md#integrations)).
-- [ ] (3a) **The standard options** ([04](../docs/04-commands.md#standard-options)): `-V`/`--version` and
+- [x] (3a) **The standard options** ([04](../docs/04-commands.md#standard-options)): `-V`/`--version` and
       `version [--json]`, `--json` on `status`, `list` and `version`, `--color` and `NO_COLOR`, exit 2
       for a usage error and 1 for a failure.
-- [ ] (3a) **`status` and `rulings`** ([04](../docs/04-commands.md)): build both from plan 2's lookups
+- [x] (3a) **`status` and `rulings`** ([04](../docs/04-commands.md)): build both from plan 2's lookups
       and the driver's state; `rulings` uses `owner_comment_since`'s rule (`updated_at` against the
       session's start).
-- [ ] (3a) **`[tamper]` in the config** (question 24, decided): `folder_links` (`"inside-checkout"` or
+- [x] (3a) **`[tamper]` in the config** (question 24, decided): `folder_links` (`"inside-checkout"` or
       `"refuse"`) and `submodules` (`"refuse"`), both required; build `"inside-checkout"` in the
       tamper check with table tests (a link to a folder in the checkout passes; one whose path is
       protected, whose target is in a `.git` or outside the checkout, or under which a root-anchored
       pattern lies, fails), and log each link accepted
       ([05](../docs/05-configuration.md#tamper)).
-- [ ] (3a) **The tokens are machine accounts** (question 25, decided): `run` refuses a driver token
+- [x] (3a) **The tokens are machine accounts** (question 25, decided): `run` refuses a driver token
       whose login (`GET /user`) is `[gate] owner`.
 
 ## For the plan that writes `doctor` (plan 4)

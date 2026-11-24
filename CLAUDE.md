@@ -9,7 +9,8 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-23): plans 1 and 2 of 6 built and merged; plan 3a next, on the owner's word.** The
+**Status (2026-11-23): plans 1 and 2 built and merged; plan 3a built on branch
+`plan-3a-driver-and-commands`, awaiting the owner's merge.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -19,13 +20,13 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 |---|---|---|
 | 1 | the foundation: the config, the protected paths, the guard | built, merged (#5, follow-up #6) |
 | 2 | the GitHub client, the gate, the "built" check, the repository checks, the tamper check | built, merged (#7) |
-| 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | **written and approved** (2026-11-23, `docs/superpowers/plans/2026-11-23-3a-driver-and-commands.md`); to be built **subagent-driven**, launched by the owner: not started |
+| 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | built (subagent-driven), reviewed; PR not yet opened (plan: `docs/superpowers/plans/2026-11-23-3a-driver-and-commands.md`) |
 | 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | not written |
 | 4 | `init`, `doctor`, `setup` | not written |
 | 5 | the `.deb` and the apt repository | not written |
 
-What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 3a from
-`TODO/2026-11-23-plan-2-carried.md`, whose items say which of 3a and 3b takes them. The design's checks still to run are in
+What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 3b from
+`TODO/2026-11-23-plan-3a-carried.md`, with `TODO/2026-11-23-plan-2-carried.md` for the rest. The design's checks still to run are in
 `docs/10-open-questions.md`; the ones left need the server, the adapter, or GitHub Enterprise.
 
 ## Where things are
@@ -35,7 +36,8 @@ What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; star
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
 | `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next (`*-plan-<n>-carried.md`) |
 | `docs/superpowers/plans/` | the implementation plans, one per plan number, each approved by the owner before it was built |
-| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`; every gate, guard and tamper rule has a table test |
+| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`,
+`state`, `events`, `notify`, `commands`; every gate, guard and tamper rule has a table test |
 | `TODO/v2/` | ideas for a second version (role users, a review stage, other shapes of work). **Not for v1:** v1 is the M39 shape |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
