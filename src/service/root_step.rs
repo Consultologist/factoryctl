@@ -112,7 +112,10 @@ pub fn decide(i: RootInputs) -> RootDecision {
     }
     let mut errors = Vec::new();
     let above = i.above.map_err(|e| errors.extend(e)).ok();
-    let now = i.now.map_err(|e| errors.extend(e)).ok();
+    let now = i
+        .now
+        .map_err(|e| errors.extend(e.iter().map(|x| shown_in(x))))
+        .ok();
     let baseline = i.baseline.map_err(|e| errors.push(e)).ok();
     let request = i.request.map_err(|e| errors.push(e)).ok();
     let (Some(above), Some(now), Some(baseline), Some(request)) = (above, now, baseline, request)
@@ -249,6 +252,20 @@ fn shown(key: &str) -> String {
         Some(rest) => format!("~/{rest}"),
         None => key.to_string(),
     }
+}
+
+/// A fingerprint error as shown: each key in it that starts `home/` (the error's first word, or
+/// a word after a space, such as a link's item) as [`shown`] gives it. An absolute path
+/// (`/home/…`) is not a key and stays as it is.
+fn shown_in(error: &str) -> String {
+    let mut out = String::with_capacity(error.len());
+    for (i, word) in error.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&shown(word));
+    }
+    out
 }
 
 /// The first `MAX_NAMED` items joined by `sep`, then `and N more`.

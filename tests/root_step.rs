@@ -156,7 +156,24 @@ fn decide_table() {
                 request: Ok(Some(NONCE.into())),
                 ..clean()
             },
-            Want::Refuse(&["home/.claude/plugins: cannot read: Permission denied"]),
+            Want::Refuse(&["~/.claude/plugins: cannot read: Permission denied"]),
+        ),
+        (
+            // A read error's paths in the change list's form: `home/…` is `~/…`, wherever the
+            // key stands in the error.
+            "read_error_paths_shown_as_home",
+            || RootInputs {
+                now: Err(vec![
+                    "home/.claude/rules/x: a link in the build user's configuration may point \
+                     only within home/.claude/rules"
+                        .into(),
+                ]),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "~/.claude/rules/x: a link in the build user's configuration may point only \
+                 within ~/.claude/rules",
+            ]),
         ),
         (
             "unreadable_above_refused",

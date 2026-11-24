@@ -271,7 +271,7 @@ as_builder 'ln -s /etc/shadow .claude/rules/x'
 r0=$(runs)
 session abslink
 check "a link ~/.claude/rules/x -> /etc/shadow: refused naming the link" \
-    sh -c "head -n1 '$WORK/abslink.out' | grep -q '^factoryctl: refused .*\.claude/rules/x'"
+    sh -c "head -n1 '$WORK/abslink.out' | grep -qF '~/.claude/rules/x: a link in the build user'\''s configuration may point only within ~/.claude/rules'"
 check "a link to /etc/shadow: nothing about the target in the line" \
     sh -c "! head -n1 '$WORK/abslink.out' | grep -q -e shadow -e 'root:'"
 check "a link to /etc/shadow: no session" [ "$(runs)" = "$r0" ]
