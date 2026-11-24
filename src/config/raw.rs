@@ -14,6 +14,7 @@ pub struct Raw {
     pub tamper: RawTamper,
     pub protected: RawProtected,
     pub guard: RawGuard,
+    pub home: RawHome,
     pub sessions: RawSessions,
     pub content_repositories: BTreeMap<String, String>,
     pub notify: RawNotify,
@@ -144,4 +145,12 @@ pub struct RawDoctorCheck {
 #[serde(deny_unknown_fields)]
 pub struct RawPaths {
     pub state: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawHome {
+    pub binds: Vec<String>,
+    /// `~/` target in the home -> absolute source.
+    pub read_only_binds: BTreeMap<String, String>,
 }

@@ -69,6 +69,10 @@ impl StatePaths {
     pub fn status(&self) -> PathBuf {
         self.dir.join("driver.json")
     }
+    /// The staged copy of the template, before `accept config` installs it.
+    pub fn home_next(&self) -> PathBuf {
+        self.dir.join("home-next")
+    }
     pub fn accept_config(&self) -> PathBuf {
         self.dir.join("accept-config")
     }

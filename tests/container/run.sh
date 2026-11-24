@@ -87,6 +87,10 @@ max_sessions = 8
 wait_minutes = 60
 claude_args = []
 
+[home]
+binds = ["~/Projects"]
+read_only_binds = {}
+
 [content_repositories]
 
 [notify]

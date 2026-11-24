@@ -25,6 +25,11 @@ impl HomeLookup for SystemHomes {
     }
 }
 
+/// Where the root-owned template of a session's home lives: `<root>/<build>`.
+pub const TEMPLATES_ROOT: &str = "/etc/factoryctl/templates";
+/// Where the root-only credentials live: `<root>/<build>`.
+pub const CREDENTIALS_ROOT: &str = "/etc/factoryctl/credentials";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read {}: {source}", path.display())]
@@ -59,11 +64,33 @@ pub struct BuildConfig {
     pub tamper: TamperSettings,
     pub protected_extra: Vec<String>,
     pub forbid_commands: Vec<String>,
+    pub home: Home,
     pub sessions: Sessions,
     pub content_repositories: Vec<(String, PathBuf)>,
     pub notify: Notify,
     pub doctor_checks: Vec<DoctorCheck>,
     pub state: PathBuf,
+}
+
+/// What a session's home keeps: everything else in it is thrown away with the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Home {
+    /// Folders in the build user's home that persist, cleaned and absolute.
+    pub binds: Vec<PathBuf>,
+    /// (target in the home, absolute root-owned source), bound read-only.
+    pub read_only_binds: Vec<(PathBuf, PathBuf)>,
+}
+
+impl BuildConfig {
+    /// `/etc/factoryctl/templates/<name>`: the root-owned template the home is filled from.
+    pub fn template_dir(&self) -> PathBuf {
+        Path::new(TEMPLATES_ROOT).join(&self.name)
+    }
+
+    /// `/etc/factoryctl/credentials/<name>`: the root-only credentials.
+    pub fn credentials_dir(&self) -> PathBuf {
+        Path::new(CREDENTIALS_ROOT).join(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +293,8 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
     let checkout = build_path("build.checkout", &raw.build.checkout)?;
     let worktrees = build_path("build.worktrees", &raw.build.worktrees)?;
     not_nested(&checkout, &worktrees, &content_repositories)?;
+    let home = resolve_home(&raw, &build_home)?;
+    inside_a_bind(&home.binds, &checkout, &worktrees, &content_repositories)?;
 
     Ok(BuildConfig {
         name: name.to_string(),
@@ -311,6 +340,7 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         },
         protected_extra: raw.protected.extra.clone(),
         forbid_commands: raw.guard.forbid_commands.clone(),
+        home,
         sessions: Sessions {
             max_sessions: raw.sessions.max_sessions,
             wait_minutes: raw.sessions.wait_minutes,
@@ -384,6 +414,106 @@ fn not_nested(
                     "{ka} and {kb} are nested (equal or one inside the other); they must be separate folders"
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// The folder `p` (already resolved) cleaned, and strictly inside `home`.
+fn under_home(key: &str, p: &Path, home: &Path) -> Result<PathBuf, String> {
+    let cleaned = clean(p);
+    if cleaned == clean(home) || !cleaned.starts_with(clean(home)) {
+        return Err(format!(
+            "{key}: {} must be inside the build user's home {}",
+            p.display(),
+            home.display()
+        ));
+    }
+    Ok(cleaned)
+}
+
+fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
+    let mut binds: Vec<PathBuf> = Vec::new();
+    for b in &raw.home.binds {
+        let p = resolve("home.binds", b, build_home)?;
+        binds.push(under_home("home.binds", &p, build_home)?);
+    }
+    for (i, a) in binds.iter().enumerate() {
+        for b in &binds[i + 1..] {
+            if a.starts_with(b) || b.starts_with(a) {
+                return Err(format!(
+                    "home.binds: {} and {} are nested (equal or one inside the other)",
+                    a.display(),
+                    b.display()
+                ));
+            }
+        }
+    }
+    let mut read_only_binds = Vec::new();
+    // BTreeMap iterates sorted by target.
+    for (target, source) in &raw.home.read_only_binds {
+        let key = "home.read_only_binds";
+        if !target.starts_with("~/") {
+            return Err(format!(
+                "{key}: the target \"{target}\" must start with ~/ (a folder in the build user's home)"
+            ));
+        }
+        let t = under_home(key, &resolve(key, target, build_home)?, build_home)?;
+        if !source.starts_with('/') {
+            return Err(format!(
+                "{key}: the source \"{source}\" of {target} must be an absolute path"
+            ));
+        }
+        let src = Path::new(source);
+        if src.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        }) {
+            return Err(format!(
+                "{key}: the source \"{source}\" of {target} must not hold . or .. parts"
+            ));
+        }
+        if let Some(b) = binds.iter().find(|b| t.starts_with(b) || b.starts_with(&t)) {
+            return Err(format!(
+                "{key}: the target {} overlaps the bind {} in home.binds",
+                t.display(),
+                b.display()
+            ));
+        }
+        read_only_binds.push((t, PathBuf::from(source)));
+    }
+    Ok(Home {
+        binds,
+        read_only_binds,
+    })
+}
+
+/// The checkout, the worktrees folder and each content repository must lie inside
+/// a `home.binds` folder: only those persist, so anything else would vanish.
+fn inside_a_bind(
+    binds: &[PathBuf],
+    checkout: &Path,
+    worktrees: &Path,
+    content: &[(String, PathBuf)],
+) -> Result<(), String> {
+    let mut all: Vec<(String, &Path)> = vec![
+        ("build.checkout".to_string(), checkout),
+        ("build.worktrees".to_string(), worktrees),
+    ];
+    all.extend(
+        content
+            .iter()
+            .map(|(r, p)| (format!("content_repositories.\"{r}\""), p.as_path())),
+    );
+    for (key, p) in all {
+        let c = clean(p);
+        if !binds.iter().any(|b| c.starts_with(b)) {
+            return Err(format!(
+                "{key} ({}) is not inside any folder of home.binds; only those persist",
+                p.display()
+            ));
         }
     }
     Ok(())

@@ -393,3 +393,10 @@ fn read_accept_nonce_rows() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn home_next_path() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(p.home_next(), p.dir.join("home-next"));
+}
