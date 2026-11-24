@@ -365,6 +365,32 @@ fn signing_key_imported_from_stdin() {
             other => bad.push(format!("{name}: {:?}", other.map(|_| "placed"))),
         }
     }
+    // A signing key that cannot be opened (a link, a folder) is named as such, and gpg is not run.
+    type Setup = fn(&Path);
+    let rows: Vec<(&str, Setup)> = vec![
+        ("a link", |c| {
+            let outside = c.parent().unwrap().join("key-file");
+            fs::write(&outside, SIGNING_KEY).unwrap();
+            std::os::unix::fs::symlink(&outside, c.join("signing-key")).unwrap();
+        }),
+        ("a folder", |c| {
+            fs::create_dir(c.join("signing-key")).unwrap()
+        }),
+    ];
+    for (name, setup) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+        setup(&creds);
+        let set = toolset(tmp.path());
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let got = place_credentials(&creds, &home, &fake, &set.tools());
+        let ran = !fake.calls.borrow().is_empty();
+        match got {
+            Err(e) if e.contains("cannot open the credential signing-key") && !ran => {}
+            other => bad.push(format!("{name}: {:?}, ran {ran}", other.map(|_| "placed"))),
+        }
+    }
     assert!(bad.is_empty(), "{bad:#?}");
 }
 

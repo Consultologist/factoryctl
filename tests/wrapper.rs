@@ -1407,77 +1407,112 @@ fn missing_claude_token_refused() {
 /// No output line, refusal or error ever holds a credential's bytes, whatever went wrong.
 #[test]
 fn credentials_never_logged() {
+    /// What the fake answers: every check passes; gpg's import answers this, the rest pass; or
+    /// gpg's import passes and everything else answers this.
+    #[derive(Clone)]
+    enum Script {
+        Pass,
+        Gpg(Ans),
+        AllButGpg(Ans),
+    }
     type Setup = fn(&Path);
     let ok: Setup = |_| {};
-    let rows: Vec<(&str, &[u8], Setup, Ans)> = vec![
-        ("a session", b"session m39 03\n", ok, Ans::Code(0, "")),
+    const SESSION: &[u8] = b"session m39 03\n";
+    const DOCTOR: &[u8] = b"doctor m39\n";
+    // (name, request, setup, script, what the output must hold, so the row reached its point)
+    let rows: Vec<(&str, &[u8], Setup, Script, &str)> = vec![
+        ("a session", SESSION, ok, Script::Pass, ""),
         (
             "a doctor, all passing",
-            b"doctor m39\n",
+            DOCTOR,
             ok,
-            Ans::Code(0, ""),
+            Script::Pass,
+            "✓ claude login\n",
         ),
         (
             "a doctor, all failing",
-            b"doctor m39\n",
+            DOCTOR,
             ok,
-            Ans::Code(1, "no"),
+            Script::AllButGpg(Ans::Code(1, "no")),
+            "✗ claude login: ",
+        ),
+        (
+            "a doctor, every check timing out",
+            DOCTOR,
+            ok,
+            Script::AllButGpg(Ans::Hang),
+            "✗ claude login: timed out after ",
+        ),
+        (
+            "a doctor, no tool can run",
+            DOCTOR,
+            ok,
+            Script::AllButGpg(Ans::Missing),
+            "✗ claude login: cannot run ",
         ),
         (
             "gpg echoes the key and fails",
-            b"session m39 03\n",
+            SESSION,
             ok,
-            Ans::Code(2, SIGNING_KEY),
+            Script::Gpg(Ans::Code(2, SIGNING_KEY)),
+            "factoryctl: refused ",
         ),
         (
             "a claude token with a control byte",
-            b"session m39 03\n",
+            SESSION,
             |t| fs::write(t.join("creds/claude-token"), "XYZZYCLAUDE\x01x\n").unwrap(),
-            Ans::Code(0, ""),
+            Script::Pass,
+            "factoryctl: refused ",
         ),
         (
             "a gh token with a space",
-            b"session m39 03\n",
+            SESSION,
             |t| fs::write(t.join("creds/gh-token"), "XYZZYGH two\n").unwrap(),
-            Ans::Code(0, ""),
+            Script::Pass,
+            "factoryctl: refused ",
         ),
         (
             "a claude token not UTF-8",
-            b"doctor m39\n",
+            DOCTOR,
             |t| fs::write(t.join("creds/claude-token"), b"XYZZYCLAUDE\xff\n").unwrap(),
-            Ans::Code(0, ""),
+            Script::Pass,
+            "factoryctl: refused ",
         ),
         (
             "a claude token too long",
-            b"session m39 03\n",
+            SESSION,
             |t| {
                 let long = format!("XYZZYCLAUDE{}", "a".repeat(1 << 20));
                 fs::write(t.join("creds/claude-token"), long).unwrap()
             },
-            Ans::Code(0, ""),
+            Script::Pass,
+            "factoryctl: refused ",
         ),
         (
             "an ssh key where the template has a file",
-            b"session m39 03\n",
+            SESSION,
             |t| fs::write(t.join("templates/m39/.ssh/github-x"), "x").unwrap(),
-            Ans::Code(0, ""),
+            Script::Pass,
+            "factoryctl: refused ",
         ),
     ];
     let mut bad = Vec::new();
-    for (name, req, setup, ans) in rows {
+    for (name, req, setup, script, has) in rows {
         let tmp = tempfile::tempdir().unwrap();
         prepare(tmp.path());
         fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
         fs::write(tmp.path().join("creds/ssh-github-x"), SSH_KEY).unwrap();
         setup(tmp.path());
         let pass = pass_in(tmp.path());
-        let fake = Fake::new(move |argv| match &ans {
-            Ans::Code(0, "") => pass(argv),
-            other => other.clone(),
+        let gpg = format!("{}gpg --batch --import", tools_prefix(tmp.path()));
+        let fake = Fake::new(move |argv| match (&script, argv == gpg) {
+            (Script::Pass, _) => pass(argv),
+            (Script::Gpg(ans), true) | (Script::AllButGpg(ans), false) => ans.clone(),
+            _ => pass(argv),
         });
         let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
-        if w.out.is_empty() && w.code != 0 {
-            bad.push(format!("{name}: no output to check"));
+        if !w.out.contains(has) {
+            bad.push(format!("{name}: the output lacks {has:?}: {:?}", w.out));
         }
         if let Some(m) = MARKERS.iter().find(|m| w.out.contains(*m)) {
             bad.push(format!("{name}: the output holds {m}: {:?}", w.out));

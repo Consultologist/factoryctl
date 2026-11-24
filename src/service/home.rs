@@ -421,11 +421,14 @@ pub fn place_credentials(
 
     if ids.iter().any(|i| i == SIGNING_KEY_ID) {
         check_tool_owned_by(Path::new(tools.gpg), tools.owner)?;
+        let key = dir.join(SIGNING_KEY_ID);
+        open_regular(&key)
+            .map_err(|e| format!("cannot open the credential {SIGNING_KEY_ID}: {e}"))?;
         let gnupg = home.join(".gnupg");
         private_folder(&gnupg, "~/.gnupg")?;
         // The key on stdin from its file, never as an argument.
         let env = ChildEnv {
-            stdin: Some(dir.join(SIGNING_KEY_ID)),
+            stdin: Some(key),
             ..ChildEnv::system().with("GNUPGHOME", gnupg.as_os_str())
         };
         let argv = words(&[tools.gpg, "--batch", "--import"]);
