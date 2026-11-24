@@ -484,8 +484,7 @@ paths and records the new baseline. A session cannot run it (the guard refuses `
 the build user cannot open the session socket). Taking a fresh baseline at every run start, as first
 written (question 19), would have accepted a change a session made in the run before; this closes
 that. The root step only reads an `accept config` request; the driver removes it once the root step
-reports `accepted`, and logs and notifies the paths, so one request accepts one change. A request
-the session did not use is withdrawn after it all the same.
+reports `accepted`, and logs and notifies the paths, so one request accepts one change. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified.
 
 ### 7. factoryctl itself is out of reach
 

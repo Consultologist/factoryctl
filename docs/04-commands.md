@@ -326,6 +326,7 @@ follow` stay the way to read it as text.
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
   | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request) |
+  | `config_accept_withdrawn` | none (an accept request was there after a session, but the root step did not use it; the driver removed it, and `accept config` must be given again) |
 
   A new `reason` word or a new field is added without a new `format`
   ([08](08-distribution.md#what-counts-as-breaking)); a program meeting a word it does not know
@@ -385,8 +386,10 @@ step prints the changed paths, records them as the new baseline, and starts the 
 and a notification record it. The root step (3b) only reads the request; when its first line says
 `accepted <paths>`, the driver removes the request and writes `config_accepted`, notified. After
 every session the driver removes any request: used ones are logged as `config_accepted`, unused ones
-are withdrawn and must be given again. So one request accepts at most one change: run `accept
-config` again.
+are withdrawn (`config_accept_withdrawn`, notified) and must be given again. So one request accepts
+at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows
+one and a driver holds the run lock; `accept config` then prints what to do and exits 1, writing
+nothing (a `driver.json` that cannot be read under the lock is refused too).
 
 Accepting is a safety decision, so it is its own command, never an option of `run`. `accept` is a
 verb that can take more objects later; **noted for later:** `factoryctl accept claude-version
