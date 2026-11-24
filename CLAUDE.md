@@ -9,8 +9,8 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-24): plans 1, 2 and 3a built and merged; plan 3b built on branch
-`plan-3b-session-service`, reviewed, awaiting its pull request; plan 3c (the persistence gap) next.** The
+**Status (2026-11-24): plans 1, 2, 3a and 3b built and merged; plan 3c (the persistence gap) next,
+starting with a design round and a container test of design B, then its plan.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -21,12 +21,12 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 1 | the foundation: the config, the protected paths, the guard | built, merged (#5, follow-up #6) |
 | 2 | the GitHub client, the gate, the "built" check, the repository checks, the tamper check | built, merged (#7) |
 | 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | built (subagent-driven), reviewed, merged (#20) (plan: `docs/superpowers/plans/2026-11-23-3a-driver-and-commands.md`) |
-| 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | built (subagent-driven), reviewed; PR not yet opened (plan: `docs/superpowers/plans/2026-11-23-3b-session-service.md`; tested in an Ubuntu 26.04 container on 2026-11-24, `tests/container/`) |
+| 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#21) (plan: `docs/superpowers/plans/2026-11-23-3b-session-service.md`; tested in an Ubuntu 26.04 container on 2026-11-24, `tests/container/`) |
 | 3c | the session's home: closing the persistence gap (design B: a per-session home from a root-owned template; claude root-owned; PATH system-only) | not written (decided 2026-11-24, docs/10 question 28) |
 | 4 | `init`, `doctor`, `setup` | not written |
 | 5 | the `.deb` and the apt repository | not written |
 
-What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 4 from
+What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 3c (then plan 4) from
 `TODO/2026-11-24-plan-3b-carried.md`, with `TODO/2026-11-23-plan-3a-carried.md` and
 `TODO/2026-11-23-plan-2-carried.md` for the rest. The design's checks still to run are in
 `docs/10-open-questions.md`; the ones left need the server, the adapter, or GitHub Enterprise.
