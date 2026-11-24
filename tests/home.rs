@@ -438,7 +438,8 @@ fn check_tool_table() {
     use std::os::unix::fs::symlink;
     fn file(d: &Path, n: &str, m: u32) -> PathBuf {
         let p = d.join(n);
-        fs::write(&p, "#!/bin/sh\n").unwrap();
+        // What a compiled tool starts with: never `#!`.
+        fs::write(&p, b"\x7fELF\x02\x01\x01\0").unwrap();
         chmod(&p, m);
         p
     }
@@ -601,6 +602,43 @@ fn check_tool_table() {
             false,
         ),
         ("a relative path", |_| PathBuf::from("bin/t"), false),
+        (
+            "a script (its interpreter is not checked)",
+            |s| {
+                let p = file(&s.join("bin"), "t", 0o755);
+                fs::write(&p, "#!/bin/sh\necho hi\n").unwrap();
+                p
+            },
+            false,
+        ),
+        (
+            "a link to a script",
+            |s| {
+                let p = file(&s.join("bin"), "real", 0o755);
+                fs::write(&p, "#!/usr/bin/env python3\n").unwrap();
+                symlink("real", s.join("bin/t")).unwrap();
+                s.join("bin/t")
+            },
+            false,
+        ),
+        (
+            "a file starting with #, not #!",
+            |s| {
+                let p = file(&s.join("bin"), "t", 0o755);
+                fs::write(&p, "# x\n").unwrap();
+                p
+            },
+            true,
+        ),
+        (
+            "an empty file",
+            |s| {
+                let p = file(&s.join("bin"), "t", 0o755);
+                fs::write(&p, "").unwrap();
+                p
+            },
+            true,
+        ),
     ];
     let mut bad = Vec::new();
     for (name, setup, ok) in rows {
@@ -612,6 +650,15 @@ fn check_tool_table() {
         let got = check_tool_owned_by(&path, my_uid(), &stop);
         if got.is_ok() != ok {
             bad.push(format!("{name}: {got:?}"));
+        }
+        if name.contains("script")
+            && !got
+                .as_ref()
+                .is_err_and(|e| e.contains("a script") && e.contains(&*path.to_string_lossy()))
+        {
+            bad.push(format!(
+                "{name}: not refused as a script naming it: {got:?}"
+            ));
         }
         if ok {
             // Owned by someone else: refused. Root is someone else, here.

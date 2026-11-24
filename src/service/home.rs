@@ -472,7 +472,8 @@ pub fn check_tool(path: &Path) -> Result<(), String> {
 /// link. No folder on the way may be a link; the tool itself may be a link (owned by `owner`),
 /// followed up to [`MAX_TOOL_LINKS`] times. A link's text may hold `..` only before its first
 /// name, so the folders checked are the ones the kernel walks. Everything checked must be under
-/// `stop`. The same rule as the root step's for the read-only bind sources.
+/// `stop`. The same rule as the root step's for the read-only bind sources. The file it leads to
+/// must not be a script (`#!` first): its interpreter would run unchecked.
 pub fn check_tool_owned_by(path: &Path, owner: u32, stop: &Path) -> Result<(), String> {
     let whose = |uid: u32| {
         if uid == 0 {
@@ -560,6 +561,27 @@ pub fn check_tool_owned_by(path: &Path, owner: u32, stop: &Path) -> Result<(), S
                  writable only by {}",
                 m.mode() & 0o7777,
                 whose(owner)
+            ));
+        }
+        // A script's interpreter, named on its first line, would run unchecked: a tool must be a
+        // compiled program.
+        let mut start = [0u8; 2];
+        let read = open_regular(&at)
+            .and_then(|mut f| {
+                let mut n = 0;
+                while n < start.len() {
+                    match f.read(&mut start[n..])? {
+                        0 => break,
+                        k => n += k,
+                    }
+                }
+                Ok(n)
+            })
+            .map_err(|e| format!("the tool {tool}{here} cannot be read: {e}"))?;
+        if start[..read] == *b"#!" {
+            return Err(format!(
+                "the tool {tool}{here} is a script (it starts with #!): its interpreter would not \
+                 be checked, so a tool must be a compiled program"
             ));
         }
         return Ok(());

@@ -180,7 +180,8 @@ pub fn prepare(tmp: &Path) {
     fs::create_dir(&tools).unwrap();
     chmod(&tools, 0o755);
     for n in TOOL_NAMES {
-        fs::write(tools.join(n), "#!/bin/sh\n").unwrap();
+        // Never run (the runner is a fake); a compiled tool's start, never `#!`.
+        fs::write(tools.join(n), b"\x7fELF\x02\x01\x01\0").unwrap();
         chmod(&tools.join(n), 0o755);
     }
 }

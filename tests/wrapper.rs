@@ -1629,7 +1629,7 @@ fn writable_tool_refused() {
             |t| {
                 let tools = t.join("tools");
                 fs::remove_file(tools.join("gh")).unwrap();
-                fs::write(tools.join("real-gh"), "#!/bin/sh\n").unwrap();
+                fs::write(tools.join("real-gh"), b"\x7fELF\x02\x01\x01\0").unwrap();
                 chmod(&tools.join("real-gh"), 0o775);
                 std::os::unix::fs::symlink("real-gh", tools.join("gh")).unwrap();
             },
