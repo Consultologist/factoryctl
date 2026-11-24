@@ -322,7 +322,7 @@ pub struct RootEnv<'a> {
     /// The templates' parent ([`TEMPLATES_ROOT`]): the build's template is `<it>/<build>`, as
     /// [`BuildConfig::template_dir`](crate::config::BuildConfig::template_dir) names it.
     pub templates_root: &'a Path,
-    /// Who must own the baseline folders and file (root, 0).
+    /// Who must own the baseline folders and file, and every entry of the template (root, 0).
     pub baseline_owner: u32,
     /// Where the search for instruction files above the checkout stops (`/`).
     pub above_stop: &'a Path,
@@ -384,6 +384,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         checkouts.extend(w);
         fingerprint::collect(&Sources {
             template: template_dir_in(env.templates_root, &cfg.name),
+            template_owner: env.baseline_owner,
             checkouts,
             repositories: Vec::new(),
         })

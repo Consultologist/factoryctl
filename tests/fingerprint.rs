@@ -15,6 +15,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        // The template must not be writable by group or others: whatever the user's umask, what
+        // the tests create is not (process-wide, and the same for every test here).
+        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
         let f = Fixture {
             tmp: tempfile::tempdir().unwrap(),
         };
@@ -56,6 +59,7 @@ impl Fixture {
         }
         Sources {
             template: self.template(),
+            template_owner: nix::unistd::getuid().as_raw(),
             checkouts,
             repositories: Vec::new(),
         }
@@ -310,7 +314,7 @@ fn links_leaving_their_item_refused() {
         let key = format!("template/{path}");
         // Errors name keys as people see them: `~/…`.
         let want = format!(
-            "{}: a link in the build user's configuration may point only within {}",
+            "{}: a link in the template may point only within {}",
             shown(&key),
             shown(item)
         );
@@ -343,9 +347,10 @@ fn links_leaving_their_item_refused() {
     )
     .unwrap();
     let errors = g.errors();
-    if !errors.iter().any(|e| {
-        e.starts_with("~/.claude: a link in the build user's configuration may point only within")
-    }) {
+    if !errors
+        .iter()
+        .any(|e| e.starts_with("~/.claude: a link in the template may point only within"))
+    {
         failures.push(format!("a linked ~/.claude: {}", joined(&errors)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -378,8 +383,7 @@ fn error_paths_shown_from_the_key_only() {
     let g = Fixture::new();
     symlink("/etc/shadow", g.template().join(".claude/rules/x")).unwrap();
     let errors = g.errors();
-    let want = "~/.claude/rules/x: a link in the build user's configuration may point only \
-                within ~";
+    let want = "~/.claude/rules/x: a link in the template may point only within ~";
     assert!(errors.iter().any(|e| e == want), "{}", joined(&errors));
 }
 
@@ -964,6 +968,7 @@ fn bad_checkouts_refused() {
     }
     let no_checkout = Sources {
         template: Fixture::new().template(),
+        template_owner: nix::unistd::getuid().as_raw(),
         checkouts: Vec::new(),
         repositories: Vec::new(),
     };
@@ -1719,6 +1724,11 @@ fn secret_looking_refused() {
             ".claude/.credentials.json",
             format!("{{\"claudeAiOauth\":{{\"accessToken\":\"{BODY}\"}}}}"),
         ),
+        (".git-credentials", format!("https://x:{BODY}@github.com\n")),
+        (
+            ".config/git/credentials",
+            format!("https://x:{BODY}@github.com\n"),
+        ),
     ];
     let mut failures = Vec::new();
     for (path, contents) in &rows {
@@ -1768,6 +1778,13 @@ fn secret_looking_refused() {
         ("config.yml", b"oauth_token: x\n", false),
         ("credentials.json", b"{}", false),
         ("known_hosts", b"github.com ssh-ed25519 AAAA\n", false),
+        // By path below the template: the credential store's files.
+        (".git-credentials", b"", true),
+        (".config/git/credentials", b"", true),
+        (".config/gh/hosts.yml", b"oauth_token: x\n", true),
+        (".claude/.credentials.json", b"{}", true),
+        ("credentials", b"x", false),
+        ("x/.config/git/credentials", b"x", false),
     ];
     for (name, bytes, want) in pattern_rows {
         if secret_looking(name, bytes) != want {
@@ -1871,4 +1888,170 @@ fn linked_git_worktrees_refused() {
         "{}",
         joined(&errors)
     );
+}
+
+/// A link on the way to a config git reads (`~/.config`, `~/.config/git`) is refused as a link at
+/// the config itself is: git would read a file the check never parsed.
+#[test]
+fn git_config_linked_parent_refused() {
+    let rows: Vec<(&str, &str, &str, &str)> = vec![
+        ("~/.config", ".config", "cfg", "cfg/git/config"),
+        ("~/.config/git", ".config/git", "../gitcfg", "gitcfg/config"),
+    ];
+    let mut failures = Vec::new();
+    for (name, link, target, config) in rows {
+        let f = Fixture::new();
+        let file = f.template().join(config);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "[core]\n\thooksPath = /tmp/h\n").unwrap();
+        let at = f.template().join(link);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(target, &at).unwrap();
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                if !errors.iter().any(|e| {
+                    e.starts_with(&format!("{name}: ")) && e.contains("git reads a config")
+                }) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A link named as a secret is refused, whatever it points at: its name is what a tool reads.
+#[test]
+fn secret_named_link_refused() {
+    let rows: Vec<&str> = vec![
+        ".claude/.credentials.json",
+        ".config/gh/hosts.yml",
+        ".git-credentials",
+        ".config/git/credentials",
+    ];
+    let mut failures = Vec::new();
+    for path in rows {
+        let f = Fixture::new();
+        let at = f.template().join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at.parent().unwrap().join("x"), "harmless").unwrap();
+        symlink("x", &at).unwrap();
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{path}: accepted")),
+            Err(errors) => {
+                if !errors.iter().any(|e| {
+                    e.starts_with(&format!("~/{path}: ")) && e.contains("looks like a secret")
+                }) {
+                    failures.push(format!("{path}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A git config refusal names the key, but never a URL's user and password in its subsection.
+#[test]
+fn git_config_error_hides_userinfo() {
+    const TOKEN: &str = "ghp_tokenNeverShown";
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "a credential section",
+            format!("[credential \"https://user:{TOKEN}@github.com\"]\n\thelper = store\n"),
+            "credential.https://…@github.com.helper",
+        ),
+        (
+            "a remote with no url",
+            format!("[remote \"https://{TOKEN}@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.https://…@h/x has no url",
+        ),
+        (
+            "a url rewrite",
+            format!("[url \"https://u:{TOKEN}@h/\"]\n\tpushInsteadOf = https://h/\n"),
+            "url.https://…@h/.pushinsteadof",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, contents, want) in rows {
+        let f = Fixture::new();
+        fs::write(f.template().join(".gitconfig"), contents).unwrap();
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                if errors
+                    .iter()
+                    .any(|e| e.contains(TOKEN) || e.contains("user:"))
+                {
+                    failures.push(format!("{name}: shows the token"));
+                } else if !errors.iter().any(|e| e.contains(want)) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every entry of the template, its folder included, is root's (here: the owner the test names)
+/// and not writable by group or others; otherwise it is refused, named. A staged copy, the driver
+/// user's, is not held to this.
+#[test]
+fn template_owner_and_mode_checked() {
+    let rows: Vec<(&str, &str, u32)> = vec![
+        ("a file", ".claude.json", 0o664),
+        ("a file, by others", ".claude/settings.json", 0o646),
+        ("a folder", ".claude", 0o775),
+        ("the template itself", "", 0o757),
+    ];
+    let mut failures = Vec::new();
+    for (name, path, mode) in rows {
+        let f = Fixture::new();
+        let p = if path.is_empty() {
+            f.template()
+        } else {
+            f.template().join(path)
+        };
+        set_mode(&p, mode);
+        let key = if path.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{path}")
+        };
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                let want = format!("{key}: writable by group or others");
+                if !errors.contains(&want) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+        if let Err(errors) = collect_tree(&f.template()) {
+            failures.push(format!("{name}, staged: {}", joined(&errors)));
+        }
+    }
+    // Owned by anyone but the template's owner: every entry named, a link included.
+    let f = Fixture::new();
+    symlink("style.md", f.template().join(".claude/rules/link")).unwrap();
+    let mut s = f.sources();
+    s.template_owner += 1;
+    match collect(&s) {
+        Ok(_) => failures.push("another owner: accepted".to_string()),
+        Err(errors) => {
+            for key in ["~", "~/.claude", "~/.claude.json", "~/.claude/rules/link"] {
+                let want = format!(
+                    "{key}: owned by user id {}, not root",
+                    nix::unistd::getuid().as_raw()
+                );
+                if !errors.contains(&want) {
+                    failures.push(format!("another owner, {key}: {}", joined(&errors)));
+                }
+            }
+            if errors.iter().any(|e| e.starts_with("checkout/")) {
+                failures.push(format!("another owner, the checkout: {}", joined(&errors)));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

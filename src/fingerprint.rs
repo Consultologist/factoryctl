@@ -38,6 +38,9 @@ pub struct Sources {
     /// The build's template (`/etc/factoryctl/templates/<build>`), walked whole: the session's
     /// home is filled from it.
     pub template: PathBuf,
+    /// Who must own every entry of the template, its folder included: root (0), or the test's
+    /// user in tests. No entry of it may be writable by group or others.
+    pub template_owner: u32,
     /// The checkout first, then every worktree folder found under the worktrees folder (each
     /// holding a `.git`).
     pub checkouts: Vec<PathBuf>,
@@ -128,7 +131,10 @@ impl TryFrom<RawEntry> for Entry {
 
 /// The fingerprint of everything in `s`, or every problem met, each naming the key and why.
 pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
-    let mut w = Walker::default();
+    let mut w = Walker {
+        template_owner: Some(s.template_owner),
+        ..Walker::default()
+    };
     w.tree(&s.template);
     w.checkouts(&s.checkouts);
     for repo in &s.repositories {
@@ -198,6 +204,9 @@ const SECRET_PATTERNS: &[SecretPattern] = &[
     SecretPattern::NamedContaining("hosts.yml", "oauth_token:"),
     // Claude Code's stored login.
     SecretPattern::Named(".credentials.json"),
+    // git's credential store, in its two places (`~/.git-credentials`, `~/.config/git/credentials`).
+    SecretPattern::Named(".git-credentials"),
+    SecretPattern::At(".config/git/credentials"),
 ];
 
 /// One of [`SECRET_PATTERNS`].
@@ -210,11 +219,14 @@ enum SecretPattern {
     NamedContaining(&'static str, &'static str),
     /// A file of this name, whatever it holds.
     Named(&'static str),
+    /// The file at this path below the template, whatever it holds.
+    At(&'static str),
 }
 
-/// Whether the file named `name` (its last component) holding `bytes` looks like a secret, by
-/// [`SECRET_PATTERNS`].
-pub fn secret_looking(name: &str, bytes: &[u8]) -> bool {
+/// Whether the file at `path` (below the template, as `.config/gh/hosts.yml`; a bare file name
+/// serves the patterns by name) holding `bytes` looks like a secret, by [`SECRET_PATTERNS`].
+pub fn secret_looking(path: &str, bytes: &[u8]) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
     SECRET_PATTERNS.iter().any(|p| match p {
         SecretPattern::OnOneLine(first, then) => bytes.split(|b| *b == b'\n').any(|line| {
             find(line, first.as_bytes())
@@ -225,7 +237,25 @@ pub fn secret_looking(name: &str, bytes: &[u8]) -> bool {
             name == *file && find(bytes, text.as_bytes()).is_some()
         }
         SecretPattern::Named(file) => name == *file,
+        SecretPattern::At(at) => path == *at,
     })
+}
+
+/// Whether the entry at `path` (below the template) is named as a secret by
+/// [`SECRET_PATTERNS`], whatever it holds: a link of that name is refused, since a tool reads it
+/// by its name.
+fn secret_named(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    SECRET_PATTERNS.iter().any(|p| match p {
+        SecretPattern::NamedContaining(file, _) | SecretPattern::Named(file) => name == *file,
+        SecretPattern::At(at) => path == *at,
+        SecretPattern::OnOneLine(..) | SecretPattern::Contains(_) => false,
+    })
+}
+
+/// The path of a key below the template (`template/a/b` is `a/b`), or `None` for any other key.
+fn below_template(key: &str) -> Option<&str> {
+    key.strip_prefix("template/")
 }
 
 /// Where `needle` first starts in `hay`.
@@ -309,6 +339,9 @@ struct Walker {
     /// joined with `.git`): the only common dir a worktree may name, and the start of the only
     /// `gitdir:` line a worktree's `.git` file may hold.
     main_git: Option<PathBuf>,
+    /// Who must own every entry of the template, none writable by group or others; `None` for a
+    /// staged copy, which is the driver user's.
+    template_owner: Option<u32>,
 }
 
 impl Walker {
@@ -329,6 +362,23 @@ impl Walker {
             return;
         }
         self.entries.insert(key, entry);
+    }
+
+    /// An entry of the template, when the template's owner is checked: owned by that owner, and
+    /// not writable by group or others. Anything outside the template is left alone.
+    fn check_owned(&mut self, key: &str, uid: u32, mode: u32) {
+        let Some(owner) = self.template_owner else {
+            return;
+        };
+        if key != TEMPLATE && below_template(key).is_none() {
+            return;
+        }
+        if uid != owner {
+            self.fail(format!("{}: owned by user id {uid}, not root", shown(key)));
+        }
+        if mode & 0o022 != 0 {
+            self.fail(format!("{}: writable by group or others", shown(key)));
+        }
     }
 
     fn finish(self) -> Result<Fingerprint, Vec<String>> {
@@ -355,6 +405,7 @@ impl Walker {
             }
         };
         let meta = Meta::of(&st);
+        self.check_owned(TEMPLATE, meta.uid, meta.mode);
         self.record(
             TEMPLATE.to_string(),
             Entry::Dir {
@@ -674,16 +725,16 @@ impl Walker {
             Ok(Kind::Other(what)) => self.fail(format!("{}: {what}, never read", shown(&key))),
             Ok(Kind::File) => match hash_regular(&dir.fd, name, Treat::of(&key)) {
                 Ok((entry, bytes)) => {
-                    let in_template = key.starts_with("template/");
-                    let name = key.rsplit('/').next().unwrap_or_default();
-                    if in_template && secret_looking(name, &bytes) {
-                        self.fail(format!(
-                            "{}: looks like a secret (a private key, gh's token or Claude Code's \
-                             login), which the template must never hold",
+                    if let Entry::File { mode, uid, .. } = &entry {
+                        self.check_owned(&key, *uid, *mode);
+                    }
+                    match below_template(&key) {
+                        Some(path) if secret_looking(path, &bytes) => self.fail(format!(
+                            "{}: looks like a secret (a private key, a stored git, gh or Claude \
+                             Code login), which the template must never hold",
                             shown(&key)
-                        ));
-                    } else {
-                        self.record(key, entry);
+                        )),
+                        _ => self.record(key, entry),
                     }
                 }
                 Err(e) => self.fail(format!("{}: {e}", shown(&key))),
@@ -692,6 +743,7 @@ impl Walker {
                 if depth >= MAX_DEPTH {
                     return self.fail(format!("{}: deeper than {MAX_DEPTH} levels", shown(&key)));
                 }
+                self.check_owned(&key, meta.uid, meta.mode);
                 let sub = match dir.open(name) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
@@ -728,13 +780,37 @@ impl Walker {
     /// stays strictly inside `item` ([`lexically_within`]). Nothing outside the item is read and
     /// the target is never resolved: a refusal names only the link.
     fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String, item: &str) {
+        let below = below_template(&key);
+        let place = if below.is_some() {
+            "the template"
+        } else {
+            "a git dir"
+        };
         let refused = |key: &str| {
             format!(
-                "{}: a link in the build user's configuration may point only within {}",
+                "{}: a link in {place} may point only within {}",
                 shown(key),
                 shown(item)
             )
         };
+        if below.is_some() {
+            match fstatat(
+                dir.fd.as_fd(),
+                Path::new(name.as_ref()),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            ) {
+                // A link's own mode means nothing: only its owner is checked.
+                Ok(st) => self.check_owned(&key, st.st_uid, 0),
+                Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
+            }
+        }
+        if below.is_some_and(secret_named) {
+            return self.fail(format!(
+                "{}: looks like a secret by its name (a stored git, gh or Claude Code login), \
+                 which the template must never hold, even as a link",
+                shown(&key)
+            ));
+        }
         let target = match readlinkat(dir.fd.as_fd(), Path::new(name.as_ref())) {
             Ok(target) => target,
             Err(e) => return self.fail(format!("{}: cannot read the link: {e}", shown(&key))),
@@ -745,6 +821,13 @@ impl Walker {
         if is_git_config(&key) {
             return self.fail(format!(
                 "{}: a link where git reads a config, which the check would not have parsed",
+                shown(&key)
+            ));
+        }
+        if GIT_CONFIG_PARENTS.contains(&key.as_str()) {
+            return self.fail(format!(
+                "{}: a link on the way to where git reads a config, which the check would not \
+                 have parsed",
                 shown(&key)
             ));
         }
@@ -856,7 +939,7 @@ fn kind_of(st: &FileStat) -> Kind {
     }
 }
 
-/// Opens a source folder (the home, a checkout or a worktree folder), refusing a link.
+/// Opens a source folder (the template, a checkout or a worktree folder), refusing a link.
 fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
     let fd = open(
         path,
@@ -940,6 +1023,11 @@ impl Treat {
         }
     }
 }
+
+/// The folders of the template on the way to a config git reads (`~/.config/git/config`): a link
+/// at any of them is refused, as a link at the config itself is, since git would follow it to a
+/// file the check never parsed.
+const GIT_CONFIG_PARENTS: &[&str] = &["template/.config", "template/.config/git"];
 
 /// Whether the file at `key` is a git config git reads: the template's `.gitconfig` and
 /// `.config/git/config` (the session's `~/.gitconfig` and `~/.config/git/config`), and a git
@@ -1193,7 +1281,7 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
                         Some(_) => return Err(bad()),
                     }
                     let shown = match sub {
-                        Some(sub) => format!("{sec}.{sub}.{key}"),
+                        Some(sub) => format!("{sec}.{}.{key}", without_userinfo(sub)),
                         None => format!("{sec}.{key}"),
                     };
                     pending = Some(PendingKey {
@@ -1238,13 +1326,28 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
     }
     for name in named_remotes.difference(&remotes) {
         found.push(format!(
-            "remote.{name} has no url in this file, so git would use its name as a path"
+            "remote.{} has no url in this file, so git would use its name as a path",
+            without_userinfo(name)
         ));
     }
     if found.is_empty() {
         Ok(())
     } else {
         Err(found.join("; "))
+    }
+}
+
+/// A subsection as an error may show it: a `scheme://` URL's user and password (before the last
+/// `@` of its host part) become `…`, so a refusal never prints a token. (`user@host:path` names
+/// a user, never a password: shown as it is.)
+fn without_userinfo(sub: &str) -> String {
+    let Some(start) = sub.find("://").map(|at| at + 3) else {
+        return sub.to_string();
+    };
+    let host_end = sub[start..].find('/').map_or(sub.len(), |end| start + end);
+    match sub[start..host_end].rfind('@') {
+        Some(at) => format!("{}…{}", &sub[..start], &sub[start + at..]),
+        None => sub.to_string(),
     }
 }
 

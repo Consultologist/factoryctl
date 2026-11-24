@@ -489,6 +489,9 @@ struct World {
 
 impl World {
     fn new() -> World {
+        // The template must not be writable by group or others: whatever the user's umask, what
+        // the tests create is not (process-wide, and the same for every test here).
+        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
         let w = World {
             tmp: tempfile::tempdir().unwrap(),
         };
@@ -664,6 +667,17 @@ fn template_change_and_missing_template_refused() {
     assert_refused(&w.run(), "~/.bashrc (added)");
     fs::remove_dir_all(w.template()).unwrap();
     assert_refused(&w.run(), "the template: cannot open");
+}
+
+#[test]
+fn template_writable_by_others_refused() {
+    let w = World::new().accepted();
+    fs::set_permissions(
+        w.template().join(".gitconfig"),
+        fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    assert_refused(&w.run(), "~/.gitconfig: writable by group or others");
 }
 
 #[test]
