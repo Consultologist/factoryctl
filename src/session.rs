@@ -2,11 +2,13 @@
 //!
 //! The driver user connects to the build's root-owned socket; systemd starts `factoryctl
 //! session` as the build user for the connection. The request is one line; the reply is lines.
-//! A line starting `factoryctl: ` is a control line, every other line is output. The session
-//! runs as the build user and can print anything, so a control line counts only where the
-//! session cannot have written it: `exit` and `refused` as the last line before the connection
-//! closes, `accepted` and `refused` as the first line (the root step runs before the session).
-//! Every other line, control-shaped or not, is output and goes to the log as it is.
+//! A line starting `factoryctl: ` is a control line, every other line is output. The first line
+//! is the root step's (`ready`, `accepted <paths>` or `refused <reason>`), sent before the
+//! session starts, so the session cannot write it. The last line (`exit <n>`, or `refused`) is
+//! **advisory**: the session runs as the same user as the `factoryctl session` wrapper and could
+//! write it. It decides only whether the driver waits `wait_minutes` and the event's reason
+//! word; nothing that affects safety reads it (merging is the gate's, from GitHub). Every other
+//! line, control-shaped or not, is output and goes to the log as it is.
 
 use crate::events::SessionEndReason;
 use std::fs::{File, OpenOptions};
@@ -24,7 +26,17 @@ pub const SOCKET_DIR: &str = "/run/factoryctl";
 /// for hours.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long `doctor` may stay silent before the driver gives up on it.
+pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
+
 const CONTROL: &[u8] = b"factoryctl: ";
+
+/// The most bytes kept of one doctor check line.
+const DOCTOR_LINE_BYTES: usize = 64 * 1024;
+
+/// The most bytes held for a line that may be a control line (its `\n` included). A longer
+/// line is output, streamed to the log in pieces as it arrives, never held whole.
+const MAX_CONTROL_LINE: usize = 4096;
 
 /// How a session's reply ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +45,8 @@ pub enum SessionReply {
     Exited(i32),
     /// The root step refused (the first line), or the service did (the last line).
     Refused(String),
-    /// The connection closed without an exit or refused line: a failed session.
+    /// The first line was not the root step's, or the connection closed (or failed) without
+    /// a final exit or refused line: a failed session.
     Closed,
 }
 
@@ -110,41 +123,52 @@ fn check_word(what: &str, word: &str) -> Result<(), String> {
     Ok(())
 }
 
-impl SessionStarter for SocketStarter {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String> {
-        check_word("build", build)?;
-        check_word("area", area)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
-            .map_err(|e| format!("cannot open the session log {}: {e}", log.display()))?;
-        let stream = self.connect(&format!("session {build} {area}\n"))?;
-        let mut sink = |bytes: &[u8]| -> io::Result<()> { file.write_all(bytes) };
-        read_reply(BufReader::new(stream), &mut sink).map_err(|e| match e {
-            ReplyError::Read(e) => {
-                format!("reading the session socket {}: {e}", self.path.display())
-            }
-            ReplyError::Sink(e) => format!("writing the session log {}: {e}", log.display()),
-        })
-    }
-
-    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+impl SocketStarter {
+    /// `doctor` with the given read timeout (`DOCTOR_TIMEOUT` from the trait).
+    pub fn doctor_within(
+        &self,
+        build: &str,
+        timeout: Duration,
+    ) -> Result<(Vec<String>, i32), String> {
         check_word("build", build)?;
         let stream = self.connect(&format!("doctor {build}\n"))?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("cannot set a read timeout on {}: {e}", self.path.display()))?;
         let mut lines = Vec::new();
+        let mut partial = Vec::new();
         let mut sink = |bytes: &[u8]| -> io::Result<()> {
-            let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-            lines.push(String::from_utf8_lossy(line).into_owned());
+            // A check line is kept to its first DOCTOR_LINE_BYTES bytes: memory stays bounded.
+            let room = DOCTOR_LINE_BYTES.saturating_sub(partial.len());
+            let ends = bytes.ends_with(b"\n");
+            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            partial.extend_from_slice(&body[..body.len().min(room)]);
+            if ends {
+                let line = std::mem::take(&mut partial);
+                lines.push(String::from_utf8_lossy(&line).into_owned());
+            }
             Ok(())
         };
-        let run = read_reply(BufReader::new(stream), &mut sink).map_err(|e| match e {
-            ReplyError::Read(e) | ReplyError::Sink(e) => {
-                format!("reading the session socket {}: {e}", self.path.display())
+        let outcome = read_reply(BufReader::new(stream), &mut sink)
+            .map_err(|e| format!("reading the doctor reply from {}: {e}", self.path.display()))?;
+        if let Some(e) = outcome.read_error {
+            return Err(match e.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => format!(
+                    "the build user's doctor gave no answer for {} seconds ({})",
+                    timeout.as_secs_f64(),
+                    self.path.display()
+                ),
+                _ => format!("reading the doctor reply from {}: {e}", self.path.display()),
+            });
+        }
+        match outcome.run.reply {
+            // An exit counts only after a valid first line, which reached the sink first.
+            SessionReply::Exited(code) => {
+                if !lines.is_empty() {
+                    lines.remove(0);
+                }
+                Ok((lines, code))
             }
-        })?;
-        match run.reply {
-            SessionReply::Exited(code) => Ok((lines, code)),
             SessionReply::Refused(reason) => {
                 Err(format!("the doctor request was refused: {reason}"))
             }
@@ -156,9 +180,33 @@ impl SessionStarter for SocketStarter {
     }
 }
 
-enum ReplyError {
-    Read(io::Error),
-    Sink(io::Error),
+impl SessionStarter for SocketStarter {
+    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String> {
+        check_word("build", build)?;
+        check_word("area", area)?;
+        let stream = self.connect(&format!("session {build} {area}\n"))?;
+        // Opened only once connected: an unreachable socket leaves no empty log.
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .map_err(|e| format!("cannot open the session log {}: {e}", log.display()))?;
+        let mut sink = |bytes: &[u8]| -> io::Result<()> { file.write_all(bytes) };
+        let outcome = read_reply(BufReader::new(stream), &mut sink)
+            .map_err(|e| format!("writing the session log {}: {e}", log.display()))?;
+        Ok(outcome.run)
+    }
+
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.doctor_within(build, DOCTOR_TIMEOUT)
+    }
+}
+
+/// What reading a reply gave: the run, and the read error that ended it early, if one did
+/// (the run is then `Closed`, and a line noting the error has gone to the sink).
+struct ReplyOutcome {
+    run: SessionRun,
+    read_error: Option<io::Error>,
 }
 
 /// The text after `factoryctl: <word> ` in a complete line, if the line is valid UTF-8.
@@ -168,72 +216,152 @@ fn control<'a>(line: &'a [u8], word: &str) -> Option<&'a str> {
     text.strip_prefix(word)?.strip_prefix(' ')
 }
 
-/// Reads a reply to the end, passing every output line to `sink` as it arrives (complete
-/// lines with their `\n`, a partial last line as it is). A control-shaped line is held back
-/// until the next line arrives, so that the final control line never reaches `sink`.
+/// The exit code of a complete `factoryctl: exit <n>` line, `n` in canonical form only.
+fn exit_code(line: &[u8]) -> Option<i32> {
+    let text = control(line, "exit")?;
+    let n: i32 = text.parse().ok()?;
+    (n.to_string() == text).then_some(n)
+}
+
+/// The root step's first line, read.
+enum First {
+    Ready,
+    Accepted(String),
+    Refused(String),
+    /// Anything else: not the root step's, so the reply is `Closed`.
+    Invalid,
+}
+
+fn first_line(line: &[u8]) -> First {
+    if line == b"factoryctl: ready\n" {
+        First::Ready
+    } else if let Some(paths) = control(line, "accepted").filter(|p| !p.is_empty()) {
+        First::Accepted(paths.to_string())
+    } else if let Some(reason) = control(line, "refused") {
+        First::Refused(reason.to_string())
+    } else {
+        First::Invalid
+    }
+}
+
+/// Could `bytes`, the start of a line, still be a control line we must hold?
+fn may_be_control(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_CONTROL_LINE && (bytes.starts_with(CONTROL) || CONTROL.starts_with(bytes))
+}
+
+/// Reads a reply to the end, passing every output byte to `sink` as it arrives. A line that
+/// may be a control line (it starts `factoryctl: ` and is at most `MAX_CONTROL_LINE` bytes) is
+/// held until the next line starts, so that the final control line never reaches `sink`;
+/// every other line is streamed in pieces, so memory stays bounded whatever the session prints.
+/// A read error ends the reply as `Closed`, with a line noting it sent to `sink`; only a
+/// `sink` error is an `Err`.
 fn read_reply<R: BufRead>(
     mut reader: R,
     sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-) -> Result<SessionRun, ReplyError> {
-    let mut accepted = None;
-    let mut first_refused = None;
+) -> io::Result<ReplyOutcome> {
+    // The current line, while it may still be a control line (at most MAX_CONTROL_LINE bytes).
+    let mut current: Vec<u8> = Vec::new();
+    // The current line is output, already being streamed.
+    let mut streaming = false;
+    // The last complete control-shaped line, not yet sent: it may be the final one.
     let mut held: Option<Vec<u8>> = None;
-    let mut first = true;
+    // How the first line read, once it is decided.
+    let mut first: Option<First> = None;
+    let mut read_error = None;
     loop {
-        let mut line = Vec::new();
-        let read = reader.read_until(b'\n', &mut line);
-        let n = match read {
-            Ok(n) => n,
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                if let Some(h) = held.take() {
-                    sink(&h).map_err(ReplyError::Sink)?;
-                }
-                return Err(ReplyError::Read(e));
+                read_error = Some(e);
+                break;
             }
         };
-        if n == 0 {
+        if buf.is_empty() {
             break;
         }
+        let (piece, line_done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (&buf[..=i], true),
+            None => (buf, false),
+        };
+        let used = piece.len();
+        // The next line has begun: the held line was not the last.
         if let Some(h) = held.take() {
-            sink(&h).map_err(ReplyError::Sink)?;
+            sink(&h)?;
         }
-        if !line.ends_with(b"\n") {
-            // A partial last line: output, and the reply has no final control line.
-            sink(&line).map_err(ReplyError::Sink)?;
-            return Ok(SessionRun {
-                reply: first_refused.map_or(SessionReply::Closed, SessionReply::Refused),
-                accepted,
-            });
-        }
-        if first {
-            first = false;
-            if let Some(paths) = control(&line, "accepted") {
-                accepted = Some(paths.to_string());
-            } else if let Some(reason) = control(&line, "refused") {
-                first_refused = Some(reason.to_string());
+        if streaming {
+            sink(piece)?;
+        } else {
+            current.extend_from_slice(piece);
+            if !may_be_control(&current) {
+                if first.is_none() {
+                    first = Some(First::Invalid);
+                }
+                sink(&current)?;
+                current.clear();
+                streaming = true;
             }
         }
-        if line.starts_with(CONTROL) {
-            held = Some(line);
-        } else {
-            sink(&line).map_err(ReplyError::Sink)?;
+        if line_done {
+            if !streaming {
+                let line = std::mem::take(&mut current);
+                if first.is_none() {
+                    first = Some(first_line(&line));
+                }
+                held = Some(line);
+            }
+            streaming = false;
         }
+        reader.consume(used);
     }
-    let mut reply = SessionReply::Closed;
-    if let Some(last) = held {
-        if let Some(code) = control(&last, "exit").and_then(|n| n.parse::<i32>().ok()) {
-            reply = SessionReply::Exited(code);
-        } else if let Some(reason) = control(&last, "refused") {
-            reply = SessionReply::Refused(reason.to_string());
-        } else {
-            sink(&last).map_err(ReplyError::Sink)?;
+    // What is left: a held complete line, or a partial last line (in `current` or streamed).
+    // After a partial line or a read error there is no final control line.
+    let partial = streaming || !current.is_empty();
+    let last = if partial || read_error.is_some() {
+        if let Some(h) = held.take() {
+            sink(&h)?;
         }
+        sink(&current)?;
+        None
+    } else {
+        held.take()
+    };
+    if let Some(e) = &read_error {
+        let sep = if partial { "\n" } else { "" };
+        let note = format!("{sep}factoryctl-driver: reading the session socket failed: {e}\n");
+        sink(note.as_bytes())?;
     }
-    // A refusal by the root step means the session never started, whatever came after.
-    if let Some(reason) = first_refused {
-        reply = SessionReply::Refused(reason);
+    let final_exit = last.as_deref().and_then(exit_code);
+    let final_refused = last
+        .as_deref()
+        .and_then(|l| control(l, "refused"))
+        .map(str::to_string);
+    let is_final_control = final_exit.is_some() || final_refused.is_some();
+    let mut accepted = None;
+    let reply = match first.unwrap_or(First::Invalid) {
+        First::Invalid => SessionReply::Closed,
+        // The root step refused: the session never started, whatever came after.
+        First::Refused(reason) => SessionReply::Refused(reason),
+        valid => {
+            if let First::Accepted(paths) = valid {
+                accepted = Some(paths);
+            }
+            match (final_exit, final_refused) {
+                (Some(code), _) => SessionReply::Exited(code),
+                (None, Some(reason)) => SessionReply::Refused(reason),
+                (None, None) => SessionReply::Closed,
+            }
+        }
+    };
+    // The final line reaches the log unless it was read as the final control line.
+    let counted = is_final_control && reply != SessionReply::Closed;
+    if let Some(l) = last.filter(|_| !counted) {
+        sink(&l)?;
     }
-    Ok(SessionRun { reply, accepted })
+    Ok(ReplyOutcome {
+        run: SessionRun { reply, accepted },
+        read_error,
+    })
 }
 
 /// Why a session ended, for the `session_ended` event.
@@ -257,11 +385,6 @@ pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
     let Ok(file) = File::open(log) else {
         return SessionEndReason::Failed;
     };
-    let objects: Vec<serde_json::Value> = BufReader::new(file)
-        .split(b'\n')
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_slice(&line).ok())
-        .collect();
     let mentions_limit = |v: Option<&serde_json::Value>| -> bool {
         match v {
             Some(serde_json::Value::String(s)) => s.to_lowercase().contains("limit"),
@@ -269,26 +392,33 @@ pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
             Some(other) => other.to_string().to_lowercase().contains("limit"),
         }
     };
-    let field =
-        |o: &serde_json::Value, k: &str| o.get(k).and_then(|v| v.as_str()).map(str::to_owned);
-    if let Some(result) = objects
-        .iter()
-        .rev()
-        .find(|o| field(o, "type").as_deref() == Some("result"))
-    {
+    let is = |o: &serde_json::Value, k: &str, want: &str| {
+        o.get(k).and_then(|v| v.as_str()) == Some(want)
+    };
+    // One pass: keep only the last `result` object and whether any retry was on a limit.
+    let mut last_result: Option<serde_json::Value> = None;
+    let mut retried_on_limit = false;
+    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let Ok(object) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if is(&object, "type", "result") {
+            last_result = Some(object);
+        } else if is(&object, "type", "system")
+            && is(&object, "subtype", "api_retry")
+            && mentions_limit(object.get("error"))
+        {
+            retried_on_limit = true;
+        }
+    }
+    if let Some(result) = last_result {
         let is_error = result.get("is_error").and_then(|v| v.as_bool()) == Some(true);
-        let subtype = field(result, "subtype");
-        let failed = is_error || subtype.as_deref() != Some("success");
+        let failed = is_error || !is(&result, "subtype", "success");
         if failed && (mentions_limit(result.get("result")) || mentions_limit(result.get("subtype")))
         {
             return SessionEndReason::UsageLimit;
         }
     }
-    let retried_on_limit = objects.iter().any(|o| {
-        field(o, "type").as_deref() == Some("system")
-            && field(o, "subtype").as_deref() == Some("api_retry")
-            && mentions_limit(o.get("error"))
-    });
     if retried_on_limit {
         return SessionEndReason::UsageLimit;
     }

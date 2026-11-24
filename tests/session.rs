@@ -37,6 +37,13 @@ fn session_with(reply: &[u8]) -> (SessionRun, Vec<u8>) {
     (run, logged)
 }
 
+const READY: &[u8] = b"factoryctl: ready\n";
+
+/// `body` after the root step's `ready` line.
+fn ready(body: &[u8]) -> Vec<u8> {
+    [READY, body].concat()
+}
+
 #[test]
 fn default_socket_path() {
     assert_eq!(
@@ -48,13 +55,13 @@ fn default_socket_path() {
 #[test]
 fn request_line_exact() {
     let t = tempfile::tempdir().unwrap();
-    let (path, handle) = serve(t.path(), b"factoryctl: exit 0\n");
+    let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("log.jsonl");
     SocketStarter { path }.session("m39", "a1", &log).unwrap();
     assert_eq!(handle.join().unwrap(), "session m39 a1\n");
 
     let t = tempfile::tempdir().unwrap();
-    let (path, handle) = serve(t.path(), b"factoryctl: exit 0\n");
+    let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     SocketStarter { path }.doctor("m39").unwrap();
     assert_eq!(handle.join().unwrap(), "doctor m39\n");
 }
@@ -81,38 +88,88 @@ fn request_words_checked_before_connecting() {
 
 #[test]
 fn output_logged_verbatim() {
-    let mut reply = Vec::new();
-    reply.extend_from_slice(b"{\"type\":\"system\",\"subtype\":\"init\"}\n");
-    reply.extend_from_slice(b"bytes \xff\xfe not utf-8\r\n");
-    reply.extend_from_slice(b"\n");
-    reply.extend_from_slice(b"{\"type\":\"result\",\"subtype\":\"success\"}\n");
-    let output = reply.clone();
-    reply.extend_from_slice(b"factoryctl: exit 0\n");
+    let mut output = Vec::new();
+    output.extend_from_slice(b"{\"type\":\"system\",\"subtype\":\"init\"}\n");
+    output.extend_from_slice(b"bytes \xff\xfe not utf-8\r\n");
+    output.extend_from_slice(b"\n");
+    output.extend_from_slice(b"factory\n");
+    output.extend_from_slice(b"{\"type\":\"result\",\"subtype\":\"success\"}\n");
+    let reply = ready(&[&output[..], b"factoryctl: exit 0\n"].concat());
     let (run, logged) = session_with(&reply);
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(run.accepted, None);
-    assert_eq!(logged, output);
+    assert_eq!(logged, ready(&output));
+}
+
+#[test]
+fn first_line_is_mandatory() {
+    let rows: Vec<(&str, &[u8])> = vec![
+        (
+            "plain output first",
+            b"{\"type\":\"system\"}\nout\nfactoryctl: exit 0\n",
+        ),
+        ("exit first", b"factoryctl: exit 0\n"),
+        (
+            "exit first, then exit",
+            b"factoryctl: exit 0\nfactoryctl: exit 0\n",
+        ),
+        (
+            "ready with text",
+            b"factoryctl: ready now\nfactoryctl: exit 0\n",
+        ),
+        (
+            "ready with cr",
+            b"factoryctl: ready\r\nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted without paths",
+            b"factoryctl: accepted\nfactoryctl: exit 0\n",
+        ),
+        ("partial ready", b"factoryctl: ready"),
+        ("empty line first", b"\nfactoryctl: exit 0\n"),
+    ];
+    let mut failures = Vec::new();
+    for (name, reply) in rows {
+        let (run, logged) = session_with(reply);
+        if run.reply != SessionReply::Closed || run.accepted.is_some() {
+            failures.push(format!("{name}: got {run:?}"));
+        }
+        if logged != reply {
+            failures.push(format!(
+                "{name}: logged {:?}",
+                String::from_utf8_lossy(&logged)
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
 fn exit_line_only_when_last() {
-    let (run, logged) = session_with(b"out 1\nfactoryctl: exit 0\nout 2\nfactoryctl: exit 1\n");
+    let (run, logged) = session_with(&ready(
+        b"out 1\nfactoryctl: exit 0\nout 2\nfactoryctl: exit 1\n",
+    ));
     assert_eq!(run.reply, SessionReply::Exited(1));
-    assert_eq!(logged, b"out 1\nfactoryctl: exit 0\nout 2\n");
+    assert_eq!(logged, ready(b"out 1\nfactoryctl: exit 0\nout 2\n"));
 
     // A fake exit line after the real one: the real one is then not last.
-    let (run, logged) = session_with(b"out\nfactoryctl: exit 1\nfactoryctl: exit 0\n");
+    let (run, logged) = session_with(&ready(b"out\nfactoryctl: exit 1\nfactoryctl: exit 0\n"));
     assert_eq!(run.reply, SessionReply::Exited(0));
-    assert_eq!(logged, b"out\nfactoryctl: exit 1\n");
+    assert_eq!(logged, ready(b"out\nfactoryctl: exit 1\n"));
 
     // An exit line with more output after it.
-    let (run, logged) = session_with(b"factoryctl: exit 0\nout\n");
+    let (run, logged) = session_with(&ready(b"factoryctl: exit 0\nout\n"));
     assert_eq!(run.reply, SessionReply::Closed);
-    assert_eq!(logged, b"factoryctl: exit 0\nout\n");
+    assert_eq!(logged, ready(b"factoryctl: exit 0\nout\n"));
 }
 
 #[test]
 fn exit_line_must_be_exact() {
+    let mut failures = Vec::new();
     for line in [
         "factoryctl: exit\n",
         "factoryctl: exit x\n",
@@ -122,13 +179,26 @@ fn exit_line_must_be_exact() {
         "Factoryctl: exit 0\n",
         " factoryctl: exit 0\n",
         "factoryctl: exit 0\r\n",
+        "factoryctl: exit +5\n",
+        "factoryctl: exit 007\n",
+        "factoryctl: exit -0\n",
+        "factoryctl: exit 00\n",
     ] {
-        let (run, logged) = session_with(format!("out\n{line}").as_bytes());
-        assert_eq!(run.reply, SessionReply::Closed, "{line:?}");
-        assert_eq!(logged, format!("out\n{line}").as_bytes(), "{line:?}");
+        let reply = ready(format!("out\n{line}").as_bytes());
+        let (run, logged) = session_with(&reply);
+        if run.reply != SessionReply::Closed || logged != reply {
+            failures.push(format!("{line:?}: got {run:?}"));
+        }
     }
-    let (run, _) = session_with(b"factoryctl: exit -1\n");
+    assert!(
+        failures.is_empty(),
+        "failing rows:\n{}",
+        failures.join("\n")
+    );
+    let (run, _) = session_with(&ready(b"factoryctl: exit -1\n"));
     assert_eq!(run.reply, SessionReply::Exited(-1));
+    let (run, _) = session_with(&ready(b"factoryctl: exit 2147483647\n"));
+    assert_eq!(run.reply, SessionReply::Exited(i32::MAX));
 }
 
 #[test]
@@ -143,9 +213,9 @@ fn refused_reply() {
     assert!(logged.is_empty());
 
     // As the final line.
-    let (run, logged) = session_with(b"out\nfactoryctl: refused no such area\n");
+    let (run, logged) = session_with(&ready(b"out\nfactoryctl: refused no such area\n"));
     assert_eq!(run.reply, SessionReply::Refused("no such area".into()));
-    assert_eq!(logged, b"out\n");
+    assert_eq!(logged, ready(b"out\n"));
 
     // A refusal as the first line wins over a later exit line.
     let (run, logged) = session_with(b"factoryctl: refused changed\nout\nfactoryctl: exit 0\n");
@@ -153,9 +223,9 @@ fn refused_reply() {
     assert_eq!(logged, b"factoryctl: refused changed\nout\n");
 
     // A refusal in the middle is output.
-    let (run, logged) = session_with(b"out\nfactoryctl: refused x\nfactoryctl: exit 0\n");
+    let (run, logged) = session_with(&ready(b"out\nfactoryctl: refused x\nfactoryctl: exit 0\n"));
     assert_eq!(run.reply, SessionReply::Exited(0));
-    assert_eq!(logged, b"out\nfactoryctl: refused x\n");
+    assert_eq!(logged, ready(b"out\nfactoryctl: refused x\n"));
 }
 
 #[test]
@@ -174,25 +244,86 @@ fn accepted_noted() {
     );
 
     // Anywhere but the first line it is session output.
-    let (run, logged) = session_with(b"out\nfactoryctl: accepted x\nfactoryctl: exit 0\n");
+    let (run, logged) = session_with(&ready(b"out\nfactoryctl: accepted x\nfactoryctl: exit 0\n"));
     assert_eq!(run.accepted, None);
-    assert_eq!(logged, b"out\nfactoryctl: accepted x\n");
+    assert_eq!(logged, ready(b"out\nfactoryctl: accepted x\n"));
 }
 
 #[test]
 fn closed_without_exit() {
-    let (run, logged) = session_with(b"out 1\nout 2\n");
+    let (run, logged) = session_with(&ready(b"out 1\nout 2\n"));
     assert_eq!(run.reply, SessionReply::Closed);
-    assert_eq!(logged, b"out 1\nout 2\n");
+    assert_eq!(logged, ready(b"out 1\nout 2\n"));
+
+    // Only the ready line.
+    let (run, logged) = session_with(READY);
+    assert_eq!(run.reply, SessionReply::Closed);
+    assert_eq!(logged, READY);
 
     let (run, logged) = session_with(b"");
     assert_eq!(run.reply, SessionReply::Closed);
     assert!(logged.is_empty());
 
     // A partial last line is output, even when it reads as an exit line.
-    let (run, logged) = session_with(b"out\nfactoryctl: exit 0");
+    let (run, logged) = session_with(&ready(b"out\nfactoryctl: exit 0"));
     assert_eq!(run.reply, SessionReply::Closed);
-    assert_eq!(logged, b"out\nfactoryctl: exit 0");
+    assert_eq!(logged, ready(b"out\nfactoryctl: exit 0"));
+}
+
+#[test]
+fn long_lines_streamed() {
+    // A 1 MiB line without a newline, then the exit line.
+    let big = vec![b'x'; 1 << 20];
+    let reply = ready(&[&big[..], b"\nfactoryctl: exit 0\n"].concat());
+    let (run, logged) = session_with(&reply);
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    assert_eq!(logged, ready(&[&big[..], b"\n"].concat()));
+
+    // A control-shaped line longer than 4096 bytes is output.
+    let long = format!("factoryctl: exit 0{}\n", " ".repeat(5000));
+    let reply = ready(&[long.as_bytes(), b"factoryctl: exit 3\n"].concat());
+    let (run, logged) = session_with(&reply);
+    assert_eq!(run.reply, SessionReply::Exited(3));
+    assert_eq!(logged, ready(long.as_bytes()));
+
+    // A control-shaped last line longer than 4096 bytes does not count.
+    let long = format!("factoryctl: refused {}\n", "r".repeat(5000));
+    let reply = ready(long.as_bytes());
+    let (run, logged) = session_with(&reply);
+    assert_eq!(run.reply, SessionReply::Closed);
+    assert_eq!(logged, reply);
+
+    // A huge partial last line.
+    let reply = ready(&[b"factoryctl: ", &big[..]].concat());
+    let (run, logged) = session_with(&reply);
+    assert_eq!(run.reply, SessionReply::Closed);
+    assert_eq!(logged, reply);
+}
+
+#[test]
+fn read_error_is_closed_and_noted() {
+    // The server closes without reading the request: on Linux the client's next read gets
+    // ECONNRESET.
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("session-m39.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Wait until the request is in this socket's queue, unread, then close.
+        thread::sleep(std::time::Duration::from_millis(200));
+        stream.write_all(b"factoryctl: ready\nout\n").unwrap();
+        drop(stream);
+    });
+    let log = t.path().join("log.jsonl");
+    let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    handle.join().unwrap();
+    assert_eq!(run.reply, SessionReply::Closed);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(logged.starts_with("factoryctl: ready\n"), "{logged:?}");
+    assert!(
+        logged.contains("factoryctl-driver: reading the session socket failed"),
+        "{logged:?}"
+    );
 }
 
 #[test]
@@ -200,10 +331,10 @@ fn socket_missing() {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("session-m39.sock");
     let starter = SocketStarter { path: path.clone() };
-    let err = starter
-        .session("m39", "a1", &t.path().join("log.jsonl"))
-        .unwrap_err();
+    let log = t.path().join("log.jsonl");
+    let err = starter.session("m39", "a1", &log).unwrap_err();
     assert!(err.contains(&path.display().to_string()), "{err}");
+    assert!(!log.exists(), "no log for a session that never connected");
     let err = starter.doctor("m39").unwrap_err();
     assert!(err.contains(&path.display().to_string()), "{err}");
 }
@@ -213,7 +344,7 @@ fn doctor_lines_and_exit() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(
         t.path(),
-        b"ok claude auth\nfail \xff gh\nfactoryctl: exit 0\nfactoryctl: exit 1\n",
+        &ready(b"ok claude auth\nfail \xff gh\nfactoryctl: exit 0\nfactoryctl: exit 1\n"),
     );
     let (lines, code) = SocketStarter { path }.doctor("m39").unwrap();
     handle.join().unwrap();
@@ -231,9 +362,10 @@ fn doctor_lines_and_exit() {
 #[test]
 fn doctor_without_exit_is_err() {
     for reply in [
-        &b"ok\n"[..],
-        b"ok\nfactoryctl: exit 0",
+        &b"factoryctl: ready\nok\n"[..],
+        b"factoryctl: ready\nok\nfactoryctl: exit 0",
         b"factoryctl: refused configuration changed\n",
+        b"ok\nfactoryctl: exit 0\n",
     ] {
         let t = tempfile::tempdir().unwrap();
         let (path, handle) = serve(t.path(), reply);
@@ -241,6 +373,28 @@ fn doctor_without_exit_is_err() {
         handle.join().unwrap();
         assert!(got.is_err(), "{reply:?} gave {got:?}");
     }
+}
+
+#[test]
+fn doctor_times_out() {
+    assert_eq!(DOCTOR_TIMEOUT, std::time::Duration::from_secs(120));
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("session-m39.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(b"factoryctl: ready\n").unwrap();
+        // Hold the connection open, silent, until the client has given up.
+        let _ = rx.recv();
+    });
+    let starter = SocketStarter { path };
+    let err = starter
+        .doctor_within("m39", std::time::Duration::from_millis(200))
+        .unwrap_err();
+    tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(err.contains("no answer"), "{err}");
 }
 
 #[test]
