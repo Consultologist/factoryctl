@@ -37,9 +37,21 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 area: "07".into(),
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl"}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl)",
+        ),
+        (
+            "session_started_folder_links",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![".venv/lib64".into(), "web/dist".into()],
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","folder_links":[".venv/lib64","web/dist"]}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), folder links accepted: .venv/lib64, web/dist",
         ),
         (
             "session_ended",

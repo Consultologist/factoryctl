@@ -25,6 +25,7 @@ fn notifies_table() {
                 area: "1".into(),
                 session: 1,
                 log: "l".into(),
+                folder_links: vec![],
             },
             false,
         ),

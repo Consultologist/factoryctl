@@ -1,5 +1,393 @@
-//! The driver: runs a build's areas in order, one pass at a time.
+//! The driver: runs a build's areas in order, one pass at a time (docs/03, "One area, start to
+//! finish"; docs/04 `run` and `stop`).
+//!
+//! It never moves on, merges or keeps going on doubt: an unreadable state file, a probe that
+//! cannot tell, a failed tamper check or an event it cannot write stops the run for the owner.
 
 mod area;
+mod probe;
 
 pub use area::{Next, area_pass};
+pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::config::BuildConfig;
+use crate::events::{
+    Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
+    render_text,
+};
+use crate::gate::run::Clock;
+use crate::github::Gh;
+use crate::notify::{Notifier, notifies};
+use crate::protected::Protected;
+use crate::session::{SessionReply, SessionStarter, end_reason};
+use crate::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, clear_stop, read_stop};
+
+/// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
+pub const NO_EXIT_CODE: i32 = -1;
+
+/// The wait after a failed merge before the area is looked at once more (one gate poll).
+const MERGE_RETRY: Duration = Duration::from_secs(60);
+
+/// What the driver runs with. Every dependency is a reference, so tests pass fakes.
+pub struct Driver<'a> {
+    pub gh: &'a dyn Gh,
+    pub clock: &'a dyn Clock,
+    pub starter: &'a dyn SessionStarter,
+    pub notifier: &'a dyn Notifier,
+    pub probe: &'a dyn ProcessProbe,
+    pub tamper: &'a dyn Tamper,
+    pub cfg: &'a BuildConfig,
+    pub protected: &'a Protected,
+    pub paths: &'a StatePaths,
+    pub log: &'a EventLog,
+    /// How the driver was started, for `driver.json`.
+    pub mode: Mode,
+}
+
+/// How a run ended: its exit code and the `run_ended` reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunEnd {
+    pub code: u8,
+    pub reason: RunEndReason,
+}
+
+impl RunEnd {
+    /// 0 built or stopped on the stop file, 3 the owner, 4 sessions used up, 5 setup.
+    fn of(reason: RunEndReason) -> RunEnd {
+        let code = match reason {
+            RunEndReason::Built | RunEndReason::StopSession | RunEndReason::StopArea => 0,
+            RunEndReason::SessionsUsedUp => 4,
+            RunEndReason::Setup => 5,
+            // Never written; if it were, the owner.
+            RunEndReason::Owner | RunEndReason::Unknown(_) => 3,
+        };
+        RunEnd { code, reason }
+    }
+}
+
+/// Why the loop ended before every area was built.
+enum Halt {
+    /// With this reason; its `run_ended` is still to be written.
+    End(RunEndReason),
+    /// An event could not be written (the error is printed): the owner, exit 3.
+    LogFailed,
+}
+
+type Step<T = ()> = Result<T, Halt>;
+
+/// Runs the build's areas from `from` (the first area when `None`) to the last. `run_started`
+/// is the first event and `run_ended` the last, on every path; `driver.json`'s `last_exit` is
+/// the code returned.
+pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
+    let mut status = DriverStatus {
+        run: d.log.run().to_string(),
+        mode: d.mode,
+        area: None,
+        session: None,
+        session_started: None,
+        last_exit: None,
+    };
+    let reason = match drive(d, from, &mut status) {
+        Ok(()) => RunEndReason::Built,
+        Err(Halt::End(r)) => r,
+        Err(Halt::LogFailed) => RunEndReason::Owner,
+    };
+    let end = RunEnd::of(reason);
+    // Tried even after a failed write: the log then names the exit if it can.
+    let _ = emit(
+        d,
+        Event::RunEnded {
+            exit_code: i32::from(end.code),
+            reason: end.reason.clone(),
+        },
+    );
+    status.last_exit = Some(i32::from(end.code));
+    if let Err(e) = status.write(d.paths) {
+        eprintln!("factoryctl: {e}");
+    }
+    end
+}
+
+fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
+    let ids = &d.cfg.areas.ids;
+    let start = match from {
+        None => Some(0),
+        Some(a) => ids.iter().position(|id| id == a),
+    };
+    let Some(start) = start else {
+        let a = from.unwrap_or_default();
+        emit(
+            d,
+            Event::RunStarted {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                from_area: a.to_string(),
+                areas: Vec::new(),
+            },
+        )?;
+        eprintln!(
+            "factoryctl: --from {a}: not an area of build {} (its areas: {})",
+            d.cfg.name,
+            ids.join(", ")
+        );
+        return Err(Halt::End(RunEndReason::Setup));
+    };
+    let todo = ids.get(start..).unwrap_or_default();
+    emit(
+        d,
+        Event::RunStarted {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            from_area: todo.first().cloned().unwrap_or_default(),
+            areas: todo.to_vec(),
+        },
+    )?;
+    if let Err(e) = d.paths.ensure() {
+        eprintln!("factoryctl: {}: {e}", d.paths.dir.display());
+        return Err(Halt::End(RunEndReason::Setup));
+    }
+    for area in todo {
+        run_area(d, area, status)?;
+    }
+    Ok(())
+}
+
+/// One area, until it is built (`Ok`) or the run ends.
+fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
+    status.area = Some(area.to_string());
+    let mut starting = true;
+    let mut merge_retried = false;
+    loop {
+        // The stop file, at the top of every step: after a session and after every wait.
+        match read_stop(d.paths) {
+            Ok(None) => {}
+            Ok(Some(StopMode::Session)) => return obey(d, RunEndReason::StopSession),
+            // An `area` stop waits for the area to be merged (or to block).
+            Ok(Some(StopMode::Area)) if starting => return obey(d, RunEndReason::StopArea),
+            Ok(Some(StopMode::Area)) => {}
+            Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
+        }
+        starting = false;
+        let last = d.paths.last_session_start(area);
+        let wait = match area_pass(d.gh, d.clock, d.cfg, d.protected, area, last) {
+            // Built before this run: no event.
+            Next::Built { .. } => return Ok(()),
+            Next::Merged { pr, sha } => {
+                emit(
+                    d,
+                    Event::AreaBuilt {
+                        area: area.to_string(),
+                        pr,
+                        merge_sha: sha,
+                    },
+                )?;
+                return Ok(());
+            }
+            Next::NeedsOwner(r, text) => return owner(d, area, r, text),
+            Next::Session(wait) => wait,
+        };
+        if let Some((reason, detail)) = wait {
+            let retry = reason == WaitReason::MergeFailed && !merge_retried;
+            emit(
+                d,
+                Event::GateWaiting {
+                    area: area.to_string(),
+                    pr: None,
+                    reason,
+                    detail,
+                },
+            )?;
+            // A merge that went through but failed in transport is repaired by the next pass,
+            // not given a session.
+            if retry {
+                merge_retried = true;
+                d.clock.sleep(MERGE_RETRY);
+                continue;
+            }
+        }
+        merge_retried = false;
+        session(d, area, status)?;
+    }
+}
+
+/// Stops on the stop file: removes it, so the next `run` starts cleanly.
+fn obey(d: &Driver, reason: RunEndReason) -> Step {
+    if let Err(e) = clear_stop(d.paths) {
+        // The run stops anyway; the next `run` refuses the file it finds.
+        eprintln!("factoryctl: the stop was obeyed, but removing it failed: {e}");
+    }
+    Err(Halt::End(reason))
+}
+
+/// Writes `stopped_for_owner` and ends the run for the owner.
+fn owner<T>(d: &Driver, area: &str, reason: OwnerReason, detail: String) -> Step<T> {
+    emit(
+        d,
+        Event::StoppedForOwner {
+            area: area.to_string(),
+            pr: None,
+            reason,
+            detail,
+        },
+    )?;
+    Err(Halt::End(RunEndReason::Owner))
+}
+
+/// One session of `area`, after its checks: `Ok` to go round again.
+fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
+    // 1. the limit, counted across runs, with grants (re-read: a grant may have come in).
+    let mut counts = match Counts::load(d.paths) {
+        Ok(c) => c,
+        Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
+    };
+    if !counts.allowed(area, d.cfg.sessions.max_sessions) {
+        return Err(Halt::End(RunEndReason::SessionsUsedUp));
+    }
+    // 2. no process of the build user; a probe that cannot tell fails closed.
+    let user = &d.cfg.build_user;
+    match d.probe.build_user_processes(user) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => {
+            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+            return owner(
+                d,
+                area,
+                OwnerReason::StrayProcess,
+                format!("processes of {user} are running: {}", pids.join(", ")),
+            );
+        }
+        Err(e) => {
+            return owner(
+                d,
+                area,
+                OwnerReason::StrayProcess,
+                format!("cannot tell whether processes of {user} are running: {e}"),
+            );
+        }
+    }
+    // 3. the tamper check.
+    let folder_links = match d.tamper.check() {
+        Ok(links) => links,
+        Err(problems) => return owner(d, area, OwnerReason::Tamper, problems.join("; ")),
+    };
+    // 4. counted before it starts: a driver that dies mid-session has counted it.
+    counts.record_session(area);
+    if let Err(e) = counts.save(d.paths) {
+        return owner(d, area, OwnerReason::Config, e.to_string());
+    }
+    let n = counts.used(area);
+    let started = d.clock.now();
+    let log = d.paths.session_log(area, started);
+    // 5. driver.json.
+    status.session = Some(n);
+    status.session_started = Some(rfc3339(started));
+    if let Err(e) = status.write(d.paths) {
+        return owner(d, area, OwnerReason::Config, e.to_string());
+    }
+    // 6. session_started.
+    emit(
+        d,
+        Event::SessionStarted {
+            area: area.to_string(),
+            session: n,
+            log: log.display().to_string(),
+            folder_links,
+        },
+    )?;
+    // 7. the session.
+    let ended = |exit_code: i32, reason: SessionEndReason| Event::SessionEnded {
+        area: area.to_string(),
+        session: n,
+        exit_code,
+        reason,
+    };
+    let reply = match d.starter.session(&d.cfg.name, area, &log) {
+        Ok(run) => run.reply,
+        Err(e) => {
+            note(&log, &format!("factoryctl: the session did not run: {e}"));
+            emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
+            wait(d);
+            return Ok(());
+        }
+    };
+    match reply {
+        SessionReply::Refused(why) => {
+            emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
+            owner(d, area, OwnerReason::ConfigChanged, why)
+        }
+        SessionReply::Exited(0) => {
+            emit(d, ended(0, SessionEndReason::Finished))?;
+            Ok(())
+        }
+        other => {
+            let code = match other {
+                SessionReply::Exited(c) => c,
+                _ => NO_EXIT_CODE,
+            };
+            emit(d, ended(code, end_reason(&other, &log)))?;
+            wait(d);
+            Ok(())
+        }
+    }
+}
+
+/// The wait after a failed session: `wait_minutes`.
+fn wait(d: &Driver) {
+    d.clock.sleep(Duration::from_secs(
+        u64::from(d.cfg.sessions.wait_minutes) * 60,
+    ));
+}
+
+/// Appends a line to a session log; a failure is printed.
+fn note(log: &Path, line: &str) {
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = result {
+        eprintln!("factoryctl: {}: {e}", log.display());
+    }
+}
+
+/// Writes one event, then notifies when it is one that notifies. A failed notification is
+/// printed and the run goes on; a failed write ends the run.
+fn emit(d: &Driver, event: Event) -> Step {
+    let time = d.clock.now();
+    let message = notifies(&event).then(|| {
+        render_text(&Envelope {
+            format: FORMAT,
+            time: rfc3339(time),
+            build: d.cfg.name.clone(),
+            run: d.log.run().to_string(),
+            event: event.clone(),
+        })
+    });
+    if let Err(e) = d.log.write_at(time, event) {
+        eprintln!(
+            "factoryctl: cannot write {}: {e}",
+            d.paths.driver_log().display()
+        );
+        return Err(Halt::LogFailed);
+    }
+    if let Some(message) = message
+        && let Err(e) = d
+            .notifier
+            .notify(&format!("factoryctl {}", d.cfg.name), &message)
+    {
+        eprintln!("factoryctl: the notification failed: {e}");
+    }
+    Ok(())
+}
+
+fn rfc3339(t: OffsetDateTime) -> String {
+    // A UTC time in years 0..=9999 always formats; the fallback keeps this total.
+    t.to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}

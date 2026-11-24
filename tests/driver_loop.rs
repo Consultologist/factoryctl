@@ -1,0 +1,1161 @@
+//! The driver's loop over areas through `FakeGh`, `FakeStarter`, a fake clock, a fake process
+//! probe and a fake tamper check, in a temporary state folder. A wrong step here moves on, keeps
+//! going or merges on doubt, or stops the build when it should go on.
+
+mod common;
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use common::FakeStarter;
+use factoryctl::config::BuildConfig;
+use factoryctl::driver::{
+    Driver, ProcProbe, ProcessProbe, RunEnd, Tamper, proc_processes, run_driver,
+};
+use factoryctl::events::{Envelope, Event, EventLog, OwnerReason, RunEndReason, read_events};
+use factoryctl::gate::run::Clock;
+use factoryctl::github::fake::FakeGh;
+use factoryctl::github::{Gh, GhError, Method, parse_time};
+use factoryctl::notify::Notifier;
+use factoryctl::protected::Protected;
+use factoryctl::session::{SessionReply, SessionRun, SessionStarter};
+use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+const R: &str = "repos/Consultologist/Consultologist-Blazor";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const HOUR: Duration = Duration::from_secs(3600);
+const MINUTE: Duration = Duration::from_secs(60);
+
+// ---- fakes ----
+
+/// A clock whose `sleep` advances `now` and is logged.
+struct FakeClock {
+    now: Cell<OffsetDateTime>,
+    sleeps: RefCell<Vec<Duration>>,
+}
+
+impl FakeClock {
+    fn new() -> FakeClock {
+        FakeClock {
+            now: Cell::new(parse_time("2026-11-23T12:00:00Z").unwrap()),
+            sleeps: RefCell::new(Vec::new()),
+        }
+    }
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.borrow().clone()
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> OffsetDateTime {
+        self.now.get()
+    }
+    fn sleep(&self, d: Duration) {
+        self.sleeps.borrow_mut().push(d);
+        self.now
+            .set(self.now.get() + time::Duration::try_from(d).unwrap());
+    }
+}
+
+/// `FakeGh`, with every `comments?since=<time>` query answered as `comments?since=*`: the
+/// time is the last session's start, which the loop picks.
+struct AnySince(FakeGh);
+
+fn any_since(path: &str) -> String {
+    const KEY: &str = "/comments?since=";
+    let Some(i) = path.find(KEY) else {
+        return path.to_string();
+    };
+    let rest = &path[i + KEY.len()..];
+    let tail = rest.find('&').map_or("", |j| &rest[j..]);
+    format!("{}{KEY}*{tail}", &path[..i])
+}
+
+impl Gh for AnySince {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.0.call(method, &any_since(path), fields)
+    }
+}
+
+/// Answers in order, the last repeating; empty answers `Ok(vec![])`.
+struct Scripted<T: Clone>(Mutex<VecDeque<T>>, Mutex<usize>);
+
+impl<T: Clone> Scripted<T> {
+    fn new(answers: Vec<T>) -> Self {
+        Scripted(Mutex::new(answers.into()), Mutex::new(0))
+    }
+    fn next(&self) -> Option<T> {
+        *self.1.lock().unwrap() += 1;
+        let mut q = self.0.lock().unwrap();
+        if q.len() > 1 {
+            q.pop_front()
+        } else {
+            q.front().cloned()
+        }
+    }
+    fn calls(&self) -> usize {
+        *self.1.lock().unwrap()
+    }
+}
+
+struct FakeProbe(Scripted<Result<Vec<u32>, String>>);
+
+impl ProcessProbe for FakeProbe {
+    fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String> {
+        assert_eq!(user, "builder");
+        self.0.next().unwrap_or(Ok(vec![]))
+    }
+}
+
+struct FakeTamper(Scripted<Result<Vec<String>, Vec<String>>>);
+
+impl Tamper for FakeTamper {
+    fn check(&self) -> Result<Vec<String>, Vec<String>> {
+        self.0.next().unwrap_or(Ok(vec![]))
+    }
+}
+
+/// Records every notification; fails them all when `fail`.
+#[derive(Default)]
+struct RecordingNotifier {
+    sent: Mutex<Vec<(String, String)>>,
+    fail: bool,
+}
+
+impl Notifier for RecordingNotifier {
+    fn notify(&self, title: &str, message: &str) -> Result<(), String> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((title.to_string(), message.to_string()));
+        if self.fail {
+            Err("ntfy is down".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A starter that, on its `at`-th session call (from 1), writes a stop file first, and
+/// records what `sessions.toml` held during each call.
+struct Watching<'a> {
+    inner: FakeStarter,
+    paths: &'a StatePaths,
+    stop_at: Option<(usize, StopMode)>,
+    calls: Cell<usize>,
+    used_during: RefCell<Vec<u32>>,
+}
+
+impl<'a> Watching<'a> {
+    fn new(paths: &'a StatePaths) -> Self {
+        Watching {
+            inner: FakeStarter::new(),
+            paths,
+            stop_at: None,
+            calls: Cell::new(0),
+            used_during: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl SessionStarter for Watching<'_> {
+    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String> {
+        self.calls.set(self.calls.get() + 1);
+        self.used_during
+            .borrow_mut()
+            .push(Counts::load(self.paths).unwrap().used(area));
+        if let Some((at, mode)) = self.stop_at
+            && at == self.calls.get()
+        {
+            write_stop(self.paths, mode).unwrap();
+        }
+        self.inner.session(build, area, log)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+}
+
+fn exited(code: i32) -> SessionRun {
+    SessionRun {
+        reply: SessionReply::Exited(code),
+        accepted: None,
+    }
+}
+
+// ---- GitHub scripts ----
+
+fn issues_path(cfg: &BuildConfig) -> String {
+    format!(
+        "{R}/issues?labels={}&state=all&per_page=100&page=1",
+        cfg.labels.area
+    )
+}
+
+fn pulls_path(cfg: &BuildConfig, area: &str, state: &str) -> String {
+    format!(
+        "{R}/pulls?state={state}&base={}&head=Consultologist%3Am39-area-{area}&per_page=100&page=1",
+        cfg.integration_branch
+    )
+}
+
+/// Area `area`'s issue: number `40 + area`, so 07 is #47.
+fn issue_no(area: &str) -> u64 {
+    40 + area.parse::<u64>().unwrap()
+}
+
+/// Area `area`'s PR: number `10 + area`, so 07 is #17.
+fn pr_no(area: &str) -> u64 {
+    10 + area.parse::<u64>().unwrap()
+}
+
+fn issue(cfg: &BuildConfig, area: &str, extra: &[&str]) -> Value {
+    let mut labels = vec![json!({"name": cfg.labels.area})];
+    labels.extend(extra.iter().map(|l| json!({"name": l})));
+    json!({"number": issue_no(area), "title": format!("M39 build, area {area}: the thing"), "labels": labels})
+}
+
+/// The issue list's answers, one per `area_pass`, in order (the last repeats).
+fn issues(gh: &mut FakeGh, cfg: &BuildConfig, lists: Vec<Vec<Value>>) {
+    for list in lists {
+        gh.on(Method::Get, &issues_path(cfg), Ok(Value::Array(list)));
+    }
+}
+
+/// Area `area` was built in an earlier run: its merged PR.
+fn built_on_github(gh: &mut FakeGh, cfg: &BuildConfig, area: &str) {
+    gh.on(
+        Method::Get,
+        &pulls_path(cfg, area, "closed"),
+        Ok(json!([{"number": pr_no(area), "merged_at": "2026-11-20T10:00:00Z"}])),
+    );
+}
+
+/// Area `area`'s open PR passes the gate: green checks, no ruling, the merge and the marking
+/// succeed. `merge` is the merge call's answers.
+fn gate_passes(gh: &mut FakeGh, cfg: &BuildConfig, area: &str, merge: Vec<Result<Value, GhError>>) {
+    let (n, pr) = (issue_no(area), pr_no(area));
+    gh.on(
+        Method::Get,
+        &pulls_path(cfg, area, "open"),
+        Ok(json!([{"number": pr}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/pulls/{pr}"),
+        Ok(json!({
+            "number": pr,
+            "draft": false,
+            "head": {"sha": HEAD, "ref": format!("m39-area-{area}")},
+            "base": {"ref": cfg.integration_branch},
+            "labels": [{"name": cfg.labels.area}],
+            "changed_files": 2,
+            "merge_commit_sha": HEAD
+        })),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/pulls/{pr}/files?per_page=100&page=1"),
+        Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/commits/{HEAD}/check-runs?per_page=100&page=1"),
+        Ok(json!({"total_count": 1, "check_runs": [
+            {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+        ]})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/issues/{n}/comments?since=*&per_page=100&page=1"),
+        Ok(json!([])),
+    );
+    for m in merge {
+        gh.on(Method::Put, &format!("{R}/pulls/{pr}/merge"), m);
+    }
+    gh.on(
+        Method::Post,
+        &format!("{R}/issues/{n}/labels"),
+        Ok(json!([])),
+    );
+    gh.on(
+        Method::Post,
+        &format!("{R}/issues/{n}/comments"),
+        Ok(json!({"id": 1})),
+    );
+}
+
+fn merged_ok() -> Result<Value, GhError> {
+    Ok(json!({"sha": HEAD, "merged": true}))
+}
+
+// ---- the harness ----
+
+struct World {
+    _tmp: tempfile::TempDir,
+    cfg: BuildConfig,
+    protected: Protected,
+    paths: StatePaths,
+    clock: FakeClock,
+}
+
+/// The M39 fixture with `areas` as its areas, its state folder created.
+fn world(areas: &[&str]) -> World {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = common::fixture_build(tmp.path());
+    cfg.areas.ids = areas.iter().map(|a| a.to_string()).collect();
+    let protected = Protected::for_build(&cfg).unwrap();
+    let paths = StatePaths::for_build(&cfg);
+    paths.ensure().unwrap();
+    World {
+        _tmp: tmp,
+        cfg,
+        protected,
+        paths,
+        clock: FakeClock::new(),
+    }
+}
+
+/// Every dependency the loop takes but the starter and GitHub.
+struct Parts {
+    probe: FakeProbe,
+    tamper: FakeTamper,
+    notifier: RecordingNotifier,
+}
+
+impl Parts {
+    fn good() -> Parts {
+        Parts {
+            probe: FakeProbe(Scripted::new(vec![])),
+            tamper: FakeTamper(Scripted::new(vec![])),
+            notifier: RecordingNotifier::default(),
+        }
+    }
+}
+
+fn run(
+    w: &World,
+    gh: FakeGh,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+    from: Option<&str>,
+) -> RunEnd {
+    let gh = AnySince(gh);
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let d = Driver {
+        gh: &gh,
+        clock: &w.clock,
+        starter,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+    };
+    run_driver(&d, from)
+}
+
+fn events(w: &World) -> Vec<Envelope> {
+    read_events(&w.paths.driver_log()).unwrap().0
+}
+
+fn names(w: &World) -> Vec<String> {
+    events(w)
+        .iter()
+        .map(|e| {
+            serde_json::to_value(&e.event).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn end(code: u8, reason: RunEndReason) -> RunEnd {
+    RunEnd { code, reason }
+}
+
+fn last_event(w: &World) -> Event {
+    events(w).last().unwrap().event.clone()
+}
+
+fn owner_event(w: &World) -> (OwnerReason, String) {
+    events(w)
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::StoppedForOwner { reason, detail, .. } => Some((reason.clone(), detail.clone())),
+            _ => None,
+        })
+        .expect("a stopped_for_owner event")
+}
+
+fn used(w: &World, area: &str) -> u32 {
+    Counts::load(&w.paths).unwrap().used(area)
+}
+
+// ---- the tests ----
+
+#[test]
+fn all_built_exits_0() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![
+            issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+            issue(&w.cfg, "08", &[&w.cfg.labels.built]),
+        ]],
+    );
+    built_on_github(&mut gh, &w.cfg, "07");
+    built_on_github(&mut gh, &w.cfg, "08");
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(starter.calls().is_empty());
+    // An already-built area passes without an `area_built` event.
+    assert_eq!(names(&w), ["run_started", "run_ended"]);
+    match &events(&w)[0].event {
+        Event::RunStarted {
+            version,
+            from_area,
+            areas,
+        } => {
+            assert_eq!(version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(from_area, "07");
+            assert_eq!(areas, &["07", "08"]);
+        }
+        other => panic!("want run_started, got {other:?}"),
+    }
+    assert_eq!(
+        DriverStatus::read(&w.paths).unwrap().unwrap().last_exit,
+        Some(0)
+    );
+}
+
+#[test]
+fn session_then_merge() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &["{\"type\":\"result\"}"]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls(), [("m39".to_string(), "07".to_string())]);
+    assert_eq!(used(&w, "07"), 1);
+    assert!(w.clock.sleeps().is_empty());
+    let evs = events(&w);
+    let started = evs
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::SessionStarted {
+                area,
+                session,
+                log,
+                folder_links,
+            } => Some((area.clone(), *session, log.clone(), folder_links.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let log = w.paths.session_log("07", w.clock.now());
+    assert_eq!(
+        started,
+        ("07".to_string(), 1, log.display().to_string(), vec![])
+    );
+    assert!(std::fs::read_to_string(&log).unwrap().contains("result"));
+    assert!(evs.iter().any(|e| e.event
+        == Event::AreaBuilt {
+            area: "07".into(),
+            pr: 17,
+            merge_sha: HEAD.into()
+        }));
+    assert!(evs.iter().any(|e| e.event
+        == Event::SessionEnded {
+            area: "07".into(),
+            session: 1,
+            exit_code: 0,
+            reason: factoryctl::events::SessionEndReason::Finished
+        }));
+    let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+    assert_eq!(status.area.as_deref(), Some("07"));
+    assert_eq!(status.session, Some(1));
+    assert_eq!(status.mode, Mode::Foreground);
+    assert_eq!(status.last_exit, Some(0));
+}
+
+/// Each row's issue (or GitHub answer) needs the owner: exit 3, `stopped_for_owner` with the
+/// reason, and no session.
+#[test]
+fn needs_owner_exits_3() {
+    type Setup = fn(&mut FakeGh, &BuildConfig);
+    let rows: Vec<(&str, Setup, OwnerReason)> = vec![
+        (
+            "needs-decision",
+            |gh, cfg| issues(gh, cfg, vec![vec![issue(cfg, "07", &["needs-decision"])]]),
+            OwnerReason::NeedsDecision,
+        ),
+        (
+            "label without merge",
+            |gh, cfg| {
+                issues(gh, cfg, vec![vec![issue(cfg, "07", &[&cfg.labels.built])]]);
+                gh.on(Method::Get, &pulls_path(cfg, "07", "closed"), Ok(json!([])));
+            },
+            OwnerReason::LabelWithoutMerge,
+        ),
+        (
+            "github down",
+            |gh, cfg| {
+                gh.on(
+                    Method::Get,
+                    &issues_path(cfg),
+                    Err(GhError {
+                        status: Some(502),
+                        message: "Bad Gateway".into(),
+                    }),
+                );
+            },
+            OwnerReason::GithubError,
+        ),
+    ];
+    for (name, setup, reason) in rows {
+        let w = world(&["07", "08"]);
+        let mut gh = FakeGh::new();
+        setup(&mut gh, &w.cfg);
+        let starter = FakeStarter::new();
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        assert!(starter.calls().is_empty(), "row {name}");
+        assert_eq!(owner_event(&w).0, reason, "row {name}");
+        assert_eq!(
+            names(&w),
+            ["run_started", "stopped_for_owner", "run_ended"],
+            "row {name}"
+        );
+    }
+}
+
+#[test]
+fn sessions_used_up_exits_4() {
+    let w = world(&["07"]);
+    let mut counts = Counts::default();
+    for _ in 0..w.cfg.sessions.max_sessions {
+        counts.record_session("07");
+    }
+    counts.save(&w.paths).unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 8);
+    // Only `run_ended` names it: no `stopped_for_owner`.
+    assert_eq!(names(&w), ["run_started", "run_ended"]);
+    // The limit is checked before the probe and the tamper check.
+    assert_eq!(parts.probe.0.calls(), 0);
+    assert_eq!(parts.tamper.0.calls(), 0);
+}
+
+/// A gate reason is written before the limit stops the run.
+#[test]
+fn gate_waiting_written_before_the_limit() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 0;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gh.on(
+        Method::Get,
+        &pulls_path(&w.cfg, "07", "open"),
+        Ok(json!([])),
+    );
+    gh.on(
+        Method::Get,
+        &pulls_path(&w.cfg, "07", "closed"),
+        Ok(json!([])),
+    );
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(names(&w), ["run_started", "gate_waiting", "run_ended"]);
+}
+
+#[test]
+fn grant_allows_more() {
+    let w = world(&["07"]);
+    let mut counts = Counts::default();
+    for _ in 0..w.cfg.sessions.max_sessions {
+        counts.record_session("07");
+    }
+    counts.grant("07", 1);
+    counts.save(&w.paths).unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(used(&w, "07"), 9);
+}
+
+#[test]
+fn session_stop_removes_file() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.stop_at = Some((1, StopMode::Session));
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(starter.calls.get(), 1);
+    assert_eq!(read_stop(&w.paths).unwrap(), None);
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        last_event(&w),
+        Event::RunEnded {
+            exit_code: 0,
+            reason: RunEndReason::StopSession
+        }
+    );
+}
+
+/// Review Focus 3: an `area` stop written during area 07's session lets 07 keep its sessions
+/// until the gate merges it; the driver stops before 08, exit 0, the file gone.
+#[test]
+fn area_stop_waits_for_merge() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let mut starter = Watching::new(&w.paths);
+    starter.stop_at = Some((1, StopMode::Area));
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopArea));
+    assert_eq!(
+        starter.inner.calls(),
+        [
+            ("m39".to_string(), "07".to_string()),
+            ("m39".to_string(), "07".to_string())
+        ]
+    );
+    assert!(!w.paths.stop().exists());
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "run_ended"
+        ]
+    );
+    assert_eq!(
+        last_event(&w),
+        Event::RunEnded {
+            exit_code: 0,
+            reason: RunEndReason::StopArea
+        }
+    );
+}
+
+/// A block still stops the driver whatever the stop's mode, and the stop file stays.
+#[test]
+fn area_stop_does_not_hide_a_block() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &["needs-decision"])]],
+    );
+    let mut starter = Watching::new(&w.paths);
+    starter.stop_at = Some((1, StopMode::Area));
+    starter.inner.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(read_stop(&w.paths).unwrap(), Some(StopMode::Area));
+}
+
+#[test]
+fn corrupt_stop_file_needs_owner() {
+    let w = world(&["07"]);
+    std::fs::write(w.paths.stop(), "later\n").unwrap();
+    let gh = FakeGh::new();
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("\"later\""), "{detail}");
+    assert!(starter.calls().is_empty());
+}
+
+#[test]
+fn refused_exits_3_config_changed() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Refused("~/.claude/settings.json changed".into()),
+            accepted: None,
+        },
+        &[],
+    );
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(
+        owner_event(&w),
+        (
+            OwnerReason::ConfigChanged,
+            "~/.claude/settings.json changed".to_string()
+        )
+    );
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "stopped_for_owner",
+            "run_ended"
+        ]
+    );
+    assert!(w.clock.sleeps().is_empty());
+}
+
+/// A non-zero exit, a closed connection or a starter error: `session_ended` `failed`, one
+/// wait of `wait_minutes`, then the next pass.
+#[test]
+fn failed_session_waits() {
+    let rows: Vec<(&str, Option<SessionRun>, i32)> = vec![
+        ("exit 1", Some(exited(1)), 1),
+        (
+            "closed",
+            Some(SessionRun {
+                reply: SessionReply::Closed,
+                accepted: None,
+            }),
+            -1,
+        ),
+        ("starter error", None, -1),
+    ];
+    for (name, first, code) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![], vec![], vec![issue(&w.cfg, "07", &[])]],
+        );
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        let starter = FakeStarter::new();
+        match first {
+            Some(r) => starter.push_session(r, &[]),
+            None => starter.push_session_err("cannot connect to the session socket"),
+        }
+        starter.push_session(exited(0), &[]);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(0, RunEndReason::Built), "row {name}");
+        assert_eq!(w.clock.sleeps(), [HOUR], "row {name}");
+        assert_eq!(used(&w, "07"), 2, "row {name}");
+        let first_end = events(&w)
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::SessionEnded {
+                    exit_code, reason, ..
+                } => Some((*exit_code, reason.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            first_end,
+            (code, factoryctl::events::SessionEndReason::Failed),
+            "row {name}"
+        );
+        if name == "starter error" {
+            let log = w
+                .paths
+                .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
+            let text = std::fs::read_to_string(log).unwrap();
+            assert!(
+                text.contains("cannot connect to the session socket"),
+                "row {name}: {text}"
+            );
+        }
+    }
+}
+
+/// A stop written during the wait after a failed session takes effect after the wait.
+#[test]
+fn stop_after_wait() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.stop_at = Some((1, StopMode::Session));
+    starter.inner.push_session(exited(1), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopSession));
+    assert_eq!(w.clock.sleeps(), [HOUR]);
+    assert_eq!(starter.calls.get(), 1);
+}
+
+#[test]
+fn stray_process_exits_3() {
+    type Row = (&'static str, Result<Vec<u32>, String>, &'static str);
+    let rows: Vec<Row> = vec![
+        ("a process", Ok(vec![4242]), "4242"),
+        // A probe that cannot tell fails closed.
+        ("probe error", Err("/proc: denied".into()), "/proc: denied"),
+    ];
+    for (name, answer, want) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(Scripted::new(vec![answer])),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::StrayProcess, "row {name}");
+        assert!(detail.contains(want), "row {name}: {detail}");
+        assert!(starter.calls().is_empty(), "row {name}");
+        assert_eq!(used(&w, "07"), 0, "row {name}");
+        assert_eq!(
+            parts.tamper.0.calls(),
+            0,
+            "row {name}: tamper after the probe"
+        );
+    }
+}
+
+#[test]
+fn tamper_failure_exits_3() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![Err(vec![
+            "CLAUDE.md differs from main on GitHub".into(),
+            ".github/x is not in main on GitHub".into(),
+        ])])),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Tamper);
+    assert!(detail.contains("CLAUDE.md differs"), "{detail}");
+    assert!(detail.contains(".github/x"), "{detail}");
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+}
+
+#[test]
+fn folder_links_logged() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![Ok(vec![".venv/lib64".into()])])),
+        ..Parts::good()
+    };
+    run(&w, gh, &starter, &parts, None);
+    let links = events(&w)
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::SessionStarted { folder_links, .. } => Some(folder_links.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(links, [".venv/lib64"]);
+}
+
+/// Review Focus 1: the count is saved before the session starts, so a driver that dies
+/// mid-session has already counted it.
+#[test]
+fn resume_counts_interrupted_session() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = Watching::new(&w.paths);
+    starter.inner.push_session_err("the connection dropped");
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(*starter.used_during.borrow(), [1]);
+    assert_eq!(used(&w, "07"), 1);
+    // The next run starts with the interrupted session counted: none left.
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert!(starter.calls().is_empty());
+}
+
+#[test]
+fn events_in_order() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])],
+            vec![
+                issue(&w.cfg, "07", &[&w.cfg.labels.built]),
+                issue(&w.cfg, "08", &[]),
+            ],
+        ],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    gate_passes(&mut gh, &w.cfg, "08", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(
+        names(&w),
+        [
+            "run_started",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "session_started",
+            "session_ended",
+            "area_built",
+            "run_ended"
+        ]
+    );
+    // Every event's `run` is this run's start.
+    assert!(events(&w).iter().all(|e| e.run == "2026-11-23T12:00:00Z"));
+    // The notified events: run_started, the two area_built, run_ended.
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(sent[1].1.contains("area 07: built"), "{sent:?}");
+    assert!(sent[3].1.contains("run ended, exit 0, built"), "{sent:?}");
+}
+
+/// `--from` starts at that area; the areas before it are not looked at.
+#[test]
+fn from_starts_there() {
+    let w = world(&["07", "08"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "08", &[&w.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w.cfg, "08");
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), Some("08"));
+    assert_eq!(got, end(0, RunEndReason::Built));
+    match &events(&w)[0].event {
+        Event::RunStarted {
+            from_area, areas, ..
+        } => {
+            assert_eq!(from_area, "08");
+            assert_eq!(areas, &["08"]);
+        }
+        other => panic!("want run_started, got {other:?}"),
+    }
+}
+
+#[test]
+fn from_unknown_area_exits_5() {
+    let w = world(&["07", "08"]);
+    let gh = FakeGh::new();
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), Some("99"));
+    assert_eq!(got, end(5, RunEndReason::Setup));
+    assert!(starter.calls().is_empty());
+    assert_eq!(names(&w), ["run_started", "run_ended"]);
+    assert_eq!(
+        last_event(&w),
+        Event::RunEnded {
+            exit_code: 5,
+            reason: RunEndReason::Setup
+        }
+    );
+}
+
+/// A merge that failed is given one poll and one more pass before a session: a merge that went
+/// through but failed in transport is then repaired, not given a session.
+#[test]
+fn merge_failed_retried_once() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(GhError {
+            status: None,
+            message: "timed out".into(),
+        })],
+    );
+    // The first pass reads the open PRs twice (area_pass, then the gate); the second pass
+    // finds the PR no longer open: it is merged.
+    let open = pulls_path(&w.cfg, "07", "open");
+    gh.on(Method::Get, &open, Ok(json!([{"number": 17}])));
+    gh.on(Method::Get, &open, Ok(json!([])));
+    built_on_github(&mut gh, &w.cfg, "07");
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(starter.calls().is_empty());
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert_eq!(names(&w), ["run_started", "gate_waiting", "run_ended"]);
+}
+
+/// A merge that fails twice gets a session.
+#[test]
+fn merge_failed_twice_gets_a_session() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(GhError {
+            status: Some(405),
+            message: "not mergeable".into(),
+        })],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+}
+
+/// A failed notification is reported, never stops the run.
+#[test]
+fn failed_notification_does_not_stop() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts {
+        notifier: RecordingNotifier {
+            fail: true,
+            ..Default::default()
+        },
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(parts.notifier.sent.lock().unwrap().len(), 3);
+}
+
+/// An event that cannot be written ends the run, exit 3, before any session.
+#[test]
+fn event_write_failure_exits_3() {
+    let w = world(&["07"]);
+    std::os::unix::fs::symlink("/dev/full", w.paths.driver_log()).unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(starter.calls().is_empty());
+    assert_eq!(
+        DriverStatus::read(&w.paths).unwrap().unwrap().last_exit,
+        Some(3)
+    );
+}
+
+// ---- the process probe ----
+
+fn proc_entry(root: &Path, pid: &str, status: &str) {
+    let dir = root.join(pid);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("status"), status).unwrap();
+}
+
+#[test]
+fn proc_processes_by_real_uid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    proc_entry(root, "10", "Name:\ta\nUid:\t1001\t1001\t1001\t1001\n");
+    // The real uid is the first field: an effective 1001 is not the user's.
+    proc_entry(root, "11", "Name:\tb\nUid:\t0\t1001\t1001\t1001\n");
+    proc_entry(root, "12", "Name:\tc\nUid:\t1000\t1000\t1000\t1000\n");
+    proc_entry(root, "13", "Name:\td\nUid:\t1001\t0\t0\t0\n");
+    std::fs::create_dir_all(root.join("self-not-a-pid")).unwrap();
+    std::fs::write(root.join("uptime"), "1 2").unwrap();
+    let mut got = proc_processes(root, 1001).unwrap();
+    got.sort();
+    assert_eq!(got, [10, 13]);
+}
+
+#[test]
+fn proc_processes_errors_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    proc_entry(tmp.path(), "10", "Name:\ta\n");
+    assert!(proc_processes(tmp.path(), 1001).is_err(), "no Uid line");
+    assert!(proc_processes(&tmp.path().join("missing"), 1001).is_err());
+}
+
+#[test]
+fn proc_probe_real() {
+    let me = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .unwrap()
+        .unwrap();
+    let got = ProcProbe.build_user_processes(&me.name).unwrap();
+    assert!(got.contains(&std::process::id()), "{got:?}");
+    assert!(
+        ProcProbe
+            .build_user_processes("no-such-user-factoryctl")
+            .is_err()
+    );
+}

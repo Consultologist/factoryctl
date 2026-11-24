@@ -102,6 +102,9 @@ pub enum Event {
         area: String,
         session: u32,
         log: String,
+        /// The folder links the tamper check accepted, by repository path; omitted when none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folder_links: Vec<String>,
     },
     SessionEnded {
         area: String,
@@ -203,6 +206,11 @@ impl EventLog {
         Ok(())
     }
 
+    /// The run's start time, as every event's `run` field holds it.
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+
     /// The time of the last event this writer wrote; the run's start before the first.
     pub fn last_time(&self) -> OffsetDateTime {
         match self.last.lock() {
@@ -265,8 +273,18 @@ pub fn render_text(e: &Envelope) -> String {
             "run started (factoryctl {version}), from area {from_area}, areas: {}",
             areas.join(", ")
         ),
-        Event::SessionStarted { area, session, log } => {
-            format!("area {area}: session {session} started ({log})")
+        Event::SessionStarted {
+            area,
+            session,
+            log,
+            folder_links,
+        } => {
+            let links = if folder_links.is_empty() {
+                String::new()
+            } else {
+                format!(", folder links accepted: {}", folder_links.join(", "))
+            };
+            format!("area {area}: session {session} started ({log}){links}")
         }
         Event::SessionEnded {
             area,

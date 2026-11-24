@@ -1,0 +1,101 @@
+//! What the driver checks before each session: no process of the build user is running, and
+//! the checkout's protected files are GitHub's (docs/04 `run`, "Sessions"; docs/06 layers 1 and 6).
+
+use std::io::ErrorKind;
+use std::path::Path;
+
+use crate::config::BuildConfig;
+use crate::github::Gh;
+use crate::protected::Protected;
+use crate::tamper::tamper_check;
+
+/// Lists the running processes of a user.
+pub trait ProcessProbe {
+    /// The pids of `user`'s processes (by real uid). An error means "cannot tell", which the
+    /// driver counts as stray processes.
+    fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String>;
+}
+
+/// The real probe: `/proc/<pid>/status`.
+pub struct ProcProbe;
+
+impl ProcessProbe for ProcProbe {
+    fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String> {
+        let uid = match nix::unistd::User::from_name(user) {
+            Ok(Some(u)) => u.uid.as_raw(),
+            Ok(None) => return Err(format!("no user {user}")),
+            Err(e) => return Err(format!("cannot look up user {user}: {e}")),
+        };
+        proc_processes(Path::new("/proc"), uid)
+    }
+}
+
+/// The pids under `proc` (a `/proc`) whose `status` gives `uid` as the real uid (the first
+/// field of `Uid:`). A process that ends while it is read is skipped; any other error, or a
+/// `status` without a readable `Uid:` line, is an error: the probe never answers "none" when
+/// it could not tell.
+///
+/// Not seen: processes `/proc` hides from the driver user (`hidepid=`): the build server must
+/// not mount `/proc` that way.
+pub fn proc_processes(proc: &Path, uid: u32) -> Result<Vec<u32>, String> {
+    let entries =
+        std::fs::read_dir(proc).map_err(|e| format!("cannot list {}: {e}", proc.display()))?;
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {}: {e}", proc.display()))?;
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let file = entry.path().join("status");
+        let text = match std::fs::read_to_string(&file) {
+            Ok(t) => t,
+            // The process ended between the listing and the read.
+            Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc_esrch()) => {
+                continue;
+            }
+            Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+        };
+        let real = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|f| f.parse::<u32>().ok())
+            .ok_or_else(|| format!("{}: no readable Uid line", file.display()))?;
+        if real == uid {
+            found.push(pid);
+        }
+    }
+    Ok(found)
+}
+
+/// `ESRCH`: reading the `status` of a process that has just ended.
+fn libc_esrch() -> i32 {
+    nix::errno::Errno::ESRCH as i32
+}
+
+/// The tamper check before a session.
+pub trait Tamper {
+    /// `Ok` with the folder links accepted, or every problem found.
+    fn check(&self) -> Result<Vec<String>, Vec<String>>;
+}
+
+/// The real check: the build's checkout against its base branch on GitHub.
+pub struct RealTamper<'a> {
+    pub gh: &'a dyn Gh,
+    pub cfg: &'a BuildConfig,
+    pub protected: &'a Protected,
+}
+
+impl Tamper for RealTamper<'_> {
+    fn check(&self) -> Result<Vec<String>, Vec<String>> {
+        tamper_check(
+            self.gh,
+            &self.cfg.repository,
+            &self.cfg.base_branch,
+            &self.cfg.checkout,
+            self.protected,
+            self.cfg.tamper.folder_links,
+        )
+    }
+}
