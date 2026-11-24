@@ -78,14 +78,9 @@ pub enum Entry {
         gid: u32,
         sha256: String,
     },
-    /// A symbolic link to a file out of the build user's reach: the text of its target, and the
-    /// final target's permission bits, owner and group. The target is never opened.
-    Link {
-        target: String,
-        mode: u32,
-        uid: u32,
-        gid: u32,
-    },
+    /// A symbolic link whose relative target stays, by its text alone, inside its item: the text
+    /// of its target. The target is never resolved; it is fingerprinted where it lies.
+    Link { target: String },
     /// A folder: its permission bits, its owner and group.
     Dir { mode: u32, uid: u32, gid: u32 },
     /// An item that does not exist, so that adding it later is a change.
@@ -127,12 +122,11 @@ impl TryFrom<RawEntry> for Entry {
                 gid,
                 sha256,
             }),
-            (RawKind::Link, Some(mode), Some((uid, gid)), None, Some(target)) => Ok(Entry::Link {
-                target,
-                mode,
-                uid,
-                gid,
-            }),
+            (RawKind::Link, None, None, None, Some(target))
+                if raw.uid.is_none() && raw.gid.is_none() =>
+            {
+                Ok(Entry::Link { target })
+            }
             (RawKind::Dir, Some(mode), Some((uid, gid)), None, None) => {
                 Ok(Entry::Dir { mode, uid, gid })
             }
@@ -504,7 +498,10 @@ impl Walker {
                 Ok(Kind::Missing) => {
                     return self.record(format!("{prefix}/{}", rel.join("/")), Entry::Absent);
                 }
-                Ok(Kind::Link) => return self.link(dir, part, key),
+                Ok(Kind::Link) => {
+                    let item = format!("{prefix}/{}", rel.join("/"));
+                    return self.link(dir, part, key, &item);
+                }
                 Ok(Kind::Dir(_)) => match dir.open(OsStr::new(part)) {
                     Ok(fd) => owned = Some(fd),
                     Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
@@ -514,11 +511,13 @@ impl Walker {
             }
         }
         let dir = owned.as_ref().unwrap_or(root);
-        self.node(dir, OsStr::new(last), format!("{key}/{last}"), 0, true);
+        let item = format!("{key}/{last}");
+        self.node(dir, OsStr::new(last), item.clone(), &item, 0);
     }
 
     /// The entry `name` in `dir`, and everything below it if it is a folder.
-    fn node(&mut self, dir: &Folder, name: &OsStr, key: String, depth: usize, top: bool) {
+    fn node(&mut self, dir: &Folder, name: &OsStr, key: String, item: &str, depth: usize) {
+        let top = depth == 0;
         if self.full {
             return;
         }
@@ -526,7 +525,7 @@ impl Walker {
             Err(e) => self.fail(format!("{key}: cannot read: {e}")),
             Ok(Kind::Missing) if top => self.record(key, Entry::Absent),
             Ok(Kind::Missing) => self.fail(format!("{key}: vanished while it was read")),
-            Ok(Kind::Link) => self.link(dir, name, key),
+            Ok(Kind::Link) => self.link(dir, name, key, item),
             Ok(Kind::Other(what)) => self.fail(format!("{key}: {what}, never read")),
             Ok(Kind::File) => match hash_regular(&dir.fd, name) {
                 Ok(entry) => self.record(key, entry),
@@ -561,36 +560,65 @@ impl Walker {
                         continue;
                     };
                     let child_key = format!("{key}/{text}");
-                    self.node(&sub, &child, child_key, depth + 1, false);
+                    self.node(&sub, &child, child_key, item, depth + 1);
                 }
             }
         }
     }
 
-    /// A link is accepted only when what it leads to is out of the build user's reach (see
-    /// [`resolve_link`]); it is recorded by its target text and that target's mode and owner.
-    fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String) {
+    /// A link inside the item `item` (a key): accepted only when its target text is relative and,
+    /// taken lexically from the link's folder, stays strictly inside `item` without a `..` that
+    /// undoes a name of its own (which could itself be a link). Nothing about the target is read:
+    /// a refusal names only the link.
+    fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String, item: &str) {
+        let refused = |key: &str| {
+            format!("{key}: a link in the build user's configuration may point only within {item}")
+        };
         let target = match readlinkat(dir.fd.as_fd(), Path::new(name.as_ref())) {
             Ok(target) => target,
             Err(e) => return self.fail(format!("{key}: cannot read the link: {e}")),
         };
-        let meta = match resolve_link(&dir.path, Path::new(&target), trusted_owner) {
-            Ok(meta) => meta,
-            Err(e) => return self.fail(format!("{key}: a link refused: {e}")),
+        let Ok(target) = target.into_string() else {
+            return self.fail(refused(&key));
         };
-        match target.into_string() {
-            Ok(target) => self.record(
-                key,
-                Entry::Link {
-                    target,
-                    mode: meta.mode,
-                    uid: meta.uid,
-                    gid: meta.gid,
-                },
-            ),
-            Err(_) => self.fail(format!("{key}: a link whose target is not UTF-8")),
+        if !lexically_within(&key, &target, item) {
+            return self.fail(refused(&key));
+        }
+        self.record(key, Entry::Link { target });
+    }
+}
+
+/// Whether the link at `key` whose text is `target` stays, by text alone, strictly inside the
+/// item `item`: relative, and every `..` taken from the link's own folder (real folders, walked
+/// without following), never from a name the target itself added.
+fn lexically_within(key: &str, target: &str, item: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let Some((folder, _)) = key.rsplit_once('/') else {
+        return false;
+    };
+    let mut parts: Vec<&str> = folder.split('/').collect();
+    let mut own = 0;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if own > 0 {
+                    return false;
+                }
+                parts.pop();
+            }
+            name => {
+                parts.push(name);
+                own += 1;
+            }
         }
     }
+    let resolved = parts.join("/");
+    resolved
+        .strip_prefix(item)
+        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
 }
 
 /// The files and folders of a git dir that git reads.
@@ -616,122 +644,6 @@ fn read_small_stat(dir: &OwnedFd, name: &str) -> Result<(Vec<u8>, FileStat), Str
         return Err(too_large());
     }
     Ok((content, st))
-}
-
-/// The most links followed resolving one link (as Linux's `MAXSYMLINKS`).
-pub const MAX_LINKS: usize = 40;
-
-/// Whether an entry with this owner and mode is out of the build user's reach: root's, and not
-/// writable by its group or others. A link is accepted only when its final target and every
-/// folder on the way to it pass.
-pub fn trusted_owner(uid: u32, mode: u32) -> bool {
-    uid == 0 && mode & 0o022 == 0
-}
-
-/// Resolves, as root and without opening anything, the link found in the folder `dir` whose
-/// text is `target`: every folder entered on the way (from `/`, the link's own folder included
-/// for a relative target) and the final target must pass `trusted`, and the final target must be
-/// a regular file. Every further link on the way is followed the same way, at most
-/// [`MAX_LINKS`]. The final target's mode and owner, or why the link is refused.
-fn resolve_link(dir: &Path, target: &Path, trusted: fn(u32, u32) -> bool) -> Result<Meta, String> {
-    use std::collections::VecDeque;
-    use std::os::unix::fs::MetadataExt;
-    fn parts(p: &Path) -> Vec<OsString> {
-        p.components()
-            .filter_map(|c| match c {
-                Component::Normal(n) => Some(n.to_os_string()),
-                Component::ParentDir => Some(OsString::from("..")),
-                _ => None,
-            })
-            .collect()
-    }
-    let start = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        dir.join(target)
-    };
-    let mut pending: VecDeque<OsString> = parts(&start).into();
-    let mut real = PathBuf::from("/");
-    let check_dir = |p: &Path| -> Result<(), String> {
-        let m = std::fs::symlink_metadata(p)
-            .map_err(|e| format!("its way through {} cannot be read: {e}", p.display()))?;
-        if trusted(m.uid(), m.mode() & 0o7777) {
-            Ok(())
-        } else {
-            Err(format!(
-                "its way passes through {}, which is not root's alone",
-                p.display()
-            ))
-        }
-    };
-    check_dir(&real)?;
-    let mut hops = 1;
-    while let Some(part) = pending.pop_front() {
-        if part == ".." {
-            real.pop();
-            continue;
-        }
-        let next = real.join(&part);
-        let m = std::fs::symlink_metadata(&next)
-            .map_err(|e| format!("its target {} cannot be read: {e}", next.display()))?;
-        let kind = m.file_type();
-        if kind.is_symlink() {
-            hops += 1;
-            if hops > MAX_LINKS {
-                return Err(format!("more than {MAX_LINKS} links to follow"));
-            }
-            let t = std::fs::read_link(&next)
-                .map_err(|e| format!("its target {} cannot be read: {e}", next.display()))?;
-            if t.is_absolute() {
-                real = PathBuf::from("/");
-            }
-            for p in parts(&t).into_iter().rev() {
-                pending.push_front(p);
-            }
-        } else if kind.is_dir() {
-            check_dir(&next)?;
-            real = next;
-        } else if !pending.is_empty() {
-            return Err(format!(
-                "its way passes through {}, not a folder",
-                next.display()
-            ));
-        } else {
-            let what = kind_of_meta(&m);
-            if what != "a regular file" {
-                return Err(format!("it leads to {what}: {}", next.display()));
-            }
-            if !trusted(m.uid(), m.mode() & 0o7777) {
-                return Err(format!(
-                    "it leads to {}, which is not root's alone",
-                    next.display()
-                ));
-            }
-            return Ok(Meta {
-                mode: m.mode() & 0o7777,
-                uid: m.uid(),
-                gid: m.gid(),
-            });
-        }
-    }
-    Err(format!("it leads to a folder: {}", real.display()))
-}
-
-/// What a resolved target is, for a refusal.
-fn kind_of_meta(m: &std::fs::Metadata) -> &'static str {
-    use std::os::unix::fs::FileTypeExt;
-    let t = m.file_type();
-    if t.is_file() {
-        "a regular file"
-    } else if t.is_fifo() {
-        "a fifo"
-    } else if t.is_socket() {
-        "a socket"
-    } else if t.is_block_device() || t.is_char_device() {
-        "a device"
-    } else {
-        "something that is not a regular file"
-    }
 }
 
 /// What `name` in `dir` is, without following it.

@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare, trusted_owner};
+use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare};
 
 /// A build user's home and a checkout under one temporary folder, with the usual files.
 struct Fixture {
@@ -168,132 +168,129 @@ fn removed_file_detected() {
 
 #[test]
 fn symlink_not_followed() {
-    // A link to a root-owned file (every folder on the way root's, none writable by others) is
-    // recorded by its target text and the target's mode and owner: the target is never opened.
+    // A relative link that stays, by its text alone, inside its item is recorded by its target
+    // text; its target is fingerprinted where it lies, as part of the item.
     let f = Fixture::new();
-    symlink("/etc/shadow", f.home().join(".claude/settings.local.json")).unwrap();
-    let shadow = fs::symlink_metadata("/etc/shadow").unwrap();
+    symlink("style.md", f.home().join(".claude/rules/alias.md")).unwrap();
+    fs::create_dir_all(f.home().join(".claude/rules/sub")).unwrap();
+    symlink("../style.md", f.home().join(".claude/rules/sub/up.md")).unwrap();
+    symlink("sub", f.home().join(".claude/rules/folder")).unwrap();
     let got = f.collect();
-    use std::os::unix::fs::MetadataExt;
-    assert_eq!(
-        got.0["home/.claude/settings.local.json"],
-        Entry::Link {
-            target: "/etc/shadow".to_string(),
-            mode: shadow.mode() & 0o7777,
-            uid: 0,
-            gid: shadow.gid(),
-        }
-    );
-}
-
-#[test]
-fn trusted_owner_decision() {
-    let rows: Vec<(&str, u32, u32, bool)> = vec![
-        ("root, 0644", 0, 0o644, true),
-        ("root, 0755", 0, 0o755, true),
-        ("root, 0640", 0, 0o640, true),
-        ("root, setuid 04755", 0, 0o4755, true),
-        ("root, group-writable", 0, 0o664, false),
-        ("root, writable by others", 0, 0o646, false),
-        ("root, sticky and writable by all", 0, 0o1777, false),
-        ("the build user, 0644", 1000, 0o644, false),
-        ("another user, 0444", 1, 0o444, false),
-    ];
-    let mut failures = Vec::new();
-    for (name, uid, mode, want) in rows {
-        if trusted_owner(uid, mode) != want {
-            failures.push(format!("{name}: want {want}"));
-        }
+    for (key, target) in [
+        ("home/.claude/rules/alias.md", "style.md"),
+        ("home/.claude/rules/sub/up.md", "../style.md"),
+        ("home/.claude/rules/folder", "sub"),
+    ] {
+        assert_eq!(
+            got.0[key],
+            Entry::Link {
+                target: target.to_string()
+            },
+            "{key}"
+        );
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(matches!(
+        got.0["home/.claude/rules/style.md"],
+        Entry::File { .. }
+    ));
 }
 
 #[test]
-fn untrusted_links_refused() {
-    let rows: Vec<(&str, Change, &str, &str)> = vec![
+fn links_leaving_their_item_refused() {
+    let rows: Vec<(&str, &str, &str, &str)> = vec![
         (
-            "to a build-user file (mode 000: never opened)",
-            |f| {
-                let secret = f.tmp.path().join("secret");
-                fs::write(&secret, "x").unwrap();
-                set_mode(&secret, 0o000);
-                symlink(&secret, f.home().join(".claude/rules/shadow.md")).unwrap();
-            },
-            "home/.claude/rules/shadow.md",
-            "not root's alone",
+            "escaping with ..",
+            ".claude/rules/esc",
+            "../../x",
+            "home/.claude/rules",
         ),
         (
-            "dangling",
-            |f| symlink("/nonexistent/x", f.home().join(".claude/rules/gone.md")).unwrap(),
-            "home/.claude/rules/gone.md",
-            "cannot be read",
+            "absolute, to a root file",
+            ".claude/rules/shadow.md",
+            "/etc/shadow",
+            "home/.claude/rules",
         ),
         (
-            "relative, so through the build user's folders",
-            |f| {
-                fs::write(f.home().join(".claude/rules/real.md"), "x").unwrap();
-                symlink("real.md", f.home().join(".claude/rules/rel.md")).unwrap();
-            },
-            "home/.claude/rules/rel.md",
-            "not root's alone",
+            "a magic link",
+            ".claude/rules/cwd",
+            "/proc/self/cwd",
+            "home/.claude/rules",
         ),
         (
-            "through a build-user link to a root file",
-            |f| {
-                let hop = f.tmp.path().join("hop");
-                symlink("/etc/passwd", &hop).unwrap();
-                symlink(&hop, f.home().join(".claude/rules/hop.md")).unwrap();
-            },
-            "home/.claude/rules/hop.md",
-            "not root's alone",
+            "absolute, into the item itself",
+            ".claude/rules/abs.md",
+            "/home/x/.claude/rules/style.md",
+            "home/.claude/rules",
         ),
         (
-            "to a root folder",
-            |f| symlink("/etc", f.home().join(".claude/rules/etc")).unwrap(),
-            "home/.claude/rules/etc",
-            "a folder",
+            "the item folder itself",
+            ".claude/rules/self",
+            ".",
+            "home/.claude/rules",
         ),
         (
-            "to a device",
-            |f| symlink("/dev/null", f.home().join(".claude/rules/null")).unwrap(),
-            "home/.claude/rules/null",
-            "a device",
+            "a .. after a name of its own (that name could be a link)",
+            ".claude/rules/c.md",
+            "sub/../style.md",
+            "home/.claude/rules",
         ),
         (
-            "a loop",
-            |f| {
-                let a = f.home().join(".claude/rules/l1");
-                symlink(f.home().join(".claude/rules/l2"), &a).unwrap();
-                symlink(&a, f.home().join(".claude/rules/l2")).unwrap();
-            },
-            "home/.claude/rules/l1",
-            "",
+            "dangling out of the item",
+            ".claude/rules/gone.md",
+            "../nowhere",
+            "home/.claude/rules",
         ),
         (
-            "~/.claude itself a link",
-            |f| {
-                fs::rename(f.home().join(".claude"), f.tmp.path().join("real-claude")).unwrap();
-                symlink(f.tmp.path().join("real-claude"), f.home().join(".claude")).unwrap();
-            },
-            "home/.claude",
-            "not root's alone",
+            "an item that is a link",
+            ".claude/settings.json",
+            "rules/style.md",
+            "home/.claude/settings.json",
+        ),
+        (
+            "into another item",
+            ".claude/agents/a.md",
+            "../rules/style.md",
+            "home/.claude/agents",
         ),
     ];
     let mut failures = Vec::new();
-    for (name, make, key, why) in rows {
+    for (name, path, target, item) in rows {
         let f = Fixture::new();
-        make(&f);
+        fs::create_dir_all(f.home().join(".claude/rules/sub")).unwrap();
+        fs::create_dir_all(f.home().join(".claude/agents")).unwrap();
+        let link = f.home().join(path);
+        let _ = fs::remove_file(&link);
+        symlink(target, &link).unwrap();
+        let key = format!("home/{path}");
+        let want =
+            format!("{key}: a link in the build user's configuration may point only within {item}");
         match collect(&f.sources()) {
-            Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.get(key))),
+            Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.get(&key))),
             Err(errors) => {
-                if !errors
-                    .iter()
-                    .any(|e| e.starts_with(&format!("{key}: ")) && e.contains(why))
-                {
+                if !errors.contains(&want) {
                     failures.push(format!("{name}: {}", joined(&errors)));
+                }
+                // Nothing about the target: not its text, nor anything read from it.
+                if errors
+                    .iter()
+                    .any(|e| target.starts_with('/') && e.contains(target))
+                {
+                    failures.push(format!("{name}: names the target: {}", joined(&errors)));
                 }
             }
         }
+    }
+    // A linked ~/.claude is refused the same way, and not entered.
+    let g = Fixture::new();
+    fs::rename(g.home().join(".claude"), g.tmp.path().join("real-claude")).unwrap();
+    symlink(g.tmp.path().join("real-claude"), g.home().join(".claude")).unwrap();
+    let errors = g.errors();
+    if !errors.iter().any(|e| {
+        e.starts_with(
+            "home/.claude: a link in the build user's configuration may point only within",
+        )
+    }) {
+        failures.push(format!("a linked ~/.claude: {}", joined(&errors)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -534,7 +531,7 @@ fn worktree_gitdir_outside_refused() {
 #[test]
 fn round_trip_json() {
     let f = Fixture::new();
-    symlink("/etc/shadow", f.home().join(".claude/rules/link")).unwrap();
+    symlink("style.md", f.home().join(".claude/rules/link")).unwrap();
     let fp = f.collect();
     let json = serde_json::to_string(&fp).unwrap();
     assert!(json.contains(r#""kind":"file""#), "{json}");
@@ -551,7 +548,7 @@ fn round_trip_json() {
         r#"{"a":{"kind":"fifo"}}"#,
         r#"{"a":{"kind":"dir"}}"#,
         r#"{"a":{"kind":"link","target":"x","mode":1}}"#,
-        r#"{"a":{"kind":"link","target":"x","mode":1,"uid":0,"gid":0,"sha256":"00"}}"#,
+        r#"{"a":{"kind":"link","target":"x","uid":0}}"#,
     ] {
         assert!(
             serde_json::from_str::<Fingerprint>(bad).is_err(),
