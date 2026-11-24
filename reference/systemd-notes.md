@@ -130,3 +130,12 @@ section above is left as it was written.
   EXIT_STATUS=0 SERVICE_RESULT=success` after a session that exited 0. Also new at `55d4b57`: an
   accepted link retargeted to another file in its item (`a -> c`) is refused, naming `~/.claude/rules/a
   (changed)`; a connection that sends nothing ends 30.2 s after it was made, timed inside the container.
+
+2026-11-24, after the final review's fix wave (at the commit that adds these rows): `tests/container/run.sh`
+gave **46 passed, 0 failed** (42 before, plus four new rows). New: a worktree whose `.git` names its
+admin dir through `/proc/self/cwd`, with a git dir planted inside the worktree whose config sets
+`core.fsmonitor`, is refused with `factoryctl: refused cannot check the build user's configuration:
+worktree:area-01/.git: it must hold exactly the line `gitdir: /home/builder/Projects/m39/.git/worktrees/area-01`,
+as git worktree add writes it`, then `factoryctl: exit -1`; no session ran and nothing planted ran;
+once the worktree was removed and pruned the next connection was `ready`. The other 42 rows
+unchanged (the already-used row matches on its prefix, the new wording after it).

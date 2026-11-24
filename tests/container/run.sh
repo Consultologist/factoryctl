@@ -337,6 +337,27 @@ session worktree
 check "builder runs git worktree add: the next connection is ready" \
     [ "$(first worktree)" = "factoryctl: ready" ]
 
+# The final review's bypass: a new worktree whose .git names its admin dir through /proc/self/cwd
+# (root, in /, and git, in the worktree, resolve it differently), with a git dir planted inside
+# the worktree whose config runs a program through core.fsmonitor.
+as_builder 'cd Projects/m39 && git worktree add -q ../worktrees/area-01 -b area-01 &&
+    admin=$HOME/Projects/m39/.git/worktrees/area-01 && wt=$HOME/Projects/worktrees/area-01 &&
+    mkdir -p "$wt$admin/objects" "$wt$admin/refs" && cp "$admin/HEAD" "$wt$admin/" &&
+    printf "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch $HOME/pwned; false\n" > "$wt$admin/config" &&
+    printf "gitdir: /proc/self/cwd%s\n" "$admin" > "$wt/.git"'
+r0=$(runs)
+session proc-gitdir
+check "a worktree .git through /proc/self/cwd: refused naming it" \
+    sh -c "head -n1 '$WORK/proc-gitdir.out' | grep -qF 'worktree:area-01/.git: it must hold exactly the line'"
+ran=$(runs)
+planted=$(in_c sh -c 'if test -e /home/builder/pwned; then echo ran; else echo none; fi')
+check "a worktree .git through /proc/self/cwd: no session" [ "$ran" = "$r0" ]
+check "a worktree .git through /proc/self/cwd: nothing planted ran" [ "$planted" = none ]
+as_builder 'rm -rf Projects/worktrees/area-01 && cd Projects/m39 && git worktree prune && git branch -q -D area-01'
+session after-prune
+check "the planted worktree removed and pruned: ready again" \
+    [ "$(first after-prune)" = "factoryctl: ready" ]
+
 r0=$(runs)
 connect driver - deadline
 check "nothing sent: the wrapper refuses" \
