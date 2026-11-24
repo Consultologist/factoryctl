@@ -44,8 +44,9 @@ pub fn control_line(head: &str, body: &[u8]) -> String {
 }
 
 /// Appends `bytes` to `out`, escaping as `\xNN` every byte below 0x20, 0x7f, the backslash and
-/// every byte that is not part of valid UTF-8, so the text holds no line break or other control
-/// character and reads back unambiguously. Stops before the first character or escape that
+/// every byte that is not part of valid UTF-8, and as `\u{XXXX}` the C1 controls and the bidi
+/// overrides and isolates (they reach the owner's terminal and notifications), so the text holds
+/// no line break or other control character and reads back unambiguously. Stops before the first character or escape that
 /// would take `out` past `limit` bytes, and then returns `false`.
 pub fn escape_into(out: &mut String, bytes: &[u8], limit: usize) -> bool {
     let push = |out: &mut String, piece: &str| {
@@ -59,6 +60,8 @@ pub fn escape_into(out: &mut String, bytes: &[u8], limit: usize) -> bool {
         for c in chunk.valid().chars() {
             let ok = if c < ' ' || c == '\x7f' || c == '\\' {
                 push(out, &format!("\\x{:02x}", c as u32))
+            } else if is_unicode_control(c) {
+                push(out, &format!("\\u{{{:04x}}}", c as u32))
             } else {
                 push(out, c.encode_utf8(&mut [0; 4]))
             };
@@ -73,4 +76,10 @@ pub fn escape_into(out: &mut String, bytes: &[u8], limit: usize) -> bool {
         }
     }
     true
+}
+
+/// A C1 control (U+0080 to U+009F), or a bidi override or isolate (U+202A to U+202E, U+2066 to
+/// U+2069).
+fn is_unicode_control(c: char) -> bool {
+    matches!(c, '\u{80}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
