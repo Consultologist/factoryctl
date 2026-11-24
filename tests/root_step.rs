@@ -239,7 +239,7 @@ fn decide_table() {
                 ..clean()
             },
             Want::Refuse(&[
-                "this accept request was already used: remove it and run factoryctl accept config m39 again",
+                "this accept request was already used (the driver withdraws it when the session ends): run factoryctl accept config m39 again",
             ]),
         ),
         (

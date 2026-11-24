@@ -132,8 +132,8 @@ pub fn decide(i: RootInputs) -> RootDecision {
         && b.nonce == *n
     {
         return Refuse(format!(
-            "this accept request was already used: remove it and run factoryctl accept config {} \
-             again",
+            "this accept request was already used (the driver withdraws it when the session \
+             ends): run factoryctl accept config {} again",
             i.build
         ));
     }
