@@ -223,6 +223,8 @@ session ready
 check "nothing changed: first line ready" [ "$(first ready)" = "factoryctl: ready" ]
 check "nothing changed: the stub's two lines" \
     sh -c "grep -q '\"subtype\":\"init\",\"uid\":$(in_c id -u builder),\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/m39\"' '$WORK/ready.out' && grep -qF '\"result\":\"stub\"' '$WORK/ready.out'"
+check "nothing changed: housekeeping's line carries git's whole message" \
+    has ready "housekeeping: git fetch --prune origin failed (exit 128): fatal: 'origin' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
 check "nothing changed: the session ran once, as builder" [ "$(runs)" = "$((r0 + 1))" ]
 check "nothing changed: last line factoryctl: exit 0" [ "$(last ready)" = "factoryctl: exit 0" ]
 check "nothing changed: exactly one exit line (the wrapper prints none)" \
