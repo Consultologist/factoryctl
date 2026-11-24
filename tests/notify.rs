@@ -108,10 +108,41 @@ fn ntfy_argv() {
             "Title: aX-Evil: 1b",
             "https://ntfy.sh/topic",
         ),
+        (
+            "nul and tab dropped",
+            "https://ntfy.sh",
+            "topic",
+            "a\0b\tc",
+            "Title: abc",
+            "https://ntfy.sh/topic",
+        ),
+        (
+            "server starting with a dash",
+            "-evil",
+            "topic",
+            "T",
+            "Title: T",
+            "-evil/topic",
+        ),
+        (
+            "topic starting with a dash",
+            "https://ntfy.sh",
+            "-evil",
+            "T",
+            "Title: T",
+            "https://ntfy.sh/-evil",
+        ),
     ];
     for (name, server, topic, title, header, url) in rows {
+        let args = ntfy_args(server, topic, title);
+        let at = args.iter().position(|a| a == url).expect("url present");
+        assert_eq!(args[at - 1], "--url", "row {name}");
+        assert!(
+            !args.iter().any(|a| a == server || a == topic),
+            "row {name}: a bare server or topic is an argument"
+        );
         assert_eq!(
-            ntfy_args(server, topic, title),
+            args,
             [
                 "-fsS",
                 "-m",
