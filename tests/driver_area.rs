@@ -336,9 +336,8 @@ fn mark_built_failure_needs_owner() {
         Next::NeedsOwner(
             OwnerReason::GithubError,
             Some(12),
-            format!(
-                "PR #12 merged as merge-commit, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
-            )
+            "PR #12 merged as merge-commit, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
+                .to_string()
         )
     );
     let puts = writes(&gh)
