@@ -1325,3 +1325,19 @@ fn claude_json_projected() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn linked_git_worktrees_refused() {
+    let f = Fixture::new();
+    let real = f.tmp.path().join("real-worktrees");
+    fs::create_dir_all(&real).unwrap();
+    symlink(&real, f.checkout().join(".git/worktrees")).unwrap();
+    let errors = f.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("checkout/.git/worktrees: ") && e.contains("link")),
+        "{}",
+        joined(&errors)
+    );
+}

@@ -3,7 +3,8 @@
 //! whose configuration changed since the owner accepted it (docs/06-safety.md, layer 6).
 //!
 //! It runs as root on files the build user, and so any session, controls. So it never follows a
-//! link (a link is recorded by its target text), never opens anything but a regular file or a
+//! link (a link must point, by its text alone, within its item, and is recorded by its target
+//! text; a link where git reads a config is refused), never opens anything but a regular file or a
 //! folder (a fifo, socket or device is an error, never a read that can hang), reads within bounds,
 //! and reports every problem rather than passing what it could not read.
 
@@ -344,7 +345,8 @@ impl Walker {
                     }
                 }
             }
-            // A link or a file is recorded as what it is; anything else is an error.
+            // A file is recorded as what it is; a link (it is the item itself) and anything else
+            // are refused.
             Ok(_) => self.item(git, git_key, &["worktrees"]),
         }
     }
@@ -1226,10 +1228,12 @@ fn key_name(line: &[u8]) -> Option<(String, &[u8])> {
 }
 
 /// The names in the folder `dir`, sorted, without `.` and `..`; an error past [`MAX_ENTRIES`]
-/// names, so a huge folder is never held in memory.
+/// names, so a huge folder is never held in memory. The folder is opened anew (`.`), not
+/// duplicated: a duplicate would share the caller's file offset, so a second listing would
+/// depend on the first having rewound it.
 fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
-    let dup = dir.try_clone().map_err(|e| format!("cannot list: {e}"))?;
-    let mut d = nix::dir::Dir::from_fd(dup).map_err(|e| format!("cannot list: {e}"))?;
+    let own = open_dir(dir, ".").map_err(|e| format!("cannot list: {e}"))?;
+    let mut d = nix::dir::Dir::from_fd(own).map_err(|e| format!("cannot list: {e}"))?;
     let mut names = Vec::new();
     for entry in d.iter() {
         let entry = entry.map_err(|e| format!("cannot list: {e}"))?;
@@ -1254,4 +1258,22 @@ fn fs_canonical(path: &Path) -> Option<PathBuf> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_twice_lists_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+        }
+        let fd = open_source(tmp.path()).unwrap();
+        let first = list(&fd).unwrap();
+        let second = list(&fd).unwrap();
+        assert_eq!(first, vec!["a", "b", "c"]);
+        assert_eq!(second, first);
+    }
 }
