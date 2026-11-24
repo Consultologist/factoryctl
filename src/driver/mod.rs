@@ -342,8 +342,11 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             reason,
             detail,
         };
-    let ended =
-        |exit_code: i32, reason: SessionEndReason| ended_with(exit_code, reason, String::new());
+    // An accept request present now is spent by this session, used or not.
+    let had_request = !matches!(
+        std::fs::symlink_metadata(d.paths.accept_config()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
     let result = d.starter.session(&d.cfg.name, area, &log);
     // The session has ended: driver.json no longer shows one running. A failed write is only
     // printed: the next session's write, before it starts, stops the run if it fails too.
@@ -352,19 +355,36 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     if let Err(e) = status.write(d.paths) {
         eprintln!("factoryctl: {e}");
     }
-    let reply = match result {
-        Ok(run) => {
-            // The root step accepted the build user's configuration: the request is spent.
-            if let Some(paths) = run.accepted {
-                if let Err(e) = remove_accept_request(d.paths) {
-                    let (code, reason) = ended_as(&run.reply, &log);
-                    emit(d, ended(code, reason))?;
-                    return owner(d, area, OwnerReason::Config, e);
-                }
-                emit(d, Event::ConfigAccepted { paths })?;
-            }
-            run.reply
+    // The request is removed after every session that had one, on every path: accepted by
+    // the root step (`config_accepted`), or not used and withdrawn, so a leftover request can
+    // never be accepted by a later session.
+    let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
+    let mut withdrawn = String::new();
+    if had_request || accepted.is_some() {
+        if let Err(e) = remove_accept_request(d.paths) {
+            let (code, reason) = match &result {
+                Ok(run) => ended_as(&run.reply, &log),
+                Err(_) => (NO_EXIT_CODE, SessionEndReason::Failed),
+            };
+            emit(d, ended_with(code, reason, String::new()))?;
+            return owner(d, area, OwnerReason::Config, e);
         }
+        match accepted {
+            Some(paths) => emit(d, Event::ConfigAccepted { paths })?,
+            None => {
+                withdrawn = format!(
+                    "the accept request was not used and was withdrawn: run `factoryctl accept \
+                     config {}` again",
+                    d.cfg.name
+                );
+                note(&log, &format!("factoryctl-driver: {withdrawn}"));
+            }
+        }
+    }
+    let ended =
+        |exit_code: i32, reason: SessionEndReason| ended_with(exit_code, reason, withdrawn.clone());
+    let reply = match result {
+        Ok(run) => run.reply,
         Err(e) => {
             note(&log, &format!("factoryctl: the session did not run: {e}"));
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
@@ -383,8 +403,12 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         }
         // Advisory: the session could have written it. A failed session, then the wait.
         SessionReply::LateRefused(why) => {
-            let detail = format!("the service said refused: {why} (unverified)");
-            note(&log, &format!("factoryctl-driver: {detail}"));
+            let said = format!("the service said refused: {why} (unverified)");
+            note(&log, &format!("factoryctl-driver: {said}"));
+            let detail = match withdrawn.as_str() {
+                "" => said,
+                w => format!("{said}; {w}"),
+            };
             emit(
                 d,
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),

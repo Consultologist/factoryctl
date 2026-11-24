@@ -1405,3 +1405,54 @@ fn late_refused_is_a_failed_session() {
     );
     assert!(!names(&w).contains(&"stopped_for_owner".to_string()));
 }
+
+/// An accept request the root step did not use is withdrawn after the session, on every path,
+/// so it can never be accepted by a later session: removed, noted in the session log and in
+/// `session_ended`'s detail.
+#[test]
+fn unused_accept_request_withdrawn() {
+    type Row = (&'static str, Option<SessionRun>);
+    let rows: Vec<Row> = vec![
+        ("starter error", None),
+        ("exit 0 without accepted", Some(exited(0))),
+    ];
+    for (name, first) in rows {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        std::fs::write(w.paths.accept_config(), "accept\n").unwrap();
+        let starter = FakeStarter::new();
+        match first {
+            Some(r) => starter.push_session(r, &[]),
+            None => {
+                starter.push_session_err("cannot connect to the session socket");
+                starter.push_session_err("cannot connect to the session socket");
+            }
+        }
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert!(!w.paths.accept_config().exists(), "row {name}: withdrawn");
+        let detail = events(&w)
+            .into_iter()
+            .find_map(|e| match e.event {
+                Event::SessionEnded { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            detail.contains("withdrawn") && detail.contains("factoryctl accept config m39"),
+            "row {name}: {detail}"
+        );
+        let log = w
+            .paths
+            .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.contains("withdrawn"), "row {name}: {text}");
+        assert!(
+            !events(&w)
+                .iter()
+                .any(|e| matches!(e.event, Event::ConfigAccepted { .. })),
+            "row {name}"
+        );
+    }
+}
