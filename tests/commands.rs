@@ -2421,6 +2421,16 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
             !RunLock::is_held_in(&fx.lock_dir, "m39").unwrap(),
             "row {row}"
         );
+        // Best effort, in the background: `driver.json` names the exit.
+        let last_exit = DriverStatus::read(&fx.paths)
+            .unwrap()
+            .and_then(|s| s.last_exit);
+        let want = background.then_some(5);
+        assert_eq!(last_exit, want, "row {row}");
+        if let Some(s) = DriverStatus::read(&fx.paths).unwrap() {
+            assert_eq!(s.mode, Mode::Background, "row {row}");
+            assert_eq!((s.session, s.area), (None, None), "row {row}");
+        }
     }
 }
 
@@ -2499,5 +2509,13 @@ fn systemctl_error_hints_the_runtime_folder() {
     let hint = run::runtime_hint("Failed to connect to bus: No medium found", "driver", 1001);
     assert!(hint.contains("machinectl shell driver@"), "{hint}");
     assert!(hint.contains("XDG_RUNTIME_DIR=/run/user/1001"), "{hint}");
+    // Read right for both uses: a `systemctl` failure and the run lock.
+    assert!(
+        hint.contains(
+            "The driver user's runtime folder /run/user/1001 is needed (for `systemctl --user` \
+             and the run lock)"
+        ),
+        "{hint}"
+    );
     assert_eq!(run::runtime_hint("Unit not found", "driver", 1001), "");
 }

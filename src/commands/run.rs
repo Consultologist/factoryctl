@@ -11,14 +11,14 @@ use crate::driver::{
     ConfigMeta, Driver, Preflight, ProcProbe, RealTamper, Refusal, RunEnd, SystemMeta, preflight,
     record_setup_failure, run_driver,
 };
-use crate::events::EventLog;
+use crate::events::{EventLog, rfc3339};
 use crate::gate::run::{Clock, SystemClock};
 use crate::github::cli::GhCli;
 use crate::guard::CONFIG_DIR;
 use crate::notify::{Notifier, Ntfy, SilenceWatch};
 use crate::protected::Protected;
 use crate::session::SocketStarter;
-use crate::state::{Mode, RunLock, StatePaths, lock, write_atomic};
+use crate::state::{DriverStatus, Mode, RunLock, StatePaths, lock, write_atomic};
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -386,7 +386,8 @@ fn foreground_inner(
         Ok(l) => l,
         Err(code) => return code,
     };
-    let log = match EventLog::open(&paths, &cfg.name, time::OffsetDateTime::now_utc()) {
+    let started = time::OffsetDateTime::now_utc();
+    let log = match EventLog::open(&paths, &cfg.name, started) {
         // A closed pipe is not an error of the build: the line is dropped.
         Ok(l) => l.with_echo(|line| {
             let _ = writeln!(std::io::stdout(), "{}", plain(line));
@@ -397,6 +398,18 @@ fn foreground_inner(
             let problems = [format!("{}: {e}", paths.driver_log().display())];
             print_problems(err, &problems);
             notify_early(&setup, &problems, err);
+            // Best effort, for `status`: a failure here is ignored (the error is out already).
+            if background {
+                let _ = DriverStatus {
+                    run: rfc3339(started),
+                    mode: Mode::Background,
+                    area: None,
+                    session: None,
+                    session_started: None,
+                    last_exit: Some(5),
+                }
+                .write(&paths);
+            }
             return 5;
         }
     };

@@ -22,9 +22,9 @@ pub fn dir_for(uid: u32) -> PathBuf {
 /// when `systemctl --user` or the run lock fails for want of it.
 pub fn runtime_folder_hint(user: &str, uid: u32) -> String {
     format!(
-        " `systemctl --user` and the run lock need the driver user's runtime folder \
-         (/run/user/{uid}): run this from {user}'s own session (`sudo machinectl shell {user}@`), \
-         or with `XDG_RUNTIME_DIR=/run/user/{uid}` set, and make sure {user} lingers \
+        " The driver user's runtime folder /run/user/{uid} is needed (for `systemctl --user` and \
+         the run lock): run this from {user}'s own session (`sudo machinectl shell {user}@`), or \
+         with `XDG_RUNTIME_DIR=/run/user/{uid}` set, and make sure {user} lingers \
          (`sudo loginctl enable-linger {user}`)."
     )
 }
