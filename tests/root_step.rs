@@ -709,6 +709,14 @@ fn repository_in_binds_refused() {
         "repo:Projects/consultologist-agents/.git/hooks/post-checkout (added)",
     );
     fs::remove_file(agents.join("hooks/post-checkout")).unwrap();
+    // A repository nested in the checkout is searched for too.
+    let tools = w.checkout().join("tools/.git/hooks");
+    fs::create_dir_all(&tools).unwrap();
+    assert_refused(
+        &w.run(),
+        "repo:Projects/Consultologist-Blazor/tools/.git/hooks (added)",
+    );
+    fs::remove_dir_all(w.checkout().join("tools")).unwrap();
     let other = w.home().join("Projects/other");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join(".git"), "gitdir: /x\n").unwrap();

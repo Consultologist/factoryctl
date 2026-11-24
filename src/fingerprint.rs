@@ -1,8 +1,8 @@
 //! The fingerprint of a build's configuration: the whole template every session's home is filled
 //! from, and what git reads in the checkout, its worktrees and every git repository of the
-//! persistent folders, hashed so that the session
-//! service's root step can refuse a session whose configuration changed since the owner accepted
-//! it (docs/06-safety.md, layer 6). The build user's real home is never read.
+//! persistent folders, hashed so that the session service's root step can refuse a session whose
+//! configuration changed since the owner accepted it (docs/06-safety.md, layer 6). The build
+//! user's real home is never read.
 //!
 //! It runs as root on files the build user, and so any session, controls. So it never follows a
 //! link (a link must point, by its text alone, within its item, and is recorded by its target
@@ -491,10 +491,25 @@ impl Walker {
                 self.fail(format!("{prefix}: named twice"));
                 continue;
             }
+            // Opened from `/` one component at a time: a folder on the way swapped for a link is
+            // refused, not followed.
+            let root = match open_canonical_dir(repo) {
+                Ok(fd) => Folder {
+                    fd,
+                    path: repo.clone(),
+                },
+                Err(e) => {
+                    self.fail(format!(
+                        "{prefix}: cannot open {} without following a link: {e}",
+                        repo.display()
+                    ));
+                    continue;
+                }
+            };
             // Its own worktrees' `commondir` must name this repository's `.git`: the main
             // `.git` for the time of this repository, then the checkout's again.
             let checkout_git = self.main_git.replace(repo.join(".git"));
-            self.checkout(repo, &prefix, None);
+            self.checkout_in(&root, &prefix, None);
             self.main_git = checkout_git;
         }
     }
@@ -503,7 +518,6 @@ impl Walker {
     /// it is one), and for the main checkout (`worktree` `None`; otherwise the worktree folder's
     /// name) every `.git/worktrees/<n>/config`.
     fn checkout(&mut self, folder: &Path, prefix: &str, worktree: Option<&str>) {
-        let main = worktree.is_none();
         let root = match open_source(folder) {
             Ok(fd) => Folder {
                 fd,
@@ -517,6 +531,12 @@ impl Walker {
                 ));
             }
         };
+        self.checkout_in(&root, prefix, worktree);
+    }
+
+    /// [`Walker::checkout`] in the folder `root`, already open.
+    fn checkout_in(&mut self, root: &Folder, prefix: &str, worktree: Option<&str>) {
+        let main = worktree.is_none();
         let git_key = format!("{prefix}/.git");
         match kind(&root.fd, ".git") {
             Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&git_key))),
@@ -545,7 +565,7 @@ impl Walker {
                         shown(&git_key)
                     ));
                 };
-                let git = match self.gitdir(&root, &git_key, name) {
+                let git = match self.gitdir(root, &git_key, name) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{}: {e}", shown(&git_key))),
                 };
@@ -1532,10 +1552,16 @@ fn key_name(line: &[u8]) -> Option<(String, &[u8])> {
 }
 
 /// The names in the folder `dir`, sorted, without `.` and `..`; an error past [`MAX_ENTRIES`]
-/// names, so a huge folder is never held in memory. The folder is opened anew (`.`), not
+/// names ([`list_at_most`]).
+pub(crate) fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
+    list_at_most(dir, MAX_ENTRIES)
+}
+
+/// The names in the folder `dir`, sorted, without `.` and `..`; an error past `max` names, so a
+/// huge folder is never held in memory. The folder is opened anew (`.`), not
 /// duplicated: a duplicate would share the caller's file offset, so a second listing would
 /// depend on the first having rewound it.
-pub(crate) fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
+pub(crate) fn list_at_most(dir: &OwnedFd, max: usize) -> Result<Vec<OsString>, String> {
     let own = open_dir(dir, ".").map_err(|e| format!("cannot list: {e}"))?;
     let mut d = nix::dir::Dir::from_fd(own).map_err(|e| format!("cannot list: {e}"))?;
     let mut names = Vec::new();
@@ -1546,8 +1572,8 @@ pub(crate) fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
         if bytes == b"." || bytes == b".." {
             continue;
         }
-        if names.len() >= MAX_ENTRIES {
-            return Err(format!("holds more than {MAX_ENTRIES} entries"));
+        if names.len() >= max {
+            return Err(format!("holds more than {max} entries"));
         }
         names.push(OsStr::from_bytes(bytes).to_os_string());
     }

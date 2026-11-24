@@ -381,10 +381,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         env.above_stop,
         &home,
     );
-    let repositories = find_repositories(
-        &cfg.home.binds,
-        &[cfg.checkout.clone(), cfg.worktrees.clone()],
-    );
+    let repositories = find_repositories(&cfg.home.binds, &cfg.checkout, &cfg.worktrees);
     let now = match (worktrees, repositories) {
         (Ok(w), Ok(repositories)) => {
             let mut checkouts = vec![cfg.checkout.clone()];

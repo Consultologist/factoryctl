@@ -729,6 +729,25 @@ fn repo_config_allow_list() {
             }
         }
     }
+    // A repository whose path goes through a link is refused: it is opened one component at a
+    // time, never following a link.
+    let f = Fixture::new();
+    let real = f.home().join("real");
+    fs::create_dir_all(real.join("x/.git/hooks")).unwrap();
+    fs::create_dir_all(f.home().join("Projects")).unwrap();
+    symlink(&real, f.home().join("Projects/L")).unwrap();
+    let through = f.home().join("Projects/L/x");
+    match collect(&f.with_repos(std::slice::from_ref(&through))) {
+        Ok(_) => failures.push("through a link: accepted".to_string()),
+        Err(errors) => {
+            if !errors
+                .iter()
+                .any(|e| e.contains("repo:Projects/L/x: cannot open"))
+            {
+                failures.push(format!("through a link: {}", joined(&errors)));
+            }
+        }
+    }
     // A repository outside the build user's home has no key: refused.
     let f = Fixture::new();
     let outside = f.tmp.path().join("elsewhere");

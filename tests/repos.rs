@@ -6,7 +6,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use factoryctl::fingerprint::{Fingerprint, Sources, collect, compare};
-use factoryctl::service::repos::{MAX_DEPTH, find_repositories};
+use factoryctl::service::repos::{
+    MAX_SEARCH_DEPTH, MAX_SEARCH_ENTRIES, find_repositories, find_repositories_limited,
+};
 use factoryctl::service::root_step::{Baseline, RootDecision, RootInputs, decide};
 
 /// The build user's home in a temporary folder, with `~/Projects` as the one bind.
@@ -43,7 +45,15 @@ impl Home {
         path
     }
     fn find(&self) -> Result<Vec<PathBuf>, Vec<String>> {
-        find_repositories(&[self.bind()], &[self.checkout(), self.worktrees()])
+        find_repositories(&[self.bind()], &self.checkout(), &self.worktrees())
+    }
+    /// A worktree as `git worktree add` makes one: a folder of the worktrees folder holding a
+    /// `.git` file.
+    fn worktree(&self, name: &str) -> PathBuf {
+        let path = self.worktrees().join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".git"), "gitdir: /x\n").unwrap();
+        path
     }
 }
 
@@ -63,7 +73,7 @@ fn refused(h: &Home, path: &Path, why: &str) {
 }
 
 #[test]
-fn repositories_found_to_depth_3() {
+fn repositories_found() {
     let h = Home::new();
     let want = vec![
         h.repo("a"),
@@ -84,28 +94,49 @@ fn repositories_found_to_depth_3() {
     assert_eq!(top.find().unwrap(), vec![top.bind()]);
 }
 
-/// The search goes [`MAX_DEPTH`] (3) folders below each bind: a repository deeper is not
-/// searched for, and so not fingerprinted (the design's bound, docs spec "What persists").
+/// The search goes to the full depth of each bind: a repository however deep is found.
 #[test]
-fn depth_4_not_searched() {
-    assert_eq!(MAX_DEPTH, 3);
+fn deep_repository_found() {
     let h = Home::new();
-    h.repo("a/b/c/d");
-    // Not even a `.git` file at depth 4 is looked at.
-    fs::create_dir_all(h.bind().join("e/f/g/h")).unwrap();
-    fs::write(h.bind().join("e/f/g/h/.git"), "gitdir: /x\n").unwrap();
-    assert_eq!(h.find().unwrap(), Vec::<PathBuf>::new());
+    let deep = h.repo("a/b/c/d/e/f/g/h");
+    assert_eq!(h.find().unwrap(), vec![deep]);
+    // A `.git` file deep down is seen too.
+    fs::create_dir_all(h.bind().join("p/q/r/s/t")).unwrap();
+    fs::write(h.bind().join("p/q/r/s/t/.git"), "gitdir: /x\n").unwrap();
+    refused(&h, &h.bind().join("p/q/r/s/t/.git"), "a file");
 }
 
+/// Deeper than [`MAX_SEARCH_DEPTH`] folders below a bind is a refusal naming the folder, never
+/// a silent cut-off (each folder on the way is held open, never reopened by its path).
 #[test]
-fn checkout_and_worktrees_skipped() {
+fn too_deep_refused() {
+    let h = Home::new();
+    let mut deep = h.bind();
+    for _ in 0..=MAX_SEARCH_DEPTH {
+        deep.push("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    refused(&h, &deep, "deeper than");
+}
+
+/// Only the checkout's own `.git` and each worktree's own `.git` file are left to the
+/// checkout's rules: the rest of the checkout and of the worktrees is searched like any folder.
+#[test]
+fn checkout_and_worktree_git_skipped_not_their_folders() {
     let h = Home::new();
     h.repo("co");
-    h.repo("co/nested");
-    fs::create_dir_all(h.worktrees().join("w1")).unwrap();
-    fs::write(h.worktrees().join("w1/.git"), "gitdir: /x\n").unwrap();
-    let other = h.repo("other");
-    assert_eq!(h.find().unwrap(), vec![other]);
+    h.worktree("w1");
+    let mut want = vec![
+        h.repo("co/tools"),
+        h.repo("co/a/b/c/d/nested"),
+        h.repo("wt/plain/sub"),
+        h.repo("wt/w1/sub"),
+        h.repo("other"),
+    ];
+    // The checkout's `.git` itself is not searched.
+    fs::create_dir_all(h.checkout().join(".git/modules/m/.git")).unwrap();
+    want.sort();
+    assert_eq!(h.find().unwrap(), want);
 }
 
 #[test]
@@ -115,6 +146,38 @@ fn git_file_outside_worktrees_refused() {
     fs::create_dir_all(&x).unwrap();
     fs::write(x.join(".git"), "gitdir: /elsewhere\n").unwrap();
     refused(&h, &x.join(".git"), "a file");
+    // Only a direct child of the worktrees folder may hold a `.git` file.
+    for rel in ["co/sub", "wt/w1/sub", "wt"] {
+        let h = Home::new();
+        h.repo("co");
+        h.worktree("w1");
+        let folder = h.bind().join(rel);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        refused(&h, &folder.join(".git"), "a file");
+    }
+}
+
+#[test]
+fn bare_repository_refused() {
+    for rel in ["b.git", "co/sub/b", "wt/w1/b", "deep/er/still/b"] {
+        let h = Home::new();
+        h.repo("co");
+        h.worktree("w1");
+        let bare = h.bind().join(rel);
+        fs::create_dir_all(bare.join("objects")).unwrap();
+        fs::create_dir_all(bare.join("refs")).unwrap();
+        fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        refused(&h, &bare, "a bare repository");
+    }
+    // A folder holding only some of them, or `HEAD` as a folder, is not one.
+    let h = Home::new();
+    fs::create_dir_all(h.bind().join("x/objects")).unwrap();
+    fs::create_dir_all(h.bind().join("x/refs")).unwrap();
+    fs::create_dir_all(h.bind().join("y/HEAD")).unwrap();
+    fs::create_dir_all(h.bind().join("y/objects")).unwrap();
+    fs::create_dir_all(h.bind().join("y/refs")).unwrap();
+    assert_eq!(h.find().unwrap(), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -163,23 +226,30 @@ fn unreadable_folder_refused() {
     refused(&missing, &missing.bind(), "cannot open");
 }
 
-/// Going over the entry limit is a refusal, never a silent cut-off.
+/// Going over the search's entry limit is a refusal naming the bind, never a silent cut-off.
+/// The limit is its own, not the fingerprint's; tested here with a lower one.
 #[test]
 fn too_many_entries_refused() {
+    assert_eq!(MAX_SEARCH_ENTRIES, 1_000_000);
     let h = Home::new();
-    // Half the limit and one in each of two folders: no folder is over it, all of them are.
+    // 60 in each of two folders: no folder is over a limit of 100, all of them are.
     for half in ["a", "b"] {
         let many = h.bind().join(half);
         fs::create_dir_all(&many).unwrap();
-        for i in 0..=factoryctl::fingerprint::MAX_ENTRIES / 2 {
+        for i in 0..60 {
             fs::File::create(many.join(i.to_string())).unwrap();
         }
     }
-    let errors = h.find().expect_err("must be refused");
+    let binds = [h.bind()];
+    let (co, wt) = (h.checkout(), h.worktrees());
+    assert!(find_repositories_limited(&binds, &co, &wt, 200).is_ok());
+    let errors = find_repositories_limited(&binds, &co, &wt, 100).expect_err("must be refused");
+    let want = format!(
+        "the persistent folder {}: more than 100 entries",
+        h.bind().display()
+    );
     assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("more than 100000 entries in the persistent folders")),
+        errors.iter().any(|e| e.contains(&want)),
         "{}",
         joined(&errors)
     );
