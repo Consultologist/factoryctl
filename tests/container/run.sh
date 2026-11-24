@@ -118,7 +118,7 @@ claude_args = []
 
 [home]
 binds = ["~/Projects"]
-read_only_binds = { "~/.cache/nuget-prefilled" = "/var/cache/factoryctl/m39/nuget", "~/ms-playwright" = "/opt/ms-playwright" }
+read_only_binds = { "~/ms-playwright" = "/opt/ms-playwright" }
 
 [content_repositories]
 
@@ -270,6 +270,18 @@ install -d -m 0755 /etc/factoryctl/templates "$T" "$T/.claude" "$T/.claude/rules
 printf '{\n  "env": { "DISABLE_AUTOUPDATER": "1" }\n}\n' > "$T/.claude/settings.json"
 printf '# House rules of the container test\n' > "$T/.claude/rules/house.md"
 printf '{ "hasCompletedOnboarding": true }\n' > "$T/.claude.json"
+# The package manager pointed at the pre-filled cache directly (root's, read-only to a session):
+# NuGet's fallback folder. The setting's real name is to verify; nothing here runs NuGet.
+install -d -m 0755 "$T/.nuget" "$T/.nuget/NuGet"
+cat > "$T/.nuget/NuGet/NuGet.Config" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <fallbackPackageFolders>
+    <add key="prefilled" value="/var/cache/factoryctl/m39/nuget" />
+  </fallbackPackageFolders>
+</configuration>
+EOF
+chmod 0644 "$T/.nuget/NuGet/NuGet.Config"
 cat > "$T/.gitconfig" <<EOF
 [user]
 	name = Builder
@@ -493,15 +505,17 @@ say "known-hosts-first-line $(head -n1 "$H/.ssh/known_hosts" | sha256sum | cut -
 say "id uid=$(id -u) user=$(id -un) HOME=$HOME PATH=$PATH"
 say "home $(stat -f -c %T "$H") $(stat -c '%U:%G %a' "$H")"
 say "home-entries $(ls -A "$H" | tr '\n' ' ')"
-for t in Projects ms-playwright .cache/nuget-prefilled; do
+for t in Projects ms-playwright; do
     say "mount-$t $(awk -v m="$H/$t" '$5 == m { print $6 }' /proc/self/mountinfo)"
 done
 if touch "$H/Projects/.write-test" 2>/dev/null; then say "write-Projects ok"; rm -f "$H/Projects/.write-test"; else say "write-Projects refused"; fi
-for t in ms-playwright .cache/nuget-prefilled; do
-    if err=$(touch "$H/$t/new" 2>&1); then say "write-$t ok"; else say "write-$t refused: $err"; fi
-done
+if err=$(touch "$H/ms-playwright/new" 2>&1); then say "write-ms-playwright ok"; else say "write-ms-playwright refused: $err"; fi
+# The pre-filled cache, root's, where the template's NuGet.Config names it as a fallback folder.
+nuget=$(sed -n 's/.*<add key="prefilled" value="\([^"]*\)".*/\1/p' "$H/.nuget/NuGet/NuGet.Config")
+say "nuget-fallback $nuget"
+if err=$(touch "$nuget/new" 2>&1); then say "write-nuget-prefilled ok"; else say "write-nuget-prefilled refused: $err"; fi
 say "read-ms-playwright $(cat "$H/ms-playwright/chromium.txt")"
-say "read-nuget-prefilled $(cat "$H/.cache/nuget-prefilled/pkg-pre/1.0/pkg-pre.nupkg")"
+say "read-nuget-prefilled $(cat "$nuget/pkg-pre/1.0/pkg-pre.nupkg")"
 say "credentials-folder $(ls /etc/factoryctl/credentials 2>&1 | tr '\n' ' ')"
 say "credential-file $(cat /etc/factoryctl/credentials/m39/claude-token 2>&1 >/dev/null | tr '\n' ' ')"
 say "env-claude-token $(printf %s "$CLAUDE_CODE_OAUTH_TOKEN" | sha256sum | cut -c1-64)"
@@ -568,9 +582,12 @@ ro_ok() { # ro_ok <name>: the read-only bind ~/<name> refused a write, and read 
     glob "$(act a "write-$1")" 'refused: *Read-only file system' && [ "$(act a "read-$2")" = "$3" ]
 }
 check "10. ~/ms-playwright (read_only_binds) is read-only and readable" ro_ok ms-playwright ms-playwright browser
-check "10. ~/.cache/nuget-prefilled (the pre-filled cache) is read-only and readable" \
-    ro_ok .cache/nuget-prefilled nuget-prefilled 'pre-filled package'
-check "10. the read-only binds are mounted ro" glob "$(act a mount-ms-playwright) $(act a mount-.cache/nuget-prefilled)" 'ro,* ro,*'
+nuget_ok() {
+    [ "$(act a nuget-fallback)" = /var/cache/factoryctl/m39/nuget ] &&
+        glob "$(act a write-nuget-prefilled)" 'refused: *' && [ "$(act a read-nuget-prefilled)" = 'pre-filled package' ]
+}
+check "10. the pre-filled cache, root's, named by the template's NuGet.Config: readable, not writable" nuget_ok
+check "10. the read-only bind is mounted ro" glob "$(act a mount-ms-playwright)" 'ro,*'
 cred_denied() { glob "$(act a credentials-folder)" '*Permission denied*' && glob "$(act a credential-file)" '*Permission denied*'; }
 check "10. /etc/factoryctl/credentials is not readable by the session" cred_denied
 
@@ -657,20 +674,11 @@ planted=$(as_builder 'ls -A ~/Projects | grep "^planted-ran" || true')
 check "8. no planted git, claude, ssh, gh, ssh config or hook ever ran (no mark in ~/Projects)" [ -z "$planted" ]
 
 # ---------------------------------------------------------------------------------------------
-# Row 4: stage config, an edit, accept config, the next session. First with the build user's
-# home as useradd made it (Ubuntu: 0750, so the driver user cannot enter it).
-say "   the build user's real home: $(in_c stat -c '%U:%G %a' /home/builder)"
-as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
-as_driver "printf '{\n  \"env\": { \"DISABLE_AUTOUPDATER\": \"1\", \"FACTORYCTL_TEST\": \"staged\" }\n}\n' > $STATE/home-next/.claude/settings.json"
-accept_staged y accept-staged-default-home
-check "4. accept config of a staged copy, the build user's home as useradd made it: shows the difference and asks; answered y: exit 0" \
-    sh -c "[ '$ACC_RC' = 0 ] && grep -q 'Accept these changes' '$WORK/accept-staged-default-home.out'"
-withdraw
-unstage
-# The rest of rows 4 and 6 with the home opened to the driver user (0755): not a fix, a way to
-# test what follows the check that failed above.
-as_root 'chmod 0755 /home/builder'
-say "   for the rest of rows 4 and 6, the build user's real home: $(in_c stat -c '%U:%G %a' /home/builder)"
+# Row 4: stage config, an edit, accept config, the next session, with the build user's home as
+# useradd made it (Ubuntu: 0750, so the driver user cannot enter it).
+home_mode=$(in_c stat -c '%U:%G %a' /home/builder)
+say "   the build user's real home: $home_mode"
+check "4. the build user's home is as useradd made it: builder:builder 0750" [ "$home_mode" = "builder:builder 750" ]
 as_driver 'factoryctl stage config m39' >"$WORK/stage1.out" 2>&1 || true
 say "   stage config: $(cat "$WORK/stage1.out")"
 check "4. stage config copies the template to the staging folder (driver 0700)" \
@@ -679,6 +687,8 @@ as_driver "printf '{\n  \"env\": { \"DISABLE_AUTOUPDATER\": \"1\", \"FACTORYCTL_
 accept_staged y accept-staged
 check "4. accept config shows the difference and asks; answered y: exit 0" \
     sh -c "[ '$ACC_RC' = 0 ] && grep -q 'settings.json' '$WORK/accept-staged.out' && grep -q 'Accept these changes' '$WORK/accept-staged.out'"
+check "4. accept config names the persistent folder it cannot read, left to the root step" \
+    grep -q '^/home/builder/Projects: not readable by the driver user; checked by the root step at install' "$WORK/accept-staged.out"
 nonce=$(as_driver "sed -n 's/^nonce //p' $STATE/accept-config" 2>/dev/null || true)
 check "4. the request holds the nonce and the staged hash" \
     sh -c "docker exec -u driver '$NAME' cat $STATE/accept-config | grep -qE '^staged [0-9a-f]{64}\$'"
@@ -736,7 +746,6 @@ accept_staged y accept-mount
 check "6. something at a mount point (Projects/) in the staged copy: refused (exit 1), naming it" \
     sh -c "[ '$ACC_RC' = 1 ] && grep -q 'mount point.*Projects' '$WORK/accept-mount.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
 unstage
-as_root 'chmod 0750 /home/builder'
 as_root "mkdir $TEMPLATE/ms-playwright && printf 'x\n' > $TEMPLATE/ms-playwright/x && chmod 0644 $TEMPLATE/ms-playwright/x"
 r0=$(runs)
 session mount-root
@@ -844,9 +853,10 @@ check "12. nothing sent: no session" [ "$(runs)" = "$r0" ]
 
 # ---------------------------------------------------------------------------------------------
 # doctor over the socket, in the same fresh home. Only the signing check can pass here (no
-# network, a placeholder token, a stand-in server that greets nobody as GitHub does).
+# network, placeholder tokens, a stand-in server that greets nobody as GitHub does).
 connect driver 'doctor m39' doctor
 check "C4. doctor over the socket: signing with the imported key passes" has doctor "✓ signing"
+check "F3. doctor over the socket: gh login fails with a placeholder token and no network" has doctor "✗ gh login: "
 
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
 # step run by hand as root (outside the unit: it reads the same real folders).

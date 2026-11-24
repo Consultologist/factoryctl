@@ -49,9 +49,8 @@ and fails its row.
 - users `builder` (the build user, `1001:1002`, as the units are rendered), `driver` (in the group
   `factoryctl-drivers`) and `git` (the ssh server's account, `git-shell`);
 - `/usr/bin/factoryctl`, the release binary; `/etc/factoryctl/builds/m39.toml`, root-owned, written
-  by `run.sh` (placeholders only, `notify.method = "none"`, `binds = ["~/Projects"]`, two
-  `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright` and `~/.cache/nuget-prefilled`
-  from `/var/cache/factoryctl/m39/nuget`, both root's);
+  by `run.sh` (placeholders only, `notify.method = "none"`, `binds = ["~/Projects"]`, one
+  `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright`, root's);
 - `/etc/systemd/system/factoryctl-session-m39.socket` and `factoryctl-session-m39@.service`, as
   `factoryctl` renders them, under the names `docs/07-build-server.md` gives, with one
   `LoadCredential=` per credential (`claude-token`, `gh-token`, `signing-key`,
@@ -67,7 +66,9 @@ and fails its row.
     placeholder tokens, two deploy keys and an unprotected signing key generated in the container;
   - the template `/etc/factoryctl/templates/m39/` (root's, `0755`/`0644`): `.claude/settings.json`,
     `.claude/rules/`, `.claude.json`, `.gitconfig` (signing on), `.ssh/config` (the host aliases
-    `github-m39` and `github-Repo.x`, to `git@localhost`) and `.ssh/known_hosts`;
+    `github-m39` and `github-Repo.x`, to `git@localhost`), `.ssh/known_hosts`, and
+    `.nuget/NuGet/NuGet.Config` naming the pre-filled cache `/var/cache/factoryctl/m39/nuget`
+    (root's, not bound: read in place) as a fallback folder;
   - two bare repositories of `git`, and the checkout `~/Projects/m39` and the second repository
     `~/Projects/Repo.x`, cloned by `builder` over ssh through the host aliases;
 - the build user's real home, which a session must not see: its own `.gitconfig` and
