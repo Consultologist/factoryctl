@@ -9,7 +9,7 @@
 //! bounded in time. It does not print the final exit line (`--report-exit` does).
 
 use crate::config::{BuildConfig, HomeLookup, SystemHomes, load_build};
-use crate::service::{build_from_env, control_line, escape_into};
+use crate::service::{MAX_CONTROL_LINE, build_from_env, control_line, escape_into};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use std::ffi::OsStr;
@@ -353,15 +353,20 @@ fn words(argv: &[&str]) -> Vec<String> {
     argv.iter().map(|s| s.to_string()).collect()
 }
 
-/// The last non-empty line of a child's output, escaped to stay one line.
-fn last_line(output: &[u8]) -> String {
-    let line = output
+/// A child's whole output as one line: its non-blank lines, trailing whitespace dropped, joined
+/// with ` / `, escaped ([`escape_into`]) and, past `limit` bytes, cut between two characters or
+/// escapes and ended with `…` (the result is then at most `limit` bytes).
+fn whole_message(output: &[u8], limit: usize) -> String {
+    let joined = output
         .split(|b| *b == b'\n')
-        .rev()
-        .find(|l| !l.iter().all(u8::is_ascii_whitespace))
-        .unwrap_or(&[]);
+        .map(|l| l.trim_ascii_end())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(&b" / "[..]);
     let mut s = String::new();
-    if !escape_into(&mut s, line, 512) {
+    if !escape_into(&mut s, &joined, limit) {
+        s.clear();
+        escape_into(&mut s, &joined, limit.saturating_sub('…'.len_utf8()));
         s.push('…');
     }
     s
@@ -384,10 +389,12 @@ fn git(
     let shown = argv.join(" ");
     match r.capture(checkout, &words(argv), timeout) {
         Ok(Captured::Exited { code: 0, output }) => Ok(output),
-        Ok(Captured::Exited { code, output }) => Err(format!(
-            "housekeeping: {shown} failed (exit {code}): {}",
-            last_line(&output)
-        )),
+        Ok(Captured::Exited { code, output }) => {
+            let head = format!("housekeeping: {shown} failed (exit {code}): ");
+            // The line and its `\n` within a control line's limit.
+            let room = MAX_CONTROL_LINE.saturating_sub(head.len() + 1);
+            Err(format!("{head}{}", whole_message(&output, room)))
+        }
         Ok(Captured::TimedOut) => Err(format!(
             "housekeeping: {shown} timed out after {} s",
             timeout.as_secs_f64()

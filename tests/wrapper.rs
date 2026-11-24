@@ -1,6 +1,7 @@
 mod common;
 
 use common::{FIXTURE, TestHomes, fixture_build};
+use factoryctl::service::MAX_CONTROL_LINE;
 use factoryctl::service::wrapper::{
     Captured, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SystemRunner, WrapperEnv, check_request,
     claude_command, doctor, housekeeping, prompt, read_request, wrapper,
@@ -397,6 +398,27 @@ fn housekeeping_only_on_clean_main() {
             "git fetch --prune origin failed (exit 128): fatal: unable to access",
         ),
         (
+            // git's own message as seen in the container test (git 2.53.0, no `origin`): every
+            // line is kept, not only the last.
+            "fetch fails: the whole message",
+            "main",
+            &[(
+                FETCH,
+                Ans::Code(
+                    128,
+                    "fatal: 'origin' does not appear to be a git repository\n\
+                     fatal: Could not read from remote repository.\n\
+                     \n\
+                     Please make sure you have the correct access rights\n\
+                     and the repository exists.\n",
+                ),
+            )],
+            None,
+            "housekeeping: git fetch --prune origin failed (exit 128): fatal: 'origin' does not \
+             appear to be a git repository / fatal: Could not read from remote repository. / \
+             Please make sure you have the correct access rights / and the repository exists.\n",
+        ),
+        (
             "merge fails: a line",
             "main",
             &[
@@ -445,6 +467,33 @@ fn housekeeping_only_on_clean_main() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A fetch that prints more than a control line holds: its line is cut to the limit, ends with
+/// `…`, and stays one line, control characters escaped.
+#[test]
+fn housekeeping_fetch_message_bounded() {
+    let long: &'static str =
+        Box::leak(format!("e\x1b[31m\n{}\n", "x".repeat(10_000)).into_boxed_str());
+    let fake = Fake::new(move |argv| {
+        if argv == "git fetch --prune origin" {
+            Ans::Code(128, long)
+        } else {
+            Ans::Code(0, "")
+        }
+    });
+    let mut out = Vec::new();
+    housekeeping(&fake, Path::new("/c"), "main", &mut out);
+    let out = String::from_utf8(out).unwrap();
+    let first = out.split_inclusive('\n').next().unwrap();
+    assert!(first.len() <= MAX_CONTROL_LINE, "{} bytes", first.len());
+    assert!(first.ends_with("…\n"), "{first:?}");
+    assert!(
+        first.starts_with(
+            "housekeeping: git fetch --prune origin failed (exit 128): e\\x1b[31m / xxx"
+        ),
+        "{first:?}"
+    );
 }
 
 // ---- doctor ----
