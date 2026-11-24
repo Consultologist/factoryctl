@@ -151,7 +151,7 @@ fn decide_table() {
             "unreadable_refused",
             || RootInputs {
                 now: Err(vec![
-                    "home/.claude/plugins: cannot read: Permission denied".into(),
+                    "~/.claude/plugins: cannot read: Permission denied".into(),
                 ]),
                 request: Ok(Some(NONCE.into())),
                 ..clean()
@@ -159,20 +159,19 @@ fn decide_table() {
             Want::Refuse(&["~/.claude/plugins: cannot read: Permission denied"]),
         ),
         (
-            // A read error's paths in the change list's form: `home/…` is `~/…`, wherever the
-            // key stands in the error.
-            "read_error_paths_shown_as_home",
+            // collect's errors already name keys as `~/…`; text that only looks like a key (a
+            // git subsection ` home/x`) passes through unchanged.
+            "read_error_text_passed_through",
             || RootInputs {
                 now: Err(vec![
-                    "home/.claude/rules/x: a link in the build user's configuration may point \
-                     only within home/.claude/rules"
+                    "~/.gitconfig: remote. home/x.foo is not a git setting a factoryctl build \
+                     may use"
                         .into(),
                 ]),
                 ..clean()
             },
             Want::Refuse(&[
-                "~/.claude/rules/x: a link in the build user's configuration may point only \
-                 within ~/.claude/rules",
+                "~/.gitconfig: remote. home/x.foo is not a git setting a factoryctl build may use",
             ]),
         ),
         (

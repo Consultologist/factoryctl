@@ -151,6 +151,15 @@ pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
     }
 }
 
+/// A key as shown to people: `home/<path>` is `~/<path>`; any other key as it is. Every error
+/// that names a key names it this way, as the root step's change list does.
+pub fn shown(key: &str) -> String {
+    match key.strip_prefix("home/") {
+        Some(rest) => format!("~/{rest}"),
+        None => key.to_string(),
+    }
+}
+
 /// The keys that differ from `baseline` in `now`, sorted: `"<key> (added)"`, `"(removed)"` or
 /// `"(changed)"`. An absent item that appears is added; one that disappears is removed.
 pub fn compare(baseline: &Fingerprint, now: &Fingerprint) -> Vec<String> {
@@ -236,7 +245,8 @@ impl Walker {
         if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
             self.full = true;
             self.fail(format!(
-                "more than {MAX_ENTRIES} entries to fingerprint (at {key})"
+                "more than {MAX_ENTRIES} entries to fingerprint (at {})",
+                shown(&key)
             ));
             return;
         }
@@ -275,7 +285,7 @@ impl Walker {
             };
             let prefix = format!("worktree:{name}");
             if !seen.insert(name.to_string()) {
-                self.fail(format!("{prefix}: named twice"));
+                self.fail(format!("{}: named twice", shown(&prefix)));
                 continue;
             }
             self.checkout(folder, &prefix, false, main_worktrees.as_deref());
@@ -290,20 +300,29 @@ impl Walker {
                 fd,
                 path: folder.to_path_buf(),
             },
-            Err(e) => return self.fail(format!("{prefix}: cannot open {}: {e}", folder.display())),
+            Err(e) => {
+                return self.fail(format!(
+                    "{}: cannot open {}: {e}",
+                    shown(prefix),
+                    folder.display()
+                ));
+            }
         };
         let git_key = format!("{prefix}/.git");
         match kind(&root.fd, ".git") {
-            Err(e) => self.fail(format!("{git_key}: cannot read: {e}")),
-            Ok(Kind::Missing) => self.fail(format!("{git_key}: missing, so not a checkout")),
+            Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&git_key))),
+            Ok(Kind::Missing) => {
+                self.fail(format!("{}: missing, so not a checkout", shown(&git_key)))
+            }
             Ok(Kind::Link) => self.fail(format!(
-                "{git_key}: a symbolic link, which git would follow"
+                "{}: a symbolic link, which git would follow",
+                shown(&git_key)
             )),
-            Ok(Kind::Other(what)) => self.fail(format!("{git_key}: {what}")),
+            Ok(Kind::Other(what)) => self.fail(format!("{}: {what}", shown(&git_key))),
             Ok(Kind::Dir(_)) => {
                 let git = match root.open(OsStr::new(".git")) {
                     Ok(fd) => fd,
-                    Err(e) => return self.fail(format!("{git_key}: cannot open: {e}")),
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&git_key))),
                 };
                 self.git_dir(&git, &git_key, main);
                 if main {
@@ -313,7 +332,7 @@ impl Walker {
             Ok(Kind::File) => {
                 let git = match self.gitdir(&root, folder, &git_key, main_worktrees) {
                     Ok(fd) => fd,
-                    Err(e) => return self.fail(format!("{git_key}: {e}")),
+                    Err(e) => return self.fail(format!("{}: {e}", shown(&git_key))),
                 };
                 self.git_dir(&git, &git_key, false);
             }
@@ -324,22 +343,23 @@ impl Walker {
     fn main_worktrees(&mut self, git: &Folder, git_key: &str) {
         let key = format!("{git_key}/worktrees");
         match kind(&git.fd, "worktrees") {
-            Err(e) => self.fail(format!("{key}: cannot read: {e}")),
+            Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&key))),
             Ok(Kind::Missing) => {}
             Ok(Kind::Dir(_)) => {
                 let dir = match git.open(OsStr::new("worktrees")) {
                     Ok(fd) => fd,
-                    Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
                 };
                 let names = match list(&dir.fd) {
                     Ok(names) => names,
-                    Err(e) => return self.fail(format!("{key}: {e}")),
+                    Err(e) => return self.fail(format!("{}: {e}", shown(&key))),
                 };
                 for name in names {
                     match name.to_str() {
                         Some(n) => self.worktree_git_dir(&dir, &key, n),
                         None => self.fail(format!(
-                            "{key}/{}: a name that is not UTF-8",
+                            "{}/{}: a name that is not UTF-8",
+                            shown(&key),
                             name.to_string_lossy()
                         )),
                     }
@@ -372,7 +392,7 @@ impl Walker {
         if let Ok(Kind::Dir(_)) = kind(&worktrees.fd, name) {
             match worktrees.open(OsStr::new(name)) {
                 Ok(dir) => self.check_commondir(&dir, &dir_key, false),
-                Err(e) => self.fail(format!("{dir_key}: cannot open: {e}")),
+                Err(e) => self.fail(format!("{}: cannot open: {e}", shown(&dir_key))),
             }
         }
     }
@@ -382,16 +402,19 @@ impl Walker {
     fn check_commondir(&mut self, git: &Folder, git_key: &str, main: bool) {
         let key = format!("{git_key}/commondir");
         match kind(&git.fd, "commondir") {
-            Err(e) => return self.fail(format!("{key}: cannot read: {e}")),
+            Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
             Ok(Kind::Missing) => return,
             Ok(Kind::File) => {}
-            Ok(_) => return self.fail(format!("{key}: not a regular file")),
+            Ok(_) => return self.fail(format!("{}: not a regular file", shown(&key))),
         }
         if main {
-            return self.fail(format!("{key}: the main .git names another common dir"));
+            return self.fail(format!(
+                "{}: the main .git names another common dir",
+                shown(&key)
+            ));
         }
         if let Err(e) = self.commondir_target(git) {
-            self.fail(format!("{key}: {e}"));
+            self.fail(format!("{}: {e}", shown(&key)));
         }
     }
 
@@ -496,7 +519,7 @@ impl Walker {
             key = format!("{key}/{part}");
             let dir = owned.as_ref().unwrap_or(root);
             match kind(&dir.fd, part) {
-                Err(e) => return self.fail(format!("{key}: cannot read: {e}")),
+                Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
                 Ok(Kind::Missing) => {
                     return self.record(format!("{prefix}/{}", rel.join("/")), Entry::Absent);
                 }
@@ -506,10 +529,12 @@ impl Walker {
                 }
                 Ok(Kind::Dir(_)) => match dir.open(OsStr::new(part)) {
                     Ok(fd) => owned = Some(fd),
-                    Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
                 },
-                Ok(Kind::File) => return self.fail(format!("{key}: a file, not a folder")),
-                Ok(Kind::Other(what)) => return self.fail(format!("{key}: {what}")),
+                Ok(Kind::File) => {
+                    return self.fail(format!("{}: a file, not a folder", shown(&key)));
+                }
+                Ok(Kind::Other(what)) => return self.fail(format!("{}: {what}", shown(&key))),
             }
         }
         let dir = owned.as_ref().unwrap_or(root);
@@ -524,22 +549,22 @@ impl Walker {
             return;
         }
         match kind(&dir.fd, name) {
-            Err(e) => self.fail(format!("{key}: cannot read: {e}")),
+            Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&key))),
             Ok(Kind::Missing) if top => self.record(key, Entry::Absent),
-            Ok(Kind::Missing) => self.fail(format!("{key}: vanished while it was read")),
+            Ok(Kind::Missing) => self.fail(format!("{}: vanished while it was read", shown(&key))),
             Ok(Kind::Link) => self.link(dir, name, key, item),
-            Ok(Kind::Other(what)) => self.fail(format!("{key}: {what}, never read")),
+            Ok(Kind::Other(what)) => self.fail(format!("{}: {what}, never read", shown(&key))),
             Ok(Kind::File) => match hash_regular(&dir.fd, name, Treat::of(&key)) {
                 Ok(entry) => self.record(key, entry),
-                Err(e) => self.fail(format!("{key}: {e}")),
+                Err(e) => self.fail(format!("{}: {e}", shown(&key))),
             },
             Ok(Kind::Dir(meta)) => {
                 if depth >= MAX_DEPTH {
-                    return self.fail(format!("{key}: deeper than {MAX_DEPTH} levels"));
+                    return self.fail(format!("{}: deeper than {MAX_DEPTH} levels", shown(&key)));
                 }
                 let sub = match dir.open(name) {
                     Ok(fd) => fd,
-                    Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
                 };
                 self.record(
                     key.clone(),
@@ -551,12 +576,13 @@ impl Walker {
                 );
                 let names = match list(&sub.fd) {
                     Ok(names) => names,
-                    Err(e) => return self.fail(format!("{key}: {e}")),
+                    Err(e) => return self.fail(format!("{}: {e}", shown(&key))),
                 };
                 for child in names {
                     let Some(text) = child.to_str() else {
                         self.fail(format!(
-                            "{key}/{}: a name that is not UTF-8",
+                            "{}/{}: a name that is not UTF-8",
+                            shown(&key),
                             child.to_string_lossy()
                         ));
                         continue;
@@ -573,18 +599,23 @@ impl Walker {
     /// the target is never resolved: a refusal names only the link.
     fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String, item: &str) {
         let refused = |key: &str| {
-            format!("{key}: a link in the build user's configuration may point only within {item}")
+            format!(
+                "{}: a link in the build user's configuration may point only within {}",
+                shown(key),
+                shown(item)
+            )
         };
         let target = match readlinkat(dir.fd.as_fd(), Path::new(name.as_ref())) {
             Ok(target) => target,
-            Err(e) => return self.fail(format!("{key}: cannot read the link: {e}")),
+            Err(e) => return self.fail(format!("{}: cannot read the link: {e}", shown(&key))),
         };
         let Ok(target) = target.into_string() else {
             return self.fail(refused(&key));
         };
         if is_git_config(&key) {
             return self.fail(format!(
-                "{key}: a link where git reads a config, which the check would not have parsed"
+                "{}: a link where git reads a config, which the check would not have parsed",
+                shown(&key)
             ));
         }
         if !lexically_within(dir, &key, &target, item) {

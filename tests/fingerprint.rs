@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare};
+use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare, shown};
 
 /// A build user's home and a checkout under one temporary folder, with the usual files.
 struct Fixture {
@@ -302,8 +302,12 @@ fn links_leaving_their_item_refused() {
         let _ = fs::remove_file(&link);
         symlink(target, &link).unwrap();
         let key = format!("home/{path}");
-        let want =
-            format!("{key}: a link in the build user's configuration may point only within {item}");
+        // Errors name keys as people see them: `~/…`.
+        let want = format!(
+            "{}: a link in the build user's configuration may point only within {}",
+            shown(&key),
+            shown(item)
+        );
         match collect(&f.sources()) {
             Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.get(&key))),
             Err(errors) => {
@@ -326,13 +330,43 @@ fn links_leaving_their_item_refused() {
     symlink(g.tmp.path().join("real-claude"), g.home().join(".claude")).unwrap();
     let errors = g.errors();
     if !errors.iter().any(|e| {
-        e.starts_with(
-            "home/.claude: a link in the build user's configuration may point only within",
-        )
+        e.starts_with("~/.claude: a link in the build user's configuration may point only within")
     }) {
         failures.push(format!("a linked ~/.claude: {}", joined(&errors)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Errors name the path where it is produced, from the key: `home/…` is `~/…`. Text that only
+/// looks like a key (a git subsection ` home/x`, the build user's to choose) is never rewritten.
+#[test]
+fn error_paths_shown_from_the_key_only() {
+    let f = Fixture::new();
+    fs::write(
+        f.home().join(".gitconfig"),
+        "[remote \" home/x\"]\n\tfoo = 1\n",
+    )
+    .unwrap();
+    let errors = f.errors();
+    let want = "~/.gitconfig: remote. home/x.foo is not a git setting a factoryctl build may use";
+    assert!(
+        errors.iter().any(|e| e.contains(want)),
+        "{}",
+        joined(&errors)
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("~/x")),
+        "{}",
+        joined(&errors)
+    );
+
+    // A link out of its item: the link and its item both named as `~/…`.
+    let g = Fixture::new();
+    symlink("/etc/shadow", g.home().join(".claude/rules/x")).unwrap();
+    let errors = g.errors();
+    let want = "~/.claude/rules/x: a link in the build user's configuration may point only \
+                within ~/.claude/rules";
+    assert!(errors.iter().any(|e| e == want), "{}", joined(&errors));
 }
 
 #[test]
@@ -359,7 +393,10 @@ fn fifo_refused() {
         match collect(&f.sources()) {
             Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.get(key))),
             Err(errors) => {
-                if !errors.iter().any(|e| e.contains(key) && e.contains("fifo")) {
+                if !errors
+                    .iter()
+                    .any(|e| e.contains(&shown(key)) && e.contains("fifo"))
+                {
                     failures.push(format!("{name}: {}", joined(&errors)));
                 }
             }
@@ -607,7 +644,7 @@ fn bounds_refused() {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("home/.claude/rules/big.md") && e.contains("too large")),
+            .any(|e| e.contains("~/.claude/rules/big.md") && e.contains("too large")),
         "{}",
         joined(&errors)
     );
@@ -660,7 +697,7 @@ fn every_problem_reported() {
         std::os::unix::net::UnixListener::bind(f.checkout().join(".git/hooks/sock")).unwrap();
     let errors = f.errors();
     assert!(
-        errors.iter().any(|e| e.contains("home/.claude/rules/pipe"))
+        errors.iter().any(|e| e.contains("~/.claude/rules/pipe"))
             && errors
                 .iter()
                 .any(|e| e.contains("checkout/.git/hooks/sock")),
@@ -881,7 +918,10 @@ fn commondir_elsewhere_refused() {
         match collect(&f.sources()) {
             Ok(_) => failures.push(format!("{name}: accepted")),
             Err(errors) => {
-                if !errors.iter().any(|e| e.starts_with(&format!("{key}: "))) {
+                if !errors
+                    .iter()
+                    .any(|e| e.starts_with(&format!("{}: ", shown(key))))
+                {
                     failures.push(format!("{name}: {}", joined(&errors)));
                 }
             }
@@ -1018,7 +1058,7 @@ fn git_config_redirects_refused() {
             Err(errors) => {
                 if !errors
                     .iter()
-                    .any(|e| e.starts_with(&format!("{key}: ")) && e.contains(what))
+                    .any(|e| e.starts_with(&format!("{}: ", shown(key))) && e.contains(what))
                 {
                     failures.push(format!("{name}: {}", joined(&errors)));
                 }
@@ -1048,7 +1088,7 @@ fn git_config_redirects_refused() {
             Err(errors) => {
                 if !errors
                     .iter()
-                    .any(|e| e.starts_with(&format!("{key}: ")) && e.contains(what))
+                    .any(|e| e.starts_with(&format!("{}: ", shown(key))) && e.contains(what))
                 {
                     failures.push(format!("{file}: {}", joined(&errors)));
                 }
@@ -1203,8 +1243,7 @@ fn git_config_outside_the_allow_list_refused() {
     for (contents, what) in rows {
         let f = Fixture::new();
         fs::write(f.home().join(".gitconfig"), contents).unwrap();
-        let want =
-            format!("home/.gitconfig: {what} is not a git setting a factoryctl build may use");
+        let want = format!("~/.gitconfig: {what} is not a git setting a factoryctl build may use");
         match collect(&f.sources()) {
             Ok(_) => failures.push(format!("{what}: accepted")),
             Err(errors) => {
@@ -1270,7 +1309,7 @@ fn git_config_control_characters_refused() {
             Err(errors) => {
                 if !errors
                     .iter()
-                    .any(|e| e.starts_with("home/.gitconfig: ") && e.contains("control character"))
+                    .any(|e| e.starts_with("~/.gitconfig: ") && e.contains("control character"))
                 {
                     failures.push(format!("{name}: {}", joined(&errors)));
                 }
@@ -1295,7 +1334,7 @@ fn git_config_link_refused() {
     assert!(
         errors
             .iter()
-            .any(|e| e.starts_with("home/.config/git/config: ") && e.contains("link")),
+            .any(|e| e.starts_with("~/.config/git/config: ") && e.contains("link")),
         "{}",
         joined(&errors)
     );
@@ -1442,7 +1481,7 @@ fn claude_json_projected() {
         Err(errors) => {
             if !errors
                 .iter()
-                .any(|e| e.starts_with("home/.claude.json: ") && e.contains("JSON"))
+                .any(|e| e.starts_with("~/.claude.json: ") && e.contains("JSON"))
             {
                 failures.push(format!("not JSON: {}", joined(&errors)));
             }
