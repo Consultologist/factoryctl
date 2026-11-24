@@ -356,10 +356,10 @@ fn long_lines_streamed() {
     assert_eq!(logged, reply);
 }
 
-#[test]
-fn read_error_is_closed_and_noted() {
-    // The server closes without reading the request: on Linux the client's next read gets
-    // ECONNRESET.
+/// One session against a server that writes `reply` and closes without reading the request:
+/// on Linux the client's read after the reply gets ECONNRESET (as the real service does after
+/// a refusal by its root step). The run and the log.
+fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("session-m39.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -367,19 +367,40 @@ fn read_error_is_closed_and_noted() {
         let (mut stream, _) = listener.accept().unwrap();
         // Wait until the request is in this socket's queue, unread, then close.
         thread::sleep(std::time::Duration::from_millis(200));
-        stream.write_all(b"factoryctl: ready\nout\n").unwrap();
+        stream.write_all(reply).unwrap();
         drop(stream);
     });
     let log = t.path().join("log.jsonl");
     let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
     handle.join().unwrap();
+    (run, fs::read_to_string(&log).unwrap_or_default())
+}
+
+#[test]
+fn read_error_is_closed_and_noted() {
+    let (run, logged) = session_reset_after(b"factoryctl: ready\nout\n");
     assert_eq!(run.reply, SessionReply::Closed);
-    let logged = fs::read_to_string(&log).unwrap();
     assert!(logged.starts_with("factoryctl: ready\n"), "{logged:?}");
     assert!(
         logged.contains("factoryctl-driver: reading the session socket failed"),
         "{logged:?}"
     );
+}
+
+#[test]
+fn reset_after_refusal_not_noted() {
+    // The real service after its root step refuses: the refusal, the advisory exit line, then
+    // a reset (the request was never read). The expected end of a refused session: no note.
+    let (run, logged) =
+        session_reset_after(b"factoryctl: refused no baseline\nfactoryctl: exit -1\n");
+    assert_eq!(run.reply, SessionReply::Refused("no baseline".into()));
+    assert!(!logged.contains("factoryctl-driver:"), "{logged:?}");
+    assert_eq!(logged, "factoryctl: refused no baseline\n");
+
+    // The refusal alone, then a reset: as a refusal that closed cleanly.
+    let (run, logged) = session_reset_after(b"factoryctl: refused changed\n");
+    assert_eq!(run.reply, SessionReply::Refused("changed".into()));
+    assert_eq!(logged, "");
 }
 
 #[test]

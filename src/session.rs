@@ -339,8 +339,9 @@ fn may_be_control(bytes: &[u8]) -> bool {
 /// may be a control line (it starts `factoryctl: ` and is at most `MAX_CONTROL_LINE` bytes) is
 /// held until the next line starts, so that the final control line never reaches `sink`;
 /// every other line is streamed in pieces, so memory stays bounded whatever the session prints.
-/// A read error ends the reply as `Closed`, with a line noting it sent to `sink`; only a
-/// `sink` error is an `Err`.
+/// A read error ends the reply as `Closed`, with a line noting it sent to `sink`, except after a
+/// first line that refused: then it ends the reply as the end of the connection would, and the
+/// reply stays `Refused`. Only a `sink` error is an `Err`.
 fn read_reply<R: BufRead>(
     mut reader: R,
     sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
@@ -358,6 +359,10 @@ fn read_reply<R: BufRead>(
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // After the root step's refusal, a read error is the expected end: the service
+            // closes without reading the request, and the kernel resets the connection. The
+            // reply ends there as if closed cleanly.
+            Err(_) if matches!(first, Some(First::Refused(_))) => break,
             Err(e) => {
                 read_error = Some(e);
                 break;
