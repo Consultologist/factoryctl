@@ -199,7 +199,7 @@ that matter also go to the notifier.
 | Code | Meaning |
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file |
-| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read) |
+| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names) |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
@@ -388,8 +388,10 @@ and a notification record it. The request holds one line `nonce <32 lowercase he
 `/dev/urandom` each time. The root step (3b) only reads the request, and echoes its nonce: when its
 first line says `accepted <nonce> <paths>`, the driver reads the nonce of the request it removes;
 the same nonce writes `config_accepted`, notified; another nonce, a request that cannot be read or
-none at all (a leftover request, a race) stops the build for the owner (`config`), and nothing is
-accepted. After
+none at all (a leftover request, a race) stops the build for the owner (`config`). The root step
+records the new baseline before it replies, so by then the change is accepted: the stop names the
+paths it accepted, for an accept request the driver did not give, and the owner must check them.
+After
 every session the driver removes any request: used ones are logged as `config_accepted`, unused ones
 are withdrawn (`config_accept_withdrawn`, notified) and must be given again. So one request accepts
 at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows

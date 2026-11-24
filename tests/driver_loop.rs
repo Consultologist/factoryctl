@@ -1457,7 +1457,9 @@ fn assert_accepted_needs_owner(w: &World, gh: FakeGh, starter: &FakeStarter, nam
     let (reason, detail) = owner_event(w);
     assert_eq!(reason, OwnerReason::Config, "row {name}");
     assert_eq!(
-        detail, "the root step accepted a request that is not the one given",
+        detail,
+        "the root step recorded a new baseline, accepting .claude/settings.json, for an accept \
+         request the driver did not give: the owner must check those paths",
         "row {name}"
     );
     assert!(!w.paths.accept_config().exists(), "row {name}: removed");

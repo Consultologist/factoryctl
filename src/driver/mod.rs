@@ -555,7 +555,8 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
 /// change. Its nonce is read before it is removed. The root step accepted, echoing the nonce
 /// of the request removed: `config_accepted`, and an empty note. It accepted, but the request
 /// removed holds another nonce, cannot be read, or there was none (a leftover request, a race):
-/// the inner `Err`, for the owner. Not used: withdrawn, noted in the session log,
+/// the new baseline is already recorded with the paths it names, so the inner `Err`, naming
+/// them, for the owner to check. Not used: withdrawn, noted in the session log,
 /// `config_accept_withdrawn` (notified), and the note returned for `session_ended`. A removal
 /// that fails is the inner `Err`, for the owner.
 fn spend_request(
@@ -574,15 +575,18 @@ fn spend_request(
             emit(d, Event::ConfigAccepted { paths: a.paths })?;
             Ok(Ok(String::new()))
         }
-        Some(_) => {
+        Some(a) => {
             // Why the request could not be read is the owner's to see: the event says only
-            // that it was not the one given.
+            // that it was not the one given. The root step records the new baseline before it
+            // replies, so the change is already accepted: the owner must check it.
             if let Err(e) = &nonce {
                 note(log, &format!("factoryctl-driver: {e}"));
             }
-            Ok(Err(
-                "the root step accepted a request that is not the one given".to_string(),
-            ))
+            Ok(Err(format!(
+                "the root step recorded a new baseline, accepting {}, for an accept request \
+                 the driver did not give: the owner must check those paths",
+                a.paths
+            )))
         }
         None if existed => {
             let w = format!(
