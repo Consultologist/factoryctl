@@ -1290,9 +1290,11 @@ fn session_fingerprint_command() {
         let out = run(args);
         assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(
-            stdout.starts_with("factoryctl: refused "),
-            "{args:?}: {stdout:?}"
+        assert_eq!(
+            stdout,
+            "factoryctl: refused factoryctl session takes no argument, --fingerprint alone or \
+             --report-exit alone\n",
+            "{args:?}"
         );
         one_line(&stdout);
     }

@@ -203,8 +203,8 @@ fn with_env(build: &str, f: impl FnOnce(&Env) -> Result<(), String>) -> Result<(
 }
 
 /// `factoryctl session …`, run by systemd, never parsed by clap: with no argument it is the
-/// session wrapper; `--fingerprint` alone is the root step; `--report-exit` alone is the final exit line; anything else is refused with a
-/// control line and exit 3, so no session starts.
+/// session wrapper; `--fingerprint` alone is the root step; `--report-exit` alone is the final
+/// exit line; anything else is refused with a control line and exit 3, so no session starts.
 fn session_main(args: Vec<std::ffi::OsString>) -> ExitCode {
     use std::io::Write;
     if args.is_empty() {
@@ -218,7 +218,7 @@ fn session_main(args: Vec<std::ffi::OsString>) -> ExitCode {
     }
     let line = factoryctl::service::control_line(
         "refused ",
-        b"factoryctl session takes no argument, or --fingerprint alone",
+        b"factoryctl session takes no argument, --fingerprint alone or --report-exit alone",
     );
     let _ = std::io::stdout().write_all(line.as_bytes());
     ExitCode::from(3)
