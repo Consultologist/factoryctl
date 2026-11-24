@@ -1,7 +1,7 @@
 mod common;
 
 use common::{FIXTURE, TestHomes};
-use factoryctl::fingerprint::{Entry, Fingerprint};
+use factoryctl::fingerprint::{Entry, Fingerprint, sha256_hex};
 use factoryctl::service::root_step::{
     Baseline, RootDecision, RootEnv, RootInputs, decide, read_baseline, render, root_step,
 };
@@ -18,6 +18,36 @@ use std::process::ExitCode;
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
+const CHECKOUT: &str = "/home/builder/co";
+const WORKTREES: &str = "/home/builder/wt";
+
+fn file_of(content: &str) -> Entry {
+    file(&sha256_hex(content.as_bytes()))
+}
+
+/// `base()` and the worktree `a1` exactly as `git worktree add` writes it, with `.git`, the admin
+/// dir's `gitdir` and `commondir` as given (seen from the worktree and from the main checkout).
+fn with_worktree(git_file: &str, gitdir: &str, commondir: &str) -> Fingerprint {
+    let mut f = base();
+    for (k, e) in [
+        ("worktree:a1/.git", file_of(git_file)),
+        ("worktree:a1/.git/gitdir", file_of(gitdir)),
+        ("worktree:a1/.git/commondir", file_of(commondir)),
+        ("worktree:a1/.git/config", Entry::Absent),
+        ("worktree:a1/.git/config.worktree", Entry::Absent),
+        ("worktree:a1/.git/hooks", Entry::Absent),
+        ("checkout/.git/worktrees/a1/gitdir", file_of(gitdir)),
+        ("checkout/.git/worktrees/a1/commondir", file_of(commondir)),
+        ("checkout/.git/worktrees/a1/config", Entry::Absent),
+        ("checkout/.git/worktrees/a1/config.worktree", Entry::Absent),
+    ] {
+        f.0.insert(k.to_string(), e);
+    }
+    f
+}
+
+const GIT_FILE: &str = "gitdir: /home/builder/co/.git/worktrees/a1\n";
+const GITDIR: &str = "/home/builder/wt/a1/.git\n";
 
 fn file(sha: &str) -> Entry {
     Entry::File {
@@ -62,6 +92,8 @@ fn baseline(f: Fingerprint) -> Result<Option<Baseline>, String> {
 fn clean() -> RootInputs {
     RootInputs {
         build: "m39".into(),
+        checkout: PathBuf::from(CHECKOUT),
+        worktrees: PathBuf::from(WORKTREES),
         env_api_key: false,
         above: Ok(vec![]),
         now: Ok(base()),
@@ -209,6 +241,62 @@ fn decide_table() {
             Want::Refuse(&[
                 "this accept request was already used: remove it and run factoryctl accept config m39 again",
             ]),
+        ),
+        (
+            "new_standard_worktree_ready",
+            || RootInputs {
+                now: Ok(with_worktree(GIT_FILE, GITDIR, "../..\n")),
+                ..clean()
+            },
+            Want::Ready,
+        ),
+        (
+            "removed_standard_worktree_ready",
+            || RootInputs {
+                baseline: baseline(with_worktree(GIT_FILE, GITDIR, "../..\n")),
+                ..clean()
+            },
+            Want::Ready,
+        ),
+        (
+            "new_worktree_other_git_file_refused",
+            || RootInputs {
+                now: Ok(with_worktree(
+                    "gitdir: /proc/self/cwd/home/builder/co/.git/worktrees/a1\n",
+                    GITDIR,
+                    "../..\n",
+                )),
+                ..clean()
+            },
+            Want::Refuse(&["worktree:a1/.git (added)"]),
+        ),
+        (
+            "new_worktree_gitdir_not_pointing_back_refused",
+            || RootInputs {
+                now: Ok(with_worktree(
+                    GIT_FILE,
+                    "/home/builder/wt/a2/.git\n",
+                    "../..\n",
+                )),
+                ..clean()
+            },
+            Want::Refuse(&["checkout/.git/worktrees/a1/gitdir (added)"]),
+        ),
+        (
+            "new_worktree_other_commondir_refused",
+            || RootInputs {
+                now: Ok(with_worktree(GIT_FILE, GITDIR, "../../\n")),
+                ..clean()
+            },
+            Want::Refuse(&["checkout/.git/worktrees/a1/commondir (added)"]),
+        ),
+        (
+            "removed_worktree_not_standard_refused",
+            || RootInputs {
+                baseline: baseline(with_worktree(GIT_FILE, "/elsewhere/.git\n", "../..\n")),
+                ..clean()
+            },
+            Want::Refuse(&["checkout/.git/worktrees/a1/gitdir (removed)"]),
         ),
     ];
     for (name, inputs, want) in rows {
@@ -762,6 +850,61 @@ fn new_worktree_with_hooks_refused() {
     fs::create_dir_all(&hooks).unwrap();
     fs::write(hooks.join("pre-commit"), "#!/bin/sh\n").unwrap();
     assert_refused(&w.run(), "worktree:area-01/.git/hooks (added)");
+}
+
+/// The final review's reproduced bypass: a new worktree whose `.git` names its admin dir through
+/// `/proc/self/cwd` (root, in `/`, and git, in the worktree, resolve it differently), with a git
+/// dir planted inside the worktree whose config runs a program. Refused, nothing run.
+#[test]
+fn new_worktree_gitdir_through_proc_refused() {
+    let w = git_world();
+    add_worktree(&w, "area-01");
+    let admin = w.checkout().join(".git/worktrees/area-01");
+    let wt = w.worktrees().join("area-01");
+    let planted = PathBuf::from(format!("{}{}", wt.display(), admin.display()));
+    fs::create_dir_all(planted.join("objects")).unwrap();
+    fs::create_dir_all(planted.join("refs")).unwrap();
+    fs::copy(admin.join("HEAD"), planted.join("HEAD")).unwrap();
+    fs::write(
+        planted.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch /tmp/pwned\n",
+    )
+    .unwrap();
+    for prefix in ["/proc/self/cwd", "/proc/self/root", "/dev/fd/3"] {
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {prefix}{}\n", admin.display()),
+        )
+        .unwrap();
+        // Compared as text: whatever the current folder, never resolved.
+        assert_refused(
+            &w.run(),
+            "worktree:area-01/.git: it must hold exactly the line `gitdir: ",
+        );
+    }
+}
+
+/// A new worktree whose admin dir's `gitdir` does not point back to it, or whose `commondir` is
+/// not git's `../..`, is not the standard shape: a change.
+#[test]
+fn new_worktree_not_standard_refused() {
+    let w = git_world();
+    add_worktree(&w, "area-01");
+    let admin = w.checkout().join(".git/worktrees/area-01");
+    fs::write(admin.join("gitdir"), "/elsewhere/.git\n").unwrap();
+    assert_refused(&w.run(), "checkout/.git/worktrees/area-01/gitdir (added)");
+    let wt = w.worktrees().join("area-01");
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    fs::write(admin.join("commondir"), "../../\n").unwrap();
+    assert_refused(
+        &w.run(),
+        "checkout/.git/worktrees/area-01/commondir (added)",
+    );
 }
 
 #[test]

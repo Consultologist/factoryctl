@@ -9,7 +9,9 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{HomeLookup, SystemHomes, load_build};
-use crate::fingerprint::{self, Entry, Fingerprint, MAX_ENTRIES, Sources, shown};
+use crate::fingerprint::{
+    self, Entry, Fingerprint, MAX_ENTRIES, Sources, sha256_hex, shown, worktree_git_file,
+};
 use crate::service::above::instruction_files_above;
 use crate::service::{build_from_env, control_line};
 use crate::state::{StatePaths, is_nonce, read_accept_nonce};
@@ -70,6 +72,10 @@ struct BaselineIn {
 pub struct RootInputs {
     /// The build, named in the reasons.
     pub build: String,
+    /// The checkout, as configured: a new worktree's `.git` file names its `.git/worktrees/<n>`.
+    pub checkout: PathBuf,
+    /// The worktrees folder, as configured: a new worktree's admin dir names `<it>/<n>/.git`.
+    pub worktrees: PathBuf,
     /// `ANTHROPIC_API_KEY` is in the service's environment.
     pub env_api_key: bool,
     /// Claude Code instruction files above the checkout and the worktrees folder.
@@ -152,7 +158,11 @@ pub fn decide(i: RootInputs) -> RootDecision {
             )),
         };
     };
-    let standard = standard_worktrees(&baseline.fingerprint, &now);
+    let shape = Shape {
+        checkout: &i.checkout,
+        worktrees: &i.worktrees,
+    };
+    let standard = standard_worktrees(&baseline.fingerprint, &now, &shape);
     let changes: Vec<String> = fingerprint::compare(&baseline.fingerprint, &now)
         .iter()
         .filter(|c| {
@@ -196,13 +206,21 @@ fn worktree_of(key: &str) -> Option<&str> {
     Some(rest.split_once('/').map_or(rest, |(n, _)| n))
 }
 
+/// Where a standard worktree's files point: the checkout and the worktrees folder, as configured.
+struct Shape<'p> {
+    checkout: &'p Path,
+    worktrees: &'p Path,
+}
+
 /// The worktrees added or removed since the baseline exactly as `git worktree add` makes one, so
 /// that each area's new worktree (docs/03) is not a change. A worktree counts when it is in only
-/// one of the two fingerprints and its entries there are the standard shape: the worktree's
-/// `.git` file, `commondir` and `gitdir` (seen from the worktree and from the main checkout) as
-/// files (their contents checked by `collect`), and every other entry absent (`config`,
-/// `config.worktree`, `hooks`). Any other entry, and any change to a worktree in both, counts.
-fn standard_worktrees<'a>(baseline: &'a Fingerprint, now: &'a Fingerprint) -> BTreeSet<&'a str> {
+/// one of the two fingerprints and its entries there are the standard shape ([`standard_shape`]).
+/// Any other entry, and any change to a worktree in both, counts.
+fn standard_worktrees<'a>(
+    baseline: &'a Fingerprint,
+    now: &'a Fingerprint,
+    shape: &Shape,
+) -> BTreeSet<&'a str> {
     let present = |f: &'a Fingerprint| -> BTreeSet<&'a str> {
         f.0.iter()
             .filter(|(_, e)| !matches!(e, Entry::Absent))
@@ -215,19 +233,28 @@ fn standard_worktrees<'a>(baseline: &'a Fingerprint, now: &'a Fingerprint) -> BT
         .copied()
         .filter(|n| {
             let side = if after.contains(n) { now } else { baseline };
-            standard_shape(side, n)
+            standard_shape(side, n, shape)
         })
         .collect()
 }
 
-/// Are `n`'s entries in `f` exactly the standard shape of a new worktree?
-fn standard_shape(f: &Fingerprint, n: &str) -> bool {
-    let files = [
-        format!("worktree:{n}/.git"),
-        format!("worktree:{n}/.git/commondir"),
-        format!("worktree:{n}/.git/gitdir"),
-        format!("{WORKTREE_GIT_DIRS}{n}/commondir"),
-        format!("{WORKTREE_GIT_DIRS}{n}/gitdir"),
+/// Are `n`'s entries in `f` exactly the standard shape of a new worktree, as `git worktree add`
+/// writes it? The worktree's `.git` file holding exactly `gitdir: <checkout>/.git/worktrees/<n>\n`;
+/// its admin dir's `gitdir` holding `<worktrees>/<n>/.git\n` (pointing back to it) and its
+/// `commondir` `../..\n`, each seen from the worktree and from the main checkout; every other
+/// entry absent (`config`, `config.worktree`, `hooks`). The contents are compared by hash here:
+/// `collect` only checks that the `.git` line names the admin dir, and hashes the rest.
+fn standard_shape(f: &Fingerprint, n: &str, shape: &Shape) -> bool {
+    let git_file = worktree_git_file(&shape.checkout.join(".git"), n);
+    let mut gitdir = shape.worktrees.join(n).join(".git").into_os_string();
+    gitdir.push("\n");
+    let gitdir = gitdir.as_encoded_bytes();
+    let files: [(String, &[u8]); 5] = [
+        (format!("worktree:{n}/.git"), &git_file),
+        (format!("worktree:{n}/.git/commondir"), b"../..\n"),
+        (format!("worktree:{n}/.git/gitdir"), gitdir),
+        (format!("{WORKTREE_GIT_DIRS}{n}/commondir"), b"../..\n"),
+        (format!("{WORKTREE_GIT_DIRS}{n}/gitdir"), gitdir),
     ];
     let mut seen = 0;
     for (key, entry) in &f.0 {
@@ -235,8 +262,11 @@ fn standard_shape(f: &Fingerprint, n: &str) -> bool {
             continue;
         }
         match entry {
-            Entry::File { .. } if files.contains(key) => seen += 1,
             Entry::Absent => {}
+            Entry::File { sha256, .. } => match files.iter().find(|(k, _)| k == key) {
+                Some((_, want)) if *sha256 == sha256_hex(want) => seen += 1,
+                _ => return false,
+            },
             _ => return false,
         }
     }
@@ -348,6 +378,8 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
 
     let d = decide(RootInputs {
         build: cfg.name.clone(),
+        checkout: cfg.checkout.clone(),
+        worktrees: cfg.worktrees.clone(),
         env_api_key: env.env_api_key,
         above,
         now,

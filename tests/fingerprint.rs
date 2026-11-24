@@ -514,9 +514,10 @@ fn hooks_and_git_config_covered() {
     let mut failures = Vec::new();
     for (name, path, key) in rows {
         let old = fs::read(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
         if key.ends_with("/.git") {
-            // Still one gitdir line, to the same git dir.
-            fs::write(&path, format!("gitdir: {}/\n", gitdir.display())).unwrap();
+            // Its line can only be the one git writes: its mode changes instead.
+            set_mode(&path, 0o600);
         } else {
             fs::write(&path, [old.as_slice(), b"# more\n"].concat()).unwrap();
         }
@@ -533,12 +534,16 @@ fn hooks_and_git_config_covered() {
             failures.push(format!("{name}: got {got:?}, want {want:?}"));
         }
         fs::write(&path, old).unwrap();
+        set_mode(&path, mode & 0o7777);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A worktree's `.git` file must hold exactly `gitdir: <checkout>/.git/worktrees/<n>\n`, `<n>`
+/// being the worktree folder's name, as `git worktree add` writes it: compared as text, never
+/// resolved (root's `/proc/self/cwd` is not git's), and anything else refused.
 #[test]
-fn worktree_gitdir_outside_refused() {
+fn worktree_gitdir_line_refused() {
     let rows: Vec<(&str, GitdirLine)> = vec![
         ("an absolute path outside", |f| {
             let other = f.tmp.path().join("elsewhere");
@@ -547,6 +552,9 @@ fn worktree_gitdir_outside_refused() {
         }),
         ("a relative path out of the folder", |_| {
             "gitdir: ../../checkout/.git\n".to_string()
+        }),
+        ("a relative path to its own admin dir", |_| {
+            "gitdir: ../../checkout/.git/worktrees/w1\n".to_string()
         }),
         ("the main checkout's .git/worktrees itself", |f| {
             format!(
@@ -566,6 +574,48 @@ fn worktree_gitdir_outside_refused() {
                 f.checkout().join(".git/worktrees/none").display()
             )
         }),
+        ("/proc/self/cwd before the right path", |f| {
+            format!("gitdir: /proc/self/cwd{}\n", admin(f, "w1").display())
+        }),
+        ("/proc/self/root before the right path", |f| {
+            format!("gitdir: /proc/self/root{}\n", admin(f, "w1").display())
+        }),
+        ("/dev/fd before the right path", |f| {
+            format!("gitdir: /dev/fd/3{}\n", admin(f, "w1").display())
+        }),
+        ("a .. in the line", |f| {
+            format!(
+                "gitdir: {}/.git/worktrees/../worktrees/w1\n",
+                f.checkout().display()
+            )
+        }),
+        ("a . in the line", |f| {
+            format!("gitdir: {}/.git/./worktrees/w1\n", f.checkout().display())
+        }),
+        ("a double slash in the line", |f| {
+            format!("gitdir: {}//.git/worktrees/w1\n", f.checkout().display())
+        }),
+        ("a trailing slash", |f| {
+            format!("gitdir: {}/\n", admin(f, "w1").display())
+        }),
+        ("a folder below its admin dir", |f| {
+            let sub = admin(f, "w1").join("sub");
+            fs::create_dir_all(sub.join("hooks")).unwrap();
+            format!("gitdir: {}\n", sub.display())
+        }),
+        ("another worktree's admin dir", |f| {
+            format!("gitdir: {}\n", admin(f, "w2").display())
+        }),
+        ("a folder inside the worktree itself", |f| {
+            fs::create_dir_all(f.worktree("w1").join("gd/hooks")).unwrap();
+            "gitdir: gd\n".to_string()
+        }),
+        ("no newline at the end", |f| {
+            format!("gitdir: {}", admin(f, "w1").display())
+        }),
+        ("a second line", |f| {
+            format!("gitdir: {}\nx\n", admin(f, "w1").display())
+        }),
         ("no gitdir line", |_| "hello\n".to_string()),
         ("over 4096 bytes", |_| {
             format!("gitdir: {}\n", "a".repeat(5000))
@@ -574,11 +624,10 @@ fn worktree_gitdir_outside_refused() {
     let mut failures = Vec::new();
     for (name, make) in rows {
         let f = Fixture::new();
-        fs::create_dir_all(f.checkout().join(".git/worktrees")).unwrap();
-        let wt = f.worktree("w1");
-        fs::create_dir_all(&wt).unwrap();
+        git_worktree(&f, "w1");
+        git_worktree(&f, "w2");
         let line = make(&f);
-        fs::write(wt.join(".git"), line).unwrap();
+        fs::write(f.worktree("w1").join(".git"), line).unwrap();
         match collect(&f.sources()) {
             Ok(fp) => failures.push(format!("{name}: accepted {:?}", fp.0.keys())),
             Err(errors) => {
@@ -588,21 +637,63 @@ fn worktree_gitdir_outside_refused() {
             }
         }
     }
-    // Inside the folder itself is accepted.
+    // The line `git worktree add` writes is accepted.
     let f = Fixture::new();
-    let wt = f.worktree("w1");
-    fs::create_dir_all(wt.join("gd/hooks")).unwrap();
-    fs::write(wt.join("gd/config"), "[x]\n").unwrap();
-    fs::write(wt.join(".git"), "gitdir: gd\n").unwrap();
-    match collect(&f.sources()) {
-        Ok(fp) => {
-            if !fp.0.contains_key("worktree:w1/.git/config") {
-                failures.push(format!("inside the folder: {:?}", fp.0.keys()));
-            }
-        }
-        Err(errors) => failures.push(format!("inside the folder: {}", joined(&errors))),
+    git_worktree(&f, "w1");
+    git_worktree(&f, "w2");
+    if let Err(errors) = collect(&f.sources()) {
+        failures.push(format!("the standard line: {}", joined(&errors)));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A worktree folder whose name is not its admin dir's (git names the admin dir `w11` when `w1`
+/// is taken) is refused: the line must name the admin dir the worktree's keys map to.
+#[test]
+fn worktree_admin_dir_of_another_name_refused() {
+    let f = Fixture::new();
+    let gitdir = git_worktree(&f, "w1");
+    let renamed = admin(&f, "w11");
+    fs::rename(&gitdir, &renamed).unwrap();
+    fs::write(
+        f.worktree("w1").join(".git"),
+        format!("gitdir: {}\n", renamed.display()),
+    )
+    .unwrap();
+    let errors = f.errors();
+    assert!(
+        errors.iter().any(|e| e.contains("worktree:w1/.git")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+/// The checkout's path is compared as text, so it must be absolute and clean.
+#[test]
+fn checkout_path_not_clean_refused() {
+    let f = Fixture::new();
+    let mut s = f.sources();
+    let tmp = f.tmp.path().display().to_string();
+    for path in [
+        format!("{tmp}/./checkout"),
+        format!("{tmp}/checkout/"),
+        format!("{tmp}//checkout"),
+        "checkout".to_string(),
+    ] {
+        s.checkouts[0] = PathBuf::from(&path);
+        let errors = collect(&s).unwrap_err();
+        if !errors
+            .iter()
+            .any(|e| e.contains("not a clean absolute path"))
+        {
+            panic!("{path}: {}", joined(&errors));
+        }
+    }
+}
+
+/// The admin dir of worktree `name`, as `git worktree add` names it.
+fn admin(f: &Fixture, name: &str) -> PathBuf {
+    f.checkout().join(".git/worktrees").join(name)
 }
 
 #[test]

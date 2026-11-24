@@ -510,7 +510,12 @@ session, controls:
   another repository's config and hooks through `commondir`. A `commondir` in the main `.git` is
   refused. A worktree's `commondir` must name the main checkout's `.git` itself (walked one
   component at a time without following a link, then compared by device and inode). A worktree's
-  `.git` file must name a git dir inside the main `.git/worktrees/` or inside the worktree.
+  `.git` file must hold exactly `gitdir: <checkout>/.git/worktrees/<n>` and a newline, `<n>` being
+  the worktree folder's name and `<checkout>` the checkout's path as configured: compared as text,
+  never resolved (root, in `/`, and git, in the worktree, resolve `/proc/self/cwd`,
+  `/proc/self/root` or `/dev/fd` differently), then opened from `/` one component at a time
+  without following a link. A relative line, a `.` or `..`, a trailing `/`, a folder below the
+  admin dir, another worktree's admin dir or a git dir inside the worktree is refused.
 - **`~/.claude.json` is fingerprinted as a projection:** the parsed JSON without the keys Claude
   Code rewrites on its own (counters, timestamps, usage, the last session's figures, such as
   `numStartups`, `tipsHistory`, `cachedGrowthBookFeaturesAt`, `projects.*.lastCost`), written with
@@ -587,8 +592,9 @@ decides, in this order, the first that applies:
 - **A new or removed worktree of the standard shape is not a change.** Each area's first session
   runs `git worktree add` ([03](03-build-model.md#one-area-start-to-finish)), so without this every
   area would stop for the owner. A worktree added or removed since the baseline counts as no change
-  when its entries are exactly what `git worktree add` writes: the worktree's `.git` file and its
-  git dir's `commondir` and `gitdir`, as files, and every other entry (`config`, `config.worktree`,
+  when its entries are exactly what `git worktree add` writes: the worktree's `.git` file (its
+  line, above), its git dir's `commondir` holding `../..` and its `gitdir` pointing back to
+  `<worktrees>/<n>/.git`, compared by content, and every other entry (`config`, `config.worktree`,
   `hooks/`) absent. Anything else under it, and any change to a worktree already in the baseline,
   still counts.
 - **Instruction files above the checkout:** the folders from `/` down to the checkout and to the

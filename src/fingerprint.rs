@@ -229,7 +229,9 @@ struct Walker {
     errors: Vec<String>,
     /// Set once the entry limit is passed: nothing more is recorded.
     full: bool,
-    /// The main checkout's `.git`, resolved: the only common dir a worktree may name.
+    /// The main checkout's `.git` as configured (the checkout's path, clean and absolute,
+    /// joined with `.git`): the only common dir a worktree may name, and the start of the only
+    /// `gitdir:` line a worktree's `.git` file may hold.
     main_git: Option<PathBuf>,
 }
 
@@ -270,10 +272,15 @@ impl Walker {
         let Some((main, worktrees)) = checkouts.split_first() else {
             return self.fail("no checkout to fingerprint".to_string());
         };
-        let main_git = fs_canonical(main).map(|m| m.join(".git"));
-        self.main_git = main_git.clone();
-        let main_worktrees = main_git.map(|g| g.join("worktrees"));
-        self.checkout(main, "checkout", true, main_worktrees.as_deref());
+        if is_clean_absolute(main) {
+            self.main_git = Some(main.join(".git"));
+        } else {
+            self.fail(format!(
+                "checkout {}: not a clean absolute path (no `.`, `..`, `//` or trailing `/`)",
+                main.display()
+            ));
+        }
+        self.checkout(main, "checkout", None);
         let mut seen = BTreeSet::new();
         for folder in worktrees {
             let Some(name) = folder.file_name().and_then(OsStr::to_str) else {
@@ -288,13 +295,15 @@ impl Walker {
                 self.fail(format!("{}: named twice", shown(&prefix)));
                 continue;
             }
-            self.checkout(folder, &prefix, false, main_worktrees.as_deref());
+            self.checkout(folder, &prefix, Some(name));
         }
     }
 
     /// A checkout's `.git/config` and `.git/hooks/` (through a `.git` file's `gitdir:` line when
-    /// it is one), and for the main checkout every `.git/worktrees/<n>/config`.
-    fn checkout(&mut self, folder: &Path, prefix: &str, main: bool, main_worktrees: Option<&Path>) {
+    /// it is one), and for the main checkout (`worktree` `None`; otherwise the worktree folder's
+    /// name) every `.git/worktrees/<n>/config`.
+    fn checkout(&mut self, folder: &Path, prefix: &str, worktree: Option<&str>) {
+        let main = worktree.is_none();
         let root = match open_source(folder) {
             Ok(fd) => Folder {
                 fd,
@@ -330,7 +339,13 @@ impl Walker {
                 }
             }
             Ok(Kind::File) => {
-                let git = match self.gitdir(&root, folder, &git_key, main_worktrees) {
+                let Some(name) = worktree else {
+                    return self.fail(format!(
+                        "{}: a file, but the main checkout's .git must be a folder",
+                        shown(&git_key)
+                    ));
+                };
+                let git = match self.gitdir(&root, &git_key, name) {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{}: {e}", shown(&git_key))),
                 };
@@ -430,7 +445,7 @@ impl Walker {
         let line = Path::new(OsStr::from_bytes(line));
         let shown = line.display();
         let Some(main_git) = &self.main_git else {
-            return Err("the main checkout's .git cannot be resolved".to_string());
+            return Err("the main checkout's .git is not known".to_string());
         };
         let main = open_canonical_dir(main_git)
             .and_then(fstat)
@@ -462,15 +477,12 @@ impl Walker {
         Ok(())
     }
 
-    /// Reads a `.git` file's `gitdir:` line (recording the file itself) and opens the git dir it
-    /// names, only if it resolves inside the main checkout's `.git/worktrees/` or inside `folder`.
-    fn gitdir(
-        &mut self,
-        root: &Folder,
-        folder: &Path,
-        git_key: &str,
-        main_worktrees: Option<&Path>,
-    ) -> Result<Folder, String> {
+    /// Reads a worktree's `.git` file (recording the file itself) and opens the git dir it names.
+    /// The file must hold exactly `gitdir: <main .git>/worktrees/<name>\n`, `<name>` being the
+    /// worktree folder's name, as `git worktree add` writes it: compared as text and never
+    /// resolved (root resolves `/proc/self/cwd`, `/proc/self/root` or `/dev/fd` differently from
+    /// git in the worktree), then opened from `/` one component at a time, never following a link.
+    fn gitdir(&mut self, root: &Folder, git_key: &str, name: &str) -> Result<Folder, String> {
         let (content, st) = read_small_stat(&root.fd, ".git")?;
         self.record(
             git_key.to_string(),
@@ -481,29 +493,22 @@ impl Walker {
                 sha256: hex(&Sha256::digest(&content)),
             },
         );
-        let line = content.strip_suffix(b"\n").unwrap_or(&content);
-        let Some(target) = line.strip_prefix(b"gitdir: ") else {
-            return Err("no `gitdir: <path>` line".to_string());
+        let Some(main_git) = &self.main_git else {
+            return Err("the main checkout's .git is not known".to_string());
         };
-        if target.is_empty() || target.contains(&b'\n') || target.contains(&0) {
-            return Err("its `gitdir:` line is not one path".to_string());
-        }
-        let target = Path::new(OsStr::from_bytes(target));
-        let joined = folder.join(target);
-        let real = std::fs::canonicalize(&joined)
-            .map_err(|e| format!("cannot resolve its git dir {}: {e}", joined.display()))?;
-        let own = fs_canonical(folder);
-        let in_worktrees = main_worktrees.is_some_and(|w| real.starts_with(w) && real != w);
-        let in_folder = own.as_deref().is_some_and(|o| real.starts_with(o));
-        if !in_worktrees && !in_folder {
+        let admin = main_git.join("worktrees").join(name);
+        if content != worktree_git_file(main_git, name) {
             return Err(format!(
-                "its git dir {} is outside the checkout's .git/worktrees and the folder itself",
-                real.display()
+                "it must hold exactly the line `gitdir: {}`, as git worktree add writes it",
+                admin.display()
             ));
         }
-        match open_canonical_dir(&real) {
-            Ok(fd) => Ok(Folder { fd, path: real }),
-            Err(e) => Err(format!("cannot open {}: {e}", real.display())),
+        match open_canonical_dir(&admin) {
+            Ok(fd) => Ok(Folder { fd, path: admin }),
+            Err(e) => Err(format!(
+                "cannot open {} without following a link: {e}",
+                admin.display()
+            )),
         }
     }
 
@@ -739,8 +744,8 @@ fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
     Ok(fd)
 }
 
-/// Opens the folder at a canonical path one component at a time from `/`, never following a
-/// link: one that appeared since the path was resolved is an error.
+/// Opens the folder at a clean absolute path one component at a time from `/`, never following
+/// a link: a link anywhere on the path is an error.
 fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
     let mut fd = open_source(Path::new("/"))?;
     for part in path.components() {
@@ -1367,8 +1372,27 @@ fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
 }
 
 /// `path` resolved, or `None` if it cannot be.
-fn fs_canonical(path: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(path).ok()
+/// The contents of the `.git` file `git worktree add` writes in the worktree `name` of the
+/// checkout whose `.git` is `main_git`: `gitdir: <main_git>/worktrees/<name>\n`.
+pub fn worktree_git_file(main_git: &Path, name: &str) -> Vec<u8> {
+    let mut line = b"gitdir: ".to_vec();
+    line.extend_from_slice(main_git.join("worktrees").join(name).as_os_str().as_bytes());
+    line.push(b'\n');
+    line
+}
+
+/// The hex SHA-256 of `bytes`, as a file's entry records it.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Is `path` absolute, its text exactly its components (no `.`, `..`, `//` or trailing `/`)?
+fn is_clean_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
 }
 
 fn hex(bytes: &[u8]) -> String {
