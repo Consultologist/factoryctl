@@ -8,5 +8,6 @@ pub mod guard;
 pub mod notify;
 pub mod protected;
 pub mod repo_checks;
+pub mod session;
 pub mod state;
 pub mod tamper;

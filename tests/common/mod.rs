@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
+use factoryctl::session::{SessionRun, SessionStarter};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,4 +25,91 @@ pub fn fixture_build(tmp: &Path) -> BuildConfig {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
     load_build(&dir, "m39", &TestHomes(tmp.to_path_buf())).unwrap()
+}
+
+/// A scripted session's result, and the lines it writes to its log.
+type ScriptedSession = (Result<SessionRun, String>, Vec<String>);
+/// A scripted doctor's lines and exit code, or its error.
+pub type DoctorAnswer = Result<(Vec<String>, i32), String>;
+
+/// A scripted `SessionStarter` for the driver's tests: each `session` call takes the next
+/// scripted run (and writes its lines to the log), each `doctor` call the next scripted answer;
+/// a call with nothing scripted is an `Err`. Every `session` call is recorded as `(build, area)`.
+pub struct FakeStarter {
+    runs: std::sync::Mutex<std::collections::VecDeque<ScriptedSession>>,
+    doctors: std::sync::Mutex<std::collections::VecDeque<DoctorAnswer>>,
+    calls: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl FakeStarter {
+    pub fn new() -> Self {
+        FakeStarter {
+            runs: Default::default(),
+            doctors: Default::default(),
+            calls: Default::default(),
+        }
+    }
+
+    /// The next session ends with `run`, after writing `lines` (each with a `\n`) to its log.
+    pub fn push_session(&self, run: SessionRun, lines: &[&str]) {
+        let lines = lines.iter().map(|l| l.to_string()).collect();
+        self.runs.lock().unwrap().push_back((Ok(run), lines));
+    }
+
+    /// The next session call fails with `err` (no connection).
+    pub fn push_session_err(&self, err: &str) {
+        self.runs
+            .lock()
+            .unwrap()
+            .push_back((Err(err.to_string()), Vec::new()));
+    }
+
+    pub fn push_doctor(&self, answer: DoctorAnswer) {
+        self.doctors.lock().unwrap().push_back(answer);
+    }
+
+    /// The `(build, area)` of every session call so far, in order.
+    pub fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Default for FakeStarter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionStarter for FakeStarter {
+    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((build.to_string(), area.to_string()));
+        let Some((run, lines)) = self.runs.lock().unwrap().pop_front() else {
+            return Err(format!(
+                "FakeStarter: no session scripted for {build} {area}"
+            ));
+        };
+        if !lines.is_empty() {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .unwrap();
+            for line in lines {
+                writeln!(f, "{line}").unwrap();
+            }
+        }
+        run
+    }
+
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.doctors
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(format!("FakeStarter: no doctor scripted for {build}")))
+    }
 }
