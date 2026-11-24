@@ -151,10 +151,37 @@ fn render_refuses_bad_bind() {
 #[test]
 fn render_refuses_bad_credential_id() {
     let mut failures = Vec::new();
-    let long = "a".repeat(256);
+    let long = format!("ssh-{}", "a".repeat(252));
     let refused: Vec<&str> = vec![
-        "", ".x", &long, "a b", "a%b", "a:b", "a/b", "a\\b", "a\"b", "a\nb", "é", "ssh-", "ssh-.x",
+        "",
+        ".x",
+        &long,
+        "ssh-a b",
+        "ssh-a%b",
+        "ssh-a:b",
+        "ssh-a/b",
+        "ssh-a\\b",
+        "ssh-a\"b",
+        "ssh-a\nb",
+        "ssh-é",
+        "ssh-",
+        "ssh-.x",
         "ssh-..",
+        // Only the kinds the wrapper knows (claude-token, gh-token, signing-key, ssh-<alias>).
+        "ssh",
+        "aws-token",
+        "a.b",
+        "A_b",
+        "claude-token2",
+        "Gh-token",
+        // The files ssh reads in ~/.ssh by name, never a host alias.
+        "ssh-config",
+        "ssh-known_hosts",
+        "ssh-known_hosts2",
+        "ssh-authorized_keys",
+        "ssh-authorized_keys2",
+        "ssh-rc",
+        "ssh-environment",
     ];
     for id in refused {
         let c = service_cfg();
@@ -163,12 +190,15 @@ fn render_refuses_bad_credential_id() {
             failures.push(format!("rendered id {id:?}"));
         }
     }
-    let long_ok = "a".repeat(255);
+    let long_ok = format!("ssh-{}", "a".repeat(251));
     for id in [
-        "a.b",
-        "A_b",
+        "claude-token",
+        "gh-token",
+        "signing-key",
         "ssh-host.example.invalid",
         "ssh-github-Repo",
+        "ssh-config.x",
+        "ssh-rc2",
         &long_ok,
     ] {
         let c = service_cfg();
@@ -178,7 +208,9 @@ fn render_refuses_bad_credential_id() {
         }
     }
     // the unit and the wrapper accept the same set
-    for id in ["a.b", ".x", "ssh-.x", "ssh-", "A_b", "a b"] {
+    for id in [
+        "a.b", ".x", "ssh-.x", "ssh-", "A_b", "a b", "ssh", "ssh-rc", "gh-token", "ssh-x",
+    ] {
         let c = service_cfg();
         let unit = render_service(&c, Path::new("/home/builder"), 1, 2, &[id.to_string()]);
         if unit.is_ok() != factoryctl::config::valid_credential_id(id) {

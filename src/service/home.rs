@@ -10,7 +10,7 @@
 //! No credential is ever printed: errors name the credential's id, never its content; gpg's
 //! output is never shown; and what holds a token prints only its name when debugged.
 
-use crate::config::valid_credential_id;
+use crate::config::{CREDENTIAL_IDS, valid_credential_id};
 use crate::fingerprint::{MAX_DEPTH, MAX_ENTRIES, MAX_FILE, template_link_within};
 use crate::service::wrapper::{Captured, ChildEnv, Runner, open_regular, words};
 use nix::fcntl::{OFlag, open};
@@ -25,9 +25,9 @@ use std::time::Duration;
 
 /// The credentials' ids in `$CREDENTIALS_DIRECTORY` (one `LoadCredential=` line each), besides
 /// `ssh-<host alias>`.
-pub(crate) const CLAUDE_TOKEN_ID: &str = "claude-token";
-pub(crate) const GH_TOKEN_ID: &str = "gh-token";
-pub(crate) const SIGNING_KEY_ID: &str = "signing-key";
+pub(crate) const CLAUDE_TOKEN_ID: &str = CREDENTIAL_IDS[0];
+pub(crate) const GH_TOKEN_ID: &str = CREDENTIAL_IDS[1];
+pub(crate) const SIGNING_KEY_ID: &str = CREDENTIAL_IDS[2];
 const SSH_PREFIX: &str = "ssh-";
 
 /// The most bytes a credential file holds (a token, an SSH key, an armoured signing key).
@@ -389,13 +389,13 @@ pub fn place_credentials(
         ids.push(id.to_string());
     }
     ids.sort();
-    if let Some(id) = ids.iter().find(|id| {
-        !matches!(id.as_str(), CLAUDE_TOKEN_ID | GH_TOKEN_ID | SIGNING_KEY_ID)
-            && !(id.starts_with(SSH_PREFIX) && valid_credential_id(id))
-    }) {
+    // The unit's rule ([`valid_credential_id`]): the kinds known, an alias a plain name and not
+    // one of the files ssh reads in `~/.ssh`.
+    if let Some(id) = ids.iter().find(|id| !valid_credential_id(id)) {
         return Err(format!(
             "the credential {id} is of no known kind: only {CLAUDE_TOKEN_ID}, {GH_TOKEN_ID}, \
-             {SIGNING_KEY_ID} and {SSH_PREFIX}<host alias>"
+             {SIGNING_KEY_ID} and {SSH_PREFIX}<host alias> (a plain name, not one ssh reads in \
+             ~/.ssh such as config or known_hosts)"
         ));
     }
     let session = SessionEnv {
@@ -408,13 +408,8 @@ pub fn place_credentials(
         let ssh = home.join(".ssh");
         private_folder(&ssh, "~/.ssh")?;
         for id in keys {
+            // Checked above: a plain name, not one ssh reads by name.
             let alias = &id[SSH_PREFIX.len()..];
-            if !valid_credential_id(id) {
-                return Err(format!(
-                    "the credential {id}: its host alias must be a plain name (letters, digits, \
-                     '.', '_' and '-', not starting with '.')"
-                ));
-            }
             let key = read_credential(dir, id)?;
             let place = |e: io::Error| {
                 format!("the credential {id} cannot be placed at ~/.ssh/{alias}: {e}")

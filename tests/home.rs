@@ -302,6 +302,36 @@ fn ssh_keys_placed_0600() {
             |_, c| fs::write(c.join("aws-token"), SSH_KEY).unwrap(),
             "aws-token",
         ),
+        (
+            "a bare ssh",
+            |_, c| fs::write(c.join("ssh"), SSH_KEY).unwrap(),
+            "ssh",
+        ),
+        (
+            "the alias config, which ssh reads as its settings",
+            |_, c| fs::write(c.join("ssh-config"), SSH_KEY).unwrap(),
+            "ssh-config",
+        ),
+        (
+            "the alias authorized_keys",
+            |_, c| fs::write(c.join("ssh-authorized_keys"), SSH_KEY).unwrap(),
+            "ssh-authorized_keys",
+        ),
+        (
+            "the alias known_hosts",
+            |_, c| fs::write(c.join("ssh-known_hosts"), SSH_KEY).unwrap(),
+            "ssh-known_hosts",
+        ),
+        (
+            "the alias rc",
+            |_, c| fs::write(c.join("ssh-rc"), SSH_KEY).unwrap(),
+            "ssh-rc",
+        ),
+        (
+            "the alias environment",
+            |_, c| fs::write(c.join("ssh-environment"), SSH_KEY).unwrap(),
+            "ssh-environment",
+        ),
     ];
     let mut bad = Vec::new();
     for (name, setup, has) in rows {

@@ -192,19 +192,39 @@ pub fn valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// A credential id, as the unit's `LoadCredential=` names it and the wrapper finds it:
-/// `[A-Za-z0-9._-]+`, not starting with `.`, at most 255 characters; an `ssh-<alias>` also has
-/// an alias that is not empty. The one check of the unit and of the wrapper.
+/// The credentials a session's unit may load besides `ssh-<host alias>`: the kinds the wrapper
+/// knows (`factoryctl session` refuses any other).
+pub const CREDENTIAL_IDS: [&str; 3] = ["claude-token", "gh-token", "signing-key"];
+
+/// The names ssh reads in `~/.ssh` by name (its settings, its known hosts, what `sshd` would
+/// read): never a host alias, since the key would be written over or beside them.
+pub const RESERVED_SSH_ALIASES: [&str; 7] = [
+    "config",
+    "known_hosts",
+    "known_hosts2",
+    "authorized_keys",
+    "authorized_keys2",
+    "rc",
+    "environment",
+];
+
+/// A credential id, as the unit's `LoadCredential=` names it and the wrapper finds it: one of
+/// [`CREDENTIAL_IDS`], or `ssh-<alias>`, the alias `[A-Za-z0-9._-]+`, not starting with `.`, not
+/// one of [`RESERVED_SSH_ALIASES`], the id at most 255 characters. The one check of the unit and
+/// of the wrapper.
 pub fn valid_credential_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 255
-        && !id.starts_with('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && id
-            .strip_prefix("ssh-")
-            .is_none_or(|alias| !alias.is_empty() && !alias.starts_with('.'))
+    if CREDENTIAL_IDS.contains(&id) {
+        return true;
+    }
+    id.len() <= 255
+        && id.strip_prefix("ssh-").is_some_and(|alias| {
+            !alias.is_empty()
+                && !alias.starts_with('.')
+                && alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && !RESERVED_SSH_ALIASES.contains(&alias)
+        })
 }
 
 /// Read and validate `<dir>/<name>.toml`.

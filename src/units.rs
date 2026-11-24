@@ -88,7 +88,9 @@ fn check_credential_id(id: &str) -> Result<(), UnitError> {
         Err(bad(
             "a credential id",
             id,
-            "must be letters, digits and . _ -, not start with '.', and be at most 255 long",
+            "must be claude-token, gh-token, signing-key or ssh-<host alias> (letters, digits and \
+             . _ -, not starting with '.', not a name ssh reads in ~/.ssh such as config), at \
+             most 255 long",
         ))
     }
 }
