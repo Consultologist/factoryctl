@@ -21,6 +21,12 @@ fn main() -> ExitCode {
             Some(_) => factoryctl::guard::refuse_arguments(),
         };
     }
+    // Nor does the session service's: its root step's exit 0 lets the session start, and its
+    // first line must be a control line, so `--help` or a parse error must never answer it.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "session") {
+        return session_main(args.collect());
+    }
     let cli = Cli::parse();
     let choice = cli.color.into();
     let stdout = Style::for_stdout(choice);
@@ -32,6 +38,10 @@ fn main() -> ExitCode {
     let result: Result<(), String> = match cli.command {
         // Unreachable in practice: a guard command line is handled above, before clap.
         Some(Command::Guard) => return factoryctl::guard::guard_main(),
+        // Unreachable in practice too: a session command line is handled above.
+        Some(Command::Session { .. }) => {
+            return session_main(std::env::args_os().skip(2).collect());
+        }
         Some(Command::Version { json }) => {
             commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
         }
@@ -192,4 +202,21 @@ fn with_env(build: &str, f: impl FnOnce(&Env) -> Result<(), String>) -> Result<(
         notifier: notifier.as_ref(),
         now: time::OffsetDateTime::now_utc(),
     })
+}
+
+/// `factoryctl session …`, run by systemd, never parsed by clap: `--fingerprint` alone is the
+/// root step; anything else is refused with a control line and exit 3, so no session starts.
+fn session_main(args: Vec<std::ffi::OsString>) -> ExitCode {
+    use std::io::Write;
+    if args.len() == 1 && args[0] == "--fingerprint" {
+        return factoryctl::service::root_step::root_main();
+    }
+    let reason: &[u8] = if args.is_empty() {
+        b"the session wrapper is not part of this factoryctl yet"
+    } else {
+        b"factoryctl session takes no argument but --fingerprint"
+    };
+    let line = factoryctl::service::control_line("refused ", reason);
+    let _ = std::io::stdout().write_all(line.as_bytes());
+    ExitCode::from(3)
 }

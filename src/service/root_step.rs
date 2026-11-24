@@ -1,0 +1,499 @@
+//! `factoryctl session --fingerprint`: the session service's root step (docs/06-safety.md,
+//! layer 6). systemd runs it as root (`ExecStartPre=+`) before every session. It fingerprints the
+//! build user's Claude Code and git configuration, compares it with the baseline the owner
+//! accepted, and prints the reply's mandatory first line: `factoryctl: ready`, `factoryctl:
+//! accepted <nonce> <paths>` (after `factoryctl accept config`, the new baseline recorded first)
+//! or `factoryctl: refused <reason>` (exit 3, so the session does not start).
+//!
+//! It never fails open: anything it cannot read, check or record is a refusal. It makes no
+//! network call and runs nothing it reads.
+
+use crate::config::{HomeLookup, SystemHomes, load_build};
+use crate::fingerprint::{self, Fingerprint, Sources};
+use crate::service::above::instruction_files_above;
+use crate::service::{build_from_env, control_line};
+use crate::state::{StatePaths, is_nonce, read_accept_nonce};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// Where each build's baseline folder is: `/var/lib/factoryctl/<build>/`.
+pub const BASELINE_ROOT: &str = "/var/lib/factoryctl";
+/// The baseline's file in a build's baseline folder.
+pub const BASELINE_FILE: &str = "baseline.json";
+/// The baseline file's format.
+const BASELINE_FORMAT: u32 = 1;
+/// The largest baseline file read (a fingerprint holds at most `MAX_ENTRIES` entries).
+const MAX_BASELINE: u64 = 512 * 1024 * 1024;
+/// The most changed paths, errors or files named in one reason; the rest are counted.
+const MAX_NAMED: usize = 20;
+/// The exit code of a refusal: the session does not start.
+const REFUSED: u8 = 3;
+
+/// The baseline the owner accepted, and the accept request's nonce it was accepted with (so a
+/// request left behind is never accepted twice).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Baseline {
+    pub fingerprint: Fingerprint,
+    pub nonce: String,
+}
+
+/// The baseline file as written: `{"format": 1, "fingerprint": …, "nonce": "<hex>"}`.
+#[derive(Serialize)]
+struct BaselineOut<'a> {
+    format: u32,
+    fingerprint: &'a Fingerprint,
+    nonce: &'a str,
+}
+
+/// The baseline file as read: strictly, an unknown field refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BaselineIn {
+    format: u32,
+    fingerprint: Fingerprint,
+    nonce: String,
+}
+
+/// What the decision is made from, each as read (or why it could not be).
+pub struct RootInputs {
+    /// `ANTHROPIC_API_KEY` is in the service's environment.
+    pub env_api_key: bool,
+    /// Claude Code instruction files above the checkout and the worktrees folder.
+    pub above: Result<Vec<PathBuf>, Vec<String>>,
+    /// The build user's configuration now.
+    pub now: Result<Fingerprint, Vec<String>>,
+    /// The accepted baseline (`None`: none recorded yet).
+    pub baseline: Result<Option<Baseline>, String>,
+    /// The nonce of the driver's accept request (`None`: no request).
+    pub request: Result<Option<String>, String>,
+}
+
+/// What the root step does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootDecision {
+    /// The configuration is the accepted one: the session starts.
+    Ready,
+    /// Record `new` as the baseline, accepted with `nonce`; `paths` is what changed (or `first
+    /// baseline`, or `no change`), never empty. The session starts.
+    Accept {
+        nonce: String,
+        paths: Vec<String>,
+        new: Fingerprint,
+    },
+    /// The session does not start.
+    Refuse(String),
+}
+
+/// The decision, in this order: an API key in the service's environment; anything that could
+/// not be read; an accept request already used; instruction files above the checkout; no
+/// baseline; a changed configuration; none of these.
+pub fn decide(i: RootInputs) -> RootDecision {
+    use RootDecision::{Accept, Ready, Refuse};
+    if i.env_api_key {
+        return Refuse(
+            "ANTHROPIC_API_KEY is set in the session service's environment: a session uses the \
+             build user's Claude Code login, never an API key"
+                .into(),
+        );
+    }
+    let mut errors = Vec::new();
+    let above = i.above.map_err(|e| errors.extend(e)).ok();
+    let now = i.now.map_err(|e| errors.extend(e)).ok();
+    let baseline = i.baseline.map_err(|e| errors.push(e)).ok();
+    let request = i.request.map_err(|e| errors.push(e)).ok();
+    let (Some(above), Some(now), Some(baseline), Some(request)) = (above, now, baseline, request)
+    else {
+        return Refuse(format!(
+            "cannot check the build user's configuration: {}",
+            named(&errors, "; ")
+        ));
+    };
+    if let (Some(b), Some(n)) = (&baseline, &request)
+        && b.nonce == *n
+    {
+        return Refuse(
+            "this accept request was already used: remove it and run factoryctl accept config \
+             <build> again"
+                .into(),
+        );
+    }
+    if !above.is_empty() {
+        let files: Vec<String> = above.iter().map(|p| p.display().to_string()).collect();
+        return Refuse(format!(
+            "Claude Code instruction files above the checkout or the worktrees folder, which a \
+             build never uses: {}",
+            named(&files, ", ")
+        ));
+    }
+    let Some(baseline) = baseline else {
+        return match request {
+            Some(nonce) => Accept {
+                nonce,
+                paths: vec!["first baseline".into()],
+                new: now,
+            },
+            None => Refuse("no baseline: run `factoryctl accept config <build>`".into()),
+        };
+    };
+    let changes: Vec<String> = fingerprint::compare(&baseline.fingerprint, &now)
+        .iter()
+        .map(|k| shown(k))
+        .collect();
+    match (request, changes.is_empty()) {
+        (Some(nonce), false) => Accept {
+            nonce,
+            paths: changes,
+            new: now,
+        },
+        (None, false) => Refuse(format!(
+            "the build user's configuration changed since it was accepted (if the change is the \
+             owner's, run `factoryctl accept config <build>`), {} paths: {}",
+            changes.len(),
+            named(&changes, ", ")
+        )),
+        (Some(nonce), true) => Accept {
+            nonce,
+            paths: vec!["no change".into()],
+            new: now,
+        },
+        (None, true) => Ready,
+    }
+}
+
+/// A fingerprint key as shown: `home/<path>` is `~/<path>`.
+fn shown(key: &str) -> String {
+    match key.strip_prefix("home/") {
+        Some(rest) => format!("~/{rest}"),
+        None => key.to_string(),
+    }
+}
+
+/// The first `MAX_NAMED` items joined by `sep`, then `and N more`.
+fn named(items: &[String], sep: &str) -> String {
+    let mut text = items
+        .iter()
+        .take(MAX_NAMED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(sep);
+    if items.len() > MAX_NAMED {
+        text.push_str(&format!(" and {} more", items.len() - MAX_NAMED));
+    }
+    text
+}
+
+/// The decision's control line, at most 4096 bytes, its reason or paths escaped.
+pub fn render(d: &RootDecision) -> String {
+    match d {
+        RootDecision::Ready => control_line("ready", b""),
+        RootDecision::Accept { nonce, paths, .. } => {
+            control_line(&format!("accepted {nonce} "), paths.join(", ").as_bytes())
+        }
+        RootDecision::Refuse(reason) => control_line("refused ", reason.as_bytes()),
+    }
+}
+
+/// The exit code of a decision: 0 for ready or accepted, 3 for refused.
+fn exit_code(d: &RootDecision) -> ExitCode {
+    match d {
+        RootDecision::Refuse(_) => ExitCode::from(REFUSED),
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// What the root step runs in: the real values in [`root_main`], temporary ones in tests.
+pub struct RootEnv<'a> {
+    /// The effective user id (it must be 0).
+    pub euid: u32,
+    /// `FACTORYCTL_BUILD`.
+    pub build: Option<&'a OsStr>,
+    /// `ANTHROPIC_API_KEY` is set.
+    pub env_api_key: bool,
+    /// The build configurations (`/etc/factoryctl/builds`).
+    pub config_dir: &'a Path,
+    /// The baseline folders' parent (`/var/lib/factoryctl`).
+    pub baseline_root: &'a Path,
+    /// Who must own the baseline folders and file (root, 0).
+    pub baseline_owner: u32,
+    /// Where the search for instruction files above the checkout stops (`/`).
+    pub above_stop: &'a Path,
+    pub homes: &'a dyn HomeLookup,
+}
+
+/// The root step: its control line and exit code. On `Accept` the new baseline is recorded
+/// before the line is made; if it cannot be, the line is a refusal.
+pub fn root_step(env: &RootEnv) -> (String, ExitCode) {
+    let d = gather_and_decide(env);
+    (render(&d), exit_code(&d))
+}
+
+fn gather_and_decide(env: &RootEnv) -> RootDecision {
+    use RootDecision::Refuse;
+    if env.euid != 0 {
+        return Refuse(format!(
+            "the root step must run as root (ExecStartPre=+ in the session service), not as \
+             user id {}",
+            env.euid
+        ));
+    }
+    let build = match build_from_env(env.build) {
+        Ok(b) => b,
+        Err(e) => return Refuse(e),
+    };
+    let cfg = match load_build(env.config_dir, &build, env.homes) {
+        Ok(c) => c,
+        Err(e) => return Refuse(e.to_string()),
+    };
+    let Some(home) = env.homes.home(&cfg.build_user) else {
+        return Refuse(format!(
+            "the build user {} has no home folder",
+            cfg.build_user
+        ));
+    };
+    let owner = env.baseline_owner;
+    let dir = ensure_baseline_dir(env.baseline_root, &cfg.name, owner);
+    let baseline = dir
+        .as_ref()
+        .map_err(String::clone)
+        .and_then(|d| read_baseline(d, owner));
+
+    let worktrees = find_worktrees(&cfg.worktrees);
+    let mut dirs = vec![cfg.checkout.clone()];
+    // A missing worktrees folder holds no worktrees; anything else at that path is checked.
+    if !matches!(fs::symlink_metadata(&cfg.worktrees), Err(e) if e.kind() == ErrorKind::NotFound) {
+        dirs.push(cfg.worktrees.clone());
+    }
+    let above = instruction_files_above(&dirs, env.above_stop, &home);
+    let now = worktrees.and_then(|w| {
+        let mut checkouts = vec![cfg.checkout.clone()];
+        checkouts.extend(w);
+        fingerprint::collect(&Sources { home, checkouts })
+    });
+    let request = read_accept_nonce(&StatePaths::for_build(&cfg).accept_config());
+
+    let d = decide(RootInputs {
+        env_api_key: env.env_api_key,
+        above,
+        now,
+        baseline,
+        request,
+    });
+    if let RootDecision::Accept { nonce, new, .. } = &d {
+        // `dir` is Ok here: an error reading the baseline is a refusal.
+        let written = dir.and_then(|d| {
+            write_baseline(
+                &d,
+                &Baseline {
+                    fingerprint: new.clone(),
+                    nonce: nonce.clone(),
+                },
+            )
+        });
+        if let Err(e) = written {
+            return Refuse(format!("the new baseline could not be recorded: {e}"));
+        }
+    }
+    d
+}
+
+/// `factoryctl session --fingerprint`: the root step with the real system, its line on stdout.
+pub fn root_main() -> ExitCode {
+    let build = std::env::var_os("FACTORYCTL_BUILD");
+    let (line, code) = root_step(&RootEnv {
+        euid: nix::unistd::geteuid().as_raw(),
+        build: build.as_deref(),
+        env_api_key: std::env::var_os("ANTHROPIC_API_KEY").is_some(),
+        config_dir: Path::new(crate::guard::CONFIG_DIR),
+        baseline_root: Path::new(BASELINE_ROOT),
+        baseline_owner: 0,
+        above_stop: Path::new("/"),
+        homes: &SystemHomes,
+    });
+    let mut out = io::stdout().lock();
+    if out
+        .write_all(line.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return ExitCode::from(REFUSED);
+    }
+    code
+}
+
+/// The worktree folders in `folder`, sorted by name: each entry that is a folder holding a
+/// `.git`. Read without following a link: the folder or an entry being a link is an error, a
+/// folder without `.git` (or anything but a folder) is not a worktree, a missing folder holds
+/// none.
+pub fn find_worktrees(folder: &Path) -> Result<Vec<PathBuf>, Vec<String>> {
+    let shown = folder.display();
+    let err = |why: String| vec![format!("the worktrees folder {shown}: {why}")];
+    match fs::symlink_metadata(folder) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(err(e.to_string())),
+        Ok(m) if m.file_type().is_symlink() => return Err(err("a link, not a folder".into())),
+        Ok(m) if !m.is_dir() => return Err(err("not a folder".into())),
+        Ok(_) => {}
+    }
+    let entries = fs::read_dir(folder).map_err(|e| err(e.to_string()))?;
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("the worktrees folder {shown}: {e}"));
+                continue;
+            }
+        };
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => errors.push(format!(
+                "the worktrees folder {shown}: {} is a link, never followed",
+                path.display()
+            )),
+            Ok(m) if m.is_dir() => match fs::symlink_metadata(path.join(".git")) {
+                Ok(_) => found.push(path),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e}", path.join(".git").display())),
+            },
+            Ok(_) => {}
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if errors.is_empty() {
+        found.sort();
+        Ok(found)
+    } else {
+        Err(errors)
+    }
+}
+
+/// `<root>/<build>/`, created `0700` if missing (and `<root>` `0755`); either, when it exists,
+/// must be a folder (not a link) owned by `owner`, `<root>` writable by no one else and the
+/// build's folder mode `0700`. The folder, or why it cannot be used.
+pub fn ensure_baseline_dir(root: &Path, build: &str, owner: u32) -> Result<PathBuf, String> {
+    let dir = root.join(build);
+    make_dir(root, 0o755, true)?;
+    check_dir(
+        root,
+        owner,
+        |mode| mode & 0o022 == 0,
+        "writable by no one else",
+    )?;
+    make_dir(&dir, 0o700, false)?;
+    check_dir(&dir, owner, |mode| mode == 0o700, "mode 0700")?;
+    Ok(dir)
+}
+
+fn make_dir(path: &Path, mode: u32, parents: bool) -> Result<(), String> {
+    match DirBuilder::new().recursive(parents).mode(mode).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("the baseline folder {}: {e}", path.display())),
+    }
+}
+
+fn check_dir(path: &Path, owner: u32, mode_ok: fn(u32) -> bool, want: &str) -> Result<(), String> {
+    let err = |why: String| format!("the baseline folder {}: {why}", path.display());
+    let m = fs::symlink_metadata(path).map_err(|e| err(e.to_string()))?;
+    if m.file_type().is_symlink() {
+        return Err(err("a link, not a folder".into()));
+    }
+    if !m.is_dir() {
+        return Err(err("not a folder".into()));
+    }
+    if m.uid() != owner {
+        return Err(err(format!("owned by user id {}, not {owner}", m.uid())));
+    }
+    let mode = m.mode() & 0o7777;
+    if !mode_ok(mode) {
+        return Err(err(format!("mode {mode:04o}, not {want}")));
+    }
+    Ok(())
+}
+
+/// The baseline in `dir` (`None`: no baseline file). Opened without following a link; it must
+/// be a regular file owned by `owner` that no one else can read or write, and hold exactly the
+/// format-1 fields, the nonce a nonce.
+pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String> {
+    use nix::fcntl::OFlag;
+    let path = dir.join(BASELINE_FILE);
+    let err = |why: String| format!("the baseline {}: {why}", path.display());
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(err(e.to_string())),
+    };
+    let m = file.metadata().map_err(|e| err(e.to_string()))?;
+    if !m.is_file() {
+        return Err(err("not a regular file".into()));
+    }
+    if m.uid() != owner {
+        return Err(err(format!("owned by user id {}, not {owner}", m.uid())));
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(err(format!(
+            "mode {:04o}: others may read or write it",
+            m.mode() & 0o7777
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BASELINE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| err(e.to_string()))?;
+    if bytes.len() as u64 > MAX_BASELINE {
+        return Err(err(format!("more than {MAX_BASELINE} bytes")));
+    }
+    let b: BaselineIn = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
+    if b.format != BASELINE_FORMAT {
+        return Err(err(format!("format {}, not {BASELINE_FORMAT}", b.format)));
+    }
+    if !is_nonce(&b.nonce) {
+        return Err(err("its nonce is not 32 lowercase hex characters".into()));
+    }
+    Ok(Some(Baseline {
+        fingerprint: b.fingerprint,
+        nonce: b.nonce,
+    }))
+}
+
+/// Records `b` as the baseline in `dir`, atomically: a new temporary file in `dir` (never one
+/// that exists, never through a link), mode `0600`, written and synced, renamed over the
+/// baseline, then `dir` synced. A temporary file it made is removed on failure.
+pub fn write_baseline(dir: &Path, b: &Baseline) -> Result<(), String> {
+    let path = dir.join(BASELINE_FILE);
+    let tmp = dir.join(format!("{BASELINE_FILE}.tmp-{}", std::process::id()));
+    let bytes = serde_json::to_vec(&BaselineOut {
+        format: BASELINE_FORMAT,
+        fingerprint: &b.fingerprint,
+        nonce: &b.nonce,
+    })
+    .map_err(|e| format!("the baseline {}: {e}", path.display()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let result = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(dir)?.sync_all()
+    })();
+    result.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("the baseline {}: {e}", path.display())
+    })
+}

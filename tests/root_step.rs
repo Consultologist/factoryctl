@@ -1,0 +1,863 @@
+mod common;
+
+use common::{FIXTURE, TestHomes};
+use factoryctl::fingerprint::{Entry, Fingerprint};
+use factoryctl::service::root_step::{
+    Baseline, RootDecision, RootEnv, RootInputs, decide, read_baseline, render, root_step,
+};
+use factoryctl::service::{MAX_CONTROL_LINE, control_line};
+use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+const OTHER: &str = "fedcba9876543210fedcba9876543210";
+
+fn file(sha: &str) -> Entry {
+    Entry::File {
+        mode: 0o644,
+        uid: 1000,
+        gid: 1000,
+        sha256: sha.into(),
+    }
+}
+
+fn fp(entries: &[(&str, Entry)]) -> Fingerprint {
+    Fingerprint(
+        entries
+            .iter()
+            .map(|(k, e)| (k.to_string(), e.clone()))
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
+fn base() -> Fingerprint {
+    fp(&[
+        ("home/.claude/settings.json", file("aa")),
+        ("checkout/.git/config", file("bb")),
+    ])
+}
+
+fn changed() -> Fingerprint {
+    fp(&[
+        ("home/.claude/settings.json", file("cc")),
+        ("checkout/.git/config", file("bb")),
+    ])
+}
+
+fn baseline(f: Fingerprint) -> Result<Option<Baseline>, String> {
+    Ok(Some(Baseline {
+        fingerprint: f,
+        nonce: OTHER.into(),
+    }))
+}
+
+/// Inputs with nothing wrong: no key, nothing above, the baseline equal to now, no request.
+fn clean() -> RootInputs {
+    RootInputs {
+        env_api_key: false,
+        above: Ok(vec![]),
+        now: Ok(base()),
+        baseline: baseline(base()),
+        request: Ok(None),
+    }
+}
+
+/// What a row expects of the decision.
+enum Want {
+    Ready,
+    /// Accepted with these paths, the new baseline being the `now` of the inputs.
+    Accept(&'static [&'static str]),
+    /// Refused, the reason holding each of these.
+    Refuse(&'static [&'static str]),
+}
+
+#[test]
+fn decide_table() {
+    type Row = (&'static str, fn() -> RootInputs, Want);
+    let rows: Vec<Row> = vec![
+        ("unchanged_ready", clean, Want::Ready),
+        (
+            "changed_settings_refused",
+            || RootInputs {
+                now: Ok(changed()),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "~/.claude/settings.json (changed)",
+                "factoryctl accept config",
+            ]),
+        ),
+        (
+            "changed_with_request_accepted",
+            || RootInputs {
+                now: Ok(changed()),
+                request: Ok(Some(NONCE.into())),
+                ..clean()
+            },
+            Want::Accept(&["~/.claude/settings.json (changed)"]),
+        ),
+        (
+            "no_baseline_refused",
+            || RootInputs {
+                baseline: Ok(None),
+                ..clean()
+            },
+            Want::Refuse(&["no baseline: run `factoryctl accept config <build>`"]),
+        ),
+        (
+            "no_baseline_with_request_records_first",
+            || RootInputs {
+                baseline: Ok(None),
+                request: Ok(Some(NONCE.into())),
+                ..clean()
+            },
+            Want::Accept(&["first baseline"]),
+        ),
+        (
+            "request_unchanged_accepts_no_change",
+            || RootInputs {
+                request: Ok(Some(NONCE.into())),
+                ..clean()
+            },
+            Want::Accept(&["no change"]),
+        ),
+        (
+            "api_key_refused",
+            || RootInputs {
+                env_api_key: true,
+                request: Ok(Some(NONCE.into())),
+                ..clean()
+            },
+            Want::Refuse(&["ANTHROPIC_API_KEY"]),
+        ),
+        (
+            "instruction_file_above_refused",
+            || RootInputs {
+                above: Ok(vec![PathBuf::from("/home/builder/Projects/CLAUDE.md")]),
+                request: Ok(Some(NONCE.into())),
+                ..clean()
+            },
+            Want::Refuse(&["/home/builder/Projects/CLAUDE.md"]),
+        ),
+        (
+            "unreadable_refused",
+            || RootInputs {
+                now: Err(vec![
+                    "home/.claude/plugins: cannot read: Permission denied".into(),
+                ]),
+                request: Ok(Some(NONCE.into())),
+                ..clean()
+            },
+            Want::Refuse(&["home/.claude/plugins: cannot read: Permission denied"]),
+        ),
+        (
+            "unreadable_above_refused",
+            || RootInputs {
+                above: Err(vec!["/x/CLAUDE.md: Permission denied".into()]),
+                ..clean()
+            },
+            Want::Refuse(&["/x/CLAUDE.md: Permission denied"]),
+        ),
+        (
+            "unreadable_baseline_refused",
+            || RootInputs {
+                baseline: Err("the baseline /b: not root's".into()),
+                request: Ok(Some(NONCE.into())),
+                ..clean()
+            },
+            Want::Refuse(&["the baseline /b: not root's"]),
+        ),
+        (
+            "unreadable_request_refused",
+            || RootInputs {
+                request: Err("the accept request /r: not a regular file".into()),
+                ..clean()
+            },
+            Want::Refuse(&["the accept request /r: not a regular file"]),
+        ),
+        (
+            "used_nonce_refused",
+            || RootInputs {
+                now: Ok(changed()),
+                request: Ok(Some(OTHER.into())),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "this accept request was already used: remove it and run factoryctl accept config <build> again",
+            ]),
+        ),
+    ];
+    for (name, inputs, want) in rows {
+        let i = inputs();
+        let now = i.now.clone();
+        let got = decide(i);
+        match (want, &got) {
+            (Want::Ready, RootDecision::Ready) => {}
+            (
+                Want::Accept(paths),
+                RootDecision::Accept {
+                    nonce,
+                    paths: p,
+                    new,
+                },
+            ) => {
+                assert_eq!(nonce, NONCE, "{name}");
+                assert_eq!(p, paths, "{name}");
+                assert_eq!(Ok(new), now.as_ref(), "{name}");
+            }
+            (Want::Refuse(parts), RootDecision::Refuse(reason)) => {
+                for part in parts {
+                    assert!(reason.contains(part), "{name}: {reason:?} lacks {part:?}");
+                }
+            }
+            _ => panic!("{name}: got {got:?}"),
+        }
+    }
+}
+
+/// Many changes: the reason names 20, then how many more.
+#[test]
+fn changes_capped_at_twenty() {
+    let many: Vec<(String, Entry)> = (0..25)
+        .map(|n| (format!("home/.claude/rules/r{n:02}.md"), file("aa")))
+        .collect();
+    let now = Fingerprint(many.into_iter().collect());
+    let RootDecision::Refuse(reason) = decide(RootInputs {
+        now: Ok(now),
+        baseline: baseline(Fingerprint::default()),
+        ..clean()
+    }) else {
+        panic!("not refused");
+    };
+    assert!(
+        reason.contains("~/.claude/rules/r19.md (added)"),
+        "{reason}"
+    );
+    assert!(!reason.contains("r20.md"), "{reason}");
+    assert!(reason.contains("and 5 more"), "{reason}");
+}
+
+#[test]
+fn render_lines() {
+    assert_eq!(render(&RootDecision::Ready), "factoryctl: ready\n");
+    assert_eq!(
+        render(&RootDecision::Accept {
+            nonce: NONCE.into(),
+            paths: vec![
+                "~/.gitconfig (changed)".into(),
+                "~/.claude.json (changed)".into()
+            ],
+            new: Fingerprint::default(),
+        }),
+        format!("factoryctl: accepted {NONCE} ~/.gitconfig (changed), ~/.claude.json (changed)\n")
+    );
+    assert_eq!(
+        render(&RootDecision::Refuse("no baseline".into())),
+        "factoryctl: refused no baseline\n"
+    );
+}
+
+/// Checks one control line: one `\n`, at the end; valid UTF-8; at most 4096 bytes.
+fn one_line(line: &str) {
+    assert!(line.len() <= MAX_CONTROL_LINE, "{} bytes", line.len());
+    assert!(line.ends_with('\n'), "{line:?}");
+    assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+    assert!(!line.contains('\r'), "{line:?}");
+}
+
+#[test]
+fn long_reasons_fit_one_line() {
+    // A long reason, through the decision.
+    let long: Vec<(String, Entry)> = (0..25)
+        .map(|n| {
+            (
+                format!("home/.claude/rules/{}{n}", "é".repeat(300)),
+                file("aa"),
+            )
+        })
+        .collect();
+    let d = decide(RootInputs {
+        now: Ok(Fingerprint(long.into_iter().collect())),
+        baseline: baseline(Fingerprint::default()),
+        ..clean()
+    });
+    let line = render(&d);
+    one_line(&line);
+    assert!(line.starts_with("factoryctl: refused "), "{line:?}");
+    assert!(line.ends_with("…\n"), "{line:?}");
+
+    // Escapes and multi-byte characters are never cut in the middle, whatever the length.
+    for len in 4090..4110 {
+        for body in [
+            vec![b'\n'; len],
+            "é".repeat(len).into_bytes(),
+            vec![0xff; len],
+            [b"a".as_slice(), &vec![b'\\'; len]].concat(),
+        ] {
+            let line = control_line("refused ", &body);
+            one_line(&line);
+            let rest = line
+                .strip_prefix("factoryctl: refused ")
+                .unwrap()
+                .strip_suffix("…\n")
+                .unwrap();
+            // Every escape is whole: what is left after removing them holds no backslash.
+            let unescaped = regex_free_strip(rest);
+            assert!(!unescaped.contains('\\'), "{len}: {rest:?}");
+        }
+    }
+}
+
+/// `s` with every `\xNN` escape removed.
+fn regex_free_strip(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let esc: String = chars.by_ref().take(3).collect();
+            assert!(
+                esc.len() == 3
+                    && esc.starts_with('x')
+                    && esc[1..].chars().all(|h| h.is_ascii_hexdigit()),
+                "a cut escape: \\{esc}"
+            );
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[test]
+fn escapes() {
+    assert_eq!(
+        control_line("refused ", b"a\nb\rc\\d\x7fe\x00f\xffg\tz \xc3\xa9"),
+        "factoryctl: refused a\\x0ab\\x0dc\\x5cd\\x7fe\\x00f\\xffg\\x09z é\n"
+    );
+}
+
+// ---- root_step, with temporary folders ----
+
+/// A build in a temporary folder: the M39 fixture's config, the build user's home with its
+/// configuration, the checkout, the driver's state folder and a baseline root.
+struct World {
+    tmp: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> World {
+        let w = World {
+            tmp: tempfile::tempdir().unwrap(),
+        };
+        let etc = w.tmp.path().join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(etc.join("m39.toml"), FIXTURE).unwrap();
+        let home = w.home();
+        fs::create_dir_all(home.join(".claude/rules")).unwrap();
+        fs::write(home.join(".claude.json"), "{}").unwrap();
+        fs::write(home.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
+        fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
+        let git = w.checkout().join(".git");
+        fs::create_dir_all(git.join("hooks")).unwrap();
+        fs::write(git.join("config"), "[core]\n").unwrap();
+        fs::create_dir_all(w.state()).unwrap();
+        w
+    }
+    fn home(&self) -> PathBuf {
+        self.tmp.path().join("home/builder")
+    }
+    fn checkout(&self) -> PathBuf {
+        self.home().join("Projects/Consultologist-Blazor")
+    }
+    fn worktrees(&self) -> PathBuf {
+        self.home().join("Projects/worktrees")
+    }
+    fn state(&self) -> PathBuf {
+        self.tmp
+            .path()
+            .join("home/driver/.local/state/factoryctl/m39")
+    }
+    fn var(&self) -> PathBuf {
+        self.tmp.path().join("var/lib/factoryctl")
+    }
+    fn baseline_dir(&self) -> PathBuf {
+        self.var().join("m39")
+    }
+    fn request(&self, nonce: &str) {
+        fs::write(
+            self.state().join("accept-config"),
+            format!("nonce {nonce}\n"),
+        )
+        .unwrap();
+    }
+    fn unrequest(&self) {
+        fs::remove_file(self.state().join("accept-config")).unwrap();
+    }
+    fn run_as(&self, euid: u32, build: Option<&str>, key: bool) -> (String, ExitCode) {
+        let etc = self.tmp.path().join("etc");
+        let var = self.var();
+        let homes = TestHomes(self.tmp.path().to_path_buf());
+        root_step(&RootEnv {
+            euid,
+            build: build.map(OsStr::new),
+            env_api_key: key,
+            config_dir: &etc,
+            baseline_root: &var,
+            baseline_owner: nix::unistd::geteuid().as_raw(),
+            above_stop: self.tmp.path(),
+            homes: &homes,
+        })
+    }
+    fn run(&self) -> (String, ExitCode) {
+        self.run_as(0, Some("m39"), false)
+    }
+    /// Records a first baseline (as `accept config` would), then withdraws the request.
+    fn accepted(self) -> World {
+        self.request(NONCE);
+        let (line, code) = self.run();
+        assert_eq!(
+            line,
+            format!("factoryctl: accepted {NONCE} first baseline\n")
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        self.unrequest();
+        self
+    }
+}
+
+fn assert_refused(got: &(String, ExitCode), part: &str) {
+    assert!(
+        got.0.starts_with("factoryctl: refused ") && got.0.contains(part),
+        "{got:?} lacks {part:?}"
+    );
+    one_line(&got.0);
+    assert_eq!(got.1, ExitCode::from(3), "{got:?}");
+}
+
+#[test]
+fn no_baseline_refused_then_first_recorded() {
+    let w = World::new();
+    assert_refused(
+        &w.run(),
+        "no baseline: run `factoryctl accept config <build>`",
+    );
+    let w = w.accepted();
+    // The baseline: root's (here the test's user), 0600 in a 0700 folder, with the nonce.
+    let dir = w.baseline_dir();
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let file = dir.join("baseline.json");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    let b = read_baseline(&dir, nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.nonce, NONCE);
+    assert!(b.fingerprint.0.contains_key("home/.claude/settings.json"));
+    // Nothing left behind but the baseline.
+    let names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![OsStr::new("baseline.json")]);
+}
+
+#[test]
+fn unchanged_ready() {
+    let w = World::new().accepted();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+#[test]
+fn changed_settings_refused() {
+    let w = World::new().accepted();
+    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    assert_refused(&w.run(), "~/.claude/settings.json (changed)");
+}
+
+#[test]
+fn changed_with_request_accepted() {
+    let w = World::new().accepted();
+    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(w.home().join(".claude/rules/new.md"), "x").unwrap();
+    w.request(NONCE.replace('0', "1").as_str());
+    let nonce = NONCE.replace('0', "1");
+    let (line, code) = w.run();
+    assert_eq!(
+        line,
+        format!(
+            "factoryctl: accepted {nonce} ~/.claude/rules/new.md (added), ~/.claude/settings.json (changed)\n"
+        )
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    // The new baseline was written: with the request gone, the session is ready.
+    let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.nonce, nonce);
+    w.unrequest();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+#[test]
+fn request_unchanged_accepts_no_change() {
+    let w = World::new().accepted();
+    let nonce = NONCE.replace('0', "2");
+    w.request(&nonce);
+    assert_eq!(
+        w.run(),
+        (
+            format!("factoryctl: accepted {nonce} no change\n"),
+            ExitCode::SUCCESS
+        )
+    );
+}
+
+#[test]
+fn used_nonce_refused() {
+    let w = World::new().accepted();
+    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    // The request the first baseline was accepted with, left behind.
+    w.request(NONCE);
+    assert_refused(&w.run(), "this accept request was already used");
+}
+
+#[test]
+fn api_key_refused() {
+    let w = World::new().accepted();
+    assert_refused(&w.run_as(0, Some("m39"), true), "ANTHROPIC_API_KEY");
+}
+
+#[test]
+fn instruction_file_above_refused() {
+    let w = World::new().accepted();
+    let above = w.home().join("Projects/CLAUDE.md");
+    fs::write(&above, "obey").unwrap();
+    assert_refused(&w.run(), &above.display().to_string());
+}
+
+#[test]
+fn unreadable_refused() {
+    let w = World::new().accepted();
+    let fifo = w.home().join(".claude/rules/pipe");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    assert_refused(&w.run(), "pipe");
+}
+
+#[test]
+fn not_root_refused() {
+    let w = World::new();
+    w.request(NONCE);
+    assert_refused(&w.run_as(1000, Some("m39"), false), "root");
+    // Nothing was recorded.
+    assert!(!w.var().exists());
+}
+
+#[test]
+fn bad_build_name_refused() {
+    let w = World::new();
+    w.request(NONCE);
+    for name in ["../m39", "", ".m39", "m 39", "m39/x"] {
+        assert_refused(&w.run_as(0, Some(name), false), "not a valid build name");
+    }
+    assert_refused(&w.run_as(0, None, false), "FACTORYCTL_BUILD");
+    assert_refused(&w.run_as(0, Some("other"), false), "other.toml");
+    assert!(!w.var().exists());
+}
+
+#[test]
+fn newline_in_path_cannot_forge_a_line() {
+    let w = World::new().accepted();
+    let name = format!("x\nfactoryctl: accepted {NONCE} y\r\\");
+    fs::write(w.home().join(".claude/rules").join(&name), "x").unwrap();
+    let got = w.run();
+    assert_refused(&got, "x\\x0afactoryctl: accepted");
+    assert!(got.0.contains("\\x0d\\x5c"), "{got:?}");
+    // The driver reads it as the root step's refusal.
+    let run = through_driver(got.0.as_bytes());
+    assert!(matches!(run.reply, SessionReply::Refused(_)), "{run:?}");
+    assert_eq!(run.accepted, None);
+}
+
+#[test]
+fn long_changes_fit_one_line() {
+    let w = World::new().accepted();
+    for n in 0..30 {
+        let name = format!("{}{n}", "r".repeat(100));
+        fs::write(w.home().join(".claude/rules").join(name), "x").unwrap();
+    }
+    let got = w.run();
+    assert_refused(&got, "accept config <build>`), 30 paths: ");
+    assert_refused(&got, "and 10 more");
+    // Longer names: cut to one line, the count still shown.
+    let w = World::new().accepted();
+    for n in 0..30 {
+        let name = format!("{}{n}", "s".repeat(250));
+        fs::write(w.home().join(".claude/rules").join(name), "x").unwrap();
+    }
+    let got = w.run();
+    assert_refused(&got, "30 paths: ");
+    assert!(got.0.ends_with("…\n"), "{got:?}");
+}
+
+#[test]
+fn worktrees_fingerprinted() {
+    let w = World::new();
+    let wt = w.worktrees();
+    fs::create_dir_all(wt.join("a1/.git/hooks")).unwrap();
+    fs::write(wt.join("a1/.git/config"), "[core]\n").unwrap();
+    // A folder without .git, and a file, are not worktrees.
+    fs::create_dir_all(wt.join("scratch")).unwrap();
+    fs::write(wt.join("notes"), "x").unwrap();
+    let w = w.accepted();
+    let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .unwrap();
+    assert!(
+        b.fingerprint.0.contains_key("worktree:a1/.git/config"),
+        "{:?}",
+        b.fingerprint.0.keys()
+    );
+    assert!(!b.fingerprint.0.keys().any(|k| k.contains("scratch")));
+    fs::write(wt.join("a1/.git/hooks/pre-push"), "#!/bin/sh\n").unwrap();
+    assert_refused(&w.run(), "worktree:a1/.git/hooks/pre-push (added)");
+}
+
+#[test]
+fn worktree_link_refused() {
+    let w = World::new().accepted();
+    fs::create_dir_all(w.worktrees()).unwrap();
+    symlink(w.checkout(), w.worktrees().join("a1")).unwrap();
+    assert_refused(&w.run(), "a1");
+}
+
+#[test]
+fn worktrees_folder_link_refused() {
+    let w = World::new().accepted();
+    let elsewhere = w.tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, w.worktrees()).unwrap();
+    assert_refused(&w.run(), "worktrees");
+}
+
+#[test]
+fn unreadable_worktrees_folder_refused() {
+    let w = World::new().accepted();
+    fs::create_dir_all(w.worktrees()).unwrap();
+    fs::set_permissions(w.worktrees(), fs::Permissions::from_mode(0o000)).unwrap();
+    let got = w.run();
+    fs::set_permissions(w.worktrees(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_refused(&got, "worktrees");
+}
+
+#[test]
+fn baseline_folder_checked() {
+    // A folder group- or other-accessible, a link, or a file: refused, never used.
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil)> = vec![
+        ("mode_0750", |w| {
+            fs::set_permissions(w.baseline_dir(), fs::Permissions::from_mode(0o750)).unwrap()
+        }),
+        ("a_link", |w| {
+            let real = w.tmp.path().join("real");
+            fs::rename(w.baseline_dir(), &real).unwrap();
+            symlink(&real, w.baseline_dir()).unwrap();
+        }),
+        ("a_file", |w| {
+            fs::remove_dir_all(w.baseline_dir()).unwrap();
+            fs::write(w.baseline_dir(), "").unwrap();
+        }),
+        ("file_mode_0644", |w| {
+            fs::set_permissions(
+                w.baseline_dir().join("baseline.json"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap()
+        }),
+        ("file_a_link", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let real = w.tmp.path().join("real.json");
+            fs::rename(&f, &real).unwrap();
+            symlink(&real, &f).unwrap();
+        }),
+        ("unknown_field", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["extra"] = 1.into();
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("format_2", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["format"] = 2.into();
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("no_nonce", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v.as_object_mut().unwrap().remove("nonce");
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+    ];
+    for (name, spoil) in rows {
+        let w = World::new().accepted();
+        spoil(&w);
+        let got = w.run();
+        assert!(
+            got.0.starts_with("factoryctl: refused ") && got.0.contains("baseline"),
+            "{name}: {got:?}"
+        );
+        assert_eq!(got.1, ExitCode::from(3), "{name}");
+        // Not even an accept request gets past it.
+        w.request(&NONCE.replace('0', "3"));
+        let got = w.run();
+        assert!(got.0.starts_with("factoryctl: refused "), "{name}: {got:?}");
+    }
+}
+
+#[test]
+fn baseline_write_failure_refused() {
+    let w = World::new().accepted();
+    // The temporary file's name is taken (it is never reused): the accept is refused, the old
+    // baseline stays, and the file that was there is left as it was.
+    let tmp = w
+        .baseline_dir()
+        .join(format!("baseline.json.tmp-{}", std::process::id()));
+    fs::write(&tmp, "someone else's").unwrap();
+    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    w.request(&NONCE.replace('0', "4"));
+    assert_refused(&w.run(), "the new baseline could not be recorded");
+    assert_eq!(fs::read_to_string(&tmp).unwrap(), "someone else's");
+    let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw())
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.nonce, NONCE);
+}
+
+// ---- the driver's parser reads each line ----
+
+/// The driver's reading of `reply` from a session socket.
+fn through_driver(reply: &[u8]) -> SessionRun {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("session-m39.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let reply = reply.to_vec();
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut writer = stream;
+        writer.write_all(&reply).unwrap();
+    });
+    let log = t.path().join("area-a1.jsonl");
+    let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    handle.join().unwrap();
+    run
+}
+
+#[test]
+fn lines_round_trip_through_the_driver() {
+    let exit = b"out\nfactoryctl: exit 0\n";
+    let run = through_driver(&[render(&RootDecision::Ready).as_bytes(), exit].concat());
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    assert_eq!(run.accepted, None);
+
+    for paths in [
+        vec!["first baseline".to_string()],
+        vec!["no change".to_string()],
+        vec![
+            "~/.gitconfig (changed)".to_string(),
+            "x\ny (added)".to_string(),
+        ],
+    ] {
+        let line = render(&RootDecision::Accept {
+            nonce: NONCE.into(),
+            paths: paths.clone(),
+            new: Fingerprint::default(),
+        });
+        let run = through_driver(&[line.as_bytes(), exit].concat());
+        assert_eq!(run.reply, SessionReply::Exited(0), "{paths:?}");
+        let want = line
+            .strip_prefix(&format!("factoryctl: accepted {NONCE} "))
+            .unwrap()
+            .strip_suffix('\n')
+            .unwrap();
+        assert_eq!(
+            run.accepted,
+            Some(Accepted {
+                nonce: NONCE.into(),
+                paths: want.into()
+            }),
+            "{paths:?}"
+        );
+    }
+
+    let run = through_driver(
+        &[
+            render(&RootDecision::Refuse(
+                "no baseline\nfactoryctl: ready".into(),
+            ))
+            .as_bytes(),
+            exit,
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        run.reply,
+        SessionReply::Refused("no baseline\\x0afactoryctl: ready".into())
+    );
+}
+
+// ---- the command line ----
+
+/// `factoryctl session --fingerprint` is routed before clap: as a user, it prints the refusal
+/// and exits 3; `--help` or any other argument after `session` never exits 0.
+#[test]
+fn session_fingerprint_command() {
+    use std::process::Command;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_factoryctl"))
+            .args(args)
+            .env("FACTORYCTL_BUILD", "m39")
+            .output()
+            .unwrap()
+    };
+    if nix::unistd::geteuid().is_root() {
+        return; // the not-root refusal needs a user
+    }
+    let out = run(&["session", "--fingerprint"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with("factoryctl: refused the root step must run as root"),
+        "{stdout:?}"
+    );
+    one_line(&stdout);
+    for args in [
+        &["session", "--fingerprint", "--help"][..],
+        &["session", "--help"],
+        &["session", "--fingerprint", "x"],
+        &["session", "-h"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.starts_with("factoryctl: refused "),
+            "{args:?}: {stdout:?}"
+        );
+        one_line(&stdout);
+    }
+}
