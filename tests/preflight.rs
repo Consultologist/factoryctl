@@ -1,0 +1,670 @@
+//! The checks `run` makes before its loop (docs/04 `run`, "Before the loop"), through `FakeGh`,
+//! `FakeStarter`, a fake process probe, a fake tamper check and fake file metadata. A check that
+//! passes when it should fail lets an unattended build start unprotected.
+
+mod common;
+
+use std::cell::Cell;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use common::FakeStarter;
+use factoryctl::config::BuildConfig;
+use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Tamper, preflight};
+use factoryctl::github::fake::FakeGh;
+use factoryctl::github::{GhError, Method};
+use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
+use serde_json::{Value, json};
+
+const R: &str = "repos/Consultologist/Consultologist-Blazor";
+const DRIVER_UID: u32 = 1001;
+const BASE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+// ---- fakes ----
+
+struct FakeMeta {
+    owner: u32,
+    mode: u32,
+    current: u32,
+    driver_known: bool,
+}
+
+impl FakeMeta {
+    fn good() -> FakeMeta {
+        FakeMeta {
+            owner: 0,
+            mode: 0o100644,
+            current: DRIVER_UID,
+            driver_known: true,
+        }
+    }
+}
+
+impl ConfigMeta for FakeMeta {
+    fn owner_and_mode(&self, _path: &Path) -> io::Result<(u32, u32)> {
+        Ok((self.owner, self.mode))
+    }
+    fn uid_of(&self, user: &str) -> Option<u32> {
+        (user == "driver" && self.driver_known).then_some(DRIVER_UID)
+    }
+    fn current_uid(&self) -> u32 {
+        self.current
+    }
+}
+
+struct FakeProbe {
+    answer: Result<Vec<u32>, String>,
+    calls: Cell<usize>,
+}
+
+impl ProcessProbe for FakeProbe {
+    fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String> {
+        assert_eq!(user, "builder");
+        self.calls.set(self.calls.get() + 1);
+        self.answer.clone()
+    }
+}
+
+struct FakeTamper(Result<Vec<String>, Vec<String>>);
+
+impl Tamper for FakeTamper {
+    fn check(&self) -> Result<Vec<String>, Vec<String>> {
+        self.0.clone()
+    }
+}
+
+// ---- the world ----
+
+/// What GitHub answers; the default passes every check.
+struct GhOpts {
+    rules: bool,
+    hash: &'static str,
+    login: &'static str,
+    /// The driver token can read the repository.
+    repo_readable: bool,
+    /// The base branch's ref answers (else a 500).
+    base_ok: bool,
+    /// The labels list answers (else a 502).
+    labels_ok: bool,
+}
+
+impl Default for GhOpts {
+    fn default() -> Self {
+        GhOpts {
+            rules: true,
+            hash: "sha1",
+            login: "driver-bot",
+            repo_readable: true,
+            base_ok: true,
+            labels_ok: true,
+        }
+    }
+}
+
+fn rules_path(b: &str) -> String {
+    format!(
+        "{R}/rules/branches/{}?per_page=100&page=1",
+        b.replace('/', "%2F")
+    )
+}
+
+fn fail(status: u16) -> GhError {
+    GhError {
+        status: Some(status),
+        message: format!("HTTP {status}"),
+    }
+}
+
+fn good_gh(cfg: &BuildConfig, o: &GhOpts) -> FakeGh {
+    let mut f = FakeGh::new();
+    if o.rules {
+        for (b, id) in [(&cfg.base_branch, 1u64), (&cfg.integration_branch, 2)] {
+            let rules: Vec<Value> = [
+                "pull_request",
+                "required_status_checks",
+                "non_fast_forward",
+                "deletion",
+            ]
+            .iter()
+            .map(|k| {
+                json!({ "type": k, "ruleset_id": id,
+                        "parameters": { "required_status_checks": [{ "context": "test" }] } })
+            })
+            .collect();
+            f.on(Method::Get, &rules_path(b), Ok(Value::Array(rules)));
+            f.on(
+                Method::Get,
+                &format!("{R}/rulesets/{id}"),
+                Ok(json!({ "id": id, "enforcement": "active" })),
+            );
+        }
+        f.on(
+            Method::Get,
+            &format!("{R}/rulesets?includes_parents=true&per_page=100&page=1"),
+            Ok(json!([{ "id": 9, "target": "tag", "enforcement": "active" }])),
+        );
+        f.on(
+            Method::Get,
+            &format!("{R}/rulesets/9"),
+            Ok(json!({ "id": 9, "target": "tag", "enforcement": "active",
+                "conditions": { "ref_name": { "include": ["~ALL"], "exclude": [] } },
+                "rules": [{ "type": "creation" }, { "type": "update" }, { "type": "deletion" }] })),
+        );
+    }
+    f.on(
+        Method::Get,
+        &format!("{R}/hash-algorithm"),
+        Ok(json!({ "hash_algorithm": o.hash })),
+    );
+    f.on(
+        Method::Get,
+        R,
+        if o.repo_readable {
+            Ok(json!({ "full_name": cfg.repository }))
+        } else {
+            Err(fail(403))
+        },
+    );
+    f.on(Method::Get, "user", Ok(json!({ "login": o.login })));
+    // Checks 7 and 11: the integration branch is missing (FakeGh answers 404), the base
+    // branch is there; no label exists yet.
+    f.on(
+        Method::Get,
+        &format!("{R}/git/ref/heads/{}", cfg.base_branch),
+        if o.base_ok {
+            Ok(json!({ "object": { "sha": BASE_SHA } }))
+        } else {
+            Err(fail(500))
+        },
+    );
+    f.on(Method::Post, &format!("{R}/git/refs"), Ok(json!({})));
+    f.on(
+        Method::Get,
+        &format!("{R}/labels?per_page=100&page=1"),
+        if o.labels_ok {
+            Ok(json!([]))
+        } else {
+            Err(fail(502))
+        },
+    );
+    f.on(Method::Post, &format!("{R}/labels"), Ok(json!({})));
+    f
+}
+
+struct World {
+    _tmp: tempfile::TempDir,
+    cfg: BuildConfig,
+    paths: StatePaths,
+    config_path: PathBuf,
+    lock_dir: PathBuf,
+    starter: FakeStarter,
+    probe: FakeProbe,
+    tamper: FakeTamper,
+}
+
+impl World {
+    /// A checkout with its runbook, a passing doctor, no process, a passing tamper check.
+    fn new() -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = common::fixture_build(tmp.path());
+        let runbook = cfg.checkout.join(&cfg.runbook);
+        std::fs::create_dir_all(runbook.parent().unwrap()).unwrap();
+        std::fs::write(&runbook, "# runbook\n").unwrap();
+        let starter = FakeStarter::new();
+        starter.push_doctor(Ok((vec!["claude: ok".to_string()], 0)));
+        World {
+            paths: StatePaths::for_build(&cfg),
+            config_path: tmp.path().join("etc").join("m39.toml"),
+            lock_dir: tmp.path().join("run"),
+            cfg,
+            starter,
+            probe: FakeProbe {
+                answer: Ok(vec![]),
+                calls: Cell::new(0),
+            },
+            tamper: FakeTamper(Ok(vec![])),
+            _tmp: tmp,
+        }
+    }
+
+    fn run(
+        &self,
+        gh: &FakeGh,
+        env: &dyn Fn(&str) -> Option<String>,
+        meta: &FakeMeta,
+    ) -> Result<RunLock, Vec<String>> {
+        let p = Preflight {
+            gh,
+            starter: &self.starter,
+            probe: &self.probe,
+            tamper: &self.tamper,
+            cfg: &self.cfg,
+            paths: &self.paths,
+            config_path: &self.config_path,
+            lock_dir: &self.lock_dir,
+        };
+        preflight(&p, env, meta)
+    }
+
+    /// Runs with GitHub passing, no environment and good metadata; expects a refusal.
+    fn refused(&self) -> (Vec<String>, FakeGh) {
+        self.refused_with(good_gh(&self.cfg, &GhOpts::default()), &FakeMeta::good())
+    }
+
+    fn refused_with(&self, gh: FakeGh, meta: &FakeMeta) -> (Vec<String>, FakeGh) {
+        let errs = match self.run(&gh, &no_env, meta) {
+            Ok(_) => panic!("preflight passed; it should have refused"),
+            Err(e) => e,
+        };
+        assert!(!errs.is_empty(), "refused without a message");
+        // A refusal changes nothing on GitHub and frees the lock.
+        assert_no_writes(&gh);
+        assert!(
+            !RunLock::is_held_in(&self.lock_dir, "m39").unwrap(),
+            "the lock is still held after a refusal"
+        );
+        (errs, gh)
+    }
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+fn assert_no_writes(gh: &FakeGh) {
+    let writes: Vec<String> = gh
+        .calls()
+        .into_iter()
+        .filter(|(m, _, _)| *m != Method::Get)
+        .map(|(_, p, _)| p)
+        .collect();
+    assert!(writes.is_empty(), "a refused preflight wrote: {writes:?}");
+}
+
+/// Some message holds every one of `words`, case ignored.
+fn named(errs: &[String], words: &[&str]) {
+    let hit = errs.iter().any(|e| {
+        let e = e.to_lowercase();
+        words.iter().all(|w| e.contains(&w.to_lowercase()))
+    });
+    assert!(hit, "no message names all of {words:?}: {errs:#?}");
+}
+
+// ---- check 1: the config and the user ----
+
+#[test]
+fn config_not_root_owned() {
+    let w = World::new();
+    let meta = FakeMeta {
+        owner: 1000,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    named(&errs, &["m39.toml", "root", "chown"]);
+}
+
+#[test]
+fn config_writable_by_group() {
+    let w = World::new();
+    for (row, mode) in [("group", 0o100664), ("others", 0o100646)] {
+        let meta = FakeMeta {
+            mode,
+            ..FakeMeta::good()
+        };
+        let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("m39.toml") && e.contains("chmod")),
+            "row {row}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
+fn wrong_user() {
+    let w = World::new();
+    let meta = FakeMeta {
+        current: 1000,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    named(&errs, &["driver", "1000"]);
+}
+
+#[test]
+fn unknown_driver_user() {
+    let w = World::new();
+    let meta = FakeMeta {
+        driver_known: false,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    named(&errs, &["driver", "driver_user"]);
+}
+
+// ---- check 2: the lock ----
+
+#[test]
+fn second_run_refused() {
+    let w = World::new();
+    let _first = RunLock::acquire_in(&w.lock_dir, "m39").unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    // Even with other problems present, the lock is the only answer.
+    w.paths.ensure().unwrap();
+    write_stop(&w.paths, StopMode::Session).unwrap();
+    let errs = w
+        .run(
+            &gh,
+            &|k| (k == "ANTHROPIC_API_KEY").then(String::new),
+            &FakeMeta::good(),
+        )
+        .unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    named(&errs, &["m39.lock", "another driver"]);
+    // Nothing else was read or changed.
+    assert!(gh.calls().is_empty(), "GitHub was asked: {:?}", gh.calls());
+    assert_eq!(w.probe.calls.get(), 0);
+    assert!(RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
+}
+
+// ---- checks 3 to 10 ----
+
+#[test]
+fn api_key_refused() {
+    let w = World::new();
+    for (row, value) in [("set", "sk-test"), ("empty", "")] {
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| value.to_string());
+        let errs = w.run(&gh, &env, &FakeMeta::good()).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("ANTHROPIC_API_KEY") && e.contains("unset")),
+            "row {row}: {errs:#?}"
+        );
+        assert_no_writes(&gh);
+        // The doctor answer was used; script the next row's.
+        w.starter.push_doctor(Ok((vec![], 0)));
+    }
+}
+
+#[test]
+fn runbook_missing() {
+    let w = World::new();
+    std::fs::remove_file(w.cfg.checkout.join(&w.cfg.runbook)).unwrap();
+    let (errs, _) = w.refused();
+    named(&errs, &["runbook", &w.cfg.runbook]);
+}
+
+#[test]
+fn checkout_missing() {
+    let w = World::new();
+    std::fs::remove_dir_all(&w.cfg.checkout).unwrap();
+    let (errs, _) = w.refused();
+    named(&errs, &["checkout", &w.cfg.checkout.display().to_string()]);
+}
+
+#[test]
+fn socket_doctor_failing() {
+    let rows: Vec<(&str, common::DoctorAnswer, &[&str])> = vec![
+        (
+            "exit_1",
+            Ok((vec!["claude: not logged in".to_string()], 1)),
+            &["doctor", "claude: not logged in"],
+        ),
+        (
+            "no_answer",
+            Err("connecting to /run/factoryctl/session-m39.sock: refused".to_string()),
+            &["socket", "session-m39.sock"],
+        ),
+    ];
+    for (row, answer, words) in rows {
+        let w = World::new();
+        // Replace the passing answer.
+        let _ = factoryctl::session::SessionStarter::doctor(&w.starter, "m39");
+        w.starter.push_doctor(answer);
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter().any(|e| words.iter().all(|x| e.contains(x))),
+            "row {row}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
+fn driver_token_cannot_read_repository() {
+    let w = World::new();
+    let gh = good_gh(
+        &w.cfg,
+        &GhOpts {
+            repo_readable: false,
+            ..GhOpts::default()
+        },
+    );
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    named(
+        &errs,
+        &["driver token", "Consultologist/Consultologist-Blazor"],
+    );
+}
+
+#[test]
+fn pending_stop_refused() {
+    let w = World::new();
+    w.paths.ensure().unwrap();
+    write_stop(&w.paths, StopMode::Area).unwrap();
+    let (errs, _) = w.refused();
+    named(&errs, &["stop", "factoryctl stop clear m39"]);
+}
+
+#[test]
+fn corrupt_stop_refused() {
+    let w = World::new();
+    w.paths.ensure().unwrap();
+    std::fs::write(w.paths.stop(), "later\n").unwrap();
+    let (errs, _) = w.refused();
+    named(&errs, &["stop", "factoryctl stop clear m39"]);
+}
+
+#[test]
+fn stray_process_refused() {
+    type Row = (
+        &'static str,
+        Result<Vec<u32>, String>,
+        &'static [&'static str],
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "running",
+            Ok(vec![4242, 4243]),
+            &["builder", "4242", "4243"],
+        ),
+        (
+            "cannot_tell",
+            Err("cannot read /proc/1/status".to_string()),
+            &["builder", "/proc/1/status"],
+        ),
+    ];
+    for (row, answer, words) in rows {
+        let mut w = World::new();
+        w.probe.answer = answer;
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter().any(|e| words.iter().all(|x| e.contains(x))),
+            "row {row}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
+fn rulesets_missing() {
+    let w = World::new();
+    let gh = good_gh(
+        &w.cfg,
+        &GhOpts {
+            rules: false,
+            ..GhOpts::default()
+        },
+    );
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    named(&errs, &["rules on branch main"]);
+    named(&errs, &["rules on branch m39-build"]);
+    named(&errs, &["rulesets"]);
+}
+
+#[test]
+fn sha256_refused() {
+    let w = World::new();
+    let gh = good_gh(
+        &w.cfg,
+        &GhOpts {
+            hash: "sha256",
+            ..GhOpts::default()
+        },
+    );
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    named(&errs, &["sha256", "sha1"]);
+}
+
+#[test]
+fn tamper_refused() {
+    let mut w = World::new();
+    w.tamper = FakeTamper(Err(vec![
+        "CLAUDE.md differs from main".to_string(),
+        ".claude/settings.json is missing".to_string(),
+    ]));
+    let (errs, _) = w.refused();
+    named(&errs, &["tamper", "CLAUDE.md differs from main"]);
+    named(&errs, &["tamper", ".claude/settings.json is missing"]);
+}
+
+#[test]
+fn owner_token_refused() {
+    let w = World::new();
+    // GitHub logins are case-insensitive: `OWNER` is `[gate] owner = "owner"`.
+    for login in ["owner", "OWNER"] {
+        let gh = good_gh(
+            &w.cfg,
+            &GhOpts {
+                login,
+                ..GhOpts::default()
+            },
+        );
+        w.starter.push_doctor(Ok((vec![], 0)));
+        let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+        named(&errs, &["driver token", "owner", "machine account"]);
+    }
+}
+
+#[test]
+fn corrupt_counts_refused() {
+    let w = World::new();
+    w.paths.ensure().unwrap();
+    std::fs::write(w.paths.counts(), "[areas.\"00\"]\nused = \"many\"\n").unwrap();
+    let (errs, _) = w.refused();
+    named(&errs, &["sessions.toml"]);
+}
+
+#[test]
+fn every_failure_named() {
+    let mut w = World::new();
+    w.probe.answer = Ok(vec![77]);
+    w.paths.ensure().unwrap();
+    write_stop(&w.paths, StopMode::Session).unwrap();
+    let gh = good_gh(
+        &w.cfg,
+        &GhOpts {
+            hash: "sha256",
+            ..GhOpts::default()
+        },
+    );
+    let errs = w
+        .run(
+            &gh,
+            &|k| (k == "ANTHROPIC_API_KEY").then(String::new),
+            &FakeMeta::good(),
+        )
+        .unwrap_err();
+    named(&errs, &["ANTHROPIC_API_KEY"]);
+    named(&errs, &["factoryctl stop clear m39"]);
+    named(&errs, &["77"]);
+    named(&errs, &["sha256"]);
+    assert_eq!(errs.len(), 4, "{errs:#?}");
+    assert_no_writes(&gh);
+}
+
+// ---- checks 7 and 11, after everything passed ----
+
+#[test]
+fn all_pass_creates_branch_and_labels() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let lock = match w.run(&gh, &no_env, &FakeMeta::good()) {
+        Ok(l) => l,
+        Err(e) => panic!("refused: {e:#?}"),
+    };
+    assert!(RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
+    let posts: Vec<(String, Vec<(String, String)>)> = gh
+        .calls()
+        .into_iter()
+        .filter(|(m, _, _)| *m == Method::Post)
+        .map(|(_, p, f)| (p, f))
+        .collect();
+    assert_eq!(posts[0].0, format!("{R}/git/refs"));
+    assert!(
+        posts[0]
+            .1
+            .contains(&("ref".to_string(), "refs/heads/m39-build".to_string()))
+    );
+    assert!(
+        posts[0]
+            .1
+            .contains(&("sha".to_string(), BASE_SHA.to_string()))
+    );
+    let labels: Vec<&str> = posts[1..]
+        .iter()
+        .map(|(p, f)| {
+            assert_eq!(*p, format!("{R}/labels"));
+            f.iter().find(|(k, _)| k == "name").unwrap().1.as_str()
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            w.cfg.labels.area.as_str(),
+            w.cfg.labels.parent.as_str(),
+            w.cfg.labels.built.as_str(),
+            w.cfg.labels.needs_decision.as_str()
+        ]
+    );
+    drop(lock);
+    assert!(!RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
+}
+
+#[test]
+fn branch_creation_failure_refused() {
+    let w = World::new();
+    let gh = good_gh(
+        &w.cfg,
+        &GhOpts {
+            base_ok: false,
+            ..GhOpts::default()
+        },
+    );
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    named(&errs, &["integration branch", "m39-build"]);
+}
+
+#[test]
+fn labels_failure_refused() {
+    let w = World::new();
+    let gh = good_gh(
+        &w.cfg,
+        &GhOpts {
+            labels_ok: false,
+            ..GhOpts::default()
+        },
+    );
+    let errs = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+    named(&errs, &["labels", "502"]);
+    assert!(!RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
+}

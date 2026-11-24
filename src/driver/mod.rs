@@ -5,9 +5,11 @@
 //! cannot tell, a failed tamper check or an event it cannot write stops the run for the owner.
 
 mod area;
+mod preflight;
 mod probe;
 
 pub use area::{Next, area_pass};
+pub use preflight::{ConfigMeta, Preflight, SystemMeta, preflight};
 pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
 
 use std::io::Write;
