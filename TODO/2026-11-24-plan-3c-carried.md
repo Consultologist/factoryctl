@@ -1,0 +1,77 @@
+# Carried from plan 3c (2026-11-24)
+
+What plan 3c (the session's home: a fresh home per session from a root-owned template, `stage
+config` and `accept config`, the persistent `binds`, credentials through `LoadCredential=`, tools by
+root-owned absolute paths) leaves for later plans. Each item says where it lands. When the
+`factoryctl` repository is on GitHub, each item becomes an issue there and this file is deleted.
+Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)), plan 3a's
+([2026-11-23-plan-3a-carried.md](2026-11-23-plan-3a-carried.md)) and plan 2's
+([2026-11-23-plan-2-carried.md](2026-11-23-plan-2-carried.md)) still hold the items they gave plan 4.
+
+## For the plan that writes `init`, `doctor` and `setup` (plan 4)
+
+- [ ] **Deny cron and `at` to the build user:** a `setup` step and a `doctor` check. Until then the
+      persistence gap is closed except for them
+      ([06](../docs/06-safety.md#the-persistence-gap-closed-except-cron-and-at)).
+- [ ] **`init` and `setup` create what the container test made by hand**
+      ([07](../docs/07-build-server.md#the-sessions-home-and-its-credentials)):
+      - the template `/etc/factoryctl/templates/<build>/` (root; folders `0755`, files `0644`), from
+        the build user's current configuration, with no secret in it, then the first `accept
+        config`;
+      - the credentials folder `/etc/factoryctl/credentials/<build>/` (root `0700`, files `0600`):
+        `claude-token` (`claude setup-token`), `gh-token`, `signing-key`, `ssh/<host-alias>`;
+        and the unit rendered with one credential id per file (`render_service`'s `credentials`);
+      - the pre-filled package caches and toolchains, root-owned outside the home (for example
+        `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`), and the template's settings
+        that point at them (`PLAYWRIGHT_BROWSERS_PATH`; NuGet's fallback folder, its name *to
+        verify*);
+      - a root-owned `claude` at `/usr/local/bin/claude`, the native single binary, auto-update off
+        (where the native installer puts it, and how to install it so, *to verify*);
+      - `safe.bareRepository=explicit` in `/etc/gitconfig`, the second line of defence behind the
+        root step's git-dir rule.
+- [ ] **`doctor`:**
+      - warns when the build user's real home holds Claude Code or git configuration that differs
+        from the template (an interactive login sees it; no session does);
+      - warns ahead of the Claude Code token's expiry (its validity, about a year, *to verify*);
+      - the "session's home" row of [04](../docs/04-commands.md#factoryctl-doctor-build): the
+        template and a baseline exist, the credentials folder's modes, the tools root-owned with
+        their folders, `PATH` exactly `/usr/local/bin:/usr/bin`;
+      - the login checks' pass rules with real tokens (`claude auth status` with a long-lived
+        token; `gh api user` with a valid machine-account token), *to verify*
+        ([10](../docs/10-open-questions.md#still-to-test)).
+- [ ] **A real `claude` with a long-lived token,** one session end to end under the session's home
+      (the container test's row 13): the owner's to run, `FACTORYCTL_REAL_TOKEN=<path>
+      tests/container/run.sh`.
+- [ ] **The 3b items still open** in [the 3b note](2026-11-24-plan-3b-carried.md): installing the
+      units, the first baseline, `doctor`'s baseline and session-service checks, the sandbox with a
+      real build, the checks still to run on the server.
+
+## Later
+
+- [ ] **Network egress** ([10](../docs/10-open-questions.md), question 29, **Open**): an
+      allow-listing proxy or a local package feed; not in 3c (the owner, 2026-11-24).
+- [ ] **The guard does not refuse `factoryctl stage`** (its rule lists `run`, `stop`, `accept`,
+      `grant` and `session`). Harmless as it stands: as the build user `stage config` refuses
+      (driver user only) and cannot write the driver's state; but "driving the build" in
+      [06](../docs/06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook) should name it.
+      Found while writing the docs (Task 11).
+- [ ] **The deferred minors of the plan 3c ledger**
+      (`.superpowers/sdd/2026-11-24-3c-session-home/progress.md`), carried until the final review;
+      those it fixes are ticked then:
+      - (Task 1) the merged notes say "the owner's laptop" (`reference/systemd-notes.md`, append-only;
+        not a private detail);
+      - (Task 3) `without_userinfo` stops at the first `/`: an unencoded `/` in a password stays
+        shown (git would not use such a URL either);
+      - (Task 4) `in_refs` matches a `refs` component anywhere in the path (the hint's wording only);
+      - (Task 8) the "(through its link…)" suffix is missing for a link chain back to its start
+        (the message only);
+      - (Task 9) a missing blank line in `tests/units.rs`; an unreachable alias error branch in
+        `place_credentials`.
+- [ ] **Given to the final review's fix wave** (until the final review):
+      - (Task 6) `install_template` is `pub` and installs with no check (tests only): restrict it;
+      - (Task 6) errors on the `.new` copy name its temporary paths: name `~/…` instead;
+      - (Task 7) two test doc comments over 100 columns;
+      - (Task 9) the unit accepts any valid credential id (a bare `ssh`, unknown kinds) that the
+        wrapper later refuses: one rule, the known kinds only;
+      - (ruling after Task 8) a tool must be an executable binary, not a script: the tool check is
+        to refuse a file starting `#!` (its interpreter is not checked); not built yet.
