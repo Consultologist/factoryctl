@@ -214,6 +214,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// 16 bytes from `/dev/urandom`, as 32 lowercase hex characters: a nonce, or a name no one can
+/// have taken before.
+pub fn random_hex() -> io::Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The most bytes `read_accept_nonce` reads of the accept request.
 const ACCEPT_REQUEST_BYTES: u64 = 256;
 

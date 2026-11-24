@@ -3,7 +3,8 @@ mod common;
 use common::{FIXTURE, TestHomes};
 use factoryctl::fingerprint::{Entry, Fingerprint, sha256_hex};
 use factoryctl::service::root_step::{
-    Baseline, RootDecision, RootEnv, RootInputs, decide, read_baseline, render, root_step,
+    Baseline, BaselineWriteError, RootDecision, RootEnv, RootInputs, decide, read_baseline, render,
+    root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
 use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
@@ -1128,23 +1129,51 @@ fn baseline_folder_checked() {
     }
 }
 
+/// A temporary file a crashed run left behind (by any name) never blocks a later accept: each
+/// run's temporary file has a random name. Leftovers are left as they are.
 #[test]
-fn baseline_write_failure_refused() {
+fn baseline_leftover_temp_does_not_block() {
     let w = World::new().accepted();
-    // The temporary file's name is taken (it is never reused): the accept is refused, the old
-    // baseline stays, and the file that was there is left as it was.
-    let tmp = w
-        .baseline_dir()
-        .join(format!("baseline.json.tmp-{}", std::process::id()));
-    fs::write(&tmp, "someone else's").unwrap();
+    let leftovers = [
+        format!("baseline.json.tmp-{}", std::process::id()),
+        "baseline.json.tmp-0123456789abcdef0123456789abcdef".to_string(),
+    ];
+    for name in &leftovers {
+        fs::write(w.baseline_dir().join(name), "someone else's").unwrap();
+    }
     fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
-    w.request(&NONCE.replace('0', "4"));
-    assert_refused(&w.run(), "the new baseline could not be recorded");
-    assert_eq!(fs::read_to_string(&tmp).unwrap(), "someone else's");
+    let nonce = NONCE.replace('0', "4");
+    w.request(&nonce);
+    assert!(w.run().0.starts_with("factoryctl: accepted "));
     let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw())
         .unwrap()
         .unwrap();
-    assert_eq!(b.nonce, NONCE);
+    assert_eq!(b.nonce, nonce);
+    for name in &leftovers {
+        assert_eq!(
+            fs::read_to_string(w.baseline_dir().join(name)).unwrap(),
+            "someone else's"
+        );
+    }
+    // Only the baseline and the leftovers: the run's own temporary file is gone.
+    assert_eq!(fs::read_dir(w.baseline_dir()).unwrap().count(), 3);
+}
+
+/// A baseline that cannot be written is not recorded, and says so.
+#[test]
+fn baseline_write_failure_not_recorded() {
+    let t = tempfile::tempdir().unwrap();
+    let got = write_baseline(
+        &t.path().join("missing"),
+        &Baseline {
+            fingerprint: Fingerprint::default(),
+            nonce: NONCE.into(),
+        },
+    );
+    assert!(
+        matches!(got, Err(BaselineWriteError::NotRecorded(_))),
+        "{got:?}"
+    );
 }
 
 // ---- the driver's parser reads each line ----

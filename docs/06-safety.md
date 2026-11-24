@@ -618,7 +618,7 @@ decides, in this order, the first that applies:
   be a regular file owned by root that no one else can read or write, at most a bound derived from
   the 100,000 entries, and hold exactly `{"format": 1, "fingerprint": …, "nonce": "<32 hex>"}`;
   anything else is a refusal. It is written atomically: a new temporary file in the same folder
-  (never one that exists, never through a link), `0600`, written and synced, renamed over the
+  (never one that exists, never through a link; named with 16 random bytes from `/dev/urandom`, so a file a crashed run left behind never blocks a later one, and is left alone), `0600`, written and synced, renamed over the
   baseline, then the folder synced. The `accepted` line is printed only after that; if the write
   fails the line is a refusal, and if only the folder's sync fails it says the baseline may already
   be recorded.

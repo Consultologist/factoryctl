@@ -14,7 +14,7 @@ use crate::fingerprint::{
 };
 use crate::service::above::instruction_files_above;
 use crate::service::{build_from_env, control_line};
-use crate::state::{StatePaths, is_nonce, read_accept_nonce};
+use crate::state::{StatePaths, is_nonce, random_hex, read_accept_nonce};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -649,12 +649,16 @@ pub enum BaselineWriteError {
 }
 
 /// Records `b` as the baseline in `dir`, atomically: a new temporary file in `dir` (never one
-/// that exists, never through a link), mode `0600`, written and synced, renamed over the
-/// baseline, then `dir` synced. A temporary file it made is removed on failure.
+/// that exists, never through a link, named with 16 random bytes so that a file a crashed run
+/// left behind never blocks a later one; such leftovers are left alone), mode `0600`, written
+/// and synced, renamed over the baseline, then `dir` synced. A temporary file it made is removed
+/// on failure.
 pub fn write_baseline(dir: &Path, b: &Baseline) -> Result<(), BaselineWriteError> {
     use BaselineWriteError::{MaybeRecorded, NotRecorded};
     let path = dir.join(BASELINE_FILE);
-    let tmp = dir.join(format!("{BASELINE_FILE}.tmp-{}", std::process::id()));
+    let suffix = random_hex()
+        .map_err(|e| NotRecorded(format!("reading /dev/urandom for a temporary name: {e}")))?;
+    let tmp = dir.join(format!("{BASELINE_FILE}.tmp-{suffix}"));
     let bytes = serde_json::to_vec(&BaselineOut {
         format: BASELINE_FORMAT,
         fingerprint: &b.fingerprint,

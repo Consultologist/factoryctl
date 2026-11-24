@@ -3,7 +3,7 @@
 use super::Env;
 use crate::events::Event;
 use crate::state::{DriverStatus, write_atomic};
-use std::io::{Read, Write};
+use std::io::Write;
 
 /// Writes the accept request for the next session, logs and notifies it. The request is one
 /// line `nonce <32 lowercase hex>`, fresh each time: the root step echoes the nonce, and the
@@ -55,10 +55,6 @@ pub fn config(env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> Result<(),
 
 /// A fresh nonce: 16 bytes from `/dev/urandom`, as 32 lowercase hex characters.
 fn nonce() -> Result<String, String> {
-    const URANDOM: &str = "/dev/urandom";
-    let mut bytes = [0u8; 16];
-    std::fs::File::open(URANDOM)
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("reading {URANDOM} for the accept request's nonce: {e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    crate::state::random_hex()
+        .map_err(|e| format!("reading /dev/urandom for the accept request's nonce: {e}"))
 }
