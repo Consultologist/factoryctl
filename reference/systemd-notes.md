@@ -216,3 +216,134 @@ of plan 3c.)
 *To verify (plan 3c, later task):* that the root step needs nothing from the real home beyond what
 the session's mount view shows it; and that one `LoadCredential=` line per file, with the plan's own
 ids, rather than the folder form, works as the unit renders it.
+
+## Tested 2026-11-24: the per-session home under systemd, end to end (plan 3c)
+
+`tests/container/run.sh` at commit `83c6f88` (branch `plan-3c-session-home`; the release binary
+built from `1667801`, the code under test): the real `factoryctl` as the session service, with the
+units it renders, in an Ubuntu 26.04.1 LTS container (`ubuntu:26.04`, image (local)
+`sha256:d66b366dac61…`) running systemd **259** (259.9-0ubuntu0.1), with git **2.53.0**, GnuPG
+**2.4.8**, OpenSSH **10.2p1** (Ubuntu-2ubuntu3.8), gh **2.46.0** (Ubuntu 2.46.0-4), privileged,
+with its own cgroup namespace and **no network** (`--network none`), under Docker 29.10.0 on a
+laptop. Users `builder` (1001:1002), `driver` (in `factoryctl-drivers`) and `git` (an ssh server on
+`localhost` standing in for GitHub, with two bare repositories). Set up by hand, as plan 4 will:
+
+- the template `/etc/factoryctl/templates/m39/` (root's, `0755`/`0644`): `.claude/settings.json`,
+  `.claude/rules/house.md`, `.claude.json`, `.gitconfig` (identity, `user.signingkey`,
+  `commit.gpgsign = true`), `.ssh/config` (the host aliases `github-m39` and `github-Repo.x`, to
+  `git@localhost`, `IdentityFile ~/.ssh/<alias>`) and `.ssh/known_hosts` (the server's ed25519 key);
+- the credentials `/etc/factoryctl/credentials/m39/` (root `0700`, files `0600`): placeholder
+  `claude-token` and `gh-token`, two ed25519 deploy keys `ssh/github-m39` and `ssh/github-Repo.x`,
+  and an unprotected, armoured `signing-key`, all made in the container;
+- `binds = ["~/Projects"]`; `read_only_binds`: `~/ms-playwright` from `/opt/ms-playwright` and
+  `~/.cache/nuget-prefilled` from `/var/cache/factoryctl/m39/nuget` (the pre-filled cache), both
+  root's;
+- `~/Projects/m39` (the checkout) and `~/Projects/Repo.x` (a second repository), cloned by
+  `builder` over ssh as `git@github-m39:example/m39.git` and `git@github-Repo.x:example/Repo.x.git`;
+- the units rendered with the credential ids `claude-token`, `gh-token`, `signing-key`,
+  `ssh-github-m39`, `ssh-github-Repo.x`;
+- a stub `claude` at `/usr/local/bin/claude`, root `0755`, a compiled ELF program
+  (`tests/container/claude-stub.rs`), which runs a root-written script of actions with
+  `/usr/bin/sh` as the session (as Claude Code's Bash tool would);
+- the real home holding a `.gitconfig`, a `.claude/settings.json` and a planted `claude` and `git`
+  in `~/.local/bin`.
+
+**Counts.** Four runs while the test was written (the first three found the test's own mistakes,
+below); the last, at `83c6f88`: **105 passed, 2 failed**. Both failures are findings about the code
+(below), not the test. `tests/container/home-probe.sh`, re-run on the changed `Dockerfile`: 17 of 17.
+
+The unit as rendered (the `[Service]` lines 3c adds):
+
+```ini
+TemporaryFileSystem=/home/builder:mode=0700,uid=1001,gid=1002
+BindPaths=/home/builder/Projects
+BindReadOnlyPaths=/var/cache/factoryctl/m39/nuget:/home/builder/.cache/nuget-prefilled
+BindReadOnlyPaths=/opt/ms-playwright:/home/builder/ms-playwright
+LoadCredential=claude-token:/etc/factoryctl/credentials/m39/claude-token
+LoadCredential=gh-token:/etc/factoryctl/credentials/m39/gh-token
+LoadCredential=signing-key:/etc/factoryctl/credentials/m39/signing-key
+LoadCredential=ssh-github-m39:/etc/factoryctl/credentials/m39/ssh/github-m39
+LoadCredential=ssh-github-Repo.x:/etc/factoryctl/credentials/m39/ssh/github-Repo.x
+# only the binds are writable
+ReadWritePaths=/home/builder/Projects
+```
+
+| Row (the spec's) | Observed |
+|---|---|
+| 1. nothing survives outside the persistent folders | a session wrote `~/.bashrc`, `~/.local/bin/{git,claude,ssh,gh}`, a `ProxyCommand` into `~/.ssh/config`, `~/.gnupg/gpg.conf` and `{"hooks":…}` into `~/.claude/settings.json`; the next session was `ready`, none of them was there, `~/.ssh/config` and `~/.claude/settings.json` were the template's again (same sha256), and housekeeping's fetch did not go through the planted `ProxyCommand`. **The package into the writable cache could not be written: FAIL, finding 1** |
+| 2. the work survives | a signed commit in the new worktree `~/Projects/worktrees/area-00` and `~/Projects/Repo.x/notes.txt`, both seen by the next session |
+| 3. a hook planted in the second repository | `factoryctl: refused the build user's configuration changed since it was accepted (…), 1 paths: repo:Projects/Repo.x/.git/hooks/post-checkout (added)`; no session; removed, the next was `ready` |
+| 4. stage → edit → accept → session | **with the build user's home as `useradd` made it (`0750`), `accept config` refused the staged copy: FAIL, finding 2.** With the home made `0755` to test the rest: `stage config` made `home-next` (driver `0700`); `accept config` at a pseudo-terminal showed the difference and asked `Accept these changes? [y/N]`; `y` wrote `nonce …` and `staged <64 hex>`; the next session: `factoryctl: accepted <nonce> ~/.claude/settings.json (changed)`, the session had the new setting, the template's file root `0644` with it; then `ready`. A staged copy edited after the `y`: `factoryctl: refused the staged copy changed after accept config: run factoryctl accept config m39 again`, no session, the template as it was |
+| 5. a direct root edit | `factoryctl: refused the build user's configuration changed … 1 paths: ~/.claude/settings.json (changed)`; `accept config` with no staged copy (no terminal needed), then `factoryctl: accepted <nonce> ~/.claude/settings.json (changed)`, and the session had root's setting |
+| 6. secret-looking file; something at a mount point | the staged `~/.ssh/id_ed25519` (a placeholder PEM header): `accept config` exit 1, `… ~/.ssh/id_ed25519: looks like a secret (a private key, a stored git, gh or Claude Code login), which the template must never hold`, its content not shown, no request written. A staged `Projects/x`: exit 1, `the template holds something at the mount point of the bind /home/builder/Projects: …/home-next/Projects`. Root's `ms-playwright/x` in the template: `factoryctl: refused cannot check the build user's configuration: the template holds something at the mount point of the bind /home/builder/ms-playwright: /etc/factoryctl/templates/m39/ms-playwright`; removed, `ready` |
+| 7. credentials | `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` in `claude`'s environment, equal (by sha256) to the credential files trimmed; `~/.ssh/github-m39` and `~/.ssh/github-Repo.x` builder `0600`, equal to the sources; `~/.ssh` and `~/.gnupg` builder `0700`; no line of a token, a deploy key or the signing key in the template, the driver's state folder (the event log included) or any reply |
+| 8. a planted `git` or `claude` | never run: no mark from the session's `~/.local/bin/*`, the planted `ssh` config, the hook, or the real home's `~/.local/bin/{claude,git}` |
+| 9. root step and session see the same content | a second `ExecStartPre=+` (after the root step) and the session hashed the template's files and each repository's `.git/config` and `hooks/*`: equal, except `~/.ssh/known_hosts` (below) |
+| 10. the mounts | home `tmpfs`, `builder:builder 700`; `~/Projects` `rw`, writable; `~/ms-playwright` and `~/.cache/nuget-prefilled` `ro,nosuid,relatime`, readable, writes refused with `Read-only file system`; `/etc/factoryctl/credentials`: `Permission denied` |
+| 11. a format-1 baseline | `factoryctl: refused cannot check the build user's configuration: the baseline was recorded before plan 3c: run factoryctl stage config m39 and factoryctl accept config m39` (the exact message, after the usual prefix) |
+| 12. 3b's rows | all pass, adjusted: the configuration changes are made in the template by root; the links (`/etc/shadow`, `a -> b`, retargeted) are the template's (`~/.claude/rules/x: a link in the template may point only within …`; `accepted <nonce> ~/.claude/rules/a (added), ~/.claude/rules/b (added)`, the session's copy holding the link `a -> b`); housekeeping's fetch now succeeds over ssh, so no housekeeping line, and a commit pushed to the server was fast-forwarded into the checkout. The `/proc/self/cwd` worktree is still refused and nothing planted runs, but the reason is now the repository search's, not 3b's: `…/worktrees/area-01/home/builder/Projects/m39/.git/worktrees/area-01: a worktree admin folder without a regular-file commondir, which git would use as a git dir of its own, hooks included` |
+| 13. a real `claude` | **to verify**: the owner's, `FACTORYCTL_REAL_TOKEN=<path> tests/container/run.sh` (README) |
+
+Items left by earlier tasks:
+
+- **(C1) A real clone passes the allow list.** `git clone` over ssh wrote `.git/config` with
+  `core.repositoryformatversion`, `core.filemode`, `core.bare`, `core.logallrefupdates`,
+  `remote.origin.url` (`git@github-m39:example/m39.git`), `remote.origin.fetch`,
+  `branch.main.remote`, `branch.main.merge`: all allowed; the first accept and every session after it
+  passed.
+- **(C2) Tools.** In `ubuntu:26.04` `/usr`, `/usr/local`, `/usr/local/bin`, `/usr/bin` are
+  `root:root 0755`; `/usr/bin/sh` is a root-owned link to `dash`. The checks passed for `claude`,
+  `git`, `ssh`, `gh`, `gpg` and `sh` on every session.
+- **(C3) Ids with capitals and dots.** `LoadCredential=ssh-github-Repo.x:…` loaded (no warning in
+  the journal: the only warnings were `Failed with result 'exit-code'` for the refusals); the
+  wrapper placed it at `~/.ssh/github-Repo.x`, and `git fetch` in `~/Projects/Repo.x` through the
+  alias `github-Repo.x` worked.
+- **(C4) gpg.** GnuPG 2.4.8. The unprotected signing key imported unattended (`gpg --batch
+  --import`, by the wrapper); a commit with `commit.gpgsign = true` from the template was signed,
+  `%G?` `U` (good signature, unknown trust: the key is not certified, as expected of an imported
+  key), `git verify-commit` `Good signature`. **gpg-agent was left running** after the import and
+  after the commit; when the session ended no process of `builder` was left (the unit's end killed
+  it). The import did not hang the wrapper.
+- **(C5) Search time.** The root step run by hand as root (outside the unit, over the same real
+  folders): 0.01 s with `~/Projects` holding the two repositories; **0.31–0.32 s** (three runs)
+  with a `node_modules` of 100,000 entries (10,000 folders of 9 files) beside them, `~/Projects`
+  then 100,155 entries; `ready` each time. A whole session with it: 0.74 s at the client.
+
+Also seen:
+
+- **ssh writes `~/.ssh/known_hosts`.** With the template's one ed25519 line, OpenSSH 10.2's
+  `UpdateHostKeys` added the server's `ssh-rsa` and `ecdsa-sha2-nistp256` keys on the first
+  connection (housekeeping's fetch, before `claude`). The session's copy is writable and vanishes,
+  so this is harmless, and it is one more file a read-only template would break (approach 2).
+- **`doctor` over the socket** (no network, placeholder tokens): `✗ claude login` (the stub says
+  not logged in), **`✓ gh login`**, `✓ signing`, `✗ deploy key example/m39` (the stand-in server's
+  `git-shell` greets nobody as GitHub does). See finding 3 on `gh`.
+- The format-1 refusal, and every refusal by the root step, still ends the client's read with
+  `Connection reset by peer`, as in 3b.
+
+**Findings (the code or the design disagrees with the real system):**
+
+1. **A read-only bind under `~/.cache` makes `~/.cache` root's.** systemd creates the folders on
+   the way to a `BindReadOnlyPaths=` target in the tmpfs home as `root:root 0755`. With
+   `~/.cache/nuget-prefilled` bound, the session could not create `~/.cache/pkgs`
+   (`mkdir: Permission denied`), so no tool can write its cache under `~/.cache` (pip, Playwright's
+   default, and others). The config allows `~/.cache/` as the one dot folder for read-only
+   targets (`home.read_only_binds`), and the design's writable per-session cache (spec, "Package
+   caches") and its anti-goal ("a tool a session needs fails because something it writes to is
+   read-only") meet here. The wrapper's `fill_home` keeps the folders on the way as the home has
+   them (root's).
+2. **`accept config` with a staged copy needs the driver user to read the build user's home.**
+   It runs the root step's instruction-file check (`instruction_files_with`) as the driver user,
+   which walks `/home/builder/Projects/m39` and `…/worktrees`; with the home as `useradd` makes it
+   on Ubuntu 26.04 (`0750`) every one of those is `Permission denied (os error 13)`, and the staged
+   copy is refused. Without a staged copy (`nonce` only) it works, as in 3b.
+3. **`gh auth status` exits 0 with an invalid token** (gh 2.46.0, Ubuntu 26.04's): with
+   `GH_TOKEN=placeholder-gh-token` and no network it printed `X Failed to log in to github.com using
+   token (GH_TOKEN)` and `The token in GH_TOKEN is invalid.`, and exited 0. `doctor`'s pass rule for
+   `gh login` (exit 0) passed it.
+
+*To verify:* row 13 (a real `claude` with a long-lived token: one session, and `doctor`'s
+`claude login` rule, `loggedIn` and `authMethod claude.ai`) is the owner's to run. Mistakes in the
+test itself, corrected while writing it and not counted above: row 9 first hashed the session's
+`known_hosts` after ssh had written it; 3b's `/proc/self/cwd` row matched 3b's reason, which now
+differs (row 12).
