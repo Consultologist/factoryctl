@@ -3,14 +3,17 @@
 //! The driver user connects to the build's root-owned socket; systemd starts `factoryctl
 //! session` as the build user for the connection. The request is one line; the reply is lines.
 //! A line starting `factoryctl: ` is a control line, every other line is output. The first line
-//! is the root step's (`ready`, `accepted <paths>` or `refused <reason>`), sent before the
-//! session starts, so the session cannot write it. The last line (`exit <n>`, or `refused`) is
-//! **advisory**: the session runs as the same user as the `factoryctl session` wrapper and could
-//! write it. It decides only whether the driver waits `wait_minutes` and the event's reason
-//! word; nothing that affects safety reads it (merging is the gate's, from GitHub). Every other
-//! line, control-shaped or not, is output and goes to the log as it is.
+//! is the root step's (`ready`, `accepted <nonce> <paths>` or `refused <reason>`), sent before
+//! the session starts, so the session cannot write it. `<nonce>` (32 lowercase hex characters)
+//! echoes the accept request's, so the driver can check the request it removes is the one the
+//! root step used; `<paths>` is never empty (it may be `no change`). The last line (`exit <n>`,
+//! or `refused`) is **advisory**: the session runs as the same user as the `factoryctl session`
+//! wrapper and could write it. It decides only whether the driver waits `wait_minutes` and the
+//! event's reason word; nothing that affects safety reads it (merging is the gate's, from
+//! GitHub). Every other line, control-shaped or not, is output and goes to the log as it is.
 
 use crate::events::SessionEndReason;
+use crate::state::is_nonce;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -54,11 +57,19 @@ pub enum SessionReply {
     Closed,
 }
 
-/// One session's reply, and the paths the root step accepted as a new baseline, if it did.
+/// One session's reply, and what the root step accepted as a new baseline, if it did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRun {
     pub reply: SessionReply,
-    pub accepted: Option<String>,
+    pub accepted: Option<Accepted>,
+}
+
+/// The root step's `accepted <nonce> <paths>`: the accept request's nonce it echoed, and the
+/// paths it accepted (or `no change`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted {
+    pub nonce: String,
+    pub paths: String,
 }
 
 /// Why a session call failed.
@@ -293,7 +304,7 @@ fn exit_code(line: &[u8]) -> Option<i32> {
 /// The root step's first line, read.
 enum First {
     Ready,
-    Accepted(String),
+    Accepted(Accepted),
     Refused(String),
     /// Anything else: not the root step's, so the reply is `Closed`.
     Invalid,
@@ -302,8 +313,16 @@ enum First {
 fn first_line(line: &[u8]) -> First {
     if line == b"factoryctl: ready\n" {
         First::Ready
-    } else if let Some(paths) = control(line, "accepted").filter(|p| !p.is_empty()) {
-        First::Accepted(paths.to_string())
+    } else if let Some(rest) = control(line, "accepted") {
+        match rest.split_once(' ') {
+            Some((nonce, paths)) if is_nonce(nonce) && !paths.is_empty() => {
+                First::Accepted(Accepted {
+                    nonce: nonce.to_string(),
+                    paths: paths.to_string(),
+                })
+            }
+            _ => First::Invalid,
+        }
     } else if let Some(reason) = control(line, "refused") {
         First::Refused(reason.to_string())
     } else {
@@ -410,8 +429,8 @@ fn read_reply<R: BufRead>(
         // The root step refused: the session never started, whatever came after.
         First::Refused(reason) => SessionReply::Refused(reason),
         valid => {
-            if let First::Accepted(paths) = valid {
-                accepted = Some(paths);
+            if let First::Accepted(a) = valid {
+                accepted = Some(a);
             }
             match (final_exit, final_refused) {
                 (Some(code), _) => SessionReply::Exited(code),

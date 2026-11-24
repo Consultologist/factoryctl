@@ -130,6 +130,26 @@ fn first_line_is_mandatory() {
             "accepted without paths",
             b"factoryctl: accepted\nfactoryctl: exit 0\n",
         ),
+        (
+            "accepted with a nonce, no paths",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcdef\nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted with a nonce, empty paths",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcdef \nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted without a nonce",
+            b"factoryctl: accepted ~/.claude/settings.json\nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted, nonce in upper case",
+            b"factoryctl: accepted 0123456789ABCDEF0123456789ABCDEF x\nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted, nonce too short",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcde x\nfactoryctl: exit 0\n",
+        ),
         ("partial ready", b"factoryctl: ready"),
         ("empty line first", b"\nfactoryctl: exit 0\n"),
     ];
@@ -234,25 +254,51 @@ fn refused_reply() {
     assert_eq!(logged, ready(b"out\nfactoryctl: refused x\n"));
 }
 
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
 #[test]
 fn accepted_noted() {
-    let (run, logged) = session_with(
-        b"factoryctl: accepted ~/.claude/settings.json ~/.gitconfig\nout\nfactoryctl: exit 0\n",
+    let line = format!("factoryctl: accepted {NONCE} ~/.claude/settings.json ~/.gitconfig\n");
+    let (run, logged) = session_with(format!("{line}out\nfactoryctl: exit 0\n").as_bytes());
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    assert_eq!(
+        run.accepted,
+        Some(Accepted {
+            nonce: NONCE.into(),
+            paths: "~/.claude/settings.json ~/.gitconfig".into()
+        })
+    );
+    assert_eq!(logged, format!("{line}out\n").into_bytes());
+
+    // Anywhere but the first line it is session output.
+    let late = format!("out\nfactoryctl: accepted {NONCE} x\nfactoryctl: exit 0\n");
+    let (run, logged) = session_with(&ready(late.as_bytes()));
+    assert_eq!(run.accepted, None);
+    assert_eq!(
+        logged,
+        ready(format!("out\nfactoryctl: accepted {NONCE} x\n").as_bytes())
+    );
+}
+
+/// `accepted <nonce> <paths>`: the nonce is the first word, the paths the rest (which may be
+/// the text `no change`). With no paths it is not the root step's line: `Closed`.
+#[test]
+fn accepted_line_parses_nonce() {
+    let (run, _) = session_with(
+        format!("factoryctl: accepted {NONCE} no change\nfactoryctl: exit 0\n").as_bytes(),
     );
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(
-        run.accepted.as_deref(),
-        Some("~/.claude/settings.json ~/.gitconfig")
+        run.accepted,
+        Some(Accepted {
+            nonce: NONCE.into(),
+            paths: "no change".into()
+        })
     );
-    assert_eq!(
-        logged,
-        b"factoryctl: accepted ~/.claude/settings.json ~/.gitconfig\nout\n"
-    );
-
-    // Anywhere but the first line it is session output.
-    let (run, logged) = session_with(&ready(b"out\nfactoryctl: accepted x\nfactoryctl: exit 0\n"));
+    let (run, _) =
+        session_with(format!("factoryctl: accepted {NONCE}\nfactoryctl: exit 0\n").as_bytes());
+    assert_eq!(run.reply, SessionReply::Closed);
     assert_eq!(run.accepted, None);
-    assert_eq!(logged, ready(b"out\nfactoryctl: accepted x\n"));
 }
 
 #[test]

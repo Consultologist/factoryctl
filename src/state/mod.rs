@@ -213,3 +213,52 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     result
 }
+
+/// The most bytes `read_accept_nonce` reads of the accept request.
+const ACCEPT_REQUEST_BYTES: u64 = 256;
+
+/// Is `s` a nonce: 32 lowercase hex characters (16 bytes)?
+pub fn is_nonce(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The nonce of the accept request at `path` (one line `nonce <32 lowercase hex>`, as `accept
+/// config` writes it). No file is `None`. A link (never followed), anything but a regular file
+/// (never read, so a FIFO cannot hang), more than 256 bytes or any other content is an `Err`
+/// naming the file.
+pub fn read_accept_nonce(path: &Path) -> Result<Option<String>, String> {
+    use nix::fcntl::OFlag;
+    use std::io::Read;
+    let err = |why: String| format!("the accept request {}: {why}", path.display());
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(err(e.to_string())),
+    };
+    let meta = file.metadata().map_err(|e| err(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(err("not a regular file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(ACCEPT_REQUEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| err(e.to_string()))?;
+    if bytes.len() as u64 > ACCEPT_REQUEST_BYTES {
+        return Err(err(format!("more than {ACCEPT_REQUEST_BYTES} bytes")));
+    }
+    let nonce = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| t.strip_prefix("nonce "))
+        .and_then(|t| t.strip_suffix('\n'))
+        .filter(|n| is_nonce(n));
+    match nonce {
+        Some(n) => Ok(Some(n.to_string())),
+        None => Err(err(
+            "it does not hold one line `nonce <32 lowercase hex>`".into()
+        )),
+    }
+}

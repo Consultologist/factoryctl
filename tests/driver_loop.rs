@@ -21,7 +21,7 @@ use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
-use factoryctl::session::{SessionReply, SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, StartError};
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
 use factoryctl::tamper::TamperFailure;
 use serde_json::{Value, json};
@@ -1355,20 +1355,21 @@ fn state_folder_unusable_exits_5() {
 
 // ---- the final fix wave ----
 
-/// The root step accepted the build user's configuration (`accepted <paths>`): the driver
-/// removes the request, so one request accepts one change, and logs and notifies the paths.
+/// The root step accepted the build user's configuration (`accepted <nonce> <paths>`) and the
+/// request removed holds that nonce: the driver removes the request, so one request accepts one
+/// change, and logs and notifies the paths.
 #[test]
-fn accepted_removes_the_request() {
+fn nonce_matches_config_accepted() {
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
-    std::fs::write(w.paths.accept_config(), "accept\n").unwrap();
+    write_accept_request(&w.paths);
     let starter = FakeStarter::new();
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
-            accepted: Some(".claude/settings.json".into()),
+            accepted: accepted(NONCE, ".claude/settings.json"),
         },
         &[],
     );
@@ -1388,6 +1389,70 @@ fn accepted_removes_the_request() {
     );
 }
 
+/// The root step echoed a nonce the request removed does not hold (a leftover request, a
+/// race, a request that cannot be read): stop for the owner (`config`), the request still
+/// removed, nothing accepted.
+#[test]
+fn nonce_mismatch_needs_owner() {
+    // (name, the request's bytes)
+    let rows: [(&str, &[u8]); 3] = [
+        ("another nonce", b"nonce ffffffffffffffffffffffffffffffff\n"),
+        ("3a's request", b"accept\n"),
+        ("garbage", b"nonce \xff\n"),
+    ];
+    for (name, request) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        std::fs::write(w.paths.accept_config(), request).unwrap();
+        let starter = FakeStarter::new();
+        starter.push_session(
+            SessionRun {
+                reply: SessionReply::Exited(0),
+                accepted: accepted(NONCE, ".claude/settings.json"),
+            },
+            &[],
+        );
+        assert_accepted_needs_owner(&w, gh, &starter, name);
+    }
+}
+
+/// The root step said `accepted`, but there was no request: stop for the owner (`config`).
+#[test]
+fn accepted_without_request_needs_owner() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: accepted(NONCE, ".claude/settings.json"),
+        },
+        &[],
+    );
+    assert_accepted_needs_owner(&w, gh, &starter, "no request");
+}
+
+fn assert_accepted_needs_owner(w: &World, gh: FakeGh, starter: &FakeStarter, name: &str) {
+    let got = run(w, gh, starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+    let (reason, detail) = owner_event(w);
+    assert_eq!(reason, OwnerReason::Config, "row {name}");
+    assert_eq!(
+        detail, "the root step accepted a request that is not the one given",
+        "row {name}"
+    );
+    assert!(!w.paths.accept_config().exists(), "row {name}: removed");
+    assert!(
+        !events(w)
+            .iter()
+            .any(|e| matches!(e.event, Event::ConfigAccepted { .. })),
+        "row {name}"
+    );
+    assert_eq!(starter.calls().len(), 1, "row {name}");
+}
+
 /// A request that cannot be removed would accept the next change too: stop for the owner.
 #[test]
 fn accepted_request_not_removed_needs_owner() {
@@ -1400,7 +1465,7 @@ fn accepted_request_not_removed_needs_owner() {
     starter.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
-            accepted: Some(".claude/settings.json".into()),
+            accepted: accepted(NONCE, ".claude/settings.json"),
         },
         &[],
     );
@@ -1470,7 +1535,7 @@ fn unused_accept_request_withdrawn() {
         w.cfg.sessions.max_sessions = 1;
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
-        std::fs::write(w.paths.accept_config(), "accept\n").unwrap();
+        write_accept_request(&w.paths);
         let starter = FakeStarter::new();
         match first {
             Some(r) => starter.push_session(r, &[]),
@@ -1685,8 +1750,20 @@ fn driver_notes_create_the_log_0600() {
 
 // ---- each rule, in its rare cases too ----
 
+/// The nonce of the request `write_accept_request` writes.
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+/// An accept request, as `accept config` writes it, holding [`NONCE`].
 fn write_accept_request(p: &StatePaths) {
-    std::fs::write(p.accept_config(), "accept\n").unwrap();
+    std::fs::write(p.accept_config(), format!("nonce {NONCE}\n")).unwrap();
+}
+
+/// The root step's `accepted` line, echoing `nonce`, for these paths.
+fn accepted(nonce: &str, paths: &str) -> Option<Accepted> {
+    Some(Accepted {
+        nonce: nonce.into(),
+        paths: paths.into(),
+    })
 }
 
 fn session_ended_detail(w: &World) -> String {
@@ -1910,7 +1987,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
     starter.inner.push_session(
         SessionRun {
             reply: SessionReply::Exited(0),
-            accepted: Some(".claude/settings.json".into()),
+            accepted: accepted(NONCE, ".claude/settings.json"),
         },
         &[],
     );

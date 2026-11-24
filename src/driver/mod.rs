@@ -32,7 +32,8 @@ use crate::session::{
     SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
 };
 use crate::state::{
-    Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_stop,
+    Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_accept_nonce,
+    read_stop,
 };
 use crate::tamper::TamperFailure;
 
@@ -551,25 +552,31 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
 
 /// Spends the accept request after a session call: any request there is now is removed,
 /// whether it was there before the call or written during it, so one request accepts one
-/// change. The root step accepted: `config_accepted`, and an empty note. Not used: withdrawn,
-/// noted in the session log, `config_accept_withdrawn` (notified), and the note returned for
-/// `session_ended`. A removal that fails
-/// is the inner `Err`, for the owner.
+/// change. Its nonce is read before it is removed. The root step accepted, echoing the nonce
+/// of the request removed: `config_accepted`, and an empty note. It accepted, but the request
+/// removed holds another nonce, cannot be read, or there was none (a leftover request, a race):
+/// the inner `Err`, for the owner. Not used: withdrawn, noted in the session log,
+/// `config_accept_withdrawn` (notified), and the note returned for `session_ended`. A removal
+/// that fails is the inner `Err`, for the owner.
 fn spend_request(
     d: &Driver,
     log: &Path,
     result: &Result<SessionRun, StartError>,
 ) -> Step<Result<String, String>> {
     let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
+    let nonce = read_accept_nonce(&d.paths.accept_config());
     let existed = match remove_accept_request(d.paths) {
         Ok(existed) => existed,
         Err(e) => return Ok(Err(e)),
     };
     match accepted {
-        Some(paths) => {
-            emit(d, Event::ConfigAccepted { paths })?;
+        Some(a) if matches!(&nonce, Ok(Some(n)) if *n == a.nonce) => {
+            emit(d, Event::ConfigAccepted { paths: a.paths })?;
             Ok(Ok(String::new()))
         }
+        Some(_) => Ok(Err(
+            "the root step accepted a request that is not the one given".to_string(),
+        )),
         None if existed => {
             let w = format!(
                 "the accept request was not used and was withdrawn: run `factoryctl accept \
