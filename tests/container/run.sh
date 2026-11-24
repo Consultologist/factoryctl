@@ -138,7 +138,7 @@ fn main() {
     std::fs::write(out.join("factoryctl-session-m39.socket"), render_socket(&cfg).unwrap()).unwrap();
     std::fs::write(
         out.join("factoryctl-session-m39@.service"),
-        render_service(&cfg, &home).unwrap(),
+        render_service(&cfg, &home, 1001, 1002, &["claude-token".to_string()]).unwrap(),
     )
     .unwrap();
 }

@@ -5,8 +5,8 @@ CollectMode=inactive-or-failed
 [Service]
 User=@BUILD_USER@
 Environment=FACTORYCTL_BUILD=@BUILD@
-# the system PATH does not include ~/.local/bin, where claude is installed
-Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin
+# the system's tools alone: nothing of the home is on the PATH
+Environment=PATH=/usr/local/bin:/usr/bin
 # as root ("+"): fingerprint the build user's configuration, refuse on a change
 ExecStartPre=+/usr/bin/factoryctl session --fingerprint
 ExecStart=/usr/bin/factoryctl session
@@ -19,6 +19,6 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
-# the whole system read-only, /home included; then the build user's home writable again
+# the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
-ReadWritePaths=@HOME@
+@HOME_SETTINGS@

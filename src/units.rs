@@ -75,13 +75,91 @@ pub fn render_socket(cfg: &BuildConfig) -> Result<String, UnitError> {
         .replace("@BUILD@", &cfg.name))
 }
 
-/// `home` is the build user's home directory.
-pub fn render_service(cfg: &BuildConfig, home: &Path) -> Result<String, UnitError> {
+/// Absolute and clean (no empty, `.` or `..` component, no trailing `/`), only `[A-Za-z0-9._/-]`.
+fn check_path<'a>(what: &'static str, path: &'a Path) -> Result<&'a str, UnitError> {
+    let s = path.to_str().unwrap_or("");
+    let clean = s.starts_with('/')
+        && (s == "/" || s.split('/').skip(1).all(|p| !matches!(p, "" | "." | "..")));
+    let chars = s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    if clean && chars {
+        Ok(s)
+    } else {
+        Err(bad(
+            what,
+            &path.to_string_lossy(),
+            "must be absolute and clean, and use only letters, digits and . _ / -",
+        ))
+    }
+}
+
+/// `[a-z0-9-]+`.
+fn check_credential_id(id: &str) -> Result<(), UnitError> {
+    if !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        Ok(())
+    } else {
+        Err(bad(
+            "a credential id",
+            id,
+            "must be lower-case letters, digits and -",
+        ))
+    }
+}
+
+/// The file a credential id names under the build's credentials folder: `ssh-<alias>` is
+/// `ssh/<alias>`, any other id is the file of that name.
+fn credential_file(id: &str) -> String {
+    match id.strip_prefix("ssh-") {
+        Some(alias) if !alias.is_empty() => format!("ssh/{alias}"),
+        _ => id.to_string(),
+    }
+}
+
+/// `home` is the build user's home directory; `uid` and `gid` own the session's tmpfs home;
+/// `credentials` are the ids to load, one `LoadCredential=` each.
+pub fn render_service(
+    cfg: &BuildConfig,
+    home: &Path,
+    uid: u32,
+    gid: u32,
+    credentials: &[String],
+) -> Result<String, UnitError> {
     check_build(&cfg.name)?;
     check_user(&cfg.build_user)?;
     let home = check_home(home)?;
+    let mut lines = vec![format!(
+        "TemporaryFileSystem={home}:mode=0700,uid={uid},gid={gid}"
+    )];
+    let mut writable = Vec::new();
+    for bind in &cfg.home.binds {
+        let b = check_path("a bind path", bind)?;
+        lines.push(format!("BindPaths={b}"));
+        writable.push(format!("ReadWritePaths={b}"));
+    }
+    for (target, source) in &cfg.home.read_only_binds {
+        let t = check_path("a read-only bind target", target)?;
+        let s = check_path("a read-only bind source", source)?;
+        lines.push(format!("BindReadOnlyPaths={s}:{t}"));
+    }
+    let dir = cfg.credentials_dir();
+    let dir = check_path("the credentials folder", &dir)?;
+    for id in credentials {
+        check_credential_id(id)?;
+        let file = credential_file(id);
+        let path = format!("{dir}/{file}");
+        check_path("a credential path", Path::new(&path))?;
+        lines.push(format!("LoadCredential={id}:{path}"));
+    }
+    lines.push("# only the binds are writable".to_string());
+    lines.extend(writable);
+    let settings = lines.join("\n");
     Ok(SERVICE
         .replace("@BUILD_USER@", &cfg.build_user)
         .replace("@BUILD@", &cfg.name)
-        .replace("@HOME@", home))
+        .replace("@HOME_SETTINGS@", &settings))
 }
