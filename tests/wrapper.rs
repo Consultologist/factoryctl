@@ -434,6 +434,8 @@ const GREETING: &str =
 fn all_pass(argv: &str) -> Ans {
     if argv == "claude auth status" {
         Ans::Code(0, LOGGED_IN)
+    } else if argv == "gh api user --jq .login" {
+        Ans::Code(0, "machine-account\n")
     } else if argv.starts_with("ssh ") {
         Ans::Code(1, GREETING)
     } else {
@@ -482,7 +484,19 @@ fn doctor_lines_and_code() {
         ),
         (
             "gh logged out",
-            &[("gh auth status", Ans::Code(1, ""))],
+            &[("gh api user --jq .login", Ans::Code(1, ""))],
+            1,
+            vec![(1, "✗ gh login: ")],
+        ),
+        (
+            "gh exits 0 with no login (gh 2.46.0's auth status, with an invalid token)",
+            &[("gh api user --jq .login", Ans::Code(0, ""))],
+            1,
+            vec![(1, "✗ gh login: ")],
+        ),
+        (
+            "gh exits 0 with a blank login",
+            &[("gh api user --jq .login", Ans::Code(0, " \n"))],
             1,
             vec![(1, "✗ gh login: ")],
         ),
@@ -554,7 +568,7 @@ fn doctor_lines_and_code() {
         ),
         (
             "a hung check is timed out",
-            &[("gh auth status", Ans::Hang)],
+            &[("gh api user --jq .login", Ans::Hang)],
             1,
             vec![(1, "✗ gh login: timed out after 15 s")],
         ),
@@ -1107,7 +1121,7 @@ fn doctor_request_runs_doctor() {
     let pass = pass_in(tmp.path());
     let prefix = tools_prefix(tmp.path());
     let fake = Fake::new(move |argv| {
-        if argv.replace(&prefix, "") == "gh auth status" {
+        if argv.replace(&prefix, "") == "gh api user --jq .login" {
             Ans::Code(1, "")
         } else {
             pass(argv)
@@ -1796,7 +1810,7 @@ fn doctor_gets_the_same_home() {
     let claude = find("claude auth status");
     assert_eq!(claude.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
     assert_eq!(claude.var("GH_TOKEN"), None);
-    let gh = find("gh auth status");
+    let gh = find("gh api user --jq .login");
     assert_eq!(gh.var("GH_TOKEN"), Some(GH_TOKEN));
     assert_eq!(gh.var("CLAUDE_CODE_OAUTH_TOKEN"), None);
     for c in calls.iter() {

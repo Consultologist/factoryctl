@@ -787,22 +787,26 @@ pub fn doctor(
         ),
     );
 
-    // To verify (Task 10): that `gh auth status` exits 0 with a valid GH_TOKEN alone.
+    // `gh api user` with the token: it must answer with the account's login. Not `gh auth
+    // status`, which gh 2.46.0 (Ubuntu 26.04's) exits 0 on with an invalid token (container
+    // test, 2026-11-24). To verify on the server: a valid machine-account token passes.
     let env = ChildEnv::system().with(GH_TOKEN_VAR, session.gh_token.as_str());
     let got = b.capture(
         r,
         root,
-        &words(&[tools.gh, "auth", "status"]),
+        &words(&[tools.gh, "api", "user", "--jq", ".login"]),
         &env,
         GH_TIMEOUT,
     );
     report(
         out,
         "gh login",
-        judge(got, &|code, _| code == 0),
+        judge(got, &|code, output| {
+            code == 0 && !String::from_utf8_lossy(output).trim().is_empty()
+        }),
         &format!(
             "check the credential {GH_TOKEN_ID} ({creds}/{GH_TOKEN_ID}, the machine account's \
-             token): `gh auth status` with it as GH_TOKEN must pass"
+             token): `gh api user` with it as GH_TOKEN must answer with the account's login"
         ),
     );
 
