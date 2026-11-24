@@ -1190,6 +1190,14 @@ fn git_config_outside_the_allow_list_refused() {
         ("[remote \"o\"]\n\turl = \" https://x\"\n", "remote.o.url"),
         ("[remote \"o\"]\n\turl = \"https://x \"\n", "remote.o.url"),
         ("[remote \"o\"]\n\turl = https://x\" \"\n", "remote.o.url"),
+        // A branch's remote names a remote of the same file: `.` and `..` are local
+        // repositories, and an unknown name is read as a URL or a path.
+        ("[branch \"main\"]\n\tremote = ..\n", "branch.main.remote"),
+        ("[branch \"main\"]\n\tremote = .\n", "branch.main.remote"),
+        (
+            "[branch \"main\"]\n\tremote = upstream\n[remote \"origin\"]\n\turl = git@h:o/x\n",
+            "branch.main.remote",
+        ),
     ];
     let mut failures = Vec::new();
     for (contents, what) in rows {

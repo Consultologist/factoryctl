@@ -1012,8 +1012,10 @@ fn git_key_allowed(section: &str, sub: Option<&str>, key: &str) -> bool {
 /// The value checks of the allowed keys, by allowed form rather than forbidden prefix:
 /// `gpg.format` only `openpgp`; `remote.<x>.url`, and both the `url.<x>` subsection (the
 /// rewrite's result, which a rewritten URL starts with) and its `insteadOf` value, a
-/// [`plain_url`]; `branch.<x>.remote` a plain remote name. So no rewrite can compose another
-/// transport (`ext::`, `fd::`, `file://`, a local path).
+/// [`plain_url`]; `branch.<x>.remote` a plain remote name, never `.` or `..` (and, checked
+/// by [`git_config_check`] once the file is read, a remote with a `url` in the same file). So
+/// no rewrite or remote can compose another transport (`ext::`, `fd::`, `file://`, a local
+/// path).
 ///
 /// `value` is the value exactly as git reads it ([`ValueState`]) and `sub` the subsection as
 /// written: neither is trimmed here, since git trims neither further, and a URL with a blank
@@ -1023,7 +1025,12 @@ fn git_value_allowed(section: &str, sub: Option<&str>, key: &str, value: &[u8]) 
         ("gpg", "format") => value == b"openpgp",
         ("remote", "url") => plain_url(value),
         ("url", "insteadof") => plain_url(value) && plain_url(sub.unwrap_or_default().as_bytes()),
-        ("branch", "remote") => !value.is_empty() && value.iter().all(|b| name_char(*b)),
+        ("branch", "remote") => {
+            !value.is_empty()
+                && value != b"."
+                && value != b".."
+                && value.iter().all(|b| name_char(*b))
+        }
         _ => true,
     }
 }
@@ -1068,13 +1075,17 @@ struct PendingKey {
 /// and `[name.sub]`; `key`, `key = value` with quotes, escapes and `\` continuations; `#` and
 /// `;` comments) and refuses every key not on [`GIT_ALLOWED`] (or whose value is refused), a
 /// control character other than a tab, and a line it cannot parse (rather than run git as root
-/// to read it).
+/// to read it). A `branch.<x>.remote` must name a `remote.<name>` with a `url` in the same file:
+/// git reads a name it does not know as a URL or a path, and a remote without a `url` as a
+/// path of its own name.
 fn git_config_check(content: &[u8]) -> Result<(), String> {
     let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
     let mut section: Option<(String, Option<String>)> = None;
     let mut value = ValueState::default();
     let mut pending: Option<PendingKey> = None;
     let mut found = Vec::new();
+    let mut remotes = BTreeSet::new();
+    let mut branch_remotes = Vec::new();
     for (n, line) in content.split(|b| *b == b'\n').enumerate() {
         let bad = || format!("line {} cannot be parsed as git config", n + 1);
         if line
@@ -1122,11 +1133,24 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
                 && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &value.text);
             if !allowed {
                 found.push(k.shown);
+            } else if let Some(sub) = k.sub {
+                match (k.section.as_str(), k.key.as_str()) {
+                    ("remote", "url") => {
+                        remotes.insert(sub);
+                    }
+                    ("branch", "remote") => branch_remotes.push((k.shown, value.text.clone())),
+                    _ => {}
+                }
             }
         }
     }
     if value.continued || value.quoted {
         return Err("its last value is not closed".to_string());
+    }
+    for (shown, name) in branch_remotes {
+        if !remotes.contains(String::from_utf8_lossy(&name).as_ref()) {
+            found.push(shown);
+        }
     }
     if found.is_empty() {
         Ok(())
