@@ -498,23 +498,23 @@ fn checkout_worktrees_content_inside_a_bind() {
 #[test]
 fn read_only_binds_source_absolute_target_under_home() {
     let good = load_text(&with_home(
-        "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"~/.nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
+        "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"~/.cache/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
     ))
     .unwrap();
     assert_eq!(
         good.home.read_only_binds,
         [(
-            PathBuf::from("/home/builder/.nuget"),
+            PathBuf::from("/home/builder/.cache/nuget"),
             PathBuf::from("/var/cache/factoryctl/m39/nuget")
         )]
     );
     for (row, target, source) in [
-        ("relative source", "~/.nuget", "cache/nuget"),
-        ("tilde source", "~/.nuget", "~/cache"),
+        ("relative source", "~/.cache/nuget", "cache/nuget"),
+        ("tilde source", "~/.cache/nuget", "~/cache"),
         ("target outside home", "/opt/x", "/var/cache/x"),
         ("target is home", "~/", "/var/cache/x"),
         ("target dotdot", "~/../x", "/var/cache/x"),
-        ("source dotdot", "~/.nuget", "/var/cache/../x"),
+        ("source dotdot", "~/.cache/nuget", "/var/cache/../x"),
     ] {
         let e = problem(&with_home(&format!(
             "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
@@ -566,7 +566,7 @@ fn read_only_targets_not_duplicated_or_nested() {
     for (row, entries) in [
         (
             "duplicate",
-            "\"~/.n\" = \"/var/cache/x\"\n\"~/.n/\" = \"/var/cache/y\"\n",
+            "\"~/.cache/n\" = \"/var/cache/x\"\n\"~/.cache/n/\" = \"/var/cache/y\"\n",
         ),
         (
             "nested",
@@ -588,10 +588,70 @@ fn read_only_source_not_in_the_home() {
         ("in a bind", "/home/builder/Projects/cache"),
         ("the home itself", "/home/builder"),
     ] {
-        let e = ro("[\"~/Projects\"]", &format!("\"~/.n\" = \"{source}\"\n"));
+        let e = ro(
+            "[\"~/Projects\"]",
+            &format!("\"~/.cache/n\" = \"{source}\"\n"),
+        );
         assert!(
             e.contains("home.read_only_binds") && e.contains("inside the build user's home"),
             "{row}: {e}"
+        );
+    }
+}
+
+#[test]
+fn binds_not_configuration_paths() {
+    for bind in [
+        "~/.config",
+        "~/Projects/.x",
+        "~/.local/share/x",
+        "~/.cache/x",
+    ] {
+        let e = problem(&with_home(&format!(
+            "[home]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
+        )));
+        assert!(
+            e.contains("home.binds") && e.contains("configuration"),
+            "{bind}: {e}"
+        );
+    }
+}
+
+#[test]
+fn read_only_targets_not_configuration_paths() {
+    for target in [
+        "~/.config/git",
+        "~/.gitconfig",
+        "~/.nuget",
+        "~/.cache",
+        "~/tools/.x",
+        "~/.local/share/x",
+    ] {
+        let e = ro(
+            "[\"~/Projects\"]",
+            &format!("\"{target}\" = \"/var/cache/x\"\n"),
+        );
+        assert!(
+            e.contains("home.read_only_binds") && e.contains("configuration"),
+            "{target}: {e}"
+        );
+    }
+    for (target, want) in [
+        (
+            "~/.cache/ms-playwright",
+            "/home/builder/.cache/ms-playwright",
+        ),
+        ("~/.cache/a/.b", "/home/builder/.cache/a/.b"),
+        ("~/tools/x", "/home/builder/tools/x"),
+    ] {
+        let c = load_text(&with_home(&format!(
+            "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
+        )))
+        .unwrap_or_else(|e| panic!("{target}: {e}"));
+        assert_eq!(
+            c.home.read_only_binds,
+            [(PathBuf::from(want), PathBuf::from("/var/cache/x"))],
+            "{target}"
         );
     }
 }

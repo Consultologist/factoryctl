@@ -439,11 +439,29 @@ fn under_home(key: &str, p: &Path, home: &Path) -> Result<PathBuf, String> {
     Ok(cleaned)
 }
 
+/// Whether a component of the cleaned path `p` below `home` starts with `.` (a path not below
+/// `home` counts as one): configuration lives in such paths, so no bind may cover one.
+fn in_a_dot_folder(p: &Path, home: &Path) -> bool {
+    p.strip_prefix(clean(home)).map_or(true, |below| {
+        below
+            .components()
+            .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+    })
+}
+
 fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
     let mut binds: Vec<PathBuf> = Vec::new();
     for b in &raw.home.binds {
         let p = resolve("home.binds", b, build_home)?;
-        binds.push(under_home("home.binds", &p, build_home)?);
+        let bind = under_home("home.binds", &p, build_home)?;
+        if in_a_dot_folder(&bind, build_home) {
+            return Err(format!(
+                "home.binds: {} is in or is a folder whose name starts with `.`, where \
+                 configuration lives, which may not persist",
+                bind.display()
+            ));
+        }
+        binds.push(bind);
     }
     for (i, a) in binds.iter().enumerate() {
         for b in &binds[i + 1..] {
@@ -466,6 +484,15 @@ fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
             ));
         }
         let t = under_home(key, &resolve(key, target, build_home)?, build_home)?;
+        let cache = clean(build_home).join(".cache");
+        let in_cache = t.starts_with(&cache) && t != cache;
+        if in_a_dot_folder(&t, build_home) && !in_cache {
+            return Err(format!(
+                "{key}: the target {} is in or is a folder whose name starts with `.`, where \
+                 configuration lives; only ~/.cache/ is allowed among those",
+                t.display()
+            ));
+        }
         if !source.starts_with('/') {
             return Err(format!(
                 "{key}: the source \"{source}\" of {target} must be an absolute path"
