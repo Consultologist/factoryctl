@@ -32,7 +32,7 @@ use crate::session::{
     SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
 };
 use crate::state::{
-    Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_accept_nonce,
+    Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_accept_request,
     read_stop,
 };
 use crate::tamper::TamperFailure;
@@ -565,13 +565,13 @@ fn spend_request(
     result: &Result<SessionRun, StartError>,
 ) -> Step<Result<String, String>> {
     let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
-    let nonce = read_accept_nonce(&d.paths.accept_config());
+    let request = read_accept_request(&d.paths.accept_config());
     let existed = match remove_accept_request(d.paths) {
         Ok(existed) => existed,
         Err(e) => return Ok(Err(e)),
     };
     match accepted {
-        Some(a) if matches!(&nonce, Ok(Some(n)) if *n == a.nonce) => {
+        Some(a) if matches!(&request, Ok(Some(r)) if r.nonce == a.nonce) => {
             emit(d, Event::ConfigAccepted { paths: a.paths })?;
             Ok(Ok(String::new()))
         }
@@ -579,7 +579,7 @@ fn spend_request(
             // Why the request could not be read is the owner's to see: the event says only
             // that it was not the one given. The root step records the new baseline before it
             // replies, so the change is already accepted: the owner must check it.
-            if let Err(e) = &nonce {
+            if let Err(e) = &request {
                 note(log, &format!("factoryctl-driver: {e}"));
             }
             Ok(Err(format!(

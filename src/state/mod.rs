@@ -227,19 +227,33 @@ pub fn random_hex() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The most bytes `read_accept_nonce` reads of the accept request.
+/// The most bytes `read_accept_request` reads of the accept request.
 const ACCEPT_REQUEST_BYTES: u64 = 256;
 
 /// Is `s` a nonce: 32 lowercase hex characters (16 bytes)?
 pub fn is_nonce(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    is_lower_hex(s, 32)
 }
 
-/// The nonce of the accept request at `path` (one line `nonce <32 lowercase hex>`, as `accept
-/// config` writes it). No file is `None`. A link (never followed), anything but a regular file
-/// (never read, so a FIFO cannot hang), more than 256 bytes or any other content is an `Err`
-/// naming the file.
-pub fn read_accept_nonce(path: &Path) -> Result<Option<String>, String> {
+/// Is `s` exactly `len` lowercase hex characters?
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `accept config`'s request: its nonce, and the hash of the staged copy it accepts, if any
+/// ([`crate::fingerprint::content_hash`] of the copy's [`crate::fingerprint::normalised`]
+/// fingerprint, 64 lowercase hex characters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptRequest {
+    pub nonce: String,
+    pub staged: Option<String>,
+}
+
+/// The accept request at `path`, as `accept config` writes it: the line `nonce <32 lowercase
+/// hex>`, then optionally the line `staged <64 lowercase hex>`, each ending in `\n`, nothing
+/// else. No file is `None`. A link (never followed), anything but a regular file (never read, so
+/// a FIFO cannot hang), more than 256 bytes or any other content is an `Err` naming the file.
+pub fn read_accept_request(path: &Path) -> Result<Option<AcceptRequest>, String> {
     use nix::fcntl::OFlag;
     use std::io::Read;
     let err = |why: String| format!("the accept request {}: {why}", path.display());
@@ -263,15 +277,37 @@ pub fn read_accept_nonce(path: &Path) -> Result<Option<String>, String> {
     if bytes.len() as u64 > ACCEPT_REQUEST_BYTES {
         return Err(err(format!("more than {ACCEPT_REQUEST_BYTES} bytes")));
     }
-    let nonce = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|t| t.strip_prefix("nonce "))
-        .and_then(|t| t.strip_suffix('\n'))
-        .filter(|n| is_nonce(n));
-    match nonce {
-        Some(n) => Ok(Some(n.to_string())),
-        None => Err(err(
-            "it does not hold one line `nonce <32 lowercase hex>`".into()
-        )),
+    parse_accept_request(&bytes)
+        .ok_or_else(|| {
+            err(
+                "it does not hold the line `nonce <32 lowercase hex>`, then optionally the line \
+             `staged <64 lowercase hex>`, and nothing else"
+                    .into(),
+            )
+        })
+        .map(Some)
+}
+
+fn parse_accept_request(bytes: &[u8]) -> Option<AcceptRequest> {
+    let text = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+    let mut lines = text.split('\n');
+    let nonce = lines
+        .next()?
+        .strip_prefix("nonce ")
+        .filter(|n| is_nonce(n))?;
+    let staged = match lines.next() {
+        None => None,
+        Some(line) => Some(
+            line.strip_prefix("staged ")
+                .filter(|h| is_lower_hex(h, 64))?
+                .to_string(),
+        ),
+    };
+    if lines.next().is_some() {
+        return None;
     }
+    Some(AcceptRequest {
+        nonce: nonce.to_string(),
+        staged,
+    })
 }

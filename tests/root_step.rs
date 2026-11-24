@@ -1,13 +1,16 @@
 mod common;
 
 use common::{FIXTURE, TestHomes};
-use factoryctl::fingerprint::{Entry, Fingerprint, sha256_hex};
+use factoryctl::fingerprint::{
+    Entry, Fingerprint, collect_tree, content_hash, normalised, sha256_hex,
+};
 use factoryctl::service::root_step::{
-    Baseline, BaselineWriteError, RootDecision, RootEnv, RootInputs, decide, read_baseline, render,
-    root_step, write_baseline,
+    Baseline, BaselineWriteError, RootDecision, RootEnv, RootInputs, check_read_only_source,
+    decide, install_template, read_baseline, render, root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
 use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
+use factoryctl::state::{AcceptRequest, read_accept_request};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -100,6 +103,15 @@ fn clean() -> RootInputs {
         now: Ok(base()),
         baseline: baseline(base()),
         request: Ok(None),
+        staged: None,
+    }
+}
+
+/// A nonce-only accept request.
+fn req(nonce: &str) -> AcceptRequest {
+    AcceptRequest {
+        nonce: nonce.into(),
+        staged: None,
     }
 }
 
@@ -132,7 +144,7 @@ fn decide_table() {
             "changed_with_request_accepted",
             || RootInputs {
                 now: Ok(changed()),
-                request: Ok(Some(NONCE.into())),
+                request: Ok(Some(req(NONCE))),
                 ..clean()
             },
             Want::Accept(&["~/.claude/settings.json (changed)"]),
@@ -149,7 +161,7 @@ fn decide_table() {
             "no_baseline_with_request_records_first",
             || RootInputs {
                 baseline: Ok(None),
-                request: Ok(Some(NONCE.into())),
+                request: Ok(Some(req(NONCE))),
                 ..clean()
             },
             Want::Accept(&["first baseline"]),
@@ -157,7 +169,7 @@ fn decide_table() {
         (
             "request_unchanged_accepts_no_change",
             || RootInputs {
-                request: Ok(Some(NONCE.into())),
+                request: Ok(Some(req(NONCE))),
                 ..clean()
             },
             Want::Accept(&["no change"]),
@@ -166,7 +178,7 @@ fn decide_table() {
             "api_key_refused",
             || RootInputs {
                 env_api_key: true,
-                request: Ok(Some(NONCE.into())),
+                request: Ok(Some(req(NONCE))),
                 ..clean()
             },
             Want::Refuse(&["ANTHROPIC_API_KEY"]),
@@ -175,7 +187,7 @@ fn decide_table() {
             "instruction_file_above_refused",
             || RootInputs {
                 above: Ok(vec![PathBuf::from("/home/builder/Projects/CLAUDE.md")]),
-                request: Ok(Some(NONCE.into())),
+                request: Ok(Some(req(NONCE))),
                 ..clean()
             },
             Want::Refuse(&["/home/builder/Projects/CLAUDE.md"]),
@@ -186,7 +198,7 @@ fn decide_table() {
                 now: Err(vec![
                     "~/.claude/plugins: cannot read: Permission denied".into(),
                 ]),
-                request: Ok(Some(NONCE.into())),
+                request: Ok(Some(req(NONCE))),
                 ..clean()
             },
             Want::Refuse(&["~/.claude/plugins: cannot read: Permission denied"]),
@@ -219,7 +231,7 @@ fn decide_table() {
             "unreadable_baseline_refused",
             || RootInputs {
                 baseline: Err("the baseline /b: not root's".into()),
-                request: Ok(Some(NONCE.into())),
+                request: Ok(Some(req(NONCE))),
                 ..clean()
             },
             Want::Refuse(&["the baseline /b: not root's"]),
@@ -236,7 +248,7 @@ fn decide_table() {
             "used_nonce_refused",
             || RootInputs {
                 now: Ok(changed()),
-                request: Ok(Some(OTHER.into())),
+                request: Ok(Some(req(OTHER))),
                 ..clean()
             },
             Want::Refuse(&[
@@ -312,8 +324,10 @@ fn decide_table() {
                     nonce,
                     paths: p,
                     new,
+                    install,
                 },
             ) => {
+                assert!(!install, "{name}");
                 assert_eq!(nonce, NONCE, "{name}");
                 assert_eq!(p, paths, "{name}");
                 assert_eq!(Ok(new), now.as_ref(), "{name}");
@@ -361,6 +375,7 @@ fn render_lines() {
                 "~/.claude.json (changed)".into()
             ],
             new: Fingerprint::default(),
+            install: false,
         }),
         format!("factoryctl: accepted {NONCE} ~/.gitconfig (changed), ~/.claude.json (changed)\n")
     );
@@ -1235,10 +1250,10 @@ fn baseline_folder_checked() {
             v["extra"] = 1.into();
             fs::write(&f, v.to_string()).unwrap();
         }),
-        ("format_2", |w| {
+        ("format_3", |w| {
             let f = w.baseline_dir().join("baseline.json");
             let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
-            v["format"] = 2.into();
+            v["format"] = 3.into();
             fs::write(&f, v.to_string()).unwrap();
         }),
         ("no_nonce", |w| {
@@ -1356,6 +1371,7 @@ fn lines_round_trip_through_the_driver() {
             nonce: NONCE.into(),
             paths: paths.clone(),
             new: Fingerprint::default(),
+            install: false,
         });
         let run = through_driver(&[line.as_bytes(), exit].concat());
         assert_eq!(run.reply, SessionReply::Exited(0), "{paths:?}");
@@ -1444,4 +1460,634 @@ fn session_through_clap_refused() {
         .unwrap();
     assert_ne!(out.status.code(), Some(0), "{out:?}");
     assert!(out.status.code().is_some(), "{out:?}");
+}
+
+// ---- plan 3c: the accept request's staged line, baseline format 2, the staged install ----
+
+const STAGED_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+impl World {
+    fn staged(&self) -> PathBuf {
+        self.state().join("home-next")
+    }
+    /// `stage config`, as the driver user does it: a copy of the template, the staged folder
+    /// `0700`, its files left at the driver's umask (here group-writable, as a `0002` umask makes).
+    fn stage(&self) {
+        let out = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(self.template())
+            .arg(self.staged())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::set_permissions(self.staged(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            self.staged().join(".gitconfig"),
+            fs::Permissions::from_mode(0o664),
+        )
+        .unwrap();
+    }
+    /// The staged copy's hash, as `accept config` computes it.
+    fn staged_hash(&self) -> String {
+        content_hash(&normalised(&collect_tree(&self.staged()).unwrap()))
+    }
+    /// A two-line accept request naming `hash`.
+    fn request_staged(&self, nonce: &str, hash: &str) {
+        let path = self.state().join("accept-config");
+        fs::write(&path, format!("nonce {nonce}\nstaged {hash}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fn baseline_nonce(&self) -> String {
+        read_baseline(&self.baseline_dir(), nix::unistd::geteuid().as_raw())
+            .unwrap()
+            .unwrap()
+            .nonce
+    }
+    /// The templates' folder holds only the template: no copy left beside it.
+    fn assert_no_leftover(&self) {
+        let names: Vec<_> = fs::read_dir(self.templates())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![OsStr::new("m39")]);
+    }
+}
+
+fn read_request_bytes(bytes: &[u8]) -> Result<Option<AcceptRequest>, String> {
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("accept-config");
+    fs::write(&path, bytes).unwrap();
+    read_accept_request(&path)
+}
+
+#[test]
+fn request_with_staged_parsed() {
+    assert_eq!(
+        read_request_bytes(format!("nonce {NONCE}\nstaged {STAGED_HEX}\n").as_bytes()),
+        Ok(Some(AcceptRequest {
+            nonce: NONCE.into(),
+            staged: Some(STAGED_HEX.into()),
+        }))
+    );
+    assert_eq!(
+        read_request_bytes(format!("nonce {NONCE}\n").as_bytes()),
+        Ok(Some(req(NONCE)))
+    );
+    for (name, bytes) in [
+        (
+            "staged first",
+            format!("staged {STAGED_HEX}\nnonce {NONCE}\n"),
+        ),
+        (
+            "staged upper case",
+            format!("nonce {NONCE}\nstaged {}\n", STAGED_HEX.to_uppercase()),
+        ),
+        (
+            "staged short",
+            format!("nonce {NONCE}\nstaged {}\n", &STAGED_HEX[..63]),
+        ),
+        (
+            "staged long",
+            format!("nonce {NONCE}\nstaged {STAGED_HEX}0\n"),
+        ),
+        (
+            "staged no newline",
+            format!("nonce {NONCE}\nstaged {STAGED_HEX}"),
+        ),
+        ("staged empty", format!("nonce {NONCE}\nstaged \n")),
+        ("an empty second line", format!("nonce {NONCE}\n\n")),
+        ("two nonces", format!("nonce {NONCE}\nnonce {NONCE}\n")),
+        ("cr", format!("nonce {NONCE}\nstaged {STAGED_HEX}\r\n")),
+    ] {
+        let got = read_request_bytes(bytes.as_bytes());
+        assert!(
+            matches!(&got, Err(e) if e.contains("accept-config")),
+            "{name}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn request_third_line_refused() {
+    for third in [
+        format!("nonce {NONCE}"),
+        format!("staged {STAGED_HEX}"),
+        String::new(),
+        "x".into(),
+    ] {
+        let bytes = format!("nonce {NONCE}\nstaged {STAGED_HEX}\n{third}\n");
+        let got = read_request_bytes(bytes.as_bytes());
+        assert!(
+            matches!(&got, Err(e) if e.contains("accept-config")),
+            "{third:?}: {got:?}"
+        );
+    }
+}
+
+const FORMAT_1: &str = "the baseline was recorded before plan 3c: run factoryctl stage config m39 \
+                        and factoryctl accept config m39";
+
+#[test]
+fn format_1_baseline_refused_with_message() {
+    let w = World::new().accepted();
+    let file = w.baseline_dir().join("baseline.json");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(r#""format":2"#), "{text}");
+    fs::write(&file, text.replace(r#""format":2"#, r#""format":1"#)).unwrap();
+    assert_eq!(
+        read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw()),
+        Err(FORMAT_1.to_string())
+    );
+    assert_refused(&w.run(), FORMAT_1);
+    // Even with a request: the owner must stage and accept again, the old baseline is not used.
+    w.request(&NONCE.replace('0', "3"));
+    assert_refused(&w.run(), FORMAT_1);
+    // Any other format is refused too.
+    fs::write(&file, text.replace(r#""format":2"#, r#""format":3"#)).unwrap();
+    w.unrequest();
+    assert_refused(&w.run(), "format 3, not 2");
+}
+
+#[test]
+fn staged_install_accepted() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/rules/new.md"), "rule").unwrap();
+    let nonce = NONCE.replace('0', "4");
+    w.request_staged(&nonce, &w.staged_hash());
+    let (line, code) = w.run();
+    assert_eq!(
+        line,
+        format!(
+            "factoryctl: accepted {nonce} ~/.claude/rules/new.md (added), \
+             ~/.claude/settings.json (changed)\n"
+        )
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"b":2}"#
+    );
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/rules/new.md")).unwrap(),
+        "rule"
+    );
+    // The staged `0664` file is installed `0644`.
+    assert_eq!(
+        fs::metadata(w.template().join(".gitconfig"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+    assert_eq!(w.baseline_nonce(), nonce);
+    w.assert_no_leftover();
+    // The staged copy is the driver's to remove (Task 7): left as it was.
+    assert!(w.staged().join(".claude/rules/new.md").exists());
+    w.unrequest();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+/// With no template yet (the first one, staged from nothing), the staged copy is installed as
+/// the first baseline.
+#[test]
+fn staged_install_with_no_template_accepted() {
+    let w = World::new();
+    fs::remove_dir_all(w.template()).unwrap();
+    fs::create_dir_all(w.staged().join(".claude")).unwrap();
+    fs::set_permissions(w.staged(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), "{}").unwrap();
+    w.request_staged(NONCE, &w.staged_hash());
+    assert_eq!(
+        w.run(),
+        (
+            format!("factoryctl: accepted {NONCE} first baseline\n"),
+            ExitCode::SUCCESS
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        "{}"
+    );
+    w.assert_no_leftover();
+    w.unrequest();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+/// Review Focus 2: the staged copy edited after `accept config` hashed it is never installed.
+#[test]
+fn staged_copy_changed_after_accept_refused() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    let nonce = NONCE.replace('0', "5");
+    w.request_staged(&nonce, &w.staged_hash());
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    assert_refused(
+        &w.run(),
+        "the staged copy changed after accept config: run factoryctl accept config m39 again",
+    );
+    // A mode changed only by the umask is not a change: a mode with an execute bit is.
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::set_permissions(
+        w.staged().join(".claude/settings.json"),
+        fs::Permissions::from_mode(0o744),
+    )
+    .unwrap();
+    assert_refused(&w.run(), "the staged copy changed after accept config");
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"a":1}"#
+    );
+    assert_eq!(w.baseline_nonce(), NONCE);
+    w.assert_no_leftover();
+}
+
+#[test]
+fn staged_copy_with_secret_refused() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::create_dir_all(w.staged().join(".ssh")).unwrap();
+    fs::write(
+        w.staged().join(".ssh/id_ed25519"),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRETBODY\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    w.request_staged(&NONCE.replace('0', "6"), STAGED_HEX);
+    let got = w.run();
+    assert_refused(&got, "id_ed25519: looks like a secret");
+    assert_refused(&got, &w.staged().display().to_string());
+    assert!(
+        !got.0.contains("SECRETBODY") && !got.0.contains("BEGIN"),
+        "{got:?}"
+    );
+    assert!(!w.template().join(".ssh").exists());
+    assert_eq!(w.baseline_nonce(), NONCE);
+    w.assert_no_leftover();
+}
+
+/// The staged copy passes the template's own checks: a git config outside the allow list, and
+/// anything at a persistent folder's mount point (`~/Projects` in the fixture), are refused.
+#[test]
+fn staged_copy_failing_template_checks_refused() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "a hooks path in .gitconfig",
+            |w| fs::write(w.staged().join(".gitconfig"), "[core]\n\thooksPath = /x\n").unwrap(),
+            "is not a git setting a factoryctl build may use",
+        ),
+        (
+            "at a mount point",
+            |w| fs::create_dir_all(w.staged().join("Projects/x")).unwrap(),
+            "mount point",
+        ),
+        (
+            "an instruction file above the checkout",
+            |w| fs::write(w.staged().join("CLAUDE.md"), "x").unwrap(),
+            "CLAUDE.md",
+        ),
+        (
+            "a link",
+            |w| {
+                let real = w.tmp.path().join("real-staged");
+                fs::rename(w.staged(), &real).unwrap();
+                symlink(&real, w.staged()).unwrap();
+            },
+            "home-next",
+        ),
+    ];
+    for (name, spoil, part) in rows {
+        let w = World::new().accepted();
+        w.stage();
+        spoil(&w);
+        w.request_staged(&NONCE.replace('0', "7"), STAGED_HEX);
+        let got = w.run();
+        assert!(
+            got.0.starts_with("factoryctl: refused ") && got.0.contains(part),
+            "{name}: {got:?}"
+        );
+        assert_eq!(got.1, ExitCode::from(3), "{name}");
+        assert_eq!(
+            fs::read_to_string(w.template().join(".gitconfig")).unwrap(),
+            "[user]\n",
+            "{name}"
+        );
+        assert!(!w.template().join("Projects").exists(), "{name}");
+        assert_eq!(w.baseline_nonce(), NONCE, "{name}");
+    }
+}
+
+#[test]
+fn nonce_only_accepts_template_as_is() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    let nonce = NONCE.replace('0', "8");
+    w.request(&nonce);
+    assert_eq!(
+        w.run(),
+        (
+            format!("factoryctl: accepted {nonce} no change\n"),
+            ExitCode::SUCCESS
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"a":1}"#
+    );
+    assert_eq!(w.baseline_nonce(), nonce);
+}
+
+/// An admin's direct edit of the template is refused; accepted with a staged copy, it is named
+/// beside the staged change, since the paths are root's comparison with the baseline.
+#[test]
+fn direct_template_edit_refused_then_named_on_accept() {
+    let w = World::new().accepted();
+    fs::write(w.template().join(".bashrc"), "export A=1\n").unwrap();
+    assert_refused(&w.run(), "~/.bashrc (added)");
+    // The staged copy, made from the template as it is now, with the owner's own change.
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    let nonce = NONCE.replace('0', "9");
+    w.request_staged(&nonce, &w.staged_hash());
+    assert_eq!(
+        w.run().0,
+        format!(
+            "factoryctl: accepted {nonce} ~/.bashrc (added), ~/.claude/settings.json (changed)\n"
+        )
+    );
+}
+
+/// Review Focus 3: the template swapped but the baseline never written (a crash between the two)
+/// is a change the next session refuses, never one it accepts.
+#[test]
+fn crash_after_swap_refused_next_time() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    install_template(&w.staged(), &w.templates(), "m39").unwrap();
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"b":2}"#
+    );
+    assert_refused(&w.run(), "~/.claude/settings.json (changed)");
+    assert_eq!(w.baseline_nonce(), NONCE);
+}
+
+#[test]
+fn install_modes_normalised() {
+    let w = World::new();
+    fs::create_dir_all(w.staged().join("bin")).unwrap();
+    fs::create_dir_all(w.staged().join("private")).unwrap();
+    for (path, mode) in [
+        ("plain", 0o664),
+        ("owner-only", 0o600),
+        ("bin/tool", 0o775),
+        ("bin/mine", 0o700),
+        ("bin/setuid", 0o4755),
+    ] {
+        fs::write(w.staged().join(path), path).unwrap();
+        fs::set_permissions(w.staged().join(path), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    symlink("../plain", w.staged().join("bin/link")).unwrap();
+    fs::set_permissions(w.staged().join("bin"), fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(
+        w.staged().join("private"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(w.staged(), fs::Permissions::from_mode(0o700)).unwrap();
+    let staged_hash = w.staged_hash();
+    install_template(&w.staged(), &w.templates(), "m39").unwrap();
+    let mode = |p: &str| {
+        fs::symlink_metadata(w.template().join(p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    for (path, want) in [
+        ("", 0o755),
+        ("plain", 0o644),
+        ("owner-only", 0o644),
+        ("bin", 0o755),
+        ("private", 0o755),
+        ("bin/tool", 0o755),
+        ("bin/mine", 0o755),
+        ("bin/setuid", 0o755),
+    ] {
+        assert_eq!(mode(path), want, "{path}");
+    }
+    assert_eq!(
+        fs::read_link(w.template().join("bin/link")).unwrap(),
+        PathBuf::from("../plain")
+    );
+    assert_eq!(
+        fs::read_to_string(w.template().join("bin/tool")).unwrap(),
+        "bin/tool"
+    );
+    // The old template is gone, and nothing is left beside the new one.
+    assert!(!w.template().join(".claude.json").exists());
+    w.assert_no_leftover();
+    // (S1) The staged copy, `0664` and `0700` as the driver's umask left it, hashes as its
+    // installed form does.
+    let installed = content_hash(&normalised(&collect_tree(&w.template()).unwrap()));
+    assert_eq!(staged_hash, installed);
+    assert_eq!(
+        content_hash(&collect_tree(&w.template()).unwrap()),
+        installed,
+        "the installed form is already normalised"
+    );
+}
+
+/// A staged copy holding what cannot be installed (a fifo) is refused and leaves nothing behind.
+#[test]
+fn install_refuses_a_fifo_and_leaves_nothing() {
+    let w = World::new();
+    fs::create_dir_all(w.staged()).unwrap();
+    fs::write(w.staged().join("a"), "a").unwrap();
+    nix::unistd::mkfifo(
+        &w.staged().join("fifo"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
+    let got = install_template(&w.staged(), &w.templates(), "m39");
+    assert!(matches!(&got, Err(e) if e.contains("fifo")), "{got:?}");
+    assert!(
+        w.template().join(".claude.json").exists(),
+        "the template stands"
+    );
+    w.assert_no_leftover();
+}
+
+/// (S2) A read-only bind's source: present, root's (the owner given), not writable by group or
+/// others, and so is every folder above it; no link on the way.
+#[test]
+fn read_only_source_rows() {
+    let me = nix::unistd::geteuid().as_raw();
+    type Make = fn(&std::path::Path) -> PathBuf;
+    let rows: Vec<(&str, Make, u32, Option<&str>)> = vec![
+        ("a good source", |t| t.join("opt/pw"), me, None),
+        ("missing", |t| t.join("opt/none"), me, Some("opt/none")),
+        (
+            "another owner",
+            |t| t.join("opt/pw"),
+            me + 1,
+            Some("owned by user id"),
+        ),
+        (
+            "group-writable",
+            |t| {
+                fs::set_permissions(t.join("opt/pw"), fs::Permissions::from_mode(0o775)).unwrap();
+                t.join("opt/pw")
+            },
+            me,
+            Some("writable by group or others"),
+        ),
+        (
+            "a folder above other-writable",
+            |t| {
+                fs::set_permissions(t.join("opt"), fs::Permissions::from_mode(0o757)).unwrap();
+                t.join("opt/pw")
+            },
+            me,
+            Some("writable by group or others"),
+        ),
+        (
+            "a link",
+            |t| {
+                symlink(t.join("opt/pw"), t.join("opt/link")).unwrap();
+                t.join("opt/link")
+            },
+            me,
+            Some("a link"),
+        ),
+        (
+            "a link above",
+            |t| {
+                symlink(t.join("opt"), t.join("alias")).unwrap();
+                t.join("alias/pw")
+            },
+            me,
+            Some("a link"),
+        ),
+        (
+            "outside the stop",
+            |_| PathBuf::from("/usr"),
+            me,
+            Some("/usr"),
+        ),
+    ];
+    for (name, make, owner, want) in rows {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("opt/pw")).unwrap();
+        fs::set_permissions(t.path().join("opt"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(t.path().join("opt/pw"), fs::Permissions::from_mode(0o755)).unwrap();
+        let source = make(t.path());
+        let got = check_read_only_source(&source, owner, t.path());
+        match want {
+            None => assert_eq!(got, Ok(()), "{name}"),
+            Some(part) => assert!(
+                matches!(&got, Err(e) if e.contains(part)
+                    && e.contains(&source.display().to_string())),
+                "{name}: {got:?}"
+            ),
+        }
+    }
+}
+
+/// The root step checks each read-only bind's source at every session.
+#[test]
+fn read_only_source_checked_at_every_session() {
+    let w = World::new();
+    let source = w.tmp.path().join("opt/pw");
+    fs::write(
+        w.tmp.path().join("etc/m39.toml"),
+        FIXTURE.replace(
+            "read_only_binds = {}",
+            &format!(
+                "read_only_binds = {{ \"~/.cache/ms-playwright\" = \"{}\" }}",
+                source.display()
+            ),
+        ),
+    )
+    .unwrap();
+    assert_refused(
+        &w.run(),
+        &format!("the read-only bind source {}", source.display()),
+    );
+    fs::create_dir_all(&source).unwrap();
+    let w = w.accepted();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_refused(&w.run(), "writable by group or others");
+}
+
+/// The decision with a staged copy: its hash must be the request's, and it must have been read.
+#[test]
+fn decide_staged() {
+    let staged = fp(&[(
+        "template",
+        Entry::Dir {
+            mode: 0o700,
+            uid: 5,
+            gid: 5,
+        },
+    )]);
+    let hash = content_hash(&normalised(&staged));
+    let with = |h: &str| AcceptRequest {
+        nonce: NONCE.into(),
+        staged: Some(h.into()),
+    };
+    let got = decide(RootInputs {
+        request: Ok(Some(with(&hash))),
+        staged: Some(Ok(staged.clone())),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Accept { install: true, nonce, .. } if nonce == NONCE),
+        "{got:?}"
+    );
+    let got = decide(RootInputs {
+        request: Ok(Some(with(STAGED_HEX))),
+        staged: Some(Ok(staged.clone())),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Refuse(r) if r.contains("the staged copy changed after accept config")),
+        "{got:?}"
+    );
+    let got = decide(RootInputs {
+        request: Ok(Some(with(&hash))),
+        staged: Some(Err(vec![
+            "the staged copy /s: ~/x: looks like a secret".into(),
+        ])),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Refuse(r) if r.contains("looks like a secret")),
+        "{got:?}"
+    );
+    let got = decide(RootInputs {
+        request: Ok(Some(with(&hash))),
+        staged: None,
+        ..clean()
+    });
+    assert!(matches!(&got, RootDecision::Refuse(_)), "{got:?}");
+    // A used nonce is refused before anything is installed.
+    let got = decide(RootInputs {
+        request: Ok(Some(AcceptRequest {
+            nonce: OTHER.into(),
+            staged: Some(hash.clone()),
+        })),
+        staged: Some(Ok(staged)),
+        ..clean()
+    });
+    assert!(
+        matches!(&got, RootDecision::Refuse(r) if r.contains("already used")),
+        "{got:?}"
+    );
 }

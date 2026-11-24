@@ -1401,8 +1401,16 @@ fn nonce_mismatch_needs_owner() {
             b"nonce ffffffffffffffffffffffffffffffff\n",
             None,
         ),
-        ("3a's request", b"accept\n", Some("does not hold one line")),
-        ("garbage", b"nonce \xff\n", Some("does not hold one line")),
+        (
+            "3a's request",
+            b"accept\n",
+            Some("does not hold the line `nonce"),
+        ),
+        (
+            "garbage",
+            b"nonce \xff\n",
+            Some("does not hold the line `nonce"),
+        ),
     ];
     for (name, request, unreadable) in rows {
         let w = world(&["07"]);

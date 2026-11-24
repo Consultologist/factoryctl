@@ -193,6 +193,45 @@ pub fn content_hash(fp: &Fingerprint) -> String {
     sha256_hex(&out)
 }
 
+/// The mode a folder is installed with in the template.
+pub const TEMPLATE_DIR_MODE: u32 = 0o755;
+
+/// The mode a file of mode `mode` is installed with in the template: `0755` with any execute
+/// bit, else `0644`.
+pub fn template_file_mode(mode: u32) -> u32 {
+    if mode & 0o111 != 0 { 0o755 } else { 0o644 }
+}
+
+/// `fp` with every mode as the install makes it (folders, the top one included,
+/// [`TEMPLATE_DIR_MODE`]; files [`template_file_mode`]): what a staged copy is hashed as, by
+/// `accept config` and the root step alike, so that the modes the driver user's umask left in it
+/// do not count, and the template it is installed as hashes the same.
+pub fn normalised(fp: &Fingerprint) -> Fingerprint {
+    let entries = fp.0.iter().map(|(key, entry)| {
+        let entry = match entry {
+            Entry::File {
+                mode,
+                uid,
+                gid,
+                sha256,
+            } => Entry::File {
+                mode: template_file_mode(*mode),
+                uid: *uid,
+                gid: *gid,
+                sha256: sha256.clone(),
+            },
+            Entry::Dir { uid, gid, .. } => Entry::Dir {
+                mode: TEMPLATE_DIR_MODE,
+                uid: *uid,
+                gid: *gid,
+            },
+            other => other.clone(),
+        };
+        (key.clone(), entry)
+    });
+    Fingerprint(entries.collect())
+}
+
 /// What makes a file look like a secret, so that the template, readable by all and copied into
 /// every session, is refused while it holds one. Kept narrow, and listed in the docs: a match
 /// is a refusal naming the file, never showing it.

@@ -375,8 +375,11 @@ fn accept_writes_a_nonce() {
             "{text:?}"
         );
         assert_eq!(
-            factoryctl::state::read_accept_nonce(&fx.paths.accept_config()).unwrap(),
-            Some(hex.to_string())
+            factoryctl::state::read_accept_request(&fx.paths.accept_config()).unwrap(),
+            Some(factoryctl::state::AcceptRequest {
+                nonce: hex.to_string(),
+                staged: None
+            })
         );
         nonces.push(hex.to_string());
     }

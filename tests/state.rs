@@ -321,10 +321,10 @@ fn ensure_creates_private_folders() {
     }
 }
 
-/// The accept request is one line `nonce <32 lowercase hex>`; no file is no request; anything
+/// The accept request's first line is `nonce <32 lowercase hex>` (the staged line: tests/root_step.rs); no file is no request; anything
 /// else is an error naming the file. A link is not followed, a FIFO is not read.
 #[test]
-fn read_accept_nonce_rows() {
+fn read_accept_request_rows() {
     let hex = "0123456789abcdef0123456789abcdef";
     // (name, the file's bytes, the nonce read; None for an error)
     let rows: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
@@ -365,21 +365,21 @@ fn read_accept_nonce_rows() {
         let t = tempfile::tempdir().unwrap();
         let p = paths(t.path());
         fs::write(p.accept_config(), &bytes).unwrap();
-        match (read_accept_nonce(&p.accept_config()), want) {
-            (Ok(Some(got)), Some(w)) if got == w => {}
+        match (read_accept_request(&p.accept_config()), want) {
+            (Ok(Some(got)), Some(w)) if got.nonce == w && got.staged.is_none() => {}
             (Err(e), None) if e.contains("accept-config") => {}
             (got, _) => failures.push(format!("{name}: got {got:?}")),
         }
     }
     let t = tempfile::tempdir().unwrap();
     let p = paths(t.path());
-    if read_accept_nonce(&p.accept_config()) != Ok(None) {
+    if read_accept_request(&p.accept_config()) != Ok(None) {
         failures.push("missing: not None".into());
     }
     let target = t.path().join("target");
     fs::write(&target, format!("nonce {hex}\n")).unwrap();
     std::os::unix::fs::symlink(&target, p.accept_config()).unwrap();
-    if read_accept_nonce(&p.accept_config()).is_ok() {
+    if read_accept_request(&p.accept_config()).is_ok() {
         failures.push("a link: followed".into());
     }
     fs::remove_file(p.accept_config()).unwrap();
@@ -388,7 +388,7 @@ fn read_accept_nonce_rows() {
         nix::sys::stat::Mode::from_bits_truncate(0o600),
     )
     .unwrap();
-    if read_accept_nonce(&p.accept_config()).is_ok() {
+    if read_accept_request(&p.accept_config()).is_ok() {
         failures.push("a FIFO: read".into());
     }
     assert!(failures.is_empty(), "{failures:#?}");

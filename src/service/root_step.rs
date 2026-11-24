@@ -3,8 +3,9 @@
 //! build's template (the session's home) and what git reads in the checkout and in every git
 //! repository of the persistent folders ([`find_repositories`]), compares it with
 //! the baseline the owner accepted, and prints the reply's mandatory first line: `factoryctl:
-//! ready`, `factoryctl: accepted <nonce> <paths>` (after `factoryctl accept config`, the new
-//! baseline recorded first) or `factoryctl: refused <reason>` (exit 3, so the session does not
+//! ready`, `factoryctl: accepted <nonce> <paths>` (after `factoryctl accept config`: the staged
+//! copy it names, if any, installed as the template ([`install_template`]), then the new
+//! baseline recorded) or `factoryctl: refused <reason>` (exit 3, so the session does not
 //! start).
 //!
 //! It never fails open: anything it cannot read, check or record is a refusal. It makes no
@@ -12,12 +13,14 @@
 
 use crate::config::{HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in};
 use crate::fingerprint::{
-    self, Entry, Fingerprint, MAX_ENTRIES, Sources, sha256_hex, shown, worktree_git_file,
+    self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
+    collect_tree, content_hash, kind, list, normalised, open_dir, open_source, sha256_hex, shown,
+    template_file_mode, worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
 use crate::service::{build_from_env, control_line};
-use crate::state::{StatePaths, is_nonce, random_hex, read_accept_nonce};
+use crate::state::{AcceptRequest, StatePaths, is_nonce, random_hex, read_accept_request};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -31,8 +34,8 @@ use std::process::ExitCode;
 pub const BASELINE_ROOT: &str = "/var/lib/factoryctl";
 /// The baseline's file in a build's baseline folder.
 pub const BASELINE_FILE: &str = "baseline.json";
-/// The baseline file's format.
-const BASELINE_FORMAT: u32 = 1;
+/// The baseline file's format: 2 since plan 3c (the template under `/etc/factoryctl/templates`).
+const BASELINE_FORMAT: u32 = 2;
 /// The most bytes one entry of the baseline file takes: its key and a link's target are paths,
 /// each at most PATH_MAX (4096) bytes, and its other fields (kind, mode, owner, group, a 64-digit
 /// hash, the JSON around them) under 256 bytes: 2 * 4096 + 256 = 8448, rounded up to 8 KiB + 256.
@@ -54,7 +57,7 @@ pub struct Baseline {
     pub nonce: String,
 }
 
-/// The baseline file as written: `{"format": 1, "fingerprint": …, "nonce": "<hex>"}`.
+/// The baseline file as written: `{"format": 2, "fingerprint": …, "nonce": "<hex>"}`.
 #[derive(Serialize)]
 struct BaselineOut<'a> {
     format: u32,
@@ -62,10 +65,19 @@ struct BaselineOut<'a> {
     nonce: &'a str,
 }
 
+/// The baseline file's format alone, read first: a file of another format is refused before
+/// its fields are.
+#[derive(Deserialize)]
+struct BaselineFormat {
+    format: u32,
+}
+
 /// The baseline file as read: strictly, an unknown field refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BaselineIn {
+    // Checked first, through `BaselineFormat`; here so that it is not an unknown field.
+    #[allow(dead_code)]
     format: u32,
     fingerprint: Fingerprint,
     nonce: String,
@@ -87,8 +99,11 @@ pub struct RootInputs {
     pub now: Result<Fingerprint, Vec<String>>,
     /// The accepted baseline (`None`: none recorded yet).
     pub baseline: Result<Option<Baseline>, String>,
-    /// The nonce of the driver's accept request (`None`: no request).
-    pub request: Result<Option<String>, String>,
+    /// The driver's accept request (`None`: no request).
+    pub request: Result<Option<AcceptRequest>, String>,
+    /// The staged copy's fingerprint, read (and checked as the template is) when the request
+    /// names one; `None` otherwise.
+    pub staged: Option<Result<Fingerprint, Vec<String>>>,
 }
 
 /// What the root step does.
@@ -97,19 +112,23 @@ pub enum RootDecision {
     /// The configuration is the accepted one: the session starts.
     Ready,
     /// Record `new` as the baseline, accepted with `nonce`; `paths` is what changed (or `first
-    /// baseline`, or `no change`), never empty. The session starts.
+    /// baseline`, or `no change`), never empty. The session starts. With `install`, the staged
+    /// copy is installed as the template first: `paths` and `new` are then as before the
+    /// install, and the root step collects again after it and records what it finds.
     Accept {
         nonce: String,
         paths: Vec<String>,
         new: Fingerprint,
+        install: bool,
     },
     /// The session does not start.
     Refuse(String),
 }
 
 /// The decision, in this order: an API key in the service's environment; anything that could
-/// not be read; an accept request already used; instruction files above the checkout; no
-/// baseline; a changed configuration; none of these.
+/// not be read (the staged copy, when the request names one, included: it is checked as the
+/// template is); an accept request already used; instruction files above the checkout; a staged
+/// copy whose hash is not the request's; no baseline; a changed configuration; none of these.
 pub fn decide(i: RootInputs) -> RootDecision {
     use RootDecision::{Accept, Ready, Refuse};
     if i.env_api_key {
@@ -124,15 +143,29 @@ pub fn decide(i: RootInputs) -> RootDecision {
     let now = i.now.map_err(|e| errors.extend(e)).ok();
     let baseline = i.baseline.map_err(|e| errors.push(e)).ok();
     let request = i.request.map_err(|e| errors.push(e)).ok();
+    let staged = match i.staged {
+        Some(Err(e)) => {
+            errors.extend(e);
+            None
+        }
+        Some(Ok(f)) => Some(f),
+        None => None,
+    };
+    let cannot = |errors: &[String]| {
+        Refuse(format!(
+            "cannot check the build user's configuration: {}",
+            named(errors, "; ")
+        ))
+    };
     let (Some(above), Some(now), Some(baseline), Some(request)) = (above, now, baseline, request)
     else {
-        return Refuse(format!(
-            "cannot check the build user's configuration: {}",
-            named(&errors, "; ")
-        ));
+        return cannot(&errors);
     };
-    if let (Some(b), Some(n)) = (&baseline, &request)
-        && b.nonce == *n
+    if !errors.is_empty() {
+        return cannot(&errors);
+    }
+    if let (Some(b), Some(r)) = (&baseline, &request)
+        && b.nonce == r.nonce
     {
         return Refuse(format!(
             "this accept request was already used (the driver withdraws it when the session \
@@ -148,12 +181,32 @@ pub fn decide(i: RootInputs) -> RootDecision {
             named(&files, ", ")
         ));
     }
+    let install = match (request.as_ref().and_then(|r| r.staged.as_ref()), &staged) {
+        (None, _) => false,
+        (Some(want), Some(fp)) if content_hash(&normalised(fp)) == *want => true,
+        (Some(_), Some(_)) => {
+            return Refuse(format!(
+                "the staged copy changed after accept config: run factoryctl accept config {} \
+                 again",
+                i.build
+            ));
+        }
+        (Some(_), None) => {
+            return Refuse("the staged copy the accept request names was not read".into());
+        }
+    };
+    let nonce = request.map(|r| r.nonce);
+    let shape = Shape {
+        checkout: &i.checkout,
+        worktrees: &i.worktrees,
+    };
     let Some(baseline) = baseline else {
-        return match request {
+        return match nonce {
             Some(nonce) => Accept {
                 nonce,
-                paths: vec!["first baseline".into()],
+                paths: accepted_paths(None, &now, &shape),
                 new: now,
+                install,
             },
             None => Refuse(format!(
                 "no baseline: run `factoryctl accept config {}`",
@@ -161,24 +214,13 @@ pub fn decide(i: RootInputs) -> RootDecision {
             )),
         };
     };
-    let shape = Shape {
-        checkout: &i.checkout,
-        worktrees: &i.worktrees,
-    };
-    let standard = standard_worktrees(&baseline.fingerprint, &now, &shape);
-    let changes: Vec<String> = fingerprint::compare(&baseline.fingerprint, &now)
-        .iter()
-        .filter(|c| {
-            let key = c.rsplit_once(" (").map_or(c.as_str(), |(k, _)| k);
-            !worktree_of(key).is_some_and(|n| standard.contains(n))
-        })
-        .map(|k| shown(k))
-        .collect();
-    match (request, changes.is_empty()) {
-        (Some(nonce), false) => Accept {
+    let changes = changes(&baseline.fingerprint, &now, &shape);
+    match (nonce, changes.is_empty()) {
+        (Some(nonce), _) => Accept {
             nonce,
-            paths: changes,
+            paths: accepted_paths(Some(&baseline.fingerprint), &now, &shape),
             new: now,
+            install,
         },
         (None, false) => Refuse(format!(
             "the build user's configuration changed since it was accepted (if the change is the \
@@ -187,12 +229,34 @@ pub fn decide(i: RootInputs) -> RootDecision {
             changes.len(),
             named(&changes, ", ")
         )),
-        (Some(nonce), true) => Accept {
-            nonce,
-            paths: vec!["no change".into()],
-            new: now,
-        },
         (None, true) => Ready,
+    }
+}
+
+/// What changed from `baseline` to `now`, as shown to people, a standard worktree added or
+/// removed left out.
+fn changes(baseline: &Fingerprint, now: &Fingerprint, shape: &Shape) -> Vec<String> {
+    let standard = standard_worktrees(baseline, now, shape);
+    fingerprint::compare(baseline, now)
+        .iter()
+        .filter(|c| {
+            let key = c.rsplit_once(" (").map_or(c.as_str(), |(k, _)| k);
+            !worktree_of(key).is_some_and(|n| standard.contains(n))
+        })
+        .map(|k| shown(k))
+        .collect()
+}
+
+/// The paths an accept names: `first baseline` with none before, the changes, or `no change`.
+fn accepted_paths(baseline: Option<&Fingerprint>, new: &Fingerprint, shape: &Shape) -> Vec<String> {
+    let Some(baseline) = baseline else {
+        return vec!["first baseline".into()];
+    };
+    let changes = changes(baseline, new, shape);
+    if changes.is_empty() {
+        vec!["no change".into()]
+    } else {
+        changes
     }
 }
 
@@ -365,13 +429,35 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         ));
     };
     let owner = env.baseline_owner;
+    // A read-only bind's source is bound into every session: it must be root's, all the way up.
+    let sources: Vec<String> = cfg
+        .home
+        .read_only_binds
+        .iter()
+        .filter_map(|(_, source)| check_read_only_source(source, owner, env.above_stop).err())
+        .collect();
+    if !sources.is_empty() {
+        return Refuse(named(&sources, "; "));
+    }
     let dir = ensure_baseline_dir(env.baseline_root, &cfg.name, owner);
     let baseline = dir
         .as_ref()
         .map_err(String::clone)
         .and_then(|d| read_baseline(d, owner));
 
-    let worktrees = find_worktrees(&cfg.worktrees);
+    let state = StatePaths::for_build(&cfg);
+    let request_path = state.accept_config();
+    let request = read_accept_request(&request_path).and_then(|r| match r {
+        None => Ok(None),
+        Some(r) => check_request(&request_path, &cfg.driver_user, env.uid_of).map(|()| Some(r)),
+    });
+    let staged_hash = match &request {
+        Ok(Some(r)) => r.staged.clone(),
+        _ => None,
+    };
+    let template = template_dir_in(env.templates_root, &cfg.name);
+    let staged_path = state.home_next();
+
     // A missing worktrees folder holds no worktrees, but the folders above it are still parents
     // of any worktree made there: the nearest existing one stands in for it.
     let mut above_worktrees = cfg.worktrees.as_path();
@@ -388,37 +474,62 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         .iter()
         .map(|(t, _)| t.clone())
         .collect();
-    let above = instruction_files_above(
-        &cfg.checkout,
-        Some(above_worktrees),
-        &home,
-        &template_dir_in(env.templates_root, &cfg.name),
-        &cfg.home.binds,
-        &read_only_targets,
-        env.above_stop,
-    );
-    let repositories = find_repositories(&cfg.home.binds, &cfg.checkout, &cfg.worktrees);
-    let now = match (worktrees, repositories) {
-        (Ok(w), Ok(repositories)) => {
-            let mut checkouts = vec![cfg.checkout.clone()];
-            checkouts.extend(w);
-            fingerprint::collect(&Sources {
-                template: template_dir_in(env.templates_root, &cfg.name),
-                template_owner: env.baseline_owner,
-                checkouts,
-                home: home.clone(),
-                repositories,
-            })
-        }
-        (w, r) => Err(w.err().into_iter().chain(r.err()).flatten().collect()),
+    // The instruction files a session would see above the checkout with `template` as its home.
+    let above_with = |template: &Path| {
+        instruction_files_above(
+            &cfg.checkout,
+            Some(above_worktrees),
+            &home,
+            template,
+            &cfg.home.binds,
+            &read_only_targets,
+            env.above_stop,
+        )
     };
-    let request_path = StatePaths::for_build(&cfg).accept_config();
-    let request = read_accept_nonce(&request_path).and_then(|nonce| match nonce {
-        None => Ok(None),
-        Some(n) => check_request(&request_path, &cfg.driver_user, env.uid_of).map(|()| Some(n)),
-    });
+    let staged = staged_hash
+        .as_ref()
+        .map(|_| read_staged(&staged_path, above_with(&staged_path)));
+    // The first template, staged from nothing: an empty one stands until the staged copy is
+    // installed over it, so that the rest is checked as at any other session.
+    if staged_hash.is_some()
+        && matches!(fs::symlink_metadata(&template), Err(e) if e.kind() == ErrorKind::NotFound)
+        && let Err(e) = DirBuilder::new()
+            .recursive(true)
+            .mode(TEMPLATE_DIR_MODE)
+            .create(&template)
+    {
+        return Refuse(format!(
+            "the template {} could not be created: {e}",
+            template.display()
+        ));
+    }
+    let above = above_with(&template);
+    let collect_now = || {
+        let worktrees = find_worktrees(&cfg.worktrees);
+        let repositories = find_repositories(&cfg.home.binds, &cfg.checkout, &cfg.worktrees);
+        match (worktrees, repositories) {
+            (Ok(w), Ok(repositories)) => {
+                let mut checkouts = vec![cfg.checkout.clone()];
+                checkouts.extend(w);
+                fingerprint::collect(&Sources {
+                    template: template.clone(),
+                    template_owner: env.baseline_owner,
+                    checkouts,
+                    home: home.clone(),
+                    repositories,
+                })
+            }
+            (w, r) => Err(w.err().into_iter().chain(r.err()).flatten().collect()),
+        }
+    };
+    let now = collect_now();
+    // The baseline the installed template is compared with, after the install.
+    let prior = match (&staged_hash, &baseline) {
+        (Some(_), Ok(Some(b))) => Some(b.fingerprint.clone()),
+        _ => None,
+    };
 
-    let d = decide(RootInputs {
+    let mut d = decide(RootInputs {
         build: cfg.name.clone(),
         checkout: cfg.checkout.clone(),
         worktrees: cfg.worktrees.clone(),
@@ -427,8 +538,50 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         now,
         baseline,
         request,
+        staged,
     });
-    if let RootDecision::Accept { nonce, new, .. } = &d {
+    if let RootDecision::Accept {
+        nonce,
+        paths,
+        new,
+        install,
+    } = &mut d
+    {
+        if *install {
+            // Installed, collected again, and only then recorded: a crash before the record
+            // leaves a template that differs from the baseline, which the next session refuses.
+            if let Err(e) = install_template(&staged_path, env.templates_root, &cfg.name) {
+                return Refuse(format!(
+                    "the staged copy could not be installed as the template: {e}"
+                ));
+            }
+            let installed = match collect_now() {
+                Ok(f) => f,
+                Err(e) => {
+                    return Refuse(format!(
+                        "the staged copy was installed as the template, but the configuration \
+                         cannot be checked now, so the baseline is not recorded: {}",
+                        named(&e, "; ")
+                    ));
+                }
+            };
+            if staged_hash.as_deref()
+                != Some(&content_hash(&normalised(&template_part(&installed))))
+            {
+                return Refuse(format!(
+                    "the template installed is not the staged copy accepted (it changed while it \
+                     was copied), so the baseline is not recorded: run factoryctl accept config {} \
+                     again",
+                    cfg.name
+                ));
+            }
+            let shape = Shape {
+                checkout: &cfg.checkout,
+                worktrees: &cfg.worktrees,
+            };
+            *paths = accepted_paths(prior.as_ref(), &installed, &shape);
+            *new = installed;
+        }
         // `dir` is Ok here: an error reading the baseline is a refusal.
         let written = dir.map_err(BaselineWriteError::NotRecorded).and_then(|d| {
             write_baseline(
@@ -455,6 +608,287 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         }
     }
     d
+}
+
+/// The template's entries of `fp` (`template` and `template/…`).
+fn template_part(fp: &Fingerprint) -> Fingerprint {
+    Fingerprint(
+        fp.0.iter()
+            .filter(|(k, _)| *k == "template" || k.starts_with("template/"))
+            .map(|(k, e)| (k.clone(), e.clone()))
+            .collect(),
+    )
+}
+
+/// The staged copy at `path`, read as the template is ([`collect_tree`]: its secret and git
+/// config checks, its link rule), with no link on its path, and passing the template's mount
+/// point and instruction file check (`above`, [`instruction_files_above`] run with it as the
+/// template). Every error names the staged copy and a path in it, never what a file holds.
+fn read_staged(
+    path: &Path,
+    above: Result<Vec<PathBuf>, Vec<String>>,
+) -> Result<Fingerprint, Vec<String>> {
+    let err = |why: String| format!("the staged copy {}: {why}", path.display());
+    no_link_on_path(path).map_err(|e| vec![err(e)])?;
+    let fp = collect_tree(path).map_err(|e| e.into_iter().map(err).collect::<Vec<_>>())?;
+    match above {
+        Ok(found) if found.is_empty() => Ok(fp),
+        Ok(found) => {
+            let files: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+            Err(vec![err(format!(
+                "Claude Code instruction files a session would see above the checkout: {}",
+                named(&files, ", ")
+            ))])
+        }
+        Err(e) => Err(e.into_iter().map(err).collect()),
+    }
+}
+
+/// No component of `path` (absolute) is a link, by `symlink_metadata`. The first that is, or
+/// cannot be looked at, otherwise.
+fn no_link_on_path(path: &Path) -> Result<(), String> {
+    let mut parts: Vec<&Path> = path.ancestors().collect();
+    parts.reverse();
+    for part in parts {
+        match fs::symlink_metadata(part) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("{} is a link, never followed", part.display()));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("{}: {e}", part.display())),
+        }
+    }
+    Ok(())
+}
+
+/// A read-only bind's `source` (absolute), checked at every session: it exists, and it and every
+/// folder above it up to `stop` (`/`; the test's folder in tests) are owned by `owner` (root),
+/// not writable by group or others, and not links. Why not, naming the source, otherwise.
+pub fn check_read_only_source(source: &Path, owner: u32, stop: &Path) -> Result<(), String> {
+    let err = |why: String| format!("the read-only bind source {}: {why}", source.display());
+    if !source.is_absolute() {
+        return Err(err("not an absolute path".into()));
+    }
+    let stop = std::path::absolute(stop).map_err(|e| err(format!("{}: {e}", stop.display())))?;
+    if !source.starts_with(&stop) {
+        return Err(err(format!("not under {}", stop.display())));
+    }
+    let mut parts: Vec<&Path> = source
+        .ancestors()
+        .take_while(|a| a.starts_with(&stop))
+        .collect();
+    parts.reverse();
+    for part in parts {
+        let shown = part.display();
+        let m = match fs::symlink_metadata(part) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(err(format!("{shown} does not exist")));
+            }
+            Err(e) => return Err(err(format!("{shown}: {e}"))),
+        };
+        if m.file_type().is_symlink() {
+            return Err(err(format!("{shown} is a link")));
+        }
+        if part != source && !m.is_dir() {
+            return Err(err(format!("{shown} is not a folder")));
+        }
+        if m.uid() != owner {
+            return Err(err(format!(
+                "{shown} is owned by user id {}, not {owner}",
+                m.uid()
+            )));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(err(format!(
+                "{shown} is writable by group or others (mode {:04o})",
+                m.mode() & 0o7777
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Installs the staged copy `staged` as the template `<templates_root>/<build>`, atomically:
+/// 1. copies it, never following a link, to `<templates_root>/.<build>.new-<32 hex>`, owned by
+///    whoever runs this (root), folders `0755`, files `0755` with any execute bit else `0644`
+///    ([`template_file_mode`]), links kept as links, each file and folder synced;
+/// 2. exchanges it with `<build>` (`renameat2(RENAME_EXCHANGE)`), or with no template yet renames
+///    it into place, then syncs `templates_root`;
+/// 3. removes the old template, now under the temporary name.
+///
+/// Before step 2 a failure leaves the template as it was (the copy is removed); after it, the
+/// new template stands and the error says so. Errors name paths, never what a file holds.
+pub fn install_template(staged: &Path, templates_root: &Path, build: &str) -> Result<(), String> {
+    use nix::errno::Errno;
+    use nix::fcntl::{RenameFlags, renameat2};
+    let suffix =
+        random_hex().map_err(|e| format!("reading /dev/urandom for a temporary name: {e}"))?;
+    let new_name = format!(".{build}.new-{suffix}");
+    let new_path = templates_root.join(&new_name);
+    let root_err = |e: &dyn std::fmt::Display| {
+        format!("the templates folder {}: {e}", templates_root.display())
+    };
+    DirBuilder::new()
+        .recursive(true)
+        .mode(TEMPLATE_DIR_MODE)
+        .create(templates_root)
+        .map_err(|e| root_err(&e))?;
+    let root = open_source(templates_root).map_err(|e| root_err(&e))?;
+    let src = open_source(staged)
+        .map_err(|e| format!("the staged copy {}: cannot open: {e}", staged.display()))?;
+    nix::sys::stat::mkdirat(&root, new_name.as_str(), dir_mode())
+        .map_err(|e| format!("{}: {e}", new_path.display()))?;
+    let copied = (|| {
+        let dst = open_dir(&root, new_name.as_str())
+            .map_err(|e| format!("{}: {e}", new_path.display()))?;
+        nix::sys::stat::fchmod(&dst, dir_mode())
+            .map_err(|e| format!("{}: {e}", new_path.display()))?;
+        let mut count = 0;
+        copy_tree(&src, &dst, staged, 1, &mut count)?;
+        nix::unistd::fsync(&dst).map_err(|e| format!("{}: {e}", new_path.display()))
+    })();
+    if let Err(e) = copied {
+        let _ = fs::remove_dir_all(&new_path);
+        return Err(e);
+    }
+    let swapped = match renameat2(
+        &root,
+        new_name.as_str(),
+        &root,
+        build,
+        RenameFlags::RENAME_EXCHANGE,
+    ) {
+        Ok(()) => Ok(true),
+        Err(Errno::ENOENT) => renameat2(
+            &root,
+            new_name.as_str(),
+            &root,
+            build,
+            RenameFlags::RENAME_NOREPLACE,
+        )
+        .map(|()| false),
+        Err(e) => Err(e),
+    };
+    let had_old = match swapped {
+        Ok(had_old) => had_old,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&new_path);
+            return Err(format!(
+                "installing {} as {}: {e}",
+                new_path.display(),
+                templates_root.join(build).display()
+            ));
+        }
+    };
+    let installed = |what: String| {
+        format!(
+            "the new template {} is installed, but {what}",
+            templates_root.join(build).display()
+        )
+    };
+    nix::unistd::fsync(&root).map_err(|e| installed(format!("syncing its folder failed: {e}")))?;
+    if had_old {
+        fs::remove_dir_all(&new_path).map_err(|e| {
+            installed(format!(
+                "the old one, now {}, could not be removed: {e}",
+                new_path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn dir_mode() -> nix::sys::stat::Mode {
+    nix::sys::stat::Mode::from_bits_truncate(TEMPLATE_DIR_MODE)
+}
+
+/// Copies the folder `src` (at `at`, for errors) into the empty folder `dst`, as
+/// [`install_template`] says; `depth` is that of `src`'s entries (1 at the top), `count` the
+/// entries copied so far.
+fn copy_tree(
+    src: &std::os::fd::OwnedFd,
+    dst: &std::os::fd::OwnedFd,
+    at: &Path,
+    depth: usize,
+    count: &mut usize,
+) -> Result<(), String> {
+    for name in list(src).map_err(|e| format!("{}: {e}", at.display()))? {
+        let path = at.join(&name);
+        let err = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
+        *count += 1;
+        if *count > MAX_ENTRIES {
+            return Err(err(&format!("more than {MAX_ENTRIES} entries to copy")));
+        }
+        match kind(src, &name).map_err(|e| err(&e))? {
+            Kind::Missing => return Err(err(&"vanished while it was copied")),
+            Kind::Other(what) => return Err(err(&format!("{what}, never copied"))),
+            Kind::Link => {
+                let target = nix::fcntl::readlinkat(src, name.as_os_str()).map_err(|e| err(&e))?;
+                nix::unistd::symlinkat(target.as_os_str(), dst, name.as_os_str())
+                    .map_err(|e| err(&e))?;
+            }
+            Kind::File => copy_file(src, dst, &name, &path)?,
+            Kind::Dir(_) => {
+                if depth >= MAX_DEPTH {
+                    return Err(err(&format!("deeper than {MAX_DEPTH} levels")));
+                }
+                let from = open_dir(src, &name).map_err(|e| err(&e))?;
+                nix::sys::stat::mkdirat(dst, name.as_os_str(), dir_mode()).map_err(|e| err(&e))?;
+                let to = open_dir(dst, &name).map_err(|e| err(&e))?;
+                nix::sys::stat::fchmod(&to, dir_mode()).map_err(|e| err(&e))?;
+                copy_tree(&from, &to, &path, depth + 1, count)?;
+                nix::unistd::fsync(&to).map_err(|e| err(&e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies the regular file `name` of `src` to a new file `name` in `dst`, at most [`MAX_FILE`]
+/// bytes, its mode [`template_file_mode`], synced.
+fn copy_file(
+    src: &std::os::fd::OwnedFd,
+    dst: &std::os::fd::OwnedFd,
+    name: &OsStr,
+    path: &Path,
+) -> Result<(), String> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::{Mode, fstat};
+    let err = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
+    let fd = openat(
+        src,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| err(&e))?;
+    let st = fstat(&fd).map_err(|e| err(&e))?;
+    if st.st_mode & nix::libc::S_IFMT != nix::libc::S_IFREG {
+        return Err(err(&"changed while it was copied"));
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| err(&e))?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(err(&format!("larger than {MAX_FILE} bytes")));
+    }
+    let out = openat(
+        dst,
+        name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|e| err(&e))?;
+    let mut out = File::from(out);
+    out.write_all(&bytes).map_err(|e| err(&e))?;
+    out.set_permissions(fs::Permissions::from_mode(template_file_mode(
+        st.st_mode & 0o7777,
+    )))
+    .map_err(|e| err(&e))?;
+    out.sync_all().map_err(|e| err(&e))
 }
 
 /// `factoryctl session --fingerprint`: the root step with the real system, its line on stdout.
@@ -626,7 +1060,8 @@ fn check_dir(path: &Path, owner: u32, mode_ok: fn(u32) -> bool, want: &str) -> R
 
 /// The baseline in `dir` (`None`: no baseline file). Opened without following a link; it must
 /// be a regular file owned by `owner` that no one else can read or write, and hold exactly the
-/// format-1 fields, the nonce a nonce.
+/// format-2 fields, the nonce a nonce. A format-1 file (before plan 3c) is refused with what to
+/// run.
 pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String> {
     use nix::fcntl::OFlag;
     let path = dir.join(BASELINE_FILE);
@@ -660,10 +1095,24 @@ pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String>
     if bytes.len() as u64 > MAX_BASELINE {
         return Err(err(format!("more than {MAX_BASELINE} bytes")));
     }
-    let b: BaselineIn = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
-    if b.format != BASELINE_FORMAT {
-        return Err(err(format!("format {}, not {BASELINE_FORMAT}", b.format)));
+    let format: BaselineFormat = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
+    if format.format == 1 {
+        let build = dir.file_name().map_or_else(
+            || "<build>".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        return Err(format!(
+            "the baseline was recorded before plan 3c: run factoryctl stage config {build} and \
+             factoryctl accept config {build}"
+        ));
     }
+    if format.format != BASELINE_FORMAT {
+        return Err(err(format!(
+            "format {}, not {BASELINE_FORMAT}",
+            format.format
+        )));
+    }
+    let b: BaselineIn = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
     if !is_nonce(&b.nonce) {
         return Err(err("its nonce is not 32 lowercase hex characters".into()));
     }

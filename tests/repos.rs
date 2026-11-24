@@ -506,6 +506,7 @@ fn new_repository_in_binds_refused() {
             nonce: "0".repeat(32),
         })),
         request: Ok(None),
+        staged: None,
     });
     match d {
         RootDecision::Refuse(reason) => assert!(
