@@ -6,7 +6,7 @@ use factoryctl::fingerprint::{
 };
 use factoryctl::service::root_step::{
     Baseline, BaselineWriteError, RootDecision, RootEnv, RootInputs, check_read_only_source,
-    decide, install_template, read_baseline, render, root_step, write_baseline,
+    decide, install_from, read_baseline, render, root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
 use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
@@ -628,6 +628,17 @@ impl World {
         self.unrequest();
         self
     }
+}
+
+/// The staged copy `staged` installed as the template `<templates>/<build>` with no check of
+/// the copy: the install's own mechanics, which the root step only reaches through its checks.
+fn install_unchecked(
+    staged: &std::path::Path,
+    templates: &std::path::Path,
+    build: &str,
+) -> Result<(), String> {
+    let dir: std::os::fd::OwnedFd = fs::File::open(staged).unwrap().into();
+    install_from(&dir, staged, templates, build, &|_| Ok(()))
 }
 
 fn assert_refused(got: &(String, ExitCode), part: &str) {
@@ -1971,7 +1982,7 @@ fn crash_after_swap_refused_next_time() {
     let w = World::new().accepted();
     w.stage();
     fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
-    install_template(&w.staged(), &w.templates(), "m39").unwrap();
+    install_unchecked(&w.staged(), &w.templates(), "m39").unwrap();
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
         r#"{"b":2}"#
@@ -2004,7 +2015,7 @@ fn install_modes_normalised() {
     .unwrap();
     fs::set_permissions(w.staged(), fs::Permissions::from_mode(0o700)).unwrap();
     let staged_hash = w.staged_hash();
-    install_template(&w.staged(), &w.templates(), "m39").unwrap();
+    install_unchecked(&w.staged(), &w.templates(), "m39").unwrap();
     let mode = |p: &str| {
         fs::symlink_metadata(w.template().join(p))
             .unwrap()
@@ -2057,7 +2068,7 @@ fn install_refuses_a_fifo_and_leaves_nothing() {
         nix::sys::stat::Mode::from_bits_truncate(0o600),
     )
     .unwrap();
-    let got = install_template(&w.staged(), &w.templates(), "m39");
+    let got = install_unchecked(&w.staged(), &w.templates(), "m39");
     assert!(matches!(&got, Err(e) if e.contains("fifo")), "{got:?}");
     assert!(
         w.template().join(".claude.json").exists(),
@@ -2493,6 +2504,8 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
             );
         }
         assert!(!got.0.contains("SECRETBODY"), "{name}: {got:?}");
+        // The root-owned copy's checks name ~/… paths, never its temporary folder.
+        assert!(!got.0.contains(".m39.new-"), "{name}: {got:?}");
         assert_eq!(got.1, ExitCode::from(3), "{name}");
         assert_eq!(
             fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),

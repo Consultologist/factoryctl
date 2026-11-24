@@ -4,7 +4,7 @@
 //! repository of the persistent folders ([`find_repositories`]), compares it with
 //! the baseline the owner accepted, and prints the reply's mandatory first line: `factoryctl:
 //! ready`, `factoryctl: accepted <nonce> <paths>` (after `factoryctl accept config`: the staged
-//! copy it names, if any, installed as the template ([`install_template`]), then the new
+//! copy it names, if any, checked and installed as the template ([`install_from`]), then the new
 //! baseline recorded) or `factoryctl: refused <reason>` (exit 3, so the session does not
 //! start).
 //!
@@ -635,6 +635,11 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                 if errors.is_empty() {
                     Ok(())
                 } else {
+                    // The copy is the session's home to be: its paths are named `~/…`, never
+                    // by the temporary folder.
+                    let copy = copy.display().to_string();
+                    let errors: Vec<String> =
+                        errors.iter().map(|e| e.replace(&copy, "~")).collect();
                     Err(named(&errors, "; "))
                 }
             };
@@ -985,18 +990,6 @@ fn check_owned_up_to(what: &str, source: &Path, owner: u32, stop: &Path) -> Resu
     Ok(())
 }
 
-/// Installs the staged copy `staged` (opened from `/` without following a link) as the template
-/// `<templates_root>/<build>`, as [`install_from`] does, with no check of the copy.
-pub fn install_template(staged: &Path, templates_root: &Path, build: &str) -> Result<(), String> {
-    let dir = open_canonical_dir(staged).map_err(|e| {
-        format!(
-            "the staged copy {}: cannot open it without following a link: {e}",
-            staged.display()
-        )
-    })?;
-    install_from(&dir, staged, templates_root, build, &|_| Ok(()))
-}
-
 /// Installs the staged copy open as `src` (at `staged`, for messages) as the template
 /// `<templates_root>/<build>`, atomically:
 /// 1. copies it, never following a link, to `<templates_root>/.<build>.new-<32 hex>`, owned by
@@ -1100,7 +1093,7 @@ pub(crate) fn dir_mode() -> nix::sys::stat::Mode {
 }
 
 /// Copies the folder `src` (at `at`, for errors) into the empty folder `dst`, as
-/// [`install_template`] says; `depth` is that of `src`'s entries (1 at the top), `count` the
+/// [`install_from`] says; `depth` is that of `src`'s entries (1 at the top), `count` the
 /// entries copied so far.
 pub(crate) fn copy_tree(
     src: &std::os::fd::OwnedFd,
