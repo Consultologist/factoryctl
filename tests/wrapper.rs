@@ -3,14 +3,16 @@ mod common;
 use common::{FIXTURE, TestHomes, fixture_build};
 use factoryctl::service::MAX_CONTROL_LINE;
 use factoryctl::service::wrapper::{
-    Captured, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SystemRunner, WrapperEnv, check_request,
-    claude_command, doctor, housekeeping, prompt, read_request, wrapper,
+    Captured, ChildEnv, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SYSTEM_PATH, SYSTEM_TOOLS,
+    SessionEnv, SystemRunner, Tools, WrapperEnv, check_request, check_tool, check_tool_owned_by,
+    claude_command, doctor, fill_home, housekeeping, place_credentials, prompt, read_request,
+    wrapper,
 };
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Cursor, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -27,12 +29,32 @@ enum Ans {
     Missing,
 }
 
-/// One call: `run` (inherited output) or `capture` (with its timeout).
+/// One call: `run` (inherited output) or `capture` (with its timeout), with the variables it
+/// was given on top of the wrapper's environment and the file it got as stdin.
 #[derive(Debug, Clone, PartialEq)]
 struct Call {
     cwd: PathBuf,
     argv: String,
     timeout: Option<Duration>,
+    env: Vec<(String, String)>,
+    stdin: Option<PathBuf>,
+}
+
+impl Call {
+    fn var(&self, name: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn vars_of(env: &ChildEnv) -> Vec<(String, String)> {
+    env.vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string_lossy().into_owned()))
+        .collect()
 }
 
 /// Answers each command line (its words joined by one space) with `answer`, and records it.
@@ -55,12 +77,14 @@ impl Fake {
 }
 
 impl Runner for Fake {
-    fn run(&self, cwd: &Path, argv: &[String]) -> io::Result<i32> {
+    fn run(&self, cwd: &Path, argv: &[String], env: &ChildEnv) -> io::Result<i32> {
         let argv = argv.join(" ");
         self.calls.borrow_mut().push(Call {
             cwd: cwd.to_path_buf(),
             argv: argv.clone(),
             timeout: None,
+            env: vars_of(env),
+            stdin: env.stdin.clone(),
         });
         match (self.answer)(&argv) {
             Ans::Code(c, _) => Ok(c),
@@ -69,12 +93,20 @@ impl Runner for Fake {
         }
     }
 
-    fn capture(&self, cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Captured> {
+    fn capture(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<Captured> {
         let argv = argv.join(" ");
         self.calls.borrow_mut().push(Call {
             cwd: cwd.to_path_buf(),
             argv: argv.clone(),
             timeout: Some(timeout),
+            env: vars_of(env),
+            stdin: env.stdin.clone(),
         });
         Ok(match (self.answer)(&argv) {
             Ans::Code(code, out) => Captured::Exited {
@@ -89,6 +121,44 @@ impl Runner for Fake {
 
 fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
+}
+
+/// The tools by bare name: for calling `doctor` and `housekeeping` directly, where the scripts
+/// match command lines as 3b wrote them.
+const BARE: Tools<'static> = Tools {
+    owner: 0,
+    claude: "claude",
+    git: "git",
+    ssh: "ssh",
+    gh: "gh",
+    gpg: "gpg",
+};
+
+// Dummy credentials, each with a marker no output may ever hold.
+const CLAUDE_TOKEN: &str = "test-claude-token-XYZZYCLAUDE-7f3a9c";
+const GH_TOKEN: &str = "test-gh-token-XYZZYGH-51b2e8";
+const SIGNING_KEY: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nXYZZYSIGNINGKEY-c41d\n-----END PGP PRIVATE KEY BLOCK-----\n";
+const SSH_KEY: &str =
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nXYZZYSSHKEY-9e07\n-----END OPENSSH PRIVATE KEY-----\n";
+const MARKERS: [&str; 4] = ["XYZZYCLAUDE", "XYZZYGH", "XYZZYSIGNINGKEY", "XYZZYSSHKEY"];
+
+fn tokens() -> SessionEnv {
+    SessionEnv {
+        claude_token: CLAUDE_TOKEN.into(),
+        gh_token: GH_TOKEN.into(),
+    }
+}
+
+fn mode(p: &Path) -> u32 {
+    fs::symlink_metadata(p).unwrap().mode() & 0o7777
+}
+
+fn chmod(p: &Path, m: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+}
+
+fn my_uid() -> u32 {
+    nix::unistd::getuid().as_raw()
 }
 
 // ---- the request ----
@@ -271,7 +341,7 @@ fn prompt_exact() {
 fn claude_argv_exact() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fixture_build(tmp.path());
-    let (cwd, argv) = claude_command(&cfg, "03");
+    let (cwd, argv) = claude_command(&cfg, "03", "claude");
     assert_eq!(cwd, cfg.checkout);
     let mut want = s(&[
         "claude",
@@ -286,7 +356,7 @@ fn claude_argv_exact() {
     ]);
     assert_eq!(argv, want);
     cfg.sessions.claude_args = s(&["--model", "opus"]);
-    let (_, argv) = claude_command(&cfg, "03");
+    let (_, argv) = claude_command(&cfg, "03", "claude");
     want.extend(s(&["--model", "opus"]));
     assert_eq!(argv, want);
 }
@@ -444,7 +514,7 @@ fn housekeeping_only_on_clean_main() {
                 .unwrap_or(Ans::Code(0, ""))
         });
         let mut out = Vec::new();
-        housekeeping(&fake, checkout, base, &mut out);
+        housekeeping(&fake, "git", checkout, base, &mut out);
         let out = String::from_utf8(out).unwrap();
         let argvs = fake.argvs();
         if argvs.first().map(String::as_str) != Some(FETCH) {
@@ -483,7 +553,7 @@ fn housekeeping_fetch_message_bounded() {
         }
     });
     let mut out = Vec::new();
-    housekeeping(&fake, Path::new("/c"), "main", &mut out);
+    housekeeping(&fake, "git", Path::new("/c"), "main", &mut out);
     let out = String::from_utf8(out).unwrap();
     let first = out.split_inclusive('\n').next().unwrap();
     assert!(first.len() <= MAX_CONTROL_LINE, "{} bytes", first.len());
@@ -641,7 +711,7 @@ fn doctor_lines_and_code() {
                 .unwrap_or_else(|| all_pass(argv))
         });
         let mut out = Vec::new();
-        let got = doctor(&fake, &cfg, &mut out);
+        let got = doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
         let out = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         let mut want: Vec<String> = pass.iter().map(|l| l.to_string()).collect();
@@ -672,7 +742,7 @@ fn doctor_signing_in_a_removed_temp_repository() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
     let fake = Fake::new(all_pass);
-    doctor(&fake, &cfg, &mut Vec::new());
+    doctor(&fake, &cfg, &BARE, &tokens(), &mut Vec::new());
     let calls = fake.calls.borrow();
     let signing: Vec<&Call> = calls
         .iter()
@@ -702,7 +772,7 @@ fn doctor_total_bounded() {
     cfg.doctor_checks = (0..8).map(|_| check.clone()).collect();
     let fake = Fake::new(|_| Ans::Hang);
     let mut out = Vec::new();
-    assert_eq!(doctor(&fake, &cfg, &mut out), 1);
+    assert_eq!(doctor(&fake, &cfg, &BARE, &tokens(), &mut out), 1);
     let out = String::from_utf8(out).unwrap();
     let total: Duration = fake.calls.borrow().iter().filter_map(|c| c.timeout).sum();
     assert!(total <= DOCTOR_BUDGET, "{total:?}");
@@ -740,6 +810,9 @@ fn children_get_no_stdin() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "stdin_helper", "--nocapture", "--test-threads=1"])
         .env("FACTORYCTL_TEST_STDIN_HELPER", tmp.path())
+        // Tokens in the wrapper's own environment never reach a child (housekeeping's git).
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "inherited")
+        .env("GH_TOKEN", "inherited")
         .env("PATH", path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -771,15 +844,42 @@ fn stdin_helper() {
     };
     let dir = PathBuf::from(dir);
     let argv = s(&["claude"]);
-    assert_eq!(SystemRunner.run(&dir, &argv).unwrap(), 0);
+    assert_eq!(
+        SystemRunner.run(&dir, &argv, &ChildEnv::default()).unwrap(),
+        0
+    );
     let got = SystemRunner
-        .capture(&dir, &s(&["claude", "say"]), Duration::from_secs(10))
+        .capture(
+            &dir,
+            &s(&["claude", "say"]),
+            &ChildEnv::default(),
+            Duration::from_secs(10),
+        )
         .unwrap();
     assert_eq!(
         got,
         Captured::Exited {
             code: 0,
             output: b"done\n".to_vec()
+        }
+    );
+    let got = SystemRunner
+        .capture(
+            &dir,
+            &s(&[
+                "/bin/sh",
+                "-c",
+                "echo ${CLAUDE_CODE_OAUTH_TOKEN-unset} ${GH_TOKEN-unset}",
+            ]),
+            &ChildEnv::default(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        Captured::Exited {
+            code: 0,
+            output: b"unset unset\n".to_vec()
         }
     );
     fs::write(dir.join("helper-ran"), b"").unwrap();
@@ -792,6 +892,7 @@ fn real_capture_output_and_timeout() {
         .capture(
             tmp.path(),
             &s(&["/bin/sh", "-c", "pwd; echo err >&2; exit 3"]),
+            &ChildEnv::default(),
             Duration::from_secs(10),
         )
         .unwrap();
@@ -810,6 +911,7 @@ fn real_capture_output_and_timeout() {
         .capture(
             tmp.path(),
             &s(&["/bin/sh", "-c", "sleep 30 & sleep 30"]),
+            &ChildEnv::default(),
             Duration::from_millis(300),
         )
         .unwrap();
@@ -824,6 +926,7 @@ fn real_capture_output_and_timeout() {
         .capture(
             tmp.path(),
             &s(&["/bin/sh", "-c", "sleep 30 & exit 0"]),
+            &ChildEnv::default(),
             Duration::from_millis(300),
         )
         .unwrap();
@@ -834,10 +937,19 @@ fn real_capture_output_and_timeout() {
         start.elapsed()
     );
 
-    assert!(SystemRunner.run(tmp.path(), &[]).is_err());
     assert!(
         SystemRunner
-            .capture(tmp.path(), &[], Duration::from_secs(1))
+            .run(tmp.path(), &[], &ChildEnv::default())
+            .is_err()
+    );
+    assert!(
+        SystemRunner
+            .capture(
+                tmp.path(),
+                &[],
+                &ChildEnv::default(),
+                Duration::from_secs(1)
+            )
             .is_err()
     );
 }
@@ -855,6 +967,7 @@ fn real_capture_drain_grace() {
                 "-c",
                 "sleep 0.8; (sleep 0.3; echo late) & echo early",
             ]),
+            &ChildEnv::default(),
             Duration::from_secs(1),
         )
         .unwrap();
@@ -875,12 +988,77 @@ struct Wrapped {
     argvs: Vec<String>,
 }
 
+/// The session's view under `tmp`, as the unit makes it and the root step leaves it: an empty
+/// home holding only the bind's mount point (`~/Projects`), the template
+/// (`templates/m39`), the credentials folder (`creds`, the two tokens) and the tools
+/// (`tools/`, owned by us: the tests' stand-in for root, see [`toolset`]).
+fn prepare(tmp: &Path) {
+    let home = tmp.join("home/builder");
+    fs::create_dir_all(home.join("Projects")).unwrap();
+    let t = tmp.join("templates/m39");
+    fs::create_dir_all(t.join(".ssh")).unwrap();
+    chmod(&t.join(".ssh"), 0o755);
+    fs::write(t.join(".gitconfig"), "[user]\n\tname = builder\n").unwrap();
+    fs::write(t.join(".ssh/config"), "Host github-x\n").unwrap();
+    let c = tmp.join("creds");
+    fs::create_dir_all(&c).unwrap();
+    fs::write(c.join("claude-token"), format!("{CLAUDE_TOKEN}\n")).unwrap();
+    fs::write(c.join("gh-token"), format!("{GH_TOKEN}\n")).unwrap();
+    let tools = tmp.join("tools");
+    fs::create_dir(&tools).unwrap();
+    chmod(&tools, 0o755);
+    for n in ["claude", "git", "ssh", "gh", "gpg"] {
+        fs::write(tools.join(n), "#!/bin/sh\n").unwrap();
+        chmod(&tools.join(n), 0o755);
+    }
+}
+
+/// The tools under `tmp/tools`, owned by the user running the tests.
+struct ToolSet {
+    owner: u32,
+    paths: [String; 5],
+}
+
+impl ToolSet {
+    fn tools(&self) -> Tools<'_> {
+        Tools {
+            owner: self.owner,
+            claude: &self.paths[0],
+            git: &self.paths[1],
+            ssh: &self.paths[2],
+            gh: &self.paths[3],
+            gpg: &self.paths[4],
+        }
+    }
+}
+
+fn toolset(tmp: &Path) -> ToolSet {
+    let p = |n: &str| tmp.join("tools").join(n).display().to_string();
+    ToolSet {
+        owner: my_uid(),
+        paths: [p("claude"), p("git"), p("ssh"), p("gh"), p("gpg")],
+    }
+}
+
+/// The tools' folder with its slash: removed from a command line, it leaves the line as 3b's
+/// scripts match it.
+fn tools_prefix(tmp: &Path) -> String {
+    format!("{}/", tmp.join("tools").display())
+}
+
+/// [`all_pass`] for command lines that name the tools under `tmp`.
+fn pass_in(tmp: &Path) -> impl Fn(&str) -> Ans + 'static {
+    let prefix = tools_prefix(tmp);
+    move |argv| all_pass(&argv.replace(&prefix, ""))
+}
+
 fn wrap(tmp: &Path, build: Option<&str>, uid: u32, input: &[u8], fake: &Fake) -> Wrapped {
     wrap_with(tmp, build, uid, input, false, Duration::from_secs(30), fake)
 }
 
 /// The wrapper with `input` on a pipe, as the socket is; with `keep_open`, the writer stays
-/// open after it (a client that sends no more and does not close).
+/// open after it (a client that sends no more and does not close). The view is [`prepare`]d
+/// unless the test made one already.
 fn wrap_with(
     tmp: &Path,
     build: Option<&str>,
@@ -890,17 +1068,27 @@ fn wrap_with(
     deadline: Duration,
     fake: &Fake,
 ) -> Wrapped {
+    if !tmp.join("tools").exists() {
+        prepare(tmp);
+    }
     let dir = tmp.join("etc");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
     let homes = TestHomes(tmp.to_path_buf());
     let uid_of = |user: &str| (user == "builder").then_some(1001);
+    let set = toolset(tmp);
+    let tools = set.tools();
+    let templates = tmp.join("templates");
+    let creds = tmp.join("creds");
     let env = WrapperEnv {
         build: build.map(OsStr::new),
         config_dir: &dir,
         uid,
         homes: &homes,
         uid_of: &uid_of,
+        template_root: &templates,
+        credentials: Some(creds.as_os_str()),
+        tools: &tools,
     };
     let (mut reader, mut writer) = io::pipe().unwrap();
     writer.write_all(input).unwrap();
@@ -943,7 +1131,7 @@ fn request_deadline_refused() {
         }
     }
     let tmp = tempfile::tempdir().unwrap();
-    let fake = Fake::new(all_pass);
+    let fake = Fake::new(pass_in(tmp.path()));
     let w = wrap_with(
         tmp.path(),
         Some("m39"),
@@ -1040,7 +1228,10 @@ fn refusals_run_nothing() {
 fn session_runs_housekeeping_then_claude() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
-    let fake = Fake::new(|argv| {
+    let prefix = tools_prefix(tmp.path());
+    let p = prefix.clone();
+    let fake = Fake::new(move |argv| {
+        let argv = argv.replace(&p, "");
         if argv.starts_with("claude ") {
             Ans::Code(7, "")
         } else if argv == "git branch --show-current" {
@@ -1051,14 +1242,14 @@ fn session_runs_housekeeping_then_claude() {
     });
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 7, "{:?}", w.out);
-    let (_, claude) = claude_command(&cfg, "03");
+    let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"));
     assert_eq!(
         w.argvs,
         [
-            "git fetch --prune origin".to_string(),
-            "git branch --show-current".into(),
-            "git status --porcelain".into(),
-            "git merge --ff-only origin/main".into(),
+            format!("{prefix}git fetch --prune origin"),
+            format!("{prefix}git branch --show-current"),
+            format!("{prefix}git status --porcelain"),
+            format!("{prefix}git merge --ff-only origin/main"),
             claude.join(" "),
         ]
     );
@@ -1072,16 +1263,19 @@ fn session_runs_housekeeping_then_claude() {
 #[test]
 fn doctor_request_runs_doctor() {
     let tmp = tempfile::tempdir().unwrap();
-    let fake = Fake::new(all_pass);
+    let fake = Fake::new(pass_in(tmp.path()));
     let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
     assert_eq!(w.code, 0, "{:?}", w.out);
     assert!(w.out.starts_with("✓ claude login\n"), "{:?}", w.out);
-    assert!(!w.argvs.iter().any(|a| a.starts_with("claude -p")));
-    let fake = Fake::new(|argv| {
-        if argv == "gh auth status" {
+    assert!(!w.argvs.iter().any(|a| a.contains("claude -p")));
+    let tmp = tempfile::tempdir().unwrap();
+    let pass = pass_in(tmp.path());
+    let prefix = tools_prefix(tmp.path());
+    let fake = Fake::new(move |argv| {
+        if argv.replace(&prefix, "") == "gh auth status" {
             Ans::Code(1, "")
         } else {
-            all_pass(argv)
+            pass(argv)
         }
     });
     let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
@@ -1258,4 +1452,970 @@ fn report_exit_command() {
     let out = run(None, None);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, b"factoryctl: exit -1\n");
+}
+
+// ---- the session's home, its credentials, its tools (plan 3c) ----
+
+/// A template under `tmp/t`, and an empty home under `tmp/h` holding only the mount points
+/// `Projects` and `.cache/ro`, as systemd makes them.
+fn home_and_template(tmp: &Path) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let t = tmp.join("t");
+    let h = tmp.join("h");
+    fs::create_dir_all(h.join("Projects")).unwrap();
+    fs::create_dir_all(h.join(".cache/ro")).unwrap();
+    fs::create_dir(&t).unwrap();
+    let points = vec![h.join("Projects"), h.join(".cache/ro")];
+    (t, h, points)
+}
+
+#[test]
+fn fill_home_copies_template() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let (t, h, points) = home_and_template(tmp.path());
+    fs::create_dir_all(t.join(".config/git")).unwrap();
+    fs::write(t.join(".gitconfig"), "[user]\n").unwrap();
+    chmod(&t.join(".gitconfig"), 0o644);
+    fs::write(t.join(".config/git/ignore"), "*.tmp\n").unwrap();
+    chmod(&t.join(".config/git/ignore"), 0o600);
+    chmod(&t.join(".config"), 0o750);
+    fs::create_dir(t.join("bin")).unwrap();
+    fs::write(t.join("bin/tool"), "#!/bin/sh\n").unwrap();
+    chmod(&t.join("bin/tool"), 0o755);
+    // A folder not even its owner may write to: filled before its mode is set.
+    chmod(&t.join("bin"), 0o555);
+    fs::create_dir(t.join(".claude")).unwrap();
+    symlink("../.gitconfig", t.join(".claude/gitconfig")).unwrap();
+    symlink(".config/git", t.join("git")).unwrap();
+    // A parent of a mount point: the home's folder is kept, the rest of the template's added.
+    fs::create_dir(t.join(".cache")).unwrap();
+    fs::write(t.join(".cache/keep"), "k").unwrap();
+    // A bind's content is the work: it stays, and is not the template's business.
+    fs::create_dir(h.join("Projects/m39")).unwrap();
+    fs::write(h.join("Projects/m39/work"), "w").unwrap();
+
+    let got = fill_home(&t, &h, &points);
+    let modes = (mode(&h.join("bin")), mode(&h.join("bin/tool")));
+    chmod(&t.join("bin"), 0o755);
+    if h.join("bin").exists() {
+        chmod(&h.join("bin"), 0o755);
+    }
+    assert_eq!(got, Ok(()));
+    assert_eq!(modes, (0o555, 0o755));
+    assert_eq!(
+        fs::read_to_string(h.join(".gitconfig")).unwrap(),
+        "[user]\n"
+    );
+    assert_eq!(mode(&h.join(".gitconfig")), 0o644);
+    assert_eq!(mode(&h.join(".config")), 0o750);
+    assert_eq!(mode(&h.join(".config/git/ignore")), 0o600);
+    assert_eq!(
+        fs::read_to_string(h.join(".config/git/ignore")).unwrap(),
+        "*.tmp\n"
+    );
+    assert_eq!(
+        fs::read_link(h.join(".claude/gitconfig")).unwrap(),
+        Path::new("../.gitconfig")
+    );
+    assert_eq!(
+        fs::read_link(h.join("git")).unwrap(),
+        Path::new(".config/git")
+    );
+    assert_eq!(fs::read_to_string(h.join(".cache/keep")).unwrap(), "k");
+    assert!(h.join(".cache/ro").is_dir());
+    assert_eq!(
+        fs::read_to_string(h.join("Projects/m39/work")).unwrap(),
+        "w"
+    );
+    let mut names: Vec<String> = fs::read_dir(&h)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ".cache",
+            ".claude",
+            ".config",
+            ".gitconfig",
+            "Projects",
+            "bin",
+            "git"
+        ]
+    );
+}
+
+#[test]
+fn fill_home_refuses_escaping_link() {
+    let rows: Vec<(&str, &str, bool)> = vec![
+        ("l", ".gitconfig", true),
+        ("d/l", "../.gitconfig", true),
+        ("d/l", "./x", true),
+        ("l", "/etc/passwd", false),
+        ("l", "../outside", false),
+        ("d/l", "../../outside", false),
+        ("l", ".", false),
+        ("d/l", "..", false),
+        ("l", "d/..", false),
+        ("l", "d/../.gitconfig", false),
+        ("d/l", "./x/../../y", false),
+    ];
+    let mut bad = Vec::new();
+    for (link, target, ok) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let (t, h, points) = home_and_template(tmp.path());
+        fs::write(t.join(".gitconfig"), "").unwrap();
+        fs::create_dir(t.join("d")).unwrap();
+        std::os::unix::fs::symlink(target, t.join(link)).unwrap();
+        let got = fill_home(&t, &h, &points);
+        let fine = match (&got, ok) {
+            (Ok(()), true) => fs::read_link(h.join(link)).is_ok_and(|g| g == Path::new(target)),
+            (Err(e), false) => e.contains(link) && e.contains("link"),
+            _ => false,
+        };
+        if !fine {
+            bad.push(format!("{link} -> {target}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn fill_home_refuses_mount_point_content() {
+    type Setup = fn(&Path, &Path);
+    let rows: Vec<(&str, Setup, &str)> = vec![
+        (
+            "the template holds a bind's folder",
+            |t, _| fs::create_dir(t.join("Projects")).unwrap(),
+            "Projects",
+        ),
+        (
+            "the template holds a file in a bind",
+            |t, _| {
+                fs::create_dir(t.join("Projects")).unwrap();
+                fs::write(t.join("Projects/CLAUDE.md"), "x").unwrap();
+            },
+            "Projects",
+        ),
+        (
+            "the template holds a file at a bind as a file",
+            |t, _| fs::write(t.join("Projects"), "x").unwrap(),
+            "Projects",
+        ),
+        (
+            "the template holds a file in a read-only bind",
+            |t, _| {
+                fs::create_dir_all(t.join(".cache/ro")).unwrap();
+                fs::write(t.join(".cache/ro/x"), "x").unwrap();
+            },
+            ".cache/ro",
+        ),
+        (
+            "the template holds a link at a read-only bind",
+            |t, _| {
+                fs::create_dir(t.join(".cache")).unwrap();
+                std::os::unix::fs::symlink("elsewhere", t.join(".cache/ro")).unwrap();
+            },
+            ".cache/ro",
+        ),
+        (
+            "a mount point's parent is a file in the template",
+            |t, _| fs::write(t.join(".cache"), "x").unwrap(),
+            ".cache",
+        ),
+        (
+            "the home holds a file already",
+            |_, h| fs::write(h.join(".bashrc"), "x").unwrap(),
+            ".bashrc",
+        ),
+        (
+            "the home holds a file beside a mount point",
+            |_, h| fs::write(h.join(".cache/stray"), "x").unwrap(),
+            ".cache/stray",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup, has) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let (t, h, points) = home_and_template(tmp.path());
+        setup(&t, &h);
+        let got = fill_home(&t, &h, &points);
+        if !got.as_ref().is_err_and(|e| e.contains(has)) {
+            bad.push(format!("{name}: {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn ssh_keys_placed_0600() {
+    let fake = Fake::new(|_| Ans::Code(0, ""));
+    // No ~/.ssh in the template: made 0700.
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+    fs::write(creds.join("ssh-github-a"), SSH_KEY).unwrap();
+    fs::write(creds.join("ssh-github-b.x_y"), "other key\n").unwrap();
+    let set = toolset(tmp.path());
+    let got = place_credentials(&creds, &home, &fake, &set.tools()).unwrap();
+    assert_eq!(got.claude_token, CLAUDE_TOKEN);
+    assert_eq!(got.gh_token, GH_TOKEN);
+    assert_eq!(mode(&home.join(".ssh")), 0o700);
+    assert_eq!(mode(&home.join(".ssh/github-a")), 0o600);
+    assert_eq!(
+        fs::read_to_string(home.join(".ssh/github-a")).unwrap(),
+        SSH_KEY
+    );
+    assert_eq!(mode(&home.join(".ssh/github-b.x_y")), 0o600);
+    assert!(fake.calls.borrow().is_empty(), "no signing key: no gpg");
+
+    // ~/.ssh from the template (0755): made 0700, its config kept.
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+    fs::create_dir(home.join(".ssh")).unwrap();
+    chmod(&home.join(".ssh"), 0o755);
+    fs::write(home.join(".ssh/config"), "Host github-a\n").unwrap();
+    fs::write(creds.join("ssh-github-a"), SSH_KEY).unwrap();
+    let set = toolset(tmp.path());
+    place_credentials(&creds, &home, &fake, &set.tools()).unwrap();
+    assert_eq!(mode(&home.join(".ssh")), 0o700);
+    assert_eq!(mode(&home.join(".ssh/github-a")), 0o600);
+    assert!(home.join(".ssh/config").exists());
+
+    // Refusals: a key where the template put a file, an alias that is no plain name, a
+    // credential of no known kind. Each names the credential, never its content.
+    type Setup = fn(&Path, &Path);
+    let rows: Vec<(&str, Setup, &str)> = vec![
+        (
+            "the template has a file there",
+            |h, c| {
+                fs::create_dir(h.join(".ssh")).unwrap();
+                fs::write(h.join(".ssh/github-a"), "x").unwrap();
+                fs::write(c.join("ssh-github-a"), SSH_KEY).unwrap();
+            },
+            "ssh-github-a",
+        ),
+        (
+            "the template has a link there",
+            |h, c| {
+                fs::create_dir(h.join(".ssh")).unwrap();
+                std::os::unix::fs::symlink("../elsewhere", h.join(".ssh/github-a")).unwrap();
+                fs::write(c.join("ssh-github-a"), SSH_KEY).unwrap();
+            },
+            "ssh-github-a",
+        ),
+        (
+            "~/.ssh is a link",
+            |h, c| {
+                fs::create_dir(h.join("keys")).unwrap();
+                std::os::unix::fs::symlink("keys", h.join(".ssh")).unwrap();
+                fs::write(c.join("ssh-github-a"), SSH_KEY).unwrap();
+            },
+            ".ssh",
+        ),
+        (
+            "an empty alias",
+            |_, c| fs::write(c.join("ssh-"), SSH_KEY).unwrap(),
+            "ssh-",
+        ),
+        (
+            "an alias of dots",
+            |_, c| fs::write(c.join("ssh-.."), SSH_KEY).unwrap(),
+            "ssh-..",
+        ),
+        (
+            "a hidden alias",
+            |_, c| fs::write(c.join("ssh-.config"), SSH_KEY).unwrap(),
+            "ssh-.config",
+        ),
+        (
+            "an unknown credential",
+            |_, c| fs::write(c.join("aws-token"), SSH_KEY).unwrap(),
+            "aws-token",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup, has) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+        setup(&home, &creds);
+        let set = toolset(tmp.path());
+        let got = place_credentials(&creds, &home, &fake, &set.tools());
+        match got {
+            Err(e) if e.contains(has) && !MARKERS.iter().any(|m| e.contains(m)) => {}
+            other => bad.push(format!("{name}: {:?}", other.map(|_| "placed"))),
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The signing key goes to `gpg --batch --import` on stdin from its credential file, never as an
+/// argument, into `~/.gnupg` (`0700`); a failure shows gpg's exit status, never its output.
+#[test]
+fn signing_key_imported_from_stdin() {
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+    fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
+    let set = toolset(tmp.path());
+    let fake = Fake::new(|_| Ans::Code(0, ""));
+    place_credentials(&creds, &home, &fake, &set.tools()).unwrap();
+    let calls = fake.calls.borrow();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let c = &calls[0];
+    assert_eq!(c.argv, format!("{} --batch --import", set.paths[4]));
+    assert_eq!(
+        c.stdin.as_deref(),
+        Some(creds.join("signing-key").as_path())
+    );
+    let gnupg = home.join(".gnupg");
+    assert_eq!(c.var("GNUPGHOME"), Some(gnupg.to_str().unwrap()));
+    assert_eq!(c.var("PATH"), Some(SYSTEM_PATH));
+    assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), None);
+    assert_eq!(c.var("GH_TOKEN"), None);
+    assert!(c.timeout.is_some_and(|t| t <= Duration::from_secs(30)));
+    assert_eq!(mode(&gnupg), 0o700);
+
+    let rows: Vec<(&str, Ans, &str)> = vec![
+        (
+            "gpg fails, echoing the key",
+            Ans::Code(2, SIGNING_KEY),
+            "exit 2",
+        ),
+        ("gpg hangs", Ans::Hang, "timed out"),
+        ("gpg cannot start", Ans::Missing, "cannot run"),
+    ];
+    let mut bad = Vec::new();
+    for (name, ans, has) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+        fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
+        let set = toolset(tmp.path());
+        let fake = Fake::new(move |_| ans.clone());
+        match place_credentials(&creds, &home, &fake, &set.tools()) {
+            Err(e)
+                if e.contains("signing-key")
+                    && e.contains(has)
+                    && !MARKERS.iter().any(|m| e.contains(m))
+                    && !e.contains("BEGIN") => {}
+            other => bad.push(format!("{name}: {:?}", other.map(|_| "placed"))),
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Git, gpg and claude by what the wrapper ran: the tokens are in `claude`'s environment and
+/// nowhere else, never in an argument; and when a check refuses, nothing gets them.
+#[test]
+fn tokens_in_claude_env_only_after_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let creds = tmp.path().join("creds");
+    fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
+    fs::write(creds.join("ssh-github-x"), SSH_KEY).unwrap();
+    let prefix = tools_prefix(tmp.path());
+    let p = prefix.clone();
+    let fake = Fake::new(move |argv| {
+        if argv == format!("{p}git branch --show-current") {
+            Ans::Code(0, "main\n")
+        } else {
+            Ans::Code(0, "")
+        }
+    });
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let calls = fake.calls.borrow();
+    let firsts: Vec<&str> = calls
+        .iter()
+        .map(|c| c.argv.split(' ').next().unwrap())
+        .collect();
+    let want: Vec<String> = ["gpg", "git", "git", "git", "git", "claude"]
+        .iter()
+        .map(|n| format!("{prefix}{n}"))
+        .collect();
+    assert_eq!(firsts, want);
+    for c in calls.iter() {
+        assert!(!MARKERS.iter().any(|m| c.argv.contains(m)), "{}", c.argv);
+        if c.argv.starts_with(&format!("{prefix}claude ")) {
+            assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
+            assert_eq!(c.var("GH_TOKEN"), Some(GH_TOKEN));
+        } else {
+            assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), None, "{}", c.argv);
+            assert_eq!(c.var("GH_TOKEN"), None, "{}", c.argv);
+        }
+    }
+    drop(calls);
+
+    type Setup = fn(&Path);
+    let rows: Vec<(&str, Setup)> = vec![
+        ("no gh token", |t| {
+            fs::remove_file(t.join("creds/gh-token")).unwrap()
+        }),
+        ("claude writable by its group", |t| {
+            chmod(&t.join("tools/claude"), 0o775)
+        }),
+        ("a template link out of the template", |t| {
+            std::os::unix::fs::symlink("../../etc", t.join("templates/m39/x")).unwrap()
+        }),
+        ("a home not empty", |t| {
+            fs::write(t.join("home/builder/.profile"), "x").unwrap()
+        }),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
+        setup(tmp.path());
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+        let calls = fake.calls.borrow();
+        let tokened = calls
+            .iter()
+            .any(|c| c.var("CLAUDE_CODE_OAUTH_TOKEN").is_some() || c.var("GH_TOKEN").is_some());
+        let claude = calls.iter().any(|c| c.argv.contains("claude"));
+        let git = calls.iter().any(|c| c.argv.contains("/git "));
+        if w.code != 1 || !w.out.starts_with("factoryctl: refused ") || tokened || claude || git {
+            bad.push(format!(
+                "{name}: exit {}, {:?}, ran {:?}",
+                w.code, w.out, w.argvs
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn missing_claude_token_refused() {
+    type Setup = fn(&Path);
+    let rows: Vec<(&str, Setup, &str)> = vec![
+        (
+            "no claude token",
+            |c| fs::remove_file(c.join("claude-token")).unwrap(),
+            "claude-token",
+        ),
+        (
+            "no gh token",
+            |c| fs::remove_file(c.join("gh-token")).unwrap(),
+            "gh-token",
+        ),
+        (
+            "an empty claude token",
+            |c| fs::write(c.join("claude-token"), "\n").unwrap(),
+            "claude-token",
+        ),
+        (
+            "a claude token that is a folder",
+            |c| {
+                fs::remove_file(c.join("claude-token")).unwrap();
+                fs::create_dir(c.join("claude-token")).unwrap();
+            },
+            "claude-token",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup, has) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        let (home, creds) = (tmp.path().join("home/builder"), tmp.path().join("creds"));
+        setup(&creds);
+        let set = toolset(tmp.path());
+        let fake = Fake::new(|_| Ans::Code(0, ""));
+        let got = place_credentials(&creds, &home, &fake, &set.tools());
+        if !got.as_ref().is_err_and(|e| e.contains(has)) {
+            bad.push(format!("{name}: {:?}", got.map(|_| "placed")));
+        }
+        // Through the wrapper: refused, nothing run.
+        for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+            let fake = Fake::new(|_| Ans::Code(0, ""));
+            let tmp2 = tempfile::tempdir().unwrap();
+            prepare(tmp2.path());
+            setup(&tmp2.path().join("creds"));
+            let w = wrap(tmp2.path(), Some("m39"), 1001, req, &fake);
+            if w.code != 1
+                || !w.out.starts_with("factoryctl: refused ")
+                || !w.out.contains(has)
+                || !w.argvs.is_empty()
+            {
+                bad.push(format!(
+                    "{name}, wrapper: exit {}, {:?}, ran {:?}",
+                    w.code, w.out, w.argvs
+                ));
+            }
+        }
+    }
+    // No credentials folder at all.
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    fs::remove_dir_all(tmp.path().join("creds")).unwrap();
+    let fake = Fake::new(|_| Ans::Code(0, ""));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    if w.code != 1 || !w.out.starts_with("factoryctl: refused ") || !w.argvs.is_empty() {
+        bad.push(format!("no folder: exit {}, {:?}", w.code, w.out));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// No output line, refusal or error ever holds a credential's bytes, whatever went wrong.
+#[test]
+fn credentials_never_logged() {
+    type Setup = fn(&Path);
+    let ok: Setup = |_| {};
+    let rows: Vec<(&str, &[u8], Setup, Ans)> = vec![
+        ("a session", b"session m39 03\n", ok, Ans::Code(0, "")),
+        (
+            "a doctor, all passing",
+            b"doctor m39\n",
+            ok,
+            Ans::Code(0, ""),
+        ),
+        (
+            "a doctor, all failing",
+            b"doctor m39\n",
+            ok,
+            Ans::Code(1, "no"),
+        ),
+        (
+            "gpg echoes the key and fails",
+            b"session m39 03\n",
+            ok,
+            Ans::Code(2, SIGNING_KEY),
+        ),
+        (
+            "a claude token with a control byte",
+            b"session m39 03\n",
+            |t| fs::write(t.join("creds/claude-token"), "XYZZYCLAUDE\x01x\n").unwrap(),
+            Ans::Code(0, ""),
+        ),
+        (
+            "a gh token with a space",
+            b"session m39 03\n",
+            |t| fs::write(t.join("creds/gh-token"), "XYZZYGH two\n").unwrap(),
+            Ans::Code(0, ""),
+        ),
+        (
+            "a claude token not UTF-8",
+            b"doctor m39\n",
+            |t| fs::write(t.join("creds/claude-token"), b"XYZZYCLAUDE\xff\n").unwrap(),
+            Ans::Code(0, ""),
+        ),
+        (
+            "a claude token too long",
+            b"session m39 03\n",
+            |t| {
+                let long = format!("XYZZYCLAUDE{}", "a".repeat(1 << 20));
+                fs::write(t.join("creds/claude-token"), long).unwrap()
+            },
+            Ans::Code(0, ""),
+        ),
+        (
+            "an ssh key where the template has a file",
+            b"session m39 03\n",
+            |t| fs::write(t.join("templates/m39/.ssh/github-x"), "x").unwrap(),
+            Ans::Code(0, ""),
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, req, setup, ans) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
+        fs::write(tmp.path().join("creds/ssh-github-x"), SSH_KEY).unwrap();
+        setup(tmp.path());
+        let pass = pass_in(tmp.path());
+        let fake = Fake::new(move |argv| match &ans {
+            Ans::Code(0, "") => pass(argv),
+            other => other.clone(),
+        });
+        let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
+        if w.out.is_empty() && w.code != 0 {
+            bad.push(format!("{name}: no output to check"));
+        }
+        if let Some(m) = MARKERS.iter().find(|m| w.out.contains(*m)) {
+            bad.push(format!("{name}: the output holds {m}: {:?}", w.out));
+        }
+        if w.out.contains("BEGIN") {
+            bad.push(format!("{name}: the output holds a key's header"));
+        }
+        if let Some(a) = w
+            .argvs
+            .iter()
+            .find(|a| MARKERS.iter().any(|m| a.contains(m)))
+        {
+            bad.push(format!("{name}: a command line holds a credential: {a}"));
+        }
+    }
+    // Nor does a debug print of what holds them.
+    let debug = format!(
+        "{:?} {:?}",
+        tokens(),
+        ChildEnv {
+            vars: vec![("CLAUDE_CODE_OAUTH_TOKEN", CLAUDE_TOKEN.into())],
+            stdin: None,
+        }
+    );
+    if MARKERS.iter().any(|m| debug.contains(m)) {
+        bad.push(format!("debug: {debug}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A tool, or its folder, that someone other than root could change is refused before anything
+/// runs.
+#[test]
+fn writable_tool_refused() {
+    type Setup = fn(&Path);
+    let rows: Vec<(&str, Setup, &str)> = vec![
+        (
+            "claude writable by its group",
+            |t| chmod(&t.join("tools/claude"), 0o775),
+            "claude",
+        ),
+        (
+            "git writable by others",
+            |t| chmod(&t.join("tools/git"), 0o757),
+            "git",
+        ),
+        (
+            "ssh missing",
+            |t| fs::remove_file(t.join("tools/ssh")).unwrap(),
+            "ssh",
+        ),
+        (
+            "the tools' folder writable by its group",
+            |t| chmod(&t.join("tools"), 0o775),
+            "tools",
+        ),
+        (
+            "the tools' folder writable by others",
+            |t| chmod(&t.join("tools"), 0o757),
+            "tools",
+        ),
+        (
+            "gh a link to a group-writable file",
+            |t| {
+                let tools = t.join("tools");
+                fs::remove_file(tools.join("gh")).unwrap();
+                fs::write(tools.join("real-gh"), "#!/bin/sh\n").unwrap();
+                chmod(&tools.join("real-gh"), 0o775);
+                std::os::unix::fs::symlink("real-gh", tools.join("gh")).unwrap();
+            },
+            "real-gh",
+        ),
+        (
+            "gpg writable by its group, with a signing key",
+            |t| {
+                fs::write(t.join("creds/signing-key"), SIGNING_KEY).unwrap();
+                chmod(&t.join("tools/gpg"), 0o775);
+            },
+            "gpg",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup, has) in rows {
+        for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            prepare(tmp.path());
+            setup(tmp.path());
+            let fake = Fake::new(|_| Ans::Code(0, ""));
+            let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
+            if w.code != 1
+                || !w.out.starts_with("factoryctl: refused ")
+                || !w.out.contains(has)
+                || !w.argvs.is_empty()
+            {
+                bad.push(format!(
+                    "{name}: exit {}, {:?}, ran {:?}",
+                    w.code, w.out, w.argvs
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn check_tool_table() {
+    use std::os::unix::fs::symlink;
+    fn file(d: &Path, n: &str, m: u32) -> PathBuf {
+        let p = d.join(n);
+        fs::write(&p, "#!/bin/sh\n").unwrap();
+        chmod(&p, m);
+        p
+    }
+    type Setup = fn(&Path) -> PathBuf;
+    let rows: Vec<(&str, Setup, bool)> = vec![
+        (
+            "a 0755 file in a 0755 folder",
+            |d| file(d, "t", 0o755),
+            true,
+        ),
+        ("a 0745 file", |d| file(d, "t", 0o745), true),
+        ("group-writable", |d| file(d, "t", 0o775), false),
+        ("other-writable", |d| file(d, "t", 0o757), false),
+        (
+            "the folder group-writable",
+            |d| {
+                chmod(d, 0o775);
+                file(d, "t", 0o755)
+            },
+            false,
+        ),
+        (
+            "the folder other-writable",
+            |d| {
+                chmod(d, 0o757);
+                file(d, "t", 0o755)
+            },
+            false,
+        ),
+        ("missing", |d| d.join("none"), false),
+        (
+            "a folder, not a file",
+            |d| {
+                fs::create_dir(d.join("t")).unwrap();
+                d.join("t")
+            },
+            false,
+        ),
+        (
+            "a link to a good file",
+            |d| {
+                file(d, "real", 0o755);
+                symlink("real", d.join("t")).unwrap();
+                d.join("t")
+            },
+            true,
+        ),
+        (
+            "a link to a good file in another folder",
+            |d| {
+                fs::create_dir(d.join("lib")).unwrap();
+                chmod(&d.join("lib"), 0o755);
+                file(&d.join("lib"), "real", 0o755);
+                symlink("lib/real", d.join("t")).unwrap();
+                d.join("t")
+            },
+            true,
+        ),
+        (
+            "a link to a group-writable file",
+            |d| {
+                file(d, "real", 0o775);
+                symlink("real", d.join("t")).unwrap();
+                d.join("t")
+            },
+            false,
+        ),
+        (
+            "a link into a writable folder",
+            |d| {
+                fs::create_dir(d.join("lib")).unwrap();
+                file(&d.join("lib"), "real", 0o755);
+                chmod(&d.join("lib"), 0o777);
+                symlink("lib/real", d.join("t")).unwrap();
+                d.join("t")
+            },
+            false,
+        ),
+        (
+            "a link loop",
+            |d| {
+                symlink("t", d.join("t")).unwrap();
+                d.join("t")
+            },
+            false,
+        ),
+        ("a relative path", |_| PathBuf::from("t"), false),
+    ];
+    let mut bad = Vec::new();
+    for (name, setup, ok) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("bin");
+        fs::create_dir(&d).unwrap();
+        chmod(&d, 0o755);
+        let path = setup(&d);
+        let got = check_tool_owned_by(&path, my_uid());
+        if got.is_ok() != ok {
+            bad.push(format!("{name}: {got:?}"));
+        }
+        if ok {
+            // Owned by someone else: refused. Root is someone else, here.
+            if check_tool_owned_by(&path, my_uid() + 1).is_ok() {
+                bad.push(format!("{name}: accepted for another owner"));
+            }
+            if my_uid() != 0 && check_tool(&path).is_ok() {
+                bad.push(format!("{name}: accepted as root's"));
+            }
+        }
+    }
+    // A real root-owned tool, where the laptop has one.
+    let env = Path::new("/usr/bin/env");
+    if fs::symlink_metadata(env).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0) {
+        assert_eq!(check_tool(env), Ok(()));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn claude_run_by_absolute_path() {
+    assert_eq!(SYSTEM_TOOLS.owner, 0);
+    assert_eq!(SYSTEM_TOOLS.claude, "/usr/local/bin/claude");
+    assert_eq!(SYSTEM_TOOLS.git, "/usr/bin/git");
+    assert_eq!(SYSTEM_TOOLS.ssh, "/usr/bin/ssh");
+    assert_eq!(SYSTEM_TOOLS.gh, "/usr/bin/gh");
+    assert_eq!(SYSTEM_TOOLS.gpg, "/usr/bin/gpg");
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude);
+    assert_eq!(argv[0], "/usr/local/bin/claude");
+    assert_eq!(argv[1], "-p");
+
+    let fake = Fake::new(|_| Ans::Code(0, ""));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let prefix = tools_prefix(tmp.path());
+    assert!(
+        w.argvs.iter().all(|a| a.starts_with(&prefix)),
+        "{:?}",
+        w.argvs
+    );
+    assert!(
+        w.argvs
+            .last()
+            .unwrap()
+            .starts_with(&format!("{prefix}claude -p ")),
+        "{:?}",
+        w.argvs
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(pass_in(tmp.path()));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let prefix = tools_prefix(tmp.path());
+    assert!(
+        w.argvs
+            .iter()
+            .all(|a| a.starts_with(&prefix) || a.starts_with("/bin/sh -c ")),
+        "{:?}",
+        w.argvs
+    );
+}
+
+#[test]
+fn path_is_system_only() {
+    assert_eq!(SYSTEM_PATH, "/usr/local/bin:/usr/bin");
+    for req in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+        let tmp = tempfile::tempdir().unwrap();
+        prepare(tmp.path());
+        fs::write(tmp.path().join("creds/signing-key"), SIGNING_KEY).unwrap();
+        let fake = Fake::new(pass_in(tmp.path()));
+        let w = wrap(tmp.path(), Some("m39"), 1001, req, &fake);
+        assert_eq!(w.code, 0, "{:?}", w.out);
+        let calls = fake.calls.borrow();
+        assert!(calls.len() > 3);
+        for c in calls.iter() {
+            assert_eq!(c.var("PATH"), Some(SYSTEM_PATH), "{}", c.argv);
+        }
+    }
+}
+
+#[test]
+fn doctor_gets_the_same_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    prepare(tmp.path());
+    let creds = tmp.path().join("creds");
+    fs::write(creds.join("signing-key"), SIGNING_KEY).unwrap();
+    fs::write(creds.join("ssh-github-x"), SSH_KEY).unwrap();
+    let fake = Fake::new(pass_in(tmp.path()));
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"doctor m39\n", &fake);
+    assert_eq!(w.code, 0, "{:?}", w.out);
+    let home = tmp.path().join("home/builder");
+    assert_eq!(
+        fs::read_to_string(home.join(".gitconfig")).unwrap(),
+        "[user]\n\tname = builder\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".ssh/github-x")).unwrap(),
+        SSH_KEY
+    );
+    assert_eq!(mode(&home.join(".ssh/github-x")), 0o600);
+    let prefix = tools_prefix(tmp.path());
+    let calls = fake.calls.borrow();
+    assert_eq!(calls[0].argv, format!("{prefix}gpg --batch --import"));
+    let find = |line: &str| {
+        calls
+            .iter()
+            .find(|c| c.argv == format!("{prefix}{line}"))
+            .unwrap_or_else(|| panic!("{line} not run: {:?}", w.argvs))
+    };
+    let claude = find("claude auth status");
+    assert_eq!(claude.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
+    assert_eq!(claude.var("GH_TOKEN"), None);
+    let gh = find("gh auth status");
+    assert_eq!(gh.var("GH_TOKEN"), Some(GH_TOKEN));
+    assert_eq!(gh.var("CLAUDE_CODE_OAUTH_TOKEN"), None);
+    for c in calls.iter() {
+        let tokened = c.var("GH_TOKEN").is_some() || c.var("CLAUDE_CODE_OAUTH_TOKEN").is_some();
+        let allowed = std::ptr::eq(c, claude) || std::ptr::eq(c, gh);
+        assert!(!tokened || allowed, "{} has a token", c.argv);
+    }
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.argv.starts_with(&format!("{prefix}ssh -T ")))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.argv.starts_with(&format!("{prefix}git -c ")))
+    );
+}
+
+/// The real runner applies a child's variables and its stdin file.
+#[test]
+fn real_runner_env_and_stdin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("in");
+    fs::write(&input, "from the file\n").unwrap();
+    let env = ChildEnv {
+        vars: vec![("FACTORYCTL_TEST_VAR", "set".into())],
+        stdin: Some(input),
+    };
+    let got = SystemRunner
+        .capture(
+            tmp.path(),
+            &s(&["/bin/sh", "-c", "echo $FACTORYCTL_TEST_VAR; cat"]),
+            &env,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        Captured::Exited {
+            code: 0,
+            output: b"set\nfrom the file\n".to_vec()
+        }
+    );
+    // A stdin file that is a link is not opened.
+    std::os::unix::fs::symlink("in", tmp.path().join("link")).unwrap();
+    let env = ChildEnv {
+        vars: vec![],
+        stdin: Some(tmp.path().join("link")),
+    };
+    assert!(
+        SystemRunner
+            .capture(
+                tmp.path(),
+                &s(&["/bin/true"]),
+                &env,
+                Duration::from_secs(10)
+            )
+            .is_err()
+    );
 }
