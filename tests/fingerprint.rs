@@ -972,6 +972,27 @@ fn git_config_redirects_refused() {
             "cannot be parsed",
         ),
         (
+            "an escape git reads as another character",
+            ".gitconfig",
+            "[user]\n\tname = a\\tb\n",
+            "home/.gitconfig",
+            "cannot be parsed",
+        ),
+        (
+            "a \\n escape",
+            ".gitconfig",
+            "[user]\n\tname = a\\nb\n",
+            "home/.gitconfig",
+            "cannot be parsed",
+        ),
+        (
+            "a \\b escape",
+            ".gitconfig",
+            "[user]\n\tname = a\\bb\n",
+            "home/.gitconfig",
+            "cannot be parsed",
+        ),
+        (
             "an unclosed quote",
             ".gitconfig",
             "[user]\n\tname = \"a\n",
@@ -1109,6 +1130,43 @@ fn git_config_outside_the_allow_list_refused() {
         ),
         ("[remote \"o\"]\n\turl = ext::sh -c x\n", "remote.o.url"),
         ("[remote \"o\"]\n\turl = FD::3\n", "remote.o.url"),
+        (
+            "[url \"e\"]\n\tinsteadOf = git@h:o/x\n[remote \"o\"]\n\turl = git@h:o/x\n",
+            "url.e.insteadof",
+        ),
+        (
+            "[url \"git@h:o/x\"]\n\tinsteadOf = \"\"\n",
+            "url.git@h:o/x.insteadof",
+        ),
+        (
+            "[url \"git@h:o/x\"]\n\tinsteadOf =\n",
+            "url.git@h:o/x.insteadof",
+        ),
+        (
+            "[url \"git@h:o/x\"]\n\tinsteadOf\n",
+            "url.git@h:o/x.insteadof",
+        ),
+        (
+            "[url \"git@h:o/x\"]\n\tinsteadOf = xt::sh\n",
+            "url.git@h:o/x.insteadof",
+        ),
+        ("[remote \"o\"]\n\turl = xt::sh\n", "remote.o.url"),
+        (
+            "[remote \"o\"]\n\turl = http://example.invalid/r\n",
+            "remote.o.url",
+        ),
+        ("[remote \"o\"]\n\turl = file:///x\n", "remote.o.url"),
+        ("[remote \"o\"]\n\turl = /srv/repo\n", "remote.o.url"),
+        ("[remote \"o\"]\n\turl = git@h/o:x\n", "remote.o.url"),
+        (
+            "[branch \"main\"]\n\tremote = ext::x\n",
+            "branch.main.remote",
+        ),
+        (
+            "[branch \"main\"]\n\tremote = https://example.invalid/r\n",
+            "branch.main.remote",
+        ),
+        ("[branch \"main\"]\n\tremote =\n", "branch.main.remote"),
         ("[user \"x\"]\n\tname = a\n", "user.x.name"),
         ("[remote]\n\turl = x\n", "remote.url"),
     ];

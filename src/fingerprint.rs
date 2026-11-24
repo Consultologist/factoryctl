@@ -1009,23 +1009,45 @@ fn git_key_allowed(section: &str, sub: Option<&str>, key: &str) -> bool {
         .any(|(s, h, k)| *s == section && *h == has_sub && *k == key)
 }
 
-/// The value checks of the allowed keys: `gpg.format` only `openpgp`; `url.<x>.insteadOf` with
-/// neither the URL nor the value starting with `ext::` or `fd::` (transports that run a command
-/// or use a file descriptor), in any case; and `remote.<x>.url` not starting with them either.
+/// The value checks of the allowed keys, by allowed form rather than forbidden prefix:
+/// `gpg.format` only `openpgp`; `remote.<x>.url`, and both the `url.<x>` subsection (the
+/// rewrite's result, which a rewritten URL starts with) and its `insteadOf` value, a
+/// [`plain_url`]; `branch.<x>.remote` a plain remote name. So no rewrite can compose another
+/// transport (`ext::`, `fd::`, `file://`, a local path).
 fn git_value_allowed(section: &str, sub: Option<&str>, key: &str, value: &[u8]) -> bool {
     let value = trim_end(trim_start(value));
-    let runs = |v: &[u8]| {
-        let v = v.to_ascii_lowercase();
-        v.starts_with(b"ext::") || v.starts_with(b"fd::")
-    };
     match (section, key) {
         ("gpg", "format") => value == b"openpgp",
-        ("remote", "url") => !runs(value),
+        ("remote", "url") => plain_url(value),
         ("url", "insteadof") => {
-            !runs(value) && !runs(trim_start(sub.unwrap_or_default().as_bytes()))
+            plain_url(value) && plain_url(trim_end(trim_start(sub.unwrap_or_default().as_bytes())))
         }
+        ("branch", "remote") => !value.is_empty() && value.iter().all(|b| name_char(*b)),
         _ => true,
     }
+}
+
+fn name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-'
+}
+
+/// A URL a build's git may use: `https://…`, `ssh://…`, or `user@host:…` (`^[A-Za-z0-9._-]+@
+/// [A-Za-z0-9._-]+:`). Anything else, empty included, is refused.
+fn plain_url(url: &[u8]) -> bool {
+    if url.starts_with(b"https://") || url.starts_with(b"ssh://") {
+        return true;
+    }
+    let Some(at) = url.iter().position(|b| *b == b'@') else {
+        return false;
+    };
+    let Some(colon) = url[at + 1..].iter().position(|b| *b == b':') else {
+        return false;
+    };
+    let (user, host) = (&url[..at], &url[at + 1..at + 1 + colon]);
+    !user.is_empty()
+        && !host.is_empty()
+        && user.iter().all(|b| name_char(*b))
+        && host.iter().all(|b| name_char(*b))
 }
 
 /// A key being read: its name as an error shows it, and what [`git_value_allowed`] needs.
@@ -1112,7 +1134,7 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
 }
 
 /// Where a value stands at the end of a line: inside quotes, continued on the next line, and
-/// its text so far (quotes taken away, an escaped character kept as itself).
+/// its text so far (quotes taken away; `\"` and `\\` the only escapes allowed).
 #[derive(Default)]
 struct ValueState {
     quoted: bool,
@@ -1131,6 +1153,11 @@ impl ValueState {
                     if i + 1 == bytes.len() {
                         self.continued = true;
                         return Ok(());
+                    }
+                    // Only `\"` and `\\`: git reads `\n`, `\t` and `\b` as other characters,
+                    // and refuses the rest, so the value read here is what git reads.
+                    if !matches!(bytes[i + 1], b'"' | b'\\') {
+                        return Err(());
                     }
                     self.text.push(bytes[i + 1]);
                     i += 2;
