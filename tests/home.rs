@@ -122,6 +122,9 @@ fn fill_home_refuses_escaping_link() {
         ("l", "d/../.gitconfig", true),
         ("l", "x/../.gitconfig", false),
         ("d/l", "./x/../../y", false),
+        // Beside a mount point, not into it: allowed.
+        ("l", "Projects2", true),
+        ("d/l", "../.cache", true),
     ];
     let mut bad = Vec::new();
     for (link, target, ok) in rows {
@@ -185,6 +188,31 @@ fn fill_home_refuses_mount_point_content() {
             "a mount point's parent is a file in the template",
             |t, _| fs::write(t.join(".cache"), "x").unwrap(),
             ".cache",
+        ),
+        (
+            "a link into a bind",
+            |t, _| {
+                fs::create_dir(t.join(".claude")).unwrap();
+                std::os::unix::fs::symlink(
+                    "../Projects/evil/settings.json",
+                    t.join(".claude/settings.json"),
+                )
+                .unwrap();
+            },
+            "into the persistent folder ~/Projects",
+        ),
+        (
+            "a link at a bind",
+            |t, _| std::os::unix::fs::symlink("Projects", t.join("p")).unwrap(),
+            "into the persistent folder ~/Projects",
+        ),
+        (
+            "a link into a read-only bind",
+            |t, _| {
+                fs::create_dir(t.join(".cache")).unwrap();
+                std::os::unix::fs::symlink("ro/x", t.join(".cache/l")).unwrap();
+            },
+            "into the persistent folder ~/.cache/ro",
         ),
         (
             "the home holds a file already",

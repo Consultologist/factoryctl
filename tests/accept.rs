@@ -306,6 +306,27 @@ fn accept_refuses_secret() {
     assert!(fx.events().is_empty());
 }
 
+/// A staged link whose text leads into a persistent folder (`~/Projects`) is refused, naming
+/// the link and the folder, and nothing is written.
+#[test]
+fn accept_refuses_link_into_a_bind() {
+    let fx = Fx::new();
+    fx.stage().unwrap();
+    let at = fx.staged().join(".claude/settings.json");
+    fs::remove_file(&at).unwrap();
+    symlink("../Projects/evil/settings.json", &at).unwrap();
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(
+            "~/.claude/settings.json: a link in the template into the persistent folder \
+             ~/Projects"
+        ),
+        "{e}"
+    );
+    assert_eq!(fx.request(), None);
+}
+
 /// A staged file holding one of the build's own tokens (a Claude Code token in `env`) is
 /// refused by name, the token never printed nor logged, and nothing is written.
 #[test]

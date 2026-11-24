@@ -901,6 +901,20 @@ fn template_instruction_file_refused() {
     assert_refused(&w.run(), &file.display().to_string());
 }
 
+/// A link in the template whose text leads into a persistent folder (`~/Projects` in the
+/// fixture) is refused: the session would read the bind's file, which no check saw.
+#[test]
+fn template_link_into_a_bind_refused() {
+    let w = World::new().accepted();
+    let at = w.template().join(".claude/settings.json");
+    fs::remove_file(&at).unwrap();
+    symlink("../Projects/evil/settings.json", &at).unwrap();
+    assert_refused(
+        &w.run(),
+        "~/.claude/settings.json: a link in the template into the persistent folder ~/Projects",
+    );
+}
+
 #[test]
 fn missing_template_refused_with_exit_3() {
     let w = World::new().accepted();
@@ -1842,6 +1856,21 @@ fn staged_copy_failing_template_checks_refused() {
             "an instruction file above the checkout",
             |w| fs::write(w.staged().join("CLAUDE.md"), "x").unwrap(),
             "CLAUDE.md",
+        ),
+        (
+            "a link into a persistent folder",
+            |w| {
+                let at = w.staged().join(".claude/settings.json");
+                fs::remove_file(&at).unwrap();
+                symlink("../Projects/evil/settings.json", &at).unwrap();
+            },
+            "~/.claude/settings.json: a link in the template into the persistent folder \
+             ~/Projects",
+        ),
+        (
+            "a link to a persistent folder itself",
+            |w| symlink("Projects", w.staged().join("p")).unwrap(),
+            "~/p: a link in the template into the persistent folder ~/Projects",
         ),
         (
             "a link",

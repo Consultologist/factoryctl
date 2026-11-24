@@ -11,7 +11,9 @@
 //! output is never shown; and what holds a token prints only its name when debugged.
 
 use crate::config::{CREDENTIAL_IDS, valid_credential_id};
-use crate::fingerprint::{MAX_DEPTH, MAX_ENTRIES, MAX_FILE, template_link_within};
+use crate::fingerprint::{
+    MAX_DEPTH, MAX_ENTRIES, MAX_FILE, template_link_into, template_link_within,
+};
 use crate::service::wrapper::{Captured, ChildEnv, Runner, open_regular, words};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
@@ -283,6 +285,16 @@ impl Fill<'_> {
                 return Err(format!(
                     "the template's {shown}: a link in the template may point only within it, by \
                      its relative text"
+                ));
+            }
+            // Both UTF-8 here: `link_within` refused any other.
+            if let (Some(r), Some(t)) = (rel.to_str(), target.to_str())
+                && let Some(p) = template_link_into(r, t, self.points)
+            {
+                return Err(format!(
+                    "the template's {shown}: a link in the template into the persistent folder \
+                     ~/{}, whose files no check of the template sees",
+                    p.display()
                 ));
             }
             std::os::unix::fs::symlink(&target, &dst).map_err(cannot)?;

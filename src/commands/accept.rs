@@ -5,7 +5,7 @@ use crate::config::HomeLookup;
 use crate::events::Event;
 use crate::fingerprint::{Entry, Fingerprint, collect_tree, content_hash, normalised, shown};
 use crate::service::root_step::{
-    instruction_files_with, nearest_existing, open_staged, read_staged,
+    instruction_files_with, mount_points, nearest_existing, open_staged, read_staged,
 };
 use crate::state::{DriverStatus, write_atomic};
 use std::io::{BufRead, Write};
@@ -157,7 +157,7 @@ fn review_staged(
         staging.above_stop,
         Some(&mut skipped),
     );
-    let fp = read_staged(&dir, &path, above).map_err(refused)?;
+    let fp = read_staged(&dir, &path, above, &mount_points(cfg, &home)).map_err(refused)?;
     skipped.sort();
     for folder in &skipped {
         writeln!(

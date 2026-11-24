@@ -2390,3 +2390,41 @@ fn template_owner_and_mode_checked() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Where a template link's text leads, lexically from its folder: into a persistent folder (a
+/// mount point, relative to the home) at any step of the walk, or not.
+#[test]
+fn template_link_into_table() {
+    use factoryctl::fingerprint::template_link_into;
+    let points = [PathBuf::from("Projects"), PathBuf::from(".cache/ro")];
+    let rows: Vec<(&str, &str, Option<&str>)> = vec![
+        (
+            ".claude/settings.json",
+            "../Projects/evil/settings.json",
+            Some("Projects"),
+        ),
+        ("p", "Projects", Some("Projects")),
+        ("p", "./Projects/", Some("Projects")),
+        ("a/b/l", "../../Projects", Some("Projects")),
+        (".cache/l", "ro/x", Some(".cache/ro")),
+        ("l", ".cache/ro", Some(".cache/ro")),
+        // Through a mount point and back out: the walk was in it.
+        ("l", "Projects/../.gitconfig", Some("Projects")),
+        ("l", ".gitconfig", None),
+        ("l", "Projects2", None),
+        ("l", ".cache", None),
+        ("l", ".cache/rox", None),
+        ("d/l", "../.cache", None),
+        // Out of the home: the link rule refuses it on its own.
+        ("l", "../Projects", None),
+        ("l", "/home/builder/Projects", None),
+    ];
+    let mut failures = Vec::new();
+    for (rel, target, want) in rows {
+        let got = template_link_into(rel, target, &points);
+        if got.map(|p| p.to_str().unwrap()) != want {
+            failures.push(format!("{rel} -> {target}: {got:?}, not {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

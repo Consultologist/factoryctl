@@ -17,7 +17,8 @@ use crate::config::{
 use crate::fingerprint::{
     self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
     collect_tree, collect_tree_in, content_hash, kind, list, normalised, open_canonical_dir,
-    open_dir, open_source, sha256_hex, shown, template_file_mode, worktree_git_file,
+    open_dir, open_source, sha256_hex, shown, template_file_mode, template_link_into,
+    worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
@@ -462,6 +463,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     };
     let template = template_dir_in(env.templates_root, &cfg.name);
     let staged_path = state.home_next();
+    let points = mount_points(&cfg, &home);
 
     // The instruction files a session would see above the checkout with `template` as its home.
     // Found once, for the three checks below.
@@ -481,7 +483,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     // this descriptor.
     let staged_dir = staged_hash.as_ref().map(|_| open_staged(&staged_path));
     let staged = staged_dir.as_ref().map(|dir| match dir {
-        Ok(fd) => read_staged(fd, &staged_path, above_with(&staged_path)),
+        Ok(fd) => read_staged(fd, &staged_path, above_with(&staged_path), &points),
         Err(e) => Err(e.clone()),
     });
     // The first template, staged from nothing: until it is installed the template is absent,
@@ -508,6 +510,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                 } else {
                     fingerprint::collect(&sources)
                 }
+                .and_then(|fp| without_links_into_binds(fp, &points))
             }
             (w, r) => Err(w.err().into_iter().chain(r.err()).flatten().collect()),
         }
@@ -550,7 +553,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
             };
             let check_copy = |copy: &Path| {
                 let mut errors = Vec::new();
-                match collect_tree(copy) {
+                match collect_tree(copy).and_then(|fp| without_links_into_binds(fp, &points)) {
                     Ok(fp) if staged_hash.as_deref() == Some(&content_hash(&normalised(&fp))) => {}
                     Ok(_) => errors.push(format!(
                         "the staged copy changed after accept config: run factoryctl accept \
@@ -700,6 +703,48 @@ pub(crate) fn instruction_files_with(
     )
 }
 
+/// The persistent folders' mount points of `cfg` (`home.binds` and `home.read_only_binds`'
+/// targets), relative to the build user's `home`, for [`links_into_binds`].
+pub(crate) fn mount_points(cfg: &BuildConfig, home: &Path) -> Vec<PathBuf> {
+    cfg.home
+        .binds
+        .iter()
+        .chain(cfg.home.read_only_binds.iter().map(|(t, _)| t))
+        .filter_map(|p| p.strip_prefix(home).ok().map(Path::to_path_buf))
+        .collect()
+}
+
+/// The template's links in `fp` (its `template/…` keys) that lead into a persistent folder, one
+/// of `points` ([`mount_points`], [`template_link_into`]), each named with the folder.
+pub(crate) fn links_into_binds(fp: &Fingerprint, points: &[PathBuf]) -> Vec<String> {
+    fp.0.iter()
+        .filter_map(
+            |(key, entry)| match (key.strip_prefix("template/"), entry) {
+                (Some(rel), Entry::Link { target }) => {
+                    template_link_into(rel, target, points).map(|p| {
+                        format!(
+                            "{}: a link in the template into the persistent folder ~/{}, whose \
+                         files no check of the template sees",
+                            shown(key),
+                            p.display()
+                        )
+                    })
+                }
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// `fp`, or the links in it into a persistent folder ([`links_into_binds`]) as errors.
+pub(crate) fn without_links_into_binds(
+    fp: Fingerprint,
+    points: &[PathBuf],
+) -> Result<Fingerprint, Vec<String>> {
+    let found = links_into_binds(&fp, points);
+    if found.is_empty() { Ok(fp) } else { Err(found) }
+}
+
 /// The staged copy at `path`, opened from `/` one component at a time without following a link.
 pub(crate) fn open_staged(path: &Path) -> Result<std::os::fd::OwnedFd, Vec<String>> {
     open_canonical_dir(path).map_err(|e| {
@@ -711,17 +756,21 @@ pub(crate) fn open_staged(path: &Path) -> Result<std::os::fd::OwnedFd, Vec<Strin
 }
 
 /// The staged copy open as `dir` (at `path`, for messages), read as the template is
-/// ([`collect_tree`]: its secret and git config checks, its link rule), and passing the
-/// template's mount point and instruction file check (`above`, [`instruction_files_above`] run
+/// ([`collect_tree`]: its secret and git config checks, its link rule; no link into a
+/// persistent folder, [`links_into_binds`]), and passing the template's mount point and
+/// instruction file check (`above`, [`instruction_files_above`] run
 /// with it as the template). Every error names the staged copy and a path in it, never what a
 /// file holds. This read decides; the root-owned copy is checked again before it is installed.
 pub(crate) fn read_staged(
     dir: &std::os::fd::OwnedFd,
     path: &Path,
     above: Result<Vec<PathBuf>, Vec<String>>,
+    points: &[PathBuf],
 ) -> Result<Fingerprint, Vec<String>> {
     let err = |why: String| format!("the staged copy {}: {why}", path.display());
-    let fp = collect_tree_in(dir, path).map_err(|e| e.into_iter().map(err).collect::<Vec<_>>())?;
+    let fp = collect_tree_in(dir, path)
+        .and_then(|fp| without_links_into_binds(fp, points))
+        .map_err(|e| e.into_iter().map(err).collect::<Vec<_>>())?;
     match above {
         Ok(found) if found.is_empty() => Ok(fp),
         Ok(found) => {

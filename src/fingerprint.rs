@@ -1042,6 +1042,47 @@ pub(crate) fn template_link_within(dir: &OwnedFd, rel: &str, target: &str) -> bo
     lexically_within(dir, &format!("{TEMPLATE}/{rel}"), target, TEMPLATE)
 }
 
+/// The persistent folder (one of `points`: the mount points of `home.binds` and
+/// `home.read_only_binds`, relative to the home) that the template's link at `rel` (its
+/// `/`-separated path in the template, the session's home), whose text is `target`, leads into:
+/// the first its walk is ever at or below, `.` and `..` taken by the text on a stack of names
+/// from the link's folder ([`lexically_within`]'s walk). A session would read a bind's file
+/// through such a link, which no check of the template saw. `None` for a link that stays out of
+/// every point, and for one the link rule refuses anyway (absolute, or out of the home).
+pub fn template_link_into<'p>(
+    rel: &str,
+    target: &str,
+    points: &'p [PathBuf],
+) -> Option<&'p PathBuf> {
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    stack.pop(); // the link's own name: the stack is its folder
+    let into = |stack: &[&str]| {
+        let at: PathBuf = stack.iter().collect();
+        points
+            .iter()
+            .find(|p| !stack.is_empty() && at.starts_with(p))
+    };
+    if let Some(p) = into(&stack) {
+        return Some(p);
+    }
+    for part in target.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                stack.pop()?;
+            }
+            name => stack.push(name),
+        }
+        if let Some(p) = into(&stack) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Whether the link at `key` (in the folder `dir`) whose text is `target` stays strictly inside
 /// the item `item`, by its text alone: it must be relative, and its `.` and `..` are taken on a
 /// stack of the folders **below the item root** only, starting at the link's own folder; a `..`
