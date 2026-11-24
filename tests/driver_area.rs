@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use factoryctl::config::BuildConfig;
@@ -25,25 +25,38 @@ const MERGE: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/merge";
 const LABELS: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/labels";
 const COMMENT: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments";
 const COMMENTS_SINCE_START: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=2026-11-20T10%3A00%3A00Z&per_page=100&page=1";
+const MERGED_DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/22";
+const MERGE_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const COMMENTS_SINCE_EPOCH: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=1970-01-01T00%3A00%3A00Z&per_page=100&page=1";
 
-/// A clock whose `sleep` advances `now`.
-struct FakeClock(Cell<OffsetDateTime>);
+/// A clock whose `sleep` advances `now` and is logged.
+struct FakeClock {
+    now: Cell<OffsetDateTime>,
+    sleeps: RefCell<Vec<Duration>>,
+}
 
 impl FakeClock {
     fn new() -> FakeClock {
-        FakeClock(Cell::new(parse_time("2026-11-20T12:00:00Z").unwrap()))
+        FakeClock {
+            now: Cell::new(parse_time("2026-11-20T12:00:00Z").unwrap()),
+            sleeps: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.borrow().clone()
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> OffsetDateTime {
-        self.0.get()
+        self.now.get()
     }
 
     fn sleep(&self, d: Duration) {
-        self.0
-            .set(self.0.get() + time::Duration::try_from(d).unwrap());
+        self.sleeps.borrow_mut().push(d);
+        self.now
+            .set(self.now.get() + time::Duration::try_from(d).unwrap());
     }
 }
 
@@ -248,6 +261,7 @@ fn built_checked_before_needs_decision() {
     script.closed = Ok(json!([{"number": 22, "merged_at": "2026-11-20T10:00:00Z"}]));
     let gh = script.fake(&cfg);
     assert_eq!(pass(&gh, &cfg, &protected), Next::Built { pr: 22 });
+    assert!(writes(&gh).is_empty());
 }
 
 #[test]
@@ -425,4 +439,139 @@ fn github_error_needs_owner() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// No open PR, PR #22 from the area branch merged (its merge commit `MERGE_COMMIT`), the issue
+/// not labelled built; `edit` changes the script first.
+fn merged_pr(cfg: &BuildConfig, edit: impl FnOnce(&mut Script)) -> FakeGh {
+    let mut script = Script::good(cfg);
+    script.open = Ok(json!([]));
+    script.closed = Ok(json!([{"number": 22, "merged_at": "2026-11-20T10:00:00Z"}]));
+    edit(&mut script);
+    let mut gh = script.fake(cfg);
+    gh.on(
+        Method::Get,
+        MERGED_DETAIL,
+        Ok(json!({"number": 22, "merge_commit_sha": MERGE_COMMIT})),
+    );
+    gh
+}
+
+/// A run that merged but failed to label (or a merge call that timed out after merging): the
+/// label and the comment are written, and the area is built.
+#[test]
+fn merged_without_label_repaired() {
+    let (_t, cfg, protected) = m39();
+    let gh = merged_pr(&cfg, |_| {});
+    assert_eq!(pass(&gh, &cfg, &protected), Next::Built { pr: 22 });
+    let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+    assert_eq!(
+        writes(&gh),
+        [
+            (
+                Method::Post,
+                LABELS.to_string(),
+                kv("labels[]", &cfg.labels.built)
+            ),
+            (
+                Method::Post,
+                COMMENT.to_string(),
+                kv("body", &format!("Built: PR #22 merged at {MERGE_COMMIT}."))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn repair_label_failure_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let gh = merged_pr(&cfg, |s| s.label = http(502, "Bad Gateway"));
+    assert_eq!(
+        pass(&gh, &cfg, &protected),
+        Next::NeedsOwner(
+            OwnerReason::GithubError,
+            format!(
+                "PR #22 merged at {MERGE_COMMIT}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
+            )
+        )
+    );
+}
+
+#[test]
+fn merged_lookup_error_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.open = Ok(json!([]));
+    script.closed = http(502, "Bad Gateway");
+    let gh = script.fake(&cfg);
+    assert_eq!(
+        pass(&gh, &cfg, &protected),
+        Next::NeedsOwner(
+            OwnerReason::GithubError,
+            "looking for a merged PR of area 03: GitHub: Bad Gateway (HTTP 502)".to_string()
+        )
+    );
+    assert!(writes(&gh).is_empty());
+}
+
+/// The merge commit of the merged PR cannot be read: the owner is needed, nothing written.
+#[test]
+fn merge_commit_read_error_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.open = Ok(json!([]));
+    script.closed = Ok(json!([{"number": 22, "merged_at": "2026-11-20T10:00:00Z"}]));
+    let mut gh = script.fake(&cfg);
+    gh.on(Method::Get, MERGED_DETAIL, Ok(json!({"number": 22})));
+    let got = pass(&gh, &cfg, &protected);
+    match &got {
+        Next::NeedsOwner(OwnerReason::GithubError, s) if s.contains("reading PR #22") => {}
+        other => panic!("want NeedsOwner(GithubError) reading PR #22, got {other:?}"),
+    }
+    assert!(writes(&gh).is_empty());
+}
+
+/// One failed lookup is tried again after a minute.
+#[test]
+fn area_lookup_retried_then_ok() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.issues = http(502, "Bad Gateway");
+    let mut gh = script.fake(&cfg);
+    gh.on(Method::Get, &issues_path(&cfg), Ok(issue(&cfg, &[])));
+    let clock = FakeClock::new();
+    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, started());
+    assert_eq!(
+        got,
+        Next::Merged {
+            pr: 12,
+            sha: HEAD.to_string()
+        }
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+}
+
+/// Three failures in a row: the owner is needed, after exactly two waits.
+#[test]
+fn area_lookup_three_failures_needs_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.issues = http(502, "Bad Gateway");
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, started());
+    assert_eq!(
+        got,
+        Next::NeedsOwner(
+            OwnerReason::GithubError,
+            "finding the issue of area 03: GitHub: Bad Gateway (HTTP 502)".to_string()
+        )
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
+    let tries = gh
+        .calls()
+        .iter()
+        .filter(|(_, p, _)| *p == issues_path(&cfg))
+        .count();
+    assert_eq!(tries, 3);
 }

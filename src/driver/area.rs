@@ -1,19 +1,56 @@
 //! One pass over one area: from GitHub's facts to the driver's next step (docs/03, "One area,
 //! start to finish"; docs/06 layer 3).
 //!
-//! A GitHub error is never read as "built", "no PR" or "not yet": it needs the owner. Every
-//! "not yet" of the gate means another session.
+//! A GitHub error is never read as "built", "no PR" or "not yet": each lookup is tried
+//! [`TRIES`] times, a minute apart, and an error that lasts needs the owner. Every "not yet" of
+//! the gate means another session.
 
+use std::time::Duration;
+
+use serde_json::Value;
 use time::OffsetDateTime;
 
 use crate::config::BuildConfig;
 use crate::events::{OwnerReason, WaitReason};
 use crate::gate::built::{Built, is_built};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
-use crate::github::Gh;
-use crate::github::area::{area_branch, area_issue, area_pr};
+use crate::github::area::{area_branch, area_issue, area_pr, merged_area_pr, repo, str_of};
 use crate::github::writes::mark_built;
+use crate::github::{Gh, GhError, Method};
 use crate::protected::Protected;
+
+/// How many times each of `area_pass`'s own lookups is tried before the owner is needed.
+const TRIES: u32 = 3;
+
+/// The wait between two tries.
+const RETRY: Duration = Duration::from_secs(60);
+
+/// `read`, tried up to [`TRIES`] times with [`RETRY`] between; the last error if all fail.
+fn tried<T>(clock: &dyn Clock, mut read: impl FnMut() -> Result<T, GhError>) -> Result<T, GhError> {
+    let mut tries = 1;
+    loop {
+        match read() {
+            Ok(v) => return Ok(v),
+            Err(e) if tries >= TRIES => return Err(e),
+            Err(_) => {
+                clock.sleep(RETRY);
+                tries += 1;
+            }
+        }
+    }
+}
+
+/// The merge commit of merged PR `n`; an answer for another PR, or without one, is an error.
+fn merge_commit(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<String, GhError> {
+    let v: Value = gh.call(Method::Get, &format!("{}/pulls/{n}", repo(cfg)), &[])?;
+    if v.get("number").and_then(Value::as_u64) != Some(n) {
+        return Err(GhError {
+            status: None,
+            message: "GitHub answered another PR".to_string(),
+        });
+    }
+    Ok(str_of(&v, "merge_commit_sha", "the answer")?.to_string())
+}
 
 /// What the driver does next for an area.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +79,7 @@ pub fn area_pass(
     let github = |what: String| Next::NeedsOwner(OwnerReason::GithubError, what);
 
     // 1. no issue yet: the runbook's first session creates it, as in M39.
-    let issue = match area_issue(gh, cfg, area) {
+    let issue = match tried(clock, || area_issue(gh, cfg, area)) {
         Ok(Some(issue)) => issue,
         Ok(None) => return Next::Session(None),
         Err(e) => return github(format!("finding the issue of area {area}: {e}")),
@@ -50,7 +87,7 @@ pub fn area_pass(
     let n = issue.number;
 
     // 2. built is checked, not trusted.
-    match is_built(gh, cfg, area, &issue) {
+    match tried(clock, || is_built(gh, cfg, area, &issue)) {
         Ok(Built::Yes { pr }) => return Next::Built { pr },
         Ok(Built::LabelWithoutMerge) => {
             return Next::NeedsOwner(
@@ -75,10 +112,11 @@ pub fn area_pass(
         );
     }
 
-    // 4. no PR yet: another session.
-    match area_pr(gh, cfg, area) {
+    // 4. no open PR: merged without the label (a run that failed to mark it, or a merge call
+    // that timed out after merging) is repaired; otherwise another session.
+    match tried(clock, || area_pr(gh, cfg, area)) {
         Ok(Some(_)) => {}
-        Ok(None) => return Next::Session(Some((WaitReason::NoPr, "no open PR".to_string()))),
+        Ok(None) => return no_open_pr(gh, clock, cfg, area, n),
         Err(e) => return github(format!("finding the PR of area {area}: {e}")),
     }
 
@@ -94,5 +132,27 @@ pub fn area_pass(
         },
         GateOutcome::NotYet(r, text) => Next::Session(Some((r, text))),
         GateOutcome::NeedsOwner(r, text) => Next::NeedsOwner(r, text),
+    }
+}
+
+/// No open PR for `area`, whose issue `issue` is not labelled built. A merged PR from the area's
+/// branch means the area was built but not marked: it is marked now (the label, then the
+/// comment with the merge commit). Without one, another session.
+fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, issue: u64) -> Next {
+    let github = |what: String| Next::NeedsOwner(OwnerReason::GithubError, what);
+    let pr = match tried(clock, || merged_area_pr(gh, cfg, area)) {
+        Ok(Some(pr)) => pr,
+        Ok(None) => return Next::Session(Some((WaitReason::NoPr, "no open PR".to_string()))),
+        Err(e) => return github(format!("looking for a merged PR of area {area}: {e}")),
+    };
+    let sha = match tried(clock, || merge_commit(gh, cfg, pr)) {
+        Ok(sha) => sha,
+        Err(e) => return github(format!("reading PR #{pr}: {e}")),
+    };
+    match mark_built(gh, cfg, issue, pr, &sha) {
+        Ok(()) => Next::Built { pr },
+        Err(e) => github(format!(
+            "PR #{pr} merged at {sha}, but marking issue #{issue} built failed: {e}"
+        )),
     }
 }
