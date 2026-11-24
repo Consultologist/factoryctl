@@ -2287,3 +2287,37 @@ fn foreground_with_records_a_failure_after_the_lock() {
         "{events:?}"
     );
 }
+
+// ---- grant and accept when the event cannot be written ----
+
+/// The change was made, but the event could not be written: said as such, and an error.
+#[test]
+fn grant_made_but_event_not_written() {
+    let fx = Fx::new();
+    fx.paths.ensure().unwrap();
+    // A folder in the log's place: opening it to append fails.
+    std::fs::create_dir_all(fx.paths.driver_log()).unwrap();
+    let (r, _, _) = grant_out(&fx, "00", 2);
+    let e = r.unwrap_err();
+    assert!(
+        e.starts_with(
+            "granted 2 more sessions to area 00 (2 in all), but the event could not be written: "
+        ),
+        "{e}"
+    );
+    assert_eq!(Counts::load(&fx.paths).unwrap().granted("00"), 2);
+}
+
+#[test]
+fn accept_made_but_event_not_written() {
+    let fx = Fx::new();
+    fx.paths.ensure().unwrap();
+    std::fs::create_dir_all(fx.paths.driver_log()).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let e = accept::config(&fx.env(), &mut out, &mut err).unwrap_err();
+    assert!(
+        e.starts_with("the accept request for build m39 was written (it applies at the next session), but the event could not be written: "),
+        "{e}"
+    );
+    assert!(fx.paths.accept_config().exists());
+}

@@ -31,13 +31,20 @@ pub fn sessions(
         Ok::<_, StateError>(c.granted(area))
     })
     .map_err(|e| e.to_string())?;
+    // The grant is made: a failed event write must not read as a grant that did not happen.
     env.record(
         Event::SessionsGranted {
             area: area.to_string(),
             count,
         },
         err,
-    )?;
+    )
+    .map_err(|e| {
+        format!(
+            "granted {count} more sessions to area {area} ({granted} in all), but the event \
+             could not be written: {e}"
+        )
+    })?;
     writeln!(
         out,
         "Area {area} of build {build} has {count} more sessions ({granted} granted in all), \
