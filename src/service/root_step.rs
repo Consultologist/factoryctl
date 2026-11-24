@@ -11,7 +11,9 @@
 //! It never fails open: anything it cannot read, check or record is a refusal. It makes no
 //! network call and runs nothing it reads.
 
-use crate::config::{HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in};
+use crate::config::{
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in,
+};
 use crate::fingerprint::{
     self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
     collect_tree, collect_tree_in, content_hash, kind, list, normalised, open_canonical_dir,
@@ -461,45 +463,13 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let template = template_dir_in(env.templates_root, &cfg.name);
     let staged_path = state.home_next();
 
-    // A missing worktrees folder holds no worktrees, but the folders above it are still parents
-    // of any worktree made there: the nearest existing one stands in for it.
-    let mut above_worktrees = cfg.worktrees.as_path();
-    while matches!(fs::symlink_metadata(above_worktrees), Err(e) if e.kind() == ErrorKind::NotFound)
-    {
-        match above_worktrees.parent() {
-            Some(p) => above_worktrees = p,
-            None => break,
-        }
-    }
-    let read_only_targets: Vec<PathBuf> = cfg
-        .home
-        .read_only_binds
-        .iter()
-        .map(|(t, _)| t.clone())
-        .collect();
     // The instruction files a session would see above the checkout with `template` as its home.
-    let above_with = |template: &Path| {
-        instruction_files_above(
-            &cfg.checkout,
-            Some(above_worktrees),
-            &home,
-            template,
-            &cfg.home.binds,
-            &read_only_targets,
-            env.above_stop,
-        )
-    };
+    let above_with =
+        |template: &Path| instruction_files_with(&cfg, &home, template, env.above_stop);
     // The staged copy, opened once from `/` one component at a time without following a link
     // (the driver user owns the folders on its path): read for the decision, then copied, from
     // this descriptor.
-    let staged_dir = staged_hash.as_ref().map(|_| {
-        open_canonical_dir(&staged_path).map_err(|e| {
-            vec![format!(
-                "the staged copy {}: cannot open it without following a link: {e}",
-                staged_path.display()
-            )]
-        })
-    });
+    let staged_dir = staged_hash.as_ref().map(|_| open_staged(&staged_path));
     let staged = staged_dir.as_ref().map(|dir| match dir {
         Ok(fd) => read_staged(fd, &staged_path, above_with(&staged_path)),
         Err(e) => Err(e.clone()),
@@ -674,12 +644,59 @@ fn template_part(fp: &Fingerprint) -> Fingerprint {
     )
 }
 
+/// The instruction files a session of `cfg` would see above the checkout and the worktrees
+/// folder with `template` as its home (`home` the build user's), searched up to `stop`
+/// ([`instruction_files_above`]): for the template, and for a staged copy (by the root step and
+/// by `accept config` alike).
+pub(crate) fn instruction_files_with(
+    cfg: &BuildConfig,
+    home: &Path,
+    template: &Path,
+    stop: &Path,
+) -> Result<Vec<PathBuf>, Vec<String>> {
+    // A missing worktrees folder holds no worktrees, but the folders above it are still parents
+    // of any worktree made there: the nearest existing one stands in for it.
+    let mut above_worktrees = cfg.worktrees.as_path();
+    while matches!(fs::symlink_metadata(above_worktrees), Err(e) if e.kind() == ErrorKind::NotFound)
+    {
+        match above_worktrees.parent() {
+            Some(p) => above_worktrees = p,
+            None => break,
+        }
+    }
+    let read_only_targets: Vec<PathBuf> = cfg
+        .home
+        .read_only_binds
+        .iter()
+        .map(|(t, _)| t.clone())
+        .collect();
+    instruction_files_above(
+        &cfg.checkout,
+        Some(above_worktrees),
+        home,
+        template,
+        &cfg.home.binds,
+        &read_only_targets,
+        stop,
+    )
+}
+
+/// The staged copy at `path`, opened from `/` one component at a time without following a link.
+pub(crate) fn open_staged(path: &Path) -> Result<std::os::fd::OwnedFd, Vec<String>> {
+    open_canonical_dir(path).map_err(|e| {
+        vec![format!(
+            "the staged copy {}: cannot open it without following a link: {e}",
+            path.display()
+        )]
+    })
+}
+
 /// The staged copy open as `dir` (at `path`, for messages), read as the template is
 /// ([`collect_tree`]: its secret and git config checks, its link rule), and passing the
 /// template's mount point and instruction file check (`above`, [`instruction_files_above`] run
 /// with it as the template). Every error names the staged copy and a path in it, never what a
 /// file holds. This read decides; the root-owned copy is checked again before it is installed.
-fn read_staged(
+pub(crate) fn read_staged(
     dir: &std::os::fd::OwnedFd,
     path: &Path,
     above: Result<Vec<PathBuf>, Vec<String>>,
@@ -857,14 +874,14 @@ pub fn install_from(
     Ok(())
 }
 
-fn dir_mode() -> nix::sys::stat::Mode {
+pub(crate) fn dir_mode() -> nix::sys::stat::Mode {
     nix::sys::stat::Mode::from_bits_truncate(TEMPLATE_DIR_MODE)
 }
 
 /// Copies the folder `src` (at `at`, for errors) into the empty folder `dst`, as
 /// [`install_template`] says; `depth` is that of `src`'s entries (1 at the top), `count` the
 /// entries copied so far.
-fn copy_tree(
+pub(crate) fn copy_tree(
     src: &std::os::fd::OwnedFd,
     dst: &std::os::fd::OwnedFd,
     at: &Path,

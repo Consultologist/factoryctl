@@ -1668,6 +1668,82 @@ fn staged_install_accepted() {
     assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
 }
 
+/// `stage config` and `accept config` as the driver user gives them, then the root step: the
+/// hash `accept config` writes is the one the root step computes over the same staged copy, so
+/// the copy is installed and accepted.
+#[test]
+fn accept_config_hash_matches_the_root_step() {
+    use factoryctl::commands::accept::{self, Confirm, Staging};
+    use factoryctl::commands::{Env, stage};
+    struct Me;
+    impl factoryctl::driver::ConfigMeta for Me {
+        fn owner_and_mode(&self, _path: &std::path::Path) -> std::io::Result<(u32, u32)> {
+            Ok((0, 0o100644))
+        }
+        fn uid_of(&self, user: &str) -> Option<u32> {
+            (user == "driver").then(|| nix::unistd::geteuid().as_raw())
+        }
+        fn current_uid(&self) -> u32 {
+            nix::unistd::geteuid().as_raw()
+        }
+    }
+    let w = World::new().accepted();
+    let homes = TestHomes(w.tmp.path().to_path_buf());
+    let cfg = factoryctl::config::load_build(&w.tmp.path().join("etc"), "m39", &homes).unwrap();
+    let paths = factoryctl::state::StatePaths::for_build(&cfg);
+    assert_eq!(paths.home_next(), w.staged());
+    let lock_dir = w.tmp.path().join("run");
+    let env = Env {
+        cfg: &cfg,
+        paths: &paths,
+        meta: &Me,
+        lock_dir: &lock_dir,
+        notifier: &factoryctl::notify::NoNotify,
+        now: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    let template = w.template();
+    stage::config(&env, &template, &mut Vec::new()).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/rules/new.md"), "rule").unwrap();
+    // The driver user's umask left a group-writable file.
+    fs::set_permissions(
+        w.staged().join(".gitconfig"),
+        fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    let staging = Staging {
+        template: &template,
+        homes: &homes,
+        above_stop: w.tmp.path(),
+    };
+    accept::config(
+        &env,
+        &staging,
+        Confirm::Yes,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let request = read_accept_request(&w.state().join("accept-config"))
+        .unwrap()
+        .unwrap();
+    assert!(request.staged.is_some());
+    let (line, code) = w.run();
+    assert_eq!(
+        line,
+        format!(
+            "factoryctl: accepted {} ~/.claude/rules/new.md (added), \
+             ~/.claude/settings.json (changed)\n",
+            request.nonce
+        )
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/rules/new.md")).unwrap(),
+        "rule"
+    );
+}
+
 /// With no template yet (the first one, staged from nothing), the staged copy is installed as
 /// the first baseline.
 #[test]

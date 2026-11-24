@@ -573,6 +573,10 @@ fn spend_request(
     match accepted {
         Some(a) if matches!(&request, Ok(Some(r)) if r.nonce == a.nonce) => {
             emit(d, Event::ConfigAccepted { paths: a.paths })?;
+            // The root step installed the staged copy the request named: it is spent too.
+            if matches!(&request, Ok(Some(r)) if r.staged.is_some()) {
+                remove_staged_copy(d.paths, log);
+            }
             Ok(Ok(String::new()))
         }
         Some(a) => {
@@ -610,6 +614,25 @@ fn ended_as(reply: &SessionReply, log: &Path) -> (i32, SessionEndReason) {
         _ => NO_EXIT_CODE,
     };
     (code, end_reason(reply, log))
+}
+
+/// Removes the staged copy (`home-next`) after the root step installed it as the template.
+/// Already gone is fine; a removal that fails is noted in the session log, not a failure: the
+/// template is installed, and the copy left only blocks the next `stage config` until removed.
+fn remove_staged_copy(paths: &StatePaths, log: &Path) {
+    let dir = paths.home_next();
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => note(
+            log,
+            &format!(
+                "factoryctl-driver: the staged copy {} was installed as the template, but could \
+                 not be removed: {e}; remove it before the next `factoryctl stage config`",
+                dir.display()
+            ),
+        ),
+    }
 }
 
 /// Removes `accept config`'s request, if there is one: whether one was there. Already gone is

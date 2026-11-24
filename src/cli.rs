@@ -65,6 +65,12 @@ pub enum Command {
         #[command(subcommand)]
         mode: GrantMode,
     },
+    /// Copy a build's template, for the owner to edit and accept
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Stage {
+        #[command(subcommand)]
+        mode: StageMode,
+    },
     /// Accept a change the build stopped for
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Accept {
@@ -148,9 +154,25 @@ pub enum GrantMode {
 }
 
 #[derive(Subcommand)]
-pub enum AcceptMode {
-    /// Accept a change to the build user's Claude Code or git configuration, at the next session
+pub enum StageMode {
+    /// Copy the template of the build user's configuration into the state folder's home-next
     Config(BuildArg),
+}
+
+#[derive(Subcommand)]
+pub enum AcceptMode {
+    /// Accept a change to the build user's Claude Code or git configuration, at the next session:
+    /// the staged copy (home-next) if there is one, else the template as it is
+    Config(AcceptConfigArgs),
+}
+
+#[derive(clap::Args)]
+pub struct AcceptConfigArgs {
+    /// The build
+    pub build: String,
+    /// Accept the staged copy's differences without asking (they are still printed)
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(clap::Args)]

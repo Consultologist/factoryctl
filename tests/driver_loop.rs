@@ -1389,6 +1389,110 @@ fn nonce_matches_config_accepted() {
     );
 }
 
+/// The root step installed the staged copy and accepted (`accepted <nonce> <paths>` for a
+/// request with a `staged` line): the driver removes the staged copy with the request. A request
+/// without a `staged` line, or an `accepted` for another nonce, leaves it. A removal that fails
+/// is a note in the session log, not a failure.
+#[test]
+fn driver_removes_staged_copy_after_install() {
+    use std::os::unix::fs::PermissionsExt;
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    // (name, the request, the nonce the root step echoes, the copy cannot be removed, removed)
+    let rows = [
+        (
+            "installed",
+            format!("nonce {NONCE}\nstaged {HASH}\n"),
+            NONCE,
+            false,
+            true,
+        ),
+        (
+            "no staged line",
+            format!("nonce {NONCE}\n"),
+            NONCE,
+            false,
+            false,
+        ),
+        (
+            "another nonce",
+            format!("nonce {NONCE}\nstaged {HASH}\n"),
+            "ffffffffffffffffffffffffffffffff",
+            false,
+            false,
+        ),
+        (
+            "cannot be removed",
+            format!("nonce {NONCE}\nstaged {HASH}\n"),
+            NONCE,
+            true,
+            false,
+        ),
+    ];
+    for (name, request, echoed, stuck, removed) in rows {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        std::fs::write(w.paths.accept_config(), request).unwrap();
+        let staged = w.paths.home_next();
+        std::fs::create_dir_all(staged.join(".claude")).unwrap();
+        std::fs::write(staged.join(".claude/settings.json"), "{}").unwrap();
+        if stuck {
+            std::fs::set_permissions(
+                staged.join(".claude"),
+                std::fs::Permissions::from_mode(0o500),
+            )
+            .unwrap();
+        }
+        let starter = FakeStarter::new();
+        starter.push_session(
+            SessionRun {
+                reply: SessionReply::Exited(0),
+                accepted: accepted(echoed, ".claude/settings.json"),
+            },
+            &[],
+        );
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        if stuck {
+            std::fs::set_permissions(
+                staged.join(".claude"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        assert!(
+            !w.paths.accept_config().exists(),
+            "row {name}: request removed"
+        );
+        assert_eq!(staged.exists(), !removed, "row {name}");
+        if echoed == NONCE {
+            // Accepted: the run carries on to its end, a failed removal included.
+            assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "row {name}");
+            assert!(
+                events(&w).iter().any(|e| e.event
+                    == Event::ConfigAccepted {
+                        paths: ".claude/settings.json".into()
+                    }),
+                "row {name}"
+            );
+        }
+        let log = w
+            .paths
+            .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        assert_eq!(
+            text.contains("factoryctl-driver: the staged copy"),
+            stuck,
+            "row {name}: {text}"
+        );
+        if stuck {
+            assert!(text.contains("could not be removed"), "row {name}: {text}");
+            assert!(text.contains("home-next"), "row {name}: {text}");
+        }
+    }
+}
+
 /// The root step echoed a nonce the request removed does not hold (a leftover request, a
 /// race, a request that cannot be read): stop for the owner (`config`), the request still
 /// removed, nothing accepted.

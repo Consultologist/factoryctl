@@ -250,7 +250,7 @@ fn state_commands_need_the_driver_user() {
     );
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let e = accept::config(&fx.env(), &mut out, &mut err).unwrap_err();
+    let e = accept_config(&fx, &mut out, &mut err).unwrap_err();
     assert!(
         e.contains("sudo -u driver factoryctl accept config m39"),
         "{e}"
@@ -348,7 +348,7 @@ fn failed_notification_is_a_warning_not_a_failure() {
 fn accept_writes_request() {
     let fx = Fx::new();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    accept::config(&fx.env(), &mut out, &mut err).unwrap();
+    accept_config(&fx, &mut out, &mut err).unwrap();
     assert!(fx.paths.accept_config().exists());
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("at the next session"), "{out}");
@@ -362,7 +362,7 @@ fn accept_writes_a_nonce() {
     let mut nonces = Vec::new();
     for _ in 0..2 {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        accept::config(&fx.env(), &mut out, &mut err).unwrap();
+        accept_config(&fx, &mut out, &mut err).unwrap();
         let text = std::fs::read_to_string(fx.paths.accept_config()).unwrap();
         let hex = text
             .strip_prefix("nonce ")
@@ -390,7 +390,7 @@ fn accept_writes_a_nonce() {
 fn accept_logs_event() {
     let fx = Fx::new();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    accept::config(&fx.env(), &mut out, &mut err).unwrap();
+    accept_config(&fx, &mut out, &mut err).unwrap();
     let events = fx.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event, Event::ConfigAcceptRequested {});
@@ -429,7 +429,7 @@ fn accept_refused_while_a_session_runs() {
         status_with_session(&fx, session);
         let _lock = held.then(|| RunLock::acquire_in(&fx.lock_dir, "m39").unwrap());
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let got = accept::config(&fx.env(), &mut out, &mut err);
+        let got = accept_config(&fx, &mut out, &mut err);
         if refused {
             let e = got.unwrap_err();
             assert_eq!(
@@ -459,10 +459,22 @@ fn accept_refused_when_driver_json_cannot_be_read_under_the_lock() {
     std::fs::write(fx.paths.status(), "not json").unwrap();
     let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let e = accept::config(&fx.env(), &mut out, &mut err).unwrap_err();
+    let e = accept_config(&fx, &mut out, &mut err).unwrap_err();
     assert!(e.contains("driver.json"), "{e}");
     assert!(!fx.paths.accept_config().exists());
     assert!(fx.events().is_empty());
+}
+
+/// `accept config` with no staged copy (none is made here), with neither a terminal nor `--yes`.
+fn accept_config(fx: &Fx, out: &mut Vec<u8>, err: &mut Vec<u8>) -> Result<(), String> {
+    let template = fx._tmp.path().join("etc/templates/m39");
+    let homes = common::TestHomes(fx._tmp.path().to_path_buf());
+    let staging = accept::Staging {
+        template: &template,
+        homes: &homes,
+        above_stop: fx._tmp.path(),
+    };
+    accept::config(&fx.env(), &staging, accept::Confirm::NoTerminal, out, err)
 }
 
 // ---- the commands that read ----
@@ -2492,7 +2504,7 @@ fn accept_made_but_event_not_written() {
     fx.paths.ensure().unwrap();
     std::fs::create_dir_all(fx.paths.driver_log()).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let e = accept::config(&fx.env(), &mut out, &mut err).unwrap_err();
+    let e = accept_config(&fx, &mut out, &mut err).unwrap_err();
     assert!(
         e.starts_with("the accept request for build m39 was written (it applies at the next session), but the event could not be written: "),
         "{e}"

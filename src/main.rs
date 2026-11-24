@@ -1,9 +1,10 @@
 mod cli;
 
 use clap::{CommandFactory, Parser};
-use cli::{AcceptMode, Cli, Command, GrantMode, LogMode, RunMode, StopMode, WatchMode};
+use cli::{AcceptMode, Cli, Command, GrantMode, LogMode, RunMode, StageMode, StopMode, WatchMode};
 use factoryctl::commands::{
-    self, Env, Style, accept, grant, list, log, rulings, run, status, stop, stop::StopCmd, watch,
+    self, Env, Style, accept, grant, list, log, rulings, run, stage, status, stop, stop::StopCmd,
+    watch,
 };
 use factoryctl::driver::SystemMeta;
 use factoryctl::gate::run::SystemClock;
@@ -73,10 +74,36 @@ fn main() -> ExitCode {
                 &mut std::io::stderr(),
             )
         }),
-        Some(Command::Accept {
-            mode: AcceptMode::Config(b),
+        Some(Command::Stage {
+            mode: StageMode::Config(b),
         }) => with_env(&b.build, |env| {
-            accept::config(env, &mut std::io::stdout(), &mut std::io::stderr())
+            stage::config(env, &env.cfg.template_dir(), &mut std::io::stdout())
+        }),
+        Some(Command::Accept {
+            mode: AcceptMode::Config(a),
+        }) => with_env(&a.build, |env| {
+            let template = env.cfg.template_dir();
+            let staging = accept::Staging {
+                template: &template,
+                homes: &factoryctl::config::SystemHomes,
+                above_stop: std::path::Path::new("/"),
+            };
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            let confirm = if a.yes {
+                accept::Confirm::Yes
+            } else if stdin.is_terminal() {
+                accept::Confirm::Ask(&mut input)
+            } else {
+                accept::Confirm::NoTerminal
+            };
+            accept::config(
+                env,
+                &staging,
+                confirm,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
         }),
         Some(Command::Log { mode }) => {
             let (follow, args) = match mode {
