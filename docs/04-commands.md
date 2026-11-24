@@ -383,8 +383,12 @@ user's Claude Code or git configuration (a plugin update, a new skill), which ot
 build before the next session ([06](06-safety.md#6-the-tamper-check-before-every-session)). It
 leaves a request in the driver's state, which a session cannot write; at the next session the root
 step prints the changed paths, records them as the new baseline, and starts the session. The log
-and a notification record it. The root step (3b) only reads the request; when its first line says
-`accepted <paths>`, the driver removes the request and writes `config_accepted`, notified. After
+and a notification record it. The request holds one line `nonce <32 lowercase hex>`, fresh from
+`/dev/urandom` each time. The root step (3b) only reads the request, and echoes its nonce: when its
+first line says `accepted <nonce> <paths>`, the driver reads the nonce of the request it removes;
+the same nonce writes `config_accepted`, notified; another nonce, a request that cannot be read or
+none at all (a leftover request, a race) stops the build for the owner (`config`), and nothing is
+accepted. After
 every session the driver removes any request: used ones are logged as `config_accepted`, unused ones
 are withdrawn (`config_accept_withdrawn`, notified) and must be given again. So one request accepts
 at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows
@@ -483,9 +487,11 @@ Only the first line comes from a step the session cannot reach; the final line i
   driver's memory stays bounded whatever the session prints.
 - **The first line is mandatory**, and is the root step's: it runs before the session starts, so
   the session cannot write it. It is one of `factoryctl: ready` (the session starts);
-  `factoryctl: accepted <paths>` (the root step recorded a new baseline after `accept config`, and
-  the session starts); `factoryctl: refused <reason>` (the root step refused, for example a changed
-  configuration: the session did not start, and the connection closes). A reply whose first line
+  `factoryctl: accepted <nonce> <paths>` (the root step recorded a new baseline after `accept
+  config`, and the session starts; `<nonce>` is the accept request's, 32 lowercase hex characters,
+  and `<paths>` is never empty: it may be `no change`; a line without both is none of these);
+  `factoryctl: refused <reason>` (the root step refused, for example a changed configuration: the
+  session did not start, and the connection closes). A reply whose first line
   is none of these is a failed session, logged as it is; a refusal as the first line stands
   whatever follows.
 - **The last line before the connection closes** may be `factoryctl: exit <n>` (the session's or
