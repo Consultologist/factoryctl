@@ -441,14 +441,19 @@ fn regex_free_strip(s: &str) -> String {
     out
 }
 
-/// C1 controls and the bidi overrides and isolates, which reach the owner's terminal and
-/// notifications, are escaped as `\u{XXXX}`; other characters are not.
+/// Every Unicode control, format, line and paragraph separator character (general categories
+/// Cc, Cf, Zl, Zp), which reach the owner's terminal and notifications, is escaped as
+/// `\u{XXXX}`; other characters, spaces included, are not.
 #[test]
 fn unicode_controls_escaped() {
-    let body = "a\u{80}b\u{9f}c\u{202a}d\u{202e}e\u{2066}f\u{2069}g\u{a0}h\u{2029}i\u{202f}";
+    let body = "a\u{80}b\u{9f}c\u{202a}d\u{202e}e\u{2066}f\u{2069}g\u{a0}h\u{2029}i\u{202f}\
+                j\u{2028}k\u{ad}l\u{200b}m\u{200e}n\u{61c}o\u{feff}p\u{e0041}q\u{1d173}r\u{600}s\
+                \u{fff9}t\u{13430}u\u{2060}v\u{206f}w\u{3000}x\u{e9}";
     assert_eq!(
         control_line("refused ", body.as_bytes()),
-        "factoryctl: refused a\\u{0080}b\\u{009f}c\\u{202a}d\\u{202e}e\\u{2066}f\\u{2069}g\u{a0}h\u{2029}i\u{202f}\n"
+        "factoryctl: refused a\\u{0080}b\\u{009f}c\\u{202a}d\\u{202e}e\\u{2066}f\\u{2069}g\u{a0}h\\u{2029}i\u{202f}\
+         j\\u{2028}k\\u{00ad}l\\u{200b}m\\u{200e}n\\u{061c}o\\u{feff}p\\u{e0041}q\\u{1d173}r\\u{0600}s\
+         \\u{fff9}t\\u{13430}u\\u{2060}v\\u{206f}w\u{3000}x\u{e9}\n"
     );
     // Never cut inside one.
     for len in 4080..4100 {

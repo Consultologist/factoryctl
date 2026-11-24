@@ -607,9 +607,9 @@ decides, in this order, the first that applies:
   `~/CLAUDE.local.md` count. A link in any component of the checkout's or the worktrees folder's
   path is refused: Claude Code would see other parent folders than the path says.
 - **The line.** The reason or the paths are escaped before they reach the owner's terminal: a byte
-  below `0x20`, `0x7f`, `\` and a byte that is not UTF-8 as `\xNN`; the C1 controls (U+0080 to
-  U+009F) and the bidi overrides and isolates (U+202A to U+202E, U+2066 to U+2069) as
-  `\u{XXXX}`. The line is at most 4096 bytes with its `\n`, cut between two characters or escapes
+  below `0x20`, `0x7f`, `\` and a byte that is not UTF-8 as `\xNN`; every other character of
+  Unicode general category Cc, Cf, Zl or Zp (the C1 controls, bidi marks, overrides and
+  isolates, zero-width and tag characters, U+2028, U+2029; as of Unicode 15.1) as `\u{XXXX}`. The line is at most 4096 bytes with its `\n`, cut between two characters or escapes
   and ended with `…`. At most 20 paths or problems are named, then `and N more`. Paths in the
   home are shown as `~/…`.
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
