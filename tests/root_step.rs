@@ -1668,7 +1668,7 @@ fn staged_install_accepted() {
     assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
 }
 
-/// `stage config` and `accept config` as the driver user gives them, then the root step: the
+/// `stage config` and `accept config` (answered `y`) as the driver user gives them, then the root step: the
 /// hash `accept config` writes is the one the root step computes over the same staged copy, so
 /// the copy is installed and accepted.
 #[test]
@@ -1719,7 +1719,7 @@ fn accept_config_hash_matches_the_root_step() {
     accept::config(
         &env,
         &staging,
-        Confirm::Yes,
+        Confirm::Ask(&mut std::io::Cursor::new(b"y\n")),
         &mut Vec::new(),
         &mut Vec::new(),
     )

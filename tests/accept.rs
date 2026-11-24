@@ -226,7 +226,7 @@ fn accept_shows_differences() {
         fs::Permissions::from_mode(0o775),
     )
     .unwrap();
-    let (r, out, err) = fx.accept(Confirm::Yes);
+    let (r, out, err) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     r.unwrap();
     assert_eq!(err, "");
     for want in [
@@ -265,7 +265,7 @@ fn accept_with_no_difference_says_so() {
         fs::Permissions::from_mode(0o664),
     )
     .unwrap();
-    let (r, out, _) = fx.accept(Confirm::Yes);
+    let (r, out, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     r.unwrap();
     assert!(out.contains("no differences"), "{out}");
 }
@@ -276,7 +276,7 @@ fn accept_with_no_template_shows_everything_added() {
     fs::remove_dir_all(fx.template()).unwrap();
     fx.stage().unwrap();
     fs::write(fx.staged().join(".claude.json"), "{}\n").unwrap();
-    let (r, out, _) = fx.accept(Confirm::Yes);
+    let (r, out, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     r.unwrap();
     assert!(out.contains("no template yet"), "{out}");
     assert!(out.contains("added    ~/.claude.json"), "{out}");
@@ -297,7 +297,7 @@ fn accept_refuses_secret() {
         ),
     )
     .unwrap();
-    let (r, out, err) = fx.accept(Confirm::Yes);
+    let (r, out, err) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(e.contains("~/.ssh/id_ed25519"), "{e}");
     assert!(e.contains("looks like a secret"), "{e}");
@@ -330,7 +330,7 @@ fn accept_refuses_disallowed_git_key() {
         "[user]\n\tname = builder\n[core]\n\thooksPath = /tmp/hooks\n",
     )
     .unwrap();
-    let (r, out, _) = fx.accept(Confirm::Yes);
+    let (r, out, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(e.contains("the staged copy"), "{e}");
     assert!(
@@ -338,6 +338,7 @@ fn accept_refuses_disallowed_git_key() {
         "{e}"
     );
     assert!(!out.contains("hooksPath = /tmp/hooks"), "{out}");
+    assert!(!e.contains("/tmp/hooks"), "the value printed: {e}");
     assert_eq!(fx.request(), None);
     assert!(fx.events().is_empty());
 }
@@ -349,7 +350,7 @@ fn accept_refuses_content_at_a_mount_point() {
     let fx = Fx::new();
     fx.stage().unwrap();
     fs::create_dir_all(fx.staged().join("Projects")).unwrap();
-    let (r, _, _) = fx.accept(Confirm::Yes);
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(
         e.contains("the template holds something at the mount point of the bind"),
@@ -364,7 +365,7 @@ fn accept_refuses_instruction_file_above_the_checkout() {
     let fx = Fx::new();
     fx.stage().unwrap();
     fs::write(fx.staged().join("CLAUDE.md"), "rules").unwrap();
-    let (r, _, _) = fx.accept(Confirm::Yes);
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(
         e.contains("Claude Code instruction files a session would see above the checkout"),
@@ -373,13 +374,13 @@ fn accept_refuses_instruction_file_above_the_checkout() {
     assert_eq!(fx.request(), None);
 }
 
-/// With a staged copy: on a terminal it asks, and writes only on `y`; with `--yes` it does not
-/// ask; with neither it refuses. Nothing is written unless accepted.
+/// With a staged copy: on a terminal it asks, and writes only on `y`; with no terminal it
+/// refuses (there is no `--yes`: every acceptance is confirmed at a terminal). Nothing is written unless accepted.
 #[test]
 fn accept_needs_confirmation() {
     // (name, the answer typed, or None for no terminal, accepted)
     let rows: [(&str, Option<&str>, bool); 6] = [
-        ("no terminal, no --yes", None, false),
+        ("no terminal", None, false),
         ("y", Some("y\n"), true),
         ("yes", Some("Yes\n"), true),
         ("n", Some("n\n"), false),
@@ -410,7 +411,8 @@ fn accept_needs_confirmation() {
             let e = r.unwrap_err();
             assert!(e.contains("nothing was written"), "row {name}: {e}");
             if answer.is_none() {
-                assert!(e.contains("--yes"), "row {name}: {e}");
+                assert!(e.contains("on a terminal"), "row {name}: {e}");
+                assert!(!e.contains("--yes"), "row {name}: {e}");
             }
             assert_eq!(fx.request(), None, "row {name}");
             assert!(fx.events().is_empty(), "row {name}");
@@ -429,7 +431,7 @@ fn accept_writes_staged_hash() {
         fs::Permissions::from_mode(0o664),
     )
     .unwrap();
-    let (r, out, _) = fx.accept(Confirm::Yes);
+    let (r, out, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     r.unwrap();
     let text = fs::read_to_string(fx.paths.accept_config()).unwrap();
     let want = content_hash(&normalised(&collect_tree(&fx.staged()).unwrap()));
@@ -453,7 +455,7 @@ fn accept_writes_staged_hash() {
 #[test]
 fn accept_without_staged_copy_nonce_only() {
     let fx = Fx::new();
-    // No terminal and no --yes: without a staged copy nothing is asked, as in 3b.
+    // No terminal: without a staged copy nothing is asked, as in 3b.
     let (r, out, _) = fx.accept(Confirm::NoTerminal);
     r.unwrap();
     let req = fx.request().unwrap();
@@ -472,7 +474,7 @@ fn accept_refuses_staged_copy_not_a_folder() {
     let fx = Fx::new();
     fx.paths.ensure().unwrap();
     symlink(fx.template(), fx.staged()).unwrap();
-    let (r, _, _) = fx.accept(Confirm::Yes);
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(e.contains("the staged copy"), "{e}");
     assert_eq!(fx.request(), None);
@@ -489,7 +491,7 @@ fn stage_and_accept_require_driver_user() {
     );
     assert!(!fx.staged().exists());
     fs::create_dir_all(fx.staged()).unwrap();
-    let (r, _, _) = fx.accept(Confirm::Yes);
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(
         e.contains("sudo -u driver factoryctl accept config m39"),

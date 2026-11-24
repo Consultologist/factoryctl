@@ -163,16 +163,7 @@ pub enum StageMode {
 pub enum AcceptMode {
     /// Accept a change to the build user's Claude Code or git configuration, at the next session:
     /// the staged copy (home-next) if there is one, else the template as it is
-    Config(AcceptConfigArgs),
-}
-
-#[derive(clap::Args)]
-pub struct AcceptConfigArgs {
-    /// The build
-    pub build: String,
-    /// Accept the staged copy's differences without asking (they are still printed)
-    #[arg(long)]
-    pub yes: bool,
+    Config(BuildArg),
 }
 
 #[derive(clap::Args)]

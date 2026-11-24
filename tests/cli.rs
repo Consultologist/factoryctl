@@ -145,6 +145,16 @@ fn stop_without_mode_exits_2() {
     }
 }
 
+/// There is no `--yes`: every acceptance of a staged copy is confirmed at a terminal.
+#[test]
+fn accept_config_yes_is_a_usage_error() {
+    let out = bin()
+        .args(["accept", "config", "m39", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
 #[test]
 fn grant_without_count_exits_2() {
     let out = bin()

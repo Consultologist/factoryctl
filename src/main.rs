@@ -80,8 +80,8 @@ fn main() -> ExitCode {
             stage::config(env, &env.cfg.template_dir(), &mut std::io::stdout())
         }),
         Some(Command::Accept {
-            mode: AcceptMode::Config(a),
-        }) => with_env(&a.build, |env| {
+            mode: AcceptMode::Config(b),
+        }) => with_env(&b.build, |env| {
             let template = env.cfg.template_dir();
             let staging = accept::Staging {
                 template: &template,
@@ -90,9 +90,7 @@ fn main() -> ExitCode {
             };
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
-            let confirm = if a.yes {
-                accept::Confirm::Yes
-            } else if stdin.is_terminal() {
+            let confirm = if stdin.is_terminal() {
                 accept::Confirm::Ask(&mut input)
             } else {
                 accept::Confirm::NoTerminal

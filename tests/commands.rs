@@ -465,7 +465,7 @@ fn accept_refused_when_driver_json_cannot_be_read_under_the_lock() {
     assert!(fx.events().is_empty());
 }
 
-/// `accept config` with no staged copy (none is made here), with neither a terminal nor `--yes`.
+/// `accept config` with no staged copy (none is made here), with no terminal.
 fn accept_config(fx: &Fx, out: &mut Vec<u8>, err: &mut Vec<u8>) -> Result<(), String> {
     let template = fx._tmp.path().join("etc/templates/m39");
     let homes = common::TestHomes(fx._tmp.path().to_path_buf());

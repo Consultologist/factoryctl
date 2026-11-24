@@ -464,8 +464,11 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let staged_path = state.home_next();
 
     // The instruction files a session would see above the checkout with `template` as its home.
-    let above_with =
-        |template: &Path| instruction_files_with(&cfg, &home, template, env.above_stop);
+    // Found once, for the three checks below.
+    let above_worktrees = nearest_existing(&cfg.worktrees);
+    let above_with = |template: &Path| {
+        instruction_files_with(&cfg, &home, &above_worktrees, template, env.above_stop)
+    };
     // The staged copy, opened once from `/` one component at a time without following a link
     // (the driver user owns the folders on its path): read for the decision, then copied, from
     // this descriptor.
@@ -644,26 +647,31 @@ fn template_part(fp: &Fingerprint) -> Fingerprint {
     )
 }
 
-/// The instruction files a session of `cfg` would see above the checkout and the worktrees
-/// folder with `template` as its home (`home` the build user's), searched up to `stop`
-/// ([`instruction_files_above`]): for the template, and for a staged copy (by the root step and
-/// by `accept config` alike).
-pub(crate) fn instruction_files_with(
-    cfg: &BuildConfig,
-    home: &Path,
-    template: &Path,
-    stop: &Path,
-) -> Result<Vec<PathBuf>, Vec<String>> {
-    // A missing worktrees folder holds no worktrees, but the folders above it are still parents
-    // of any worktree made there: the nearest existing one stands in for it.
-    let mut above_worktrees = cfg.worktrees.as_path();
-    while matches!(fs::symlink_metadata(above_worktrees), Err(e) if e.kind() == ErrorKind::NotFound)
-    {
-        match above_worktrees.parent() {
-            Some(p) => above_worktrees = p,
+/// The worktrees folder `worktrees`, or, when it is missing, the nearest folder above it that
+/// exists: a missing worktrees folder holds no worktrees, but the folders above it are still
+/// parents of any worktree made there.
+pub(crate) fn nearest_existing(worktrees: &Path) -> PathBuf {
+    let mut at = worktrees;
+    while matches!(fs::symlink_metadata(at), Err(e) if e.kind() == ErrorKind::NotFound) {
+        match at.parent() {
+            Some(p) => at = p,
             None => break,
         }
     }
+    at.to_path_buf()
+}
+
+/// The instruction files a session of `cfg` would see above the checkout and the worktrees
+/// folder (`above_worktrees`, from [`nearest_existing`]) with `template` as its home (`home` the
+/// build user's), searched up to `stop` ([`instruction_files_above`]): for the template, and for
+/// a staged copy (by the root step and by `accept config` alike).
+pub(crate) fn instruction_files_with(
+    cfg: &BuildConfig,
+    home: &Path,
+    above_worktrees: &Path,
+    template: &Path,
+    stop: &Path,
+) -> Result<Vec<PathBuf>, Vec<String>> {
     let read_only_targets: Vec<PathBuf> = cfg
         .home
         .read_only_binds

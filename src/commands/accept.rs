@@ -4,18 +4,18 @@ use super::{Env, plain};
 use crate::config::HomeLookup;
 use crate::events::Event;
 use crate::fingerprint::{Entry, Fingerprint, collect_tree, content_hash, normalised, shown};
-use crate::service::root_step::{instruction_files_with, open_staged, read_staged};
+use crate::service::root_step::{
+    instruction_files_with, nearest_existing, open_staged, read_staged,
+};
 use crate::state::{DriverStatus, write_atomic};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
 /// How `accept config` gets the owner's confirmation of a staged copy's differences.
 pub enum Confirm<'a> {
-    /// `--yes`: the differences are printed and accepted without asking.
-    Yes,
     /// On a terminal: `Accept these changes? [y/N]` is asked, and the answer read from here.
     Ask(&'a mut dyn BufRead),
-    /// Neither a terminal nor `--yes`: a staged copy is refused.
+    /// No terminal: a staged copy is refused, since every acceptance is confirmed at one.
     NoTerminal,
 }
 
@@ -144,7 +144,8 @@ fn review_staged(
         .ok_or_else(|| format!("the build user {} has no home folder", cfg.build_user))?;
     // Opened and read exactly as the root step reads it, so the hash is the one it checks.
     let dir = open_staged(&path).map_err(refused)?;
-    let above = instruction_files_with(cfg, &home, &path, staging.above_stop);
+    let above_worktrees = nearest_existing(&cfg.worktrees);
+    let above = instruction_files_with(cfg, &home, &above_worktrees, &path, staging.above_stop);
     let fp = read_staged(&dir, &path, above).map_err(refused)?;
     let hash = content_hash(&normalised(&fp));
     let template = staging.template;
@@ -195,7 +196,6 @@ fn review_staged(
         .map_err(w)?;
     }
     match confirm {
-        Confirm::Yes => Ok(hash),
         Confirm::Ask(input) => {
             write!(out, "Accept these changes? [y/N] ").map_err(w)?;
             out.flush().map_err(w)?;
@@ -209,9 +209,8 @@ fn review_staged(
             }
         }
         Confirm::NoTerminal => Err(format!(
-            "a staged copy is accepted only on confirmation: run `factoryctl accept config \
-             {build}` on a terminal, or with --yes once the differences above are read; nothing \
-             was written"
+            "a staged copy is accepted only on confirmation at a terminal: run `factoryctl \
+             accept config {build}` on a terminal; nothing was written"
         )),
     }
 }
@@ -237,6 +236,9 @@ fn differences(
             // The top folder itself: its mode is the install's, whatever the copy's.
             continue;
         };
+        // Lines of both sides may be shown: the staged copy passed the secret check above, and
+        // the template's only through `collect_tree`'s own (an installed template passed it at
+        // install, and is read through it again here), so neither holds a secret-looking file.
         let (word, detail, lines) = match (old.0.get(key), new.0.get(key)) {
             (None, Some(n)) => {
                 let (detail, lines) = added(n, &staged.join(rel))?;
