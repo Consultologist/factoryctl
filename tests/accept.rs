@@ -107,12 +107,17 @@ impl Fx {
     }
     /// `accept config` answering `confirm`: the result, stdout and stderr.
     fn accept(&self, confirm: Confirm) -> (Result<(), String>, String, String) {
+        self.accept_owned(confirm, nix::unistd::geteuid().as_raw())
+    }
+    /// `accept config` with the staged copy's entries expected to be `owner`'s.
+    fn accept_owned(&self, confirm: Confirm, owner: u32) -> (Result<(), String>, String, String) {
         let homes = TestHomes(self.tmp.path().to_path_buf());
         let template = self.template();
         let staging = Staging {
             template: &template,
             homes: &homes,
             above_stop: self.tmp.path(),
+            staged_owner: owner,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let r = accept::config(&self.env(), &staging, confirm, &mut out, &mut err);
@@ -304,6 +309,35 @@ fn accept_refuses_secret() {
     secret_never_printed(&fx, &[&e, &out, &err]);
     assert_eq!(fx.request(), None);
     assert!(fx.events().is_empty());
+}
+
+/// A staged entry not the driver user's, or a file with another hard link (which someone else
+/// could change through it), is refused, naming the path only; nothing is written.
+#[test]
+fn accept_refuses_foreign_or_hard_linked_entries() {
+    let fx = Fx::new();
+    fx.stage().unwrap();
+    let me = nix::unistd::geteuid().as_raw();
+    let (r, _, _) = fx.accept_owned(Confirm::Ask(&mut io::Cursor::new(b"y\n")), me + 1);
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("~/.gitconfig: owned by user id") && e.contains("not the driver user's"),
+        "{e}"
+    );
+    assert_eq!(fx.request(), None);
+
+    let fx = Fx::new();
+    fx.stage().unwrap();
+    fs::hard_link(
+        fx.staged().join(".gitconfig"),
+        fx.tmp.path().join("elsewhere"),
+    )
+    .unwrap();
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    let e = r.unwrap_err();
+    assert!(e.contains("~/.gitconfig: a file with 2 hard links"), "{e}");
+    assert!(!e.contains("[user]"), "{e}");
+    assert_eq!(fx.request(), None);
 }
 
 /// A staged link whose text leads into a persistent folder (`~/Projects`) is refused, naming

@@ -473,6 +473,7 @@ fn accept_config(fx: &Fx, out: &mut Vec<u8>, err: &mut Vec<u8>) -> Result<(), St
         template: &template,
         homes: &homes,
         above_stop: fx._tmp.path(),
+        staged_owner: nix::unistd::geteuid().as_raw(),
     };
     accept::config(&fx.env(), &staging, accept::Confirm::NoTerminal, out, err)
 }

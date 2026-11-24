@@ -531,7 +531,16 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     // this descriptor.
     let staged_dir = staged_hash.as_ref().map(|_| open_staged(&staged_path));
     let staged = staged_dir.as_ref().map(|dir| match dir {
-        Ok(fd) => read_staged(fd, &staged_path, above_with(&staged_path), &points),
+        Ok(fd) => match (env.uid_of)(&cfg.driver_user) {
+            Some(driver) => {
+                read_staged(fd, &staged_path, above_with(&staged_path), &points, driver)
+            }
+            None => Err(vec![format!(
+                "the staged copy {}: the driver user {} is not a user on this system",
+                staged_path.display(),
+                cfg.driver_user
+            )]),
+        },
         Err(e) => Err(e.clone()),
     });
     // The first template, staged from nothing: until it is installed the template is absent,
@@ -814,7 +823,8 @@ pub(crate) fn open_staged(path: &Path) -> Result<std::os::fd::OwnedFd, Vec<Strin
 
 /// The staged copy open as `dir` (at `path`, for messages), read as the template is
 /// ([`collect_tree`]: its secret and git config checks, its link rule; no link into a
-/// persistent folder, [`links_into_binds`]), and passing the template's mount point and
+/// persistent folder, [`links_into_binds`]; every entry `owner`'s, the driver user's, and no file
+/// with another hard link, [`staged_entries_owned`]), and passing the template's mount point and
 /// instruction file check (`above`, [`instruction_files_above`] run
 /// with it as the template). Every error names the staged copy and a path in it, never what a
 /// file holds. This read decides; the root-owned copy is checked again before it is installed.
@@ -823,9 +833,15 @@ pub(crate) fn read_staged(
     path: &Path,
     above: Result<Vec<PathBuf>, Vec<String>>,
     points: &[PathBuf],
+    owner: u32,
 ) -> Result<Fingerprint, Vec<String>> {
     let err = |why: String| format!("the staged copy {}: {why}", path.display());
     let fp = collect_tree_in(dir, path)
+        .and_then(|fp| {
+            let mut found = Vec::new();
+            staged_entries_owned(dir, "", owner, &mut found);
+            if found.is_empty() { Ok(fp) } else { Err(found) }
+        })
         .and_then(|fp| without_links_into_binds(fp, points))
         .map_err(|e| e.into_iter().map(err).collect::<Vec<_>>())?;
     match above {
@@ -838,6 +854,78 @@ pub(crate) fn read_staged(
             ))])
         }
         Err(e) => Err(e.into_iter().map(err).collect()),
+    }
+}
+
+/// Every entry of the staged copy's folder `dir` (at `rel` below it, `""` at the top) is
+/// `owner`'s (the driver user's, who made it), and no regular file has another hard link (whose
+/// other name someone else could change it through): each that is not is pushed to `found`,
+/// named `~/<rel>` (the top folder `~`), never with what it holds. Read without following a
+/// link; run after [`collect_tree_in`], which bounds the walk.
+fn staged_entries_owned(
+    dir: &std::os::fd::OwnedFd,
+    rel: &str,
+    owner: u32,
+    found: &mut Vec<String>,
+) {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{FileStat, fstat, fstatat};
+    let shown_at = |rel: &str| {
+        if rel.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{rel}")
+        }
+    };
+    let check = |rel: &str, st: &FileStat, found: &mut Vec<String>| {
+        if st.st_uid != owner {
+            found.push(format!(
+                "{}: owned by user id {}, not the driver user's ({owner})",
+                shown_at(rel),
+                st.st_uid
+            ));
+        }
+        if st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFREG && st.st_nlink > 1 {
+            found.push(format!(
+                "{}: a file with {} hard links: another name could change it",
+                shown_at(rel),
+                st.st_nlink
+            ));
+        }
+    };
+    if rel.is_empty() {
+        match fstat(dir) {
+            Ok(st) => check(rel, &st, found),
+            Err(e) => found.push(format!("~: {e}")),
+        }
+    }
+    let names = match list(dir) {
+        Ok(names) => names,
+        Err(e) => return found.push(format!("{}: {e}", shown_at(rel))),
+    };
+    for name in names {
+        let child = match (rel.is_empty(), name.to_str()) {
+            (_, None) => {
+                found.push(format!("{}: a name that is not UTF-8", shown_at(rel)));
+                continue;
+            }
+            (true, Some(n)) => n.to_string(),
+            (false, Some(n)) => format!("{rel}/{n}"),
+        };
+        let st = match fstatat(dir, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(e) => {
+                found.push(format!("{}: {e}", shown_at(&child)));
+                continue;
+            }
+        };
+        check(&child, &st, found);
+        if st.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR {
+            match open_dir(dir, &name) {
+                Ok(sub) => staged_entries_owned(&sub, &child, owner, found),
+                Err(e) => found.push(format!("{}: {e}", shown_at(&child))),
+            }
+        }
     }
 }
 

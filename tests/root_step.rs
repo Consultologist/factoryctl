@@ -1729,6 +1729,7 @@ fn accept_config_hash_matches_the_root_step() {
         template: &template,
         homes: &homes,
         above_stop: w.tmp.path(),
+        staged_owner: nix::unistd::geteuid().as_raw(),
     };
     accept::config(
         &env,
@@ -2355,6 +2356,48 @@ fn decide_staged() {
         matches!(&got, RootDecision::Refuse(r) if r.contains("already used")),
         "{got:?}"
     );
+}
+
+/// A staged file with another hard link is refused by the root step's read, naming the path
+/// only, and nothing is installed.
+#[test]
+fn staged_hard_link_refused() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::hard_link(
+        w.staged().join(".claude/settings.json"),
+        w.tmp.path().join("elsewhere"),
+    )
+    .unwrap();
+    w.request_staged(&NONCE.replace('0', "9"), &w.staged_hash());
+    let got = w.run();
+    assert_refused(&got, "~/.claude/settings.json: a file with 2 hard links");
+    assert!(!got.0.contains(r#"{"b":2}"#), "{got:?}");
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"a":1}"#
+    );
+    assert_eq!(w.baseline_nonce(), NONCE);
+}
+
+/// The staged copy's entries must be the driver user's: a file of another owner is refused by
+/// the root step's read, naming the path only. Needs root to give a file away; skipped otherwise
+/// (accept config's own row covers the rule as any user).
+#[test]
+fn staged_foreign_owner_refused() {
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!("staged_foreign_owner_refused: skipped, needs root to chown a file");
+        return;
+    }
+    let w = World::new().accepted();
+    w.stage();
+    let at = w.staged().join(".gitconfig");
+    nix::unistd::chown(&at, Some(nix::unistd::Uid::from_raw(12345)), None).unwrap();
+    w.request_staged(&NONCE.replace('0', "a"), &w.staged_hash());
+    let got = w.run();
+    assert_refused(&got, "~/.gitconfig: owned by user id 12345");
+    assert_eq!(w.baseline_nonce(), NONCE);
 }
 
 /// A hook planted in the checkout while a staged accept is pending: the staged accept is

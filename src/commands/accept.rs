@@ -27,6 +27,9 @@ pub struct Staging<'a> {
     pub homes: &'a dyn HomeLookup,
     /// Where that check stops (`/` in production).
     pub above_stop: &'a Path,
+    /// Who must own every entry of the staged copy: the driver user running this (its
+    /// effective user id in production).
+    pub staged_owner: u32,
 }
 
 /// The largest file whose content is shown in the differences.
@@ -157,7 +160,8 @@ fn review_staged(
         staging.above_stop,
         Some(&mut skipped),
     );
-    let fp = read_staged(&dir, &path, above, &mount_points(cfg, &home)).map_err(refused)?;
+    let points = mount_points(cfg, &home);
+    let fp = read_staged(&dir, &path, above, &points, staging.staged_owner).map_err(refused)?;
     skipped.sort();
     for folder in &skipped {
         writeln!(

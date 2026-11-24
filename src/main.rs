@@ -87,6 +87,7 @@ fn main() -> ExitCode {
                 template: &template,
                 homes: &factoryctl::config::SystemHomes,
                 above_stop: std::path::Path::new("/"),
+                staged_owner: nix::unistd::geteuid().as_raw(),
             };
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
