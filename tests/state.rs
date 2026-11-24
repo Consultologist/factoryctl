@@ -64,6 +64,99 @@ fn counts_survive_reload() {
     assert_eq!((c.used("07"), c.granted("07")), (4, 0));
 }
 
+/// A grant written while the driver records a session is not lost: each `update` holds the
+/// counts lock from its load to its save.
+#[test]
+fn concurrent_updates_both_count() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    let threads: Vec<_> = [false, true]
+        .into_iter()
+        .map(|grant| {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                Counts::update(&p, |c| -> Result<(), StateError> {
+                    // Long enough for the other thread to load the old counts, were it allowed.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if grant {
+                        c.grant("07", 1);
+                    } else {
+                        c.record_session("07");
+                    }
+                    Ok(())
+                })
+                .unwrap()
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let c = Counts::load(&p).unwrap();
+    assert_eq!((c.used("07"), c.granted("07")), (1, 1));
+}
+
+/// Two threads each adding one session: the final count is the sum.
+#[test]
+fn concurrent_updates_sum() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                Counts::update(&p, |c| -> Result<u32, StateError> {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    c.record_session("07");
+                    Ok(c.used("07"))
+                })
+                .unwrap()
+            })
+        })
+        .collect();
+    let mut seen: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    seen.sort();
+    assert_eq!(seen, [1, 2]);
+    assert_eq!(Counts::load(&p).unwrap().used("07"), 2);
+}
+
+/// `f`'s own error type, which a state error converts into.
+#[derive(Debug)]
+enum UpdateError {
+    State(StateError),
+    No,
+}
+
+impl From<StateError> for UpdateError {
+    fn from(e: StateError) -> Self {
+        UpdateError::State(e)
+    }
+}
+
+/// `f`'s error is returned and nothing is saved; a corrupt file is refused before `f` runs.
+#[test]
+fn update_error_saves_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    let got = Counts::update(&p, |c| -> Result<(), UpdateError> {
+        c.record_session("07");
+        Err(UpdateError::No)
+    });
+    assert!(matches!(got, Err(UpdateError::No)), "{got:?}");
+    assert!(!p.counts().exists());
+    fs::write(p.counts(), "garbage [").unwrap();
+    let mut ran = false;
+    let got = Counts::update(&p, |_| -> Result<(), UpdateError> {
+        ran = true;
+        Ok(())
+    });
+    match got {
+        Err(UpdateError::State(e)) => assert!(e.to_string().contains("sessions.toml"), "{e}"),
+        other => panic!("want the state error, got {other:?}"),
+    }
+    assert!(!ran);
+}
+
 #[test]
 fn allowed_uses_grants() {
     let mut c = Counts::default();

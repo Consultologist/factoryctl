@@ -2,9 +2,11 @@
 //! `[areas."<id>"]` with `used = n` and `granted = m`; either key may be omitted when 0.
 
 use super::{StateError, StatePaths, write_atomic};
+use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +37,31 @@ impl Counts {
             return Err(StateError::corrupt(&file, "the file is empty"));
         }
         toml::from_str(&text).map_err(|e| StateError::corrupt(&file, e.to_string()))
+    }
+
+    /// Loads the counts, applies `f` and saves them, holding an exclusive `flock` on
+    /// `sessions.toml.lock` from the load to the save, so that two writers (the driver recording
+    /// a session, `grant sessions`) never lose each other's change. Waits for the lock. When `f`
+    /// fails nothing is saved and its error is returned; a state error converts into `E`.
+    pub fn update<T, E: From<StateError>>(
+        p: &StatePaths,
+        f: impl FnOnce(&mut Counts) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let file = p.dir.join("sessions.toml.lock");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&file)
+            .map_err(|e| StateError::io(&file, e))?;
+        let _lock = Flock::lock(handle, FlockArg::LockExclusive)
+            .map_err(|(_, e)| StateError::io(&file, e.into()))?;
+        let mut counts = Counts::load(p)?;
+        let out = f(&mut counts)?;
+        counts.save(p)?;
+        Ok(out)
+        // The lock is released when `_lock` drops, after the save.
     }
 
     pub fn used(&self, area: &str) -> u32 {

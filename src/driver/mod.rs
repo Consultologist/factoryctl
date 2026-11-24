@@ -27,7 +27,9 @@ use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{SessionReply, SessionStarter, end_reason};
-use crate::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, clear_stop, read_stop};
+use crate::state::{
+    Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_stop,
+};
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
 pub const NO_EXIT_CODE: i32 = -1;
@@ -254,12 +256,13 @@ fn owner_pr<T>(
 /// One session of `area`, after its checks: `Ok` to go round again.
 fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     // 1. the limit, counted across runs, with grants (re-read: a grant may have come in).
-    let mut counts = match Counts::load(d.paths) {
-        Ok(c) => c,
+    // Checked first, so a used-up area ends the run before the other checks; checked again
+    // below, under the counts lock, where the session is recorded.
+    let max = d.cfg.sessions.max_sessions;
+    match Counts::load(d.paths) {
+        Ok(c) if c.allowed(area, max) => {}
+        Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
-    };
-    if !counts.allowed(area, d.cfg.sessions.max_sessions) {
-        return Err(Halt::End(RunEndReason::SessionsUsedUp));
     }
     // 2. no process of the build user; a probe that cannot tell fails closed.
     let user = &d.cfg.build_user;
@@ -288,12 +291,21 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         Ok(links) => links,
         Err(problems) => return owner(d, area, OwnerReason::Tamper, problems.join("; ")),
     };
-    // 4. counted before it starts: a driver that dies mid-session has counted it.
-    counts.record_session(area);
-    if let Err(e) = counts.save(d.paths) {
-        return owner(d, area, OwnerReason::Config, e.to_string());
-    }
-    let n = counts.used(area);
+    // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
+    // and the record are one update under the counts lock, so a grant written meanwhile is
+    // kept.
+    let take = Counts::update(d.paths, |c| {
+        if !c.allowed(area, max) {
+            return Err(Take::UsedUp);
+        }
+        c.record_session(area);
+        Ok(c.used(area))
+    });
+    let n = match take {
+        Ok(n) => n,
+        Err(Take::UsedUp) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
+        Err(Take::State(e)) => return owner(d, area, OwnerReason::Config, e.to_string()),
+    };
     let started = d.clock.now();
     let log = d.paths.session_log(area, started);
     // 5. driver.json.
@@ -346,6 +358,18 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             wait(d);
             Ok(())
         }
+    }
+}
+
+/// Why a session could not be counted.
+enum Take {
+    UsedUp,
+    State(StateError),
+}
+
+impl From<StateError> for Take {
+    fn from(e: StateError) -> Self {
+        Take::State(e)
     }
 }
 
