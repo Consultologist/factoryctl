@@ -2149,6 +2149,68 @@ fn read_only_source_checked_at_every_session() {
     assert_refused(&w.run(), "writable by group or others");
 }
 
+/// The template's path is root's all the way up (the test's folder standing for `/`, its owner
+/// for root): a folder on its way writable by group or others, or a link, is refused, at every
+/// session, and with a staged copy for the first template too.
+#[test]
+fn template_path_checked_up_to_the_stop() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "the templates folder group-writable",
+            |w| fs::set_permissions(w.templates(), fs::Permissions::from_mode(0o775)).unwrap(),
+            "writable by group or others",
+        ),
+        (
+            "a folder further up other-writable",
+            |w| {
+                fs::set_permissions(w.tmp.path().join("etc"), fs::Permissions::from_mode(0o757))
+                    .unwrap()
+            },
+            "writable by group or others",
+        ),
+        (
+            "the templates folder a link",
+            |w| {
+                let real = w.tmp.path().join("real-templates");
+                fs::rename(w.templates(), &real).unwrap();
+                symlink(&real, w.templates()).unwrap();
+            },
+            "is a link",
+        ),
+        (
+            "the template a link",
+            |w| {
+                let real = w.tmp.path().join("etc/real-m39");
+                fs::rename(w.template(), &real).unwrap();
+                symlink("real-m39", w.template()).unwrap();
+            },
+            "is a link",
+        ),
+    ];
+    for (name, spoil, part) in rows {
+        let w = World::new().accepted();
+        spoil(&w);
+        let got = w.run();
+        assert!(
+            got.0
+                .starts_with("factoryctl: refused the template's path ")
+                && got.0.contains(part),
+            "{name}: {got:?}"
+        );
+        assert_eq!(got.1, ExitCode::from(3), "{name}");
+    }
+    // No template yet, a staged copy: the folder it would be installed in is checked.
+    let w = World::new();
+    w.stage();
+    fs::remove_dir_all(w.template()).unwrap();
+    fs::set_permissions(w.templates(), fs::Permissions::from_mode(0o777)).unwrap();
+    w.request_staged(NONCE, &w.staged_hash());
+    let got = w.run();
+    assert_refused(&got, "writable by group or others");
+    assert!(!w.template().exists());
+}
+
 /// The decision with a staged copy: its hash must be the request's, and it must have been read.
 #[test]
 fn decide_staged() {

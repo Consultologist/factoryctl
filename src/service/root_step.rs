@@ -483,6 +483,17 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     if !sources.is_empty() {
         return Refuse(named(&sources, "; "));
     }
+    // The template is copied into every session: its path must be root's, all the way up. With
+    // no template yet, the nearest folder that exists, where it will be installed.
+    let template = template_dir_in(env.templates_root, &cfg.name);
+    if let Err(e) = check_owned_up_to(
+        "the template's path",
+        &nearest_existing(&template),
+        owner,
+        env.above_stop,
+    ) {
+        return Refuse(e);
+    }
     let dir = ensure_baseline_dir(env.baseline_root, &cfg.name, owner);
     let baseline = dir
         .as_ref()
@@ -499,7 +510,6 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(Some(r)) => r.staged.clone(),
         _ => None,
     };
-    let template = template_dir_in(env.templates_root, &cfg.name);
     let staged_path = state.home_next();
     let points = mount_points(&cfg, &home);
 
@@ -835,7 +845,15 @@ pub(crate) fn read_staged(
 /// folder above it up to `stop` (`/`; the test's folder in tests) are owned by `owner` (root),
 /// not writable by group or others, and not links. Why not, naming the source, otherwise.
 pub fn check_read_only_source(source: &Path, owner: u32, stop: &Path) -> Result<(), String> {
-    let err = |why: String| format!("the read-only bind source {}: {why}", source.display());
+    check_owned_up_to("the read-only bind source", source, owner, stop)
+}
+
+/// `path` (absolute, named `what`) exists, and it and every folder above it up to `stop` are
+/// owned by `owner`, not writable by group or others, and not links; every one but `path` a
+/// folder. Why not, naming `what` and the path, otherwise: the rule for a read-only bind's
+/// source and for the template's path.
+fn check_owned_up_to(what: &str, source: &Path, owner: u32, stop: &Path) -> Result<(), String> {
+    let err = |why: String| format!("{what} {}: {why}", source.display());
     if !source.is_absolute() {
         return Err(err("not an absolute path".into()));
     }
