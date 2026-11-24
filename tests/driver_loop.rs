@@ -38,6 +38,8 @@ const MINUTE: Duration = Duration::from_secs(60);
 struct FakeClock {
     now: Cell<OffsetDateTime>,
     sleeps: RefCell<Vec<Duration>>,
+    /// Run once, at the next sleep (as if done during the wait).
+    on_sleep: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl FakeClock {
@@ -45,6 +47,7 @@ impl FakeClock {
         FakeClock {
             now: Cell::new(parse_time("2026-11-23T12:00:00Z").unwrap()),
             sleeps: RefCell::new(Vec::new()),
+            on_sleep: RefCell::new(None),
         }
     }
     fn sleeps(&self) -> Vec<Duration> {
@@ -58,6 +61,9 @@ impl Clock for FakeClock {
     }
     fn sleep(&self, d: Duration) {
         self.sleeps.borrow_mut().push(d);
+        if let Some(f) = self.on_sleep.borrow_mut().take() {
+            f();
+        }
         self.now
             .set(self.now.get() + time::Duration::try_from(d).unwrap());
     }
@@ -142,12 +148,17 @@ impl Notifier for RecordingNotifier {
     }
 }
 
+/// Something done to the state folder.
+type StateAction = fn(&StatePaths);
+
 /// A starter that, on its `at`-th session call (from 1), writes a stop file first, and
 /// records what `sessions.toml` held during each call.
 struct Watching<'a> {
     inner: FakeStarter,
     paths: &'a StatePaths,
     stop_at: Option<(usize, StopMode)>,
+    /// Done to the state folder during the given call (from 1), before it returns.
+    on_call: Vec<(usize, StateAction)>,
     calls: Cell<usize>,
     used_during: RefCell<Vec<u32>>,
     /// `driver.json`'s session number and start during each call.
@@ -160,6 +171,7 @@ impl<'a> Watching<'a> {
             inner: FakeStarter::new(),
             paths,
             stop_at: None,
+            on_call: Vec::new(),
             calls: Cell::new(0),
             used_during: RefCell::new(Vec::new()),
             status_during: RefCell::new(Vec::new()),
@@ -181,6 +193,11 @@ impl SessionStarter for Watching<'_> {
             && at == self.calls.get()
         {
             write_stop(self.paths, mode).unwrap();
+        }
+        for (at, f) in &self.on_call {
+            if *at == self.calls.get() {
+                f(self.paths);
+            }
         }
         self.inner.session(build, area, log)
     }
@@ -1660,4 +1677,202 @@ fn driver_notes_create_the_log_0600() {
         .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
     let mode = std::fs::metadata(log).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+// ---- each rule, in its rare cases too ----
+
+fn write_accept_request(p: &StatePaths) {
+    std::fs::write(p.accept_config(), "accept\n").unwrap();
+}
+
+fn session_ended_detail(w: &World) -> String {
+    events(w)
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::SessionEnded { detail, .. } => Some(detail),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// One accept request accepts one change: a request that appears during a session call (here
+/// written by the fake starter mid-call), with no `accepted` from the root step, is removed
+/// after the call and its withdrawal noted, whatever the call returned, the second try after
+/// an unreachable socket included.
+#[test]
+fn accept_request_written_during_the_session_is_withdrawn() {
+    // (name, the scripted calls, the call that writes the request)
+    type Script = fn(&FakeStarter);
+    let rows: [(&str, Script, usize); 3] = [
+        ("exit 0", |s| s.push_session(exited(0), &[]), 1),
+        (
+            "failure after connecting",
+            |s| s.push_session_err_after("writing the session log: disk full"),
+            1,
+        ),
+        (
+            "the second try",
+            |s| {
+                s.push_session_err("cannot connect: refused");
+                s.push_session(exited(0), &[]);
+            },
+            2,
+        ),
+    ];
+    for (name, script, at) in rows {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let mut starter = Watching::new(&w.paths);
+        starter.on_call = vec![(at, write_accept_request)];
+        script(&starter.inner);
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(starter.calls.get(), at, "row {name}");
+        assert!(!w.paths.accept_config().exists(), "row {name}: removed");
+        let detail = session_ended_detail(&w);
+        assert!(
+            detail.contains("withdrawn") && detail.contains("factoryctl accept config m39"),
+            "row {name}: {detail}"
+        );
+        assert!(
+            !events(&w)
+                .iter()
+                .any(|e| matches!(e.event, Event::ConfigAccepted { .. })),
+            "row {name}"
+        );
+    }
+}
+
+/// The stop file is read before every session start, the one retry after an unreachable
+/// socket included: `session` written during the retry wait ends the run 0 (`stop_session`,
+/// the file removed) without the second try; `area` is not obeyed mid-area (the retry goes
+/// on); an unreadable stop file is the owner's (`config`). `driver.json` shows no session
+/// afterwards.
+#[test]
+fn stop_file_read_before_the_retry() {
+    // (name, the stop file's text, the end, the session calls)
+    let rows = [
+        ("session", "session\n", end(0, RunEndReason::StopSession), 1),
+        ("area", "area\n", end(0, RunEndReason::Built), 2),
+        ("unreadable", "later\n", end(3, RunEndReason::Owner), 1),
+    ];
+    for (name, text, want, calls) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(
+            &mut gh,
+            &w.cfg,
+            vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+        );
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        let starter = FakeStarter::new();
+        starter.push_session_err("cannot connect: refused");
+        starter.push_session(exited(0), &[]);
+        let stop = w.paths.stop();
+        *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(&stop, text).unwrap();
+        }));
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, want, "row {name}");
+        assert_eq!(starter.calls().len(), calls, "row {name}");
+        assert_eq!(w.clock.sleeps(), [MINUTE], "row {name}");
+        assert_eq!(used(&w, "07"), 1, "row {name}");
+        let ended = names(&w)
+            .into_iter()
+            .filter(|n| n == "session_ended")
+            .count();
+        assert_eq!(ended, 1, "row {name}");
+        let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+        assert_eq!(
+            (status.session, status.session_started),
+            (None, None),
+            "row {name}"
+        );
+        match name {
+            "session" => assert!(!w.paths.stop().exists(), "row {name}"),
+            "unreadable" => {
+                let (reason, detail) = owner_event(&w);
+                assert_eq!(reason, OwnerReason::Config, "row {name}");
+                assert!(detail.contains("\"later\""), "row {name}: {detail}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `driver.json` never shows an ended session: when the event log fails while the accept
+/// request is being spent (here `config_accepted` cannot be written: the log is a pipe whose
+/// reader goes away once the session has started), the run ends for the owner and
+/// `driver.json` shows no session.
+#[test]
+fn driver_json_cleared_when_the_log_fails_after_the_session() {
+    use std::io::BufRead;
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    write_accept_request(&w.paths);
+    nix::unistd::mkfifo(
+        &w.paths.driver_log(),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo = w.paths.driver_log();
+    let reader = std::thread::spawn(move || {
+        let mut lines = std::io::BufReader::new(std::fs::File::open(fifo).unwrap()).lines();
+        let mut seen = Vec::new();
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            let started = line.contains("\"session_started\"");
+            seen.push(line);
+            if started {
+                break;
+            }
+        }
+        // Closed: the next write to the pipe fails.
+        drop(lines);
+        tx.send(()).unwrap();
+        seen
+    });
+    /// Waits, during the call, until the pipe's reader has gone.
+    struct AfterReaderGone<'a> {
+        inner: FakeStarter,
+        paths: &'a StatePaths,
+        gone: std::sync::mpsc::Receiver<()>,
+        status_during: RefCell<Option<Option<u32>>>,
+    }
+    impl SessionStarter for AfterReaderGone<'_> {
+        fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
+            self.gone.recv().unwrap();
+            *self.status_during.borrow_mut() =
+                Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
+            self.inner.session(build, area, log)
+        }
+        fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+            self.inner.doctor(build)
+        }
+    }
+    let starter = AfterReaderGone {
+        inner: FakeStarter::new(),
+        paths: &w.paths,
+        gone: rx,
+        status_during: RefCell::new(None),
+    };
+    starter.inner.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: Some(".claude/settings.json".into()),
+        },
+        &[],
+    );
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    let seen = reader.join().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(*starter.status_during.borrow(), Some(Some(1)));
+    let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+    assert_eq!((status.session, status.session_started), (None, None));
+    assert_eq!(status.last_exit, Some(3));
 }

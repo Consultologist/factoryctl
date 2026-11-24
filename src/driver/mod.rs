@@ -314,9 +314,24 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     };
     let started = d.clock.now();
     let log = d.paths.session_log(area, started);
-    // 5. driver.json.
+    // 5. driver.json. From here every path out, an event that cannot be written included,
+    // leaves `driver.json` showing no session.
     status.session = Some(n);
     status.session_started = Some(rfc3339(started));
+    let out = announced(d, area, n, &log, folder_links, status);
+    session_over(d, status);
+    out
+}
+
+/// Steps 5 to 7 of session `n`: `driver.json` written, `session_started`, the session.
+fn announced(
+    d: &Driver,
+    area: &str,
+    n: u32,
+    log: &Path,
+    folder_links: Vec<String>,
+    status: &mut DriverStatus,
+) -> Step {
     if let Err(e) = status.write(d.paths) {
         return owner(d, area, OwnerReason::Config, e.to_string());
     }
@@ -331,6 +346,36 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         },
     )?;
     // 7. the session.
+    run_session(d, area, n, log, status)
+}
+
+/// What the stop file and the checks say before the one retry after an unreachable socket.
+enum Retry {
+    /// Try again.
+    Go,
+    /// The stop file says stop now (`session`).
+    Stop(RunEndReason),
+    /// The owner is needed.
+    Owner((OwnerReason, String)),
+}
+
+/// Before the retry: the stop file, exactly as at the top of the loop (an `area` stop is not
+/// obeyed mid-area), then the process check and the tamper check again.
+fn before_retry(d: &Driver) -> Retry {
+    match read_stop(d.paths) {
+        Ok(None) | Ok(Some(StopMode::Area)) => {}
+        Ok(Some(StopMode::Session)) => return Retry::Stop(RunEndReason::StopSession),
+        Err(e) => return Retry::Owner((OwnerReason::Config, e.to_string())),
+    }
+    match before_session(d) {
+        Ok(_) => Retry::Go,
+        Err(why) => Retry::Owner(why),
+    }
+}
+
+/// Session `n` of `area`, counted and announced: the call (and its one retry), the accept
+/// request spent after each call, and `session_ended`.
+fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverStatus) -> Step {
     let ended_with =
         |exit_code: i32, reason: SessionEndReason, detail: String| Event::SessionEnded {
             area: area.to_string(),
@@ -339,18 +384,13 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             reason,
             detail,
         };
-    // An accept request present now is spent by this session, used or not.
-    let had_request = !matches!(
-        std::fs::symlink_metadata(d.paths.accept_config()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    );
-    let mut result = d.starter.session(&d.cfg.name, area, &log);
-    // The accept request is spent by the call that just returned, before any retry.
-    let mut withdrawn = match spend_request(d, &log, had_request, &result)? {
+    let mut result = d.starter.session(&d.cfg.name, area, log);
+    // Any accept request is spent by the call that just returned, before any retry.
+    let mut withdrawn = match spend_request(d, log, &result)? {
         Ok(w) => w,
         Err(e) => {
             session_over(d, status);
-            let (code, reason) = result_end(&result, &log);
+            let (code, reason) = result_end(&result, log);
             emit(d, ended_with(code, reason, String::new()))?;
             return owner(d, area, OwnerReason::Config, e);
         }
@@ -363,31 +403,43 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             socket.display()
         )
     };
-    // Nothing reached the service: once more a minute later, after the checks again, still as
-    // this one session; twice is the owner's. A failure after connecting may come from a
-    // session that ran: never retried.
+    // Nothing reached the service: once more a minute later, after the stop file and the
+    // checks again, still as this one session; twice is the owner's. A failure after
+    // connecting may come from a session that ran: never retried.
     let mut stop: Option<(OwnerReason, String)> = None;
     match &result {
         Ok(_) => {}
         Err(StartError::AfterConnect(e)) => stop = Some((OwnerReason::Config, after(e))),
         Err(StartError::NotConnected(e)) => {
             note(
-                &log,
+                log,
                 &format!(
                     "factoryctl-driver: the session did not run: {e}; trying again in a minute"
                 ),
             );
             d.clock.sleep(RETRY);
-            match before_session(d) {
-                Err(why) => stop = Some(why),
-                Ok(_) => {
-                    result = d.starter.session(&d.cfg.name, area, &log);
-                    match spend_request(d, &log, false, &result)? {
+            match before_retry(d) {
+                Retry::Owner(why) => stop = Some(why),
+                Retry::Stop(reason) => {
+                    note(
+                        log,
+                        "factoryctl-driver: the stop file asks to stop: not tried again",
+                    );
+                    session_over(d, status);
+                    emit(
+                        d,
+                        ended_with(NO_EXIT_CODE, SessionEndReason::Failed, withdrawn),
+                    )?;
+                    return obey(d, reason);
+                }
+                Retry::Go => {
+                    result = d.starter.session(&d.cfg.name, area, log);
+                    match spend_request(d, log, &result)? {
                         Ok(w) if w.is_empty() => {}
                         Ok(w) => withdrawn = w,
                         Err(e) => {
                             session_over(d, status);
-                            let (code, reason) = result_end(&result, &log);
+                            let (code, reason) = result_end(&result, log);
                             emit(d, ended_with(code, reason, String::new()))?;
                             return owner(d, area, OwnerReason::Config, e);
                         }
@@ -421,7 +473,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             let mut detail = withdrawn.clone();
             if let Err(e) = &result {
                 note(
-                    &log,
+                    log,
                     &format!("factoryctl-driver: the session did not run: {e}"),
                 );
                 if let StartError::AfterConnect(e) = e {
@@ -449,7 +501,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         // Advisory: the session could have written it. A failed session, then the wait.
         SessionReply::LateRefused(why) => {
             let said = format!("the service said refused: {why} (unverified)");
-            note(&log, &format!("factoryctl-driver: {said}"));
+            note(log, &format!("factoryctl-driver: {said}"));
             let detail = join_detail(&said, &withdrawn);
             emit(
                 d,
@@ -459,7 +511,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             Ok(())
         }
         other => {
-            let (code, reason) = ended_as(&other, &log);
+            let (code, reason) = ended_as(&other, log);
             emit(d, ended(code, reason))?;
             wait(d);
             Ok(())
@@ -475,9 +527,13 @@ fn join_detail(first: &str, second: &str) -> String {
     }
 }
 
-/// The session has ended: `driver.json` no longer shows one running. A failed write is only
-/// printed: the next session's write, before it starts, stops the run if it fails too.
+/// The session has ended: `driver.json` no longer shows one running. Written once: a second
+/// call finds nothing to clear. A failed write is only printed: the next session's write,
+/// before it starts, stops the run if it fails too.
 fn session_over(d: &Driver, status: &mut DriverStatus) {
+    if status.session.is_none() && status.session_started.is_none() {
+        return;
+    }
     status.session = None;
     status.session_started = None;
     if let Err(e) = status.write(d.paths) {
@@ -493,29 +549,27 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
     }
 }
 
-/// Spends the accept request after a session call: removed when there was one (`had`) or the
-/// root step accepted. Accepted: `config_accepted`, and an empty note. Not used: withdrawn,
+/// Spends the accept request after a session call: any request there is now is removed,
+/// whether it was there before the call or written during it, so one request accepts one
+/// change. The root step accepted: `config_accepted`, and an empty note. Not used: withdrawn,
 /// noted in the session log, and the note returned for `session_ended`. A removal that fails
 /// is the inner `Err`, for the owner.
 fn spend_request(
     d: &Driver,
     log: &Path,
-    had: bool,
     result: &Result<SessionRun, StartError>,
 ) -> Step<Result<String, String>> {
     let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
-    if !had && accepted.is_none() {
-        return Ok(Ok(String::new()));
-    }
-    if let Err(e) = remove_accept_request(d.paths) {
-        return Ok(Err(e));
-    }
+    let existed = match remove_accept_request(d.paths) {
+        Ok(existed) => existed,
+        Err(e) => return Ok(Err(e)),
+    };
     match accepted {
         Some(paths) => {
             emit(d, Event::ConfigAccepted { paths })?;
             Ok(Ok(String::new()))
         }
-        None => {
+        None if existed => {
             let w = format!(
                 "the accept request was not used and was withdrawn: run `factoryctl accept \
                  config {}` again",
@@ -524,6 +578,7 @@ fn spend_request(
             note(log, &format!("factoryctl-driver: {w}"));
             Ok(Ok(w))
         }
+        None => Ok(Ok(String::new())),
     }
 }
 
@@ -536,16 +591,17 @@ fn ended_as(reply: &SessionReply, log: &Path) -> (i32, SessionEndReason) {
     (code, end_reason(reply, log))
 }
 
-/// Removes `accept config`'s request once the root step has accepted it, so one request
-/// accepts one change. Already gone is fine; any other failure is the owner's.
-fn remove_accept_request(paths: &StatePaths) -> Result<(), String> {
+/// Removes `accept config`'s request, if there is one: whether one was there. Already gone is
+/// fine; any other failure is the owner's, since the request left would accept the next
+/// change too.
+fn remove_accept_request(paths: &StatePaths) -> Result<bool, String> {
     let file = paths.accept_config();
     match std::fs::remove_file(&file) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!(
-            "the build user's configuration was accepted, but removing the request {} \
-             failed: {e}; remove it, or the next change is accepted too",
+            "removing the accept request {} after the session failed: {e}; remove it, or the \
+             next change is accepted too",
             file.display()
         )),
     }
