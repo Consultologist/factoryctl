@@ -37,6 +37,48 @@ and this file is deleted. Plan 3a's note
       in; the signing check under `PrivateTmp=`; whether the `~/.claude/` list covers every file
       Claude Code reads there.
 
+## For plan 3c (the persistence gap; decided 2026-11-24)
+
+The gap: the root step fingerprints a fixed list of the build user's files, but a session runs as
+the build user and can write anywhere in that home. It can plant a `git` or `claude` earlier on the
+unit's `PATH` (`~/.local/bin`), shell startup files (`~/.bashrc`, `~/.profile`, `~/.bash_profile`),
+`~/.ssh/config` (`ProxyCommand`, `LocalCommand`, `Match exec`), `~/.gnupg/*.conf`
+(`pinentry-program`), a crontab or `at` job. Such a program could change Claude Code's
+configuration after the check and put it back before the next. Found by the final review of plan
+3b; written in [06](../docs/06-safety.md#the-persistence-gap-open) and
+[10](../docs/10-open-questions.md), question 28.
+
+**Decided:** staged, in plan 3c, design B as the target; no stopgap fingerprint entries in 3b
+(nothing runs on `factoryctl` before then); not a longer list of files (the refusal-list pattern the
+git checks abandoned for an allow list).
+
+- [ ] **Design B (Proposed):** a fresh home per session from a root-owned template
+      (`TemporaryFileSystem=` for the home, `BindReadOnlyPaths=` for the template, `BindPaths=`
+      for the islands; exact behaviour *to verify* in a container test). Writes outside the
+      islands vanish. The root step fingerprints only the islands. `claude` root-owned outside the
+      home; the unit's `PATH` system-only; `git`, `ssh`, `gh`, `claude` by absolute root-owned
+      paths. Cron and `at` denied to the build user (a `doctor` check and a `setup` step, plan 4).
+- [ ] **Fallback, design A:** a root-owned home with a named list of writable islands. Risk: Claude
+      Code may need to write somewhere not listed (a new login file renamed into a root-owned
+      `~/.claude/`; *to verify*).
+- [ ] **Solve first:** `ExecStartPre=+` runs outside the unit's namespacing, so the root step sees
+      a different filesystem view from the session's.
+- [ ] **Islands to decide:** `~/.claude/.credentials.json` (tokens rotate), `~/.claude.json`'s
+      per-project state, the plugin caches if kept, the SSH known-hosts file, gh's login, the
+      checkout and the worktrees.
+- [ ] **Interactive logins** as the build user see the real home, not the session's: `doctor` must
+      account for it.
+- [ ] **The container test** in [10](../docs/10-open-questions.md), question 28.
+
+## Parked minors of the final re-review (2026-11-24)
+
+- [ ] docs/05: `checkout` and `worktrees` must be real paths with no link (every session after the
+      first worktree is refused otherwise); plan 4's `doctor` checks it.
+- [ ] Two over-long lines in docs/06 to wrap.
+- [ ] Area ids that git renames for its admin dir (`x.lock`, `a..b`): plan 4's `init` and `doctor`
+      refuse them.
+- [x] The orphaned doc line above `worktree_git_file` in `src/fingerprint.rs` (removed).
+
 ## Later
 
 - [ ] **The deferred minors of the plan 3b ledger** still open after the final review's fix wave

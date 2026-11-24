@@ -406,7 +406,8 @@ open.
 ### 6. The tamper check (before every session)
 
 Two parts, neither run by the build user (layer 1 says why). These must be unchanged, or `run` stops
-(exit 3).
+(exit 3). (The build user's home holds more than the root step fingerprints: see [the persistence
+gap](#the-persistence-gap-open).)
 
 **The repository's protected paths: the driver, against GitHub.** The driver reads the build user's
 checkout and worktrees (through an ACL, [07](07-build-server.md#accounts); git writes these files
@@ -570,6 +571,27 @@ factoryctl build may use"):
 The list is *to verify* against the build server's real config, the build user's and the
 checkout's ([10](10-open-questions.md#still-to-test)): a key it misses is a refusal that names it,
 never a silent pass.
+
+#### The persistence gap (Open)
+
+The list above is a fixed list of files, and a session runs as the build user, so it can write
+anywhere in that home. It can leave behind things that run, or are read, after the root step's
+check:
+
+- a `git` or `claude` earlier on `PATH` (`~/.local/bin` comes first in the unit's `PATH` today), or a
+  replaced `claude`;
+- shell startup files (`~/.bashrc`, `~/.profile`, `~/.bash_profile`), which Claude Code's Bash tool
+  applies through its shell snapshot;
+- `~/.ssh/config` (`ProxyCommand`, `LocalCommand`, `Match exec`), run by housekeeping's `git fetch`;
+- `~/.gnupg/*.conf` (`pinentry-program`);
+- the build user's crontab and `at` jobs (the stray-process check does not see a job that has not
+  started).
+
+Such a program could change Claude Code's configuration after the check and put it back before the
+next one, so no change is ever seen. **Until this is closed, layer 6 does not protect against a
+session that plants one of these.** The owner decided on 2026-11-24 to close it in plan 3c, with a
+per-session home as the target; see [10](10-open-questions.md),
+question 28, and plan 3c.
 
 #### The root step's decision
 

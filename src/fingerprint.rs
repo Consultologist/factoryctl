@@ -1371,7 +1371,6 @@ fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
     Ok(names)
 }
 
-/// `path` resolved, or `None` if it cannot be.
 /// The contents of the `.git` file `git worktree add` writes in the worktree `name` of the
 /// checkout whose `.git` is `main_git`: `gitdir: <main_git>/worktrees/<name>\n`.
 pub fn worktree_git_file(main_git: &Path, name: &str) -> Vec<u8> {

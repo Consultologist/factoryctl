@@ -145,6 +145,8 @@ ProtectSystem=strict
 ReadWritePaths=/home/<builder>
 ```
 
+**Open (2026-11-24):** the unit's `PATH` includes `~/.local/bin`, where a session can plant a `git` or `claude`. Plan 3c is to remove it ([10](10-open-questions.md), question 28; [06](06-safety.md#the-persistence-gap-open)).
+
 Then `sudo systemctl daemon-reload && sudo systemctl enable --now factoryctl-session-<build>.socket`.
 
 **The values are checked before rendering** (**Decided**, plan 3b build), since systemd reads `%`,
