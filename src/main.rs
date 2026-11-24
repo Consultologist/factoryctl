@@ -22,7 +22,9 @@ fn main() -> ExitCode {
         };
     }
     // Nor does the session service's: its root step's exit 0 lets the session start, and its
-    // first line must be a control line, so `--help` or a parse error must never answer it.
+    // first line must be a control line, so `--help` or a parse error must never answer it. This
+    // is the only way in: clap has no `session`, so a command line that reaches clap with it
+    // (`factoryctl --color never session …`) is a usage error, exit 2.
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|a| a == "session") {
         return session_main(args.collect());
@@ -38,10 +40,6 @@ fn main() -> ExitCode {
     let result: Result<(), String> = match cli.command {
         // Unreachable in practice: a guard command line is handled above, before clap.
         Some(Command::Guard) => return factoryctl::guard::guard_main(),
-        // Unreachable in practice too: a session command line is handled above.
-        Some(Command::Session { .. }) => {
-            return session_main(std::env::args_os().skip(2).collect());
-        }
         Some(Command::Version { json }) => {
             commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
         }

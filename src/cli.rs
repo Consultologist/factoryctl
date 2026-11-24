@@ -47,13 +47,6 @@ pub enum Command {
     /// The Claude Code PreToolUse hook (run by Claude Code, not people)
     #[command(hide = true)]
     Guard,
-    /// The session service (run by systemd, not people); `--fingerprint` is its root step
-    #[command(hide = true)]
-    Session {
-        /// The root step: check the build user's configuration before a session
-        #[arg(long)]
-        fingerprint: bool,
-    },
     /// Run the build's areas: in this terminal, or as a background service
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Run {
