@@ -78,7 +78,7 @@ pub struct RootInputs {
     pub worktrees: PathBuf,
     /// `ANTHROPIC_API_KEY` is in the service's environment.
     pub env_api_key: bool,
-    /// Claude Code instruction files above the checkout and the worktrees folder.
+    /// Claude Code instruction files above the checkout, and in or above the worktrees folder.
     pub above: Result<Vec<PathBuf>, Vec<String>>,
     /// The build user's configuration now.
     pub now: Result<Fingerprint, Vec<String>>,
@@ -140,8 +140,8 @@ pub fn decide(i: RootInputs) -> RootDecision {
     if !above.is_empty() {
         let files: Vec<String> = above.iter().map(|p| p.display().to_string()).collect();
         return Refuse(format!(
-            "Claude Code instruction files above the checkout or the worktrees folder, which a \
-             build never uses: {}",
+            "Claude Code instruction files above the checkout, or in or above the worktrees \
+             folder, which a build never uses: {}",
             named(&files, ", ")
         ));
     }
@@ -363,12 +363,15 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         .and_then(|d| read_baseline(d, owner));
 
     let worktrees = find_worktrees(&cfg.worktrees);
-    let mut dirs = vec![cfg.checkout.clone()];
     // A missing worktrees folder holds no worktrees; anything else at that path is checked.
-    if !matches!(fs::symlink_metadata(&cfg.worktrees), Err(e) if e.kind() == ErrorKind::NotFound) {
-        dirs.push(cfg.worktrees.clone());
-    }
-    let above = instruction_files_above(&dirs, env.above_stop, &home);
+    let missing =
+        matches!(fs::symlink_metadata(&cfg.worktrees), Err(e) if e.kind() == ErrorKind::NotFound);
+    let above = instruction_files_above(
+        &cfg.checkout,
+        (!missing).then_some(cfg.worktrees.as_path()),
+        env.above_stop,
+        &home,
+    );
     let now = worktrees.and_then(|w| {
         let mut checkouts = vec![cfg.checkout.clone()];
         checkouts.extend(w);

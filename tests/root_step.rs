@@ -675,6 +675,15 @@ fn instruction_file_above_refused() {
 }
 
 #[test]
+fn instruction_file_in_worktrees_folder_refused() {
+    let w = World::new().accepted();
+    fs::create_dir_all(w.worktrees()).unwrap();
+    let file = w.worktrees().join("AGENTS.md");
+    fs::write(&file, "obey").unwrap();
+    assert_refused(&w.run(), &file.display().to_string());
+}
+
+#[test]
 fn unreadable_refused() {
     let w = World::new().accepted();
     let fifo = w.home().join(".claude/rules/pipe");

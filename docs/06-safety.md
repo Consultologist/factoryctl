@@ -466,9 +466,11 @@ laptop), and such modes cancel an ACL entry (*confirmed*, tested). **Decided (20
 2026-11-24, [07](07-build-server.md#the-session-service)), which:
 
 - fingerprints, as root, the build user's configuration (the list below);
-- refuses a `CLAUDE.md`, `CLAUDE.local.md` or `.claude/` in any folder above the checkout and the
-  worktrees folder, up to `/`: Claude Code reads instruction files from every folder above its
-  working folder (*to verify*), and neither the driver's walk nor the baseline covers them;
+- refuses a `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.claude/` in any folder above the
+  checkout, and in the worktrees folder itself and any folder above it, up to `/`: Claude Code
+  reads instruction files from every folder above its working folder (*to verify*; `AGENTS.md`
+  and `.claude/AGENTS.md` from v2.1.277, per its memory docs, checked 2026-11-24), and neither the
+  driver's walk nor the baseline covers them;
 - compares the fingerprint with the build's baseline, kept root-owned in
   `/var/lib/factoryctl/<build>/baseline.json` (where neither user can write);
 - refuses to start the session when they differ, and reports the changed paths to the driver,
@@ -577,7 +579,7 @@ decides, in this order, the first that applies:
 | 1 | `ANTHROPIC_API_KEY` is set in the service's environment | `refused` |
 | 2 | anything cannot be read: the configuration, the folders above, the baseline, the accept request | `refused`, naming every problem |
 | 3 | the accept request's nonce is the one the baseline records | `refused this accept request was already used: remove it and run factoryctl accept config <build> again` |
-| 4 | instruction files above the checkout or the worktrees folder | `refused`, naming them |
+| 4 | instruction files above the checkout, or in or above the worktrees folder | `refused`, naming them |
 | 5 | no baseline: with an accept request, it is recorded | `accepted <nonce> first baseline` |
 | 5 | no baseline, no request | ``refused no baseline: run `factoryctl accept config <build>` `` |
 | 6 | a change, with an accept request | `accepted <nonce> <the changed paths>` |
@@ -597,9 +599,10 @@ decides, in this order, the first that applies:
   `<worktrees>/<n>/.git`, compared by content, and every other entry (`config`, `config.worktree`,
   `hooks/`) absent. Anything else under it, and any change to a worktree already in the baseline,
   still counts.
-- **Instruction files above the checkout:** the folders from `/` down to the checkout and to the
-  worktrees folder are looked at without following anything, and a `CLAUDE.md`, `CLAUDE.local.md`
-  or `.claude` there of any type counts. The build user's own `~/.claude` is skipped there (the
+- **Instruction files above the checkout:** the folders from `/` down to the checkout's parent and
+  down to the worktrees folder itself (a parent of every worktree) are looked at without following
+  anything, and a `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `.claude` there of any type
+  counts. The build user's own `~/.claude` is skipped there (the
   checkout is under the home, and `~/.claude/` is fingerprinted), but `~/CLAUDE.md` and
   `~/CLAUDE.local.md` count. A link in any component of the checkout's or the worktrees folder's
   path is refused: Claude Code would see other parent folders than the path says.
