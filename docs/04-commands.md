@@ -146,7 +146,9 @@ area (default: the first not yet built).
 Order: check 1, then the lock (2). If either fails, that is the only message, and nothing else is
 read or written. Then 3, 4, 5, 6, 8, 9, 10, the driver token's login (question 25) and the session
 counts (readable, never taken as zero), with every failure listed. Only when all pass, 7 and 11,
-the two that write to GitHub. Nothing is written to the state folder before the lock is held. A
+the two that write to GitHub. A background run reads and removes `<state>/<build>/from` (the
+`--from` that `run background` left) before the lock, and reading it writes nothing else; nothing
+else is written to the state folder before the lock is held. A
 failure after the lock writes `run_ended` (`setup`, with the problems) and notifies; a background
 run retries transient failures (GitHub, the socket) for up to ten minutes first.
 
@@ -159,11 +161,13 @@ and asking GitHub) or by the session service's root step (the build user's confi
 [03](03-build-model.md#one-area-start-to-finish).
 
 **Sessions:** before each one, in this order: the session limit (counted across runs, with
-grants), no process of the build user, the tamper check (a GitHub read error is retried three times
-a minute apart, then `github_error`); then the session is counted, `driver.json` and
+grants), no process of the build user, the tamper check (when GitHub's tree cannot be read, it is tried
+three times, a minute apart, then `github_error`); then the session is counted, `driver.json` and
 `session_started` are written, and the driver connects. A socket that cannot be reached is tried
 again after a minute, then stops for the owner (`config`); a failure after the request was sent
-counts as a session that ran, is never retried, and stops for the owner (`config`). It asks for a
+counts as a session that ran, is never retried, and stops for the owner (`config`). Before the one
+retry after an unreachable socket, the stop file, the process check and the tamper check are read
+again; the retry is the same counted session. It asks for a
 session of this build and area. Systemd starts `factoryctl session` as the build user, in its own service instance
 ([below](#factoryctl-session)), which fetches and fast-forwards the checkout's `main` if it is on
 `main` and clean (housekeeping, not a check), and then runs:
@@ -194,7 +198,7 @@ that matter also go to the notifier.
 | Code | Meaning |
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file |
-| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached |
+| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
@@ -317,7 +321,7 @@ follow` stay the way to read it as text.
   | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, or never started), `reason`: `finished`, `usage_limit`, `failed`; `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
   | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, or the session socket cannot be reached), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, or an accept request that cannot be removed), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
   | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
@@ -379,9 +383,10 @@ build before the next session ([06](06-safety.md#6-the-tamper-check-before-every
 leaves a request in the driver's state, which a session cannot write; at the next session the root
 step prints the changed paths, records them as the new baseline, and starts the session. The log
 and a notification record it. The root step (3b) only reads the request; when its first line says
-`accepted <paths>`, the driver removes the request and writes `config_accepted`, notified. A request
-the session did not use is withdrawn after it all the same, so one request accepts at most one
-change: run `accept config` again.
+`accepted <paths>`, the driver removes the request and writes `config_accepted`, notified. After
+every session the driver removes any request: used ones are logged as `config_accepted`, unused ones
+are withdrawn and must be given again. So one request accepts at most one change: run `accept
+config` again.
 
 Accepting is a safety decision, so it is its own command, never an option of `run`. `accept` is a
 verb that can take more objects later; **noted for later:** `factoryctl accept claude-version

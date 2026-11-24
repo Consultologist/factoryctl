@@ -21,7 +21,9 @@ and plan 4.
 - [ ] **The root step only reads the accept request;** the driver removes it after the session, used
       or not ([06, layer 6](../docs/06-safety.md#6-the-tamper-check-before-every-session)).
 - [ ] **Bind each accept request to one session:** a nonce the driver writes into the request and the
-      root step echoes in `accepted`, so a leftover request can never be accepted.
+      root step echoes in `accepted`, so a leftover request can never be accepted. Kept as defence
+      in depth: 3a already removes every request after each session call, whether it was there
+      before the call or written during it.
 - [ ] **`doctor` over the socket answers within 120 s:** the driver gives up after 120 s without a
       byte.
 - [ ] **The instruction-file check above the checkout** (from plan 2's note): the root step refuses a
