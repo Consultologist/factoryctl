@@ -14,11 +14,17 @@ const NAMES: [&str; 3] = ["CLAUDE.md", "CLAUDE.local.md", ".claude"];
 
 /// The instruction files present in the ancestors of each folder in `dirs` (not the folders
 /// themselves), up to and including `stop_at` (`/` in production), sorted, each listed once.
+/// `home` is the build user's home: there `.claude` is not counted (it is fingerprinted
+/// separately), but `CLAUDE.md` and `CLAUDE.local.md` are. A relative `stop_at` (or folder)
+/// resolves against the current folder. Every component of each folder's path, from `stop_at`
+/// down to the folder, must exist and not be a link, since a link would show Claude Code other
+/// parent folders than the path text does.
 /// A folder not under `stop_at`, or a candidate that cannot be checked for a reason other than
 /// being absent, is an error naming it.
 pub fn instruction_files_above(
     dirs: &[PathBuf],
     stop_at: &Path,
+    home: &Path,
 ) -> Result<Vec<PathBuf>, Vec<String>> {
     let mut found = BTreeSet::new();
     let mut errors = Vec::new();
@@ -26,6 +32,7 @@ pub fn instruction_files_above(
         Ok(s) => s,
         Err(e) => return Err(vec![format!("{}: {e}", stop_at.display())]),
     };
+    let home = absolute(home).ok();
     let mut seen = BTreeSet::new();
     for dir in dirs {
         let dir = match absolute(dir) {
@@ -39,6 +46,26 @@ pub fn instruction_files_above(
             errors.push(format!("{} is not under {}", dir.display(), stop.display()));
             continue;
         }
+        let before = errors.len();
+        for component in dir.ancestors().take_while(|a| a.starts_with(&stop)) {
+            match component.symlink_metadata() {
+                Ok(m) if m.file_type().is_symlink() => errors.push(format!(
+                    "a link in the path of {}: {}",
+                    dir.display(),
+                    component.display()
+                )),
+                Ok(_) => {}
+                Err(e) => errors.push(format!(
+                    "{}: {} (in the path of {})",
+                    component.display(),
+                    e,
+                    dir.display()
+                )),
+            }
+        }
+        if errors.len() > before {
+            continue;
+        }
         for ancestor in dir.ancestors().skip(1) {
             if !ancestor.starts_with(&stop) {
                 break;
@@ -47,6 +74,9 @@ pub fn instruction_files_above(
                 continue;
             }
             for name in NAMES {
+                if name == ".claude" && home.as_deref() == Some(ancestor) {
+                    continue;
+                }
                 let candidate = ancestor.join(name);
                 match candidate.symlink_metadata() {
                     Ok(_) => {
