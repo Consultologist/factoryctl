@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# The session service under systemd, in a container (plan 3b, Task 7). Builds the release
+# binary, renders the units with factoryctl's own `units` module, builds an Ubuntu 26.04 image
+# running systemd, starts it privileged with its own cgroup namespace, and checks each row,
+# printing PASS or FAIL and the raw lines each connection received. Exits 1 on any FAIL.
+# Not part of `cargo test`. Needs Docker; see README.md.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+IMAGE=factoryctl-session-test
+NAME=factoryctl-session-test-$$
+SOCK=/run/factoryctl/session-m39.sock
+STATE=/home/driver/.local/state/factoryctl/m39
+WORK=$(mktemp -d)
+FAILS=0
+PASSES=0
+
+cleanup() {
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+say() { printf '%s\n' "$*"; }
+pass() { PASSES=$((PASSES + 1)); say "PASS  $*"; }
+fail() { FAILS=$((FAILS + 1)); say "FAIL  $*"; }
+check() { # check <row> <condition…>: PASS when the condition holds
+    local row=$1
+    shift
+    if "$@"; then pass "$row"; else fail "$row"; fi
+}
+in_c() { docker exec "$NAME" "$@"; }
+as_root() { docker exec "$NAME" sh -c "$1"; }
+as_builder() { docker exec -u builder -w /home/builder "$NAME" sh -c "$1"; }
+as_driver() { docker exec -u driver -w /home/driver "$NAME" sh -c "$1"; }
+
+# ---------------------------------------------------------------------------------------------
+say "== building the release binary"
+cargo build --release --quiet --manifest-path "$REPO/Cargo.toml"
+
+CTX=$WORK/ctx
+mkdir -p "$CTX"
+cp "$REPO/target/release/factoryctl" "$CTX/factoryctl"
+
+# The build's config: placeholders only, every setting a build needs.
+cat >"$CTX/m39.toml" <<'EOF'
+# /etc/factoryctl/builds/m39.toml (the container test)
+format = 1
+
+[build]
+title = "Container test"
+repository = "example/m39"
+build_user = "builder"
+driver_user = "driver"
+checkout = "~/Projects/m39"
+worktrees = "~/Projects/worktrees"
+base_branch = "main"
+runbook = "docs/BUILD-RUNBOOK.md"
+
+[areas]
+ids = ["00", "01"]
+issue_title_prefix = "m39, area {area}:"
+
+[labels]
+needs_decision = "needs-decision"
+
+[gate]
+owner = "owner"
+required_checks = ["test"]
+accepted_conclusions = ["success"]
+merge_method = "merge"
+check_minutes = 120
+
+[tamper]
+folder_links = "refuse"
+submodules = "refuse"
+
+[protected]
+extra = []
+
+[guard]
+forbid_commands = []
+
+[sessions]
+max_sessions = 8
+wait_minutes = 60
+claude_args = []
+
+[content_repositories]
+
+[notify]
+method = "none"
+
+[doctor]
+checks = []
+
+[paths]
+state = "~/.local/state/factoryctl"
+EOF
+
+say "== rendering the units with factoryctl::units"
+RENDER=$WORK/render
+mkdir -p "$RENDER/src"
+cat >"$RENDER/Cargo.toml" <<EOF
+[package]
+name = "render-units"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+factoryctl = { path = "$REPO" }
+
+[workspace]
+EOF
+cat >"$RENDER/src/main.rs" <<'EOF'
+use factoryctl::config::{HomeLookup, load_build};
+use factoryctl::units::{render_service, render_socket};
+use std::path::{Path, PathBuf};
+
+struct Homes;
+impl HomeLookup for Homes {
+    fn home(&self, user: &str) -> Option<PathBuf> {
+        Some(PathBuf::from("/home").join(user))
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let cfg = load_build(Path::new(&a[1]), "m39", &Homes).expect("the config");
+    let home = Homes.home(&cfg.build_user).expect("a home");
+    let out = Path::new(&a[2]);
+    std::fs::write(out.join("factoryctl-session-m39.socket"), render_socket(&cfg).unwrap()).unwrap();
+    std::fs::write(
+        out.join("factoryctl-session-m39@.service"),
+        render_service(&cfg, &home).unwrap(),
+    )
+    .unwrap();
+}
+EOF
+CARGO_TARGET_DIR="$REPO/target/container-render" \
+    cargo run --quiet --manifest-path "$RENDER/Cargo.toml" -- "$CTX" "$CTX"
+
+say "== building the image"
+docker build --quiet -t "$IMAGE" -f "$HERE/Dockerfile" "$CTX" >/dev/null
+
+say "== starting systemd in the container"
+docker run -d --name "$NAME" --privileged --cgroupns=private "$IMAGE" >/dev/null
+for _ in $(seq 1 60); do
+    state=$(in_c systemctl is-system-running 2>/dev/null || true)
+    case $state in running | degraded) break ;; esac
+    sleep 1
+done
+say "versions: $(in_c sh -c '. /etc/os-release; echo "$PRETTY_NAME"'); $(in_c systemctl --version | head -1); $(in_c git --version); $(in_c factoryctl version)"
+say "system state: $state"
+
+# connect <user> <request|-> <name>: one connection to the socket as <user>, sending the request
+# line (or nothing at all, with "-", holding the connection open for 40 s), raw reply kept in
+# $WORK/<name>.out. Then waits until no instance of the service is left.
+connect() {
+    local user=$1 request=$2 name=$3 client
+    if [ "$request" = "-" ]; then
+        # stdin stays open and empty; socat ends 1 s after the service closes the connection
+        client="timeout 120 socat -t 1 - UNIX-CONNECT:$SOCK < <(sleep 60)"
+    else
+        client="printf '%s\n' '$request' | timeout 120 socat -t 60 - UNIX-CONNECT:$SOCK"
+    fi
+    docker exec -u "$user" "$NAME" bash -c "$client" >"$WORK/$name.out" 2>&1 || true
+    for _ in $(seq 1 30); do
+        [ -z "$(in_c systemctl list-units --all --no-legend --plain 'factoryctl-session-m39@*.service')" ] && break
+        sleep 0.5
+    done
+    say "   ${name}: received:"
+    sed 's/^/   | /' "$WORK/$name.out"
+}
+first() { head -n1 "$WORK/$1.out"; }
+last() { tail -n1 "$WORK/$1.out"; }
+has() { grep -qF -- "$2" "$WORK/$1.out"; }
+runs() { as_builder 'cat ~/stub-runs.log 2>/dev/null | wc -l'; }
+starts_with() { case $1 in "$2"*) return 0 ;; *) return 1 ;; esac; }
+no_builder_processes() { [ -z "$(in_c pgrep -u builder)" ]; }
+accept() { as_driver 'factoryctl accept config m39' >/dev/null; as_driver "cat $STATE/accept-config"; }
+withdraw() { as_driver "rm -f $STATE/accept-config"; }
+session() { connect driver 'session m39 00' "$1"; }
+
+# ---------------------------------------------------------------------------------------------
+say "== rows"
+
+perms=$(in_c stat -c '%A %U %G' "$SOCK")
+say "   socket: $perms"
+check "the socket is srw-rw---- root factoryctl-drivers" [ "$perms" = "srw-rw---- root factoryctl-drivers" ]
+
+connect builder 'session m39 00' builder
+check "a connection as builder: Permission denied" has builder "Permission denied"
+
+r0=$(runs)
+session no-baseline
+check "no baseline: first line refused no baseline" \
+    starts_with "$(first no-baseline)" "factoryctl: refused no baseline: run \`factoryctl accept config m39\`"
+check "no baseline: no session" [ "$(runs)" = "$r0" ]
+
+request=$(accept)
+nonce=${request#nonce }
+session first-accept
+check "accept config, then a connection: accepted <the nonce> first baseline" \
+    [ "$(first first-accept)" = "factoryctl: accepted $nonce first baseline" ]
+base=$(in_c stat -c '%U %a' /var/lib/factoryctl/m39/baseline.json 2>&1)
+dir=$(in_c stat -c '%U %a' /var/lib/factoryctl/m39 2>&1)
+say "   baseline: $base; its folder: $dir"
+check "the baseline file exists, root 0600 (its folder root 0700)" \
+    [ "$base $dir" = "root 600 root 700" ]
+
+r0=$(runs)
+session reused
+check "the same accept request again: refused, already used" \
+    starts_with "$(first reused)" "factoryctl: refused this accept request was already used"
+check "the same accept request again: no session" [ "$(runs)" = "$r0" ]
+withdraw
+
+r0=$(runs)
+session ready
+check "nothing changed: first line ready" [ "$(first ready)" = "factoryctl: ready" ]
+check "nothing changed: the stub's two lines" \
+    sh -c "grep -q '\"subtype\":\"init\",\"uid\":$(in_c id -u builder),\"user\":\"builder\",\"cwd\":\"/home/builder/Projects/m39\"' '$WORK/ready.out' && grep -qF '\"result\":\"stub\"' '$WORK/ready.out'"
+check "nothing changed: the session ran once, as builder" [ "$(runs)" = "$((r0 + 1))" ]
+check "nothing changed: last line factoryctl: exit 0" [ "$(last ready)" = "factoryctl: exit 0" ]
+check "nothing changed: exactly one exit line (the wrapper prints none)" \
+    [ "$(grep -c '^factoryctl: exit' "$WORK/ready.out")" = 1 ]
+check "after a session: no process of builder (the stub left one)" no_builder_processes
+
+# The same session with ExecStopPost= emptied by a drop-in: no exit line, so it is ExecStopPost's.
+as_root 'mkdir -p "/etc/systemd/system/factoryctl-session-m39@.service.d" && printf "[Service]\nExecStopPost=\n" > "/etc/systemd/system/factoryctl-session-m39@.service.d/nopost.conf" && systemctl daemon-reload'
+session no-post
+as_root 'rm -r "/etc/systemd/system/factoryctl-session-m39@.service.d" && systemctl daemon-reload'
+check "without ExecStopPost (a drop-in): ready, and no exit line at all" \
+    sh -c "[ \"\$(head -n1 '$WORK/no-post.out')\" = 'factoryctl: ready' ] && ! grep -q '^factoryctl: exit' '$WORK/no-post.out'"
+
+as_root 'echo 7 > /etc/stub-claude-exit'
+session exit7
+as_root 'rm -f /etc/stub-claude-exit'
+check "the stub exits 7: first line ready" [ "$(first exit7)" = "factoryctl: ready" ]
+check "the stub exits 7: last line factoryctl: exit 7" [ "$(last exit7)" = "factoryctl: exit 7" ]
+check "after a session: no process of builder" no_builder_processes
+
+as_builder 'cp -p .claude/settings.json /tmp/settings.json.keep; printf "{\"hooks\":{}}\n" > .claude/settings.json'
+r0=$(runs)
+session settings
+check "builder edits ~/.claude/settings.json: refused naming it" \
+    sh -c "head -n1 '$WORK/settings.out' | grep -q '^factoryctl: refused the build user.s configuration changed.*~/.claude/settings.json'"
+check "builder edits ~/.claude/settings.json: no session" [ "$(runs)" = "$r0" ]
+as_builder 'cp -p /tmp/settings.json.keep .claude/settings.json'
+
+as_builder 'printf "x\n" > Projects/CLAUDE.md'
+r0=$(runs)
+session above
+check "CLAUDE.md in the checkout's parent: refused naming it" \
+    sh -c "head -n1 '$WORK/above.out' | grep -q '^factoryctl: refused Claude Code instruction files above.*/home/builder/Projects/CLAUDE.md'"
+check "CLAUDE.md in the checkout's parent: no session" [ "$(runs)" = "$r0" ]
+as_builder 'rm Projects/CLAUDE.md'
+
+as_root 'mkdir -p "/etc/systemd/system/factoryctl-session-m39@.service.d" && printf "[Service]\nEnvironment=ANTHROPIC_API_KEY=placeholder\n" > "/etc/systemd/system/factoryctl-session-m39@.service.d/key.conf" && systemctl daemon-reload'
+r0=$(runs)
+session apikey
+check "ANTHROPIC_API_KEY in the unit's environment (a drop-in): refused" \
+    starts_with "$(first apikey)" "factoryctl: refused ANTHROPIC_API_KEY is set in the session service's environment"
+check "ANTHROPIC_API_KEY: no session" [ "$(runs)" = "$r0" ]
+as_root 'rm -r "/etc/systemd/system/factoryctl-session-m39@.service.d" && systemctl daemon-reload'
+
+as_builder 'ln -s /etc/shadow .claude/rules/x'
+r0=$(runs)
+session abslink
+check "a link ~/.claude/rules/x -> /etc/shadow: refused naming the link" \
+    sh -c "head -n1 '$WORK/abslink.out' | grep -q '^factoryctl: refused .*\.claude/rules/x'"
+check "a link to /etc/shadow: nothing about the target in the line" \
+    sh -c "! head -n1 '$WORK/abslink.out' | grep -q -e shadow -e 'root:'"
+check "a link to /etc/shadow: no session" [ "$(runs)" = "$r0" ]
+as_builder 'rm .claude/rules/x'
+
+as_builder 'printf "b\n" > .claude/rules/b && ln -s b .claude/rules/a'
+session rellink
+check "a link ~/.claude/rules/a -> b: refused as a change until accepted" \
+    sh -c "head -n1 '$WORK/rellink.out' | grep -q '^factoryctl: refused the build user.s configuration changed.*~/.claude/rules/a' && ! grep -q settings.json '$WORK/rellink.out'"
+request=$(accept)
+nonce=${request#nonce }
+session rellink-accept
+withdraw
+check "a link ~/.claude/rules/a -> b: accepted with an accept" \
+    sh -c "head -n1 '$WORK/rellink-accept.out' | grep -q '^factoryctl: accepted $nonce .*~/.claude/rules/a'"
+session rellink-ready
+check "a link ~/.claude/rules/a -> b: then ready" [ "$(first rellink-ready)" = "factoryctl: ready" ]
+
+as_builder 'cd Projects/m39 && git worktree add -q ../worktrees/area-00 -b area-00'
+session worktree
+check "builder runs git worktree add: the next connection is ready" \
+    [ "$(first worktree)" = "factoryctl: ready" ]
+
+r0=$(runs)
+t0=$(date +%s)
+connect driver - deadline
+t1=$(date +%s)
+say "   nothing sent: the reply ended after $((t1 - t0)) s"
+check "nothing sent: the wrapper refuses after about 30 s" \
+    sh -c "grep -q '^factoryctl: refused cannot read the request: no whole request line within 30 s' '$WORK/deadline.out' && [ $((t1 - t0)) -ge 29 ] && [ $((t1 - t0)) -le 40 ]"
+check "nothing sent: then the exit line" [ "$(last deadline)" = "factoryctl: exit 1" ]
+check "nothing sent: no session" [ "$(runs)" = "$r0" ]
+check "after every session: no process of builder" no_builder_processes
+
+say "== $PASSES passed, $FAILS failed"
+[ "$FAILS" = 0 ]
