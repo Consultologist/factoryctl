@@ -314,7 +314,7 @@ impl ShellRules {
             api_method: re(r#"(?i)(?:-X|--method)\s*=?\s*['"]?([A-Za-z]+)"#)?,
             api_field: re(r"(?i)\s(?:-f|--field|--raw-field|--input)")?,
             drive: re(
-                r#"(?:^|[\s/;&|(`'"])factoryctl(?:\s+-\S+)*\s+(?:run|stop|accept|grant|session)\b"#,
+                r#"(?:^|[\s/;&|(`'"])factoryctl(?:\s+-\S+)*\s+(?:run|stop|stage|accept|grant|session)\b"#,
             )?,
             forbid,
         })

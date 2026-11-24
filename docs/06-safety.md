@@ -217,7 +217,7 @@ tool calls inside subagents (*confirmed*).
 | pushing to the base branch | `git push` naming the configured base branch (`main`/`master`) |
 | pushing to the integration branch (**new, A6**) | `git push` naming the configured integration branch (it moves only through the gate's merges) |
 | moving branches through the API | `gh api … git/refs` with a non-GET method or any field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) |
-| driving the build (**new, A1**) | `factoryctl run`, `stop`, `accept`, `grant` and `session` (question 17), and opening the session socket |
+| driving the build (**new, A1**) | `factoryctl run`, `stop`, `stage`, `accept`, `grant` and `session` (question 17; `stage`: Decided, plan 3c build, 2026-11-24), and opening the session socket |
 | cloud CLIs | `[guard] forbid_commands` (M39: `az`) |
 
 The guard pattern-matches shell text, so a determined agent can fool it (an alias, a variable, a
