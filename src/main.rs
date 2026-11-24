@@ -8,6 +8,7 @@ use factoryctl::commands::{
 use factoryctl::driver::SystemMeta;
 use factoryctl::gate::run::SystemClock;
 use factoryctl::github::cli::GhCli;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -100,6 +101,7 @@ fn main() -> ExitCode {
                     &paths,
                     &commands::current_user(),
                     mode,
+                    std::io::stdout().is_terminal(),
                     args.area.as_deref(),
                     &SystemClock,
                     &|| false,

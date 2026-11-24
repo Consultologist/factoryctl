@@ -48,6 +48,8 @@ pub struct AreaPart {
     /// `passing`, `failing` or `pending`, for an open PR.
     pub checks: Option<&'static str>,
     pub last_commit: Option<CommitPart>,
+    /// Commits the area branch lacks from the integration branch; none without a branch.
+    pub behind_integration: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -188,6 +190,29 @@ fn checks_summary(cfg: &BuildConfig, runs: &CheckRuns) -> &'static str {
     }
 }
 
+/// `compare/<base>...<head>`: `/` stays between a branch's segments, each segment is encoded.
+fn compare_path(cfg: &BuildConfig, base: &str, head: &str) -> String {
+    let segs = |b: &str| b.split('/').map(enc).collect::<Vec<_>>().join("/");
+    format!("{}/compare/{}...{}", repo(cfg), segs(base), segs(head))
+}
+
+/// How many commits the area branch is behind the integration branch; a 404 (no branch) is none.
+fn behind_integration(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<u64>, GhError> {
+    let path = compare_path(cfg, &cfg.integration_branch, &area_branch(cfg, area));
+    match gh.call(Method::Get, &path, &[]) {
+        Ok(v) => v
+            .get("behind_by")
+            .and_then(serde_json::Value::as_u64)
+            .map(Some)
+            .ok_or_else(|| GhError {
+                status: None,
+                message: "the comparison has no number \"behind_by\"".to_string(),
+            }),
+        Err(e) if e.status == Some(404) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn last_commit(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<CommitPart>, GhError> {
     let path = format!("{}/branches/{}", repo(cfg), enc(&area_branch(cfg, area)));
     let v = match gh.call(Method::Get, &path, &[]) {
@@ -220,6 +245,7 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         pr: None,
         checks: None,
         last_commit: None,
+        behind_integration: None,
         error: None,
     };
     let Some(issue) = area_issue(gh, cfg, area)? else {
@@ -253,16 +279,12 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         part.checks = Some(checks_summary(cfg, &check_runs(gh, cfg, &detail.head_sha)?));
     }
     part.last_commit = last_commit(gh, cfg, area)?;
+    part.behind_integration = behind_integration(gh, cfg, area)?;
     Ok(part)
 }
 
 fn integration_part(gh: &dyn Gh, cfg: &BuildConfig) -> IntegrationPart {
-    let path = format!(
-        "{}/compare/{}...{}",
-        repo(cfg),
-        enc(&cfg.base_branch),
-        enc(&cfg.integration_branch)
-    );
+    let path = compare_path(cfg, &cfg.base_branch, &cfg.integration_branch);
     let number = |v: &serde_json::Value, key: &str| {
         v.get(key)
             .and_then(serde_json::Value::as_u64)
@@ -302,6 +324,7 @@ pub fn gather(env: &Env, gh: &dyn Gh, user: &str) -> Status {
                 pr: None,
                 checks: None,
                 last_commit: None,
+                behind_integration: None,
                 error: Some(e.to_string()),
             })
         })
@@ -353,18 +376,18 @@ pub fn run(
         } else {
             "last known"
         };
-        let mut line = format!("  {when}: run started {run}");
+        let mut line = format!("  {when}: run started {}", plain(run));
         if let Some(m) = d.mode {
             line.push_str(&format!(", {m}"));
         }
         if let Some(a) = &d.area {
-            line.push_str(&format!(", area {a}"));
+            line.push_str(&format!(", area {}", plain(a)));
         }
         if let Some(n) = d.session {
             line.push_str(&format!(", session {n}"));
         }
         if let Some(t) = &d.session_started {
-            line.push_str(&format!(" (started {t})"));
+            line.push_str(&format!(" (started {})", plain(t)));
         }
         if let Some(c) = d.last_exit {
             line.push_str(&format!(", last exit {c}"));
@@ -392,7 +415,10 @@ pub fn run(
     match (&d.grants, d.unreadable.get("grants")) {
         (_, Some(why)) => writeln!(out, "  grants: {}", style.yellow(why)),
         (Some(g), None) if !g.is_empty() => {
-            let list: Vec<String> = g.iter().map(|(a, n)| format!("area {a}: {n}")).collect();
+            let list: Vec<String> = g
+                .iter()
+                .map(|(a, n)| format!("area {}: {n}", plain(a)))
+                .collect();
             writeln!(out, "  grants: {}", list.join(", "))
         }
         _ => writeln!(out, "  grants: none"),
@@ -405,6 +431,7 @@ pub fn run(
     }
     .map_err(io)?;
     writeln!(out, "Areas:").map_err(io)?;
+    let i_branch = &status.integration.branch;
     for a in &status.areas {
         let text = match a.state {
             "built" => format!("built (PR #{})", a.pr.unwrap_or_default()),
@@ -423,7 +450,16 @@ pub fn run(
                     _ => "no PR yet".to_string(),
                 };
                 let commit = match &a.last_commit {
-                    Some(c) => format!("last commit {} at {}", short(&c.sha), c.date),
+                    Some(c) => {
+                        let behind = a
+                            .behind_integration
+                            .map_or(String::new(), |n| format!(", {n} behind {i_branch}"));
+                        format!(
+                            "last commit {} at {}{behind}",
+                            short(&c.sha),
+                            plain(&c.date)
+                        )
+                    }
                     None => "no branch yet".to_string(),
                 };
                 format!("in progress: {pr}; {commit}")

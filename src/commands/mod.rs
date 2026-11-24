@@ -242,17 +242,21 @@ pub fn current_user() -> String {
     }
 }
 
-/// Text from outside the process (a session's words, a GitHub title) with its control
-/// characters, other than newline and tab, replaced, so printing it cannot move the cursor or
-/// rewrite the screen.
+/// Text from outside the process (a session's words, a GitHub title) with every control
+/// character other than newline and tab made visible, so printing it cannot move the cursor,
+/// rewrite the screen or reach the clipboard. A C0 character becomes its Control Pictures
+/// symbol (ESC is U+241B), DEL becomes U+2421, and a C1 character becomes `\xNN`. Every view
+/// that prints such text goes through it.
 pub fn plain(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{0}'..='\u{1f}' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
+            '\u{7f}' => out.push('\u{2421}'),
+            '\u{80}'..='\u{9f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
 }

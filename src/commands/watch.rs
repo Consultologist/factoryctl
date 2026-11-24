@@ -75,8 +75,11 @@ pub fn render_line(line: &str) -> Vec<String> {
     entries
 }
 
-fn entries(mode: WatchMode, line: &str) -> Vec<String> {
+/// `raw` passes the bytes unchanged only when the output is not a terminal; to a terminal its
+/// control characters are made visible, as in every other view.
+fn entries(mode: WatchMode, terminal: bool, line: &str) -> Vec<String> {
     match mode {
+        WatchMode::Raw if terminal => vec![plain(line)],
         WatchMode::Raw => vec![line.to_string()],
         WatchMode::Text => render_line(line),
     }
@@ -93,6 +96,7 @@ pub fn run(
     paths: &StatePaths,
     user: &str,
     mode: WatchMode,
+    terminal: bool,
     area: Option<&str>,
     clock: &dyn Clock,
     stop: &dyn Fn() -> bool,
@@ -112,7 +116,10 @@ pub fn run(
             Ok(l) => l,
             Err(e) => return unreadable(path, user, &e, err),
         };
-        let all: Vec<String> = lines.iter().flat_map(|l| entries(mode, l)).collect();
+        let all: Vec<String> = lines
+            .iter()
+            .flat_map(|l| entries(mode, terminal, l))
+            .collect();
         for e in &all[all.len().saturating_sub(START_ENTRIES)..] {
             if !wrote(writeln!(out, "{e}"))? {
                 return Ok(());
@@ -121,16 +128,17 @@ pub fn run(
         wrote(out.flush())?;
     }
     loop {
+        // Look for a newer log first, then read the current one: whatever the old log held
+        // when the newer one was seen is printed before the switch.
+        let latest = newest().map_err(|e| format!("{}: {e}", paths.logs().display()))?;
         if let Some(t) = &mut tail {
             let path = current.clone().unwrap_or_default();
             let mut closed = false;
-            follow_once(t, &path, mode, out, &mut closed)?;
+            follow_once(t, &path, mode, terminal, out, &mut closed)?;
             if closed {
                 return Ok(());
             }
         }
-        // A newer log: the old one is read to its end first, then the new one from its start.
-        let latest = newest().map_err(|e| format!("{}: {e}", paths.logs().display()))?;
         if latest != current
             && let Some(path) = &latest
         {
@@ -153,6 +161,7 @@ fn follow_once(
     tail: &mut Tail,
     path: &Path,
     mode: WatchMode,
+    terminal: bool,
     out: &mut dyn Write,
     closed: &mut bool,
 ) -> Result<(), String> {
@@ -160,7 +169,7 @@ fn follow_once(
         .poll()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     for l in lines {
-        for e in entries(mode, &l) {
+        for e in entries(mode, terminal, &l) {
             if !wrote(writeln!(out, "{e}"))? {
                 *closed = true;
                 return Ok(());

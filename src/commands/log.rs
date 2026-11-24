@@ -179,21 +179,36 @@ fn field<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 /// last run that has a `run_ended` and no `run_started` (the state folder could not be made,
 /// exit 5), whichever is newer. `None` when there is no run in the file.
 fn current_run_start(lines: &[String]) -> Option<usize> {
-    let parsed: Vec<Option<serde_json::Value>> =
-        lines.iter().map(|l| serde_json::from_str(l).ok()).collect();
-    let event_of = |i: usize| parsed[i].as_ref().and_then(|v| field(v, "event"));
-    let run_of = |i: usize| parsed[i].as_ref().and_then(|v| field(v, "run"));
-    let started = (0..lines.len())
+    use std::collections::{HashMap, HashSet};
+    // One pass: the last run_started, each run's first line, the runs that have a run_started,
+    // and the runs that ended.
+    let mut started: Option<usize> = None;
+    let mut first: HashMap<String, usize> = HashMap::new();
+    let mut with_start: HashSet<String> = HashSet::new();
+    let mut ended: Vec<(usize, String)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
+            continue;
+        };
+        let (Some(event), Some(run)) = (field(&v, "event"), field(&v, "run")) else {
+            continue;
+        };
+        first.entry(run.to_string()).or_insert(i);
+        match event {
+            "run_started" => {
+                started = Some(i);
+                with_start.insert(run.to_string());
+            }
+            "run_ended" => ended.push((i, run.to_string())),
+            _ => {}
+        }
+    }
+    let orphan = ended
+        .iter()
         .rev()
-        .find(|&i| event_of(i) == Some("run_started"));
-    let orphan = (0..lines.len()).rev().find_map(|i| {
-        let run = run_of(i)?;
-        let ended = event_of(i) == Some("run_ended");
-        let has_start =
-            (0..lines.len()).any(|j| event_of(j) == Some("run_started") && run_of(j) == Some(run));
-        (ended && !has_start).then(|| (0..lines.len()).find(|&j| run_of(j) == Some(run)))
-    });
-    match (started, orphan.flatten()) {
+        .find(|(_, run)| !with_start.contains(run))
+        .and_then(|(_, run)| first.get(run).copied());
+    match (started, orphan) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     }

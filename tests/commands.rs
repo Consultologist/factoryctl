@@ -519,68 +519,6 @@ fn log_follow_prints_new_lines() {
     );
 }
 
-#[test]
-fn follow_waits_for_the_newline_of_a_partial_line() {
-    let fx = Fx::new();
-    write_events(
-        &fx,
-        "2026-11-23T08:00:00Z",
-        vec![("2026-11-23T08:00:00Z", started(&["00"]))],
-    );
-    let line = serde_json::to_string(&json!({
-        "format": 1, "time": "2026-11-23T09:00:00Z", "build": "m39",
-        "run": "2026-11-23T08:00:00Z", "event": "area_built", "area": "00", "pr": 12,
-        "merge_sha": "abc1234"
-    }))
-    .unwrap();
-    let (first, rest) = line.split_at(30);
-    let file = fx.paths.driver_log();
-    let (first, rest) = (first.to_string(), format!("{rest}\n"));
-    let clock = ScriptClock::new(move |n| {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&file)
-            .unwrap();
-        match n {
-            1 => f.write_all(first.as_bytes()).unwrap(),
-            3 => f.write_all(rest.as_bytes()).unwrap(),
-            _ => {}
-        }
-    });
-    let mut seen_after_partial = String::new();
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let stop_after_partial = || clock.sleeps() >= 2;
-    log::run(
-        &fx.paths,
-        "tester",
-        20,
-        Some((&clock, &stop_after_partial)),
-        &mut out,
-        &mut err,
-    )
-    .unwrap();
-    seen_after_partial.push_str(&string(out.clone()));
-    assert_eq!(
-        seen_after_partial.lines().count(),
-        1,
-        "partial line printed: {seen_after_partial}"
-    );
-    // Running on to the newline prints it.
-    let mut out2 = Vec::new();
-    let clock2 = ScriptClock::new(|_| {});
-    log::run(
-        &fx.paths,
-        "tester",
-        20,
-        Some((&clock2, &|| clock2.sleeps() >= 1)),
-        &mut out2,
-        &mut err,
-    )
-    .unwrap();
-    assert_eq!(string(out2).lines().count(), 1);
-}
-
 const ASSISTANT: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the plan."},{"type":"tool_use","name":"Bash","input":{"command":"cargo test","description":"run tests"}}]}}"#;
 const EDIT: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"src/a.rs","old_string":"x"}}]}}"#;
 const OTHER: &str =
@@ -602,6 +540,7 @@ fn watch_out(fx: &Fx, mode: watch::WatchMode, area: Option<&str>) -> String {
         &fx.paths,
         "tester",
         mode,
+        false,
         area,
         &clock,
         &|| clock.sleeps() >= 1,
@@ -704,6 +643,7 @@ fn watch_switches_logs() {
         &fx.paths,
         "tester",
         watch::WatchMode::Text,
+        false,
         None,
         &clock,
         &|| clock.sleeps() >= 4,
@@ -1048,6 +988,11 @@ fn status_gh(fx: &Fx) -> FakeGh {
         &format!("{REPO}/compare/main...m39-build"),
         Ok(json!({"behind_by": 0, "ahead_by": 5})),
     );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/m39-build...m39-area-01"),
+        Ok(json!({"behind_by": 2, "ahead_by": 3})),
+    );
     gh
 }
 
@@ -1095,14 +1040,14 @@ fn status_json_shape() {
             },
             "areas": [
                 {"area": "00", "state": "built", "issue": 5, "pr": 12, "checks": null,
-                 "last_commit": null, "error": null},
+                 "last_commit": null, "behind_integration": null, "error": null},
                 {"area": "01", "state": "in_progress", "issue": 6, "pr": 14, "checks": "passing",
                  "last_commit": {"sha": "abc1234def5678", "date": "2026-11-23T09:30:00Z"},
-                 "error": null},
+                 "behind_integration": 2, "error": null},
                 {"area": "02", "state": "blocked", "issue": 7, "pr": null, "checks": null,
-                 "last_commit": null, "error": null},
+                 "last_commit": null, "behind_integration": null, "error": null},
                 {"area": "03", "state": "not_started", "issue": null, "pr": null, "checks": null,
-                 "last_commit": null, "error": null}
+                 "last_commit": null, "behind_integration": null, "error": null}
             ],
             "integration": {"branch": "m39-build", "base": "main", "behind_by": 0,
                             "ahead_by": 5, "error": null}
@@ -1119,7 +1064,7 @@ fn status_text_says_what_each_area_is() {
     for want in [
         "Driver: not running",
         "00  built (PR #12)",
-        "01  in progress: PR #14, checks passing; last commit abc1234 at 2026-11-23T09:30:00Z",
+        "01  in progress: PR #14, checks passing; last commit abc1234 at 2026-11-23T09:30:00Z, 2 behind m39-build",
         "02  blocked: issue #7 needs a decision",
         "03  not started",
         "m39-build: 0 behind and 5 ahead of main",
@@ -1608,4 +1553,358 @@ fn foreground_wiring() {
     // A background run disables its service; the lock is free afterwards.
     assert_eq!(*disabled.lock().unwrap(), 1);
     assert!(!RunLock::is_held_in(&fx.lock_dir, "m39").unwrap());
+}
+
+// ---- fix round 1 ----
+
+/// Appends `text` to the file.
+fn append(path: &Path, text: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    f.write_all(text.as_bytes()).unwrap();
+}
+
+const EVENT_LINE: &str = r#"{"format":1,"time":"2026-11-23T09:00:00Z","build":"m39","run":"2026-11-23T08:00:00Z","event":"area_built","area":"00","pr":12,"merge_sha":"abc1234"}"#;
+
+#[test]
+fn events_and_watch_raw_print_a_split_line_once_when_whole() {
+    // One follower throughout: the first poll sees half a line, the second the rest.
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![("2026-11-23T08:00:00Z", started(&["00"]))],
+    );
+    let log_file = fx.paths.driver_log();
+    let (first, rest) = EVENT_LINE.split_at(40);
+    let (first, rest) = (first.to_string(), format!("{rest}\n"));
+    let printed_at = std::rc::Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+    let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::new()));
+    struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (out_c, at_c) = (out.clone(), printed_at.clone());
+    let clock = ScriptClock::new(move |n| {
+        // Called after the poll of round n-1: record how many lines were printed so far.
+        at_c.borrow_mut()
+            .push(String::from_utf8_lossy(&out_c.borrow()).lines().count());
+        match n {
+            1 => append(&log_file, &first),
+            3 => append(&log_file, &rest),
+            _ => {}
+        }
+    });
+    let mut err = Vec::new();
+    log::events(
+        &fx.paths,
+        "tester",
+        &clock,
+        &|| clock.sleeps() >= 5,
+        &mut Shared(out.clone()),
+        &mut err,
+    )
+    .unwrap();
+    let counts = printed_at.borrow().clone();
+    // Initial poll: the started line. After the half line (sleep 2 sees it): still 1. Whole: 2.
+    assert_eq!(
+        counts[..3],
+        [1, 1, 1],
+        "half a line was printed early: {counts:?}"
+    );
+    let text = String::from_utf8(out.borrow().clone()).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(
+        text.lines().filter(|l| *l == EVENT_LINE).count(),
+        1,
+        "{text}"
+    );
+
+    // The same through watch raw, over a session log.
+    let fx = Fx::new();
+    let path = write_session_log(&fx, "00", "20261123T080000Z", &[OTHER]);
+    let (first, rest) = ASSISTANT.split_at(25);
+    let (first, rest) = (first.to_string(), format!("{rest}\n"));
+    let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::new()));
+    let counts = std::rc::Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+    let (out_c, counts_c, p) = (out.clone(), counts.clone(), path.clone());
+    let clock = ScriptClock::new(move |n| {
+        counts_c
+            .borrow_mut()
+            .push(String::from_utf8_lossy(&out_c.borrow()).lines().count());
+        match n {
+            1 => append(&p, &first),
+            3 => append(&p, &rest),
+            _ => {}
+        }
+    });
+    watch::run(
+        &fx.paths,
+        "tester",
+        watch::WatchMode::Raw,
+        false,
+        None,
+        &clock,
+        &|| clock.sleeps() >= 5,
+        &mut Shared(out.clone()),
+        &mut err,
+    )
+    .unwrap();
+    let counts = counts.borrow().clone();
+    assert_eq!(
+        counts[..3],
+        [1, 1, 1],
+        "half a line was printed early: {counts:?}"
+    );
+    let text = String::from_utf8(out.borrow().clone()).unwrap();
+    assert_eq!(text, format!("{OTHER}\n{ASSISTANT}\n"), "once, whole");
+}
+
+#[test]
+fn events_follow_prints_a_line_appended_after_the_first_poll() {
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![("2026-11-23T08:00:00Z", started(&["00"]))],
+    );
+    let file = fx.paths.driver_log();
+    let clock = ScriptClock::new(move |n| {
+        if n == 1 {
+            append(&file, &format!("{EVENT_LINE}\n"));
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    log::events(
+        &fx.paths,
+        "tester",
+        &clock,
+        &|| clock.sleeps() >= 2,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let text = string(out);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().last(), Some(EVENT_LINE));
+}
+
+const OSC: &str = "\u{1b}]52;c;aGk=\u{7}";
+
+#[test]
+fn plain_makes_controls_visible() {
+    use factoryctl::commands::plain;
+    let rows = [
+        ("escape", "a\u{1b}[31mb", "a\u{241b}[31mb"),
+        ("bell", "a\u{7}b", "a\u{2407}b"),
+        ("carriage return", "a\rb", "a\u{240d}b"),
+        ("DEL", "a\u{7f}b", "a\u{2421}b"),
+        ("C1 CSI", "a\u{9b}b", "a\\x9bb"),
+        ("tab and newline stay", "a\tb\nc", "a\tb\nc"),
+        ("ordinary text", "naïve 日本", "naïve 日本"),
+    ];
+    for (name, input, want) in rows {
+        assert_eq!(plain(input), want, "row {name}");
+    }
+}
+
+#[test]
+fn watch_raw_is_unchanged_off_a_terminal_and_visible_on_one() {
+    let fx = Fx::new();
+    let line = format!(
+        r#"{{"type":"user","note":"x{}y"}}"#,
+        OSC.replace('\u{1b}', "\\u001b").replace('\u{7}', "\\u0007")
+    );
+    // A raw control byte in a non-JSON line (error output goes to the same file).
+    let hostile = format!("oops {OSC} done");
+    write_session_log(&fx, "00", "20261123T080000Z", &[&line, &hostile]);
+    let run = |terminal: bool| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let clock = ScriptClock::new(|_| {});
+        watch::run(
+            &fx.paths,
+            "tester",
+            watch::WatchMode::Raw,
+            terminal,
+            None,
+            &clock,
+            &|| clock.sleeps() >= 1,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        string(out)
+    };
+    assert_eq!(run(false), format!("{line}\n{hostile}\n"));
+    let shown = run(true);
+    assert!(
+        !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains("oops \u{241b}]52;c;aGk=\u{2407} done"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn text_views_never_print_a_control_character_from_outside() {
+    // watch text: a text block and a tool call carrying escapes.
+    let fx = status_fx();
+    let msg = json!({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": format!("hi {OSC}")},
+        {"type": "tool_use", "name": "Bash", "input": {"command": format!("echo {OSC}")}}
+    ]}})
+    .to_string();
+    write_session_log(&fx, "00", "20261123T080000Z", &[&msg]);
+    let out = watch_out(&fx, watch::WatchMode::Text, None);
+    assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    assert!(out.contains("hi \u{241b}]52"), "{out:?}");
+
+    // log: a GitHub-derived detail in an event.
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![(
+            "2026-11-23T09:00:00Z",
+            Event::StoppedForOwner {
+                area: "00".into(),
+                pr: None,
+                reason: factoryctl::events::OwnerReason::GithubError,
+                detail: format!("title {OSC}"),
+            },
+        )],
+    );
+    let (text, _) = log_show(&fx, 20);
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}') && text.contains("title \u{241b}"),
+        "{text:?}"
+    );
+    // status shows the same last event, and a GitHub error text, plain.
+    let mut out = Vec::new();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(&fx),
+        Err(factoryctl::github::GhError {
+            status: Some(500),
+            message: format!("boom {OSC}"),
+        }),
+    );
+    status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}'),
+        "{text:?}"
+    );
+    assert!(text.contains("boom \u{241b}"), "{text:?}");
+    // rulings: a comment's first line and a GitHub error.
+    let gh = rulings_gh(
+        &fx,
+        vec![comment(
+            "owner",
+            "2026-11-23T11:30:00Z",
+            "2026-11-23T11:30:00Z",
+            &format!("rule {OSC}"),
+        )],
+    );
+    let text = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}') && text.contains("rule \u{241b}"),
+        "{text:?}"
+    );
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(&fx),
+        Err(factoryctl::github::GhError {
+            status: Some(500),
+            message: format!("boom {OSC}"),
+        }),
+    );
+    let text = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(
+        !text.contains('\u{1b}') && text.contains("boom \u{241b}"),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn status_compare_paths_keep_slashes_between_segments() {
+    let mut fx = status_fx();
+    fx.cfg.base_branch = "release/2026 q4".into();
+    fx.cfg.integration_branch = "build/m39".into();
+    fx.cfg.areas.branch = "build/m39-area-{area}".into();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(&fx),
+        Ok(json!([issue_json(&fx, "01", 6, &[])])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/pulls?state=open&base=build%2Fm39&head=Consultologist%3Abuild%2Fm39-area-01&per_page=100&page=1"),
+        Ok(json!([])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/release/2026%20q4...build/m39"),
+        Ok(json!({"behind_by": 1, "ahead_by": 4})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/build/m39...build/m39-area-01"),
+        Ok(json!({"behind_by": 7, "ahead_by": 1})),
+    );
+    let got = status_json(&fx, gh);
+    assert_eq!(got["integration"]["behind_by"], 1, "{got}");
+    assert_eq!(got["integration"]["ahead_by"], 4, "{got}");
+    assert_eq!(got["areas"][1]["behind_integration"], 7, "{got}");
+}
+
+#[test]
+fn watch_prints_the_old_logs_last_lines_before_switching() {
+    let fx = Fx::new();
+    let old = write_session_log(&fx, "00", "20261123T080000Z", &[EDIT]);
+    let logs = fx.paths.logs();
+    let clock = ScriptClock::new(move |n| {
+        if n == 1 {
+            // In one step: the old log gets its last line and a newer log appears.
+            append(&old, &format!("{ASSISTANT}\n"));
+            std::fs::write(
+                logs.join("area-01-20261123T090000Z.jsonl"),
+                format!("{OTHER}\n{EDIT}\n"),
+            )
+            .unwrap();
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    watch::run(
+        &fx.paths,
+        "tester",
+        watch::WatchMode::Text,
+        false,
+        None,
+        &clock,
+        &|| clock.sleeps() >= 3,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(
+        string(out).lines().collect::<Vec<_>>(),
+        vec![
+            "→ Edit: src/a.rs",
+            "Reading the plan.",
+            "→ Bash: cargo test",
+            "=== area-01-20261123T090000Z.jsonl ===",
+            "→ Edit: src/a.rs",
+        ]
+    );
 }

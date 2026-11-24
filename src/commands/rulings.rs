@@ -46,7 +46,7 @@ pub fn run(
                 continue;
             }
             Err(e) => {
-                writeln!(out, "Area {a}: could not read: {e}").map_err(io)?;
+                writeln!(out, "Area {a}: could not read: {}", plain(&e.to_string())).map_err(io)?;
                 continue;
             }
         };
@@ -55,8 +55,9 @@ pub fn run(
             Err(e) => {
                 writeln!(
                     out,
-                    "Area {a} (issue #{}): could not read: {e}",
-                    issue.number
+                    "Area {a} (issue #{}): could not read: {}",
+                    issue.number,
+                    plain(&e.to_string())
                 )
                 .map_err(io)?;
                 continue;
