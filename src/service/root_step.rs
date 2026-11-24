@@ -9,11 +9,12 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{HomeLookup, SystemHomes, load_build};
-use crate::fingerprint::{self, Fingerprint, Sources};
+use crate::fingerprint::{self, Entry, Fingerprint, MAX_ENTRIES, Sources};
 use crate::service::above::instruction_files_above;
 use crate::service::{build_from_env, control_line};
 use crate::state::{StatePaths, is_nonce, read_accept_nonce};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -27,8 +28,14 @@ pub const BASELINE_ROOT: &str = "/var/lib/factoryctl";
 pub const BASELINE_FILE: &str = "baseline.json";
 /// The baseline file's format.
 const BASELINE_FORMAT: u32 = 1;
-/// The largest baseline file read (a fingerprint holds at most `MAX_ENTRIES` entries).
-const MAX_BASELINE: u64 = 512 * 1024 * 1024;
+/// The most bytes one entry of the baseline file takes: its key and a link's target are paths,
+/// each at most PATH_MAX (4096) bytes, and its other fields (kind, mode, owner, group, a 64-digit
+/// hash, the JSON around them) under 256 bytes: 2 * 4096 + 256 = 8448, rounded up to 8 KiB + 256.
+const MAX_BASELINE_ENTRY: u64 = 2 * 4096 + 256;
+/// The largest baseline file read: `MAX_ENTRIES` (100 000) entries of at most
+/// `MAX_BASELINE_ENTRY` bytes, 844.8 MB, plus 4 KiB for the format and the nonce. A larger file
+/// (a key JSON-escaped past PATH_MAX, say) is refused, never read in part.
+const MAX_BASELINE: u64 = MAX_ENTRIES as u64 * MAX_BASELINE_ENTRY + 4096;
 /// The most changed paths, errors or files named in one reason; the rest are counted.
 const MAX_NAMED: usize = 20;
 /// The exit code of a refusal: the session does not start.
@@ -61,6 +68,8 @@ struct BaselineIn {
 
 /// What the decision is made from, each as read (or why it could not be).
 pub struct RootInputs {
+    /// The build, named in the reasons.
+    pub build: String,
     /// `ANTHROPIC_API_KEY` is in the service's environment.
     pub env_api_key: bool,
     /// Claude Code instruction files above the checkout and the worktrees folder.
@@ -116,11 +125,11 @@ pub fn decide(i: RootInputs) -> RootDecision {
     if let (Some(b), Some(n)) = (&baseline, &request)
         && b.nonce == *n
     {
-        return Refuse(
-            "this accept request was already used: remove it and run factoryctl accept config \
-             <build> again"
-                .into(),
-        );
+        return Refuse(format!(
+            "this accept request was already used: remove it and run factoryctl accept config {} \
+             again",
+            i.build
+        ));
     }
     if !above.is_empty() {
         let files: Vec<String> = above.iter().map(|p| p.display().to_string()).collect();
@@ -137,11 +146,19 @@ pub fn decide(i: RootInputs) -> RootDecision {
                 paths: vec!["first baseline".into()],
                 new: now,
             },
-            None => Refuse("no baseline: run `factoryctl accept config <build>`".into()),
+            None => Refuse(format!(
+                "no baseline: run `factoryctl accept config {}`",
+                i.build
+            )),
         };
     };
+    let standard = standard_worktrees(&baseline.fingerprint, &now);
     let changes: Vec<String> = fingerprint::compare(&baseline.fingerprint, &now)
         .iter()
+        .filter(|c| {
+            let key = c.rsplit_once(" (").map_or(c.as_str(), |(k, _)| k);
+            !worktree_of(key).is_some_and(|n| standard.contains(n))
+        })
         .map(|k| shown(k))
         .collect();
     match (request, changes.is_empty()) {
@@ -152,7 +169,8 @@ pub fn decide(i: RootInputs) -> RootDecision {
         },
         (None, false) => Refuse(format!(
             "the build user's configuration changed since it was accepted (if the change is the \
-             owner's, run `factoryctl accept config <build>`), {} paths: {}",
+             owner's, run `factoryctl accept config {}`), {} paths: {}",
+            i.build,
             changes.len(),
             named(&changes, ", ")
         )),
@@ -163,6 +181,66 @@ pub fn decide(i: RootInputs) -> RootDecision {
         },
         (None, true) => Ready,
     }
+}
+
+/// The fingerprint keys of a worktree named `<n>`: `worktree:<n>/…` (seen from its folder), and
+/// `checkout/.git/worktrees/<n>` and below (its git dir in the main checkout).
+const WORKTREE_GIT_DIRS: &str = "checkout/.git/worktrees/";
+
+/// The worktree a fingerprint key belongs to, if it is one of a worktree's keys.
+fn worktree_of(key: &str) -> Option<&str> {
+    if let Some(rest) = key.strip_prefix("worktree:") {
+        return rest.split_once('/').map(|(n, _)| n);
+    }
+    let rest = key.strip_prefix(WORKTREE_GIT_DIRS)?;
+    Some(rest.split_once('/').map_or(rest, |(n, _)| n))
+}
+
+/// The worktrees added or removed since the baseline exactly as `git worktree add` makes one, so
+/// that each area's new worktree (docs/03) is not a change. A worktree counts when it is in only
+/// one of the two fingerprints and its entries there are the standard shape: the worktree's
+/// `.git` file, `commondir` and `gitdir` (seen from the worktree and from the main checkout) as
+/// files (their contents checked by `collect`), and every other entry absent (`config`,
+/// `config.worktree`, `hooks`). Any other entry, and any change to a worktree in both, counts.
+fn standard_worktrees<'a>(baseline: &'a Fingerprint, now: &'a Fingerprint) -> BTreeSet<&'a str> {
+    let present = |f: &'a Fingerprint| -> BTreeSet<&'a str> {
+        f.0.iter()
+            .filter(|(_, e)| !matches!(e, Entry::Absent))
+            .filter_map(|(k, _)| worktree_of(k))
+            .collect()
+    };
+    let (before, after) = (present(baseline), present(now));
+    before
+        .symmetric_difference(&after)
+        .copied()
+        .filter(|n| {
+            let side = if after.contains(n) { now } else { baseline };
+            standard_shape(side, n)
+        })
+        .collect()
+}
+
+/// Are `n`'s entries in `f` exactly the standard shape of a new worktree?
+fn standard_shape(f: &Fingerprint, n: &str) -> bool {
+    let files = [
+        format!("worktree:{n}/.git"),
+        format!("worktree:{n}/.git/commondir"),
+        format!("worktree:{n}/.git/gitdir"),
+        format!("{WORKTREE_GIT_DIRS}{n}/commondir"),
+        format!("{WORKTREE_GIT_DIRS}{n}/gitdir"),
+    ];
+    let mut seen = 0;
+    for (key, entry) in &f.0 {
+        if worktree_of(key) != Some(n) {
+            continue;
+        }
+        match entry {
+            Entry::File { .. } if files.contains(key) => seen += 1,
+            Entry::Absent => {}
+            _ => return false,
+        }
+    }
+    seen == files.len()
 }
 
 /// A fingerprint key as shown: `home/<path>` is `~/<path>`.
@@ -277,6 +355,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let request = read_accept_nonce(&StatePaths::for_build(&cfg).accept_config());
 
     let d = decide(RootInputs {
+        build: cfg.name.clone(),
         env_api_key: env.env_api_key,
         above,
         now,
@@ -285,7 +364,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     });
     if let RootDecision::Accept { nonce, new, .. } = &d {
         // `dir` is Ok here: an error reading the baseline is a refusal.
-        let written = dir.and_then(|d| {
+        let written = dir.map_err(BaselineWriteError::NotRecorded).and_then(|d| {
             write_baseline(
                 &d,
                 &Baseline {
@@ -294,8 +373,19 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                 },
             )
         });
-        if let Err(e) = written {
-            return Refuse(format!("the new baseline could not be recorded: {e}"));
+        match written {
+            Ok(()) => {}
+            Err(BaselineWriteError::NotRecorded(e)) => {
+                return Refuse(format!("the new baseline could not be recorded: {e}"));
+            }
+            Err(BaselineWriteError::MaybeRecorded(e)) => {
+                return Refuse(format!(
+                    "the new baseline could not be made durable: {e}; the baseline may already \
+                     be recorded; if the next session says the request was already used, run \
+                     factoryctl accept config {} again",
+                    cfg.name
+                ));
+            }
         }
     }
     d
@@ -466,10 +556,19 @@ pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String>
     }))
 }
 
+/// Why the baseline was not recorded: before the rename (the old baseline stands), or after it
+/// (syncing the folder failed: the new baseline may or may not survive a crash).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineWriteError {
+    NotRecorded(String),
+    MaybeRecorded(String),
+}
+
 /// Records `b` as the baseline in `dir`, atomically: a new temporary file in `dir` (never one
 /// that exists, never through a link), mode `0600`, written and synced, renamed over the
 /// baseline, then `dir` synced. A temporary file it made is removed on failure.
-pub fn write_baseline(dir: &Path, b: &Baseline) -> Result<(), String> {
+pub fn write_baseline(dir: &Path, b: &Baseline) -> Result<(), BaselineWriteError> {
+    use BaselineWriteError::{MaybeRecorded, NotRecorded};
     let path = dir.join(BASELINE_FILE);
     let tmp = dir.join(format!("{BASELINE_FILE}.tmp-{}", std::process::id()));
     let bytes = serde_json::to_vec(&BaselineOut {
@@ -477,23 +576,25 @@ pub fn write_baseline(dir: &Path, b: &Baseline) -> Result<(), String> {
         fingerprint: &b.fingerprint,
         nonce: &b.nonce,
     })
-    .map_err(|e| format!("the baseline {}: {e}", path.display()))?;
+    .map_err(|e| NotRecorded(format!("the baseline {}: {e}", path.display())))?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        .map_err(|e| NotRecorded(format!("{}: {e}", tmp.display())))?;
     let result = (|| {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        File::open(dir)?.sync_all()
+        fs::rename(&tmp, &path)
     })();
-    result.map_err(|e| {
+    if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
-        format!("the baseline {}: {e}", path.display())
-    })
+        return Err(NotRecorded(format!("the baseline {}: {e}", path.display())));
+    }
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| MaybeRecorded(format!("syncing the folder {}: {e}", dir.display())))
 }

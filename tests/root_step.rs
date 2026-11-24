@@ -61,6 +61,7 @@ fn baseline(f: Fingerprint) -> Result<Option<Baseline>, String> {
 /// Inputs with nothing wrong: no key, nothing above, the baseline equal to now, no request.
 fn clean() -> RootInputs {
     RootInputs {
+        build: "m39".into(),
         env_api_key: false,
         above: Ok(vec![]),
         now: Ok(base()),
@@ -91,7 +92,7 @@ fn decide_table() {
             },
             Want::Refuse(&[
                 "~/.claude/settings.json (changed)",
-                "factoryctl accept config",
+                "factoryctl accept config m39",
             ]),
         ),
         (
@@ -109,7 +110,7 @@ fn decide_table() {
                 baseline: Ok(None),
                 ..clean()
             },
-            Want::Refuse(&["no baseline: run `factoryctl accept config <build>`"]),
+            Want::Refuse(&["no baseline: run `factoryctl accept config m39`"]),
         ),
         (
             "no_baseline_with_request_records_first",
@@ -190,7 +191,7 @@ fn decide_table() {
                 ..clean()
             },
             Want::Refuse(&[
-                "this accept request was already used: remove it and run factoryctl accept config <build> again",
+                "this accept request was already used: remove it and run factoryctl accept config m39 again",
             ]),
         ),
     ];
@@ -335,6 +336,31 @@ fn regex_free_strip(s: &str) -> String {
     out
 }
 
+/// C1 controls and the bidi overrides and isolates, which reach the owner's terminal and
+/// notifications, are escaped as `\u{XXXX}`; other characters are not.
+#[test]
+fn unicode_controls_escaped() {
+    let body = "a\u{80}b\u{9f}c\u{202a}d\u{202e}e\u{2066}f\u{2069}g\u{a0}h\u{2029}i\u{202f}";
+    assert_eq!(
+        control_line("refused ", body.as_bytes()),
+        "factoryctl: refused a\\u{0080}b\\u{009f}c\\u{202a}d\\u{202e}e\\u{2066}f\\u{2069}g\u{a0}h\u{2029}i\u{202f}\n"
+    );
+    // Never cut inside one.
+    for len in 4080..4100 {
+        let line = control_line("refused ", "\u{202e}".repeat(len).as_bytes());
+        one_line(&line);
+        let rest = line
+            .strip_prefix("factoryctl: refused ")
+            .unwrap()
+            .strip_suffix("…\n")
+            .unwrap();
+        assert!(
+            rest.len().is_multiple_of(8) && rest.ends_with("\\u{202e}"),
+            "{len}: {rest:?}"
+        );
+    }
+}
+
 #[test]
 fn escapes() {
     assert_eq!(
@@ -444,10 +470,7 @@ fn assert_refused(got: &(String, ExitCode), part: &str) {
 #[test]
 fn no_baseline_refused_then_first_recorded() {
     let w = World::new();
-    assert_refused(
-        &w.run(),
-        "no baseline: run `factoryctl accept config <build>`",
-    );
+    assert_refused(&w.run(), "no baseline: run `factoryctl accept config m39`");
     let w = w.accepted();
     // The baseline: root's (here the test's user), 0600 in a 0700 folder, with the nonce.
     let dir = w.baseline_dir();
@@ -598,7 +621,7 @@ fn long_changes_fit_one_line() {
         fs::write(w.home().join(".claude/rules").join(name), "x").unwrap();
     }
     let got = w.run();
-    assert_refused(&got, "accept config <build>`), 30 paths: ");
+    assert_refused(&got, "accept config m39`), 30 paths: ");
     assert_refused(&got, "and 10 more");
     // Longer names: cut to one line, the count still shown.
     let w = World::new().accepted();
@@ -634,6 +657,121 @@ fn worktrees_fingerprinted() {
     assert_refused(&w.run(), "worktree:a1/.git/hooks/pre-push (added)");
 }
 
+/// Runs `git` in `dir` with no user or system config (so nothing on this machine, signing
+/// included, takes part) and no network.
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A world whose checkout is a real git repository with one commit, accepted.
+fn git_world() -> World {
+    let w = World::new();
+    fs::remove_dir_all(w.checkout().join(".git")).unwrap();
+    git(&w.checkout(), &["init", "-q", "-b", "main"]);
+    git(
+        &w.checkout(),
+        &["commit", "-q", "--allow-empty", "-m", "start"],
+    );
+    fs::create_dir_all(w.worktrees()).unwrap();
+    w.accepted()
+}
+
+/// `git worktree add <worktrees>/<name>`, as an area's first session does (docs/03).
+fn add_worktree(w: &World, name: &str) {
+    let wt = w.worktrees().join(name);
+    git(
+        &w.checkout(),
+        &["worktree", "add", "-q", "-b", name, wt.to_str().unwrap()],
+    );
+}
+
+#[test]
+fn new_standard_worktree_ready() {
+    let w = git_world();
+    add_worktree(&w, "area-01");
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    add_worktree(&w, "area-02");
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+#[test]
+fn removed_worktree_ready() {
+    let w = git_world();
+    add_worktree(&w, "area-01");
+    // Accepted with the worktree in the baseline, then removed.
+    w.request(&NONCE.replace('0', "5"));
+    assert!(w.run().0.starts_with("factoryctl: accepted "));
+    w.unrequest();
+    git(&w.checkout(), &["worktree", "remove", "area-01"]);
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+#[test]
+fn new_worktree_with_config_worktree_refused() {
+    let w = git_world();
+    add_worktree(&w, "area-01");
+    fs::write(
+        w.checkout().join(".git/worktrees/area-01/config.worktree"),
+        "[core]\n\tfilemode = true\n",
+    )
+    .unwrap();
+    let got = w.run();
+    assert_refused(
+        &got,
+        "checkout/.git/worktrees/area-01/config.worktree (added)",
+    );
+    assert_refused(&got, "worktree:area-01/.git/config.worktree (added)");
+}
+
+/// A checkout has no Claude Code entry of its own in the fingerprint (`.claude/` in a checkout is
+/// the repository's, checked by the tamper check); the nearest is a worktree's own `hooks/`.
+#[test]
+fn new_worktree_with_hooks_refused() {
+    let w = git_world();
+    add_worktree(&w, "area-01");
+    let hooks = w.checkout().join(".git/worktrees/area-01/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(hooks.join("pre-commit"), "#!/bin/sh\n").unwrap();
+    assert_refused(&w.run(), "worktree:area-01/.git/hooks (added)");
+}
+
+#[test]
+fn changed_existing_worktree_refused() {
+    let w = git_world();
+    add_worktree(&w, "area-01");
+    w.request(&NONCE.replace('0', "6"));
+    assert!(w.run().0.starts_with("factoryctl: accepted "));
+    w.unrequest();
+    fs::write(
+        w.checkout().join(".git/worktrees/area-01/config.worktree"),
+        "[core]\n",
+    )
+    .unwrap();
+    assert_refused(&w.run(), "worktree:area-01/.git/config.worktree (added)");
+    // A worktree in the baseline whose gitdir changed is a change too.
+    fs::remove_file(w.checkout().join(".git/worktrees/area-01/config.worktree")).unwrap();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    fs::set_permissions(
+        w.checkout().join(".git/worktrees/area-01/gitdir"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert_refused(&w.run(), "worktree:area-01/.git/gitdir (changed)");
+}
+
 #[test]
 fn worktree_link_refused() {
     let w = World::new().accepted();
@@ -653,6 +791,9 @@ fn worktrees_folder_link_refused() {
 
 #[test]
 fn unreadable_worktrees_folder_refused() {
+    if nix::unistd::geteuid().is_root() {
+        return; // root reads a mode-000 folder
+    }
     let w = World::new().accepted();
     fs::create_dir_all(w.worktrees()).unwrap();
     fs::set_permissions(w.worktrees(), fs::Permissions::from_mode(0o000)).unwrap();
@@ -860,4 +1001,16 @@ fn session_fingerprint_command() {
         );
         one_line(&stdout);
     }
+}
+
+/// Only the route before clap runs the root step: through clap, `session` is unknown, and its
+/// `--help` exits non-zero.
+#[test]
+fn session_through_clap_refused() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_factoryctl"))
+        .args(["--color", "never", "session", "--help"])
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.status.code().is_some(), "{out:?}");
 }
