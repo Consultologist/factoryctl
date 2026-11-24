@@ -515,8 +515,9 @@ impl Walker {
     }
 
     /// A checkout's `.git/config` and `.git/hooks/` (through a `.git` file's `gitdir:` line when
-    /// it is one), and for the main checkout (`worktree` `None`; otherwise the worktree folder's
-    /// name) every `.git/worktrees/<n>/config`.
+    /// it is one), and for a `.git` folder (the main checkout's, `worktree` `None`; or a worktree
+    /// folder's, named `worktree`, which is then a full repository) every
+    /// `.git/worktrees/<n>/config`.
     fn checkout(&mut self, folder: &Path, prefix: &str, worktree: Option<&str>) {
         let root = match open_source(folder) {
             Ok(fd) => Folder {
@@ -553,9 +554,23 @@ impl Walker {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&git_key))),
                 };
-                self.git_dir(&git, &git_key, main);
-                if main {
-                    self.main_worktrees(&git, &git_key);
+                // A worktree folder holding a `.git` folder is a full repository, not a worktree:
+                // read with the main checkout's rules, its own `worktrees/<n>` naming it as their
+                // common dir for the time of it.
+                let own = if main {
+                    None
+                } else if is_clean_absolute(&root.path) {
+                    Some(self.main_git.replace(root.path.join(".git")))
+                } else {
+                    return self.fail(format!(
+                        "{}: not a clean absolute path (no `.`, `..`, `//` or trailing `/`)",
+                        shown(prefix)
+                    ));
+                };
+                self.git_dir(&git, &git_key, true);
+                self.main_worktrees(&git, &git_key);
+                if let Some(checkout_git) = own {
+                    self.main_git = checkout_git;
                 }
             }
             Ok(Kind::File) => {

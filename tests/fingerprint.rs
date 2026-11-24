@@ -641,6 +641,46 @@ fn repo_hook_fingerprinted() {
     assert!(fp.0.contains_key("repo:Projects/y/.git/hooks/pre-commit"));
 }
 
+/// A worktree folder holding a `.git` folder is a full repository, not a worktree: it is read
+/// with the main checkout's rules, its own `.git/worktrees/<n>/` included.
+#[test]
+fn worktree_with_git_folder_read_as_a_main_checkout() {
+    let f = Fixture::new();
+    let git = f.worktree("w").join(".git");
+    fs::create_dir_all(git.join("hooks")).unwrap();
+    fs::write(git.join("config"), "[core]\n").unwrap();
+    let admin = git.join("worktrees/x");
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    fs::write(admin.join("config"), "[core]\n").unwrap();
+    let fp = collect(&f.sources()).unwrap_or_else(|e| panic!("{}", joined(&e)));
+    assert!(
+        fp.0.contains_key("worktree:w/.git/worktrees/x/config"),
+        "{:?}",
+        fp.0.keys()
+    );
+    fs::write(admin.join("config"), "[core]\n\thooksPath = h\n").unwrap();
+    let errors = f.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("worktree:w/.git/worktrees/x/config: core.hookspath")),
+        "{}",
+        joined(&errors)
+    );
+    fs::write(admin.join("config"), "[core]\n").unwrap();
+    fs::write(git.join("commondir"), "../../../checkout/.git\n").unwrap();
+    let errors = f.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e
+                .starts_with("worktree:w/.git/commondir: the main .git names another common dir")),
+        "{}",
+        joined(&errors)
+    );
+}
+
 #[test]
 fn repo_config_allow_list() {
     let rows: Vec<(&str, Change, &str)> = vec![

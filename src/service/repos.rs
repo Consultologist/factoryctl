@@ -9,7 +9,9 @@
 //! (held open) and checked to be a folder, a link is never entered, and a `.git` that is a link
 //! is an error.
 
+use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::fingerprint::{Kind, kind, list_at_most, open_dir, open_source};
@@ -36,14 +38,14 @@ pub fn find_repositories(
 
 /// The git repositories in the persistent folders `binds`, sorted: every folder, a bind itself
 /// included, that holds a `.git` folder. Two `.git` entries are left to the checkout's rules
-/// (docs: 3b) and not searched: the checkout's own, and the `.git` file of each folder directly
-/// in the worktrees folder (a worktree). Everything else in the checkout and the worktrees is
-/// searched like any folder.
+/// (docs: 3b) rather than found: the checkout's own, and the `.git` of each folder directly in
+/// the worktrees folder (a worktree, or a full repository there). Everything else in the checkout
+/// and the worktrees is searched like any folder, and so is the inside of every `.git` folder.
 ///
 /// Errors, every one returned: any other `.git` that is not a folder (a file, a link, anything
-/// else); a bare repository (a folder holding a regular file `HEAD` and folders `objects` and
-/// `refs`); a folder that cannot be opened or listed; a folder deeper than
-/// [`MAX_SEARCH_DEPTH`]; more than `max_entries` entries listed in all.
+/// else); a folder that git could take for a git dir ([`GIT_DIR_NAMES`]); a folder that cannot
+/// be opened or listed; a folder deeper than [`MAX_SEARCH_DEPTH`]; more than `max_entries`
+/// entries listed in all.
 pub fn find_repositories_limited(
     binds: &[PathBuf],
     checkout: &Path,
@@ -61,7 +63,7 @@ pub fn find_repositories_limited(
     };
     for bind in binds {
         match open_source(bind) {
-            Ok(fd) => s.folder(&fd, bind, bind, 0),
+            Ok(fd) => s.folder(&fd, bind, bind, 0, Place::Work),
             Err(e) => s.errors.push(format!(
                 "the persistent folder {}: cannot open it without following a link: {e}",
                 bind.display()
@@ -79,6 +81,49 @@ pub fn find_repositories_limited(
     }
 }
 
+/// What makes a folder a git dir to git, by names alone: `HEAD` with any of these, whatever
+/// the kinds of either (git's `is_git_directory` follows links and takes a `commondir` in place
+/// of `objects` and `refs`, so no check of kinds is safe).
+const GIT_DIR_NAMES: &[&str] = &["objects", "refs", "commondir"];
+
+/// Where a folder is, for the git dir rule ([`GIT_DIR_NAMES`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Anywhere but the places below: the rule applies.
+    Work,
+    /// A `.git` folder itself: a git dir by design, fingerprinted by the checkout's rules.
+    GitTop,
+    /// A git dir's `worktrees/` folder: the rule applies.
+    Admins,
+    /// A folder of a git dir's `worktrees/` (`worktrees/<n>`): a git dir by design
+    /// (`HEAD` with `commondir`), fingerprinted by the checkout's rules.
+    Admin,
+    /// A git dir's `logs/`: git keeps `HEAD` and `refs/` there, so only `objects` and
+    /// `commondir` beside `HEAD` are refused.
+    Logs,
+}
+
+impl Place {
+    /// The place of the folder `name` in a folder at this place.
+    fn child(self, name: &OsStr) -> Place {
+        match (self, name.as_bytes()) {
+            (Place::GitTop | Place::Admin, b"logs") => Place::Logs,
+            (Place::GitTop, b"worktrees") => Place::Admins,
+            (Place::Admins, _) => Place::Admin,
+            _ => Place::Work,
+        }
+    }
+
+    /// The names that, beside `HEAD`, make a folder here refused.
+    fn refused_beside_head(self) -> &'static [&'static str] {
+        match self {
+            Place::GitTop | Place::Admin => &[],
+            Place::Logs => &["objects", "commondir"],
+            Place::Work | Place::Admins => GIT_DIR_NAMES,
+        }
+    }
+}
+
 struct Search<'a> {
     checkout: &'a Path,
     worktrees: &'a Path,
@@ -92,10 +137,10 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    /// The folder `fd`, at `path`, `depth` below `bind`: a repository if it holds a `.git`
-    /// folder, refused if it is a bare repository, and its folders searched in turn (never a
-    /// `.git`, never a link).
-    fn folder(&mut self, fd: &OwnedFd, path: &Path, bind: &Path, depth: usize) {
+    /// The folder `fd`, at `path`, `depth` below `bind`, at `place`: a repository if it holds a
+    /// `.git` folder, refused if git could take it for a git dir, and its folders (its `.git`
+    /// folder included, never a link) searched in turn.
+    fn folder(&mut self, fd: &OwnedFd, path: &Path, bind: &Path, depth: usize, place: Place) {
         if self.full {
             return;
         }
@@ -108,7 +153,13 @@ impl Search<'_> {
         }
         let names = match list_at_most(fd, self.max_entries) {
             Ok(names) => names,
-            Err(e) => return self.errors.push(format!("{}: {e}", path.display())),
+            Err(e) => {
+                return self.errors.push(format!(
+                    "the persistent folder {}: {}: {e}",
+                    bind.display(),
+                    path.display()
+                ));
+            }
         };
         self.entries += names.len();
         if self.entries > self.max_entries {
@@ -130,33 +181,32 @@ impl Search<'_> {
                     .push(format!("{}: cannot read: {e}", path.join(&name).display())),
             }
         }
-        let has = |want: &str, file: bool| {
-            kinds.iter().any(|(n, k)| {
-                n == want
-                    && match k {
-                        Kind::File => file,
-                        Kind::Dir(_) => !file,
-                        _ => false,
-                    }
-            })
-        };
-        if has("HEAD", true) && has("objects", false) && has("refs", false) {
+        let has = |want: &str| kinds.iter().any(|(n, _)| n == want);
+        let beside: Vec<&str> = place
+            .refused_beside_head()
+            .iter()
+            .copied()
+            .filter(|n| has(n))
+            .collect();
+        if has("HEAD") && !beside.is_empty() {
             self.errors.push(format!(
-                "{}: a bare repository, whose config and hooks the root step does not \
-                 fingerprint",
-                path.display()
+                "{}: holds HEAD with {}, so git could take it for a git dir, which the root \
+                 step does not fingerprint",
+                path.display(),
+                beside.join(", ")
             ));
         }
         for (name, k) in &kinds {
             let child = path.join(name);
+            let mut sub_place = place.child(name);
             if name == ".git" {
                 self.git_entry(path, &child, k);
-                continue;
+                sub_place = Place::GitTop;
             }
             // A file is not a repository; a link is never entered.
             if let Kind::Dir(_) = k {
                 match open_dir(fd, name) {
-                    Ok(sub) => self.folder(&sub, &child, bind, depth + 1),
+                    Ok(sub) => self.folder(&sub, &child, bind, depth + 1, sub_place),
                     Err(e) => self
                         .errors
                         .push(format!("{}: cannot open: {e}", child.display())),

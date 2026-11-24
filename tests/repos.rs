@@ -119,8 +119,9 @@ fn too_deep_refused() {
     refused(&h, &deep, "deeper than");
 }
 
-/// Only the checkout's own `.git` and each worktree's own `.git` file are left to the
-/// checkout's rules: the rest of the checkout and of the worktrees is searched like any folder.
+/// Only the checkout's own `.git` and each worktree's own `.git` are left to the checkout's
+/// rules: the rest of the checkout and of the worktrees, and the inside of those `.git` folders,
+/// is searched like any folder.
 #[test]
 fn checkout_and_worktree_git_skipped_not_their_folders() {
     let h = Home::new();
@@ -133,8 +134,9 @@ fn checkout_and_worktree_git_skipped_not_their_folders() {
         h.repo("wt/w1/sub"),
         h.repo("other"),
     ];
-    // The checkout's `.git` itself is not searched.
+    // The checkout's `.git` is left to its rules, but what is inside it is searched.
     fs::create_dir_all(h.checkout().join(".git/modules/m/.git")).unwrap();
+    want.push(h.checkout().join(".git/modules/m"));
     want.sort();
     assert_eq!(h.find().unwrap(), want);
 }
@@ -158,26 +160,149 @@ fn git_file_outside_worktrees_refused() {
     }
 }
 
+type Plant = fn(&Home) -> PathBuf;
+
+fn write(p: PathBuf, text: &str) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, text).unwrap();
+}
+
+/// A folder holding `HEAD` with `objects`, `refs` or `commondir`, whatever their kinds, may be
+/// a git dir to git (`is_git_directory` is looser than any check of kinds): refused by names
+/// alone, naming the folder, wherever the search goes, inside a `.git` folder too.
 #[test]
-fn bare_repository_refused() {
-    for rel in ["b.git", "co/sub/b", "wt/w1/b", "deep/er/still/b"] {
+fn git_dir_by_names_refused() {
+    let rows: Vec<(&str, Plant)> = vec![
+        ("a bare repository", |h| {
+            let b = h.bind().join("b.git");
+            fs::create_dir_all(b.join("objects")).unwrap();
+            fs::create_dir_all(b.join("refs")).unwrap();
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            b
+        }),
+        ("(a) objects a link to a folder", |h| {
+            let b = h.bind().join("co/sub/a");
+            let elsewhere = h.tmp.path().join("objects");
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::create_dir_all(b.join("refs")).unwrap();
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            symlink(&elsewhere, b.join("objects")).unwrap();
+            b
+        }),
+        ("(b) HEAD and commondir only", |h| {
+            let b = h.bind().join("wt/w1/b");
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            write(b.join("commondir"), "../../co/.git\n");
+            b
+        }),
+        ("(c) objects and refs executable files", |h| {
+            let b = h.bind().join("deep/er/still/c");
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            for name in ["objects", "refs"] {
+                write(b.join(name), "");
+                fs::set_permissions(b.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            b
+        }),
+        ("(d) HEAD a link", |h| {
+            let b = h.bind().join("d");
+            fs::create_dir_all(b.join("objects")).unwrap();
+            write(b.join("refs/heads/main"), "0\n");
+            symlink("refs/heads/main", b.join("HEAD")).unwrap();
+            b
+        }),
+        ("planted in a found repository's .git", |h| {
+            let b = h.repo("r").join(".git/foo/bar");
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            write(b.join("commondir"), "../..\n");
+            b
+        }),
+        ("planted in the checkout's .git", |h| {
+            let b = h.checkout().join(".git/x");
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            fs::create_dir_all(b.join("refs")).unwrap();
+            b
+        }),
+        ("planted in a worktree admin folder", |h| {
+            let b = h.checkout().join(".git/worktrees/w1/y");
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            fs::create_dir_all(b.join("refs")).unwrap();
+            b
+        }),
+        ("a .git's logs holding objects", |h| {
+            let b = h.repo("r").join(".git/logs");
+            write(b.join("HEAD"), "ref: refs/heads/main\n");
+            fs::create_dir_all(b.join("refs")).unwrap();
+            fs::create_dir_all(b.join("objects")).unwrap();
+            b
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (name, plant) in rows {
         let h = Home::new();
         h.repo("co");
         h.worktree("w1");
-        let bare = h.bind().join(rel);
-        fs::create_dir_all(bare.join("objects")).unwrap();
-        fs::create_dir_all(bare.join("refs")).unwrap();
-        fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        refused(&h, &bare, "a bare repository");
+        let folder = plant(&h);
+        let shown = folder.display().to_string();
+        match h.find() {
+            Ok(found) => failures.push(format!("{name}: accepted, {found:?}")),
+            Err(errors) => {
+                if !errors
+                    .iter()
+                    .any(|e| e.contains(&format!("{shown}: holds HEAD")))
+                {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
     }
-    // A folder holding only some of them, or `HEAD` as a folder, is not one.
+    // A folder holding only some of them is not one.
     let h = Home::new();
     fs::create_dir_all(h.bind().join("x/objects")).unwrap();
     fs::create_dir_all(h.bind().join("x/refs")).unwrap();
-    fs::create_dir_all(h.bind().join("y/HEAD")).unwrap();
-    fs::create_dir_all(h.bind().join("y/objects")).unwrap();
-    fs::create_dir_all(h.bind().join("y/refs")).unwrap();
+    write(h.bind().join("y/HEAD"), "");
     assert_eq!(h.find().unwrap(), Vec::<PathBuf>::new());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// What git itself makes passes: a clone, with a worktree, and its logs (`logs/` holds `HEAD`
+/// and `refs/`) and admin folders (`HEAD` with `commondir`).
+#[test]
+fn real_git_layout_passes() {
+    let h = Home::new();
+    let bind = h.bind();
+    git(&bind, &["init", "-q", "up"]);
+    git(
+        &bind.join("up"),
+        &["commit", "-q", "--allow-empty", "-m", "x"],
+    );
+    git(&bind, &["clone", "-q", "up", "co"]);
+    fs::create_dir_all(h.worktrees()).unwrap();
+    git(
+        &h.checkout(),
+        &["worktree", "add", "-q", "../wt/w1", "-b", "b1"],
+    );
+    git(
+        &h.worktrees().join("w1"),
+        &["commit", "-q", "--allow-empty", "-m", "y"],
+    );
+    assert_eq!(h.find().unwrap(), vec![bind.join("up")]);
 }
 
 #[test]
@@ -250,6 +375,23 @@ fn too_many_entries_refused() {
     );
     assert!(
         errors.iter().any(|e| e.contains(&want)),
+        "{}",
+        joined(&errors)
+    );
+    // One folder alone over the limit: the error names the bind too.
+    let one = Home::new();
+    let many = one.bind().join("a/many");
+    fs::create_dir_all(&many).unwrap();
+    for i in 0..120 {
+        fs::File::create(many.join(i.to_string())).unwrap();
+    }
+    let binds = [one.bind()];
+    let errors = find_repositories_limited(&binds, &co, &wt, 100).expect_err("must be refused");
+    let bind = format!("the persistent folder {}", one.bind().display());
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains(&bind) && e.contains("more than 100")),
         "{}",
         joined(&errors)
     );
