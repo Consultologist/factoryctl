@@ -116,7 +116,9 @@ fn fill_home_refuses_escaping_link() {
         ("l", ".", false),
         ("d/l", "..", false),
         ("l", "d/..", false),
-        ("l", "d/../.gitconfig", false),
+        // `..` after a name: allowed through a real folder, as the fingerprint judges it.
+        ("l", "d/../.gitconfig", true),
+        ("l", "x/../.gitconfig", false),
         ("d/l", "./x/../../y", false),
     ];
     let mut bad = Vec::new();

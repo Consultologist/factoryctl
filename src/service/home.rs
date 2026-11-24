@@ -8,14 +8,15 @@
 //! No credential is ever printed: errors name the credential's id, never its content; gpg's
 //! output is never shown; and what holds a token prints only its name when debugged.
 
-use crate::fingerprint::{MAX_DEPTH, MAX_ENTRIES, MAX_FILE};
+use crate::fingerprint::{MAX_DEPTH, MAX_ENTRIES, MAX_FILE, template_link_within};
 use crate::service::wrapper::{Captured, ChildEnv, Runner, open_regular, words};
-use nix::fcntl::OFlag;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The credentials' ids in `$CREDENTIALS_DIRECTORY` (one `LoadCredential=` line each), besides
@@ -162,6 +163,25 @@ struct Fill<'a> {
 }
 
 impl Fill<'_> {
+    /// The fingerprint's link rule ([`template_link_within`]), the one the root step judged the
+    /// template by, so a template it accepted copies: the link at `rel` whose text is `target`.
+    fn link_within(&self, rel: &Path, target: &Path) -> Result<bool, String> {
+        let shown = rel.display();
+        let (Some(rel_text), Some(target)) = (rel.to_str(), target.to_str()) else {
+            return Err(format!(
+                "the template's link {shown}: a name or a text that is not UTF-8"
+            ));
+        };
+        let folder = self.template.join(rel.parent().unwrap_or(Path::new("")));
+        let dir = open(
+            &folder,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("cannot read the folder of the template's link {shown}: {e}"))?;
+        Ok(template_link_within(&dir, rel_text, target))
+    }
+
     fn folder(&mut self, rel: &Path, depth: usize) -> Result<(), String> {
         if depth > MAX_DEPTH {
             return Err(format!(
@@ -238,10 +258,10 @@ impl Fill<'_> {
         } else if kind.is_symlink() {
             let target = fs::read_link(&src)
                 .map_err(|e| format!("cannot read the template's link {shown}: {e}"))?;
-            if !link_stays_inside(rel, &target) {
+            if !self.link_within(rel, &target)? {
                 return Err(format!(
                     "the template's {shown}: a link in the template may point only within it, by \
-                     relative text (.. only before the first name)"
+                     its relative text"
                 ));
             }
             std::os::unix::fs::symlink(&target, &dst).map_err(cannot)?;
@@ -252,34 +272,6 @@ impl Fill<'_> {
         }
         Ok(())
     }
-}
-
-/// A link at `link` (relative to the template) whose text `target` is relative and, read from
-/// the link's folder, stays strictly inside the template: `..` only before the first name, so
-/// the text alone says where it lands.
-fn link_stays_inside(link: &Path, target: &Path) -> bool {
-    if target.as_os_str().is_empty() || target.is_absolute() {
-        return false;
-    }
-    let mut depth = link.components().count().saturating_sub(1);
-    let mut named = false;
-    for part in target.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if named || depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            }
-            Component::Normal(_) => {
-                named = true;
-                depth += 1;
-            }
-            _ => return false,
-        }
-    }
-    depth > 0
 }
 
 /// Reads the credential `id` from `dir`: a regular file (not a link), at most

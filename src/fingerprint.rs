@@ -986,11 +986,18 @@ impl Walker {
                 shown(&key)
             ));
         }
-        if !lexically_within(dir, &key, &target, item) {
+        if !lexically_within(&dir.fd, &key, &target, item) {
             return self.fail(refused(&key));
         }
         self.record(key, Entry::Link { target });
     }
+}
+
+/// The template's link rule, as the fingerprint judges it, for a copy of the template made after
+/// it: whether the link at `rel` (its `/`-separated path in the template), in the folder open as
+/// `dir`, whose text is `target`, stays strictly inside the template ([`lexically_within`]).
+pub(crate) fn template_link_within(dir: &OwnedFd, rel: &str, target: &str) -> bool {
+    lexically_within(dir, &format!("{TEMPLATE}/{rel}"), target, TEMPLATE)
 }
 
 /// Whether the link at `key` (in the folder `dir`) whose text is `target` stays strictly inside
@@ -1000,7 +1007,7 @@ impl Walker {
 /// name the target itself added is allowed only when every such name so far is a real folder
 /// (checked in the item, without following): otherwise the kernel would take the `..` from where
 /// a link leads.
-fn lexically_within(dir: &Folder, key: &str, target: &str, item: &str) -> bool {
+fn lexically_within(dir: &OwnedFd, key: &str, target: &str, item: &str) -> bool {
     if target.is_empty() || target.starts_with('/') {
         return false;
     }
@@ -1023,7 +1030,7 @@ fn lexically_within(dir: &Folder, key: &str, target: &str, item: &str) -> bool {
                     let real = (1..=own.len()).all(|n| {
                         let mut path = vec![".."; ups];
                         path.extend_from_slice(&own[..n]);
-                        matches!(kind(&dir.fd, &path.join("/")), Ok(Kind::Dir(_)))
+                        matches!(kind(dir, &path.join("/")), Ok(Kind::Dir(_)))
                     });
                     if !real {
                         return false;
