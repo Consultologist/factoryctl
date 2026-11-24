@@ -181,7 +181,13 @@ fn template_level(template: &Path, rel: &Path) -> Result<bool, String> {
     }
     let last = steps.len() - 1;
     for (i, step) in steps.iter().enumerate() {
-        let current = template.join(step);
+        // Step 0 is the template itself: joining an empty path would add a trailing slash,
+        // which `lstat` follows.
+        let current = if step.as_os_str().is_empty() {
+            template.to_path_buf()
+        } else {
+            template.join(step)
+        };
         match current.symlink_metadata() {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(format!(

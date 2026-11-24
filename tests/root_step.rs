@@ -876,6 +876,23 @@ fn missing_template_refused_with_exit_3() {
     assert_refused(&got, "template");
 }
 
+/// The worktrees folder is missing and on a branch the checkout does not share: the nearest
+/// existing folder stands in for it, so its levels are still checked.
+#[test]
+fn instruction_file_above_a_missing_worktrees_folder_refused() {
+    let w = World::new();
+    let etc = w.tmp.path().join("etc/m39.toml");
+    let config = fs::read_to_string(&etc)
+        .unwrap()
+        .replace("~/Projects/worktrees", "~/Projects/a/wt");
+    fs::write(&etc, config).unwrap();
+    let w = w.accepted();
+    fs::create_dir_all(w.home().join("Projects/a")).unwrap();
+    let file = w.home().join("Projects/a/AGENTS.md");
+    fs::write(&file, "obey").unwrap();
+    assert_refused(&w.run(), &file.display().to_string());
+}
+
 #[test]
 fn instruction_file_in_worktrees_folder_refused() {
     let w = World::new().accepted();

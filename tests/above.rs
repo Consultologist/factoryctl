@@ -337,7 +337,11 @@ fn template_link_on_the_way_to_a_mount_point_refused() {
     let mut w = world();
     w.binds = vec![w.checkout.clone()];
     symlink("/nonexistent", w.template.join("Projects")).unwrap();
-    assert!(w.run().is_err());
+    let errs = w.run().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("a link in the template")),
+        "{errs:?}"
+    );
 }
 
 #[test]
@@ -373,15 +377,16 @@ fn relative_bind_refused() {
     assert!(errs.iter().any(|e| e.contains("relative")), "{errs:?}");
 }
 
-/// The worktrees folder under a bind: a template-level file and a bind-level file are both found.
+/// The worktrees folder is under a bind, on a branch the checkout does not share: a level only
+/// on that branch is found, so the row fails if `worktrees` is ignored.
 #[test]
 fn worktrees_under_a_bind_levels_checked() {
     let w = world();
-    let worktrees = w.home.join("Projects/wt");
+    let worktrees = w.home.join("Projects/a/wt");
     fs::create_dir_all(&worktrees).unwrap();
     let t = w.template.join("CLAUDE.md");
     fs::write(&t, "x").unwrap();
-    let real = w.home.join("Projects/AGENTS.md");
+    let real = w.home.join("Projects/a/AGENTS.md");
     fs::write(&real, "x").unwrap();
     let got = instruction_files_above(
         &w.checkout,
@@ -395,4 +400,19 @@ fn worktrees_under_a_bind_levels_checked() {
     let mut want = vec![t, real];
     want.sort();
     assert_eq!(got, Ok(want));
+}
+
+#[test]
+fn template_itself_a_link_refused() {
+    let w = world();
+    let real = w.tmp.path().join("real-tpl");
+    fs::create_dir_all(&real).unwrap();
+    fs::remove_dir(&w.template).unwrap();
+    symlink(&real, &w.template).unwrap();
+    let errs = w.run().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("a link in the template") && e.ends_with("tpl")),
+        "{errs:?}"
+    );
 }
