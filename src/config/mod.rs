@@ -75,9 +75,9 @@ pub struct BuildConfig {
 /// What a session's home keeps: everything else in it is thrown away with the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Home {
-    /// Folders in the build user's home that persist, cleaned and absolute.
+    /// Folders directly in the build user's home that persist, cleaned and absolute.
     pub binds: Vec<PathBuf>,
-    /// (target in the home, absolute root-owned source), bound read-only.
+    /// (target directly in the home, absolute root-owned source), bound read-only.
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -464,6 +464,15 @@ fn in_a_dot_folder(p: &Path, home: &Path) -> bool {
     })
 }
 
+/// Whether the cleaned path `p` is a folder directly in `home` (one component below it). systemd
+/// makes the folders on the way to a bind's mount point in the session's empty home as
+/// `root:root 0755`, so the session could write nothing in them: every bind and read-only bind
+/// target is a folder directly in the home (seen in the container test, 2026-11-24).
+fn directly_in_home(p: &Path, home: &Path) -> bool {
+    p.strip_prefix(clean(home))
+        .is_ok_and(|below| below.components().count() == 1)
+}
+
 fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
     let mut binds: Vec<PathBuf> = Vec::new();
     for b in &raw.home.binds {
@@ -474,6 +483,15 @@ fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
                 "home.binds: {} is in or is a folder whose name starts with `.`, where \
                  configuration lives, which may not persist",
                 bind.display()
+            ));
+        }
+        if !directly_in_home(&bind, build_home) {
+            return Err(format!(
+                "home.binds: {} must be a folder directly in the build user's home {} (systemd \
+                 makes the folders on the way to a bind root's, where the session could write \
+                 nothing)",
+                bind.display(),
+                build_home.display()
             ));
         }
         binds.push(bind);
@@ -499,13 +517,20 @@ fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
             ));
         }
         let t = under_home(key, &resolve(key, target, build_home)?, build_home)?;
-        let cache = clean(build_home).join(".cache");
-        let in_cache = t.starts_with(&cache) && t != cache;
-        if in_a_dot_folder(&t, build_home) && !in_cache {
+        if in_a_dot_folder(&t, build_home) {
             return Err(format!(
                 "{key}: the target {} is in or is a folder whose name starts with `.`, where \
-                 configuration lives; only ~/.cache/ is allowed among those",
+                 configuration lives",
                 t.display()
+            ));
+        }
+        if !directly_in_home(&t, build_home) {
+            return Err(format!(
+                "{key}: the target {} must be a folder directly in the build user's home {} \
+                 (systemd makes the folders on the way to a bind root's, where the session could \
+                 write nothing)",
+                t.display(),
+                build_home.display()
             ));
         }
         if !source.starts_with('/') {

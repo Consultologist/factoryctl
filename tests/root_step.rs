@@ -2103,7 +2103,7 @@ fn read_only_source_checked_at_every_session() {
         FIXTURE.replace(
             "read_only_binds = {}",
             &format!(
-                "read_only_binds = {{ \"~/.cache/ms-playwright\" = \"{}\" }}",
+                "read_only_binds = {{ \"~/ms-playwright\" = \"{}\" }}",
                 source.display()
             ),
         ),
