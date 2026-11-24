@@ -1,9 +1,10 @@
 //! Running the gate: gather the facts from GitHub, wait for the checks, apply [`decide`], and
 //! merge exactly the head that was checked.
 //!
-//! This is the only code in factoryctl that merges. It never merges on doubt: any GitHub error,
-//! any unreadable answer, a PR that changed between the check and the merge, or a merge answer
-//! without `"merged": true` is `NotYet`. A merge is attempted at most once per run.
+//! This is the only code in factoryctl that merges. It never merges on doubt: any GitHub read
+//! error or unreadable answer needs the owner (`github_error`); a PR that changed between the
+//! check and the merge, or a merge answer without `"merged": true`, is `NotYet`. A merge is
+//! attempted at most once per run.
 
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use time::OffsetDateTime;
 
 use super::{GateFacts, GateStep, decide};
 use crate::config::BuildConfig;
+use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
     PrDetail, area_branch, area_pr, check_runs, owner_comment_since, pr_detail, pr_files,
 };
@@ -45,9 +47,9 @@ pub enum GateOutcome {
     /// PR `pr` was merged at head `sha`.
     Merged { pr: u64, sha: String },
     /// Not merged now: another session.
-    NotYet(String),
+    NotYet(WaitReason, String),
     /// Stop: the owner is needed.
-    NeedsOwner(String),
+    NeedsOwner(OwnerReason, String),
 }
 
 /// Runs the gate for `area`, whose issue is `issue`, after a session that started at
@@ -67,26 +69,33 @@ pub fn run_gate(
         // The facts are gathered fresh each time, so a moved head is read at its new SHA. `t0`
         // stays: a head that keeps moving, like checks that never finish, ends in `NotYet`.
         let waiting = match gather(gh, cfg, area, issue, session_started) {
-            Err(reason) => return GateOutcome::NotYet(reason),
-            Ok(Pass::Moved(n)) => format!(
-                "PR #{n} kept changing while the gate was reading it for {}m",
-                cfg.gate.check_minutes
+            Err(reason) => return GateOutcome::NeedsOwner(OwnerReason::GithubError, reason),
+            Ok(Pass::Moved(n)) => (
+                WaitReason::Changed,
+                format!(
+                    "PR #{n} kept changing while the gate was reading it for {}m",
+                    cfg.gate.check_minutes
+                ),
             ),
             Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
                 GateStep::Merge { pr, sha } => return merge(gh, cfg, &facts, pr, &sha),
-                GateStep::NotYet(s) => return GateOutcome::NotYet(s),
-                GateStep::NeedsOwner(s) => return GateOutcome::NeedsOwner(s),
+                GateStep::NotYet(r, s) => return GateOutcome::NotYet(r, s),
+                GateStep::NeedsOwner(r, s) => return GateOutcome::NeedsOwner(r, s),
                 GateStep::WaitForChecks(_) => {
                     let n = facts.pr.as_ref().map_or(0, |p| p.number);
-                    format!(
-                        "checks on PR #{n} did not finish in {}m",
-                        cfg.gate.check_minutes
+                    (
+                        WaitReason::Checks,
+                        format!(
+                            "checks on PR #{n} did not finish in {}m",
+                            cfg.gate.check_minutes
+                        ),
                     )
                 }
             },
         };
         if clock.now() - t0 >= limit {
-            return GateOutcome::NotYet(waiting);
+            let (reason, text) = waiting;
+            return GateOutcome::NotYet(reason, text);
         }
         clock.sleep(POLL);
     }
@@ -155,28 +164,32 @@ fn gather(
 }
 
 /// Merges PR `n` at `sha`, once. The PR is read again first: if its head or branches moved since
-/// the facts were read, it became a draft or was labelled needs-decision, or the read fails,
-/// nothing is merged.
+/// the facts were read, it became a draft or was labelled needs-decision, or the read fails
+/// (the owner is needed), nothing is merged.
 fn merge(gh: &dyn Gh, cfg: &BuildConfig, facts: &GateFacts, n: u64, sha: &str) -> GateOutcome {
+    // Unreachable: `decide` returns `Merge` only with a PR read. Not merged, all the same.
     let Some(approved) = &facts.pr else {
-        return GateOutcome::NotYet(format!("PR #{n} was not read"));
+        return GateOutcome::NotYet(WaitReason::Changed, format!("PR #{n} was not read"));
     };
     let now = match read_detail(gh, cfg, n) {
         Ok(d) => d,
-        Err(reason) => return GateOutcome::NotYet(reason),
+        Err(reason) => return GateOutcome::NeedsOwner(OwnerReason::GithubError, reason),
     };
     if !unchanged(approved, &now, sha) {
-        return GateOutcome::NotYet(format!("PR #{n} changed while the gate was checking it"));
+        return GateOutcome::NotYet(
+            WaitReason::Changed,
+            format!("PR #{n} changed while the gate was checking it"),
+        );
     }
     // decide's draft and needs-decision rules, on what GitHub says now.
     if now.draft {
-        return GateOutcome::NotYet(format!("PR #{n} is still a draft"));
+        return GateOutcome::NotYet(WaitReason::Draft, format!("PR #{n} is still a draft"));
     }
     if now.labels.contains(&cfg.labels.needs_decision) {
-        return GateOutcome::NeedsOwner(format!(
-            "PR #{n} is labelled {}",
-            cfg.labels.needs_decision
-        ));
+        return GateOutcome::NeedsOwner(
+            OwnerReason::NeedsDecision,
+            format!("PR #{n} is labelled {}", cfg.labels.needs_decision),
+        );
     }
     let path = format!("repos/{}/pulls/{n}/merge", cfg.repository);
     let fields = [
@@ -190,10 +203,14 @@ fn merge(gh: &dyn Gh, cfg: &BuildConfig, facts: &GateFacts, n: u64, sha: &str) -
                 sha: sha.to_string(),
             }
         }
-        Ok(_) => GateOutcome::NotYet(format!(
-            "merging PR #{n} failed: GitHub's answer did not say \"merged\": true"
-        )),
-        Err(e) => GateOutcome::NotYet(format!("merging PR #{n} failed: {e}")),
+        Ok(_) => GateOutcome::NotYet(
+            WaitReason::MergeFailed,
+            format!("merging PR #{n} failed: GitHub's answer did not say \"merged\": true"),
+        ),
+        Err(e) => GateOutcome::NotYet(
+            WaitReason::MergeFailed,
+            format!("merging PR #{n} failed: {e}"),
+        ),
     }
 }
 

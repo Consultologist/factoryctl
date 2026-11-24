@@ -3,6 +3,7 @@
 mod common;
 
 use factoryctl::config::BuildConfig;
+use factoryctl::events::{OwnerReason as O, WaitReason as W};
 use factoryctl::gate::{GateFacts, GateStep, decide};
 use factoryctl::github::area::{CheckRun, PrDetail, PrFile};
 use factoryctl::protected::Protected;
@@ -65,8 +66,8 @@ fn good() -> GateFacts {
 enum Want {
     Merge,
     Wait,
-    NotYet,
-    Owner,
+    NotYet(W),
+    Owner(O),
 }
 
 struct Row {
@@ -102,22 +103,24 @@ fn with_pr(edit: impl FnOnce(&mut PrDetail)) -> impl FnOnce(&mut GateFacts) {
 
 fn rows() -> Vec<Row> {
     vec![
-        row("no_pr", Want::NotYet, "no open PR", |f| f.pr = None),
+        row("no_pr", Want::NotYet(W::NoPr), "no open PR", |f| {
+            f.pr = None
+        }),
         row(
             "retargeted_base_needs_owner",
-            Want::Owner,
+            Want::Owner(O::WrongBranches),
             "PR #12 is from m39/area-03 into main, expected from m39/area-03 into m39-integration",
             with_pr(|p| p.base = "main".to_string()),
         ),
         row(
             "wrong_head_needs_owner",
-            Want::Owner,
+            Want::Owner(O::WrongBranches),
             "PR #12 is from m39/area-04 into m39-integration, expected from m39/area-03 into m39-integration",
             with_pr(|p| p.head_ref = "m39/area-04".to_string()),
         ),
         row(
             "order_retargeted_before_draft",
-            Want::Owner,
+            Want::Owner(O::WrongBranches),
             "into main",
             with_pr(|p| {
                 p.base = "main".to_string();
@@ -126,55 +129,61 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "draft",
-            Want::NotYet,
+            Want::NotYet(W::Draft),
             "PR #12 is still a draft",
             with_pr(|p| p.draft = true),
         ),
         row(
             "needs_decision_label",
-            Want::Owner,
+            Want::Owner(O::NeedsDecision),
             "PR #12 is labelled needs-decision",
             with_pr(|p| p.labels.push("needs-decision".to_string())),
         ),
         row(
             "short_file_list",
-            Want::Owner,
+            Want::Owner(O::ShortFileList),
             "PR #12 lists 2 of 3001 files",
             with_pr(|p| p.changed_files = 3001),
         ),
         row(
             "protected_file",
-            Want::Owner,
+            Want::Owner(O::ProtectedPath),
             "PR #12 changes protected paths: .github/workflows/ci.yml",
             |f| f.files[1] = file(".github/workflows/ci.yml"),
         ),
         row(
             "protected_paths_all_named",
-            Want::Owner,
+            Want::Owner(O::ProtectedPath),
             "PR #12 changes protected paths: CLAUDE.md, docs/AGENTS.md",
             |f| f.files = vec![file("CLAUDE.md"), file("docs/AGENTS.md")],
         ),
-        row("renamed_from_protected", Want::Owner, ".github/x", |f| {
-            f.files[1] = renamed(".github/x", "src/x")
-        }),
+        row(
+            "renamed_from_protected",
+            Want::Owner(O::ProtectedPath),
+            ".github/x",
+            |f| f.files[1] = renamed(".github/x", "src/x"),
+        ),
         row(
             "renamed_to_protected",
-            Want::Owner,
+            Want::Owner(O::ProtectedPath),
             "src/.claude/settings.json",
             |f| f.files[1] = renamed("src/settings.json", "src/.claude/settings.json"),
         ),
-        row("unjudgeable_path_is_protected", Want::Owner, "../x", |f| {
-            f.files[1] = file("../x")
-        }),
+        row(
+            "unjudgeable_path_is_protected",
+            Want::Owner(O::ProtectedPath),
+            "../x",
+            |f| f.files[1] = file("../x"),
+        ),
         row(
             "unjudgeable_previous_path_is_protected",
-            Want::Owner,
+            Want::Owner(O::ProtectedPath),
             "/etc/x",
             |f| f.files[1] = renamed("/etc/x", "src/x"),
         ),
         row(
             "empty_path_is_protected",
-            Want::Owner,
+            Want::Owner(O::ProtectedPath),
             "PR #12 changes protected paths: \"\"",
             |f| f.files[1] = file(""),
         ),
@@ -230,25 +239,25 @@ fn rows() -> Vec<Row> {
         }),
         row(
             "required_skipped_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "test=skipped",
             |f| f.runs[0] = done(1, "test", "skipped"),
         ),
         row(
             "required_neutral_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "test=neutral",
             |f| f.runs[0] = done(1, "test", "neutral"),
         ),
         row(
             "required_failure_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "test=failure",
             |f| f.runs[0] = done(1, "test", "failure"),
         ),
         row(
             "required_no_conclusion_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "test",
             |f| f.runs[0] = run(1, "test", "completed", None),
         ),
@@ -258,16 +267,22 @@ fn rows() -> Vec<Row> {
         row("other_neutral_merges", Want::Merge, HEAD, |f| {
             f.runs[1] = done(2, "lint", "neutral")
         }),
-        row("other_failure_not_yet", Want::NotYet, "lint=failure", |f| {
-            f.runs[1] = done(2, "lint", "failure")
-        }),
-        row("other_no_conclusion_not_yet", Want::NotYet, "lint", |f| {
-            f.runs[1] = run(2, "lint", "completed", None)
-        }),
+        row(
+            "other_failure_not_yet",
+            Want::NotYet(W::ChecksFailed),
+            "lint=failure",
+            |f| f.runs[1] = done(2, "lint", "failure"),
+        ),
+        row(
+            "other_no_conclusion_not_yet",
+            Want::NotYet(W::ChecksFailed),
+            "lint",
+            |f| f.runs[1] = run(2, "lint", "completed", None),
+        ),
         // Every run counts, as in M39: a later success does not hide an earlier failure.
         row(
             "two_runs_one_failed_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "test=failure",
             |f| {
                 f.runs = vec![
@@ -280,7 +295,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "two_runs_one_failed_any_order_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "test=failure",
             |f| {
                 f.runs = vec![
@@ -293,7 +308,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "other_two_runs_one_failed_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "lint=failure",
             |f| {
                 f.runs.push(done(3, "lint", "failure"));
@@ -309,24 +324,29 @@ fn rows() -> Vec<Row> {
                 f.runs_total = 3;
             },
         ),
-        row("rerun_newer_failure", Want::NotYet, "test=failure", |f| {
-            f.runs = vec![
-                done(1, "test", "success"),
-                done(2, "test", "failure"),
-                done(3, "lint", "success"),
-            ];
-            f.runs_total = 3;
-        }),
+        row(
+            "rerun_newer_failure",
+            Want::NotYet(W::ChecksFailed),
+            "test=failure",
+            |f| {
+                f.runs = vec![
+                    done(1, "test", "success"),
+                    done(2, "test", "failure"),
+                    done(3, "lint", "success"),
+                ];
+                f.runs_total = 3;
+            },
+        ),
         row(
             "newer_ruling_not_yet",
-            Want::NotYet,
+            Want::NotYet(W::RulingUnread),
             "a ruling was posted after the session started",
             |f| f.newer_owner_comment = true,
         ),
         row("all_good_merges", Want::Merge, HEAD, |_| {}),
         row(
             "order_draft_before_label",
-            Want::NotYet,
+            Want::NotYet(W::Draft),
             "draft",
             with_pr(|p| {
                 p.draft = true;
@@ -335,7 +355,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "order_label_before_protected",
-            Want::Owner,
+            Want::Owner(O::NeedsDecision),
             "needs-decision",
             |f| {
                 f.files[1] = file(".github/x");
@@ -346,7 +366,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "order_protected_before_checks",
-            Want::Owner,
+            Want::Owner(O::ProtectedPath),
             ".github/x",
             |f| {
                 f.files[1] = file(".github/x");
@@ -358,7 +378,7 @@ fn rows() -> Vec<Row> {
         }),
         row(
             "order_red_before_ruling",
-            Want::NotYet,
+            Want::NotYet(W::ChecksFailed),
             "test=failure",
             |f| {
                 f.runs[0] = done(1, "test", "failure");
@@ -383,9 +403,9 @@ fn decide_table() {
         let got = decide(&r.facts, &cfg.gate, &cfg.labels, &protected);
         let (ok, text) = match (&r.want, &got) {
             (Want::Merge, GateStep::Merge { pr, sha }) => (*pr == 12 && sha == HEAD, sha.clone()),
-            (Want::Wait, GateStep::WaitForChecks(s))
-            | (Want::NotYet, GateStep::NotYet(s))
-            | (Want::Owner, GateStep::NeedsOwner(s)) => (true, s.clone()),
+            (Want::Wait, GateStep::WaitForChecks(s)) => (true, s.clone()),
+            (Want::NotYet(w), GateStep::NotYet(r, s)) => (w == r, s.clone()),
+            (Want::Owner(w), GateStep::NeedsOwner(r, s)) => (w == r, s.clone()),
             _ => (false, String::new()),
         };
         if !ok || !text.contains(r.reason) {
@@ -404,7 +424,7 @@ fn empty_required_checks_never_merges() {
     cfg.gate.required_checks.clear();
     let got = decide(&good(), &cfg.gate, &cfg.labels, &protected);
     assert!(
-        matches!(&got, GateStep::NeedsOwner(r) if r.contains("no required checks are configured")),
+        matches!(&got, GateStep::NeedsOwner(O::Config, r) if r.contains("no required checks are configured")),
         "got {got:?}"
     );
 }

@@ -128,6 +128,8 @@ fn reason_words() {
         (OwnerReason::ConfigChanged, "config_changed"),
         (OwnerReason::Tamper, "tamper"),
         (OwnerReason::StrayProcess, "stray_process"),
+        (OwnerReason::Config, "config"),
+        (OwnerReason::GithubError, "github_error"),
     ];
     for (r, w) in owner {
         assert_eq!(

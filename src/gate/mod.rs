@@ -13,6 +13,7 @@ pub mod built;
 pub mod run;
 
 use crate::config::{Gate, Labels};
+use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{CheckRun, PrDetail, PrFile};
 use crate::protected::Protected;
 
@@ -36,53 +37,61 @@ pub struct GateFacts {
     pub expected_head: String,
 }
 
-/// The gate's outcome.
+/// The gate's outcome. `NotYet` and `NeedsOwner` carry the event's reason word beside the text,
+/// assigned where the rule decides, so nothing downstream has to read the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateStep {
     /// Merge PR `pr`, and only if its head is still `sha`.
     Merge { pr: u64, sha: String },
-    /// Checks are still running or not yet reported: ask again later.
+    /// Checks are still running or not yet reported: ask again later. Internal to `run_gate`,
+    /// which turns a wait that runs out into `NotYet(Checks, …)`.
     WaitForChecks(String),
     /// Not mergeable now: another session.
-    NotYet(String),
+    NotYet(WaitReason, String),
     /// Stop: the owner is needed.
-    NeedsOwner(String),
+    NeedsOwner(OwnerReason, String),
 }
 
 /// The rules of docs/06 layer 3, in order. Never returns `Merge` unless every rule is met.
 pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Protected) -> GateStep {
     // 1. an open PR
     let Some(pr) = &facts.pr else {
-        return GateStep::NotYet("no open PR".to_string());
+        return GateStep::NotYet(WaitReason::NoPr, "no open PR".to_string());
     };
     let n = pr.number;
 
     // 1b. still from the area's branch into the integration branch: a session can retarget its
     // own PR after the lookup, and that is suspicious, not just unready.
     if pr.base != facts.expected_base || pr.head_ref != facts.expected_head {
-        return GateStep::NeedsOwner(format!(
-            "PR #{n} is from {} into {}, expected from {} into {}",
-            pr.head_ref, pr.base, facts.expected_head, facts.expected_base
-        ));
+        return GateStep::NeedsOwner(
+            OwnerReason::WrongBranches,
+            format!(
+                "PR #{n} is from {} into {}, expected from {} into {}",
+                pr.head_ref, pr.base, facts.expected_head, facts.expected_base
+            ),
+        );
     }
 
     // 2. not a draft
     if pr.draft {
-        return GateStep::NotYet(format!("PR #{n} is still a draft"));
+        return GateStep::NotYet(WaitReason::Draft, format!("PR #{n} is still a draft"));
     }
 
     // 3. not labelled needs-decision
     if pr.labels.contains(&labels.needs_decision) {
-        return GateStep::NeedsOwner(format!("PR #{n} is labelled {}", labels.needs_decision));
+        return GateStep::NeedsOwner(
+            OwnerReason::NeedsDecision,
+            format!("PR #{n} is labelled {}", labels.needs_decision),
+        );
     }
 
     // 4. the file list is complete
     let listed = facts.files.len() as u64;
     if listed < pr.changed_files {
-        return GateStep::NeedsOwner(format!(
-            "PR #{n} lists {listed} of {} files",
-            pr.changed_files
-        ));
+        return GateStep::NeedsOwner(
+            OwnerReason::ShortFileList,
+            format!("PR #{n} lists {listed} of {} files", pr.changed_files),
+        );
     }
 
     // 5. no protected path, old names of renamed files included. A path the matcher cannot
@@ -99,15 +108,18 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
             .iter()
             .map(|p| if p.is_empty() { "\"\"" } else { p })
             .collect();
-        return GateStep::NeedsOwner(format!(
-            "PR #{n} changes protected paths: {}",
-            named.join(", ")
-        ));
+        return GateStep::NeedsOwner(
+            OwnerReason::ProtectedPath,
+            format!("PR #{n} changes protected paths: {}", named.join(", ")),
+        );
     }
 
     // An empty required list would let anything through; config refuses it, and so does the gate.
     if gate.required_checks.is_empty() {
-        return GateStep::NeedsOwner("no required checks are configured".to_string());
+        return GateStep::NeedsOwner(
+            OwnerReason::Config,
+            "no required checks are configured".to_string(),
+        );
     }
 
     // 6. every check run listed, every run completed, and every required check reported. Every
@@ -172,10 +184,13 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         .map(outcome)
         .collect();
     if !red_required.is_empty() {
-        return GateStep::NotYet(format!(
-            "PR #{n} has required checks that did not succeed: {}",
-            red_required.join(", ")
-        ));
+        return GateStep::NotYet(
+            WaitReason::ChecksFailed,
+            format!(
+                "PR #{n} has required checks that did not succeed: {}",
+                red_required.join(", ")
+            ),
+        );
     }
 
     // 8. every other run concluded in accepted_conclusions
@@ -191,15 +206,18 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         .map(outcome)
         .collect();
     if !red_other.is_empty() {
-        return GateStep::NotYet(format!(
-            "PR #{n} has failing checks: {}",
-            red_other.join(", ")
-        ));
+        return GateStep::NotYet(
+            WaitReason::ChecksFailed,
+            format!("PR #{n} has failing checks: {}", red_other.join(", ")),
+        );
     }
 
     // 9. no ruling newer than the last session
     if facts.newer_owner_comment {
-        return GateStep::NotYet("a ruling was posted after the session started".to_string());
+        return GateStep::NotYet(
+            WaitReason::RulingUnread,
+            "a ruling was posted after the session started".to_string(),
+        );
     }
 
     // 10. merge exactly the head that was checked

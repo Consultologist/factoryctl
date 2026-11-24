@@ -77,6 +77,8 @@ reason_enum!(OwnerReason {
     ConfigChanged => "config_changed",
     Tamper => "tamper",
     StrayProcess => "stray_process",
+    Config => "config",
+    GithubError => "github_error",
 });
 
 reason_enum!(RunEndReason {

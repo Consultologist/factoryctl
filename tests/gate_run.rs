@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use factoryctl::config::{BuildConfig, MergeMethod};
+use factoryctl::events::{OwnerReason, WaitReason};
 use factoryctl::gate::run::{Clock, GateOutcome, run_gate};
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method, parse_time};
@@ -173,10 +174,18 @@ fn run(gh: &FakeGh, clock: &FakeClock, cfg: &BuildConfig, protected: &Protected)
     run_gate(gh, clock, cfg, protected, AREA, ISSUE, started())
 }
 
-fn not_yet(got: &GateOutcome, want: &str) {
+fn not_yet(got: &GateOutcome, reason: WaitReason, want: &str) {
     match got {
-        GateOutcome::NotYet(s) if s.contains(want) => {}
-        other => panic!("want NotYet containing {want:?}, got {other:?}"),
+        GateOutcome::NotYet(r, s) if *r == reason && s.contains(want) => {}
+        other => panic!("want NotYet({reason:?}) containing {want:?}, got {other:?}"),
+    }
+}
+
+/// A GitHub read that failed or could not be understood: the owner is needed, never a merge.
+fn github_error(got: &GateOutcome, want: &str) {
+    match got {
+        GateOutcome::NeedsOwner(OwnerReason::GithubError, s) if s.contains(want) => {}
+        other => panic!("want NeedsOwner(GithubError) containing {want:?}, got {other:?}"),
     }
 }
 
@@ -247,7 +256,10 @@ fn wait_times_out() {
     let got = run(&gh, &clock, &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("checks on PR #12 did not finish in 3m".to_string())
+        GateOutcome::NotYet(
+            WaitReason::Checks,
+            "checks on PR #12 did not finish in 3m".to_string()
+        )
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60); 3]);
     assert!(puts(&gh).is_empty());
@@ -291,7 +303,7 @@ fn runs_without_total_count_never_merge() {
     )];
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    not_yet(&got, "reading the check runs of PR #12");
+    github_error(&got, "reading the check runs of PR #12");
     assert!(puts(&gh).is_empty());
 }
 
@@ -338,14 +350,16 @@ fn api_error_never_merges() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet(
+        GateOutcome::NeedsOwner(
+            OwnerReason::GithubError,
             "reading the files of PR #12: GitHub: Bad Gateway (HTTP 502)".to_string()
         )
     );
     assert!(puts(&gh).is_empty());
 }
 
-/// Every read the gate makes, failing in turn: never a merge, and the reason names the read.
+/// Every read the gate makes, failing in turn: never a merge, the owner is needed, and the reason
+/// names the read.
 #[test]
 fn every_read_error_never_merges() {
     let (_t, cfg, protected) = m39();
@@ -384,9 +398,11 @@ fn every_read_error_never_merges() {
         let gh = script.fake(&cfg);
         let got = run(&gh, &FakeClock::new(), &cfg, &protected);
         let want = format!("{reason}: GitHub: rate limit (HTTP 403)");
-        if got != GateOutcome::NotYet(want.clone()) || !puts(&gh).is_empty() {
+        if got != GateOutcome::NeedsOwner(OwnerReason::GithubError, want.clone())
+            || !puts(&gh).is_empty()
+        {
             failures.push(format!(
-                "{name}: want NotYet({want:?}), no PUT; got {got:?}"
+                "{name}: want NeedsOwner(GithubError, {want:?}), no PUT; got {got:?}"
             ));
         }
     }
@@ -400,7 +416,7 @@ fn unreadable_answer_never_merges() {
     script.runs = vec![(runs_path(HEAD), Ok(json!({"message": "odd"})))];
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    not_yet(&got, "reading the check runs of PR #12");
+    github_error(&got, "reading the check runs of PR #12");
     assert!(puts(&gh).is_empty());
 }
 
@@ -420,6 +436,7 @@ fn head_moved_is_not_yet() {
     assert_eq!(
         got,
         GateOutcome::NotYet(
+            WaitReason::MergeFailed,
             "merging PR #12 failed: GitHub: Head branch was modified. Review and try the merge again. (HTTP 409)"
                 .to_string()
         )
@@ -437,7 +454,7 @@ fn merge_answer_not_merged() {
     ];
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    not_yet(&got, "merging PR #12 failed");
+    not_yet(&got, WaitReason::MergeFailed, "merging PR #12 failed");
     assert_eq!(puts(&gh), [fields("merge", HEAD)]);
 }
 
@@ -455,7 +472,10 @@ fn changed_before_merge_not_yet() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("PR #12 changed while the gate was checking it".to_string())
+        GateOutcome::NotYet(
+            WaitReason::Changed,
+            "PR #12 changed while the gate was checking it".to_string()
+        )
     );
     assert!(puts(&gh).is_empty());
 }
@@ -471,7 +491,10 @@ fn retargeted_before_merge_not_yet() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("PR #12 changed while the gate was checking it".to_string())
+        GateOutcome::NotYet(
+            WaitReason::Changed,
+            "PR #12 changed while the gate was checking it".to_string()
+        )
     );
     assert!(puts(&gh).is_empty());
 }
@@ -489,7 +512,10 @@ fn reread_before_merge_fails_not_yet() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("reading PR #12: GitHub: Bad Gateway (HTTP 502)".to_string())
+        GateOutcome::NeedsOwner(
+            OwnerReason::GithubError,
+            "reading PR #12: GitHub: Bad Gateway (HTTP 502)".to_string()
+        )
     );
     assert!(puts(&gh).is_empty());
 }
@@ -505,7 +531,10 @@ fn needs_owner_passes_through() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NeedsOwner("PR #12 is labelled needs-decision".to_string())
+        GateOutcome::NeedsOwner(
+            OwnerReason::NeedsDecision,
+            "PR #12 is labelled needs-decision".to_string()
+        )
     );
     assert!(puts(&gh).is_empty());
 }
@@ -522,7 +551,7 @@ fn expected_branches_from_config() {
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert!(
-        matches!(&got, GateOutcome::NeedsOwner(s) if s.contains("into main")),
+        matches!(&got, GateOutcome::NeedsOwner(OwnerReason::WrongBranches, s) if s.contains("into main")),
         "{got:?}"
     );
     assert!(puts(&gh).is_empty());
@@ -535,7 +564,10 @@ fn no_pr_is_not_yet() {
     script.prs = Ok(json!([]));
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    assert_eq!(got, GateOutcome::NotYet("no open PR".to_string()));
+    assert_eq!(
+        got,
+        GateOutcome::NotYet(WaitReason::NoPr, "no open PR".to_string())
+    );
     assert!(puts(&gh).is_empty());
 }
 
@@ -550,7 +582,10 @@ fn detail_of_another_pr_never_merges() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("reading PR #12: GitHub answered PR #13".to_string())
+        GateOutcome::NeedsOwner(
+            OwnerReason::GithubError,
+            "reading PR #12: GitHub answered PR #13".to_string()
+        )
     );
     assert!(gh.calls().iter().all(|(m, _, _)| *m == Method::Get));
 }
@@ -576,7 +611,10 @@ fn head_ref_changed_before_merge_not_yet() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("PR #12 changed while the gate was checking it".to_string())
+        GateOutcome::NotYet(
+            WaitReason::Changed,
+            "PR #12 changed while the gate was checking it".to_string()
+        )
     );
     assert!(puts(&gh).is_empty());
 }
@@ -590,7 +628,7 @@ fn draft_before_merge_not_yet() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("PR #12 is still a draft".to_string())
+        GateOutcome::NotYet(WaitReason::Draft, "PR #12 is still a draft".to_string())
     );
     assert!(puts(&gh).is_empty());
 }
@@ -604,7 +642,10 @@ fn needs_decision_before_merge_needs_owner() {
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NeedsOwner("PR #12 is labelled needs-decision".to_string())
+        GateOutcome::NeedsOwner(
+            OwnerReason::NeedsDecision,
+            "PR #12 is labelled needs-decision".to_string()
+        )
     );
     assert!(puts(&gh).is_empty());
 }
@@ -656,6 +697,7 @@ fn head_keeps_moving_times_out() {
     assert_eq!(
         got,
         GateOutcome::NotYet(
+            WaitReason::Changed,
             "PR #12 kept changing while the gate was reading it for 2m".to_string()
         )
     );
@@ -683,7 +725,10 @@ fn wait_survives_head_move() {
     let got = run(&gh, &clock, &cfg, &protected);
     assert_eq!(
         got,
-        GateOutcome::NotYet("checks on PR #12 did not finish in 2m".to_string())
+        GateOutcome::NotYet(
+            WaitReason::Checks,
+            "checks on PR #12 did not finish in 2m".to_string()
+        )
     );
     assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
     // Passes 2 and 3 read the new head; with t0 reset there would be a third sleep.
