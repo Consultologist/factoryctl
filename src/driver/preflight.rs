@@ -5,15 +5,17 @@
 //! checks at once so that a second driver reads and changes nothing; then every other check,
 //! collecting every failure; and only when all of them passed, the two that write to GitHub
 //! (the integration branch, check 7, and the labels, check 11). Nothing is written to the state
-//! folder: the driver writes there only once preflight has returned the lock.
+//! folder: the driver writes there only once preflight has returned the lock. A refusal after the
+//! lock hands the lock back, so the caller can write `run_ended` (`setup`) while it holds it.
 
+use std::cell::Cell;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::config::BuildConfig;
 use crate::github::writes::{ensure_integration_branch, ensure_labels, token_login};
-use crate::github::{Gh, Method};
+use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
 use crate::session::{SessionStarter, socket_path};
 use crate::state::{Counts, RunLock, StateError, StatePaths, read_stop};
@@ -74,24 +76,119 @@ pub struct Preflight<'a> {
     pub lock_dir: &'a Path,
 }
 
+/// Why the checks refused the run.
+#[derive(Debug)]
+pub struct Refusal {
+    /// Every problem found, each naming what to do.
+    pub problems: Vec<String>,
+    /// The run lock, when the problems were found after it was taken (check 1 and the lock
+    /// itself come before it): held until the caller drops it, so `run_ended` is written under
+    /// it. `None` means nothing may be written.
+    pub lock: Option<RunLock>,
+    /// Every problem is of a kind that may clear by itself: the session socket's doctor not
+    /// answering, or a GitHub read error in checks 5, 9 and 10 or the token's login. Never true
+    /// without the lock.
+    pub transient: bool,
+}
+
+impl Refusal {
+    fn before_lock(problems: Vec<String>) -> Refusal {
+        Refusal {
+            problems,
+            lock: None,
+            transient: false,
+        }
+    }
+}
+
+/// The problems found after the lock, and whether one of them is lasting.
+#[derive(Default)]
+struct Found {
+    problems: Vec<String>,
+    lasting: bool,
+}
+
+impl Found {
+    /// A problem that will not clear by itself.
+    fn push(&mut self, problem: String) {
+        self.problems.push(problem);
+        self.lasting = true;
+    }
+    /// A problem that may clear by itself (a GitHub read error, the socket not answering).
+    fn push_transient(&mut self, problem: String) {
+        self.problems.push(problem);
+    }
+    fn extend(&mut self, problems: Vec<String>, transient: bool) {
+        for p in problems {
+            if transient {
+                self.push_transient(p);
+            } else {
+                self.push(p);
+            }
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.problems.is_empty()
+    }
+    fn refusal(self, lock: RunLock) -> Refusal {
+        Refusal {
+            transient: !self.lasting,
+            problems: self.problems,
+            lock: Some(lock),
+        }
+    }
+}
+
+/// A `Gh` that notes whether any call failed, so a check's failure can be told to come from a
+/// GitHub error rather than from what GitHub answered.
+struct Watched<'a> {
+    gh: &'a dyn Gh,
+    failed: Cell<bool>,
+}
+
+impl<'a> Watched<'a> {
+    fn new(gh: &'a dyn Gh) -> Self {
+        Watched {
+            gh,
+            failed: Cell::new(false),
+        }
+    }
+}
+
+impl Gh for Watched<'_> {
+    fn call(
+        &self,
+        method: Method,
+        path: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<serde_json::Value, GhError> {
+        let answer = self.gh.call(method, path, fields);
+        if answer.is_err() {
+            self.failed.set(true);
+        }
+        answer
+    }
+}
+
 /// Runs the checks. `Ok` with the run lock held when every check passed (and the integration
-/// branch and labels exist); otherwise every problem found, with the lock released.
+/// branch and labels exist); otherwise every problem found, with the lock handed back when the
+/// problems came after it.
 pub fn preflight(
     p: &Preflight,
     env: &dyn Fn(&str) -> Option<String>,
     meta: &dyn ConfigMeta,
-) -> Result<RunLock, Vec<String>> {
+) -> Result<RunLock, Refusal> {
     let cfg = p.cfg;
     // 1. Not trusted, or not the driver user: nothing further is meaningful, and the lock
     // folder is the driver user's.
     let problems = config_and_user(p, meta);
     if !problems.is_empty() {
-        return Err(problems);
+        return Err(Refusal::before_lock(problems));
     }
     // 2. Held elsewhere (or not to be taken): one message, nothing else read or changed.
     let lock = RunLock::acquire_in(p.lock_dir, &cfg.name).map_err(|e| {
         let b = &cfg.name;
-        vec![match e {
+        Refusal::before_lock(vec![match e {
             StateError::Locked { file } => format!(
                 "{}: another driver of build {b} is running and holds this lock. Wait for it to \
                  end, or stop it with `factoryctl stop session {b}`; never start a second one.",
@@ -102,9 +199,9 @@ pub fn preflight(
                  writable by it.",
                 p.lock_dir.display()
             ),
-        }]
+        }])
     })?;
-    let mut problems = Vec::new();
+    let mut problems = Found::default();
     api_key(env, &mut problems);
     checkout(p, &mut problems);
     sessions_side(p, &mut problems);
@@ -114,13 +211,16 @@ pub fn preflight(
         ("branch ruleset check", check_branch_rules),
         ("tag ruleset check", check_tag_ruleset),
     ];
+    // A check's failure is transient when one of its GitHub calls failed.
     for (what, check) in rule_checks {
-        if let Err(e) = check(p.gh, cfg) {
-            named_or_unnamed(what, e, &mut problems);
+        let gh = Watched::new(p.gh);
+        if let Err(e) = check(&gh, cfg) {
+            named_or_unnamed(what, e, gh.failed.get(), &mut problems);
         }
     }
-    if let Err(e) = check_hash_algorithm(p.gh, cfg) {
-        problems.push(e);
+    let gh = Watched::new(p.gh);
+    if let Err(e) = check_hash_algorithm(&gh, cfg) {
+        problems.extend(vec![e], gh.failed.get());
     }
     if let Err(e) = p.tamper.check() {
         let named: Vec<String> = e.into_iter().map(|e| {
@@ -131,7 +231,7 @@ pub fn preflight(
                 cfg.base_branch
             )
         }).collect();
-        named_or_unnamed("tamper check", named, &mut problems);
+        named_or_unnamed("tamper check", named, false, &mut problems);
     }
     driver_token(p, &mut problems);
     if let Err(e) = Counts::load(p.paths) {
@@ -141,8 +241,7 @@ pub fn preflight(
         ));
     }
     if !problems.is_empty() {
-        drop(lock);
-        return Err(problems);
+        return Err(problems.refusal(lock));
     }
     // 7 and 11, once everything else passed.
     if let Err(e) = ensure_integration_branch(p.gh, cfg) {
@@ -163,8 +262,7 @@ pub fn preflight(
         ));
     }
     if !problems.is_empty() {
-        drop(lock);
-        return Err(problems);
+        return Err(problems.refusal(lock));
     }
     Ok(lock)
 }
@@ -172,15 +270,15 @@ pub fn preflight(
 /// A check of plan 2's: `Err` with its problems.
 type RuleCheck = fn(&dyn Gh, &BuildConfig) -> Result<(), Vec<String>>;
 
-/// A failed check's problems; a failure that names none still fails.
-fn named_or_unnamed(what: &str, found: Vec<String>, problems: &mut Vec<String>) {
+/// A failed check's problems; a failure that names none still fails, and lastingly.
+fn named_or_unnamed(what: &str, found: Vec<String>, transient: bool, problems: &mut Found) {
     if found.is_empty() {
         problems.push(format!(
             "The {what} failed without naming a problem: the build does not start. \
              This is a fault in factoryctl: report it."
         ));
     }
-    problems.extend(found);
+    problems.extend(found, transient);
 }
 
 /// Check 1: the config is a plain file, root's and writable by no one else, in a folder and a
@@ -255,7 +353,7 @@ fn root_only(meta: &dyn ConfigMeta, path: &Path, problems: &mut Vec<String>) {
 }
 
 /// Check 3: no API key, set at all (even empty): sessions would bill the API.
-fn api_key(env: &dyn Fn(&str) -> Option<String>, problems: &mut Vec<String>) {
+fn api_key(env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     if env(API_KEY).is_some() {
         problems.push(format!(
             "{API_KEY} is set in the driver's environment: sessions would be billed to the API \
@@ -266,7 +364,7 @@ fn api_key(env: &dyn Fn(&str) -> Option<String>, problems: &mut Vec<String>) {
 }
 
 /// Check 4: the checkout can be read and holds the runbook.
-fn checkout(p: &Preflight, problems: &mut Vec<String>) {
+fn checkout(p: &Preflight, problems: &mut Found) {
     let cfg = p.cfg;
     let dir = cfg.checkout.display();
     if let Err(e) = std::fs::read_dir(&cfg.checkout) {
@@ -294,7 +392,7 @@ fn checkout(p: &Preflight, problems: &mut Vec<String>) {
 
 /// Check 5: the session socket answers and the build user's side of `doctor` passes; the
 /// driver token can read the repository.
-fn sessions_side(p: &Preflight, problems: &mut Vec<String>) {
+fn sessions_side(p: &Preflight, problems: &mut Found) {
     let cfg = p.cfg;
     let b = &cfg.name;
     match p.starter.doctor(b) {
@@ -304,7 +402,7 @@ fn sessions_side(p: &Preflight, problems: &mut Vec<String>) {
              `factoryctl doctor {b}` shows the same checks.",
             lines.join("\n  ")
         )),
-        Err(e) => problems.push(format!(
+        Err(e) => problems.push_transient(format!(
             "The session socket {} did not answer doctor: {e}. Check that the session service \
              is installed and its socket enabled (`factoryctl setup` prints how).",
             socket_path(b).display()
@@ -313,7 +411,7 @@ fn sessions_side(p: &Preflight, problems: &mut Vec<String>) {
     if let Err(e) =
         p.gh.call(Method::Get, &format!("repos/{}", cfg.repository), &[])
     {
-        problems.push(format!(
+        problems.push_transient(format!(
             "The driver token cannot read {}: {e}. Log the driver user's gh in with the machine \
              account's token, and give that account access to the repository.",
             cfg.repository
@@ -322,7 +420,7 @@ fn sessions_side(p: &Preflight, problems: &mut Vec<String>) {
 }
 
 /// Check 6: no pending stop, and the stop file, if any, reads.
-fn stop_file(p: &Preflight, problems: &mut Vec<String>) {
+fn stop_file(p: &Preflight, problems: &mut Found) {
     let b = &p.cfg.name;
     match read_stop(p.paths) {
         Ok(None) => {}
@@ -340,7 +438,7 @@ fn stop_file(p: &Preflight, problems: &mut Vec<String>) {
 }
 
 /// Check 8: no process of the build user; a probe that cannot tell fails.
-fn processes(p: &Preflight, problems: &mut Vec<String>) {
+fn processes(p: &Preflight, problems: &mut Found) {
     let user = &p.cfg.build_user;
     match p.probe.build_user_processes(user) {
         Ok(pids) if pids.is_empty() => {}
@@ -361,7 +459,7 @@ fn processes(p: &Preflight, problems: &mut Vec<String>) {
 }
 
 /// Question 25: the driver token is a machine account's, never the owner's.
-fn driver_token(p: &Preflight, problems: &mut Vec<String>) {
+fn driver_token(p: &Preflight, problems: &mut Found) {
     let owner = &p.cfg.gate.owner;
     match token_login(p.gh) {
         Ok(login) if login.eq_ignore_ascii_case(owner) => problems.push(format!(
@@ -370,7 +468,7 @@ fn driver_token(p: &Preflight, problems: &mut Vec<String>) {
              (docs/10 question 25): log the driver user's gh in with that account's token."
         )),
         Ok(_) => {}
-        Err(e) => problems.push(format!(
+        Err(e) => problems.push_transient(format!(
             "Cannot read which account the driver token belongs to (GET /user): {e}. Check the \
              driver user's gh login (`gh auth status`)."
         )),

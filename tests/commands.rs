@@ -693,6 +693,7 @@ fn events_passes_json_through() {
                 Event::RunEnded {
                     exit_code: 0,
                     reason: RunEndReason::Built,
+                    detail: String::new(),
                 },
             ),
         ],
@@ -732,6 +733,7 @@ fn events_current_run_may_be_an_ended_only_run() {
             Event::RunEnded {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
+                detail: String::new(),
             },
         )],
     );
@@ -748,6 +750,7 @@ fn events_current_run_may_be_an_ended_only_run() {
             Event::RunEnded {
                 exit_code: 5,
                 reason: RunEndReason::Setup,
+                detail: String::new(),
             },
         )],
     );
@@ -1320,7 +1323,7 @@ fn rulings_refuses_an_unknown_area() {
 // ---- run foreground|background ----
 
 use factoryctl::commands::run;
-use factoryctl::driver::{Driver, ProcessProbe, Tamper};
+use factoryctl::driver::{Driver, ProcessProbe, Refusal, Tamper};
 use factoryctl::github::{Gh, GhError};
 use factoryctl::protected::Protected;
 use factoryctl::session::{SessionReply, SessionRun};
@@ -1536,7 +1539,7 @@ fn foreground_wiring() {
         Ok(())
     };
     let mut err = Vec::new();
-    let code = run::with_disable(true, &disable, &mut err, || run::run_with(&d, None, lock));
+    let code = run::with_disable(true, &disable, &mut err, |_| run::run_with(&d, None, lock));
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     let lines = printed.lock().unwrap().clone();
     let all = lines.join("\n");
@@ -1909,6 +1912,25 @@ fn watch_prints_the_old_logs_last_lines_before_switching() {
     );
 }
 
+type TestLoader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), String>;
+type TestChecker<'a> = &'a dyn Fn(
+    &BuildConfig,
+    &StatePaths,
+    &factoryctl::github::cli::GhCli,
+    &Protected,
+) -> Result<RunLock, Refusal>;
+
+/// `run`'s wiring with `load` and `check`, a notifier that sends nothing and a clock that does
+/// not wait.
+fn wiring<'a>(load: TestLoader<'a>, check: TestChecker<'a>) -> run::Wiring<'a> {
+    run::Wiring {
+        load,
+        check,
+        notifier: &|_| Box::new(factoryctl::notify::NoNotify),
+        clock: &WiringClock,
+    }
+}
+
 fn disable_counter() -> (Mutex<u32>, impl Fn(&Mutex<u32>) -> Result<(), String>) {
     (Mutex::new(0), |c| {
         *c.lock().unwrap() += 1;
@@ -1937,7 +1959,11 @@ fn foreground_case(
     let check =
         |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
             if check_fails {
-                Err(vec!["a check failed".to_string()])
+                Err(Refusal {
+                    problems: vec!["a check failed".to_string()],
+                    lock: None,
+                    transient: false,
+                })
             } else {
                 panic!("the check is meant to fail")
             }
@@ -1946,8 +1972,7 @@ fn foreground_case(
         "m39",
         from,
         background,
-        &load,
-        &check,
+        &wiring(&load, &check),
         &disable,
         &mut Vec::new(),
     );
@@ -1979,14 +2004,24 @@ fn background_case(fx: &Fx, from: Option<&str>, enable: Result<(), String>) -> (
     let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
     let check =
         |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
-            RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| vec![e.to_string()])
+            RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| Refusal {
+                problems: vec![e.to_string()],
+                lock: None,
+                transient: false,
+            })
         };
     let seen = std::cell::Cell::new(false);
     let enable = || {
         seen.set(run::from_file(&fx.paths).exists());
         enable.clone()
     };
-    let code = run::background_with("m39", from, &load, &check, &enable);
+    let code = run::background_with(
+        "m39",
+        from,
+        &wiring(&load, &check),
+        &enable,
+        &mut Vec::new(),
+    );
     (code, seen.get(), run::from_file(&fx.paths).exists())
 }
 
@@ -2033,4 +2068,221 @@ fn real_env_conversion_keeps_a_non_utf8_value() {
         "s\u{fffd}"
     );
     assert_eq!(run::real_env("FACTORYCTL_TEST_SURELY_UNSET_VARIABLE"), None);
+}
+
+// ---- the final fix wave: a run whose checks fail is never silent ----
+
+/// A clock whose `sleep` advances `now` and is logged.
+struct SleepClock {
+    now: Cell<OffsetDateTime>,
+    sleeps: std::cell::RefCell<Vec<Duration>>,
+}
+
+impl SleepClock {
+    fn new() -> SleepClock {
+        SleepClock {
+            now: Cell::new(OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap()),
+            sleeps: Default::default(),
+        }
+    }
+}
+
+impl Clock for SleepClock {
+    fn now(&self) -> OffsetDateTime {
+        self.now.get()
+    }
+    fn sleep(&self, d: Duration) {
+        self.sleeps.borrow_mut().push(d);
+        self.now
+            .set(self.now.get() + time::Duration::try_from(d).unwrap());
+    }
+}
+
+/// Runs `checked` over the fixture with the scripted refusals (`None` passes), `background`
+/// as given; the outcome, the sleeps and what went to standard error.
+fn checked_case(
+    fx: &Fx,
+    background: bool,
+    script: Vec<Option<(bool, bool)>>,
+) -> (Result<RunLock, u8>, Vec<Duration>, String) {
+    // (after the lock, transient), or None to pass.
+    let clock = SleepClock::new();
+    let script = std::cell::RefCell::new(std::collections::VecDeque::from(script));
+    let mut check = || {
+        let next = {
+            let mut q = script.borrow_mut();
+            if q.len() > 1 {
+                q.pop_front().unwrap()
+            } else {
+                *q.front().unwrap()
+            }
+        };
+        let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+        match next {
+            None => Ok(lock),
+            Some((after_lock, transient)) => Err(Refusal {
+                problems: vec![
+                    "The session socket did not answer doctor".to_string(),
+                    "Cannot read the rules on branch main".to_string(),
+                ],
+                lock: after_lock.then_some(lock),
+                transient: after_lock && transient,
+            }),
+        }
+    };
+    let setup = run::Setup {
+        cfg: &fx.cfg,
+        paths: &fx.paths,
+        clock: &clock,
+        notifier: &fx.notifier,
+        mode: if background {
+            Mode::Background
+        } else {
+            Mode::Foreground
+        },
+        unattended: background,
+    };
+    let mut err = Vec::new();
+    let got = run::checked(&setup, &mut check, &mut err);
+    let sleeps = clock.sleeps.borrow().clone();
+    (got, sleeps, String::from_utf8(err).unwrap())
+}
+
+/// The Critical: a failure after the lock writes `run_ended` (`setup`, the problems), notifies
+/// once and sets `last_exit` 5, in the background and in the foreground alike; the lock is free
+/// afterwards.
+#[test]
+fn setup_failure_after_the_lock_is_recorded() {
+    for (row, background) in [("background", true), ("foreground", false)] {
+        let fx = Fx::new();
+        let (got, sleeps, err) = checked_case(&fx, background, vec![Some((true, false))]);
+        assert!(matches!(got, Err(5)), "row {row}");
+        assert!(
+            sleeps.is_empty(),
+            "row {row}: a lasting failure is not retried"
+        );
+        assert!(err.contains("did not answer doctor"), "row {row}: {err}");
+        let events = fx.events();
+        assert_eq!(events.len(), 1, "row {row}");
+        assert_eq!(
+            events[0].event,
+            Event::RunEnded {
+                exit_code: 5,
+                reason: RunEndReason::Setup,
+                detail: "The session socket did not answer doctor; Cannot read the rules on \
+                         branch main"
+                    .to_string(),
+            },
+            "row {row}"
+        );
+        let sent = fx.notifier.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "row {row}: {sent:?}");
+        assert_eq!(sent[0].0, "factoryctl m39", "row {row}");
+        assert!(sent[0].1.contains("setup"), "row {row}: {sent:?}");
+        assert!(sent[0].1.contains("did not answer doctor"), "row {row}");
+        let status = DriverStatus::read(&fx.paths).unwrap().unwrap();
+        assert_eq!(status.last_exit, Some(5), "row {row}");
+        let mode = if background {
+            Mode::Background
+        } else {
+            Mode::Foreground
+        };
+        assert_eq!(status.mode, mode, "row {row}");
+        assert!(
+            !RunLock::is_held_in(&fx.lock_dir, "m39").unwrap(),
+            "row {row}"
+        );
+    }
+}
+
+/// A background run tries a transient failure again a minute later; when it clears, the run
+/// starts, and nothing was written or notified for the failed try.
+#[test]
+fn background_transient_failure_retried_then_starts() {
+    let fx = Fx::new();
+    let (got, sleeps, err) = checked_case(&fx, true, vec![Some((true, true)), None]);
+    let lock = got.expect("the second try passed");
+    assert!(RunLock::is_held_in(&fx.lock_dir, "m39").unwrap());
+    drop(lock);
+    assert_eq!(sleeps, [Duration::from_secs(60)]);
+    assert!(err.contains("run again"), "{err}");
+    assert!(fx.events().is_empty());
+    assert!(fx.notifier.sent.lock().unwrap().is_empty());
+}
+
+/// A transient failure that lasts: ten minutes of tries a minute apart, then `run_ended`.
+#[test]
+fn background_transient_failure_gives_up_after_ten_minutes() {
+    let fx = Fx::new();
+    let (got, sleeps, _) = checked_case(&fx, true, vec![Some((true, true))]);
+    assert!(matches!(got, Err(5)));
+    assert_eq!(sleeps, vec![Duration::from_secs(60); 10]);
+    assert_eq!(fx.events().len(), 1);
+    assert_eq!(fx.notifier.sent.lock().unwrap().len(), 1);
+    assert_eq!(
+        DriverStatus::read(&fx.paths).unwrap().unwrap().last_exit,
+        Some(5)
+    );
+}
+
+/// At a terminal, nothing is retried: the owner reads the problems now.
+#[test]
+fn foreground_transient_failure_not_retried() {
+    let fx = Fx::new();
+    let (got, sleeps, _) = checked_case(&fx, false, vec![Some((true, true)), None]);
+    assert!(matches!(got, Err(5)));
+    assert!(sleeps.is_empty());
+    assert_eq!(fx.events().len(), 1);
+}
+
+/// Before the lock (check 1, the lock itself): one message, nothing written; a background run
+/// also notifies, since nobody is at a terminal.
+#[test]
+fn failure_before_the_lock_writes_nothing() {
+    for (row, background, notified) in [("background", true, 1), ("foreground", false, 0)] {
+        let fx = Fx::new();
+        let (got, sleeps, err) = checked_case(&fx, background, vec![Some((false, true))]);
+        assert!(matches!(got, Err(5)), "row {row}");
+        assert!(sleeps.is_empty(), "row {row}");
+        assert!(err.contains("did not answer doctor"), "row {row}: {err}");
+        assert!(!fx.paths.driver_log().exists(), "row {row}");
+        assert!(!fx.paths.status().exists(), "row {row}");
+        let sent = fx.notifier.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), notified, "row {row}: {sent:?}");
+        if notified == 1 {
+            assert_eq!(sent[0].0, "factoryctl m39");
+            assert!(sent[0].1.contains("did not answer doctor"), "{sent:?}");
+        }
+    }
+}
+
+/// Through `run foreground`: a check failing after the lock writes `run_ended` with the
+/// problems.
+#[test]
+fn foreground_with_records_a_failure_after_the_lock() {
+    let fx = Fx::new();
+    let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
+    let check =
+        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
+            Err(Refusal {
+                problems: vec!["A stop is pending".to_string()],
+                lock: Some(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap()),
+                transient: false,
+            })
+        };
+    let code = run::foreground_with(
+        "m39",
+        None,
+        false,
+        &wiring(&load, &check),
+        &|| Ok(()),
+        &mut Vec::new(),
+    );
+    assert_eq!(code, 5);
+    let events = fx.events();
+    assert!(
+        matches!(&events[..], [e] if matches!(&e.event,
+            Event::RunEnded { reason: RunEndReason::Setup, detail, .. } if detail == "A stop is pending")),
+        "{events:?}"
+    );
 }

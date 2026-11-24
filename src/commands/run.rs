@@ -8,7 +8,8 @@
 use super::{notifier_for, plain};
 use crate::config::{BuildConfig, Notify};
 use crate::driver::{
-    ConfigMeta, Driver, Preflight, ProcProbe, RealTamper, RunEnd, SystemMeta, preflight, run_driver,
+    ConfigMeta, Driver, Preflight, ProcProbe, RealTamper, Refusal, RunEnd, SystemMeta, preflight,
+    record_setup_failure, run_driver,
 };
 use crate::events::EventLog;
 use crate::gate::run::{Clock, SystemClock};
@@ -23,9 +24,17 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The variable the unit sets.
 pub const MODE_VAR: &str = "FACTORYCTL_MODE";
+
+/// The wait between two tries of the checks in a background run whose failures may clear by
+/// themselves (GitHub, the session socket).
+pub const SETUP_RETRY: Duration = Duration::from_secs(60);
+
+/// How long a background run keeps trying those checks, in all, before it gives up.
+pub const SETUP_RETRY_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// The driver's user service, from the build's name.
 pub fn unit(build: &str) -> String {
@@ -103,9 +112,9 @@ pub fn with_disable(
     background: bool,
     disable: &dyn Fn() -> Result<(), String>,
     err: &mut dyn std::io::Write,
-    body: impl FnOnce() -> u8,
+    body: impl FnOnce(&mut dyn std::io::Write) -> u8,
 ) -> u8 {
-    let code = body();
+    let code = body(err);
     if background && let Err(e) = disable() {
         let _ = writeln!(err, "factoryctl: {e}");
     }
@@ -132,7 +141,7 @@ fn real_preflight(
     paths: &StatePaths,
     gh: &GhCli,
     protected: &Protected,
-) -> Result<RunLock, Vec<String>> {
+) -> Result<RunLock, Refusal> {
     let starter = SocketStarter::for_build(&cfg.name);
     let tamper = RealTamper { gh, cfg, protected };
     let lock_dir = lock::dir_for(nix::unistd::getuid().as_raw());
@@ -150,15 +159,91 @@ fn real_preflight(
     preflight(&p, &real_env, &SystemMeta as &dyn ConfigMeta)
 }
 
-fn print_problems(problems: &[String]) {
+fn print_problems(err: &mut dyn std::io::Write, problems: &[String]) {
     for p in problems {
-        eprintln!("factoryctl: {}", plain(p));
+        let _ = writeln!(err, "factoryctl: {}", plain(p));
     }
 }
 
 type Loader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), String>;
 type Checker<'a> =
-    &'a dyn Fn(&BuildConfig, &StatePaths, &GhCli, &Protected) -> Result<RunLock, Vec<String>>;
+    &'a dyn Fn(&BuildConfig, &StatePaths, &GhCli, &Protected) -> Result<RunLock, Refusal>;
+
+/// What the checks before the loop are run with.
+pub struct Setup<'a> {
+    pub cfg: &'a BuildConfig,
+    pub paths: &'a StatePaths,
+    pub clock: &'a dyn Clock,
+    pub notifier: &'a dyn Notifier,
+    /// How the run was asked for, for `driver.json`.
+    pub mode: Mode,
+    /// Run by the driver's service: nobody is at a terminal, so a refusal before the lock is
+    /// notified and transient failures are tried again.
+    pub unattended: bool,
+}
+
+/// Runs `check` (preflight) until it passes, returning the lock, or gives up with exit 5.
+///
+/// A refusal before the lock (check 1, the lock itself) is only printed, and also notified in a
+/// background run; nothing is written. A refusal after the lock writes `run_ended` (`setup`,
+/// the problems), notifies and sets `last_exit`, under the lock. A background run first tries
+/// again a refusal whose every problem may clear by itself, a minute apart, for up to
+/// [`SETUP_RETRY_FOR`] in all.
+pub fn checked(
+    s: &Setup,
+    check: &mut dyn FnMut() -> Result<RunLock, Refusal>,
+    err: &mut dyn std::io::Write,
+) -> Result<RunLock, u8> {
+    let run = s.clock.now();
+    let limit = time::Duration::try_from(SETUP_RETRY_FOR).unwrap_or(time::Duration::ZERO);
+    loop {
+        let refusal = match check() {
+            Ok(lock) => return Ok(lock),
+            Err(r) => r,
+        };
+        print_problems(err, &refusal.problems);
+        let Some(lock) = refusal.lock else {
+            notify_early(s, &refusal.problems, err);
+            return Err(5);
+        };
+        if s.unattended && refusal.transient && s.clock.now() - run < limit {
+            let _ = writeln!(
+                err,
+                "factoryctl: these may pass by themselves (GitHub, the session socket): the \
+                 checks run again in {} seconds.",
+                SETUP_RETRY.as_secs()
+            );
+            // The next try takes the lock again.
+            drop(lock);
+            s.clock.sleep(SETUP_RETRY);
+            continue;
+        }
+        record_setup_failure(
+            s.cfg,
+            s.paths,
+            s.notifier,
+            s.mode,
+            run,
+            s.clock.now(),
+            &refusal.problems,
+        );
+        drop(lock);
+        return Err(5);
+    }
+}
+
+/// A background run that ends before the lock is taken writes nothing, but notifies: nobody is
+/// at a terminal to read what it printed.
+fn notify_early(s: &Setup, problems: &[String], err: &mut dyn std::io::Write) {
+    if !s.unattended {
+        return;
+    }
+    let b = &s.cfg.name;
+    let text = format!("build {b} did not start: {}", problems.join("; "));
+    if let Err(e) = s.notifier.notify(&format!("factoryctl {b}"), &text) {
+        let _ = writeln!(err, "factoryctl: the notification failed: {e}");
+    }
+}
 
 /// `run foreground`. The exit code.
 pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
@@ -167,26 +252,43 @@ pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
         build,
         from_arg,
         background,
-        &|b| super::load(b),
-        &real_preflight,
+        &real_wiring(),
         &|| systemctl("disable", build),
         &mut std::io::stderr(),
     )
 }
 
+/// The system parts of `run`, passed in so tests use fakes.
+pub struct Wiring<'a> {
+    pub load: Loader<'a>,
+    pub check: Checker<'a>,
+    /// The build's notifier.
+    pub notifier: &'a dyn Fn(&BuildConfig) -> Box<dyn Notifier>,
+    /// The clock of the checks' retries.
+    pub clock: &'a dyn Clock,
+}
+
+fn real_wiring() -> Wiring<'static> {
+    Wiring {
+        load: &|b| super::load(b),
+        check: &real_preflight,
+        notifier: &notifier_for,
+        clock: &SystemClock,
+    }
+}
+
 /// `run foreground` with its system parts passed in. In a background run the service is
-/// disabled on every path out, including every early one.
+/// disabled (`disable`) on every path out, including every early one.
 pub fn foreground_with(
     build: &str,
     from_arg: Option<&str>,
     background: bool,
-    load: Loader,
-    check: Checker,
+    w: &Wiring,
     disable: &dyn Fn() -> Result<(), String>,
     err: &mut dyn std::io::Write,
 ) -> u8 {
-    with_disable(background, disable, err, || {
-        foreground_inner(build, from_arg, background, load, check)
+    with_disable(background, disable, err, |err| {
+        foreground_inner(build, from_arg, background, w, err)
     })
 }
 
@@ -194,45 +296,60 @@ fn foreground_inner(
     build: &str,
     from_arg: Option<&str>,
     background: bool,
-    load: Loader,
-    check: Checker,
+    w: &Wiring,
+    err: &mut dyn std::io::Write,
 ) -> u8 {
-    let (cfg, paths) = match load(build) {
+    let (cfg, paths) = match (w.load)(build) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("factoryctl: {e}");
+            let _ = writeln!(err, "factoryctl: {e}");
             return 5;
         }
     };
     if let Err(e) = check_from(&cfg, from_arg) {
-        eprintln!("{e}");
+        let _ = writeln!(err, "{e}");
         return 2;
     }
+    let notifier = (w.notifier)(&cfg);
+    let setup = Setup {
+        cfg: &cfg,
+        paths: &paths,
+        clock: w.clock,
+        notifier: notifier.as_ref(),
+        mode: if background {
+            Mode::Background
+        } else {
+            Mode::Foreground
+        },
+        unattended: background,
+    };
+    // Before the checks: nothing may be written, but a background run is not silent.
+    let early = |err: &mut dyn std::io::Write, problem: String| {
+        let problems = [problem];
+        print_problems(err, &problems);
+        notify_early(&setup, &problems, err);
+        5
+    };
     let from = match (from_arg, background) {
         (Some(a), _) => Some(a.to_string()),
         (None, true) => match take_from(&paths) {
             Ok(f) => f,
-            Err(e) => {
-                eprintln!("factoryctl: {e}");
-                return 5;
-            }
+            Err(e) => return early(err, e),
         },
         (None, false) => None,
     };
     let protected = match Protected::for_build(&cfg) {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("factoryctl: {e}");
-            return 5;
-        }
+        Err(e) => return early(err, e.to_string()),
     };
     let gh = GhCli;
-    let lock = match check(&cfg, &paths, &gh, &protected) {
+    let lock = match checked(
+        &setup,
+        &mut || (w.check)(&cfg, &paths, &gh, &protected),
+        err,
+    ) {
         Ok(l) => l,
-        Err(problems) => {
-            print_problems(&problems);
-            return 5;
-        }
+        Err(code) => return code,
     };
     let log = match EventLog::open(&paths, &cfg.name, time::OffsetDateTime::now_utc()) {
         // A closed pipe is not an error of the build: the line is dropped.
@@ -240,12 +357,11 @@ fn foreground_inner(
             let _ = writeln!(std::io::stdout(), "{}", plain(line));
         }),
         Err(e) => {
-            eprintln!("factoryctl: {}: {e}", paths.driver_log().display());
+            let _ = writeln!(err, "factoryctl: {}: {e}", paths.driver_log().display());
             return 5;
         }
     };
     let log = Arc::new(log);
-    let notifier = notifier_for(&cfg);
     let _watch = match &cfg.notify {
         Notify::None => None,
         Notify::Ntfy {
@@ -297,51 +413,63 @@ pub fn background(build: &str, from_arg: Option<&str>) -> u8 {
     background_with(
         build,
         from_arg,
-        &|b| super::load(b),
-        &real_preflight,
+        &real_wiring(),
         &|| systemctl("enable", build),
+        &mut std::io::stderr(),
     )
 }
 
-/// `run background` with its system parts passed in.
+/// `run background` with its system parts passed in. It runs the checks at the terminal first
+/// (no retries: someone is there to read them), then enables the service, which runs them
+/// again.
 pub fn background_with(
     build: &str,
     from_arg: Option<&str>,
-    load: Loader,
-    check: Checker,
+    w: &Wiring,
     enable: &dyn Fn() -> Result<(), String>,
+    err: &mut dyn std::io::Write,
 ) -> u8 {
-    let (cfg, paths) = match load(build) {
+    let (cfg, paths) = match (w.load)(build) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("factoryctl: {e}");
+            let _ = writeln!(err, "factoryctl: {e}");
             return 5;
         }
     };
     if let Err(e) = check_from(&cfg, from_arg) {
-        eprintln!("{e}");
+        let _ = writeln!(err, "{e}");
         return 2;
     }
     let protected = match Protected::for_build(&cfg) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("factoryctl: {e}");
+            let _ = writeln!(err, "factoryctl: {e}");
             return 5;
         }
     };
     let gh = GhCli;
-    let lock = match check(&cfg, &paths, &gh, &protected) {
+    let notifier = (w.notifier)(&cfg);
+    let setup = Setup {
+        cfg: &cfg,
+        paths: &paths,
+        clock: w.clock,
+        notifier: notifier.as_ref(),
+        mode: Mode::Background,
+        unattended: false,
+    };
+    let lock = match checked(
+        &setup,
+        &mut || (w.check)(&cfg, &paths, &gh, &protected),
+        err,
+    ) {
         Ok(l) => l,
-        Err(problems) => {
-            print_problems(&problems);
-            return 5;
-        }
+        Err(code) => return code,
     };
     // The service takes the lock itself: release it first.
     drop(lock);
     // A first run has no state folder yet, and `from` is written into it.
     if let Err(e) = paths.ensure() {
-        eprintln!("factoryctl: {}: {e}", paths.dir.display());
+        let _ = writeln!(err, "factoryctl: {}: {e}", paths.dir.display());
         return 5;
     }
     let file = from_file(&paths);
@@ -353,11 +481,11 @@ pub fn background_with(
         },
     };
     if let Err(e) = left {
-        eprintln!("factoryctl: {}: {e}", file.display());
+        let _ = writeln!(err, "factoryctl: {}: {e}", file.display());
         return 5;
     }
     if let Err(e) = enable() {
-        eprintln!("factoryctl: {e}");
+        let _ = writeln!(err, "factoryctl: {e}");
         let _ = std::fs::remove_file(&file);
         return 5;
     }

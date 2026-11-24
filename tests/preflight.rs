@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use common::FakeStarter;
 use factoryctl::config::BuildConfig;
-use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Tamper, preflight};
+use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, preflight};
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
@@ -103,6 +103,10 @@ struct GhOpts {
     base_ok: bool,
     /// The labels list answers (else a 502).
     labels_ok: bool,
+    /// `GET /user` answers (else a 502).
+    login_ok: bool,
+    /// The hash algorithm answers (else a 502).
+    hash_ok: bool,
 }
 
 impl Default for GhOpts {
@@ -114,6 +118,8 @@ impl Default for GhOpts {
             repo_readable: true,
             base_ok: true,
             labels_ok: true,
+            login_ok: true,
+            hash_ok: true,
         }
     }
 }
@@ -171,7 +177,11 @@ fn good_gh(cfg: &BuildConfig, o: &GhOpts) -> FakeGh {
     f.on(
         Method::Get,
         &format!("{R}/hash-algorithm"),
-        Ok(json!({ "hash_algorithm": o.hash })),
+        if o.hash_ok {
+            Ok(json!({ "hash_algorithm": o.hash }))
+        } else {
+            Err(fail(502))
+        },
     );
     f.on(
         Method::Get,
@@ -182,7 +192,15 @@ fn good_gh(cfg: &BuildConfig, o: &GhOpts) -> FakeGh {
             Err(fail(403))
         },
     );
-    f.on(Method::Get, "user", Ok(json!({ "login": o.login })));
+    f.on(
+        Method::Get,
+        "user",
+        if o.login_ok {
+            Ok(json!({ "login": o.login }))
+        } else {
+            Err(fail(502))
+        },
+    );
     // Checks 7 and 11: the integration branch is missing (FakeGh answers 404), the base
     // branch is there; no label exists yet.
     f.on(
@@ -249,7 +267,7 @@ impl World {
         gh: &FakeGh,
         env: &dyn Fn(&str) -> Option<String>,
         meta: &FakeMeta,
-    ) -> Result<RunLock, Vec<String>> {
+    ) -> Result<RunLock, Refusal> {
         let p = Preflight {
             gh,
             starter: &self.starter,
@@ -278,13 +296,21 @@ impl World {
         env: &dyn Fn(&str) -> Option<String>,
         meta: &FakeMeta,
     ) -> (Vec<String>, FakeGh) {
-        let errs = match self.run(&gh, env, meta) {
+        let refusal = match self.run(&gh, env, meta) {
             Ok(_) => panic!("preflight passed; it should have refused"),
-            Err(e) => e,
+            Err(r) => r,
         };
+        let errs = refusal.problems.clone();
         assert!(!errs.is_empty(), "refused without a message");
-        // A refusal changes nothing on GitHub and frees the lock.
+        // A refusal changes nothing on GitHub. One after the lock keeps it, so the caller can
+        // write `run_ended` while it is held; dropped, the lock is free.
         assert_no_writes(&gh);
+        assert_eq!(
+            RunLock::is_held_in(&self.lock_dir, "m39").unwrap(),
+            refusal.lock.is_some(),
+            "the lock is held exactly when the refusal keeps it"
+        );
+        drop(refusal);
         assert!(
             !RunLock::is_held_in(&self.lock_dir, "m39").unwrap(),
             "the lock is still held after a refusal"
@@ -405,6 +431,21 @@ fn wrong_user() {
     named(&errs, &["driver", "1000"]);
 }
 
+/// Check 1 fails before the lock: the refusal holds no lock and is never retried.
+#[test]
+fn check_1_refusal_holds_no_lock() {
+    let w = World::new();
+    let meta = FakeMeta {
+        current: 1000,
+        ..FakeMeta::good()
+    };
+    let refusal = w
+        .run(&good_gh(&w.cfg, &GhOpts::default()), &no_env, &meta)
+        .unwrap_err();
+    assert!(refusal.lock.is_none());
+    assert!(!refusal.transient);
+}
+
 #[test]
 fn unknown_driver_user() {
     let w = World::new();
@@ -426,13 +467,17 @@ fn second_run_refused() {
     // Even with other problems present, the lock is the only answer.
     w.paths.ensure().unwrap();
     write_stop(&w.paths, StopMode::Session).unwrap();
-    let errs = w
+    let refusal = w
         .run(
             &gh,
             &|k| (k == "ANTHROPIC_API_KEY").then(String::new),
             &FakeMeta::good(),
         )
         .unwrap_err();
+    // Before the lock: no lock to hand back, so the caller writes nothing.
+    assert!(refusal.lock.is_none());
+    assert!(!refusal.transient);
+    let errs = refusal.problems;
     assert_eq!(errs.len(), 1, "{errs:#?}");
     named(&errs, &["m39.lock", "another driver"]);
     // Nothing else was read or changed.
@@ -664,7 +709,8 @@ fn every_failure_named() {
             &|k| (k == "ANTHROPIC_API_KEY").then(String::new),
             &FakeMeta::good(),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .problems;
     named(&errs, &["ANTHROPIC_API_KEY"]);
     named(&errs, &["factoryctl stop clear m39"]);
     named(&errs, &["77"]);
@@ -745,7 +791,73 @@ fn labels_failure_refused() {
             ..GhOpts::default()
         },
     );
-    let errs = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+    let errs = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err().problems;
     named(&errs, &["labels", "502"]);
     assert!(!RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
+}
+
+// ---- which failures may pass by themselves ----
+
+/// A refusal after the lock is `transient` only when every failure is of a kind that may clear
+/// by itself: the session socket's doctor not answering, or a GitHub read error in checks 5, 9
+/// and 10 or the token's login. One lasting failure among them makes the whole refusal lasting.
+#[test]
+fn transient_failures_classified() {
+    type Setup = fn(&mut World, &mut GhOpts);
+    let rows: Vec<(&str, Setup, bool)> = vec![
+        (
+            "doctor_unreachable",
+            |w, _| {
+                let _ = factoryctl::session::SessionStarter::doctor(&w.starter, "m39");
+                w.starter
+                    .push_doctor(Err("cannot connect to the session socket".to_string()));
+            },
+            true,
+        ),
+        ("repo_read_error", |_, o| o.repo_readable = false, true),
+        ("login_read_error", |_, o| o.login_ok = false, true),
+        ("rules_read_error", |_, o| o.rules = false, true),
+        ("hash_read_error", |_, o| o.hash_ok = false, true),
+        (
+            "doctor_fails",
+            |w, _| {
+                let _ = factoryctl::session::SessionStarter::doctor(&w.starter, "m39");
+                w.starter
+                    .push_doctor(Ok((vec!["claude: not logged in".to_string()], 1)));
+            },
+            false,
+        ),
+        ("sha256", |_, o| o.hash = "sha256", false),
+        ("owner_token", |_, o| o.login = "owner", false),
+        (
+            "read_error_and_a_pending_stop",
+            |w, o| {
+                o.login_ok = false;
+                w.paths.ensure().unwrap();
+                write_stop(&w.paths, StopMode::Session).unwrap();
+            },
+            false,
+        ),
+        (
+            "read_error_and_a_process",
+            |w, o| {
+                o.repo_readable = false;
+                w.probe.answer = Ok(vec![77]);
+            },
+            false,
+        ),
+    ];
+    for (row, setup, transient) in rows {
+        let mut w = World::new();
+        let mut o = GhOpts::default();
+        setup(&mut w, &mut o);
+        let gh = good_gh(&w.cfg, &o);
+        let refusal = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+        assert!(refusal.lock.is_some(), "row {row}: the lock was taken");
+        assert_eq!(
+            refusal.transient, transient,
+            "row {row}: {:#?}",
+            refusal.problems
+        );
+    }
 }

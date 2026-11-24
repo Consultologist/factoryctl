@@ -651,7 +651,8 @@ fn session_stop_removes_file() {
         last_event(&w),
         Event::RunEnded {
             exit_code: 0,
-            reason: RunEndReason::StopSession
+            reason: RunEndReason::StopSession,
+            detail: String::new(),
         }
     );
 }
@@ -698,7 +699,8 @@ fn area_stop_waits_for_merge() {
         last_event(&w),
         Event::RunEnded {
             exit_code: 0,
-            reason: RunEndReason::StopArea
+            reason: RunEndReason::StopArea,
+            detail: String::new(),
         }
     );
 }
@@ -1033,7 +1035,8 @@ fn from_unknown_area_exits_5() {
         last_event(&w),
         Event::RunEnded {
             exit_code: 5,
-            reason: RunEndReason::Setup
+            reason: RunEndReason::Setup,
+            detail: "--from 99: not an area of build m39 (its areas: 07, 08)".into(),
         }
     );
 }

@@ -73,6 +73,7 @@ fn notifies_table() {
             Event::RunEnded {
                 exit_code: 0,
                 reason: RunEndReason::Built,
+                detail: String::new(),
             },
             true,
         ),

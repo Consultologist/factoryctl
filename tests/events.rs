@@ -112,9 +112,20 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             Event::RunEnded {
                 exit_code: 3,
                 reason: RunEndReason::SessionsUsedUp,
+                detail: String::new(),
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":3,"reason":"sessions_used_up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 3, sessions_used_up",
+        ),
+        (
+            "run_ended_setup",
+            Event::RunEnded {
+                exit_code: 5,
+                reason: RunEndReason::Setup,
+                detail: "the session socket did not answer; a stop is pending".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":5,"reason":"setup","detail":"the session socket did not answer; a stop is pending"}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 5, setup: the session socket did not answer; a stop is pending",
         ),
         (
             "sessions_granted",
@@ -232,6 +243,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
     let run_end = Event::RunEnded {
         exit_code: 0,
         reason: RunEndReason::Built,
+        detail: String::new(),
     };
     log.write_at(t("2026-11-23T10:15:00Z"), run_end.clone())
         .unwrap();
@@ -250,6 +262,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
     log2.write(Event::RunEnded {
         exit_code: 0,
         reason: RunEndReason::Built,
+        detail: String::new(),
     })
     .unwrap();
     let (events, skipped) = read_events(&p.driver_log()).unwrap();

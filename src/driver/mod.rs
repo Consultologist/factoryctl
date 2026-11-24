@@ -9,7 +9,7 @@ mod preflight;
 mod probe;
 
 pub use area::{Next, area_pass};
-pub use preflight::{ConfigMeta, Preflight, SystemMeta, preflight};
+pub use preflight::{ConfigMeta, Preflight, Refusal, SystemMeta, preflight};
 pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
 
 use std::io::Write;
@@ -80,6 +80,8 @@ impl RunEnd {
 enum Halt {
     /// With this reason; its `run_ended` is still to be written.
     End(RunEndReason),
+    /// Setup was wrong (exit 5), as the text says; its `run_ended` is still to be written.
+    Setup(String),
     /// An event could not be written (the error is printed): the owner, exit 3.
     LogFailed,
 }
@@ -99,10 +101,11 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
         session_started: None,
         last_exit: None,
     };
-    let reason = match drive(d, from, &mut status) {
-        Ok(()) => RunEndReason::Built,
-        Err(Halt::End(r)) => r,
-        Err(Halt::LogFailed) => RunEndReason::Owner,
+    let (reason, detail) = match drive(d, from, &mut status) {
+        Ok(()) => (RunEndReason::Built, String::new()),
+        Err(Halt::End(r)) => (r, String::new()),
+        Err(Halt::Setup(why)) => (RunEndReason::Setup, why),
+        Err(Halt::LogFailed) => (RunEndReason::Owner, String::new()),
     };
     let end = RunEnd::of(reason);
     // Tried even after a failed write: the log then names the exit if it can.
@@ -111,6 +114,7 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
         Event::RunEnded {
             exit_code: i32::from(end.code),
             reason: end.reason.clone(),
+            detail,
         },
     );
     status.last_exit = Some(i32::from(end.code));
@@ -122,8 +126,9 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
 
 fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
     if let Err(e) = d.paths.ensure() {
-        eprintln!("factoryctl: {}: {e}", d.paths.dir.display());
-        return Err(Halt::End(RunEndReason::Setup));
+        let why = format!("{}: {e}", d.paths.dir.display());
+        eprintln!("factoryctl: {why}");
+        return Err(Halt::Setup(why));
     }
     let ids = &d.cfg.areas.ids;
     let start = match from {
@@ -140,12 +145,13 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
                 areas: Vec::new(),
             },
         )?;
-        eprintln!(
-            "factoryctl: --from {a}: not an area of build {} (its areas: {})",
+        let why = format!(
+            "--from {a}: not an area of build {} (its areas: {})",
             d.cfg.name,
             ids.join(", ")
         );
-        return Err(Halt::End(RunEndReason::Setup));
+        eprintln!("factoryctl: {why}");
+        return Err(Halt::Setup(why));
     };
     let todo = ids.get(start..).unwrap_or_default();
     emit(
@@ -369,6 +375,58 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             wait(d);
             Ok(())
         }
+    }
+}
+
+/// Records a run whose checks failed after the lock was taken (`lock` is held by the caller):
+/// `run_ended` (exit 5, `setup`, the problems as its `detail`), its notification and
+/// `driver.json`'s `last_exit`, so a run that nobody watches never ends silently. `run` is the
+/// run's start. Each failure is printed and the rest still tried.
+pub fn record_setup_failure(
+    cfg: &BuildConfig,
+    paths: &StatePaths,
+    notifier: &dyn Notifier,
+    mode: Mode,
+    run: OffsetDateTime,
+    now: OffsetDateTime,
+    problems: &[String],
+) {
+    let event = Event::RunEnded {
+        exit_code: 5,
+        reason: RunEndReason::Setup,
+        detail: problems.join("; "),
+    };
+    let written = paths
+        .ensure()
+        .map_err(|e| format!("{}: {e}", paths.dir.display()))
+        .and_then(|()| {
+            EventLog::open(paths, &cfg.name, run)
+                .and_then(|log| log.write_at(now, event.clone()))
+                .map_err(|e| format!("cannot write {}: {e}", paths.driver_log().display()))
+        });
+    if let Err(e) = written {
+        eprintln!("factoryctl: {e}");
+    }
+    let message = render_text(&Envelope {
+        format: FORMAT,
+        time: rfc3339(now),
+        build: cfg.name.clone(),
+        run: rfc3339(run),
+        event,
+    });
+    if let Err(e) = notifier.notify(&format!("factoryctl {}", cfg.name), &message) {
+        eprintln!("factoryctl: the notification failed: {e}");
+    }
+    let status = DriverStatus {
+        run: rfc3339(run),
+        mode,
+        area: None,
+        session: None,
+        session_started: None,
+        last_exit: Some(5),
+    };
+    if let Err(e) = status.write(paths) {
+        eprintln!("factoryctl: {e}");
     }
 }
 

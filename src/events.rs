@@ -132,6 +132,9 @@ pub enum Event {
     RunEnded {
         exit_code: i32,
         reason: RunEndReason,
+        /// What went wrong, for `setup`: the problems the checks found; omitted when empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     /// `grant sessions` gave an area `count` more sessions.
     SessionsGranted { area: String, count: u32 },
@@ -343,9 +346,15 @@ pub fn render_text(e: &Envelope) -> String {
             reason.as_str(),
             detail_text(detail)
         ),
-        Event::RunEnded { exit_code, reason } => {
-            format!("run ended, exit {exit_code}, {}", reason.as_str())
-        }
+        Event::RunEnded {
+            exit_code,
+            reason,
+            detail,
+        } => format!(
+            "run ended, exit {exit_code}, {}{}",
+            reason.as_str(),
+            detail_text(detail)
+        ),
         Event::SessionsGranted { area, count } => {
             format!("area {area}: {count} more sessions granted")
         }
