@@ -1008,3 +1008,121 @@ fn harmless_git_config_passes() {
     fs::write(f.checkout().join(".git/config"), "[core]\n\tbare = false\n").unwrap();
     f.collect();
 }
+
+#[test]
+fn claude_json_projected() {
+    let base = serde_json::json!({
+        "numStartups": 1,
+        "promptQueueUseCount": 3,
+        "cachedFeatureFlagsAt": 100,
+        "tipsHistory": { "a": 1 },
+        "toolUsage": { "Bash": { "usageCount": 1, "lastUsedAt": 1 } },
+        "pluginUsage": { "p@m": { "usageCount": 1, "lastUsedAt": 1 } },
+        "mcpServers": {},
+        "theme": "dark",
+        "projects": { "/p": { "lastCost": 1.5, "lastSessionId": "s1", "allowedTools": [] } },
+    });
+    let write = |f: &Fixture, v: &serde_json::Value| {
+        fs::write(
+            f.home().join(".claude.json"),
+            serde_json::to_vec_pretty(v).unwrap(),
+        )
+        .unwrap()
+    };
+    type Edit = fn(&mut serde_json::Value);
+    // (row, the edit, whether it is a change)
+    let rows: Vec<(&str, Edit, bool)> = vec![
+        ("a counter", |v| v["numStartups"] = 2.into(), false),
+        (
+            "a timestamp",
+            |v| v["cachedFeatureFlagsAt"] = 200.into(),
+            false,
+        ),
+        ("the tips", |v| v["tipsHistory"]["b"] = 2.into(), false),
+        (
+            "a new tool used",
+            |v| v["toolUsage"]["Edit"] = serde_json::json!({"usageCount": 1}),
+            false,
+        ),
+        (
+            "a plugin's use",
+            |v| v["pluginUsage"]["p@m"]["usageCount"] = 9.into(),
+            false,
+        ),
+        (
+            "a project's last cost",
+            |v| v["projects"]["/p"]["lastCost"] = 9.into(),
+            false,
+        ),
+        (
+            "a project's last session",
+            |v| v["projects"]["/p"]["lastSessionId"] = "s2".into(),
+            false,
+        ),
+        (
+            "mcpServers",
+            |v| v["mcpServers"]["x"] = serde_json::json!({"command": "x"}),
+            true,
+        ),
+        (
+            "a project's allowed tools",
+            |v| v["projects"]["/p"]["allowedTools"] = serde_json::json!(["Bash"]),
+            true,
+        ),
+        (
+            "a new project",
+            |v| v["projects"]["/q"] = serde_json::json!({}),
+            true,
+        ),
+        (
+            "a key never seen",
+            |v| v["somethingNew"] = true.into(),
+            true,
+        ),
+        ("an existing key", |v| v["theme"] = "light".into(), true),
+    ];
+    let mut failures = Vec::new();
+    for (name, edit, changes) in rows {
+        let f = Fixture::new();
+        write(&f, &base);
+        let before = f.collect();
+        let mut v = base.clone();
+        edit(&mut v);
+        write(&f, &v);
+        let got = compare(&before, &f.collect());
+        let want: Vec<String> = if changes {
+            vec!["home/.claude.json (changed)".to_string()]
+        } else {
+            vec![]
+        };
+        if got != want {
+            failures.push(format!("{name}: got {got:?}, want {want:?}"));
+        }
+    }
+    // Key order and spacing do not count.
+    let f = Fixture::new();
+    write(&f, &base);
+    let before = f.collect();
+    fs::write(
+        f.home().join(".claude.json"),
+        serde_json::to_vec(&base).unwrap(),
+    )
+    .unwrap();
+    if !compare(&before, &f.collect()).is_empty() {
+        failures.push("reformatted: a change".to_string());
+    }
+    // Not JSON: an error.
+    fs::write(f.home().join(".claude.json"), "{not json").unwrap();
+    match collect(&f.sources()) {
+        Ok(_) => failures.push("not JSON: accepted".to_string()),
+        Err(errors) => {
+            if !errors
+                .iter()
+                .any(|e| e.starts_with("home/.claude.json: ") && e.contains("JSON"))
+            {
+                failures.push(format!("not JSON: {}", joined(&errors)));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

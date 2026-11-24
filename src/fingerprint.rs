@@ -740,11 +740,15 @@ enum Treat {
     Plain,
     /// A git config: hashed as it is, and refused if it points git elsewhere ([`git_config_check`]).
     GitConfig,
+    /// `~/.claude.json`: its projection is hashed ([`claude_json_projection`]).
+    ClaudeJson,
 }
 
 impl Treat {
     fn of(key: &str) -> Treat {
-        if is_git_config(key) {
+        if key == "home/.claude.json" {
+            Treat::ClaudeJson
+        } else if is_git_config(key) {
             Treat::GitConfig
         } else {
             Treat::Plain
@@ -800,15 +804,133 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<Entry, Stri
             kept.extend_from_slice(&buf[..n]);
         }
     }
-    if treat == Treat::GitConfig {
-        git_config_check(&kept)?;
-    }
+    let sha256 = match treat {
+        Treat::Plain => hex(&hasher.finalize()),
+        Treat::GitConfig => {
+            git_config_check(&kept)?;
+            hex(&hasher.finalize())
+        }
+        Treat::ClaudeJson => hex(&Sha256::digest(claude_json_projection(&kept)?)),
+    };
     Ok(Entry::File {
         mode: st.st_mode & 0o7777,
         uid: st.st_uid,
         gid: st.st_gid,
-        sha256: hex(&hasher.finalize()),
+        sha256,
     })
+}
+
+/// Key paths of `~/.claude.json` that Claude Code rewrites on its own (counters, timestamps,
+/// usage, the last session's figures), left out of its fingerprint; `*` is any key. Every other
+/// key counts, a new one included.
+///
+/// Observed on Claude Code 2.1.330 on 2026-11-23, *to verify*: two snapshots of the owner's file
+/// (key paths and value hashes only) a few minutes apart, during one session, changed the first
+/// group. The second group did not change in that window; it is kept from the key names, as
+/// rewritten when a session starts or ends (to verify on the build server, across sessions).
+/// Remote caches (`cachedGrowthBookFeatures`, `cachedFeatureFlags`, …) are not left out.
+const CLAUDE_JSON_VOLATILE: &[&[&str]] = &[
+    // Seen to change within one session.
+    &["cachedFeatureFlagsAt"],
+    &["cachedGrowthBookFeaturesAt"],
+    &["promptQueueUseCount"],
+    &["pluginUsage"],
+    // Not seen to change, kept from their names (to verify).
+    &["numStartups"],
+    &["tipsHistory"],
+    &["tipsHistoryByCommand"],
+    &["tipLifetimeShownCounts"],
+    &["promoStartupSeenCount"],
+    &["changelogLastFetched"],
+    &["closedIssuesLastChecked"],
+    &["toolUsage"],
+    &["skillUsage"],
+    &["agentLastUsed"],
+    &["projects", "*", "lastAPIDuration"],
+    &["projects", "*", "lastAPIDurationWithoutRetries"],
+    &["projects", "*", "lastCost"],
+    &["projects", "*", "lastDuration"],
+    &["projects", "*", "lastFpsAverage"],
+    &["projects", "*", "lastFpsLow1Pct"],
+    &["projects", "*", "lastGracefulShutdown"],
+    &["projects", "*", "lastLinesAdded"],
+    &["projects", "*", "lastLinesRemoved"],
+    &["projects", "*", "lastModelUsage"],
+    &["projects", "*", "lastSessionId"],
+    &["projects", "*", "lastSessionMetrics"],
+    &["projects", "*", "lastStartTime"],
+    &["projects", "*", "lastToolDuration"],
+    &["projects", "*", "lastTotalCacheCreationInputTokens"],
+    &["projects", "*", "lastTotalCacheReadInputTokens"],
+    &["projects", "*", "lastTotalInputTokens"],
+    &["projects", "*", "lastTotalOutputTokens"],
+    &["projects", "*", "lastTotalWebSearchRequests"],
+];
+
+/// What of `~/.claude.json` is fingerprinted: the parsed JSON without the
+/// [`CLAUDE_JSON_VOLATILE`] key paths, written canonically (keys sorted, no spacing). A file that
+/// is not JSON is an error.
+fn claude_json_projection(content: &[u8]) -> Result<Vec<u8>, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(content).map_err(|e| format!("not valid JSON: {e}"))?;
+    for path in CLAUDE_JSON_VOLATILE {
+        remove_path(&mut value, path);
+    }
+    let mut out = Vec::new();
+    write_canonical(&value, &mut out)?;
+    Ok(out)
+}
+
+fn remove_path(value: &mut serde_json::Value, path: &[&str]) {
+    let (Some((first, rest)), serde_json::Value::Object(map)) = (path.split_first(), value) else {
+        return;
+    };
+    if rest.is_empty() {
+        if *first == "*" {
+            map.clear();
+        } else {
+            map.remove(*first);
+        }
+    } else if *first == "*" {
+        for v in map.values_mut() {
+            remove_path(v, rest);
+        }
+    } else if let Some(v) = map.get_mut(*first) {
+        remove_path(v, rest);
+    }
+}
+
+/// JSON with every object's keys sorted, whatever order the map keeps them in.
+fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), String> {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend(serde_json::to_vec(k).map_err(|e| e.to_string())?);
+                out.push(b':');
+                write_canonical(&map[k.as_str()], out)?;
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical(v, out)?;
+            }
+            out.push(b']');
+        }
+        leaf => out.extend(serde_json::to_vec(leaf).map_err(|e| e.to_string())?),
+    }
+    Ok(())
 }
 
 /// The git config keys that make git read or run something outside the fingerprinted files,
