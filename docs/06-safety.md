@@ -577,7 +577,7 @@ decides, in this order, the first that applies:
 | # | When | First line |
 |---|---|---|
 | 1 | `ANTHROPIC_API_KEY` is set in the service's environment | `refused` |
-| 2 | anything cannot be read: the configuration, the folders above, the baseline, the accept request | `refused`, naming every problem |
+| 2 | anything cannot be read: the configuration, the folders above, the baseline, the accept request; or the accept request is not the driver user's (not owned by `build.driver_user`, writable by group or others, or in a folder that is a link or writable by group or others) | `refused`, naming every problem |
 | 3 | the accept request's nonce is the one the baseline records | `refused this accept request was already used: remove it and run factoryctl accept config <build> again` |
 | 4 | instruction files above the checkout, or in or above the worktrees folder | `refused`, naming them |
 | 5 | no baseline: with an accept request, it is recorded | `accepted <nonce> first baseline` |

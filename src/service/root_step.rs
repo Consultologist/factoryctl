@@ -323,6 +323,9 @@ pub struct RootEnv<'a> {
     /// Where the search for instruction files above the checkout stops (`/`).
     pub above_stop: &'a Path,
     pub homes: &'a dyn HomeLookup,
+    /// The user id of a user name (the driver user, who must own the accept request), `None`
+    /// for no such user: the account database in [`root_main`].
+    pub uid_of: &'a dyn Fn(&str) -> Option<u32>,
 }
 
 /// The root step: its control line and exit code. On `Accept` the new baseline is recorded
@@ -377,7 +380,11 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         checkouts.extend(w);
         fingerprint::collect(&Sources { home, checkouts })
     });
-    let request = read_accept_nonce(&StatePaths::for_build(&cfg).accept_config());
+    let request_path = StatePaths::for_build(&cfg).accept_config();
+    let request = read_accept_nonce(&request_path).and_then(|nonce| match nonce {
+        None => Ok(None),
+        Some(n) => check_request(&request_path, &cfg.driver_user, env.uid_of).map(|()| Some(n)),
+    });
 
     let d = decide(RootInputs {
         build: cfg.name.clone(),
@@ -430,6 +437,12 @@ pub fn root_main() -> ExitCode {
         baseline_owner: 0,
         above_stop: Path::new("/"),
         homes: &SystemHomes,
+        uid_of: &|user| {
+            nix::unistd::User::from_name(user)
+                .ok()
+                .flatten()
+                .map(|u| u.uid.as_raw())
+        },
     });
     let mut out = io::stdout().lock();
     if out
@@ -440,6 +453,55 @@ pub fn root_main() -> ExitCode {
         return ExitCode::from(REFUSED);
     }
     code
+}
+
+/// The accept request at `path` is trusted only as the driver user's (`user`): owned by them, and
+/// neither it nor its folder (not a link) writable by group or others. Why not, otherwise.
+fn check_request(
+    path: &Path,
+    user: &str,
+    uid_of: &dyn Fn(&str) -> Option<u32>,
+) -> Result<(), String> {
+    let err = |why: String| format!("the accept request {}: {why}", path.display());
+    let Some(uid) = uid_of(user) else {
+        return Err(err(format!(
+            "the driver user {user} is not a user on this system"
+        )));
+    };
+    let Some(folder) = path.parent() else {
+        return Err(err("it has no folder".into()));
+    };
+    let f = fs::symlink_metadata(folder).map_err(|e| err(e.to_string()))?;
+    if f.file_type().is_symlink() {
+        return Err(err(format!("its folder {} is a link", folder.display())));
+    }
+    if !f.is_dir() {
+        return Err(err(format!(
+            "its folder {} is not a folder",
+            folder.display()
+        )));
+    }
+    if f.mode() & 0o022 != 0 {
+        return Err(err(format!(
+            "its folder {} is writable by group or others (mode {:04o})",
+            folder.display(),
+            f.mode() & 0o7777
+        )));
+    }
+    let m = fs::symlink_metadata(path).map_err(|e| err(e.to_string()))?;
+    if m.uid() != uid {
+        return Err(err(format!(
+            "owned by user id {}, not the driver user {user} ({uid})",
+            m.uid()
+        )));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(err(format!(
+            "writable by group or others (mode {:04o})",
+            m.mode() & 0o7777
+        )));
+    }
+    Ok(())
 }
 
 /// The worktree folders in `folder`, sorted by name: each entry that is a folder holding a

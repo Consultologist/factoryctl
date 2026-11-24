@@ -497,7 +497,9 @@ impl World {
         let git = w.checkout().join(".git");
         fs::create_dir_all(git.join("hooks")).unwrap();
         fs::write(git.join("config"), "[core]\n").unwrap();
+        // The driver's state folder and its accept request, as the driver makes them.
         fs::create_dir_all(w.state()).unwrap();
+        fs::set_permissions(w.state(), fs::Permissions::from_mode(0o700)).unwrap();
         w
     }
     fn home(&self) -> PathBuf {
@@ -521,16 +523,30 @@ impl World {
         self.var().join("m39")
     }
     fn request(&self, nonce: &str) {
-        fs::write(
-            self.state().join("accept-config"),
-            format!("nonce {nonce}\n"),
-        )
-        .unwrap();
+        let path = self.state().join("accept-config");
+        fs::write(&path, format!("nonce {nonce}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
     fn unrequest(&self) {
         fs::remove_file(self.state().join("accept-config")).unwrap();
     }
     fn run_as(&self, euid: u32, build: Option<&str>, key: bool) -> (String, ExitCode) {
+        let me = nix::unistd::geteuid().as_raw();
+        self.run_full(euid, build, key, &move |u: &str| {
+            (u == "driver").then_some(me)
+        })
+    }
+    /// A run in which the driver user's id is looked up by `uid_of`.
+    fn run_uid(&self, uid_of: &dyn Fn(&str) -> Option<u32>) -> (String, ExitCode) {
+        self.run_full(0, Some("m39"), false, uid_of)
+    }
+    fn run_full(
+        &self,
+        euid: u32,
+        build: Option<&str>,
+        key: bool,
+        uid_of: &dyn Fn(&str) -> Option<u32>,
+    ) -> (String, ExitCode) {
         let etc = self.tmp.path().join("etc");
         let var = self.var();
         let homes = TestHomes(self.tmp.path().to_path_buf());
@@ -543,6 +559,7 @@ impl World {
             baseline_owner: nix::unistd::geteuid().as_raw(),
             above_stop: self.tmp.path(),
             homes: &homes,
+            uid_of,
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -663,6 +680,70 @@ fn used_nonce_refused() {
     // The request the first baseline was accepted with, left behind.
     w.request(NONCE);
     assert_refused(&w.run(), "this accept request was already used");
+}
+
+/// The accept request is trusted only when the driver user owns it and neither it nor its folder
+/// can be written by anyone else: otherwise it is refused, naming why, and nothing is recorded.
+#[test]
+fn accept_request_not_the_drivers_refused() {
+    let me = nix::unistd::geteuid().as_raw();
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, Option<u32>, &str)> = vec![
+        (
+            "owned by another user",
+            |_| {},
+            Some(me + 1),
+            "not the driver user driver",
+        ),
+        (
+            "the driver user unknown",
+            |_| {},
+            None,
+            "the driver user driver is not a user on this system",
+        ),
+        (
+            "group-writable",
+            |w| {
+                fs::set_permissions(
+                    w.state().join("accept-config"),
+                    fs::Permissions::from_mode(0o620),
+                )
+                .unwrap()
+            },
+            Some(me),
+            "writable by group or others",
+        ),
+        (
+            "its folder other-writable",
+            |w| fs::set_permissions(w.state(), fs::Permissions::from_mode(0o757)).unwrap(),
+            Some(me),
+            "writable by group or others",
+        ),
+        (
+            "its folder a link",
+            |w| {
+                let real = w.tmp.path().join("real-state");
+                fs::rename(w.state(), &real).unwrap();
+                symlink(&real, w.state()).unwrap();
+            },
+            Some(me),
+            "a link",
+        ),
+    ];
+    for (name, spoil, uid, part) in rows {
+        let w = World::new().accepted();
+        fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+        w.request(&NONCE.replace('0', "7"));
+        spoil(&w);
+        let got = w.run_uid(&move |u: &str| if u == "driver" { uid } else { None });
+        assert!(
+            got.0.starts_with("factoryctl: refused ") && got.0.contains("accept request"),
+            "{name}: {got:?}"
+        );
+        assert!(got.0.contains(part), "{name}: {got:?} lacks {part:?}");
+        let b = read_baseline(&w.baseline_dir(), me).unwrap().unwrap();
+        assert_eq!(b.nonce, NONCE, "{name}: nothing recorded");
+    }
 }
 
 #[test]
