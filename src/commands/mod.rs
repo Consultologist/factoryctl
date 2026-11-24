@@ -3,15 +3,20 @@
 
 pub mod accept;
 pub mod grant;
+pub mod list;
+pub mod log;
+pub mod rulings;
+pub mod status;
 pub mod stop;
 pub mod version;
+pub mod watch;
 
 use crate::config::{BuildConfig, Notify, SystemHomes, load_build};
 use crate::driver::ConfigMeta;
 use crate::events::{Envelope, Event, EventLog, FORMAT, render_text, rfc3339};
 use crate::guard::CONFIG_DIR;
 use crate::notify::{NoNotify, Notifier, Ntfy, notifies};
-use crate::state::{DriverStatus, RunLock, StatePaths, lock};
+use crate::state::{DriverStatus, RunLock, StateError, StatePaths, lock};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use time::OffsetDateTime;
@@ -179,4 +184,74 @@ impl Style {
     pub fn yellow(self, text: &str) -> String {
         self.paint("33", text)
     }
+}
+
+/// What a read-only command found when it looked at something it may not be allowed to see.
+/// A view says what it could not read; it never shows a missing value as an empty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Read<T> {
+    Ok(T),
+    /// The file system refused: another user's state.
+    Denied,
+    Failed(String),
+}
+
+impl<T> Read<T> {
+    pub fn from_state(r: Result<T, StateError>) -> Read<T> {
+        match r {
+            Ok(v) => Read::Ok(v),
+            Err(StateError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                Read::Denied
+            }
+            Err(e) => Read::Failed(e.to_string()),
+        }
+    }
+
+    pub fn from_io(file: &Path, r: std::io::Result<T>) -> Read<T> {
+        match r {
+            Ok(v) => Read::Ok(v),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Read::Denied,
+            Err(e) => Read::Failed(format!("{}: {e}", file.display())),
+        }
+    }
+
+    /// The value, or what to say instead of it.
+    pub fn value(self, user: &str) -> Result<T, String> {
+        match self {
+            Read::Ok(v) => Ok(v),
+            Read::Denied => Err(not_readable(user)),
+            Read::Failed(e) => Err(format!("unreadable: {e}")),
+        }
+    }
+}
+
+/// `not readable as <user>`
+pub fn not_readable(user: &str) -> String {
+    format!("not readable as {user}")
+}
+
+/// The name of the user this process runs as (its uid when the name cannot be told).
+pub fn current_user() -> String {
+    let uid = nix::unistd::getuid();
+    match nix::unistd::User::from_uid(uid) {
+        Ok(Some(u)) => u.name,
+        _ => uid.as_raw().to_string(),
+    }
+}
+
+/// Text from outside the process (a session's words, a GitHub title) with its control
+/// characters, other than newline and tab, replaced, so printing it cannot move the cursor or
+/// rewrite the screen.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
 }

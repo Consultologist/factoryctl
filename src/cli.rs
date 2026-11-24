@@ -65,6 +65,41 @@ pub enum Command {
         #[command(subcommand)]
         mode: AcceptMode,
     },
+    /// Show the driver's events as text
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Log {
+        #[command(subcommand)]
+        mode: LogMode,
+    },
+    /// Follow what the sessions say and do
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Watch {
+        #[command(subcommand)]
+        mode: WatchMode,
+    },
+    /// The driver's events as JSON lines: the current run so far, then each new one
+    Events(BuildArg),
+    /// The configured builds, and whether each is running
+    List {
+        /// One object per build
+        #[arg(long)]
+        json: bool,
+    },
+    /// The driver's state and each area, read from GitHub
+    Status {
+        /// The build
+        build: String,
+        /// The same data as a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// The owner's comments on each area's issue, and whether a session has read them
+    Rulings {
+        /// The build
+        build: String,
+        /// Only this area
+        area: Option<String>,
+    },
     /// The version of factoryctl, and the Claude Code version it was tested with
     Version {
         /// The same fields as a JSON object, with the config and event formats
@@ -110,4 +145,37 @@ pub enum GrantMode {
 pub enum AcceptMode {
     /// Accept a change to the build user's Claude Code or git configuration, at the next session
     Config(BuildArg),
+}
+
+#[derive(clap::Args)]
+pub struct LogArgs {
+    /// The build
+    pub build: String,
+    /// How many of the last events to start with
+    #[arg(long, default_value_t = 20)]
+    pub lines: usize,
+}
+
+#[derive(Subcommand)]
+pub enum LogMode {
+    /// The last events, then exit
+    Show(LogArgs),
+    /// The last events, then each new one, until interrupted
+    Follow(LogArgs),
+}
+
+#[derive(clap::Args)]
+pub struct WatchArgs {
+    /// The build
+    pub build: String,
+    /// Only this area's session logs
+    pub area: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum WatchMode {
+    /// Each assistant message's text, and one line per tool call
+    Text(WatchArgs),
+    /// The session log's lines as they are
+    Raw(WatchArgs),
 }

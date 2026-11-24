@@ -1,0 +1,450 @@
+//! `factoryctl status <build> [--json]`: the driver's state, and each area read from GitHub.
+//! Read-only. A part that could not be read says so; it is never shown as an empty value.
+
+use super::{Env, Read, Style, plain};
+use crate::config::BuildConfig;
+use crate::events::{Envelope, FORMAT, render_text};
+use crate::gate::built::{Built, is_built};
+use crate::github::area::{
+    CheckRuns, area_branch, area_issue, area_pr, check_runs, pr_detail, repo, str_of,
+};
+use crate::github::{Gh, GhError, Method, enc, parse_time};
+use crate::state::{Counts, DriverStatus, Mode, read_stop};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io::Write;
+
+#[derive(Debug, Serialize)]
+pub struct DriverPart {
+    pub running: Option<bool>,
+    pub run: Option<String>,
+    pub mode: Option<&'static str>,
+    pub area: Option<String>,
+    pub session: Option<u32>,
+    pub session_started: Option<String>,
+    pub last_exit: Option<i32>,
+    pub stop: Option<String>,
+    pub accept_config_pending: Option<bool>,
+    /// Sessions granted beyond `max_sessions`, per area; only areas with a grant.
+    pub grants: Option<BTreeMap<String, u32>>,
+    pub last_event: Option<String>,
+    /// Field name to why it could not be read.
+    pub unreadable: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommitPart {
+    pub sha: String,
+    pub date: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AreaPart {
+    pub area: String,
+    /// `built`, `in_progress`, `blocked`, `not_started` or `unreadable`.
+    pub state: &'static str,
+    pub issue: Option<u64>,
+    pub pr: Option<u64>,
+    /// `passing`, `failing` or `pending`, for an open PR.
+    pub checks: Option<&'static str>,
+    pub last_commit: Option<CommitPart>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IntegrationPart {
+    pub branch: String,
+    pub base: String,
+    pub behind_by: Option<u64>,
+    pub ahead_by: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub driver: DriverPart,
+    pub areas: Vec<AreaPart>,
+    pub integration: IntegrationPart,
+}
+
+fn take<T>(into: &mut BTreeMap<String, String>, user: &str, field: &str, r: Read<T>) -> Option<T> {
+    match r.value(user) {
+        Ok(v) => Some(v),
+        Err(why) => {
+            into.insert(field.to_string(), why);
+            None
+        }
+    }
+}
+
+fn driver_part(env: &Env, user: &str) -> DriverPart {
+    let mut unreadable = BTreeMap::new();
+    let running = take(
+        &mut unreadable,
+        user,
+        "running",
+        Read::from_state(crate::state::RunLock::is_held_in(
+            env.lock_dir,
+            &env.cfg.name,
+        )),
+    );
+    let status = take(
+        &mut unreadable,
+        user,
+        "driver.json",
+        Read::from_state(DriverStatus::read(env.paths)),
+    )
+    .flatten();
+    let stop = take(
+        &mut unreadable,
+        user,
+        "stop",
+        Read::from_state(read_stop(env.paths)),
+    )
+    .map(|s| s.map(|m| m.as_str().to_string()));
+    let accept = take(
+        &mut unreadable,
+        user,
+        "accept_config_pending",
+        match std::fs::metadata(env.paths.accept_config()) {
+            Ok(_) => Read::Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::Ok(false),
+            Err(e) => Read::from_io(&env.paths.accept_config(), Err(e)),
+        },
+    );
+    let grants = take(
+        &mut unreadable,
+        user,
+        "grants",
+        Read::from_state(Counts::load(env.paths)),
+    )
+    .map(|c| {
+        env.cfg
+            .areas
+            .ids
+            .iter()
+            .filter(|a| c.granted(a) > 0)
+            .map(|a| (a.clone(), c.granted(a)))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let log = env.paths.driver_log();
+    let last_event = take(
+        &mut unreadable,
+        user,
+        "last_event",
+        match std::fs::read(&log) {
+            Ok(bytes) => Read::Ok(String::from_utf8_lossy(&bytes).lines().rev().find_map(|l| {
+                match serde_json::from_str::<Envelope>(l) {
+                    Ok(e) if e.format == FORMAT => Some(plain(&render_text(&e))),
+                    _ => None,
+                }
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::Ok(None),
+            Err(e) => Read::from_io(&log, Err(e)),
+        },
+    )
+    .flatten();
+    DriverPart {
+        running,
+        run: status.as_ref().map(|s| s.run.clone()),
+        mode: status.as_ref().map(|s| match s.mode {
+            Mode::Foreground => "foreground",
+            Mode::Background => "background",
+        }),
+        area: status.as_ref().and_then(|s| s.area.clone()),
+        session: status.as_ref().and_then(|s| s.session),
+        session_started: status.as_ref().and_then(|s| s.session_started.clone()),
+        last_exit: status.as_ref().and_then(|s| s.last_exit),
+        stop: stop.flatten(),
+        accept_config_pending: accept,
+        grants,
+        last_event,
+        unreadable,
+    }
+}
+
+/// `passing` only when every required check is there and every run is finished and accepted.
+fn checks_summary(cfg: &BuildConfig, runs: &CheckRuns) -> &'static str {
+    let done = |r: &crate::github::area::CheckRun| r.status == "completed";
+    let accepted = |r: &crate::github::area::CheckRun| {
+        r.conclusion
+            .as_ref()
+            .is_some_and(|c| cfg.gate.accepted_conclusions.contains(c))
+    };
+    if runs.runs.iter().any(|r| done(r) && !accepted(r)) {
+        return "failing";
+    }
+    let complete = runs.runs.len() as u64 == runs.total;
+    let finished = runs.runs.iter().all(done);
+    let required_present = cfg
+        .gate
+        .required_checks
+        .iter()
+        .all(|n| runs.runs.iter().any(|r| &r.name == n));
+    if complete && finished && required_present && !runs.runs.is_empty() {
+        "passing"
+    } else {
+        "pending"
+    }
+}
+
+fn last_commit(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<CommitPart>, GhError> {
+    let path = format!("{}/branches/{}", repo(cfg), enc(&area_branch(cfg, area)));
+    let v = match gh.call(Method::Get, &path, &[]) {
+        Ok(v) => v,
+        Err(e) if e.status == Some(404) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bad = |what: &str| GhError {
+        status: None,
+        message: format!("the branch of area {area} has no {what}"),
+    };
+    let commit = v.get("commit").ok_or_else(|| bad("commit"))?;
+    let sha = str_of(commit, "sha", "a branch's commit")?.to_string();
+    let date = commit
+        .pointer("/commit/committer/date")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| bad("commit date"))?;
+    parse_time(date)?;
+    Ok(Some(CommitPart {
+        sha,
+        date: date.to_string(),
+    }))
+}
+
+fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, GhError> {
+    let mut part = AreaPart {
+        area: area.to_string(),
+        state: "not_started",
+        issue: None,
+        pr: None,
+        checks: None,
+        last_commit: None,
+        error: None,
+    };
+    let Some(issue) = area_issue(gh, cfg, area)? else {
+        return Ok(part);
+    };
+    part.issue = Some(issue.number);
+    match is_built(gh, cfg, area, &issue)? {
+        Built::Yes { pr } => {
+            part.state = "built";
+            part.pr = Some(pr);
+            return Ok(part);
+        }
+        Built::LabelWithoutMerge => {
+            part.state = "unreadable";
+            part.error = Some(
+                "the built label is set but no merged pull request of the area was found"
+                    .to_string(),
+            );
+            return Ok(part);
+        }
+        Built::No => {}
+    }
+    if issue.labels.iter().any(|l| l == &cfg.labels.needs_decision) {
+        part.state = "blocked";
+        return Ok(part);
+    }
+    part.state = "in_progress";
+    if let Some(pr) = area_pr(gh, cfg, area)? {
+        part.pr = Some(pr.number);
+        let detail = pr_detail(gh, cfg, pr.number)?;
+        part.checks = Some(checks_summary(cfg, &check_runs(gh, cfg, &detail.head_sha)?));
+    }
+    part.last_commit = last_commit(gh, cfg, area)?;
+    Ok(part)
+}
+
+fn integration_part(gh: &dyn Gh, cfg: &BuildConfig) -> IntegrationPart {
+    let path = format!(
+        "{}/compare/{}...{}",
+        repo(cfg),
+        enc(&cfg.base_branch),
+        enc(&cfg.integration_branch)
+    );
+    let number = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| GhError {
+                status: None,
+                message: format!("the comparison has no number \"{key}\""),
+            })
+    };
+    let result = gh
+        .call(Method::Get, &path, &[])
+        .and_then(|v| Ok((number(&v, "behind_by")?, number(&v, "ahead_by")?)));
+    let (behind_by, ahead_by, error) = match result {
+        Ok((b, a)) => (Some(b), Some(a), None),
+        Err(e) => (None, None, Some(e.to_string())),
+    };
+    IntegrationPart {
+        branch: cfg.integration_branch.clone(),
+        base: cfg.base_branch.clone(),
+        behind_by,
+        ahead_by,
+        error,
+    }
+}
+
+/// Gathers the whole status.
+pub fn gather(env: &Env, gh: &dyn Gh, user: &str) -> Status {
+    let areas = env
+        .cfg
+        .areas
+        .ids
+        .iter()
+        .map(|a| {
+            area_inner(gh, env.cfg, a).unwrap_or_else(|e| AreaPart {
+                area: a.clone(),
+                state: "unreadable",
+                issue: None,
+                pr: None,
+                checks: None,
+                last_commit: None,
+                error: Some(e.to_string()),
+            })
+        })
+        .collect();
+    Status {
+        driver: driver_part(env, user),
+        areas,
+        integration: integration_part(gh, env.cfg),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+pub fn run(
+    env: &Env,
+    gh: &dyn Gh,
+    user: &str,
+    json: bool,
+    style: Style,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let status = gather(env, gh, user);
+    let io = |e: std::io::Error| e.to_string();
+    if json {
+        let text = serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?;
+        return writeln!(out, "{text}").map_err(io);
+    }
+    let d = &status.driver;
+    let said = |field: &str| {
+        d.unreadable
+            .get(field)
+            .map(|w| style.yellow(w))
+            .unwrap_or_default()
+    };
+    writeln!(out, "Build {} ({})", env.cfg.name, env.cfg.repository).map_err(io)?;
+    match d.running {
+        Some(true) => writeln!(out, "Driver: {}", style.green("running")),
+        Some(false) => writeln!(out, "Driver: not running"),
+        None => writeln!(out, "Driver: {}", said("running")),
+    }
+    .map_err(io)?;
+    if let Some(why) = d.unreadable.get("driver.json") {
+        writeln!(out, "  run: {}", style.yellow(why)).map_err(io)?;
+    } else if let Some(run) = &d.run {
+        let when = if d.running == Some(true) {
+            "now"
+        } else {
+            "last known"
+        };
+        let mut line = format!("  {when}: run started {run}");
+        if let Some(m) = d.mode {
+            line.push_str(&format!(", {m}"));
+        }
+        if let Some(a) = &d.area {
+            line.push_str(&format!(", area {a}"));
+        }
+        if let Some(n) = d.session {
+            line.push_str(&format!(", session {n}"));
+        }
+        if let Some(t) = &d.session_started {
+            line.push_str(&format!(" (started {t})"));
+        }
+        if let Some(c) = d.last_exit {
+            line.push_str(&format!(", last exit {c}"));
+        }
+        writeln!(out, "{line}").map_err(io)?;
+    }
+    match (&d.stop, d.unreadable.get("stop")) {
+        (_, Some(why)) => writeln!(out, "  stop: {}", style.yellow(why)),
+        (Some(m), None) => writeln!(out, "  stop: {} pending", style.yellow(m)),
+        (None, None) => writeln!(out, "  stop: none pending"),
+    }
+    .map_err(io)?;
+    match (
+        d.accept_config_pending,
+        d.unreadable.get("accept_config_pending"),
+    ) {
+        (_, Some(why)) => writeln!(out, "  accept config: {}", style.yellow(why)),
+        (Some(true), None) => writeln!(
+            out,
+            "  accept config: requested, applies at the next session"
+        ),
+        _ => writeln!(out, "  accept config: none pending"),
+    }
+    .map_err(io)?;
+    match (&d.grants, d.unreadable.get("grants")) {
+        (_, Some(why)) => writeln!(out, "  grants: {}", style.yellow(why)),
+        (Some(g), None) if !g.is_empty() => {
+            let list: Vec<String> = g.iter().map(|(a, n)| format!("area {a}: {n}")).collect();
+            writeln!(out, "  grants: {}", list.join(", "))
+        }
+        _ => writeln!(out, "  grants: none"),
+    }
+    .map_err(io)?;
+    match (&d.last_event, d.unreadable.get("last_event")) {
+        (_, Some(why)) => writeln!(out, "  last event: {}", style.yellow(why)),
+        (Some(e), None) => writeln!(out, "  last event: {e}"),
+        (None, None) => writeln!(out, "  last event: none yet"),
+    }
+    .map_err(io)?;
+    writeln!(out, "Areas:").map_err(io)?;
+    for a in &status.areas {
+        let text = match a.state {
+            "built" => format!("built (PR #{})", a.pr.unwrap_or_default()),
+            "blocked" => style.yellow(&format!(
+                "blocked: issue #{} needs a decision",
+                a.issue.unwrap_or_default()
+            )),
+            "not_started" => "not started".to_string(),
+            "unreadable" => style.red(&format!(
+                "could not read: {}",
+                plain(a.error.as_deref().unwrap_or("unknown"))
+            )),
+            _ => {
+                let pr = match (a.pr, a.checks) {
+                    (Some(n), Some(c)) => format!("PR #{n}, checks {c}"),
+                    _ => "no PR yet".to_string(),
+                };
+                let commit = match &a.last_commit {
+                    Some(c) => format!("last commit {} at {}", short(&c.sha), c.date),
+                    None => "no branch yet".to_string(),
+                };
+                format!("in progress: {pr}; {commit}")
+            }
+        };
+        writeln!(out, "  {}  {text}", a.area).map_err(io)?;
+    }
+    let i = &status.integration;
+    match (&i.error, i.behind_by, i.ahead_by) {
+        (Some(e), _, _) => writeln!(
+            out,
+            "Integration branch {}: {}",
+            i.branch,
+            style.red(&format!("could not read: {}", plain(e)))
+        ),
+        (None, Some(b), Some(a)) => writeln!(
+            out,
+            "Integration branch {}: {b} behind and {a} ahead of {}",
+            i.branch, i.base
+        ),
+        _ => writeln!(out, "Integration branch {}: unknown", i.branch),
+    }
+    .map_err(io)
+}

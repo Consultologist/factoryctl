@@ -100,6 +100,39 @@ impl StatePaths {
         newest
     }
 
+    /// The session logs, oldest first, each with the start time its name holds: this area's, or
+    /// every area's (`None`). Files whose names do not hold a start time are not listed. A
+    /// missing `logs/` folder is no logs; a folder that cannot be read is an error, never "none".
+    pub fn session_logs(&self, area: Option<&str>) -> io::Result<Vec<(OffsetDateTime, PathBuf)>> {
+        let entries = match std::fs::read_dir(self.logs()) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(rest) = name
+                .strip_prefix("area-")
+                .and_then(|r| r.strip_suffix(".jsonl"))
+            else {
+                continue;
+            };
+            let Some((id, ts)) = rest.rsplit_once('-') else {
+                continue;
+            };
+            if area.is_some_and(|a| a != id) {
+                continue;
+            }
+            let Some(t) = parse_stamp(ts) else { continue };
+            found.push((t, entry.path()));
+        }
+        found.sort();
+        Ok(found)
+    }
+
     /// Creates `<state>/<build>/` and `logs/`, mode `0700`.
     pub fn ensure(&self) -> io::Result<()> {
         for d in [&self.dir, &self.logs()] {

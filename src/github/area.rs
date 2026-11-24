@@ -284,3 +284,30 @@ pub fn merged_area_pr(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Opti
     }
     Ok(best)
 }
+
+/// The owner's comments on the issue, oldest first: `(created, updated, the first line of the
+/// text)`. A comment whose `user` is absent or null (a deleted account) is not the owner's.
+pub fn owner_comments(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    issue: u64,
+) -> Result<Vec<(OffsetDateTime, OffsetDateTime, String)>, GhError> {
+    let path = format!("{}/issues/{issue}/comments", repo(cfg));
+    let mut found = Vec::new();
+    for c in get_all(gh, &path, None)? {
+        let login = match c.get("user") {
+            None | Some(Value::Null) => None,
+            Some(u) => Some(str_of(u, "login", "a comment's user")?),
+        };
+        if !login.is_some_and(|l| l.eq_ignore_ascii_case(&cfg.gate.owner)) {
+            continue;
+        }
+        let created = parse_time(str_of(&c, "created_at", "a comment")?)?;
+        let updated = parse_time(str_of(&c, "updated_at", "a comment")?)?;
+        let body = opt_str(&c, "body", "a comment")?.unwrap_or_default();
+        let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        found.push((created, updated, first.trim().to_string()));
+    }
+    found.sort_by_key(|(created, _, _)| *created);
+    Ok(found)
+}

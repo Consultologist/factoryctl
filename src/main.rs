@@ -1,9 +1,13 @@
 mod cli;
 
 use clap::{CommandFactory, Parser};
-use cli::{AcceptMode, Cli, Command, GrantMode, StopMode};
-use factoryctl::commands::{self, Env, Style, accept, grant, stop, stop::StopCmd};
+use cli::{AcceptMode, Cli, Command, GrantMode, LogMode, StopMode, WatchMode};
+use factoryctl::commands::{
+    self, Env, Style, accept, grant, list, log, rulings, status, stop, stop::StopCmd, watch,
+};
 use factoryctl::driver::SystemMeta;
+use factoryctl::gate::run::SystemClock;
+use factoryctl::github::cli::GhCli;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -57,6 +61,91 @@ fn main() -> ExitCode {
         }) => with_env(&b.build, |env| {
             accept::config(env, &mut std::io::stdout(), &mut std::io::stderr())
         }),
+        Some(Command::Log { mode }) => {
+            let (follow, args) = match mode {
+                LogMode::Show(a) => (false, a),
+                LogMode::Follow(a) => (true, a),
+            };
+            commands::load(&args.build).and_then(|(_, paths)| {
+                let never = || false;
+                let follow = follow.then_some((
+                    &SystemClock as &dyn factoryctl::gate::run::Clock,
+                    &never as &dyn Fn() -> bool,
+                ));
+                log::run(
+                    &paths,
+                    &commands::current_user(),
+                    args.lines,
+                    follow,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                )
+            })
+        }
+        Some(Command::Watch { mode }) => {
+            let (mode, args) = match mode {
+                WatchMode::Text(a) => (watch::WatchMode::Text, a),
+                WatchMode::Raw(a) => (watch::WatchMode::Raw, a),
+            };
+            commands::load(&args.build).and_then(|(_, paths)| {
+                watch::run(
+                    &paths,
+                    &commands::current_user(),
+                    mode,
+                    args.area.as_deref(),
+                    &SystemClock,
+                    &|| false,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                )
+            })
+        }
+        Some(Command::Events(b)) => commands::load(&b.build).and_then(|(_, paths)| {
+            log::events(
+                &paths,
+                &commands::current_user(),
+                &SystemClock,
+                &|| false,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+        }),
+        Some(Command::List { json }) => list::run(
+            std::path::Path::new(factoryctl::guard::CONFIG_DIR),
+            &factoryctl::config::SystemHomes,
+            &|cfg| commands::lock_dir_for(cfg, &SystemMeta),
+            &commands::current_user(),
+            json,
+            stdout,
+            &mut std::io::stdout(),
+        ),
+        Some(Command::Status { build, json }) => with_env(&build, |env| {
+            status::run(
+                env,
+                &GhCli,
+                &commands::current_user(),
+                json,
+                stdout,
+                &mut std::io::stdout(),
+            )
+        }),
+        Some(Command::Rulings { build, area }) => {
+            commands::load(&build).and_then(|(cfg, paths)| {
+                let running = commands::lock_dir_for(&cfg, &SystemMeta).and_then(|dir| {
+                    factoryctl::state::RunLock::is_held_in(&dir, &cfg.name)
+                        .map_err(|e| e.to_string())
+                });
+                rulings::run(
+                    &cfg,
+                    &paths,
+                    &GhCli,
+                    running,
+                    &commands::current_user(),
+                    area.as_deref(),
+                    &mut std::io::stdout(),
+                )
+            })
+        }
         None => {
             let _ = Cli::command().print_help();
             return ExitCode::from(2);

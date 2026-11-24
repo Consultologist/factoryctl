@@ -364,3 +364,1010 @@ fn accept_logs_event() {
     assert_eq!(events[0].event, Event::ConfigAcceptRequested {});
     assert_eq!(fx.notifier.sent.lock().unwrap().len(), 1);
 }
+
+// ---- the commands that read ----
+
+use factoryctl::commands::{list, log, rulings, status, watch};
+use factoryctl::events::{EventLog, RunEndReason};
+use factoryctl::gate::run::Clock;
+use factoryctl::github::Method;
+use factoryctl::github::fake::FakeGh;
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::time::Duration;
+
+/// A clock whose `sleep` runs a script: what happens while a follow waits.
+struct ScriptClock {
+    n: Cell<usize>,
+    on_sleep: Box<dyn Fn(usize)>,
+}
+
+impl ScriptClock {
+    fn new(on_sleep: impl Fn(usize) + 'static) -> ScriptClock {
+        ScriptClock {
+            n: Cell::new(0),
+            on_sleep: Box::new(on_sleep),
+        }
+    }
+    fn sleeps(&self) -> usize {
+        self.n.get()
+    }
+}
+
+impl Clock for ScriptClock {
+    fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap()
+    }
+    fn sleep(&self, _d: Duration) {
+        let n = self.n.get() + 1;
+        self.n.set(n);
+        (self.on_sleep)(n);
+    }
+}
+
+fn at(s: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(s, &Rfc3339).unwrap()
+}
+
+fn started(areas: &[&str]) -> Event {
+    Event::RunStarted {
+        version: "0.1.0".into(),
+        from_area: areas[0].into(),
+        areas: areas.iter().map(|a| a.to_string()).collect(),
+    }
+}
+
+fn built(area: &str, pr: u64) -> Event {
+    Event::AreaBuilt {
+        area: area.into(),
+        pr,
+        merge_sha: "abc1234".into(),
+    }
+}
+
+/// Appends events to the build's `driver.log`, one run starting at `run`.
+fn write_events(fx: &Fx, run: &str, events: Vec<(&str, Event)>) {
+    let log = EventLog::open(&fx.paths, &fx.cfg.name, at(run)).unwrap();
+    for (t, e) in events {
+        log.write_at(at(t), e).unwrap();
+    }
+}
+
+fn string(out: Vec<u8>) -> String {
+    String::from_utf8(out).unwrap()
+}
+
+fn log_show(fx: &Fx, lines: usize) -> (String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    log::run(&fx.paths, "tester", lines, None, &mut out, &mut err).unwrap();
+    (string(out), string(err))
+}
+
+#[test]
+fn log_show_last_n() {
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![
+            ("2026-11-23T08:00:00Z", started(&["00", "01"])),
+            ("2026-11-23T09:00:00Z", built("00", 12)),
+            ("2026-11-23T10:00:00Z", built("01", 13)),
+        ],
+    );
+    let (out, _) = log_show(&fx, 2);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].contains("area 00: built, PR #12"), "{out}");
+    assert!(lines[1].contains("area 01: built, PR #13"), "{out}");
+    let (all, _) = log_show(&fx, 20);
+    assert_eq!(all.lines().count(), 3, "{all}");
+}
+
+#[test]
+fn log_show_skips_lines_it_does_not_know_and_says_so() {
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![("2026-11-23T09:00:00Z", built("00", 12))],
+    );
+    let mut text = std::fs::read_to_string(fx.paths.driver_log()).unwrap();
+    text.push_str("not json\n{\"format\":2,\"event\":\"x\"}\n");
+    std::fs::write(fx.paths.driver_log(), text).unwrap();
+    let (out, err) = log_show(&fx, 20);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(err.contains("2 lines"), "{err}");
+}
+
+#[test]
+fn log_follow_prints_new_lines() {
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![("2026-11-23T08:00:00Z", started(&["00", "01"]))],
+    );
+    let paths = fx.paths.clone();
+    let cfg_name = fx.cfg.name.clone();
+    let clock = ScriptClock::new(move |n| {
+        if n == 1 {
+            let log = EventLog::open(&paths, &cfg_name, at("2026-11-23T08:00:00Z")).unwrap();
+            log.write_at(at("2026-11-23T09:00:00Z"), built("00", 12))
+                .unwrap();
+            log.write_at(at("2026-11-23T10:00:00Z"), built("01", 13))
+                .unwrap();
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    log::run(
+        &fx.paths,
+        "tester",
+        20,
+        Some((&clock, &|| clock.sleeps() >= 2)),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let out = string(out);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].contains("run started"), "{out}");
+    assert!(
+        lines[1].contains("PR #12") && lines[2].contains("PR #13"),
+        "{out}"
+    );
+}
+
+#[test]
+fn follow_waits_for_the_newline_of_a_partial_line() {
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![("2026-11-23T08:00:00Z", started(&["00"]))],
+    );
+    let line = serde_json::to_string(&json!({
+        "format": 1, "time": "2026-11-23T09:00:00Z", "build": "m39",
+        "run": "2026-11-23T08:00:00Z", "event": "area_built", "area": "00", "pr": 12,
+        "merge_sha": "abc1234"
+    }))
+    .unwrap();
+    let (first, rest) = line.split_at(30);
+    let file = fx.paths.driver_log();
+    let (first, rest) = (first.to_string(), format!("{rest}\n"));
+    let clock = ScriptClock::new(move |n| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        match n {
+            1 => f.write_all(first.as_bytes()).unwrap(),
+            3 => f.write_all(rest.as_bytes()).unwrap(),
+            _ => {}
+        }
+    });
+    let mut seen_after_partial = String::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let stop_after_partial = || clock.sleeps() >= 2;
+    log::run(
+        &fx.paths,
+        "tester",
+        20,
+        Some((&clock, &stop_after_partial)),
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    seen_after_partial.push_str(&string(out.clone()));
+    assert_eq!(
+        seen_after_partial.lines().count(),
+        1,
+        "partial line printed: {seen_after_partial}"
+    );
+    // Running on to the newline prints it.
+    let mut out2 = Vec::new();
+    let clock2 = ScriptClock::new(|_| {});
+    log::run(
+        &fx.paths,
+        "tester",
+        20,
+        Some((&clock2, &|| clock2.sleeps() >= 1)),
+        &mut out2,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(string(out2).lines().count(), 1);
+}
+
+const ASSISTANT: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the plan."},{"type":"tool_use","name":"Bash","input":{"command":"cargo test","description":"run tests"}}]}}"#;
+const EDIT: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"src/a.rs","old_string":"x"}}]}}"#;
+const OTHER: &str =
+    r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#;
+
+fn write_session_log(fx: &Fx, area: &str, stamp: &str, lines: &[&str]) -> std::path::PathBuf {
+    fx.paths.ensure().unwrap();
+    let path = fx.paths.logs().join(format!("area-{area}-{stamp}.jsonl"));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn watch_out(fx: &Fx, mode: watch::WatchMode, area: Option<&str>) -> String {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let clock = ScriptClock::new(|_| {});
+    watch::run(
+        &fx.paths,
+        "tester",
+        mode,
+        area,
+        &clock,
+        &|| clock.sleeps() >= 1,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    string(out)
+}
+
+#[test]
+fn watch_text_renders_tool_calls() {
+    let fx = Fx::new();
+    write_session_log(
+        &fx,
+        "00",
+        "20261123T080000Z",
+        &[
+            ASSISTANT,
+            "error: something on stderr",
+            OTHER,
+            EDIT,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Task","input":{"prompt":"look around"}}]}}"#,
+        ],
+    );
+    let out = watch_out(&fx, watch::WatchMode::Text, None);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "Reading the plan.",
+            "→ Bash: cargo test",
+            "→ Edit: src/a.rs",
+            "→ Task: look around",
+        ],
+        "{out}"
+    );
+}
+
+#[test]
+fn watch_raw_prints_lines_as_they_are() {
+    let fx = Fx::new();
+    write_session_log(
+        &fx,
+        "00",
+        "20261123T080000Z",
+        &[ASSISTANT, "not json", OTHER],
+    );
+    let out = watch_out(&fx, watch::WatchMode::Raw, None);
+    assert_eq!(out, format!("{ASSISTANT}\nnot json\n{OTHER}\n"));
+}
+
+#[test]
+fn watch_starts_with_the_last_20_entries_and_filters_by_area() {
+    let fx = Fx::new();
+    let many: Vec<String> = (0..30)
+        .map(|i| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"line {i}"}}]}}}}"#
+            )
+        })
+        .collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    write_session_log(&fx, "00", "20261123T080000Z", &refs);
+    write_session_log(&fx, "01", "20261123T070000Z", &[EDIT]);
+    // The newest of area 00, though area 01's log exists; area 01's is older anyway.
+    let out = watch_out(&fx, watch::WatchMode::Text, Some("00"));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 20, "{out}");
+    assert_eq!(lines[0], "line 10");
+    assert_eq!(lines[19], "line 29");
+    let out = watch_out(&fx, watch::WatchMode::Text, Some("01"));
+    assert_eq!(out, "→ Edit: src/a.rs\n");
+}
+
+#[test]
+fn watch_switches_logs() {
+    let fx = Fx::new();
+    write_session_log(&fx, "00", "20261123T080000Z", &[EDIT]);
+    let logs = fx.paths.logs();
+    let clock = ScriptClock::new(move |n| {
+        use std::io::Write;
+        if n == 1 {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(logs.join("area-00-20261123T080000Z.jsonl"))
+                .unwrap();
+            writeln!(f, "{ASSISTANT}").unwrap();
+        }
+        if n == 2 {
+            std::fs::write(
+                logs.join("area-01-20261123T090000Z.jsonl"),
+                format!("{EDIT}\n"),
+            )
+            .unwrap();
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    watch::run(
+        &fx.paths,
+        "tester",
+        watch::WatchMode::Text,
+        None,
+        &clock,
+        &|| clock.sleeps() >= 4,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    let out = string(out);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec![
+            "→ Edit: src/a.rs",
+            "Reading the plan.",
+            "→ Bash: cargo test",
+            "=== area-01-20261123T090000Z.jsonl ===",
+            "→ Edit: src/a.rs",
+        ],
+        "{out}"
+    );
+}
+
+fn events_out(fx: &Fx) -> String {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let clock = ScriptClock::new(|_| {});
+    log::events(
+        &fx.paths,
+        "tester",
+        &clock,
+        &|| clock.sleeps() >= 1,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    string(out)
+}
+
+#[test]
+fn events_passes_json_through() {
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-22T08:00:00Z",
+        vec![
+            ("2026-11-22T08:00:00Z", started(&["00"])),
+            (
+                "2026-11-22T09:00:00Z",
+                Event::RunEnded {
+                    exit_code: 0,
+                    reason: RunEndReason::Built,
+                },
+            ),
+        ],
+    );
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![
+            ("2026-11-23T08:00:00Z", started(&["01"])),
+            ("2026-11-23T09:00:00Z", built("01", 13)),
+        ],
+    );
+    let all = std::fs::read_to_string(fx.paths.driver_log()).unwrap();
+    let expected: Vec<&str> = all.lines().skip(2).collect();
+    let out = events_out(&fx);
+    assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{out}");
+    for l in out.lines() {
+        let v: Value = serde_json::from_str(l).unwrap();
+        assert_eq!(v["format"], 1);
+    }
+}
+
+#[test]
+fn events_current_run_may_be_an_ended_only_run() {
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-22T08:00:00Z",
+        vec![("2026-11-22T08:00:00Z", started(&["00"]))],
+    );
+    // A later run that could not make its state folder: run_ended with no run_started.
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![(
+            "2026-11-23T08:00:00Z",
+            Event::RunEnded {
+                exit_code: 5,
+                reason: RunEndReason::Setup,
+            },
+        )],
+    );
+    let out = events_out(&fx);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(out.contains("\"run_ended\""), "{out}");
+    // An older ended-only run before a run_started is not the current run.
+    let fx = Fx::new();
+    write_events(
+        &fx,
+        "2026-11-21T08:00:00Z",
+        vec![(
+            "2026-11-21T08:00:00Z",
+            Event::RunEnded {
+                exit_code: 5,
+                reason: RunEndReason::Setup,
+            },
+        )],
+    );
+    write_events(
+        &fx,
+        "2026-11-22T08:00:00Z",
+        vec![("2026-11-22T08:00:00Z", started(&["00"]))],
+    );
+    let out = events_out(&fx);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(out.contains("\"run_started\""), "{out}");
+}
+
+#[test]
+fn log_without_a_file_says_so_and_unreadable_says_whose() {
+    let fx = Fx::new();
+    let (out, err) = log_show(&fx, 20);
+    assert!(
+        out.is_empty() && err.contains("no events yet"),
+        "{out} {err}"
+    );
+}
+
+#[test]
+fn unreadable_state_says_not_readable_as_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let fx = list_fx();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![("2026-11-23T08:00:00Z", started(&["00"]))],
+    );
+    std::fs::set_permissions(&fx.paths.dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (out, err) = log_show(&fx, 20);
+    let mut list_out = Vec::new();
+    list::run(
+        &fx.cfg_dir(),
+        &common::TestHomes(fx.root()),
+        &|_| Ok(fx.lock_dir.clone()),
+        "tester",
+        false,
+        PLAIN,
+        &mut list_out,
+    )
+    .unwrap();
+    let json_status = status_json(&fx, FakeGh::new());
+    std::fs::set_permissions(&fx.paths.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        out.is_empty() && err.contains("not readable as tester"),
+        "{out} {err}"
+    );
+    let list_out = string(list_out);
+    assert!(
+        list_out.contains("last exit: not readable as tester"),
+        "{list_out}"
+    );
+    assert!(
+        list_out.contains("stop: not readable as tester"),
+        "{list_out}"
+    );
+    let unreadable = &json_status["driver"]["unreadable"];
+    assert_eq!(
+        unreadable["stop"], "not readable as tester",
+        "{json_status}"
+    );
+    assert_eq!(json_status["driver"]["grants"], Value::Null);
+}
+
+// ---- list ----
+
+impl Fx {
+    fn root(&self) -> std::path::PathBuf {
+        self._tmp.path().to_path_buf()
+    }
+    fn cfg_dir(&self) -> std::path::PathBuf {
+        self._tmp.path().join("etc")
+    }
+}
+
+/// A fixture whose state folder is the one `list` finds by loading the config from disk.
+fn list_fx() -> Fx {
+    let mut fx = Fx::new();
+    fx.cfg = common::fixture_build(&fx.root());
+    fx.paths = StatePaths::for_build(&fx.cfg);
+    fx
+}
+
+fn list_out(fx: &Fx, json: bool) -> String {
+    let mut out = Vec::new();
+    list::run(
+        &fx.cfg_dir(),
+        &common::TestHomes(fx.root()),
+        &|_| Ok(fx.lock_dir.clone()),
+        "tester",
+        json,
+        PLAIN,
+        &mut out,
+    )
+    .unwrap();
+    string(out)
+}
+
+fn driver_status(last_exit: Option<i32>) -> DriverStatus {
+    DriverStatus {
+        run: "2026-11-23T08:00:00Z".into(),
+        mode: Mode::Background,
+        area: Some("03".into()),
+        session: Some(2),
+        session_started: Some("2026-11-23T11:00:00Z".into()),
+        last_exit,
+    }
+}
+
+#[test]
+fn list_shows_running_and_stop() {
+    let fx = list_fx();
+    fx.paths.ensure().unwrap();
+    let quiet = list_out(&fx, false);
+    assert!(
+        quiet.contains("m39  Consultologist/Consultologist-Blazor"),
+        "{quiet}"
+    );
+    assert!(quiet.contains("driver: not running"), "{quiet}");
+    assert!(quiet.contains("last exit: none yet"), "{quiet}");
+    assert!(quiet.contains("stop: none pending"), "{quiet}");
+
+    driver_status(Some(3)).write(&fx.paths).unwrap();
+    factoryctl::state::write_stop(&fx.paths, StopMode::Area).unwrap();
+    let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let busy = list_out(&fx, false);
+    assert!(busy.contains("driver: running"), "{busy}");
+    assert!(busy.contains("last exit: 3"), "{busy}");
+    assert!(busy.contains("stop: area pending"), "{busy}");
+}
+
+#[test]
+fn list_json_shape() {
+    let fx = list_fx();
+    fx.paths.ensure().unwrap();
+    driver_status(Some(0)).write(&fx.paths).unwrap();
+    factoryctl::state::write_stop(&fx.paths, StopMode::Session).unwrap();
+    let got: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(
+        got,
+        json!([{
+            "build": "m39",
+            "repository": "Consultologist/Consultologist-Blazor",
+            "driver_running": false,
+            "last_exit": 0,
+            "stop": "session",
+            "unreadable": {}
+        }])
+    );
+}
+
+// ---- status ----
+
+const REPO: &str = "repos/Consultologist/Consultologist-Blazor";
+
+fn status_fx() -> Fx {
+    let mut fx = Fx::new();
+    fx.cfg.areas.ids = vec!["00".into(), "01".into(), "02".into(), "03".into()];
+    fx
+}
+
+fn issues_path(fx: &Fx) -> String {
+    format!(
+        "{REPO}/issues?labels={}&state=all&per_page=100&page=1",
+        fx.cfg.labels.area
+    )
+}
+
+fn prs_path(state: &str, area: &str) -> String {
+    format!(
+        "{REPO}/pulls?state={state}&base=m39-build&head=Consultologist%3Am39-area-{area}&per_page=100&page=1"
+    )
+}
+
+fn issue_json(fx: &Fx, area: &str, number: u64, labels: &[&str]) -> Value {
+    let mut all = vec![fx.cfg.labels.area.clone()];
+    all.extend(labels.iter().map(|s| s.to_string()));
+    json!({
+        "number": number,
+        "title": format!("M39 build, area {area}: something"),
+        "labels": all.iter().map(|n| json!({"name": n})).collect::<Vec<_>>()
+    })
+}
+
+/// Area 00 built, 01 in progress with a PR whose checks pass, 02 blocked, 03 not started.
+fn status_gh(fx: &Fx) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(fx),
+        Ok(json!([
+            issue_json(fx, "00", 5, &[&fx.cfg.labels.built]),
+            issue_json(fx, "01", 6, &[]),
+            issue_json(fx, "02", 7, &[&fx.cfg.labels.needs_decision]),
+        ])),
+    );
+    gh.on(
+        Method::Get,
+        &prs_path("closed", "00"),
+        Ok(json!([{"number": 12, "merged_at": "2026-11-22T10:00:00Z"}])),
+    );
+    gh.on(
+        Method::Get,
+        &prs_path("open", "01"),
+        Ok(json!([{"number": 14}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/pulls/14"),
+        Ok(json!({
+            "number": 14, "draft": false, "labels": [], "changed_files": 3,
+            "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
+            "base": {"ref": "m39-build"}
+        })),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/commits/abc1234def5678/check-runs?per_page=100&page=1"),
+        Ok(json!({"total_count": 1, "check_runs": [
+            {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+        ]})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/m39-area-01"),
+        Ok(json!({"commit": {"sha": "abc1234def5678",
+            "commit": {"committer": {"date": "2026-11-23T09:30:00Z"}}}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/main...m39-build"),
+        Ok(json!({"behind_by": 0, "ahead_by": 5})),
+    );
+    gh
+}
+
+fn status_json(fx: &Fx, gh: FakeGh) -> Value {
+    let mut out = Vec::new();
+    status::run(&fx.env(), &gh, "tester", true, PLAIN, &mut out).unwrap();
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn status_json_shape() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    driver_status(Some(3)).write(&fx.paths).unwrap();
+    factoryctl::state::write_stop(&fx.paths, StopMode::Area).unwrap();
+    std::fs::write(fx.paths.accept_config(), "").unwrap();
+    Counts::update(&fx.paths, |c| {
+        c.grant("01", 2);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    write_events(
+        &fx,
+        "2026-11-23T08:00:00Z",
+        vec![("2026-11-23T09:00:00Z", built("00", 12))],
+    );
+    let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let got = status_json(&fx, status_gh(&fx));
+    assert_eq!(
+        got,
+        json!({
+            "driver": {
+                "running": true,
+                "run": "2026-11-23T08:00:00Z",
+                "mode": "background",
+                "area": "03",
+                "session": 2,
+                "session_started": "2026-11-23T11:00:00Z",
+                "last_exit": 3,
+                "stop": "area",
+                "accept_config_pending": true,
+                "grants": {"01": 2},
+                "last_event": "2026-11-23 09:00:00Z  area 00: built, PR #12 merged as abc1234",
+                "unreadable": {}
+            },
+            "areas": [
+                {"area": "00", "state": "built", "issue": 5, "pr": 12, "checks": null,
+                 "last_commit": null, "error": null},
+                {"area": "01", "state": "in_progress", "issue": 6, "pr": 14, "checks": "passing",
+                 "last_commit": {"sha": "abc1234def5678", "date": "2026-11-23T09:30:00Z"},
+                 "error": null},
+                {"area": "02", "state": "blocked", "issue": 7, "pr": null, "checks": null,
+                 "last_commit": null, "error": null},
+                {"area": "03", "state": "not_started", "issue": null, "pr": null, "checks": null,
+                 "last_commit": null, "error": null}
+            ],
+            "integration": {"branch": "m39-build", "base": "main", "behind_by": 0,
+                            "ahead_by": 5, "error": null}
+        })
+    );
+}
+
+#[test]
+fn status_text_says_what_each_area_is() {
+    let fx = status_fx();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    for want in [
+        "Driver: not running",
+        "00  built (PR #12)",
+        "01  in progress: PR #14, checks passing; last commit abc1234 at 2026-11-23T09:30:00Z",
+        "02  blocked: issue #7 needs a decision",
+        "03  not started",
+        "m39-build: 0 behind and 5 ahead of main",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+#[test]
+fn status_built_area_without_branch_ok() {
+    // The area branch is gone after its PR merged: a 404 is normal, not an error.
+    let fx = status_fx();
+    let got = status_json(&fx, status_gh(&fx));
+    let a = &got["areas"][0];
+    assert_eq!(a["state"], "built");
+    assert_eq!(a["error"], Value::Null);
+    // An in-progress area with no branch yet is not an error either.
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(&fx),
+        Ok(json!([issue_json(&fx, "01", 6, &[])])),
+    );
+    gh.on(Method::Get, &prs_path("open", "01"), Ok(json!([])));
+    let got = status_json(&fx, gh);
+    let a = &got["areas"][1];
+    assert_eq!(a["state"], "in_progress");
+    assert_eq!(a["last_commit"], Value::Null);
+    assert_eq!(a["error"], Value::Null);
+}
+
+#[test]
+fn status_one_area_failing_does_not_stop_the_others() {
+    let fx = status_fx();
+    let mut gh2 = FakeGh::new();
+    gh2.on(
+        Method::Get,
+        &issues_path(&fx),
+        Ok(json!([
+            issue_json(&fx, "00", 5, &[&fx.cfg.labels.built]),
+            issue_json(&fx, "02", 7, &[&fx.cfg.labels.needs_decision]),
+        ])),
+    );
+    gh2.on(
+        Method::Get,
+        &prs_path("closed", "00"),
+        Err(factoryctl::github::GhError {
+            status: Some(502),
+            message: "bad gateway".into(),
+        }),
+    );
+    let got = status_json(&fx, gh2);
+    assert_eq!(got["areas"][0]["state"], "unreadable");
+    assert!(
+        got["areas"][0]["error"].as_str().unwrap().contains("502"),
+        "{got}"
+    );
+    assert_eq!(got["areas"][2]["state"], "blocked");
+    assert_eq!(got["areas"][3]["state"], "not_started");
+    // The comparison was never scripted: the integration line says so, and nothing else breaks.
+    assert!(got["integration"]["error"].is_string(), "{got}");
+    let mut out = Vec::new();
+    let mut gh3 = FakeGh::new();
+    gh3.on(Method::Get, &issues_path(&fx), Ok(json!([])));
+    status::run(&fx.env(), &gh3, "tester", false, PLAIN, &mut out).unwrap();
+    assert!(
+        string(out).contains("could not read"),
+        "text view hides the error"
+    );
+}
+
+#[test]
+fn status_checks_summary_table() {
+    // (name, runs, total_count, wanted)
+    let done = |conclusion: &str| json!({"id": 1, "name": "test", "status": "completed", "conclusion": conclusion});
+    let rows: Vec<(&str, Vec<Value>, u64, &str)> = vec![
+        ("success", vec![done("success")], 1, "passing"),
+        ("failure", vec![done("failure")], 1, "failing"),
+        (
+            "still running",
+            vec![json!({"id": 1, "name": "test", "status": "in_progress", "conclusion": null})],
+            1,
+            "pending",
+        ),
+        ("none yet", vec![], 0, "pending"),
+        (
+            "a run missing from the pages",
+            vec![done("success")],
+            2,
+            "pending",
+        ),
+        (
+            "required check absent",
+            vec![json!({"id": 1, "name": "lint", "status": "completed", "conclusion": "success"})],
+            1,
+            "pending",
+        ),
+    ];
+    for (name, runs, total, want) in rows {
+        let fx = status_fx();
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &issues_path(&fx),
+            Ok(json!([issue_json(&fx, "01", 6, &[])])),
+        );
+        gh.on(
+            Method::Get,
+            &prs_path("open", "01"),
+            Ok(json!([{"number": 14}])),
+        );
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/pulls/14"),
+            Ok(json!({"number": 14, "draft": false, "labels": [], "changed_files": 3,
+                "head": {"sha": "abc1234def5678", "ref": "m39-area-01"}, "base": {"ref": "m39-build"}})),
+        );
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/commits/abc1234def5678/check-runs?per_page=100&page=1"),
+            Ok(json!({"total_count": total, "check_runs": runs})),
+        );
+        let got = status_json(&fx, gh);
+        assert_eq!(got["areas"][1]["checks"], want, "row {name}");
+    }
+}
+
+// ---- rulings ----
+
+fn comment(user: &str, created: &str, updated: &str, body: &str) -> Value {
+    json!({"user": {"login": user}, "created_at": created, "updated_at": updated, "body": body})
+}
+
+fn rulings_out(fx: &Fx, gh: &FakeGh, running: Result<bool, String>, area: Option<&str>) -> String {
+    let mut out = Vec::new();
+    rulings::run(&fx.cfg, &fx.paths, gh, running, "tester", area, &mut out).unwrap();
+    string(out)
+}
+
+fn rulings_gh(fx: &Fx, comments: Vec<Value>) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(fx),
+        Ok(json!([issue_json(fx, "03", 9, &[])])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/issues/9/comments?per_page=100&page=1"),
+        Ok(json!(comments)),
+    );
+    gh
+}
+
+#[test]
+fn rulings_marks_unread() {
+    let fx = status_fx();
+    write_session_log(&fx, "03", "20261123T100000Z", &[EDIT]);
+    // Another area's later session does not count.
+    write_session_log(&fx, "02", "20261123T110000Z", &[EDIT]);
+    let gh = rulings_gh(
+        &fx,
+        vec![
+            comment(
+                "someone-else",
+                "2026-11-23T11:00:00Z",
+                "2026-11-23T11:00:00Z",
+                "chatter",
+            ),
+            comment(
+                "owner",
+                "2026-11-23T11:30:00Z",
+                "2026-11-23T11:30:00Z",
+                "after\nsecond line",
+            ),
+            comment(
+                "owner",
+                "2026-11-23T09:00:00Z",
+                "2026-11-23T09:30:00Z",
+                "before the session",
+            ),
+            comment(
+                "Owner",
+                "2026-11-23T08:00:00Z",
+                "2026-11-23T10:30:00Z",
+                "edited after",
+            ),
+        ],
+    );
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("Area 03 (issue #9)"), "{out}");
+    // Oldest first, by creation.
+    assert!(
+        lines[1].contains("2026-11-23T08:00:00Z")
+            && lines[1].contains("not yet read")
+            && lines[1].contains("edited after"),
+        "{out}"
+    );
+    assert!(
+        lines[2].contains("2026-11-23T09:00:00Z")
+            && lines[2].contains("  read  ")
+            && lines[2].contains("before the session"),
+        "{out}"
+    );
+    assert!(
+        lines[3].contains("not yet read") && lines[3].ends_with("after"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("chatter") && !out.contains("second line"),
+        "{out}"
+    );
+    assert!(out.contains("no driver is running"), "{out}");
+}
+
+#[test]
+fn rulings_without_a_session_are_all_unread() {
+    let fx = status_fx();
+    let gh = rulings_gh(
+        &fx,
+        vec![comment(
+            "owner",
+            "2026-11-20T09:00:00Z",
+            "2026-11-20T09:00:00Z",
+            "early",
+        )],
+    );
+    let out = rulings_out(&fx, &gh, Ok(true), Some("03"));
+    assert!(
+        out.contains("not yet read") && out.contains("a driver is running"),
+        "{out}"
+    );
+}
+
+#[test]
+fn rulings_refuses_an_unknown_area() {
+    let fx = status_fx();
+    let mut out = Vec::new();
+    let err = rulings::run(
+        &fx.cfg,
+        &fx.paths,
+        &FakeGh::new(),
+        Ok(false),
+        "tester",
+        Some("99"),
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(err.contains("no area 99"), "{err}");
+}

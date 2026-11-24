@@ -1,0 +1,159 @@
+//! `factoryctl list [--json]`: every configured build, with whether its driver runs, its last
+//! exit and any pending stop. Read-only; what this user cannot read says so.
+
+use super::{Read, Style, not_readable};
+use crate::config::{BuildConfig, HomeLookup, load_all};
+use crate::state::{DriverStatus, RunLock, StatePaths, read_stop};
+use serde_json::{Map, Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// One build's row. A field that could not be read is `None` and named in `unreadable`.
+struct Row {
+    build: String,
+    repository: String,
+    running: Option<bool>,
+    last_exit: Option<Option<i32>>,
+    stop: Option<Option<String>>,
+    unreadable: Vec<(&'static str, String)>,
+}
+
+fn note<T>(
+    r: Read<T>,
+    field: &'static str,
+    user: &str,
+    into: &mut Vec<(&'static str, String)>,
+) -> Option<T> {
+    match r.value(user) {
+        Ok(v) => Some(v),
+        Err(why) => {
+            into.push((field, why));
+            None
+        }
+    }
+}
+
+fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row {
+    let paths = StatePaths::for_build(cfg);
+    let mut unreadable = Vec::new();
+    let running = match lock_dir {
+        Ok(dir) => note(
+            Read::from_state(RunLock::is_held_in(&dir, &cfg.name)),
+            "driver_running",
+            user,
+            &mut unreadable,
+        ),
+        Err(why) => {
+            unreadable.push(("driver_running", why));
+            None
+        }
+    };
+    let last_exit = note(
+        Read::from_state(DriverStatus::read(&paths)),
+        "last_exit",
+        user,
+        &mut unreadable,
+    )
+    .map(|s| s.and_then(|s| s.last_exit));
+    let stop = note(
+        Read::from_state(read_stop(&paths)),
+        "stop",
+        user,
+        &mut unreadable,
+    )
+    .map(|s| s.map(|m| m.as_str().to_string()));
+    Row {
+        build: cfg.name.clone(),
+        repository: cfg.repository.clone(),
+        running,
+        last_exit,
+        stop,
+        unreadable,
+    }
+}
+
+impl Row {
+    fn json(&self) -> Value {
+        let unreadable: Map<String, Value> = self
+            .unreadable
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), json!(v)))
+            .collect();
+        json!({
+            "build": self.build,
+            "repository": self.repository,
+            "driver_running": self.running,
+            "last_exit": self.last_exit.flatten(),
+            "stop": self.stop.clone().flatten(),
+            "unreadable": unreadable,
+        })
+    }
+
+    fn why(&self, field: &str) -> Option<&str> {
+        self.unreadable
+            .iter()
+            .find(|(k, _)| *k == field)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Lists the builds in `dir`. `lock_dir_of` gives each build's lock folder (its driver user's).
+pub fn run(
+    dir: &Path,
+    homes: &dyn HomeLookup,
+    lock_dir_of: &dyn Fn(&BuildConfig) -> Result<PathBuf, String>,
+    user: &str,
+    json: bool,
+    style: Style,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let builds = load_all(dir, homes).map_err(|e| e.to_string())?;
+    let rows: Vec<Row> = builds
+        .iter()
+        .map(|c| row(c, lock_dir_of(c), user))
+        .collect();
+    let io = |e: std::io::Error| e.to_string();
+    if json {
+        let all: Vec<Value> = rows.iter().map(Row::json).collect();
+        let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+        return writeln!(out, "{text}").map_err(io);
+    }
+    let said = |row: &Row, field: &str, v: Option<String>| match (v, row.why(field)) {
+        (Some(v), _) => v,
+        (None, Some(why)) => style.yellow(why),
+        (None, None) => style.yellow(&not_readable(user)),
+    };
+    for r in &rows {
+        writeln!(out, "{}  {}", r.build, r.repository).map_err(io)?;
+        let running = said(
+            r,
+            "driver_running",
+            r.running.map(|b| {
+                if b {
+                    style.green("running")
+                } else {
+                    "not running".to_string()
+                }
+            }),
+        );
+        let last = said(
+            r,
+            "last_exit",
+            r.last_exit
+                .map(|e| e.map_or("none yet".to_string(), |c| c.to_string())),
+        );
+        let stop = said(
+            r,
+            "stop",
+            r.stop.clone().map(|s| {
+                s.map_or("none pending".to_string(), |m| {
+                    style.yellow(&format!("{m} pending"))
+                })
+            }),
+        );
+        writeln!(out, "  driver: {running}").map_err(io)?;
+        writeln!(out, "  last exit: {last}").map_err(io)?;
+        writeln!(out, "  stop: {stop}").map_err(io)?;
+    }
+    Ok(())
+}

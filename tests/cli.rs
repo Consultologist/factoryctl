@@ -160,3 +160,19 @@ fn unknown_build_exits_1_with_the_problem_on_stderr() {
     assert!(err.contains("no-such-build"), "{err}");
     assert!(!err.contains('\x1b'), "piped stderr has no colour");
 }
+
+#[test]
+fn reading_commands_without_a_mode_exit_2() {
+    for cmd in ["log", "watch"] {
+        let out = bin().arg(cmd).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "row {cmd}");
+    }
+    for args in [["log", "show"], ["watch", "text"]] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "row {args:?}: the build is required"
+        );
+    }
+}
