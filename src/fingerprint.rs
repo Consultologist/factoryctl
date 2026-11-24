@@ -225,6 +225,8 @@ struct Walker {
     errors: Vec<String>,
     /// Set once the entry limit is passed: nothing more is recorded.
     full: bool,
+    /// The main checkout's `.git`, resolved: the only common dir a worktree may name.
+    main_git: Option<PathBuf>,
 }
 
 impl Walker {
@@ -263,7 +265,9 @@ impl Walker {
         let Some((main, worktrees)) = checkouts.split_first() else {
             return self.fail("no checkout to fingerprint".to_string());
         };
-        let main_worktrees = fs_canonical(main).map(|m| m.join(".git").join("worktrees"));
+        let main_git = fs_canonical(main).map(|m| m.join(".git"));
+        self.main_git = main_git.clone();
+        let main_worktrees = main_git.map(|g| g.join("worktrees"));
         self.checkout(main, "checkout", true, main_worktrees.as_deref());
         let mut seen = BTreeSet::new();
         for folder in worktrees {
@@ -306,8 +310,7 @@ impl Walker {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{git_key}: cannot open: {e}")),
                 };
-                self.item(&git, &git_key, &["config"]);
-                self.item(&git, &git_key, &["hooks"]);
+                self.git_dir(&git, &git_key, main);
                 if main {
                     self.main_worktrees(&git, &git_key);
                 }
@@ -317,8 +320,7 @@ impl Walker {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{git_key}: {e}")),
                 };
-                self.item(&git, &git_key, &["config"]);
-                self.item(&git, &git_key, &["hooks"]);
+                self.git_dir(&git, &git_key, false);
             }
         }
     }
@@ -340,7 +342,7 @@ impl Walker {
                 };
                 for name in names {
                     match name.to_str() {
-                        Some(n) => self.item(&dir, &key, &[n, "config"]),
+                        Some(n) => self.worktree_git_dir(&dir, &key, n),
                         None => self.fail(format!(
                             "{key}/{}: a name that is not UTF-8",
                             name.to_string_lossy()
@@ -353,6 +355,94 @@ impl Walker {
         }
     }
 
+    /// What git reads from a git dir: `config`, `hooks/`, `config.worktree`, `commondir` and
+    /// `gitdir`. A `commondir` is refused in the main `.git`, and elsewhere must name the main
+    /// checkout's `.git` (whose `config` and `hooks/` git then uses, fingerprinted already).
+    fn git_dir(&mut self, git: &Folder, git_key: &str, main: bool) {
+        for name in GIT_DIR_ITEMS {
+            self.item(git, git_key, &[name]);
+        }
+        self.check_commondir(git, git_key, main);
+    }
+
+    /// A folder of the main checkout's `.git/worktrees/`: what git reads from it, but its `hooks/`
+    /// (git uses the common dir's).
+    fn worktree_git_dir(&mut self, worktrees: &Folder, key: &str, name: &str) {
+        for item in GIT_DIR_ITEMS.iter().filter(|i| **i != "hooks") {
+            self.item(worktrees, key, &[name, item]);
+        }
+        let dir_key = format!("{key}/{name}");
+        // Anything but a folder was recorded, or refused, by `item`.
+        if let Ok(Kind::Dir(_)) = kind(&worktrees.fd, name) {
+            match worktrees.open(OsStr::new(name)) {
+                Ok(dir) => self.check_commondir(&dir, &dir_key, false),
+                Err(e) => self.fail(format!("{dir_key}: cannot open: {e}")),
+            }
+        }
+    }
+
+    /// A git dir's `commondir`, if there is one: one line, naming (relative to the git dir, with
+    /// no link on the way) the main checkout's `.git`, and never in the main `.git` itself.
+    fn check_commondir(&mut self, git: &Folder, git_key: &str, main: bool) {
+        let key = format!("{git_key}/commondir");
+        match kind(&git.fd, "commondir") {
+            Err(e) => return self.fail(format!("{key}: cannot read: {e}")),
+            Ok(Kind::Missing) => return,
+            Ok(Kind::File) => {}
+            Ok(_) => return self.fail(format!("{key}: not a regular file")),
+        }
+        if main {
+            return self.fail(format!("{key}: the main .git names another common dir"));
+        }
+        if let Err(e) = self.commondir_target(git) {
+            self.fail(format!("{key}: {e}"));
+        }
+    }
+
+    /// Walks the `commondir` line from the git dir (or `/`) one component at a time, never
+    /// following a link (`..` is the physical parent, as the kernel takes it), and checks that it
+    /// ends at the main checkout's `.git` itself (same device and inode).
+    fn commondir_target(&self, git: &Folder) -> Result<(), String> {
+        let content = read_small(&git.fd, "commondir")?;
+        let line = content.strip_suffix(b"\n").unwrap_or(&content);
+        if line.is_empty() || line.contains(&b'\n') || line.contains(&0) {
+            return Err("not one path".to_string());
+        }
+        let line = Path::new(OsStr::from_bytes(line));
+        let shown = line.display();
+        let Some(main_git) = &self.main_git else {
+            return Err("the main checkout's .git cannot be resolved".to_string());
+        };
+        let main = open_canonical_dir(main_git)
+            .and_then(fstat)
+            .map_err(|e| format!("cannot open the main checkout's .git: {e}"))?;
+        let start = if line.is_absolute() {
+            open_source(Path::new("/")).map_err(|e| e.to_string())
+        } else {
+            git.fd.try_clone().map_err(|e| e.to_string())
+        };
+        let mut fd = start.map_err(|e| format!("cannot walk {shown}: {e}"))?;
+        for part in line.components() {
+            let name = match part {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => OsStr::new(".."),
+                Component::Normal(n) => n,
+                Component::Prefix(_) => return Err(format!("cannot walk {shown}")),
+            };
+            fd = open_dir(&fd, name).map_err(|e| {
+                format!(
+                    "cannot walk {shown} without following a link, at {}: {e}",
+                    name.display()
+                )
+            })?;
+        }
+        let end = fstat(&fd).map_err(|e| format!("cannot walk {shown}: {e}"))?;
+        if (end.st_dev, end.st_ino) != (main.st_dev, main.st_ino) {
+            return Err(format!("names {shown}, not the main checkout's .git"));
+        }
+        Ok(())
+    }
+
     /// Reads a `.git` file's `gitdir:` line (recording the file itself) and opens the git dir it
     /// names, only if it resolves inside the main checkout's `.git/worktrees/` or inside `folder`.
     fn gitdir(
@@ -362,19 +452,7 @@ impl Walker {
         git_key: &str,
         main_worktrees: Option<&Path>,
     ) -> Result<Folder, String> {
-        let (mut file, st) =
-            open_regular(&root.fd, ".git").map_err(|e| format!("cannot open: {e}"))?;
-        if st.st_size as u64 > MAX_GITDIR_FILE {
-            return Err(format!("larger than {MAX_GITDIR_FILE} bytes"));
-        }
-        let mut content = Vec::new();
-        file.by_ref()
-            .take(MAX_GITDIR_FILE + 1)
-            .read_to_end(&mut content)
-            .map_err(|e| format!("cannot read: {e}"))?;
-        if content.len() as u64 > MAX_GITDIR_FILE {
-            return Err(format!("larger than {MAX_GITDIR_FILE} bytes"));
-        }
+        let (content, st) = read_small_stat(&root.fd, ".git")?;
         self.record(
             git_key.to_string(),
             Entry::File {
@@ -513,6 +591,31 @@ impl Walker {
             Err(_) => self.fail(format!("{key}: a link whose target is not UTF-8")),
         }
     }
+}
+
+/// The files and folders of a git dir that git reads.
+const GIT_DIR_ITEMS: &[&str] = &["config", "config.worktree", "hooks", "commondir", "gitdir"];
+
+/// A small file (a `.git` file, a `commondir`) read whole: a regular file of at most
+/// [`MAX_GITDIR_FILE`] bytes, opened without following a link.
+fn read_small(dir: &OwnedFd, name: &str) -> Result<Vec<u8>, String> {
+    read_small_stat(dir, name).map(|(content, _)| content)
+}
+
+fn read_small_stat(dir: &OwnedFd, name: &str) -> Result<(Vec<u8>, FileStat), String> {
+    let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
+    let too_large = || format!("larger than {MAX_GITDIR_FILE} bytes");
+    if st.st_size as u64 > MAX_GITDIR_FILE {
+        return Err(too_large());
+    }
+    let mut content = Vec::new();
+    file.take(MAX_GITDIR_FILE + 1)
+        .read_to_end(&mut content)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if content.len() as u64 > MAX_GITDIR_FILE {
+        return Err(too_large());
+    }
+    Ok((content, st))
 }
 
 /// The most links followed resolving one link (as Linux's `MAXSYMLINKS`).

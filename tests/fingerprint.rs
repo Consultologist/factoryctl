@@ -706,3 +706,149 @@ fn owner_recorded() {
         vec!["home/.claude/settings.json (changed)"]
     );
 }
+
+/// What `git worktree add <worktrees>/w1` writes: the main `.git/worktrees/w1/` with `commondir`
+/// (`../..`), `gitdir`, `HEAD` and no `config`, and the worktree's `.git` file pointing at it.
+fn git_worktree(f: &Fixture, name: &str) -> PathBuf {
+    let gitdir = f.checkout().join(".git/worktrees").join(name);
+    fs::create_dir_all(&gitdir).unwrap();
+    let wt = f.worktree(name);
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        gitdir.join("gitdir"),
+        format!("{}\n", wt.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(gitdir.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+    fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    gitdir
+}
+
+#[test]
+fn git_worktree_layout_covered() {
+    let f = Fixture::new();
+    let gitdir = git_worktree(&f, "w1");
+    let before = f.collect();
+    for (key, file) in [
+        ("checkout/.git/commondir", false),
+        ("checkout/.git/gitdir", false),
+        ("checkout/.git/config.worktree", false),
+        ("checkout/.git/worktrees/w1/config", false),
+        ("checkout/.git/worktrees/w1/config.worktree", false),
+        ("checkout/.git/worktrees/w1/commondir", true),
+        ("checkout/.git/worktrees/w1/gitdir", true),
+        ("worktree:w1/.git/commondir", true),
+        ("worktree:w1/.git/gitdir", true),
+        ("worktree:w1/.git/config.worktree", false),
+    ] {
+        match before.0.get(key) {
+            Some(Entry::File { .. }) if file => {}
+            Some(Entry::Absent) if !file => {}
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    // A config.worktree added later is a change, in both places it is seen.
+    fs::write(gitdir.join("config.worktree"), "[core]\n").unwrap();
+    assert_eq!(
+        compare(&before, &f.collect()),
+        vec![
+            "checkout/.git/worktrees/w1/config.worktree (added)",
+            "worktree:w1/.git/config.worktree (added)",
+        ]
+    );
+}
+
+#[test]
+fn commondir_elsewhere_refused() {
+    let rows: Vec<(&str, Change, &str)> = vec![
+        (
+            "a commondir in the main .git",
+            |f| fs::write(f.checkout().join(".git/commondir"), "..\n").unwrap(),
+            "checkout/.git/commondir",
+        ),
+        (
+            "a worktree's commondir to another repository",
+            |f| {
+                let other = f.tmp.path().join("other/.git");
+                fs::create_dir_all(other.join("hooks")).unwrap();
+                fs::write(
+                    f.checkout().join(".git/worktrees/w1/commondir"),
+                    format!("{}\n", other.display()),
+                )
+                .unwrap();
+            },
+            "checkout/.git/worktrees/w1/commondir",
+        ),
+        (
+            "a worktree's commondir through a link to the main .git",
+            |f| {
+                let via = f.tmp.path().join("via");
+                symlink(f.checkout().join(".git"), &via).unwrap();
+                fs::write(
+                    f.checkout().join(".git/worktrees/w1/commondir"),
+                    format!("{}\n", via.display()),
+                )
+                .unwrap();
+            },
+            "checkout/.git/worktrees/w1/commondir",
+        ),
+        (
+            "a commondir that is the main .git only when read lexically",
+            |f| {
+                let z = f.tmp.path().join("other/x/y/z");
+                fs::create_dir_all(&z).unwrap();
+                let w1 = f.checkout().join(".git/worktrees/w1");
+                symlink(&z, w1.join("L")).unwrap();
+                fs::write(w1.join("commondir"), "L/../../..\n").unwrap();
+            },
+            "checkout/.git/worktrees/w1/commondir",
+        ),
+        (
+            "a commondir that is not one line",
+            |f| {
+                fs::write(
+                    f.checkout().join(".git/worktrees/w1/commondir"),
+                    "../..\nx\n",
+                )
+                .unwrap()
+            },
+            "checkout/.git/worktrees/w1/commondir",
+        ),
+        (
+            "a commondir to nothing",
+            |f| {
+                fs::write(
+                    f.checkout().join(".git/worktrees/w1/commondir"),
+                    "../../none\n",
+                )
+                .unwrap()
+            },
+            "checkout/.git/worktrees/w1/commondir",
+        ),
+        (
+            "a commondir that is a link",
+            |f| {
+                let c = f.checkout().join(".git/worktrees/w1/commondir");
+                fs::remove_file(&c).unwrap();
+                symlink("/etc/hostname", &c).unwrap();
+            },
+            "checkout/.git/worktrees/w1/commondir",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, make, key) in rows {
+        let f = Fixture::new();
+        git_worktree(&f, "w1");
+        make(&f);
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.starts_with(&format!("{key}: "))) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
