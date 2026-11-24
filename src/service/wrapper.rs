@@ -14,7 +14,8 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,14 @@ use std::time::{Duration, Instant};
 
 /// The most bytes a request holds before its `\n`.
 pub const MAX_REQUEST: usize = 4096;
+
+/// How long a client has to send its whole request line: one that connects and sends nothing
+/// must not hold the service for ever.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long a captured child's output is still drained after the child is reaped (a process
+/// it left may hold the output open a moment longer), whatever was left of its timeout.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// What the doctor's checks may take together: under the driver's 120 s, with room to spare.
 pub const DOCTOR_BUDGET: Duration = Duration::from_secs(100);
@@ -93,6 +102,69 @@ pub fn read_request(r: &mut dyn BufRead) -> Result<Request, String> {
             Err("the request must be \"session <build> <area>\" or \"doctor <build>\"".to_string())
         }
     }
+}
+
+/// Input that can be waited on: the socket (or, in tests, a pipe).
+pub trait RequestInput: Read + AsFd {}
+impl<T: Read + AsFd> RequestInput for T {}
+
+/// Reads `inner` only while `until` has not passed: each read first polls for input with what
+/// is left, and past it reads fail with `TimedOut`. Works on a socket and on a pipe alike.
+struct Deadline<'a> {
+    inner: &'a mut dyn RequestInput,
+    until: Instant,
+    allowed: Duration,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        loop {
+            let left = self.until.saturating_duration_since(Instant::now());
+            let timed_out = || {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "no whole request line within {} s",
+                        self.allowed.as_secs_f64()
+                    ),
+                )
+            };
+            if left.is_zero() {
+                return Err(timed_out());
+            }
+            // A millisecond more, so the wait never ends just before the deadline.
+            let wait =
+                PollTimeout::try_from(left + Duration::from_millis(1)).unwrap_or(PollTimeout::MAX);
+            let ready = {
+                let mut fds = [PollFd::new(self.inner.as_fd(), PollFlags::POLLIN)];
+                poll(&mut fds, wait)
+            };
+            match ready {
+                Ok(0) => {}
+                // Readable, closed or in error: the read says which.
+                Ok(_) => return self.inner.read(buf),
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(e) => return Err(io::Error::from(e)),
+            }
+        }
+    }
+}
+
+/// [`read_request`] from `input`, within `deadline` of now for the whole line.
+pub fn read_request_within(
+    input: &mut dyn RequestInput,
+    deadline: Duration,
+) -> Result<Request, String> {
+    let mut reader = BufReader::with_capacity(
+        MAX_REQUEST + 1,
+        Deadline {
+            inner: input,
+            until: Instant::now() + deadline,
+            allowed: deadline,
+        },
+    );
+    read_request(&mut reader)
 }
 
 /// The request names the service's own build (whose config is `cfg`), a configured area, and
@@ -187,7 +259,9 @@ pub trait Runner {
     /// session can run for hours). Its exit code, 128 + the signal when a signal ended it.
     fn run(&self, cwd: &Path, argv: &[String]) -> io::Result<i32>;
     /// Runs `argv` in `cwd`, capturing its stdout and stderr together, and kills it (with its
-    /// process group) after `timeout`.
+    /// process group) after `timeout`. Once it is reaped, its output is drained for what is
+    /// left of the timeout or [`DRAIN_GRACE`], whichever is longer, so a call takes at most
+    /// `timeout + DRAIN_GRACE`.
     fn capture(&self, cwd: &Path, argv: &[String], timeout: Duration) -> io::Result<Captured>;
 }
 
@@ -260,7 +334,8 @@ impl Runner for SystemRunner {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+        let left = timeout.saturating_sub(start.elapsed());
+        match rx.recv_timeout(left.max(DRAIN_GRACE)) {
             Ok(output) => Ok(Captured::Exited {
                 code: code_of(status),
                 output,
@@ -382,10 +457,21 @@ enum Found {
     Pass,
     Fail,
     TimedOut(Duration),
+    /// It could not be started: the line says why, instead of the fix.
+    CannotRun(String),
 }
 
-/// Runs one step of a check within the doctor's budget; `spent` grows by the time it took (its
-/// whole timeout when it timed out). `None` when the budget is spent and the step was not run.
+/// How one step of a check ended.
+enum Step {
+    Ran(i32, Vec<u8>),
+    TimedOut(Duration),
+    CannotRun(String),
+}
+
+/// Runs each step of a check within the doctor's budget: a step's timeout is its own, or what
+/// is left after reserving [`DRAIN_GRACE`], whichever is shorter, and `spent` grows by the time
+/// it took (its whole timeout and the grace when it timed out), so the checks together take at
+/// most [`DOCTOR_BUDGET`].
 struct Budget {
     spent: Duration,
 }
@@ -395,33 +481,32 @@ impl Budget {
         DOCTOR_BUDGET.saturating_sub(self.spent)
     }
 
+    /// `None` when the budget is spent and the step was not run.
     fn capture(
         &mut self,
         r: &dyn Runner,
         cwd: &Path,
         argv: &[String],
         own: Duration,
-    ) -> Option<Result<(i32, Vec<u8>), Duration>> {
-        let timeout = own.min(self.left());
+    ) -> Option<Step> {
+        let timeout = own.min(self.left().saturating_sub(DRAIN_GRACE));
         if timeout < Duration::from_secs(1) {
             return None;
         }
         let start = Instant::now();
         let got = r.capture(cwd, argv, timeout);
-        let took = start.elapsed();
+        let most = timeout + DRAIN_GRACE;
+        self.spent += match got {
+            Ok(Captured::TimedOut) => most,
+            _ => start.elapsed().min(most),
+        };
         Some(match got {
-            Ok(Captured::Exited { code, output }) => {
-                self.spent += took.min(timeout);
-                Ok((code, output))
-            }
-            Ok(Captured::TimedOut) => {
-                self.spent += timeout;
-                Err(timeout)
-            }
-            Err(_) => {
-                self.spent += took.min(timeout);
-                Ok((-1, Vec::new()))
-            }
+            Ok(Captured::Exited { code, output }) => Step::Ran(code, output),
+            Ok(Captured::TimedOut) => Step::TimedOut(timeout),
+            Err(e) => Step::CannotRun(format!(
+                "cannot run {}: {e}",
+                argv.first().map(String::as_str).unwrap_or("")
+            )),
         })
     }
 }
@@ -456,19 +541,28 @@ fn temp_folder() -> io::Result<PathBuf> {
     Err(last)
 }
 
-/// The signing check: in a fresh temporary repository, an empty commit signed with `-S`, then
+/// The signing check: in a fresh temporary repository, an empty commit signed with `-S` (under
+/// a fixed name and address, so it tests signing, not the user's identity), then
 /// `git verify-commit HEAD`. stdin is `/dev/null`, so a passphrase prompt fails or times out.
 /// The folder is removed after.
 fn signing(r: &dyn Runner, b: &mut Budget) -> Option<Found> {
     let dir = match temp_folder() {
         Ok(d) => d,
-        Err(_) => return Some(Found::Fail),
+        Err(e) => {
+            return Some(Found::CannotRun(format!(
+                "cannot make a temporary folder: {e}"
+            )));
+        }
     };
     let steps: [(&[&str], Duration); 3] = [
         (&["git", "init", "-q", "."], SIGN_INIT_TIMEOUT),
         (
             &[
                 "git",
+                "-c",
+                "user.name=factoryctl-doctor",
+                "-c",
+                "user.email=doctor@invalid",
                 "commit",
                 "--allow-empty",
                 "-q",
@@ -487,13 +581,17 @@ fn signing(r: &dyn Runner, b: &mut Budget) -> Option<Found> {
                 found = None;
                 break;
             }
-            Some(Ok((0, _))) => {}
-            Some(Ok(_)) => {
+            Some(Step::Ran(0, _)) => {}
+            Some(Step::Ran(..)) => {
                 found = Some(Found::Fail);
                 break;
             }
-            Some(Err(t)) => {
+            Some(Step::TimedOut(t)) => {
                 found = Some(Found::TimedOut(t));
+                break;
+            }
+            Some(Step::CannotRun(why)) => {
+                found = Some(Found::CannotRun(why));
                 break;
             }
         }
@@ -529,6 +627,7 @@ pub fn doctor(r: &dyn Runner, cfg: &BuildConfig, out: &mut dyn Write) -> i32 {
             Some(Found::TimedOut(t)) => {
                 format!("✗ {name}: timed out after {} s", t.as_secs_f64())
             }
+            Some(Found::CannotRun(why)) => format!("✗ {name}: {why}"),
             None => format!(
                 "✗ {name}: not run: the doctor's {} s were spent",
                 DOCTOR_BUDGET.as_secs()
@@ -537,12 +636,12 @@ pub fn doctor(r: &dyn Runner, cfg: &BuildConfig, out: &mut dyn Write) -> i32 {
         failed |= !line.starts_with('✓');
         say(out, &line);
     };
-    let judge = |got: Option<Result<(i32, Vec<u8>), Duration>>,
-                 pass: &dyn Fn(i32, &[u8]) -> bool| {
+    let judge = |got: Option<Step>, pass: &dyn Fn(i32, &[u8]) -> bool| {
         got.map(|g| match g {
-            Ok((code, output)) if pass(code, &output) => Found::Pass,
-            Ok(_) => Found::Fail,
-            Err(t) => Found::TimedOut(t),
+            Step::Ran(code, output) if pass(code, &output) => Found::Pass,
+            Step::Ran(..) => Found::Fail,
+            Step::TimedOut(t) => Found::TimedOut(t),
+            Step::CannotRun(why) => Found::CannotRun(why),
         })
     };
 
@@ -638,17 +737,18 @@ pub struct WrapperEnv<'a> {
     pub uid_of: &'a dyn Fn(&str) -> Option<u32>,
 }
 
-/// Reads and checks the request, then serves it; its exit code. A refusal is one control line
-/// (`factoryctl: refused <reason>`, advisory: the root step sent the first line) and 1, and
-/// nothing is run.
+/// Reads and checks the request, whose whole line must arrive within `deadline`, then serves
+/// it; its exit code. A refusal is one control line (`factoryctl: refused <reason>`, advisory:
+/// the root step sent the first line) and 1, and nothing is run.
 pub fn wrapper(
     env: &WrapperEnv,
-    input: &mut dyn BufRead,
+    input: &mut dyn RequestInput,
+    deadline: Duration,
     out: &mut dyn Write,
     r: &dyn Runner,
 ) -> u8 {
     let checked = (|| {
-        let req = read_request(input)?;
+        let req = read_request_within(input, deadline)?;
         let build = build_from_env(env.build)?;
         let cfg = load_build(env.config_dir, &build, env.homes).map_err(|e| e.to_string())?;
         let build_uid = (env.uid_of)(&cfg.build_user)
@@ -700,9 +800,20 @@ pub fn wrapper_main() -> ExitCode {
         homes: &SystemHomes,
         uid_of: &uid_of,
     };
+    // The socket itself, not `io::stdin()`: its buffer would hold bytes that a poll on the
+    // descriptor cannot see.
+    let mut input = match io::stdin().as_fd().try_clone_to_owned() {
+        Ok(fd) => fs::File::from(fd),
+        Err(e) => {
+            let line = control_line("refused ", format!("cannot read stdin: {e}").as_bytes());
+            let _ = io::stdout().write_all(line.as_bytes());
+            return ExitCode::from(REFUSED);
+        }
+    };
     let code = wrapper(
         &env,
-        &mut io::stdin().lock(),
+        &mut input,
+        REQUEST_DEADLINE,
         &mut io::stdout().lock(),
         &SystemRunner,
     );

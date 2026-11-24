@@ -22,6 +22,8 @@ enum Ans {
     Code(i32, &'static str),
     /// Never ends: the runner's timeout ends it.
     Hang,
+    /// Cannot be started: no such program.
+    Missing,
 }
 
 /// One call: `run` (inherited output) or `capture` (with its timeout).
@@ -62,6 +64,7 @@ impl Runner for Fake {
         match (self.answer)(&argv) {
             Ans::Code(c, _) => Ok(c),
             Ans::Hang => Err(io::Error::other("a run with no timeout would hang")),
+            Ans::Missing => Err(io::Error::from_raw_os_error(2)),
         }
     }
 
@@ -78,6 +81,7 @@ impl Runner for Fake {
                 output: out.as_bytes().to_vec(),
             },
             Ans::Hang => Captured::TimedOut,
+            Ans::Missing => return Err(io::Error::from_raw_os_error(2)),
         })
     }
 }
@@ -194,11 +198,26 @@ fn other_build_refused() {
 fn unknown_area_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
-    for area in ["14", "3", "003", "03x", "..", "-p", "13", "00"] {
+    let rows = [
+        ("00", true),
+        ("03", true),
+        ("13", true),
+        ("14", false),
+        ("3", false),
+        ("003", false),
+        ("03x", false),
+        ("..", false),
+        ("-p", false),
+        ("", false),
+    ];
+    let mut bad = Vec::new();
+    for (area, ok) in rows {
         let got = check_request(&session_req("m39", area), "m39", &cfg, 7, 7);
-        let configured = cfg.areas.ids.iter().any(|a| a == area);
-        assert_eq!(got.is_ok(), configured, "{area}: {got:?}");
+        if got.is_ok() != ok || got.as_ref().is_err_and(|e| !e.contains(area)) {
+            bad.push(format!("{area:?}: {got:?}"));
+        }
     }
+    assert!(bad.is_empty(), "{bad:#?}");
     assert_eq!(
         check_request(
             &Request::Doctor {
@@ -494,7 +513,7 @@ fn doctor_lines_and_code() {
         (
             "signing fails",
             &[(
-                "git commit --allow-empty -q -S -m factoryctl doctor: signing test",
+                "git -c user.name=factoryctl-doctor -c user.email=doctor@invalid commit --allow-empty -q -S -m factoryctl doctor: signing test",
                 Ans::Code(128, "gpg failed to sign the data"),
             )],
             1,
@@ -537,6 +556,27 @@ fn doctor_lines_and_code() {
             )],
         ),
         (
+            "claude is not installed",
+            &[("claude auth status", Ans::Missing)],
+            1,
+            vec![(
+                0,
+                "✗ claude login: cannot run claude: No such file or directory (os error 2)",
+            )],
+        ),
+        (
+            "a build check cannot start",
+            &[(
+                "/bin/sh -c ls -d ~/.cache/ms-playwright/chromium_headless_shell-*",
+                Ans::Missing,
+            )],
+            1,
+            vec![(
+                7,
+                "✗ Playwright browser: cannot run /bin/sh: No such file or directory (os error 2)",
+            )],
+        ),
+        (
             "a hung check is timed out",
             &[("gh auth status", Ans::Hang)],
             1,
@@ -561,7 +601,7 @@ fn doctor_lines_and_code() {
         }
         let same = lines.len() == want.len()
             && lines.iter().zip(&want).all(|(g, w)| {
-                if w.starts_with('✗') {
+                if w.starts_with('✗') && !w.contains("cannot run") {
                     g.starts_with(w.as_str())
                 } else {
                     g == w
@@ -593,7 +633,7 @@ fn doctor_signing_in_a_removed_temp_repository() {
         signing.iter().map(|c| c.argv.as_str()).collect::<Vec<_>>(),
         [
             "git init -q .",
-            "git commit --allow-empty -q -S -m factoryctl doctor: signing test",
+            "git -c user.name=factoryctl-doctor -c user.email=doctor@invalid commit --allow-empty -q -S -m factoryctl doctor: signing test",
             "git verify-commit HEAD",
         ]
     );
@@ -626,10 +666,13 @@ fn doctor_total_bounded() {
 
 // ---- the real runner ----
 
-/// A child's stdin is `/dev/null`, never the socket: a fake `claude` that copies its stdin into
-/// a file finds nothing, though the wrapper's own stdin still holds bytes.
+/// A child's stdin is `/dev/null`, never the socket: in a helper process whose stdin holds
+/// bytes (as the socket does after the request line), the real runner starts a fake `claude`
+/// from `PATH` that copies its stdin into a file, and the file stays empty. The helper is this
+/// test binary run again for [`stdin_helper`]; this process's own stdin is never touched.
 #[test]
 fn children_get_no_stdin() {
+    use std::process::{Command, Stdio};
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     fs::create_dir(&bin).unwrap();
@@ -638,25 +681,50 @@ fn children_get_no_stdin() {
     fs::write(
         &claude,
         format!(
-            "#!/bin/sh\ncat > '{}'\nif [ \"$1\" = say ]; then echo done; fi\n",
+            "#!/bin/sh\ncat >> '{}'\nif [ \"$1\" = say ]; then echo done; fi\n",
             seen.display()
         ),
     )
     .unwrap();
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
-    // This test process's stdin now holds bytes, as the socket does after the request line.
-    let (reader, mut writer) = io::pipe().unwrap();
-    writer.write_all(b"from the socket\n").unwrap();
-    drop(writer);
-    nix::unistd::dup2_stdin(&reader).unwrap();
-
-    let argv = vec![claude.display().to_string()];
-    assert_eq!(SystemRunner.run(tmp.path(), &argv).unwrap(), 0);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "stdin_helper", "--nocapture", "--test-threads=1"])
+        .env("FACTORYCTL_TEST_STDIN_HELPER", tmp.path())
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from the socket\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{out:?}"
+    );
+    // Both calls ran claude (the file exists) and neither saw a byte of stdin.
     assert_eq!(fs::read(&seen).unwrap(), b"");
-    fs::remove_file(&seen).unwrap();
-    let argv = vec![claude.display().to_string(), "say".into()];
+    assert!(tmp.path().join("helper-ran").exists());
+}
+
+/// The helper's half of [`children_get_no_stdin`]; a no-op unless that test started it.
+#[test]
+fn stdin_helper() {
+    let Some(dir) = std::env::var_os("FACTORYCTL_TEST_STDIN_HELPER") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let argv = s(&["claude"]);
+    assert_eq!(SystemRunner.run(&dir, &argv).unwrap(), 0);
     let got = SystemRunner
-        .capture(tmp.path(), &argv, Duration::from_secs(10))
+        .capture(&dir, &s(&["claude", "say"]), Duration::from_secs(10))
         .unwrap();
     assert_eq!(
         got,
@@ -665,7 +733,7 @@ fn children_get_no_stdin() {
             output: b"done\n".to_vec()
         }
     );
-    assert_eq!(fs::read(&seen).unwrap(), b"");
+    fs::write(dir.join("helper-ran"), b"").unwrap();
 }
 
 #[test]
@@ -725,6 +793,31 @@ fn real_capture_output_and_timeout() {
     );
 }
 
+/// A child that ends just before its deadline, leaving a process that holds its output a
+/// little longer, is drained for a fixed grace, not only for what was left of the timeout.
+#[test]
+fn real_capture_drain_grace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let got = SystemRunner
+        .capture(
+            tmp.path(),
+            &s(&[
+                "/bin/sh",
+                "-c",
+                "sleep 0.8; (sleep 0.3; echo late) & echo early",
+            ]),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        Captured::Exited {
+            code: 0,
+            output: b"early\nlate\n".to_vec()
+        }
+    );
+}
+
 // ---- the wrapper ----
 
 struct Wrapped {
@@ -734,6 +827,20 @@ struct Wrapped {
 }
 
 fn wrap(tmp: &Path, build: Option<&str>, uid: u32, input: &[u8], fake: &Fake) -> Wrapped {
+    wrap_with(tmp, build, uid, input, false, Duration::from_secs(30), fake)
+}
+
+/// The wrapper with `input` on a pipe, as the socket is; with `keep_open`, the writer stays
+/// open after it (a client that sends no more and does not close).
+fn wrap_with(
+    tmp: &Path,
+    build: Option<&str>,
+    uid: u32,
+    input: &[u8],
+    keep_open: bool,
+    deadline: Duration,
+    fake: &Fake,
+) -> Wrapped {
     let dir = tmp.join("etc");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
@@ -746,13 +853,64 @@ fn wrap(tmp: &Path, build: Option<&str>, uid: u32, input: &[u8], fake: &Fake) ->
         homes: &homes,
         uid_of: &uid_of,
     };
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(input).unwrap();
+    let kept = keep_open.then_some(writer);
     let mut out = Vec::new();
-    let code = wrapper(&env, &mut Cursor::new(input.to_vec()), &mut out, fake);
+    let code = wrapper(&env, &mut reader, deadline, &mut out, fake);
+    drop(kept);
     Wrapped {
         code,
         out: String::from_utf8(out).unwrap(),
         argvs: fake.argvs(),
     }
+}
+
+/// A client that connects and never ends its request line is refused at the deadline, and
+/// nothing runs; one that sends a whole line and stays connected is served.
+#[test]
+fn request_deadline_refused() {
+    let rows: Vec<(&str, &[u8])> = vec![("nothing sent", b""), ("no newline", b"session m39 03")];
+    let mut bad = Vec::new();
+    for (name, input) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake::new(all_pass);
+        let start = Instant::now();
+        let deadline = Duration::from_millis(300);
+        let w = wrap_with(tmp.path(), Some("m39"), 1001, input, true, deadline, &fake);
+        let took = start.elapsed();
+        if w.code != 1
+            || !w.out.starts_with("factoryctl: refused ")
+            || !w.out.contains("within 0.3 s")
+            || w.out.matches('\n').count() != 1
+            || !w.argvs.is_empty()
+            || took < deadline
+            || took > Duration::from_secs(5)
+        {
+            bad.push(format!(
+                "{name}: exit {}, {:?}, ran {:?}, took {took:?}",
+                w.code, w.out, w.argvs
+            ));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(all_pass);
+    let w = wrap_with(
+        tmp.path(),
+        Some("m39"),
+        1001,
+        b"doctor m39\n",
+        true,
+        Duration::from_millis(300),
+        &fake,
+    );
+    if w.code != 0 || !w.out.starts_with("✓ claude login\n") {
+        bad.push(format!(
+            "whole line, still connected: exit {}, {:?}",
+            w.code, w.out
+        ));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 /// A refused request is one control line and exit 1, and nothing runs: no housekeeping, no
