@@ -369,9 +369,12 @@ user's `~/.claude/settings.json`, which the build user (and so a session) can wr
 loads the user's instructions and extensions for every session (*confirmed*): `~/.claude.json`,
 `~/.claude/CLAUDE.md`, `rules/`, `agents/`, `commands/`, `skills/`, `output-styles/`, `workflows/`,
 `plugins/` (the runbook's skills live there), and **auto memory**
-(`~/.claude/projects/<project>/memory/`, loaded at the start of every session). A session that wrote
+(`~/.claude/projects/<project>/memory/`, loaded at the start of every session, and the subagents'
+memory, `~/.claude/agent-memory/<agent>/` for a subagent with `memory: user`). A session that wrote
 there could leave instructions for every later session. Auto memory is meant to be written by
-sessions, so it cannot be fingerprinted; it is switched off instead. So:
+sessions, so it cannot be fingerprinted; it is switched off instead (the same switch,
+`autoMemoryEnabled: false` or `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, turns off the subagents' memory:
+Claude Code's sub-agents docs, checked 2026-11-24). So:
 - the guard refuses edits under `~/.claude/` (and `~/.claude.json`), as M39's guard did by accident
   (its pattern matched `/.claude/` anywhere);
 - auto memory is off, in managed settings;
@@ -613,12 +616,15 @@ decides, in this order, the first that applies:
   and ended with `…`. At most 20 paths or problems are named, then `and N more`. Paths in the
   home are shown as `~/…`.
 - **The baseline's folder and file.** `/var/lib/factoryctl/` must be a root-owned folder, not a
-  link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md)); `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
+  link, mode `0700` (created so if missing, as the `.deb` creates it, [08](08-distribution.md));
+  `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
   `0700` (created so if missing). `baseline.json` is read without following a link, must
   be a regular file owned by root that no one else can read or write, at most a bound derived from
   the 100,000 entries, and hold exactly `{"format": 1, "fingerprint": …, "nonce": "<32 hex>"}`;
   anything else is a refusal. It is written atomically: a new temporary file in the same folder
-  (never one that exists, never through a link; named with 16 random bytes from `/dev/urandom`, so a file a crashed run left behind never blocks a later one, and is left alone), `0600`, written and synced, renamed over the
+  (never one that exists, never through a link; named with 16 random bytes from `/dev/urandom`,
+  so a file a crashed run left behind never blocks a later one, and is left alone), `0600`,
+  written and synced, renamed over the
   baseline, then the folder synced. The `accepted` line is printed only after that; if the write
   fails the line is a refusal, and if only the folder's sync fails it says the baseline may already
   be recorded.

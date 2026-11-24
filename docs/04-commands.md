@@ -384,7 +384,9 @@ user's Claude Code or git configuration (a plugin update, a new skill), which ot
 build before the next session ([06](06-safety.md#6-the-tamper-check-before-every-session)). It
 leaves a request in the driver's state, which a session cannot write; at the next session the root
 step prints the changed paths, records them as the new baseline, and starts the session. The log
-and a notification record it. The request holds one line `nonce <32 lowercase hex>`, fresh from
+and a notification record it. **A first `accept config` is needed before any session:** with no
+baseline, the root step refuses every session (`no baseline: run factoryctl accept config
+<build>`), and the first request records one (`accepted <nonce> first baseline`). The request holds one line `nonce <32 lowercase hex>`, fresh from
 `/dev/urandom` each time. The root step (3b) only reads the request, and echoes its nonce: when its
 first line says `accepted <nonce> <paths>`, the driver reads the nonce of the request it removes;
 the same nonce writes `config_accepted`, notified; another nonce, a request that cannot be read or

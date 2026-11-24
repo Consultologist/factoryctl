@@ -146,3 +146,15 @@ a `PreToolUse` hook (matcher `*`) that only logged its label and the tool. Each 
 A first attempt at the last three wrote an empty user settings file (a test-harness slip, `docker
 exec` without `-i`); they were re-run with the file checked, and only the re-run is recorded here.
 
+
+## Checked against the docs, 2026-11-24
+
+- Claude Code's [memory](https://code.claude.com/docs/en/memory) docs, checked 2026-11-24, name
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` as the environment variable that turns auto memory off: this
+  resolves the *to verify* on its full name in the 2026-11-21 table above.
+- The same page: Claude Code reads `AGENTS.md` and `.claude/AGENTS.md` in its working folder and
+  every folder above it, from v2.1.277 (by default only when no `CLAUDE.md`, `.claude/CLAUDE.md` or
+  `CLAUDE.local.md` is there or above; with `claude-md-and-agents-md`, alongside them).
+- The [sub-agents](https://code.claude.com/docs/en/sub-agents) page: a subagent with `memory: user`
+  keeps its memory in `~/.claude/agent-memory/<agent>/`; turning auto memory off
+  (`autoMemoryEnabled` or `CLAUDE_CODE_DISABLE_AUTO_MEMORY`) turns it off too.

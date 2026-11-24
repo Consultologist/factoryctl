@@ -24,7 +24,8 @@ Every behaviour of the M39 tooling that factoryctl must keep (or deliberately ch
 
 **Start-up**
 - [ ] refuses to start (exit 5) without the runbook, `claude`, or `gh` access to the repository
-- [ ] fetches and fast-forwards `main` when the checkout is on `main` and clean
+- [ ] fetches and fast-forwards the configured `base_branch` (`main` in M39) when the checkout is on
+      it and clean
 - [ ] creates the integration branch from `origin/main` if missing
 - [ ] requires `pull_request`, `required_status_checks` and `non_fast_forward` rules on `main` and
       the integration branch
