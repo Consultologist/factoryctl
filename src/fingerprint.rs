@@ -759,7 +759,8 @@ fn open_regular<P: AsRef<OsStr> + ?Sized>(
 enum Treat {
     /// Hashed as they are.
     Plain,
-    /// A git config: hashed as it is, and refused if it points git elsewhere ([`git_config_check`]).
+    /// A git config: hashed as it is, and refused if it sets a key a build may not use
+    /// ([`git_config_check`]).
     GitConfig,
     /// `~/.claude.json`: its projection is hashed ([`claude_json_projection`]).
     ClaudeJson,
@@ -954,69 +955,104 @@ fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), S
     Ok(())
 }
 
-/// A git config key a build refuses, matched on the section and key in lower case, whatever the
-/// subsection (`[includeIf "gitdir:…"]`, `[credential "https://…"]`, `[gpg "ssh"]`; strictly,
-/// `[core "x"]` too).
-#[derive(Clone, Copy)]
-enum GitRule {
-    /// `section.key`, with or without a subsection.
-    Key(&'static str, &'static str),
-    /// Any key of the section.
-    Section(&'static str),
-    /// An `alias.*` whose value starts with `!` (a shell command).
-    ShellAlias,
+/// Whether an allowed key has a subsection: `[user] name`, or `[remote "origin"] url`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sub {
+    None,
+    Any,
 }
 
-/// The git config keys refused in a fingerprinted config: every key that runs a program, names
-/// a program git runs, or makes git read config or hooks from elsewhere. A build needs none:
-/// its hooks are in `.git/hooks/`, fingerprinted. It is a refusal list, not an allow list,
-/// because a build's real configs carry many harmless keys (the owner's: `user.*`,
-/// `commit.gpgsign`, `tag.gpgsign`, and `url.*.insteadOf` for the server's per-repository
-/// deploy-key aliases), which an allow list would have to name one by one.
-const GIT_REFUSED: &[GitRule] = &[
-    GitRule::Key("include", "path"),
-    GitRule::Key("includeif", "path"),
-    GitRule::Key("core", "hookspath"),
-    GitRule::Key("core", "fsmonitor"),
-    GitRule::Key("core", "sshcommand"),
-    GitRule::Key("core", "pager"),
-    GitRule::Key("core", "editor"),
-    GitRule::Key("core", "askpass"),
-    GitRule::Section("filter"),
-    GitRule::Key("diff", "external"),
-    GitRule::Key("diff", "textconv"),
-    GitRule::Key("diff", "command"),
-    GitRule::Key("merge", "driver"),
-    GitRule::Key("credential", "helper"),
-    GitRule::Key("gpg", "program"),
-    GitRule::Key("sequence", "editor"),
-    GitRule::Section("uploadpack"),
-    GitRule::ShellAlias,
+/// The git config keys a factoryctl build may set, as (section, subsection, key), lower case;
+/// every other key is refused, naming it. An allow list, because a refusal list kept missing
+/// keys that run programs (`core.gitProxy`, `remote.*.uploadpack`, `pager.*`, `protocol.*`, …).
+/// The list is what a factoryctl build's git needs: identity and signing, the server's
+/// per-repository deploy-key aliases (`url.*.insteadOf`), and what `git clone`, `git init` and
+/// `git worktree` write. It is *to verify* against the build server's real config; a key it
+/// misses is a refusal that names it, never a silent pass. Three keys also have their value
+/// checked ([`git_value_allowed`]).
+const GIT_ALLOWED: &[(&str, Sub, &str)] = &[
+    ("user", Sub::None, "name"),
+    ("user", Sub::None, "email"),
+    ("user", Sub::None, "signingkey"),
+    ("commit", Sub::None, "gpgsign"),
+    ("tag", Sub::None, "gpgsign"),
+    ("gpg", Sub::None, "format"),
+    ("url", Sub::Any, "insteadof"),
+    ("core", Sub::None, "repositoryformatversion"),
+    ("core", Sub::None, "filemode"),
+    ("core", Sub::None, "bare"),
+    ("core", Sub::None, "logallrefupdates"),
+    ("core", Sub::None, "ignorecase"),
+    ("core", Sub::None, "symlinks"),
+    ("core", Sub::None, "precomposeunicode"),
+    ("remote", Sub::Any, "url"),
+    ("remote", Sub::Any, "fetch"),
+    ("branch", Sub::Any, "remote"),
+    ("branch", Sub::Any, "merge"),
+    ("init", Sub::None, "defaultbranch"),
+    ("pull", Sub::None, "ff"),
+    ("pull", Sub::None, "rebase"),
+    ("push", Sub::None, "default"),
+    ("fetch", Sub::None, "prune"),
+    ("safe", Sub::None, "directory"),
+    ("extensions", Sub::None, "worktreeconfig"),
+    ("extensions", Sub::None, "objectformat"),
 ];
 
-/// Whether `section.key` (lower case) is refused whatever its value.
-fn git_key_refused(section: &str, key: &str) -> bool {
-    GIT_REFUSED.iter().any(|rule| match rule {
-        GitRule::Key(s, k) => *s == section && *k == key,
-        GitRule::Section(s) => *s == section,
-        GitRule::ShellAlias => false,
-    })
+/// Whether `section[.sub].key` (section and key lower case) is on [`GIT_ALLOWED`].
+fn git_key_allowed(section: &str, sub: Option<&str>, key: &str) -> bool {
+    let has_sub = if sub.is_some() { Sub::Any } else { Sub::None };
+    GIT_ALLOWED
+        .iter()
+        .any(|(s, h, k)| *s == section && *h == has_sub && *k == key)
+}
+
+/// The value checks of the allowed keys: `gpg.format` only `openpgp`; `url.<x>.insteadOf` with
+/// neither the URL nor the value starting with `ext::` or `fd::` (transports that run a command
+/// or use a file descriptor), in any case; and `remote.<x>.url` not starting with them either.
+fn git_value_allowed(section: &str, sub: Option<&str>, key: &str, value: &[u8]) -> bool {
+    let value = trim_end(trim_start(value));
+    let runs = |v: &[u8]| {
+        let v = v.to_ascii_lowercase();
+        v.starts_with(b"ext::") || v.starts_with(b"fd::")
+    };
+    match (section, key) {
+        ("gpg", "format") => value == b"openpgp",
+        ("remote", "url") => !runs(value),
+        ("url", "insteadof") => {
+            !runs(value) && !runs(trim_start(sub.unwrap_or_default().as_bytes()))
+        }
+        _ => true,
+    }
+}
+
+/// A key being read: its name as an error shows it, and what [`git_value_allowed`] needs.
+struct PendingKey {
+    shown: String,
+    section: String,
+    sub: Option<String>,
+    key: String,
 }
 
 /// Reads a git config with a strict parser of git's syntax (sections `[name]`, `[name "sub"]`
 /// and `[name.sub]`; `key`, `key = value` with quotes, escapes and `\` continuations; `#` and
-/// `;` comments) and refuses one that sets a [`GIT_REFUSED`] key, or a line it cannot parse
-/// (rather than run git as root to read it).
+/// `;` comments) and refuses every key not on [`GIT_ALLOWED`] (or whose value is refused), a
+/// control character other than a tab, and a line it cannot parse (rather than run git as root
+/// to read it).
 fn git_config_check(content: &[u8]) -> Result<(), String> {
     let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
-    let mut section: Option<String> = None;
+    let mut section: Option<(String, Option<String>)> = None;
     let mut value = ValueState::default();
-    // The alias whose value is being read, to see if it starts with `!`.
-    let mut alias: Option<String> = None;
+    let mut pending: Option<PendingKey> = None;
     let mut found = Vec::new();
-    for (n, raw) in content.split(|b| *b == b'\n').enumerate() {
-        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+    for (n, line) in content.split(|b| *b == b'\n').enumerate() {
         let bad = || format!("line {} cannot be parsed as git config", n + 1);
+        if line
+            .iter()
+            .any(|b| (*b < 0x20 && *b != b'\t') || *b == 0x7f)
+        {
+            return Err(format!("line {} holds a control character", n + 1));
+        }
         if value.continued {
             value.read(line).map_err(|_| bad())?;
         } else {
@@ -1025,7 +1061,7 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
                 None | Some(b'#') | Some(b';') => {}
                 Some(b'[') => section = Some(section_header(line).ok_or_else(bad)?),
                 Some(_) => {
-                    let Some(sec) = &section else {
+                    let Some((sec, sub)) = &section else {
                         return Err(bad());
                     };
                     let (key, rest) = key_name(line).ok_or_else(bad)?;
@@ -1036,18 +1072,27 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
                         Some(b'=') => value.read(&rest[1..]).map_err(|_| bad())?,
                         Some(_) => return Err(bad()),
                     }
-                    if git_key_refused(sec, &key) {
-                        found.push(format!("{sec}.{key}"));
-                    }
-                    alias = (sec == "alias").then(|| format!("{sec}.{key}"));
+                    let shown = match sub {
+                        Some(sub) => format!("{sec}.{sub}.{key}"),
+                        None => format!("{sec}.{key}"),
+                    };
+                    pending = Some(PendingKey {
+                        shown,
+                        section: sec.clone(),
+                        sub: sub.clone(),
+                        key,
+                    });
                 }
             }
         }
         if !value.continued
-            && let Some(name) = alias.take()
-            && trim_start(&value.text).first() == Some(&b'!')
+            && let Some(k) = pending.take()
         {
-            found.push(format!("{name} (a shell alias)"));
+            let allowed = git_key_allowed(&k.section, k.sub.as_deref(), &k.key)
+                && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &value.text);
+            if !allowed {
+                found.push(k.shown);
+            }
         }
     }
     if value.continued || value.quoted {
@@ -1056,10 +1101,11 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
     if found.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "sets {}, which runs a program or points git elsewhere (not allowed in a build)",
-            found.join(", ")
-        ))
+        Err(found
+            .iter()
+            .map(|k| format!("{k} is not a git setting a factoryctl build may use"))
+            .collect::<Vec<_>>()
+            .join("; "))
     }
 }
 
@@ -1102,6 +1148,14 @@ impl ValueState {
     }
 }
 
+fn trim_end(line: &[u8]) -> &[u8] {
+    let end = line
+        .iter()
+        .rposition(|b| *b != b' ' && *b != b'\t')
+        .map_or(0, |i| i + 1);
+    &line[..end]
+}
+
 fn trim_start(line: &[u8]) -> &[u8] {
     let start = line
         .iter()
@@ -1110,39 +1164,52 @@ fn trim_start(line: &[u8]) -> &[u8] {
     &line[start..]
 }
 
-/// The section of a `[...]` line, lower case (a subsection is dropped: see [`GIT_REDIRECTS`]);
-/// only blanks or a comment may follow the `]`.
-fn section_header(line: &[u8]) -> Option<String> {
+/// The section of a `[...]` line, lower case, and its subsection: as written for
+/// `[name "sub"]` (escapes taken away), lower case for the dotted `[name.sub]`. Only blanks or a
+/// comment may follow the `]`.
+fn section_header(line: &[u8]) -> Option<(String, Option<String>)> {
     let rest = line.strip_prefix(b"[")?;
     let end = rest
         .iter()
         .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.'))?;
     let (name, mut rest) = rest.split_at(end);
-    if name.is_empty() || name.starts_with(b".") {
+    if name.is_empty() || name.starts_with(b".") || name.ends_with(b".") {
         return None;
     }
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let (base, mut sub) = match lower.split_once('.') {
+        Some((base, sub)) => (base.to_string(), Some(sub.to_string())),
+        None => (lower, None),
+    };
     if rest.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
         // `[name "subsection"]`: the dotted form takes no quoted subsection.
-        if name.contains(&b'.') {
+        if sub.is_some() {
             return None;
         }
         rest = trim_start(rest).strip_prefix(b"\"")?;
+        let mut text = Vec::new();
         let mut i = 0;
         loop {
             match rest.get(i)? {
-                b'\\' => i += 2,
+                b'\\' => {
+                    text.push(*rest.get(i + 1)?);
+                    i += 2;
+                }
                 b'"' => break,
-                _ => i += 1,
+                b => {
+                    text.push(*b);
+                    i += 1;
+                }
             }
         }
+        sub = Some(String::from_utf8_lossy(&text).into_owned());
         rest = &rest[i + 1..];
     }
     let rest = trim_start(rest.strip_prefix(b"]")?);
     if !matches!(rest.first(), None | Some(b'#') | Some(b';')) {
         return None;
     }
-    let base = name.split(|b| *b == b'.').next()?;
-    Some(String::from_utf8_lossy(base).to_ascii_lowercase())
+    Some((base, sub))
 }
 
 /// A key's name, lower case, and what follows it: a letter, then letters, digits and `-`.

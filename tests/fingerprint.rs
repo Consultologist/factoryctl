@@ -906,14 +906,14 @@ fn git_config_redirects_refused() {
             ".gitconfig",
             "[includeIf \"gitdir:~/x\"]\n\tpath = y\n",
             "home/.gitconfig",
-            "includeif.path",
+            "includeif.gitdir:~/x.path",
         ),
         (
             "includeIf, the dotted spelling",
             ".gitconfig",
             "[includeif.gitdir]\n\tpath = y\n",
             "home/.gitconfig",
-            "includeif.path",
+            "includeif.gitdir.path",
         ),
         (
             "core.hooksPath",
@@ -1038,55 +1038,124 @@ fn git_config_redirects_refused() {
 }
 
 #[test]
-fn git_config_programs_refused() {
-    // One row per family of keys that runs a program, names one git runs, or redirects git.
+fn git_config_outside_the_allow_list_refused() {
+    // (contents, the key the error names). Keys that run a program, found missing from the
+    // earlier refusal list, and others outside the allow list.
     let rows: Vec<(&str, &str)> = vec![
+        ("[core]\n\tgitProxy = /bin/x\n", "core.gitproxy"),
+        (
+            "[core]\n\talternateRefsCommand = /bin/x\n",
+            "core.alternaterefscommand",
+        ),
         ("[core]\n\tsshCommand = ssh -i k\n", "core.sshcommand"),
-        ("[core]\n\tpager = less\n", "core.pager"),
         ("[core]\n\teditor = vi\n", "core.editor"),
-        ("[core]\n\taskPass = /bin/x\n", "core.askpass"),
         (
-            "[filter \"lfs\"]\n\tclean = git-lfs clean\n",
-            "filter.clean",
+            "[remote \"origin\"]\n\tuploadpack = /bin/x\n",
+            "remote.origin.uploadpack",
         ),
-        ("[filter \"lfs\"]\n\trequired = true\n", "filter.required"),
-        ("[diff]\n\texternal = /bin/x\n", "diff.external"),
-        ("[diff \"pdf\"]\n\ttextconv = pdftotext\n", "diff.textconv"),
-        ("[diff \"x\"]\n\tcommand = /bin/x\n", "diff.command"),
         (
-            "[merge \"x\"]\n\tdriver = /bin/x %O %A %B\n",
-            "merge.driver",
+            "[remote \"origin\"]\n\treceivepack = /bin/x\n",
+            "remote.origin.receivepack",
         ),
-        ("[credential]\n\thelper = store\n", "credential.helper"),
         (
-            "[credential \"https://example.invalid\"]\n\thelper = store\n",
-            "credential.helper",
+            "[gpg \"ssh\"]\n\tdefaultKeyCommand = /bin/x\n",
+            "gpg.ssh.defaultkeycommand",
         ),
         ("[gpg]\n\tprogram = /bin/x\n", "gpg.program"),
-        ("[gpg \"ssh\"]\n\tprogram = /bin/x\n", "gpg.program"),
-        ("[sequence]\n\teditor = vi\n", "sequence.editor"),
+        ("[gpg]\n\tformat = ssh\n", "gpg.format"),
+        ("[pager]\n\tlog = /bin/x\n", "pager.log"),
+        ("[submodule \"s\"]\n\tupdate = !sh\n", "submodule.s.update"),
         (
-            "[uploadpack]\n\tpackObjectsHook = /bin/x\n",
-            "uploadpack.packobjectshook",
+            "[protocol \"ext\"]\n\tallow = always\n",
+            "protocol.ext.allow",
         ),
-        ("[alias]\n\tx = !sh -c id\n", "alias.x"),
-        ("[alias]\n\tx = \"!sh\"\n", "alias.x"),
-        ("[alias]\n\tx =   !sh\n", "alias.x"),
-        ("[alias]\n\tx = \\\n!sh\n", "alias.x"),
-        ("[ALIAS]\n\tX = !sh\n", "alias.x"),
+        ("[protocol]\n\tallow = always\n", "protocol.allow"),
+        ("[trailer \"x\"]\n\tcommand = /bin/x\n", "trailer.x.command"),
+        (
+            "[sendemail]\n\tsmtpServer = /bin/x\n",
+            "sendemail.smtpserver",
+        ),
+        ("[mergetool \"x\"]\n\tcmd = /bin/x\n", "mergetool.x.cmd"),
+        ("[difftool \"x\"]\n\tcmd = /bin/x\n", "difftool.x.cmd"),
+        ("[browser \"x\"]\n\tcmd = /bin/x\n", "browser.x.cmd"),
+        ("[man \"x\"]\n\tcmd = /bin/x\n", "man.x.cmd"),
+        (
+            "[interactive]\n\tdiffFilter = /bin/x\n",
+            "interactive.difffilter",
+        ),
+        ("[ssh]\n\tvariant = ssh\n", "ssh.variant"),
+        (
+            "[filter \"lfs\"]\n\tclean = git-lfs clean\n",
+            "filter.lfs.clean",
+        ),
+        ("[credential]\n\thelper = store\n", "credential.helper"),
+        ("[alias]\n\tst = status\n", "alias.st"),
+        ("[alias]\n\tx = \t!sh\n", "alias.x"),
+        (
+            "[url \"ext::sh -c x\"]\n\tinsteadOf = https://example.invalid/\n",
+            "url.ext::sh -c x.insteadof",
+        ),
+        (
+            "[url \"EXT::sh -c x\"]\n\tinsteadOf = https://example.invalid/\n",
+            "url.EXT::sh -c x.insteadof",
+        ),
+        (
+            "[url \"git@github-x:o/x\"]\n\tinsteadOf = fd::3\n",
+            "url.git@github-x:o/x.insteadof",
+        ),
+        (
+            "[url \"git@github-x:o/x\"]\n\tinsteadOf = \"  ext::sh\"\n",
+            "url.git@github-x:o/x.insteadof",
+        ),
+        ("[remote \"o\"]\n\turl = ext::sh -c x\n", "remote.o.url"),
+        ("[remote \"o\"]\n\turl = FD::3\n", "remote.o.url"),
+        ("[user \"x\"]\n\tname = a\n", "user.x.name"),
+        ("[remote]\n\turl = x\n", "remote.url"),
     ];
     let mut failures = Vec::new();
     for (contents, what) in rows {
         let f = Fixture::new();
         fs::write(f.home().join(".gitconfig"), contents).unwrap();
+        let want =
+            format!("home/.gitconfig: {what} is not a git setting a factoryctl build may use");
         match collect(&f.sources()) {
             Ok(_) => failures.push(format!("{what}: accepted")),
             Err(errors) => {
+                if !errors.iter().any(|e| e.contains(&want)) {
+                    failures.push(format!("{what}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn git_config_control_characters_refused() {
+    let rows: Vec<(&str, &str)> = vec![
+        ("a carriage return", "[user]\r\n\tname = a\n"),
+        (
+            "a carriage return inside a value",
+            "[user]\n\tname = a\rb\n",
+        ),
+        ("a vertical tab", "[user]\n\tname = a\u{b}b\n"),
+        ("a form feed", "[user]\n\u{c}name = a\n"),
+        ("a NUL", "[user]\n\tname = a\0b\n"),
+        ("an escape", "[user]\n\tname = a\u{1b}b\n"),
+        ("a delete", "[user]\n\tname = a\u{7f}b\n"),
+    ];
+    let mut failures = Vec::new();
+    for (name, contents) in rows {
+        let f = Fixture::new();
+        fs::write(f.home().join(".gitconfig"), contents).unwrap();
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
                 if !errors
                     .iter()
-                    .any(|e| e.starts_with("home/.gitconfig: ") && e.contains(what))
+                    .any(|e| e.starts_with("home/.gitconfig: ") && e.contains("control character"))
                 {
-                    failures.push(format!("{what}: {}", joined(&errors)));
+                    failures.push(format!("{name}: {}", joined(&errors)));
                 }
             }
         }
@@ -1117,23 +1186,23 @@ fn git_config_link_refused() {
 
 #[test]
 fn harmless_git_config_passes() {
-    // Exactly the keys the owner's real config uses.
+    // Only keys of the allow list, the way a build's configs hold them.
     let f = Fixture::new();
     fs::write(
         f.home().join(".gitconfig"),
-        "[user]\n\tname = A\n\temail = a@example.invalid\n\tsigningkey = 0000\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[url \"git@github-x:o/x\"]\n\tinsteadOf = git@github.com:o/x\n",
+        "[user]\n\tname = A\n\temail = a@example.invalid\n\tsigningkey = 0000\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgSign = true\n[gpg]\n\tformat = openpgp\n[url \"git@github-x:o/x\"]\n\tinsteadOf = git@github.com:o/x\n[init]\n\tdefaultBranch = main\n[pull]\n\tff = only\n\trebase = false\n[push]\n\tdefault = simple\n[fetch]\n\tprune = true\n[safe]\n\tdirectory = /srv/x\n",
     )
     .unwrap();
     fs::write(
         f.checkout().join(".git/config"),
-        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\tignorecase = false\n\tsymlinks = true\n\tprecomposeunicode = false\n[remote \"origin\"]\n\turl = git@github-x:o/x\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n[extensions]\n\tworktreeConfig = true\n\tobjectFormat = sha1\n",
     )
     .unwrap();
     f.collect();
-    // The parser's harder corners, with harmless keys only; an alias that is not a shell one.
+    // The parser's harder corners, with allowed keys only.
     fs::write(
         f.home().join(".gitconfig"),
-        "\u{feff}# hooksPath = x, in a comment\n[user]\n\tname = \"A \\\"B\\\" ; not a comment\"\n\temail = a@example.invalid ; hooksPath\n\tsigningkey = a \\\n\t  b\n[alias]\n\tst = status\n\tbang = log --grep=!x\n",
+        "\u{feff}# hooksPath = x, in a comment\n[user]\n\tname = \"A \\\"B\\\" ; not a comment\"\n\temail = a@example.invalid ; hooksPath\n\tsigningkey = a \\\n\t  b\n[User]\n\tName = C\n[url \"git@github-x:o/y\"]\n\tinsteadOf = git@github.com:o/y\n",
     )
     .unwrap();
     f.collect();
