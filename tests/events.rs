@@ -60,6 +60,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 exit_code: 0,
                 reason: SessionEndReason::UsageLimit,
+                detail: String::new(),
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_ended","area":"07","session":3,"exit_code":0,"reason":"usage_limit"}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, usage_limit",

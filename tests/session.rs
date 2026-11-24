@@ -212,9 +212,10 @@ fn refused_reply() {
     );
     assert!(logged.is_empty());
 
-    // As the final line.
+    // As the final line: advisory only (the session could have written it), never the root
+    // step's refusal.
     let (run, logged) = session_with(&ready(b"out\nfactoryctl: refused no such area\n"));
-    assert_eq!(run.reply, SessionReply::Refused("no such area".into()));
+    assert_eq!(run.reply, SessionReply::LateRefused("no such area".into()));
     assert_eq!(logged, ready(b"out\n"));
 
     // A refusal as the first line wins over a later exit line.
@@ -467,6 +468,12 @@ fn end_reason_table() {
         (
             "refused",
             SessionReply::Refused("configuration changed".into()),
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
+            SessionEndReason::Failed,
+        ),
+        (
+            "late refused",
+            SessionReply::LateRefused("no such area".into()),
             r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
             SessionEndReason::Failed,
         ),

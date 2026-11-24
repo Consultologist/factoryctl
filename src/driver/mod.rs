@@ -334,12 +334,16 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         },
     )?;
     // 7. the session.
-    let ended = |exit_code: i32, reason: SessionEndReason| Event::SessionEnded {
-        area: area.to_string(),
-        session: n,
-        exit_code,
-        reason,
-    };
+    let ended_with =
+        |exit_code: i32, reason: SessionEndReason, detail: String| Event::SessionEnded {
+            area: area.to_string(),
+            session: n,
+            exit_code,
+            reason,
+            detail,
+        };
+    let ended =
+        |exit_code: i32, reason: SessionEndReason| ended_with(exit_code, reason, String::new());
     let result = d.starter.session(&d.cfg.name, area, &log);
     // The session has ended: driver.json no longer shows one running. A failed write is only
     // printed: the next session's write, before it starts, stops the run if it fails too.
@@ -375,6 +379,17 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         }
         SessionReply::Exited(0) => {
             emit(d, ended(0, SessionEndReason::Finished))?;
+            Ok(())
+        }
+        // Advisory: the session could have written it. A failed session, then the wait.
+        SessionReply::LateRefused(why) => {
+            let detail = format!("the service said refused: {why} (unverified)");
+            note(&log, &format!("factoryctl-driver: {detail}"));
+            emit(
+                d,
+                ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
+            )?;
+            wait(d);
             Ok(())
         }
         other => {

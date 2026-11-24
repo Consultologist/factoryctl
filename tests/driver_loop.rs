@@ -508,7 +508,8 @@ fn session_then_merge() {
             area: "07".into(),
             session: 1,
             exit_code: 0,
-            reason: factoryctl::events::SessionEndReason::Finished
+            reason: factoryctl::events::SessionEndReason::Finished,
+            detail: String::new(),
         }));
     let status = DriverStatus::read(&w.paths).unwrap().unwrap();
     assert_eq!(status.area.as_deref(), Some("07"));
@@ -1360,4 +1361,47 @@ fn accepted_request_not_removed_needs_owner() {
     assert_eq!(reason, OwnerReason::Config);
     assert!(detail.contains("accept-config"), "{detail}");
     assert_eq!(starter.calls().len(), 1);
+}
+
+/// A `refused` as the session's last line is advisory: the session could have written it. It
+/// is a failed session (logged as unverified), followed by the usual wait, never
+/// `config_changed`.
+#[test]
+fn late_refused_is_a_failed_session() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::LateRefused("no such area".into()),
+            accepted: None,
+        },
+        &[],
+    );
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(w.clock.sleeps(), [HOUR]);
+    let first_end = events(&w)
+        .into_iter()
+        .find(|e| matches!(e.event, Event::SessionEnded { .. }))
+        .unwrap()
+        .event;
+    assert_eq!(
+        first_end,
+        Event::SessionEnded {
+            area: "07".into(),
+            session: 1,
+            exit_code: -1,
+            reason: factoryctl::events::SessionEndReason::Failed,
+            detail: "the service said refused: no such area (unverified)".into(),
+        }
+    );
+    assert!(!names(&w).contains(&"stopped_for_owner".to_string()));
 }

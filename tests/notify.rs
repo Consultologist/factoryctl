@@ -36,6 +36,7 @@ fn notifies_table() {
                 session: 1,
                 exit_code: 0,
                 reason: SessionEndReason::Finished,
+                detail: String::new(),
             },
             false,
         ),

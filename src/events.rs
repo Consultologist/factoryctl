@@ -111,6 +111,10 @@ pub enum Event {
         session: u32,
         exit_code: i32,
         reason: SessionEndReason,
+        /// What the driver noted about the end (an unverified last-line refusal, say);
+        /// omitted when empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     GateWaiting {
         area: String,
@@ -318,9 +322,11 @@ pub fn render_text(e: &Envelope) -> String {
             session,
             exit_code,
             reason,
+            detail,
         } => format!(
-            "area {area}: session {session} ended, exit {exit_code}, {}",
-            reason.as_str()
+            "area {area}: session {session} ended, exit {exit_code}, {}{}",
+            reason.as_str(),
+            detail_text(detail)
         ),
         Event::GateWaiting {
             area,

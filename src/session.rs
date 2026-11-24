@@ -43,8 +43,11 @@ const MAX_CONTROL_LINE: usize = 4096;
 pub enum SessionReply {
     /// The last line was `factoryctl: exit <n>`.
     Exited(i32),
-    /// The root step refused (the first line), or the service did (the last line).
+    /// The root step refused: the first line, sent before the session starts, so trusted.
     Refused(String),
+    /// The last line was `factoryctl: refused <reason>` after a valid first line: advisory,
+    /// since the session runs as the same user and could have written it. A failed session.
+    LateRefused(String),
     /// The first line was not the root step's, or the connection closed (or failed) without
     /// a final exit or refused line: a failed session.
     Closed,
@@ -169,7 +172,7 @@ impl SocketStarter {
                 }
                 Ok((lines, code))
             }
-            SessionReply::Refused(reason) => {
+            SessionReply::Refused(reason) | SessionReply::LateRefused(reason) => {
                 Err(format!("the doctor request was refused: {reason}"))
             }
             SessionReply::Closed => Err(format!(
@@ -348,7 +351,7 @@ fn read_reply<R: BufRead>(
             }
             match (final_exit, final_refused) {
                 (Some(code), _) => SessionReply::Exited(code),
-                (None, Some(reason)) => SessionReply::Refused(reason),
+                (None, Some(reason)) => SessionReply::LateRefused(reason),
                 (None, None) => SessionReply::Closed,
             }
         }
@@ -369,8 +372,8 @@ fn read_reply<R: BufRead>(
 /// `Exited(0)` is `Finished`. A non-zero exit is `UsageLimit` when the log's last `result`
 /// object failed (`is_error: true`, or a `subtype` other than `success`) and its `result` or
 /// `subtype` mentions a limit, or when any `system` object with `subtype: "api_retry"` has an
-/// `error` that mentions a limit (`rate_limit` included); otherwise `Failed`. `Refused` and
-/// `Closed` are `Failed`, and so is a log that cannot be read.
+/// `error` that mentions a limit (`rate_limit` included); otherwise `Failed`. `Refused`,
+/// `LateRefused` and `Closed` are `Failed`, and so is a log that cannot be read.
 ///
 /// *To verify:* the field names (`type`, `subtype`, `is_error`, `result`, `error`) and the
 /// words Claude Code uses for a usage limit; its exit code for one is not documented
@@ -380,7 +383,9 @@ pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
     match reply {
         SessionReply::Exited(0) => return SessionEndReason::Finished,
         SessionReply::Exited(_) => {}
-        SessionReply::Refused(_) | SessionReply::Closed => return SessionEndReason::Failed,
+        SessionReply::Refused(_) | SessionReply::LateRefused(_) | SessionReply::Closed => {
+            return SessionEndReason::Failed;
+        }
     }
     let Ok(file) = File::open(log) else {
         return SessionEndReason::Failed;
