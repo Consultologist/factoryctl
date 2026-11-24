@@ -8,8 +8,7 @@ pub mod wrapper;
 
 use std::ffi::OsStr;
 
-/// The most bytes a control line holds, its `\n` included (docs/04, the reply).
-pub const MAX_CONTROL_LINE: usize = 4096;
+pub use crate::session::MAX_CONTROL_LINE;
 
 /// What a cut control line ends with, in place of what did not fit.
 const CUT: &str = "…";

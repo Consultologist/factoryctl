@@ -287,7 +287,7 @@ fn named(items: &[String], sep: &str) -> String {
     text
 }
 
-/// The decision's control line, at most 4096 bytes, its reason or paths escaped.
+/// The decision's control line, at most `MAX_CONTROL_LINE` (4096) bytes, its reason or paths escaped.
 pub fn render(d: &RootDecision) -> String {
     match d {
         RootDecision::Ready => control_line("ready", b""),

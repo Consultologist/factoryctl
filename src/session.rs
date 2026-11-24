@@ -38,9 +38,10 @@ const CONTROL: &[u8] = b"factoryctl: ";
 /// The most bytes kept of one doctor check line.
 const DOCTOR_LINE_BYTES: usize = 64 * 1024;
 
-/// The most bytes held for a line that may be a control line (its `\n` included). A longer
-/// line is output, streamed to the log in pieces as it arrives, never held whole.
-const MAX_CONTROL_LINE: usize = 4096;
+/// The most bytes a control line holds, its `\n` included (docs/04, the reply): the session
+/// service never writes a longer one, and the client holds no more of a line that may be one. A
+/// longer line is output, streamed to the log in pieces as it arrives, never held whole.
+pub const MAX_CONTROL_LINE: usize = 4096;
 
 /// How a session's reply ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
