@@ -1,8 +1,9 @@
 mod cli;
 
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command};
-use factoryctl::commands::{self, Style};
+use cli::{AcceptMode, Cli, Command, GrantMode, StopMode};
+use factoryctl::commands::{self, Env, Style, accept, grant, stop, stop::StopCmd};
+use factoryctl::driver::SystemMeta;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -19,7 +20,6 @@ fn main() -> ExitCode {
     let choice = cli.color.into();
     let stdout = Style::for_stdout(choice);
     let stderr = Style::for_stderr(choice);
-    let _ = stdout;
     if cli.version {
         println!("{}", commands::version::line());
         return ExitCode::SUCCESS;
@@ -30,6 +30,33 @@ fn main() -> ExitCode {
         Some(Command::Version { json }) => {
             commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
         }
+        Some(Command::Stop { mode }) => {
+            let (cmd, build) = match mode {
+                StopMode::Session(b) => (StopCmd::Session, b.build),
+                StopMode::Area(b) => (StopCmd::Area, b.build),
+                StopMode::Clear(b) => (StopCmd::Clear, b.build),
+                StopMode::Status(b) => (StopCmd::Status, b.build),
+            };
+            with_env(&build, |env| {
+                stop::run(env, cmd, stdout, &mut std::io::stdout())
+            })
+        }
+        Some(Command::Grant {
+            mode: GrantMode::Sessions { build, area, count },
+        }) => with_env(&build, |env| {
+            grant::sessions(
+                env,
+                &area,
+                count,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+        }),
+        Some(Command::Accept {
+            mode: AcceptMode::Config(b),
+        }) => with_env(&b.build, |env| {
+            accept::config(env, &mut std::io::stdout(), &mut std::io::stderr())
+        }),
         None => {
             let _ = Cli::command().print_help();
             return ExitCode::from(2);
@@ -42,4 +69,20 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Loads the build and runs `f` with the real system behind it.
+fn with_env(build: &str, f: impl FnOnce(&Env) -> Result<(), String>) -> Result<(), String> {
+    let (cfg, paths) = commands::load(build)?;
+    let meta = SystemMeta;
+    let lock_dir = commands::lock_dir_for(&cfg, &meta)?;
+    let notifier = commands::notifier_for(&cfg);
+    f(&Env {
+        cfg: &cfg,
+        paths: &paths,
+        meta: &meta,
+        lock_dir: &lock_dir,
+        notifier: notifier.as_ref(),
+        now: time::OffsetDateTime::now_utc(),
+    })
 }

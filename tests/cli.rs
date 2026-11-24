@@ -130,3 +130,33 @@ fn help_exits_0() {
     let out = bin().arg("--help").output().unwrap();
     assert!(out.status.success());
 }
+
+#[test]
+fn stop_without_mode_exits_2() {
+    for args in [&["stop"][..], &["stop", "m39"], &["grant"], &["accept"]] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn grant_without_count_exits_2() {
+    let out = bin()
+        .args(["grant", "sessions", "m39", "03"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn unknown_build_exits_1_with_the_problem_on_stderr() {
+    let out = bin()
+        .args(["stop", "status", "no-such-build"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("no-such-build"), "{err}");
+    assert!(!err.contains('\x1b'), "piped stderr has no colour");
+}

@@ -13,7 +13,8 @@ pub struct RunLock {
     _lock: Flock<File>,
 }
 
-fn dir_for(uid: u32) -> PathBuf {
+/// `/run/user/<uid>/factoryctl`, where a driver user's locks live.
+pub fn dir_for(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}/factoryctl"))
 }
 

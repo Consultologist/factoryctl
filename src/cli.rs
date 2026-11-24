@@ -47,10 +47,67 @@ pub enum Command {
     /// The Claude Code PreToolUse hook (run by Claude Code, not people)
     #[command(hide = true)]
     Guard,
+    /// Ask a running driver to stop, at a point the mode names
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Stop {
+        #[command(subcommand)]
+        mode: StopMode,
+    },
+    /// Give an area more sessions
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Grant {
+        #[command(subcommand)]
+        mode: GrantMode,
+    },
+    /// Accept a change the build stopped for
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Accept {
+        #[command(subcommand)]
+        mode: AcceptMode,
+    },
     /// The version of factoryctl, and the Claude Code version it was tested with
     Version {
         /// The same fields as a JSON object, with the config and event formats
         #[arg(long)]
         json: bool,
     },
+}
+
+/// The build's name, as in `/etc/factoryctl/builds/<build>.toml`.
+#[derive(clap::Args)]
+pub struct BuildArg {
+    /// The build
+    pub build: String,
+}
+
+#[derive(Subcommand)]
+pub enum StopMode {
+    /// Stop when the running session ends: before the next session or gate pass
+    Session(BuildArg),
+    /// Stop once the current area is merged (or blocks), before the next area starts
+    Area(BuildArg),
+    /// Withdraw a pending stop
+    Clear(BuildArg),
+    /// Show the pending stop and whether a driver is running
+    Status(BuildArg),
+}
+
+#[derive(Subcommand)]
+pub enum GrantMode {
+    /// Give an area more sessions beyond max_sessions
+    Sessions {
+        /// The build
+        build: String,
+        /// The area
+        area: String,
+        /// How many more sessions (at least 1)
+        #[arg(long)]
+        count: u32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AcceptMode {
+    /// Accept a change to the build user's Claude Code or git configuration, at the next session
+    Config(BuildArg),
 }
