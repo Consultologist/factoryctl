@@ -1040,11 +1040,27 @@ fn merge_failed_retried_once() {
     gh.on(Method::Get, &open, Ok(json!([])));
     built_on_github(&mut gh, &w.cfg, "07");
     let starter = FakeStarter::new();
-    let got = run(&w, gh, &starter, &Parts::good(), None);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
     assert_eq!(got, end(0, RunEndReason::Built));
     assert!(starter.calls().is_empty());
     assert_eq!(w.clock.sleeps(), [MINUTE]);
-    assert_eq!(names(&w), ["run_started", "gate_waiting", "run_ended"]);
+    // The merge went through in this run: it is logged and notified as built.
+    assert_eq!(
+        names(&w),
+        ["run_started", "gate_waiting", "area_built", "run_ended"]
+    );
+    assert!(events(&w).iter().any(|e| e.event
+        == Event::AreaBuilt {
+            area: "07".into(),
+            pr: 17,
+            merge_sha: HEAD.into()
+        }));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|(_, m)| m.contains("area 07: built")),
+        "{sent:?}"
+    );
 }
 
 /// A merge that fails twice gets a session.

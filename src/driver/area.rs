@@ -59,6 +59,9 @@ pub enum Next {
     Built { pr: u64 },
     /// The gate merged PR `pr` at `sha` and the area's issue is marked built. Move on.
     Merged { pr: u64, sha: String },
+    /// PR `pr` was found merged (at merge commit `sha`) without the built label, and is now
+    /// marked built: a merge whose answer was lost, in this run or an earlier one. Move on.
+    Repaired { pr: u64, sha: String },
     /// Stop: the owner is needed.
     NeedsOwner(OwnerReason, String),
     /// Another session; `Some` with the gate's reason when it said "not yet" (the
@@ -150,7 +153,7 @@ fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, iss
         Err(e) => return github(format!("reading PR #{pr}: {e}")),
     };
     match mark_built(gh, cfg, issue, pr, &sha) {
-        Ok(()) => Next::Built { pr },
+        Ok(()) => Next::Repaired { pr, sha },
         Err(e) => github(format!(
             "PR #{pr} merged at {sha}, but marking issue #{issue} built failed: {e}"
         )),

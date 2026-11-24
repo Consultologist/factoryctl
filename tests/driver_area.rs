@@ -463,7 +463,13 @@ fn merged_pr(cfg: &BuildConfig, edit: impl FnOnce(&mut Script)) -> FakeGh {
 fn merged_without_label_repaired() {
     let (_t, cfg, protected) = m39();
     let gh = merged_pr(&cfg, |_| {});
-    assert_eq!(pass(&gh, &cfg, &protected), Next::Built { pr: 22 });
+    assert_eq!(
+        pass(&gh, &cfg, &protected),
+        Next::Repaired {
+            pr: 22,
+            sha: MERGE_COMMIT.to_string()
+        }
+    );
     let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
     assert_eq!(
         writes(&gh),

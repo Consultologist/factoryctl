@@ -177,7 +177,9 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         let wait = match area_pass(d.gh, d.clock, d.cfg, d.protected, area, last) {
             // Built before this run: no event.
             Next::Built { .. } => return Ok(()),
-            Next::Merged { pr, sha } => {
+            // Merged here, or found merged without its label and marked now (a merge whose
+            // answer was lost): both are logged and notified.
+            Next::Merged { pr, sha } | Next::Repaired { pr, sha } => {
                 emit(
                     d,
                     Event::AreaBuilt {
