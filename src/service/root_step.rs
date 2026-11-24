@@ -1,14 +1,15 @@
 //! `factoryctl session --fingerprint`: the session service's root step (docs/06-safety.md,
 //! layer 6). systemd runs it as root (`ExecStartPre=+`) before every session. It fingerprints the
-//! build user's Claude Code and git configuration, compares it with the baseline the owner
-//! accepted, and prints the reply's mandatory first line: `factoryctl: ready`, `factoryctl:
-//! accepted <nonce> <paths>` (after `factoryctl accept config`, the new baseline recorded first)
-//! or `factoryctl: refused <reason>` (exit 3, so the session does not start).
+//! build's template (the session's home) and what git reads in the checkout, compares it with
+//! the baseline the owner accepted, and prints the reply's mandatory first line: `factoryctl:
+//! ready`, `factoryctl: accepted <nonce> <paths>` (after `factoryctl accept config`, the new
+//! baseline recorded first) or `factoryctl: refused <reason>` (exit 3, so the session does not
+//! start).
 //!
 //! It never fails open: anything it cannot read, check or record is a refusal. It makes no
 //! network call and runs nothing it reads.
 
-use crate::config::{HomeLookup, SystemHomes, load_build};
+use crate::config::{HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build};
 use crate::fingerprint::{
     self, Entry, Fingerprint, MAX_ENTRIES, Sources, sha256_hex, shown, worktree_git_file,
 };
@@ -318,6 +319,9 @@ pub struct RootEnv<'a> {
     pub config_dir: &'a Path,
     /// The baseline folders' parent (`/var/lib/factoryctl`).
     pub baseline_root: &'a Path,
+    /// The templates' parent ([`TEMPLATES_ROOT`]): the build's template is `<it>/<build>`, as
+    /// [`BuildConfig::template_dir`](crate::config::BuildConfig::template_dir) names it.
+    pub templates_root: &'a Path,
     /// Who must own the baseline folders and file (root, 0).
     pub baseline_owner: u32,
     /// Where the search for instruction files above the checkout stops (`/`).
@@ -378,7 +382,11 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let now = worktrees.and_then(|w| {
         let mut checkouts = vec![cfg.checkout.clone()];
         checkouts.extend(w);
-        fingerprint::collect(&Sources { home, checkouts })
+        fingerprint::collect(&Sources {
+            template: env.templates_root.join(&cfg.name),
+            checkouts,
+            repositories: Vec::new(),
+        })
     });
     let request_path = StatePaths::for_build(&cfg).accept_config();
     let request = read_accept_nonce(&request_path).and_then(|nonce| match nonce {
@@ -434,6 +442,7 @@ pub fn root_main() -> ExitCode {
         env_api_key: std::env::var_os("ANTHROPIC_API_KEY").is_some(),
         config_dir: Path::new(crate::guard::CONFIG_DIR),
         baseline_root: Path::new(BASELINE_ROOT),
+        templates_root: Path::new(TEMPLATES_ROOT),
         baseline_owner: 0,
         above_stop: Path::new("/"),
         homes: &SystemHomes,

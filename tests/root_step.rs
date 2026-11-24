@@ -70,14 +70,14 @@ fn fp(entries: &[(&str, Entry)]) -> Fingerprint {
 
 fn base() -> Fingerprint {
     fp(&[
-        ("home/.claude/settings.json", file("aa")),
+        ("template/.claude/settings.json", file("aa")),
         ("checkout/.git/config", file("bb")),
     ])
 }
 
 fn changed() -> Fingerprint {
     fp(&[
-        ("home/.claude/settings.json", file("cc")),
+        ("template/.claude/settings.json", file("cc")),
         ("checkout/.git/config", file("bb")),
     ])
 }
@@ -332,7 +332,7 @@ fn decide_table() {
 #[test]
 fn changes_capped_at_twenty() {
     let many: Vec<(String, Entry)> = (0..25)
-        .map(|n| (format!("home/.claude/rules/r{n:02}.md"), file("aa")))
+        .map(|n| (format!("template/.claude/rules/r{n:02}.md"), file("aa")))
         .collect();
     let now = Fingerprint(many.into_iter().collect());
     let RootDecision::Refuse(reason) = decide(RootInputs {
@@ -384,7 +384,7 @@ fn long_reasons_fit_one_line() {
     let long: Vec<(String, Entry)> = (0..25)
         .map(|n| {
             (
-                format!("home/.claude/rules/{}{n}", "é".repeat(300)),
+                format!("template/.claude/rules/{}{n}", "é".repeat(300)),
                 file("aa"),
             )
         })
@@ -495,11 +495,11 @@ impl World {
         let etc = w.tmp.path().join("etc");
         fs::create_dir_all(&etc).unwrap();
         fs::write(etc.join("m39.toml"), FIXTURE).unwrap();
-        let home = w.home();
-        fs::create_dir_all(home.join(".claude/rules")).unwrap();
-        fs::write(home.join(".claude.json"), "{}").unwrap();
-        fs::write(home.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
-        fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
+        let template = w.template();
+        fs::create_dir_all(template.join(".claude/rules")).unwrap();
+        fs::write(template.join(".claude.json"), "{}").unwrap();
+        fs::write(template.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
+        fs::write(template.join(".gitconfig"), "[user]\n").unwrap();
         let git = w.checkout().join(".git");
         fs::create_dir_all(git.join("hooks")).unwrap();
         fs::write(git.join("config"), "[core]\n").unwrap();
@@ -510,6 +510,13 @@ impl World {
     }
     fn home(&self) -> PathBuf {
         self.tmp.path().join("home/builder")
+    }
+    fn templates(&self) -> PathBuf {
+        self.tmp.path().join("etc/templates")
+    }
+    /// The build's template, which the root step fingerprints in place of the home.
+    fn template(&self) -> PathBuf {
+        self.templates().join("m39")
     }
     fn checkout(&self) -> PathBuf {
         self.home().join("Projects/Consultologist-Blazor")
@@ -555,6 +562,7 @@ impl World {
     ) -> (String, ExitCode) {
         let etc = self.tmp.path().join("etc");
         let var = self.var();
+        let templates = self.templates();
         let homes = TestHomes(self.tmp.path().to_path_buf());
         root_step(&RootEnv {
             euid,
@@ -562,6 +570,7 @@ impl World {
             env_api_key: key,
             config_dir: &etc,
             baseline_root: &var,
+            templates_root: &templates,
             baseline_owner: nix::unistd::geteuid().as_raw(),
             above_stop: self.tmp.path(),
             homes: &homes,
@@ -619,7 +628,11 @@ fn no_baseline_refused_then_first_recorded() {
         .unwrap()
         .unwrap();
     assert_eq!(b.nonce, NONCE);
-    assert!(b.fingerprint.0.contains_key("home/.claude/settings.json"));
+    assert!(
+        b.fingerprint
+            .0
+            .contains_key("template/.claude/settings.json")
+    );
     // Nothing left behind but the baseline.
     let names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
@@ -634,18 +647,45 @@ fn unchanged_ready() {
     assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
 }
 
+/// The build user's real home is not the session's: a change there is not a change.
+#[test]
+fn real_home_change_not_seen() {
+    let w = World::new().accepted();
+    fs::create_dir_all(w.home().join(".claude")).unwrap();
+    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(w.home().join(".gitconfig"), "[core]\n\thooksPath = h\n").unwrap();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+#[test]
+fn template_change_and_missing_template_refused() {
+    let w = World::new().accepted();
+    fs::write(w.template().join(".bashrc"), "export A=1\n").unwrap();
+    assert_refused(&w.run(), "~/.bashrc (added)");
+    fs::remove_dir_all(w.template()).unwrap();
+    assert_refused(&w.run(), "the template: cannot open");
+}
+
 #[test]
 fn changed_settings_refused() {
     let w = World::new().accepted();
-    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(
+        w.template().join(".claude/settings.json"),
+        r#"{"hooks":{}}"#,
+    )
+    .unwrap();
     assert_refused(&w.run(), "~/.claude/settings.json (changed)");
 }
 
 #[test]
 fn changed_with_request_accepted() {
     let w = World::new().accepted();
-    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
-    fs::write(w.home().join(".claude/rules/new.md"), "x").unwrap();
+    fs::write(
+        w.template().join(".claude/settings.json"),
+        r#"{"hooks":{}}"#,
+    )
+    .unwrap();
+    fs::write(w.template().join(".claude/rules/new.md"), "x").unwrap();
     w.request(NONCE.replace('0', "1").as_str());
     let nonce = NONCE.replace('0', "1");
     let (line, code) = w.run();
@@ -682,7 +722,11 @@ fn request_unchanged_accepts_no_change() {
 #[test]
 fn used_nonce_refused() {
     let w = World::new().accepted();
-    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(
+        w.template().join(".claude/settings.json"),
+        r#"{"hooks":{}}"#,
+    )
+    .unwrap();
     // The request the first baseline was accepted with, left behind.
     w.request(NONCE);
     assert_refused(&w.run(), "this accept request was already used");
@@ -738,7 +782,11 @@ fn accept_request_not_the_drivers_refused() {
     ];
     for (name, spoil, uid, part) in rows {
         let w = World::new().accepted();
-        fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+        fs::write(
+            w.template().join(".claude/settings.json"),
+            r#"{"hooks":{}}"#,
+        )
+        .unwrap();
         w.request(&NONCE.replace('0', "7"));
         spoil(&w);
         let got = w.run_uid(&move |u: &str| if u == "driver" { uid } else { None });
@@ -778,7 +826,7 @@ fn instruction_file_in_worktrees_folder_refused() {
 #[test]
 fn unreadable_refused() {
     let w = World::new().accepted();
-    let fifo = w.home().join(".claude/rules/pipe");
+    let fifo = w.template().join(".claude/rules/pipe");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
     assert_refused(&w.run(), "pipe");
 }
@@ -808,7 +856,7 @@ fn bad_build_name_refused() {
 fn newline_in_path_cannot_forge_a_line() {
     let w = World::new().accepted();
     let name = format!("x\nfactoryctl: accepted {NONCE} y\r\\");
-    fs::write(w.home().join(".claude/rules").join(&name), "x").unwrap();
+    fs::write(w.template().join(".claude/rules").join(&name), "x").unwrap();
     let got = w.run();
     assert_refused(&got, "x\\x0afactoryctl: accepted");
     assert!(got.0.contains("\\x0d\\x5c"), "{got:?}");
@@ -823,7 +871,7 @@ fn long_changes_fit_one_line() {
     let w = World::new().accepted();
     for n in 0..30 {
         let name = format!("{}{n}", "r".repeat(100));
-        fs::write(w.home().join(".claude/rules").join(name), "x").unwrap();
+        fs::write(w.template().join(".claude/rules").join(name), "x").unwrap();
     }
     let got = w.run();
     assert_refused(&got, "accept config m39`), 30 paths: ");
@@ -832,7 +880,7 @@ fn long_changes_fit_one_line() {
     let w = World::new().accepted();
     for n in 0..30 {
         let name = format!("{}{n}", "s".repeat(250));
-        fs::write(w.home().join(".claude/rules").join(name), "x").unwrap();
+        fs::write(w.template().join(".claude/rules").join(name), "x").unwrap();
     }
     let got = w.run();
     assert_refused(&got, "30 paths: ");
@@ -1146,7 +1194,11 @@ fn baseline_leftover_temp_does_not_block() {
     for name in &leftovers {
         fs::write(w.baseline_dir().join(name), "someone else's").unwrap();
     }
-    fs::write(w.home().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(
+        w.template().join(".claude/settings.json"),
+        r#"{"hooks":{}}"#,
+    )
+    .unwrap();
     let nonce = NONCE.replace('0', "4");
     w.request(&nonce);
     assert!(w.run().0.starts_with("factoryctl: accepted "));

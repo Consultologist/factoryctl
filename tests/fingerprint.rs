@@ -2,9 +2,13 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use factoryctl::fingerprint::{Entry, Fingerprint, Sources, collect, compare, shown};
+use factoryctl::fingerprint::{
+    Entry, Fingerprint, Sources, collect, collect_tree, compare, content_hash, secret_looking,
+    shown,
+};
 
-/// A build user's home and a checkout under one temporary folder, with the usual files.
+/// A build's template (the session's home) and a checkout under one temporary folder, with the
+/// usual files.
 struct Fixture {
     tmp: tempfile::TempDir,
 }
@@ -14,12 +18,12 @@ impl Fixture {
         let f = Fixture {
             tmp: tempfile::tempdir().unwrap(),
         };
-        let home = f.home();
-        fs::create_dir_all(home.join(".claude/rules")).unwrap();
-        fs::write(home.join(".claude.json"), "{}").unwrap();
-        fs::write(home.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
-        fs::write(home.join(".claude/rules/style.md"), "be brief").unwrap();
-        fs::write(home.join(".gitconfig"), "[user]\n").unwrap();
+        let template = f.template();
+        fs::create_dir_all(template.join(".claude/rules")).unwrap();
+        fs::write(template.join(".claude.json"), "{}").unwrap();
+        fs::write(template.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
+        fs::write(template.join(".claude/rules/style.md"), "be brief").unwrap();
+        fs::write(template.join(".gitconfig"), "[user]\n").unwrap();
         let git = f.checkout().join(".git");
         fs::create_dir_all(git.join("hooks")).unwrap();
         fs::write(git.join("config"), "[core]\n").unwrap();
@@ -27,8 +31,8 @@ impl Fixture {
         f
     }
 
-    fn home(&self) -> PathBuf {
-        self.tmp.path().join("home")
+    fn template(&self) -> PathBuf {
+        self.tmp.path().join("template")
     }
 
     fn checkout(&self) -> PathBuf {
@@ -51,8 +55,9 @@ impl Fixture {
             checkouts.extend(names);
         }
         Sources {
-            home: self.home(),
+            template: self.template(),
             checkouts,
+            repositories: Vec::new(),
         }
     }
 
@@ -87,18 +92,18 @@ fn same_tree_same_fingerprint() {
     assert!(compare(&a, &b).is_empty());
     // The usual keys are there, prefixed by where they came from.
     for key in [
-        "home/.claude.json",
-        "home/.claude/settings.json",
-        "home/.claude/rules",
-        "home/.claude/rules/style.md",
-        "home/.gitconfig",
+        "template/.claude.json",
+        "template/.claude/settings.json",
+        "template/.claude/rules",
+        "template/.claude/rules/style.md",
+        "template/.gitconfig",
         "checkout/.git/config",
         "checkout/.git/hooks",
         "checkout/.git/hooks/pre-commit",
     ] {
         assert!(a.0.contains_key(key), "{key} missing from {:?}", a.0.keys());
     }
-    match &a.0["home/.claude/settings.json"] {
+    match &a.0["template/.claude/settings.json"] {
         Entry::File { sha256, .. } => assert_eq!(
             sha256,
             // sha256 of {"a":1}
@@ -112,11 +117,11 @@ fn same_tree_same_fingerprint() {
 fn file_change_detected() {
     let f = Fixture::new();
     let before = f.collect();
-    fs::write(f.home().join(".claude/settings.json"), r#"{"a":2}"#).unwrap();
+    fs::write(f.template().join(".claude/settings.json"), r#"{"a":2}"#).unwrap();
     let after = f.collect();
     assert_eq!(
         compare(&before, &after),
-        vec!["home/.claude/settings.json (changed)"]
+        vec!["template/.claude/settings.json (changed)"]
     );
 }
 
@@ -126,15 +131,15 @@ fn mode_change_detected() {
         (
             "a file",
             ".claude/rules/style.md",
-            "home/.claude/rules/style.md",
+            "template/.claude/rules/style.md",
         ),
-        ("a folder", ".claude/rules", "home/.claude/rules"),
+        ("a folder", ".claude/rules", "template/.claude/rules"),
     ];
     let mut failures = Vec::new();
     for (name, path, key) in rows {
         let f = Fixture::new();
         let before = f.collect();
-        set_mode(&f.home().join(path), 0o700);
+        set_mode(&f.template().join(path), 0o700);
         let got = compare(&before, &f.collect());
         let want = vec![format!("{key} (changed)")];
         if got != want {
@@ -148,10 +153,10 @@ fn mode_change_detected() {
 fn added_file_detected() {
     let f = Fixture::new();
     let before = f.collect();
-    fs::write(f.home().join(".claude/rules/new.md"), "obey").unwrap();
+    fs::write(f.template().join(".claude/rules/new.md"), "obey").unwrap();
     assert_eq!(
         compare(&before, &f.collect()),
-        vec!["home/.claude/rules/new.md (added)"]
+        vec!["template/.claude/rules/new.md (added)"]
     );
 }
 
@@ -171,21 +176,38 @@ fn symlink_not_followed() {
     // A relative link that stays, by its text alone, inside its item is recorded by its target
     // text; its target is fingerprinted where it lies, as part of the item.
     let f = Fixture::new();
-    symlink("style.md", f.home().join(".claude/rules/alias.md")).unwrap();
-    fs::create_dir_all(f.home().join(".claude/rules/sub")).unwrap();
-    symlink("../style.md", f.home().join(".claude/rules/sub/up.md")).unwrap();
-    symlink("sub", f.home().join(".claude/rules/folder")).unwrap();
-    symlink("sub/../style.md", f.home().join(".claude/rules/back.md")).unwrap();
-    fs::create_dir_all(f.home().join(".claude/plugins/p/q")).unwrap();
-    fs::write(f.home().join(".claude/plugins/r"), "r").unwrap();
-    symlink("../../r", f.home().join(".claude/plugins/p/q/l")).unwrap();
+    symlink("style.md", f.template().join(".claude/rules/alias.md")).unwrap();
+    fs::create_dir_all(f.template().join(".claude/rules/sub")).unwrap();
+    symlink("../style.md", f.template().join(".claude/rules/sub/up.md")).unwrap();
+    symlink("sub", f.template().join(".claude/rules/folder")).unwrap();
+    symlink(
+        "sub/../style.md",
+        f.template().join(".claude/rules/back.md"),
+    )
+    .unwrap();
+    fs::create_dir_all(f.template().join(".claude/plugins/p/q")).unwrap();
+    fs::write(f.template().join(".claude/plugins/r"), "r").unwrap();
+    symlink("../../r", f.template().join(".claude/plugins/p/q/l")).unwrap();
+    fs::create_dir_all(f.template().join(".claude/agents")).unwrap();
+    symlink(
+        "../rules/style.md",
+        f.template().join(".claude/agents/a.md"),
+    )
+    .unwrap();
+    fs::remove_file(f.template().join(".claude/settings.json")).unwrap();
+    symlink("rules/style.md", f.template().join(".claude/settings.json")).unwrap();
+    symlink(".claude/rules/style.md", f.template().join("top")).unwrap();
     let got = f.collect();
     for (key, target) in [
-        ("home/.claude/rules/alias.md", "style.md"),
-        ("home/.claude/rules/sub/up.md", "../style.md"),
-        ("home/.claude/rules/folder", "sub"),
-        ("home/.claude/rules/back.md", "sub/../style.md"),
-        ("home/.claude/plugins/p/q/l", "../../r"),
+        ("template/.claude/rules/alias.md", "style.md"),
+        ("template/.claude/rules/sub/up.md", "../style.md"),
+        ("template/.claude/rules/folder", "sub"),
+        ("template/.claude/rules/back.md", "sub/../style.md"),
+        ("template/.claude/plugins/p/q/l", "../../r"),
+        // The template is one item: a link may cross its folders.
+        ("template/.claude/agents/a.md", "../rules/style.md"),
+        ("template/.claude/settings.json", "rules/style.md"),
+        ("template/top", ".claude/rules/style.md"),
     ] {
         assert_eq!(
             got.0[key],
@@ -196,112 +218,96 @@ fn symlink_not_followed() {
         );
     }
     assert!(matches!(
-        got.0["home/.claude/rules/style.md"],
+        got.0["template/.claude/rules/style.md"],
         Entry::File { .. }
     ));
 }
 
 #[test]
 fn links_leaving_their_item_refused() {
+    // The whole template is one item: a link must stay inside it.
     let rows: Vec<(&str, &str, &str, &str)> = vec![
         (
             "escaping with ..",
             ".claude/rules/esc",
-            "../../x",
-            "home/.claude/rules",
+            "../../../x",
+            "template",
         ),
         (
             "absolute, to a root file",
             ".claude/rules/shadow.md",
             "/etc/shadow",
-            "home/.claude/rules",
+            "template",
         ),
         (
             "a magic link",
             ".claude/rules/cwd",
             "/proc/self/cwd",
-            "home/.claude/rules",
+            "template",
         ),
         (
-            "absolute, into the item itself",
+            "absolute, into the template itself",
             ".claude/rules/abs.md",
             "/home/x/.claude/rules/style.md",
-            "home/.claude/rules",
+            "template",
         ),
         (
-            "the item folder itself",
+            "the template folder itself",
             ".claude/rules/self",
+            "../..",
+            "template",
+        ),
+        (
+            "the template folder itself, from its top",
+            "self",
             ".",
-            "home/.claude/rules",
+            "template",
         ),
         (
             "a .. after a name of its own that is a link",
             ".claude/rules/c.md",
             "lnk/../style.md",
-            "home/.claude/rules",
+            "template",
         ),
         (
             "a .. after a name of its own that is a link, one folder up",
             ".claude/rules/sub/e.md",
             "../lnk/../style.md",
-            "home/.claude/rules",
+            "template",
         ),
         (
             "a .. after a name of its own that does not exist",
             ".claude/rules/d.md",
             "none/../style.md",
-            "home/.claude/rules",
+            "template",
         ),
+        ("out of the template from its top", "l", "../x", "template"),
         (
-            "out of the item root's own folder",
-            ".claude/plugins/l",
-            "../x",
-            "home/.claude/plugins",
-        ),
-        (
-            "out of the item and back in",
+            "out of the template and back in",
             ".claude/plugins/l2",
-            "../plugins/x",
-            "home/.claude/plugins",
+            "../../../template/.claude/rules/style.md",
+            "template",
         ),
         (
-            "one level too far",
-            ".claude/plugins/p/l",
-            "../../r",
-            "home/.claude/plugins",
-        ),
-        (
-            "dangling out of the item",
+            "dangling out of the template",
             ".claude/rules/gone.md",
-            "../nowhere",
-            "home/.claude/rules",
-        ),
-        (
-            "an item that is a link",
-            ".claude/settings.json",
-            "rules/style.md",
-            "home/.claude/settings.json",
-        ),
-        (
-            "into another item",
-            ".claude/agents/a.md",
-            "../rules/style.md",
-            "home/.claude/agents",
+            "../../../nowhere",
+            "template",
         ),
     ];
     let mut failures = Vec::new();
     for (name, path, target, item) in rows {
         let f = Fixture::new();
-        fs::create_dir_all(f.home().join(".claude/rules/sub")).unwrap();
-        fs::create_dir_all(f.home().join(".claude/agents")).unwrap();
-        fs::create_dir_all(f.home().join(".claude/plugins/p")).unwrap();
-        symlink("sub", f.home().join(".claude/rules/lnk")).unwrap();
+        fs::create_dir_all(f.template().join(".claude/rules/sub")).unwrap();
+        fs::create_dir_all(f.template().join(".claude/agents")).unwrap();
+        fs::create_dir_all(f.template().join(".claude/plugins/p")).unwrap();
+        symlink("sub", f.template().join(".claude/rules/lnk")).unwrap();
         // A real folder of the same name one level down, where a wrong base would look.
-        fs::create_dir_all(f.home().join(".claude/rules/sub/lnk")).unwrap();
-        let link = f.home().join(path);
+        fs::create_dir_all(f.template().join(".claude/rules/sub/lnk")).unwrap();
+        let link = f.template().join(path);
         let _ = fs::remove_file(&link);
         symlink(target, &link).unwrap();
-        let key = format!("home/{path}");
+        let key = format!("template/{path}");
         // Errors name keys as people see them: `~/…`.
         let want = format!(
             "{}: a link in the build user's configuration may point only within {}",
@@ -324,10 +330,18 @@ fn links_leaving_their_item_refused() {
             }
         }
     }
-    // A linked ~/.claude is refused the same way, and not entered.
+    // A linked ~/.claude (absolute) is refused the same way, and not entered.
     let g = Fixture::new();
-    fs::rename(g.home().join(".claude"), g.tmp.path().join("real-claude")).unwrap();
-    symlink(g.tmp.path().join("real-claude"), g.home().join(".claude")).unwrap();
+    fs::rename(
+        g.template().join(".claude"),
+        g.tmp.path().join("real-claude"),
+    )
+    .unwrap();
+    symlink(
+        g.tmp.path().join("real-claude"),
+        g.template().join(".claude"),
+    )
+    .unwrap();
     let errors = g.errors();
     if !errors.iter().any(|e| {
         e.starts_with("~/.claude: a link in the build user's configuration may point only within")
@@ -337,13 +351,13 @@ fn links_leaving_their_item_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Errors name the path where it is produced, from the key: `home/…` is `~/…`. Text that only
+/// Errors name the path where it is produced, from the key: `template/…` is `~/…`. Text that only
 /// looks like a key (a git subsection ` home/x`, the build user's to choose) is never rewritten.
 #[test]
 fn error_paths_shown_from_the_key_only() {
     let f = Fixture::new();
     fs::write(
-        f.home().join(".gitconfig"),
+        f.template().join(".gitconfig"),
         "[remote \" home/x\"]\n\tfoo = 1\n",
     )
     .unwrap();
@@ -362,10 +376,10 @@ fn error_paths_shown_from_the_key_only() {
 
     // A link out of its item: the link and its item both named as `~/…`.
     let g = Fixture::new();
-    symlink("/etc/shadow", g.home().join(".claude/rules/x")).unwrap();
+    symlink("/etc/shadow", g.template().join(".claude/rules/x")).unwrap();
     let errors = g.errors();
     let want = "~/.claude/rules/x: a link in the build user's configuration may point only \
-                within ~/.claude/rules";
+                within ~";
     assert!(errors.iter().any(|e| e == want), "{}", joined(&errors));
 }
 
@@ -375,18 +389,18 @@ fn fifo_refused() {
         (
             "in a folder",
             ".claude/rules/pipe",
-            "home/.claude/rules/pipe",
+            "template/.claude/rules/pipe",
         ),
         (
-            "as an item",
-            ".claude/settings.json",
-            "home/.claude/settings.json",
+            "at the template's top",
+            ".claude.json",
+            "template/.claude.json",
         ),
     ];
     let mut failures = Vec::new();
     for (name, path, key) in rows {
         let f = Fixture::new();
-        let p = f.home().join(path);
+        let p = f.template().join(path);
         let _ = fs::remove_file(&p);
         nix::unistd::mkfifo(&p, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
         // Never a hang: a read of the fifo would block, as no writer ever comes.
@@ -421,44 +435,157 @@ fn socket_refused() {
 }
 
 #[test]
-fn missing_items_absent_then_added() {
+fn added_and_removed_folders_detected() {
     let f = Fixture::new();
     let before = f.collect();
-    for key in [
-        "home/.claude/CLAUDE.md",
-        "home/.claude/settings.local.json",
-        "home/.claude/agents",
-        "home/.claude/commands",
-        "home/.claude/skills",
-        "home/.claude/output-styles",
-        "home/.claude/workflows",
-        "home/.claude/plugins",
-        "home/.config/git",
-    ] {
-        assert_eq!(before.0.get(key), Some(&Entry::Absent), "{key}");
-    }
-    fs::create_dir_all(f.home().join(".claude/workflows")).unwrap();
-    fs::write(f.home().join(".claude/workflows/w.js"), "run()").unwrap();
-    fs::write(f.home().join(".claude/CLAUDE.md"), "obey").unwrap();
+    fs::create_dir_all(f.template().join(".claude/workflows")).unwrap();
+    fs::write(f.template().join(".claude/workflows/w.js"), "run()").unwrap();
+    fs::write(f.template().join(".claude/CLAUDE.md"), "obey").unwrap();
     assert_eq!(
         compare(&before, &f.collect()),
         vec![
-            "home/.claude/CLAUDE.md (added)",
-            "home/.claude/workflows (added)",
-            "home/.claude/workflows/w.js (added)",
+            "template/.claude/CLAUDE.md (added)",
+            "template/.claude/workflows (added)",
+            "template/.claude/workflows/w.js (added)",
         ]
     );
-    // A missing ~/.claude makes every item under it absent, not an error.
+    // A removed ~/.claude removes every entry under it.
     let g = Fixture::new();
-    fs::remove_dir_all(g.home().join(".claude")).unwrap();
-    assert_eq!(g.collect().0["home/.claude/settings.json"], Entry::Absent);
+    let before = g.collect();
+    fs::remove_dir_all(g.template().join(".claude")).unwrap();
+    assert_eq!(
+        compare(&before, &g.collect()),
+        vec![
+            "template/.claude (removed)",
+            "template/.claude/rules (removed)",
+            "template/.claude/rules/style.md (removed)",
+            "template/.claude/settings.json (removed)",
+        ]
+    );
+}
+
+/// The whole template is walked: every file and folder, dot-files included, is a key.
+#[test]
+fn whole_template_walked() {
+    let f = Fixture::new();
+    fs::write(f.template().join(".bashrc"), "export A=1\n").unwrap();
+    fs::create_dir_all(f.template().join(".ssh")).unwrap();
+    fs::write(f.template().join(".ssh/config"), "Host github-x\n").unwrap();
+    fs::write(f.template().join("notes"), "n").unwrap();
+    let got = f.collect();
+    for key in [
+        "template",
+        "template/.bashrc",
+        "template/.ssh",
+        "template/.ssh/config",
+        "template/notes",
+        "template/.claude",
+        "template/.claude.json",
+    ] {
+        assert!(
+            got.0.contains_key(key),
+            "{key} missing from {:?}",
+            got.0.keys()
+        );
+    }
+    // Every key comes from the template or the checkout.
+    for key in got.0.keys() {
+        assert!(
+            key == "template" || key.starts_with("template/") || key.starts_with("checkout/"),
+            "{key}"
+        );
+    }
+    let before = got;
+    fs::write(f.template().join(".ssh/config"), "Host other\n").unwrap();
+    assert_eq!(
+        compare(&before, &f.collect()),
+        vec!["template/.ssh/config (changed)"]
+    );
+    // The template's own folder counts too.
+    set_mode(&f.template(), 0o700);
+    assert!(
+        compare(&before, &f.collect()).contains(&"template (changed)".to_string()),
+        "{:?}",
+        compare(&before, &f.collect())
+    );
+    // A missing template is refused, never taken as empty.
+    let g = Fixture::new();
+    fs::remove_dir_all(g.template()).unwrap();
+    let errors = g.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("the template: cannot open")),
+        "{}",
+        joined(&errors)
+    );
+    // A linked template is refused.
+    let h = Fixture::new();
+    fs::rename(h.template(), h.tmp.path().join("real-template")).unwrap();
+    symlink(h.tmp.path().join("real-template"), h.template()).unwrap();
+    let errors = h.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("the template: cannot open")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+/// `collect_tree` walks any folder as the template is walked, with the same keys.
+#[test]
+fn collect_tree_walks_as_the_template() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.template().join(".ssh")).unwrap();
+    fs::write(f.template().join(".ssh/config"), "Host github-x\n").unwrap();
+    let tree = collect_tree(&f.template()).unwrap();
+    let all = f.collect();
+    let template: Fingerprint = Fingerprint(
+        all.0
+            .into_iter()
+            .filter(|(k, _)| k == "template" || k.starts_with("template/"))
+            .collect(),
+    );
+    assert_eq!(tree, template);
+    // Its checks are the template's.
+    fs::write(f.template().join(".gitconfig"), "[core]\n\thooksPath = h\n").unwrap();
+    let errors = collect_tree(&f.template()).unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.starts_with("~/.gitconfig: ")),
+        "{}",
+        joined(&errors)
+    );
+}
+
+/// The build user's real home is never read: `Sources` names no home, and no key comes from one.
+#[test]
+fn real_home_not_read() {
+    let f = Fixture::new();
+    // A home beside the template, with what 3b fingerprinted in it.
+    let home = f.tmp.path().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+    fs::write(home.join(".gitconfig"), "[core]\n\thooksPath = h\n").unwrap();
+    let before = f.collect();
+    assert!(
+        before.0.keys().all(|k| !k.starts_with("home")),
+        "{:?}",
+        before.0.keys()
+    );
+    fs::write(home.join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    assert!(compare(&before, &f.collect()).is_empty());
+    // Repositories are not fingerprinted yet: naming one is refused, never passed over.
+    let mut s = f.sources();
+    s.repositories.push(f.checkout());
+    assert!(collect(&s).is_err());
 }
 
 #[test]
 fn hooks_and_git_config_covered() {
     let f = Fixture::new();
-    fs::create_dir_all(f.home().join(".config/git")).unwrap();
-    fs::write(f.home().join(".config/git/config"), "[alias]\n").unwrap();
+    fs::create_dir_all(f.template().join(".config/git")).unwrap();
+    fs::write(f.template().join(".config/git/config"), "[alias]\n").unwrap();
     fs::create_dir_all(f.checkout().join(".git/worktrees/w1")).unwrap();
     fs::write(f.checkout().join(".git/worktrees/w1/config"), "[x]\n").unwrap();
     // A linked worktree: its .git file points into the main checkout's .git/worktrees.
@@ -472,13 +599,13 @@ fn hooks_and_git_config_covered() {
     let rows: Vec<(&str, PathBuf, &str)> = vec![
         (
             "~/.config/git",
-            f.home().join(".config/git/config"),
-            "home/.config/git/config",
+            f.template().join(".config/git/config"),
+            "template/.config/git/config",
         ),
         (
             "~/.gitconfig",
-            f.home().join(".gitconfig"),
-            "home/.gitconfig",
+            f.template().join(".gitconfig"),
+            "template/.gitconfig",
         ),
         (
             "the checkout's config",
@@ -699,7 +826,7 @@ fn admin(f: &Fixture, name: &str) -> PathBuf {
 #[test]
 fn round_trip_json() {
     let f = Fixture::new();
-    symlink("style.md", f.home().join(".claude/rules/link")).unwrap();
+    symlink("style.md", f.template().join(".claude/rules/link")).unwrap();
     let fp = f.collect();
     let json = serde_json::to_string(&fp).unwrap();
     assert!(json.contains(r#""kind":"file""#), "{json}");
@@ -729,7 +856,7 @@ fn round_trip_json() {
 fn bounds_refused() {
     // A file over 64 MiB is never hashed in part (a sparse file: nothing is written).
     let f = Fixture::new();
-    let big = fs::File::create(f.home().join(".claude/rules/big.md")).unwrap();
+    let big = fs::File::create(f.template().join(".claude/rules/big.md")).unwrap();
     big.set_len(64 * 1024 * 1024 + 1).unwrap();
     let errors = f.errors();
     assert!(
@@ -745,7 +872,7 @@ fn bounds_refused() {
 
     // Deeper than 64 levels.
     let g = Fixture::new();
-    let mut deep = g.home().join(".claude/rules");
+    let mut deep = g.template().join(".claude/rules");
     for i in 0..70 {
         deep = deep.join(format!("d{i}"));
     }
@@ -761,7 +888,7 @@ fn bounds_refused() {
 #[test]
 fn too_many_entries_refused() {
     let f = Fixture::new();
-    let dir = f.home().join(".claude/skills");
+    let dir = f.template().join(".claude/skills");
     fs::create_dir_all(&dir).unwrap();
     for i in 0..100_001 {
         fs::File::create(dir.join(format!("{i}"))).unwrap();
@@ -780,7 +907,7 @@ fn too_many_entries_refused() {
 fn every_problem_reported() {
     let f = Fixture::new();
     nix::unistd::mkfifo(
-        &f.home().join(".claude/rules/pipe"),
+        &f.template().join(".claude/rules/pipe"),
         nix::sys::stat::Mode::from_bits_truncate(0o644),
     )
     .unwrap();
@@ -836,8 +963,9 @@ fn bad_checkouts_refused() {
         }
     }
     let no_checkout = Sources {
-        home: Fixture::new().home(),
+        template: Fixture::new().template(),
         checkouts: Vec::new(),
+        repositories: Vec::new(),
     };
     if collect(&no_checkout).is_ok() {
         failures.push("no checkout: accepted".to_string());
@@ -853,7 +981,7 @@ fn owner_recorded() {
         nix::unistd::getuid().as_raw(),
         nix::unistd::getgid().as_raw(),
     );
-    for key in ["home/.claude/settings.json", "home/.claude/rules"] {
+    for key in ["template/.claude/settings.json", "template/.claude/rules"] {
         match &fp.0[key] {
             Entry::File { uid: u, gid: g, .. } | Entry::Dir { uid: u, gid: g, .. } => {
                 assert_eq!((*u, *g), (uid, gid), "{key}")
@@ -863,12 +991,12 @@ fn owner_recorded() {
     }
     // A change of owner alone is a change.
     let mut other = fp.clone();
-    if let Some(Entry::File { uid, .. }) = other.0.get_mut("home/.claude/settings.json") {
+    if let Some(Entry::File { uid, .. }) = other.0.get_mut("template/.claude/settings.json") {
         *uid += 1;
     }
     assert_eq!(
         compare(&fp, &other),
-        vec!["home/.claude/settings.json (changed)"]
+        vec!["template/.claude/settings.json (changed)"]
     );
 }
 
@@ -1029,119 +1157,119 @@ fn git_config_redirects_refused() {
             "include.path",
             ".gitconfig",
             "[include]\n\tpath = x\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "include.path",
         ),
         (
             "includeIf with a subsection",
             ".gitconfig",
             "[includeIf \"gitdir:~/x\"]\n\tpath = y\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "includeif.gitdir:~/x.path",
         ),
         (
             "includeIf, the dotted spelling",
             ".gitconfig",
             "[includeif.gitdir]\n\tpath = y\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "includeif.gitdir.path",
         ),
         (
             "core.hooksPath",
             ".gitconfig",
             "[core]\n\thooksPath = /tmp/h\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "core.hookspath",
         ),
         (
             "any case",
             ".gitconfig",
             "[CORE]\n\tHOOKSPATH=/tmp/h\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "core.hookspath",
         ),
         (
             "core.fsmonitor",
             ".gitconfig",
             "[core]\n\tfsmonitor = /tmp/m\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "core.fsmonitor",
         ),
         (
             "core.fsmonitor, no value",
             ".gitconfig",
             "[core]\n\tfsmonitor\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "core.fsmonitor",
         ),
         (
             "after a continued value",
             ".gitconfig",
             "[user]\n\tname = a \\\nb\n[core]\n\thooksPath = h\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "core.hookspath",
         ),
         (
             "~/.config/git/config",
             ".config/git/config",
             "[core]\n\thooksPath = h\n",
-            "home/.config/git/config",
+            "template/.config/git/config",
             "core.hookspath",
         ),
         (
             "a key on the section line",
             ".gitconfig",
             "[core] hooksPath = h\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "cannot be parsed",
         ),
         (
             "an unclosed section",
             ".gitconfig",
             "[core\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "cannot be parsed",
         ),
         (
             "an escape git reads as another character",
             ".gitconfig",
             "[user]\n\tname = a\\tb\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "cannot be parsed",
         ),
         (
             "a \\n escape",
             ".gitconfig",
             "[user]\n\tname = a\\nb\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "cannot be parsed",
         ),
         (
             "a \\b escape",
             ".gitconfig",
             "[user]\n\tname = a\\bb\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "cannot be parsed",
         ),
         (
             "an unclosed quote",
             ".gitconfig",
             "[user]\n\tname = \"a\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "cannot be parsed",
         ),
         (
             "a key before any section",
             ".gitconfig",
             "path = x\n",
-            "home/.gitconfig",
+            "template/.gitconfig",
             "cannot be parsed",
         ),
     ];
     let mut failures = Vec::new();
     for (name, file, contents, key, what) in rows {
         let f = Fixture::new();
-        let p = f.home().join(file);
+        let p = f.template().join(file);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, contents).unwrap();
         match collect(&f.sources()) {
@@ -1333,7 +1461,7 @@ fn git_config_outside_the_allow_list_refused() {
     let mut failures = Vec::new();
     for (contents, what) in rows {
         let f = Fixture::new();
-        fs::write(f.home().join(".gitconfig"), contents).unwrap();
+        fs::write(f.template().join(".gitconfig"), contents).unwrap();
         let want = format!("~/.gitconfig: {what} is not a git setting a factoryctl build may use");
         match collect(&f.sources()) {
             Ok(_) => failures.push(format!("{what}: accepted")),
@@ -1394,7 +1522,7 @@ fn git_config_control_characters_refused() {
     let mut failures = Vec::new();
     for (name, contents) in rows {
         let f = Fixture::new();
-        fs::write(f.home().join(".gitconfig"), contents).unwrap();
+        fs::write(f.template().join(".gitconfig"), contents).unwrap();
         match collect(&f.sources()) {
             Ok(_) => failures.push(format!("{name}: accepted")),
             Err(errors) => {
@@ -1413,14 +1541,14 @@ fn git_config_control_characters_refused() {
 #[test]
 fn git_config_link_refused() {
     let f = Fixture::new();
-    fs::create_dir_all(f.home().join(".config/git")).unwrap();
+    fs::create_dir_all(f.template().join(".config/git")).unwrap();
     fs::write(
-        f.home().join(".config/git/other"),
+        f.template().join(".config/git/other"),
         "[core]\n\thooksPath = h\n",
     )
     .unwrap();
     // Relative and inside its item, yet git would read a file the check never parsed.
-    symlink("other", f.home().join(".config/git/config")).unwrap();
+    symlink("other", f.template().join(".config/git/config")).unwrap();
     let errors = f.errors();
     assert!(
         errors
@@ -1436,7 +1564,7 @@ fn harmless_git_config_passes() {
     // Only keys of the allow list, the way a build's configs hold them.
     let f = Fixture::new();
     fs::write(
-        f.home().join(".gitconfig"),
+        f.template().join(".gitconfig"),
         "[user]\n\tname = A\n\temail = a@example.invalid\n\tsigningkey = 0000\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgSign = true\n[gpg]\n\tformat = openpgp\n[url \"git@github-x:o/x\"]\n\tinsteadOf = git@github.com:o/x\n[init]\n\tdefaultBranch = main\n[pull]\n\tff = only\n\trebase = false\n[push]\n\tdefault = simple\n[fetch]\n\tprune = true\n[safe]\n\tdirectory = /srv/x\n",
     )
     .unwrap();
@@ -1448,7 +1576,7 @@ fn harmless_git_config_passes() {
     f.collect();
     // The parser's harder corners, with allowed keys only.
     fs::write(
-        f.home().join(".gitconfig"),
+        f.template().join(".gitconfig"),
         "\u{feff}# hooksPath = x, in a comment\n[user]\n\tname = \"A \\\"B\\\" ; not a comment\"\n\temail = a@example.invalid ; hooksPath\n\tsigningkey = a \\\n\t  b\n[User]\n\tName = C\n[url \"git@github-x:o/y\"]\n\tinsteadOf = git@github.com:o/y\n",
     )
     .unwrap();
@@ -1456,126 +1584,274 @@ fn harmless_git_config_passes() {
     // Blanks git drops (unquoted, before and after a value): allowed. A branch's remote
     // defined later in the same file: allowed.
     fs::write(
-        f.home().join(".gitconfig"),
+        f.template().join(".gitconfig"),
         "[branch \"main\"]\n\tremote = origin  \n[remote \"origin\"]\n\turl =   https://x   \n[url \"git@github-x:o/z\"]\n\tinsteadOf =  \tgit@github.com:o/z\t ; c\n",
     )
     .unwrap();
     f.collect();
 }
 
+/// The template's `.claude.json` is fingerprinted as it is: a session's changes to its copy
+/// vanish, so no key is left out, and its form counts too.
 #[test]
-fn claude_json_projected() {
+fn claude_json_fingerprinted_as_is() {
     let base = serde_json::json!({
         "numStartups": 1,
-        "promptQueueUseCount": 3,
         "cachedFeatureFlagsAt": 100,
-        "tipsHistory": { "a": 1 },
-        "toolUsage": { "Bash": { "usageCount": 1, "lastUsedAt": 1 } },
-        "pluginUsage": { "p@m": { "usageCount": 1, "lastUsedAt": 1 } },
-        "mcpServers": {},
         "theme": "dark",
-        "projects": { "/p": { "lastCost": 1.5, "lastSessionId": "s1", "allowedTools": [] } },
+        "projects": { "/p": { "lastCost": 1.5, "allowedTools": [] } },
     });
-    let write = |f: &Fixture, v: &serde_json::Value| {
-        fs::write(
-            f.home().join(".claude.json"),
-            serde_json::to_vec_pretty(v).unwrap(),
-        )
-        .unwrap()
-    };
+    let write = |f: &Fixture, v: &[u8]| fs::write(f.template().join(".claude.json"), v).unwrap();
     type Edit = fn(&mut serde_json::Value);
-    // (row, the edit, whether it is a change)
-    let rows: Vec<(&str, Edit, bool)> = vec![
-        ("a counter", |v| v["numStartups"] = 2.into(), false),
-        (
-            "a timestamp",
-            |v| v["cachedFeatureFlagsAt"] = 200.into(),
-            false,
-        ),
-        ("the tips", |v| v["tipsHistory"]["b"] = 2.into(), false),
-        (
-            "a new tool used",
-            |v| v["toolUsage"]["Edit"] = serde_json::json!({"usageCount": 1}),
-            false,
-        ),
-        (
-            "a plugin's use",
-            |v| v["pluginUsage"]["p@m"]["usageCount"] = 9.into(),
-            false,
-        ),
-        (
-            "a project's last cost",
-            |v| v["projects"]["/p"]["lastCost"] = 9.into(),
-            false,
-        ),
-        (
-            "a project's last session",
-            |v| v["projects"]["/p"]["lastSessionId"] = "s2".into(),
-            false,
-        ),
-        (
-            "mcpServers",
-            |v| v["mcpServers"]["x"] = serde_json::json!({"command": "x"}),
-            true,
-        ),
-        (
-            "a project's allowed tools",
-            |v| v["projects"]["/p"]["allowedTools"] = serde_json::json!(["Bash"]),
-            true,
-        ),
-        (
-            "a new project",
-            |v| v["projects"]["/q"] = serde_json::json!({}),
-            true,
-        ),
-        (
-            "a key never seen",
-            |v| v["somethingNew"] = true.into(),
-            true,
-        ),
-        ("an existing key", |v| v["theme"] = "light".into(), true),
+    let rows: Vec<(&str, Edit)> = vec![
+        ("a counter", |v| v["numStartups"] = 2.into()),
+        ("a timestamp", |v| v["cachedFeatureFlagsAt"] = 200.into()),
+        ("a project's last cost", |v| {
+            v["projects"]["/p"]["lastCost"] = 9.into()
+        }),
+        ("mcpServers", |v| {
+            v["mcpServers"] = serde_json::json!({"x": {"command": "x"}})
+        }),
+        ("an existing key", |v| v["theme"] = "light".into()),
     ];
     let mut failures = Vec::new();
-    for (name, edit, changes) in rows {
+    for (name, edit) in rows {
         let f = Fixture::new();
-        write(&f, &base);
+        write(&f, &serde_json::to_vec_pretty(&base).unwrap());
         let before = f.collect();
         let mut v = base.clone();
         edit(&mut v);
-        write(&f, &v);
+        write(&f, &serde_json::to_vec_pretty(&v).unwrap());
         let got = compare(&before, &f.collect());
-        let want: Vec<String> = if changes {
-            vec!["home/.claude.json (changed)".to_string()]
-        } else {
-            vec![]
-        };
-        if got != want {
-            failures.push(format!("{name}: got {got:?}, want {want:?}"));
+        if got != vec!["template/.claude.json (changed)"] {
+            failures.push(format!("{name}: got {got:?}"));
         }
     }
-    // Key order and spacing do not count.
+    // A new form of the same JSON is a change; text that is not JSON is fingerprinted too.
     let f = Fixture::new();
-    write(&f, &base);
+    write(&f, &serde_json::to_vec_pretty(&base).unwrap());
     let before = f.collect();
-    fs::write(
-        f.home().join(".claude.json"),
-        serde_json::to_vec(&base).unwrap(),
-    )
-    .unwrap();
-    if !compare(&before, &f.collect()).is_empty() {
-        failures.push("reformatted: a change".to_string());
+    write(&f, &serde_json::to_vec(&base).unwrap());
+    if compare(&before, &f.collect()).is_empty() {
+        failures.push("reformatted: not a change".to_string());
     }
-    // Not JSON: an error.
-    fs::write(f.home().join(".claude.json"), "{not json").unwrap();
-    match collect(&f.sources()) {
-        Ok(_) => failures.push("not JSON: accepted".to_string()),
-        Err(errors) => {
-            if !errors
-                .iter()
-                .any(|e| e.starts_with("~/.claude.json: ") && e.contains("JSON"))
-            {
-                failures.push(format!("not JSON: {}", joined(&errors)));
+    write(&f, b"{not json");
+    if let Err(errors) = collect(&f.sources()) {
+        failures.push(format!("not JSON: {}", joined(&errors)));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The git allow list applies to the template's `.gitconfig` and `.config/git/config`, the
+/// files git reads there, as it did to the build user's home in 3b.
+#[test]
+fn template_git_config_allow_list() {
+    let rows: Vec<(&str, &str)> = vec![
+        (".gitconfig", "template/.gitconfig"),
+        (".config/git/config", "template/.config/git/config"),
+    ];
+    let mut failures = Vec::new();
+    for (file, key) in rows {
+        let f = Fixture::new();
+        let p = f.template().join(file);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "[core]\n\tfsmonitor = /bin/x\n").unwrap();
+        let want = format!(
+            "{}: core.fsmonitor is not a git setting a factoryctl build may use",
+            shown(key)
+        );
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{file}: accepted")),
+            Err(errors) => {
+                if !errors.contains(&want) {
+                    failures.push(format!("{file}: {}", joined(&errors)));
+                }
             }
+        }
+        // An allowed key passes.
+        fs::write(&p, "[user]\n\tname = A\n").unwrap();
+        if let Err(errors) = collect(&f.sources()) {
+            failures.push(format!("{file}, allowed: {}", joined(&errors)));
+        }
+    }
+    // git's other files there are not configs: an ignore file is fingerprinted as it is.
+    let f = Fixture::new();
+    fs::create_dir_all(f.template().join(".config/git")).unwrap();
+    fs::write(f.template().join(".config/git/ignore"), "*.log\n").unwrap();
+    if let Err(errors) = collect(&f.sources()) {
+        failures.push(format!("ignore: {}", joined(&errors)));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A file that looks like a secret is refused, named and never shown.
+#[test]
+fn secret_looking_refused() {
+    const BODY: &str = "c2VjcmV0LWJ5dGVzLW5ldmVyLXNob3du";
+    let rows: Vec<(&str, String)> = vec![
+        (
+            ".ssh/id_ed25519",
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n{BODY}\n-----END OPENSSH PRIVATE KEY-----\n"
+            ),
+        ),
+        (
+            "keys/rsa.pem",
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{BODY}\n"),
+        ),
+        (
+            "keys/pkcs8.pem",
+            format!("-----BEGIN PRIVATE KEY-----\n{BODY}\n"),
+        ),
+        (
+            "keys/inside.txt",
+            format!("some notes\n  -----BEGIN ENCRYPTED PRIVATE KEY-----\n{BODY}\n"),
+        ),
+        (
+            ".gnupg/secret.asc",
+            format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{BODY}\n"),
+        ),
+        (
+            ".config/gh/hosts.yml",
+            format!("github.com:\n    user: x\n    oauth_token: {BODY}\n"),
+        ),
+        (
+            ".claude/.credentials.json",
+            format!("{{\"claudeAiOauth\":{{\"accessToken\":\"{BODY}\"}}}}"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (path, contents) in &rows {
+        let f = Fixture::new();
+        let p = f.template().join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, contents).unwrap();
+        let named = format!("~/{path}: ");
+        match collect(&f.sources()) {
+            Ok(_) => failures.push(format!("{path}: accepted")),
+            Err(errors) => {
+                if !errors
+                    .iter()
+                    .any(|e| e.starts_with(&named) && e.contains("looks like a secret"))
+                {
+                    failures.push(format!("{path}: {}", joined(&errors)));
+                }
+                if errors
+                    .iter()
+                    .any(|e| e.contains(BODY) || e.contains("-----"))
+                {
+                    failures.push(format!("{path}: shows the file's bytes"));
+                }
+            }
+        }
+        // collect_tree refuses it the same way.
+        if collect_tree(&f.template()).is_ok() {
+            failures.push(format!("{path}: accepted by collect_tree"));
+        }
+    }
+    // The patterns, one by one, and what they leave alone.
+    let pattern_rows: Vec<(&str, &[u8], bool)> = vec![
+        ("id", b"-----BEGIN OPENSSH PRIVATE KEY-----\n", true),
+        ("k", b"x -----BEGIN EC PRIVATE KEY----- y", true),
+        ("k", b"-----BEGIN PGP PRIVATE KEY BLOCK-----", true),
+        ("hosts.yml", b"github.com:\n  oauth_token: x\n", true),
+        (".credentials.json", b"{}", true),
+        ("k", b"-----BEGIN PUBLIC KEY-----\n", false),
+        (
+            "k",
+            b"-----BEGIN CERTIFICATE-----\nPRIVATE KEY-----\n",
+            false,
+        ),
+        ("k", b"PRIVATE KEY----- -----BEGIN\n", false),
+        ("k", b"-----BEGIN PGP PUBLIC KEY BLOCK-----", false),
+        ("hosts.yml", b"github.com:\n  user: x\n", false),
+        ("config.yml", b"oauth_token: x\n", false),
+        ("credentials.json", b"{}", false),
+        ("known_hosts", b"github.com ssh-ed25519 AAAA\n", false),
+    ];
+    for (name, bytes, want) in pattern_rows {
+        if secret_looking(name, bytes) != want {
+            failures.push(format!(
+                "secret_looking({name}, {:?}) is not {want}",
+                String::from_utf8_lossy(bytes)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn content_hash_ignores_owner() {
+    let f = Fixture::new();
+    let fp = f.collect();
+    let hash = content_hash(&fp);
+    assert_eq!(hash.len(), 64);
+    assert!(
+        hash.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    let mut other = fp.clone();
+    for entry in other.0.values_mut() {
+        match entry {
+            Entry::File { uid, gid, .. } | Entry::Dir { uid, gid, .. } => {
+                *uid += 1000;
+                *gid += 1000;
+            }
+            _ => {}
+        }
+    }
+    assert_ne!(other, fp);
+    assert_eq!(content_hash(&other), hash);
+}
+
+#[test]
+fn content_hash_sees_mode_and_content() {
+    let f = Fixture::new();
+    symlink("style.md", f.template().join(".claude/rules/link")).unwrap();
+    let fp = f.collect();
+    let hash = content_hash(&fp);
+    type Spoil = fn(&mut Fingerprint);
+    let rows: Vec<(&str, Spoil)> = vec![
+        ("a file's mode", |fp| {
+            if let Some(Entry::File { mode, .. }) = fp.0.get_mut("template/.claude.json") {
+                *mode = 0o755;
+            }
+        }),
+        ("a folder's mode", |fp| {
+            if let Some(Entry::Dir { mode, .. }) = fp.0.get_mut("template/.claude") {
+                *mode = 0o700;
+            }
+        }),
+        ("a file's content", |fp| {
+            if let Some(Entry::File { sha256, .. }) = fp.0.get_mut("template/.claude.json") {
+                *sha256 = "00".repeat(32);
+            }
+        }),
+        ("a link's target", |fp| {
+            if let Some(Entry::Link { target }) = fp.0.get_mut("template/.claude/rules/link") {
+                *target = "other.md".to_string();
+            }
+        }),
+        ("an entry added", |fp| {
+            fp.0.insert("template/new".to_string(), Entry::Absent);
+        }),
+        ("an entry removed", |fp| {
+            fp.0.remove("template/.gitconfig");
+        }),
+        ("a key renamed", |fp| {
+            if let Some(e) = fp.0.remove("template/.gitconfig") {
+                fp.0.insert("template/.gitconfig2".to_string(), e);
+            }
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil) in rows {
+        let mut other = fp.clone();
+        spoil(&mut other);
+        if other == fp {
+            failures.push(format!("{name}: the row changed nothing"));
+        } else if content_hash(&other) == hash {
+            failures.push(format!("{name}: same hash"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

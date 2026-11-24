@@ -1,6 +1,7 @@
-//! The fingerprint of the build user's configuration: the files through which Claude Code and git
-//! change what a session does, hashed so that the session service's root step can refuse a session
-//! whose configuration changed since the owner accepted it (docs/06-safety.md, layer 6).
+//! The fingerprint of a build's configuration: the whole template every session's home is filled
+//! from, and what git reads in the checkout and its worktrees, hashed so that the session
+//! service's root step can refuse a session whose configuration changed since the owner accepted
+//! it (docs/06-safety.md, layer 6). The build user's real home is never read.
 //!
 //! It runs as root on files the build user, and so any session, controls. So it never follows a
 //! link (a link must point, by its text alone, within its item, and is recorded by its target
@@ -31,36 +32,22 @@ pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The largest `.git` file (a worktree's `gitdir:` line) read.
 pub const MAX_GITDIR_FILE: u64 = 4096;
 
-/// The items of the build user's home fingerprinted, as path components below the home. A folder
-/// item records the folder and everything below it.
-const HOME_ITEMS: &[&[&str]] = &[
-    &[".claude.json"],
-    &[".claude", "CLAUDE.md"],
-    &[".claude", "settings.json"],
-    &[".claude", "settings.local.json"],
-    &[".claude", "rules"],
-    &[".claude", "agents"],
-    &[".claude", "commands"],
-    &[".claude", "skills"],
-    &[".claude", "output-styles"],
-    &[".claude", "workflows"],
-    &[".claude", "plugins"],
-    &[".gitconfig"],
-    &[".config", "git"],
-];
-
 /// Where the configuration is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sources {
-    /// The build user's home.
-    pub home: PathBuf,
+    /// The build's template (`/etc/factoryctl/templates/<build>`), walked whole: the session's
+    /// home is filled from it.
+    pub template: PathBuf,
     /// The checkout first, then every worktree folder found under the worktrees folder (each
     /// holding a `.git`).
     pub checkouts: Vec<PathBuf>,
+    /// The git repositories found in the persistent folders (`binds`). Not fingerprinted yet:
+    /// any is refused until they are (plan 3c, Task 4).
+    pub repositories: Vec<PathBuf>,
 }
 
 /// Every entry fingerprinted, by key: a path relative to its source, prefixed by where it came
-/// from (`home/`, `checkout/`, `worktree:<name>/`).
+/// from (`template` itself and `template/<path>`, `checkout/`, `worktree:<name>/`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint(pub BTreeMap<String, Entry>);
 
@@ -142,22 +129,111 @@ impl TryFrom<RawEntry> for Entry {
 /// The fingerprint of everything in `s`, or every problem met, each naming the key and why.
 pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
     let mut w = Walker::default();
-    w.home(&s.home);
+    w.tree(&s.template);
     w.checkouts(&s.checkouts);
-    if w.errors.is_empty() {
-        Ok(Fingerprint(w.entries))
-    } else {
-        Err(w.errors)
+    for repo in &s.repositories {
+        w.fail(format!(
+            "{}: a repository in a persistent folder, which this build cannot fingerprint yet",
+            repo.display()
+        ));
     }
+    w.finish()
 }
 
-/// A key as shown to people: `home/<path>` is `~/<path>`; any other key as it is. Every error
-/// that names a key names it this way, as the root step's change list does.
+/// The fingerprint of the folder `root` walked as the template is (same keys, `template/…`, and
+/// same checks): for a staged copy of the template.
+pub fn collect_tree(root: &Path) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    w.tree(root);
+    w.finish()
+}
+
+/// The key of the template's own folder; its entries are `template/<path>`.
+const TEMPLATE: &str = "template";
+
+/// A key as shown to people: the template is the session's home, so `template/<path>` is
+/// `~/<path>` and `template` is `~`; any other key as it is. Every error that names a key names
+/// it this way, as the root step's change list does.
 pub fn shown(key: &str) -> String {
-    match key.strip_prefix("home/") {
+    if key == TEMPLATE {
+        return "~".to_string();
+    }
+    match key.strip_prefix("template/") {
         Some(rest) => format!("~/{rest}"),
         None => key.to_string(),
     }
+}
+
+/// The hex SHA-256 of `fp`'s canonical form (keys sorted, no spacing) with every owner and group
+/// left out: what a staged copy holds, whoever owns it, so it can be compared with the template
+/// it is installed as. Modes, contents, link targets and the keys themselves all count.
+pub fn content_hash(fp: &Fingerprint) -> String {
+    use serde_json::{Map, Value, json};
+    let mut map = Map::new();
+    for (key, entry) in &fp.0 {
+        let value = match entry {
+            Entry::File { mode, sha256, .. } => {
+                json!({"kind": "file", "mode": mode, "sha256": sha256})
+            }
+            Entry::Link { target } => json!({"kind": "link", "target": target}),
+            Entry::Dir { mode, .. } => json!({"kind": "dir", "mode": mode}),
+            Entry::Absent => json!({"kind": "absent"}),
+        };
+        map.insert(key.clone(), value);
+    }
+    let mut out = Vec::new();
+    write_canonical(&Value::Object(map), &mut out);
+    sha256_hex(&out)
+}
+
+/// What makes a file look like a secret, so that the template, readable by all and copied into
+/// every session, is refused while it holds one. Kept narrow, and listed in the docs: a match
+/// is a refusal naming the file, never showing it.
+const SECRET_PATTERNS: &[SecretPattern] = &[
+    // A PEM private key of any kind: RSA, EC, OpenSSH, PKCS#8, encrypted.
+    SecretPattern::OnOneLine("-----BEGIN", "PRIVATE KEY-----"),
+    // An armoured gpg secret key.
+    SecretPattern::Contains("-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+    // gh's hosts file holding a token.
+    SecretPattern::NamedContaining("hosts.yml", "oauth_token:"),
+    // Claude Code's stored login.
+    SecretPattern::Named(".credentials.json"),
+];
+
+/// One of [`SECRET_PATTERNS`].
+enum SecretPattern {
+    /// A line holding the first text, then (later on the same line) the second.
+    OnOneLine(&'static str, &'static str),
+    /// The text anywhere in the file.
+    Contains(&'static str),
+    /// A file of this name holding the text.
+    NamedContaining(&'static str, &'static str),
+    /// A file of this name, whatever it holds.
+    Named(&'static str),
+}
+
+/// Whether the file named `name` (its last component) holding `bytes` looks like a secret, by
+/// [`SECRET_PATTERNS`].
+pub fn secret_looking(name: &str, bytes: &[u8]) -> bool {
+    SECRET_PATTERNS.iter().any(|p| match p {
+        SecretPattern::OnOneLine(first, then) => bytes.split(|b| *b == b'\n').any(|line| {
+            find(line, first.as_bytes())
+                .is_some_and(|at| find(&line[at + first.len()..], then.as_bytes()).is_some())
+        }),
+        SecretPattern::Contains(text) => find(bytes, text.as_bytes()).is_some(),
+        SecretPattern::NamedContaining(file, text) => {
+            name == *file && find(bytes, text.as_bytes()).is_some()
+        }
+        SecretPattern::Named(file) => name == *file,
+    })
+}
+
+/// Where `needle` first starts in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The keys that differ from `baseline` in `now`, sorted: `"<key> (added)"`, `"(removed)"` or
@@ -255,16 +331,53 @@ impl Walker {
         self.entries.insert(key, entry);
     }
 
-    fn home(&mut self, home: &Path) {
-        let root = match open_source(home) {
-            Ok(fd) => Folder {
-                fd,
-                path: home.to_path_buf(),
-            },
-            Err(e) => return self.fail(format!("home: cannot open {}: {e}", home.display())),
+    fn finish(self) -> Result<Fingerprint, Vec<String>> {
+        if self.errors.is_empty() {
+            Ok(Fingerprint(self.entries))
+        } else {
+            Err(self.errors)
+        }
+    }
+
+    /// The whole folder `path` as the template: the folder itself as `template`, everything in
+    /// it as `template/<path>`, one item for the link rule.
+    fn tree(&mut self, path: &Path) {
+        let (root, st) = match open_source(path).and_then(|fd| fstat(&fd).map(|st| (fd, st))) {
+            Ok((fd, st)) => (
+                Folder {
+                    fd,
+                    path: path.to_path_buf(),
+                },
+                st,
+            ),
+            Err(e) => {
+                return self.fail(format!("the template: cannot open {}: {e}", path.display()));
+            }
         };
-        for item in HOME_ITEMS {
-            self.item(&root, "home", item);
+        let meta = Meta::of(&st);
+        self.record(
+            TEMPLATE.to_string(),
+            Entry::Dir {
+                mode: meta.mode,
+                uid: meta.uid,
+                gid: meta.gid,
+            },
+        );
+        let names = match list(&root.fd) {
+            Ok(names) => names,
+            Err(e) => return self.fail(format!("{}: {e}", shown(TEMPLATE))),
+        };
+        for child in names {
+            let Some(text) = child.to_str() else {
+                self.fail(format!(
+                    "{}/{}: a name that is not UTF-8",
+                    shown(TEMPLATE),
+                    child.to_string_lossy()
+                ));
+                continue;
+            };
+            let key = format!("{TEMPLATE}/{text}");
+            self.node(&root, &child, key, TEMPLATE, 1);
         }
     }
 
@@ -560,7 +673,19 @@ impl Walker {
             Ok(Kind::Link) => self.link(dir, name, key, item),
             Ok(Kind::Other(what)) => self.fail(format!("{}: {what}, never read", shown(&key))),
             Ok(Kind::File) => match hash_regular(&dir.fd, name, Treat::of(&key)) {
-                Ok(entry) => self.record(key, entry),
+                Ok((entry, bytes)) => {
+                    let in_template = key.starts_with("template/");
+                    let name = key.rsplit('/').next().unwrap_or_default();
+                    if in_template && secret_looking(name, &bytes) {
+                        self.fail(format!(
+                            "{}: looks like a secret (a private key, gh's token or Claude Code's \
+                             login), which the template must never hold",
+                            shown(&key)
+                        ));
+                    } else {
+                        self.record(key, entry);
+                    }
+                }
                 Err(e) => self.fail(format!("{}: {e}", shown(&key))),
             },
             Ok(Kind::Dir(meta)) => {
@@ -792,35 +917,36 @@ fn open_regular<P: AsRef<OsStr> + ?Sized>(
     Ok((File::from(fd), st))
 }
 
-/// How a file's contents are taken.
+/// How a file's contents are taken. Every file is hashed as it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Treat {
-    /// Hashed as they are.
+    /// Hashed only.
     Plain,
-    /// A git config: hashed as it is, and refused if it sets a key a build may not use
-    /// ([`git_config_check`]).
+    /// In the template: also kept, to be checked for a secret ([`secret_looking`]).
+    Template,
+    /// A git config: also refused if it sets a key a build may not use ([`git_config_check`]),
+    /// and kept when in the template.
     GitConfig,
-    /// `~/.claude.json`: its projection is hashed ([`claude_json_projection`]).
-    ClaudeJson,
 }
 
 impl Treat {
     fn of(key: &str) -> Treat {
-        if key == "home/.claude.json" {
-            Treat::ClaudeJson
-        } else if is_git_config(key) {
+        if is_git_config(key) {
             Treat::GitConfig
+        } else if key.starts_with("template/") {
+            Treat::Template
         } else {
             Treat::Plain
         }
     }
 }
 
-/// Whether the file at `key` is a git config git reads: `~/.gitconfig`, `~/.config/git/config`,
-/// and a git dir's `config` and `config.worktree` (the main `.git`, a worktree's, and each of
-/// the main `.git/worktrees/<n>/`).
+/// Whether the file at `key` is a git config git reads: the template's `.gitconfig` and
+/// `.config/git/config` (the session's `~/.gitconfig` and `~/.config/git/config`), and a git
+/// dir's `config` and `config.worktree` (the main `.git`, a worktree's, and each of the main
+/// `.git/worktrees/<n>/`).
 fn is_git_config(key: &str) -> bool {
-    if key == "home/.gitconfig" || key == "home/.config/git/config" {
+    if key == "template/.gitconfig" || key == "template/.config/git/config" {
         return true;
     }
     if key.ends_with("/.git/config") || key.ends_with("/.git/config.worktree") {
@@ -835,9 +961,10 @@ fn is_git_config(key: &str) -> bool {
     }
 }
 
-/// The entry of the regular file `name` in `dir`, its contents hashed as they are read (or, for
-/// a file `treat` must look into, read whole within the same bound, checked, then hashed).
-fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<Entry, String> {
+/// The entry of the regular file `name` in `dir`, its contents hashed as they are read; and, for a
+/// file `treat` must look into, its contents (read whole within the same bound; a git config
+/// checked), otherwise nothing.
+fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<(Entry, Vec<u8>), String> {
     let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
     let too_large = || format!("too large to fingerprint (over {MAX_FILE} bytes)");
     if st.st_size as u64 > MAX_FILE {
@@ -864,104 +991,20 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<Entry, Stri
             kept.extend_from_slice(&buf[..n]);
         }
     }
-    let sha256 = match treat {
-        Treat::Plain => hex(&hasher.finalize()),
-        Treat::GitConfig => {
-            git_config_check(&kept)?;
-            hex(&hasher.finalize())
-        }
-        Treat::ClaudeJson => hex(&Sha256::digest(claude_json_projection(&kept)?)),
-    };
-    Ok(Entry::File {
+    if treat == Treat::GitConfig {
+        git_config_check(&kept)?;
+    }
+    let entry = Entry::File {
         mode: st.st_mode & 0o7777,
         uid: st.st_uid,
         gid: st.st_gid,
-        sha256,
-    })
-}
-
-/// Key paths of `~/.claude.json` that Claude Code rewrites on its own (counters, timestamps,
-/// usage, the last session's figures), left out of its fingerprint; `*` is any key. Every other
-/// key counts, a new one included.
-///
-/// Observed on Claude Code 2.1.330 on 2026-11-23, *to verify*: two snapshots of the owner's file
-/// (key paths and value hashes only) a few minutes apart, during one session, changed the first
-/// group. The second group did not change in that window; it is kept from the key names, as
-/// rewritten when a session starts or ends (to verify on the build server, across sessions).
-/// Remote caches (`cachedGrowthBookFeatures`, `cachedFeatureFlags`, …) are not left out.
-const CLAUDE_JSON_VOLATILE: &[&[&str]] = &[
-    // Seen to change within one session.
-    &["cachedFeatureFlagsAt"],
-    &["cachedGrowthBookFeaturesAt"],
-    &["promptQueueUseCount"],
-    &["pluginUsage"],
-    // Not seen to change, kept from their names (to verify).
-    &["numStartups"],
-    &["tipsHistory"],
-    &["tipsHistoryByCommand"],
-    &["tipLifetimeShownCounts"],
-    &["promoStartupSeenCount"],
-    &["changelogLastFetched"],
-    &["closedIssuesLastChecked"],
-    &["toolUsage"],
-    &["skillUsage"],
-    &["agentLastUsed"],
-    &["projects", "*", "lastAPIDuration"],
-    &["projects", "*", "lastAPIDurationWithoutRetries"],
-    &["projects", "*", "lastCost"],
-    &["projects", "*", "lastDuration"],
-    &["projects", "*", "lastFpsAverage"],
-    &["projects", "*", "lastFpsLow1Pct"],
-    &["projects", "*", "lastGracefulShutdown"],
-    &["projects", "*", "lastLinesAdded"],
-    &["projects", "*", "lastLinesRemoved"],
-    &["projects", "*", "lastModelUsage"],
-    &["projects", "*", "lastSessionId"],
-    &["projects", "*", "lastSessionMetrics"],
-    &["projects", "*", "lastStartTime"],
-    &["projects", "*", "lastToolDuration"],
-    &["projects", "*", "lastTotalCacheCreationInputTokens"],
-    &["projects", "*", "lastTotalCacheReadInputTokens"],
-    &["projects", "*", "lastTotalInputTokens"],
-    &["projects", "*", "lastTotalOutputTokens"],
-    &["projects", "*", "lastTotalWebSearchRequests"],
-];
-
-/// What of `~/.claude.json` is fingerprinted: the parsed JSON without the
-/// [`CLAUDE_JSON_VOLATILE`] key paths, written canonically (keys sorted, no spacing). A file that
-/// is not JSON is an error.
-fn claude_json_projection(content: &[u8]) -> Result<Vec<u8>, String> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(content).map_err(|e| format!("not valid JSON: {e}"))?;
-    for path in CLAUDE_JSON_VOLATILE {
-        remove_path(&mut value, path);
-    }
-    let mut out = Vec::new();
-    write_canonical(&value, &mut out)?;
-    Ok(out)
-}
-
-fn remove_path(value: &mut serde_json::Value, path: &[&str]) {
-    let (Some((first, rest)), serde_json::Value::Object(map)) = (path.split_first(), value) else {
-        return;
+        sha256: hex(&hasher.finalize()),
     };
-    if rest.is_empty() {
-        if *first == "*" {
-            map.clear();
-        } else {
-            map.remove(*first);
-        }
-    } else if *first == "*" {
-        for v in map.values_mut() {
-            remove_path(v, rest);
-        }
-    } else if let Some(v) = map.get_mut(*first) {
-        remove_path(v, rest);
-    }
+    Ok((entry, kept))
 }
 
 /// JSON with every object's keys sorted, whatever order the map keeps them in.
-fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), String> {
+fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) {
     use serde_json::Value;
     match value {
         Value::Object(map) => {
@@ -972,9 +1015,9 @@ fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), S
                 if i > 0 {
                     out.push(b',');
                 }
-                out.extend(serde_json::to_vec(k).map_err(|e| e.to_string())?);
+                out.extend(serde_json::Value::from(k.as_str()).to_string().as_bytes());
                 out.push(b':');
-                write_canonical(&map[k.as_str()], out)?;
+                write_canonical(&map[k.as_str()], out);
             }
             out.push(b'}');
         }
@@ -984,13 +1027,12 @@ fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), S
                 if i > 0 {
                     out.push(b',');
                 }
-                write_canonical(v, out)?;
+                write_canonical(v, out);
             }
             out.push(b']');
         }
-        leaf => out.extend(serde_json::to_vec(leaf).map_err(|e| e.to_string())?),
+        leaf => out.extend(leaf.to_string().as_bytes()),
     }
-    Ok(())
 }
 
 /// Whether an allowed key has a subsection: `[user] name`, or `[remote "origin"] url`.
