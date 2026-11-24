@@ -10,9 +10,10 @@ Plan 3 is split (decided 2026-11-23): **3a** the driver and the commands, tested
 against a fake session service; **3b** the session service and its root step, tested in a container.
 Each item names the one that takes it.
 
-- [ ] (3b) **The root step refuses instruction files above the checkout:** a `CLAUDE.md`,
+- [x] (3b) **The root step refuses instruction files above the checkout:** a `CLAUDE.md`,
       `CLAUDE.local.md` or `.claude/` in any folder above the checkout and the worktrees folder, up
-      to `/` ([06, layer 6](../docs/06-safety.md#6-the-tamper-check-before-every-session)).
+      to `/` ([06, layer 6](../docs/06-safety.md#6-the-tamper-check-before-every-session)). Done in
+      3b (the build user's own `~/.claude` is skipped at the home folder).
 - [x] (3a) **A merge that may have happened:** when the merge call fails without an answer (the PUT
       timed out), the gate reports `NotYet`, though GitHub may have merged. Before starting another
       session after a `NotYet` that followed a PUT, check `merged_area_pr`, or give the gate a
@@ -32,8 +33,9 @@ Each item names the one that takes it.
       `TODO/2026-11-23-check-github-proposal.md`, item 3).
 - [x] (3a) **`format = 1` in each build's config**, refused if missing or another number, so a v2
       config is never misread ([v2](v2/2026-11-23-v2-plan.md), seam 1).
-- [ ] (3b) **The session service's user stays a setting of the service**, not baked into the request or
+- [x] (3b) **The session service's user stays a setting of the service**, not baked into the request or
       the code, so a later role user is one more service ([v2](v2/2026-11-23-v2-plan.md), seam 3).
+      Done in 3b: the rendered unit's `User=` is the config's `build_user`; the request names none.
 - [x] (3a) **`events` and `status --json`** (decided 2026-11-23): the driver's log as a versioned JSON event
       stream for integration adapters ([04](../docs/04-commands.md#factoryctl-events-build)).
       No integration in the core; `doctor` (plan 4) checks that no multiplexer runs as the build user
