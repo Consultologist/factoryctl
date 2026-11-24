@@ -3,6 +3,7 @@
 
 pub mod above;
 pub mod exit_line;
+pub mod home;
 pub mod repos;
 pub mod root_step;
 pub mod wrapper;
