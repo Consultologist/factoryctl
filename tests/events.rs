@@ -1,0 +1,243 @@
+use factoryctl::events::*;
+use factoryctl::state::StatePaths;
+use std::os::unix::fs::PermissionsExt;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+fn t(s: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(s, &Rfc3339).unwrap()
+}
+
+fn env(event: Event) -> Envelope {
+    Envelope {
+        format: 1,
+        time: "2026-11-23T10:15:00Z".into(),
+        build: "m39".into(),
+        run: "2026-11-23T10:00:00Z".into(),
+        event,
+    }
+}
+
+fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
+    // name, event, JSON literal, text
+    vec![
+        (
+            "run_started",
+            Event::RunStarted {
+                version: "0.1.0".into(),
+                from_area: "07".into(),
+                areas: vec!["07".into(), "08".into()],
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_started","version":"0.1.0","from_area":"07","areas":["07","08"]}"#,
+            "2026-11-23 10:15:00Z  run started (factoryctl 0.1.0), from area 07, areas: 07, 08",
+        ),
+        (
+            "session_started",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl"}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl)",
+        ),
+        (
+            "session_ended",
+            Event::SessionEnded {
+                area: "07".into(),
+                session: 3,
+                exit_code: 0,
+                reason: SessionEndReason::UsageLimit,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_ended","area":"07","session":3,"exit_code":0,"reason":"usage_limit"}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 ended, exit 0, usage_limit",
+        ),
+        (
+            "gate_waiting_pr",
+            Event::GateWaiting {
+                area: "07".into(),
+                pr: Some(12),
+                reason: WaitReason::ChecksFailed,
+                detail: "lint".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"gate_waiting","area":"07","pr":12,"reason":"checks_failed","detail":"lint"}"#,
+            "2026-11-23 10:15:00Z  area 07: gate waiting (PR #12), checks_failed: lint",
+        ),
+        (
+            "gate_waiting_no_pr",
+            Event::GateWaiting {
+                area: "07".into(),
+                pr: None,
+                reason: WaitReason::NoPr,
+                detail: String::new(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"gate_waiting","area":"07","pr":null,"reason":"no_pr","detail":""}"#,
+            "2026-11-23 10:15:00Z  area 07: gate waiting, no_pr",
+        ),
+        (
+            "area_built",
+            Event::AreaBuilt {
+                area: "07".into(),
+                pr: 12,
+                merge_sha: "abc123".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"area_built","area":"07","pr":12,"merge_sha":"abc123"}"#,
+            "2026-11-23 10:15:00Z  area 07: built, PR #12 merged as abc123",
+        ),
+        (
+            "stopped_for_owner",
+            Event::StoppedForOwner {
+                area: "07".into(),
+                pr: None,
+                reason: OwnerReason::StrayProcess,
+                detail: "pid 9".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":null,"reason":"stray_process","detail":"pid 9"}"#,
+            "2026-11-23 10:15:00Z  area 07: stopped for the owner, stray_process: pid 9",
+        ),
+        (
+            "run_ended",
+            Event::RunEnded {
+                exit_code: 3,
+                reason: RunEndReason::SessionsUsedUp,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":3,"reason":"sessions_used_up"}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 3, sessions_used_up",
+        ),
+    ]
+}
+
+#[test]
+fn event_json_shape() {
+    for (name, ev, json, _) in all() {
+        let got = serde_json::to_string(&env(ev.clone())).unwrap();
+        assert_eq!(got, json, "row {name}");
+        let back: Envelope = serde_json::from_str(json).unwrap();
+        assert_eq!(back.event, ev, "round trip {name}");
+    }
+}
+
+#[test]
+fn reason_words() {
+    let owner = [
+        (OwnerReason::NeedsDecision, "needs_decision"),
+        (OwnerReason::WrongBranches, "wrong_branches"),
+        (OwnerReason::ShortFileList, "short_file_list"),
+        (OwnerReason::ProtectedPath, "protected_path"),
+        (OwnerReason::LabelWithoutMerge, "label_without_merge"),
+        (OwnerReason::ConfigChanged, "config_changed"),
+        (OwnerReason::Tamper, "tamper"),
+        (OwnerReason::StrayProcess, "stray_process"),
+    ];
+    for (r, w) in owner {
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            format!("\"{w}\""),
+            "{w}"
+        );
+    }
+    let wait = [
+        (WaitReason::NoPr, "no_pr"),
+        (WaitReason::Draft, "draft"),
+        (WaitReason::Checks, "checks"),
+        (WaitReason::RulingUnread, "ruling_unread"),
+        (WaitReason::Changed, "changed"),
+        (WaitReason::ChecksFailed, "checks_failed"),
+        (WaitReason::MergeFailed, "merge_failed"),
+    ];
+    for (r, w) in wait {
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            format!("\"{w}\""),
+            "{w}"
+        );
+    }
+    let end = [
+        (RunEndReason::Built, "built"),
+        (RunEndReason::StopSession, "stop_session"),
+        (RunEndReason::StopArea, "stop_area"),
+        (RunEndReason::Owner, "owner"),
+        (RunEndReason::SessionsUsedUp, "sessions_used_up"),
+        (RunEndReason::Setup, "setup"),
+    ];
+    for (r, w) in end {
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            format!("\"{w}\""),
+            "{w}"
+        );
+    }
+    let s = [
+        (SessionEndReason::Finished, "finished"),
+        (SessionEndReason::UsageLimit, "usage_limit"),
+        (SessionEndReason::Failed, "failed"),
+    ];
+    for (r, w) in s {
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            format!("\"{w}\""),
+            "{w}"
+        );
+    }
+}
+
+#[test]
+fn render_each_event() {
+    for (name, ev, _, text) in all() {
+        assert_eq!(render_text(&env(ev)), text, "row {name}");
+    }
+}
+
+fn paths(dir: &std::path::Path) -> StatePaths {
+    StatePaths {
+        dir: dir.join("m39"),
+    }
+}
+
+#[test]
+fn log_appends_lines_mode_0600_and_tracks_last_time() {
+    let d = tempfile::tempdir().unwrap();
+    let p = paths(d.path());
+    let log = EventLog::open(&p, "m39", t("2026-11-23T10:00:00Z")).unwrap();
+    assert_eq!(log.last_time(), None);
+    let run_end = Event::RunEnded {
+        exit_code: 0,
+        reason: RunEndReason::Built,
+    };
+    log.write_at(t("2026-11-23T10:15:00Z"), run_end.clone())
+        .unwrap();
+    log.write_at(t("2026-11-23T10:16:00Z"), run_end).unwrap();
+    assert_eq!(log.last_time(), Some(t("2026-11-23T10:16:00Z")));
+    let mode = std::fs::metadata(p.driver_log())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let text = std::fs::read_to_string(p.driver_log()).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.ends_with('\n'));
+    // A second open appends.
+    let log2 = EventLog::open(&p, "m39", t("2026-11-23T11:00:00Z")).unwrap();
+    log2.write(Event::RunEnded {
+        exit_code: 0,
+        reason: RunEndReason::Built,
+    })
+    .unwrap();
+    let (events, skipped) = read_events(&p.driver_log()).unwrap();
+    assert_eq!((events.len(), skipped), (3, 0));
+    assert_eq!(events[2].run, "2026-11-23T11:00:00Z");
+}
+
+#[test]
+fn unknown_lines_skipped() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("driver.log");
+    let good = all()[0].2;
+    std::fs::write(
+        &f,
+        format!("{good}\nnot json\n\n{{\"format\":1,\"event\":\"mystery\"}}\n{good}\n"),
+    )
+    .unwrap();
+    let (events, skipped) = read_events(&f).unwrap();
+    assert_eq!((events.len(), skipped), (2, 2));
+}
