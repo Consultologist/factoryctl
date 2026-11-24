@@ -141,6 +141,26 @@ fn invalid_configs() {
             edit("ids = [\"00\", \"01\"", "ids = [\"00\", \"00\""),
             "unique",
         ),
+        (
+            edit("ids = [\"00\", \"01\"", "ids = [\"00\", \"a/b\""),
+            "areas.ids",
+        ),
+        (
+            edit("ids = [\"00\", \"01\"", "ids = [\"00\", \"..\""),
+            "areas.ids",
+        ),
+        (
+            edit("ids = [\"00\", \"01\"", "ids = [\"00\", \"\""),
+            "areas.ids",
+        ),
+        (
+            edit("ids = [\"00\", \"01\"", "ids = [\"00\", \"a b\""),
+            "areas.ids",
+        ),
+        (
+            edit("ids = [\"00\", \"01\"", "ids = [\"00\", \".hidden\""),
+            "areas.ids",
+        ),
         (edit("[areas]\n", "[areas]\nbranch = \"x\"\n"), "{area}"),
         (
             edit(

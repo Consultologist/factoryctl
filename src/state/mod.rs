@@ -8,7 +8,7 @@ pub mod stop;
 
 pub use counts::Counts;
 pub use lock::RunLock;
-pub use status::DriverStatus;
+pub use status::{DriverStatus, Mode};
 pub use stop::{StopMode, clear_stop, read_stop, write_stop};
 
 use crate::config::BuildConfig;

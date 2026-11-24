@@ -27,6 +27,7 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     format_is_one(raw)?;
     repository_form(raw)?;
     area_ids_not_empty(raw)?;
+    area_ids_safe(raw)?;
     area_ids_unique(raw)?;
     area_placeholders(raw, area_branch)?;
     integration_differs(raw, integration_branch)?;
@@ -72,6 +73,21 @@ fn repository_form(raw: &Raw) -> Result<(), String> {
             "build.repository must be owner/name, not \"{repo}\""
         )),
     }
+}
+
+/// Area ids go into file names: `[A-Za-z0-9][A-Za-z0-9._-]*`.
+fn area_ids_safe(raw: &Raw) -> Result<(), String> {
+    for id in &raw.areas.ids {
+        let mut chars = id.chars();
+        let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !ok {
+            return Err(format!(
+                "areas.ids: \"{id}\" is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn area_ids_unique(raw: &Raw) -> Result<(), String> {

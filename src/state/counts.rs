@@ -31,6 +31,9 @@ impl Counts {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Counts::default()),
             Err(e) => return Err(StateError::io(&file, e)),
         };
+        if text.trim().is_empty() {
+            return Err(StateError::corrupt(&file, "the file is empty"));
+        }
         toml::from_str(&text).map_err(|e| StateError::corrupt(&file, e.to_string()))
     }
 

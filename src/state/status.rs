@@ -3,13 +3,19 @@
 use super::{StateError, StatePaths, write_atomic};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Foreground,
+    Background,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriverStatus {
     /// The run's start time.
     pub run: String,
-    /// `"foreground"` or `"background"`.
-    pub mode: String,
+    pub mode: Mode,
     pub area: Option<String>,
     pub session: Option<u32>,
     pub session_started: Option<String>,

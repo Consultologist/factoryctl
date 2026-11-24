@@ -39,7 +39,10 @@ fn stop_garbage_is_error() {
     ] {
         fs::write(p.stop(), content).unwrap();
         let e = read_stop(&p).expect_err(row);
-        assert!(e.to_string().contains("stop"), "{row}: {e}");
+        assert!(
+            e.to_string().contains("not `session` or `area`"),
+            "{row}: {e}"
+        );
     }
 }
 
@@ -86,6 +89,8 @@ fn corrupt_counts_refused() {
         ("unknown key", "[areas.\"07\"]\nusd = 1\n"),
         ("unknown top key", "extra = 1\n"),
         ("negative", "[areas.\"07\"]\nused = -1\n"),
+        ("empty", ""),
+        ("blank", " \n\n"),
     ] {
         fs::write(p.counts(), content).unwrap();
         let e = Counts::load(&p).expect_err(row);
@@ -147,13 +152,25 @@ fn last_session_start_from_logs() {
         "area-07-garbage.jsonl",
         "area-07-20261123T130000Z.txt",
         "area-1-20261123T150000Z.jsonl",
-        "area-17-20261123T150000Z.jsonl",
+        "area-17-20261123T160000Z.jsonl",
+        "area-07-b-20261123T170000Z.jsonl",
     ] {
         fs::write(p.logs().join(n), "").unwrap();
     }
     let want = ymdhms(2026, 11, 23, 12, 0, 0);
     assert_eq!(p.last_session_start("07"), Some(want));
-    assert_eq!(p.last_session_start("1").unwrap().hour(), 15);
+    assert_eq!(
+        p.last_session_start("1"),
+        Some(ymdhms(2026, 11, 23, 15, 0, 0))
+    );
+    assert_eq!(
+        p.last_session_start("17"),
+        Some(ymdhms(2026, 11, 23, 16, 0, 0))
+    );
+    assert_eq!(
+        p.last_session_start("07-b"),
+        Some(ymdhms(2026, 11, 23, 17, 0, 0))
+    );
     assert_eq!(p.last_session_start("0"), None);
     fs::remove_dir_all(p.logs()).unwrap();
     assert_eq!(p.last_session_start("07"), None);
@@ -174,7 +191,7 @@ fn status_round_trip() {
     assert_eq!(DriverStatus::read(&p).unwrap(), None);
     let s = DriverStatus {
         run: "2026-11-23T10:00:00Z".into(),
-        mode: "background".into(),
+        mode: Mode::Background,
         area: Some("07".into()),
         session: Some(2),
         session_started: Some("2026-11-23T10:15:00Z".into()),
@@ -184,6 +201,10 @@ fn status_round_trip() {
     assert_eq!(DriverStatus::read(&p).unwrap(), Some(s));
     fs::write(p.status(), "{").unwrap();
     assert!(DriverStatus::read(&p).is_err());
+    let unknown = r#"{"run":"r","mode":"sideways","area":null,"session":null,"session_started":null,"last_exit":null}"#;
+    fs::write(p.status(), unknown).unwrap();
+    assert!(DriverStatus::read(&p).is_err());
+    assert!(serde_json::to_string(&Mode::Foreground).unwrap() == "\"foreground\"");
 }
 
 #[test]
