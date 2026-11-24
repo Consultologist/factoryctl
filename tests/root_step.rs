@@ -691,6 +691,30 @@ fn changed_settings_refused() {
     assert_refused(&w.run(), "~/.claude/settings.json (changed)");
 }
 
+/// Every git repository in a persistent folder (`~/Projects` in the fixture) is fingerprinted:
+/// a hook left in one is refused, and a `.git` file outside the worktrees folder too.
+#[test]
+fn repository_in_binds_refused() {
+    let w = World::new();
+    let agents = w.home().join("Projects/consultologist-agents/.git");
+    fs::create_dir_all(agents.join("hooks")).unwrap();
+    let w = w.accepted();
+    assert_eq!(
+        w.run(),
+        ("factoryctl: ready\n".to_string(), ExitCode::SUCCESS)
+    );
+    fs::write(agents.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+    assert_refused(
+        &w.run(),
+        "repo:Projects/consultologist-agents/.git/hooks/post-checkout (added)",
+    );
+    fs::remove_file(agents.join("hooks/post-checkout")).unwrap();
+    let other = w.home().join("Projects/other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join(".git"), "gitdir: /x\n").unwrap();
+    assert_refused(&w.run(), "Projects/other/.git: a file");
+}
+
 #[test]
 fn changed_with_request_accepted() {
     let w = World::new().accepted();

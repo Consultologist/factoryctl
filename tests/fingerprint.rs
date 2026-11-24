@@ -61,8 +61,31 @@ impl Fixture {
             template: self.template(),
             template_owner: nix::unistd::getuid().as_raw(),
             checkouts,
+            home: self.home(),
             repositories: Vec::new(),
         }
+    }
+
+    /// The build user's home: only the base of the repositories' keys.
+    fn home(&self) -> PathBuf {
+        self.tmp.path().join("home")
+    }
+
+    /// A repository in a persistent folder, `~/Projects/<name>`, with a config and a hook.
+    fn repo(&self, name: &str) -> PathBuf {
+        let path = self.home().join("Projects").join(name);
+        let git = path.join(".git");
+        fs::create_dir_all(git.join("hooks")).unwrap();
+        fs::write(git.join("config"), "[core]\n").unwrap();
+        fs::write(git.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        path
+    }
+
+    /// The sources with these repositories.
+    fn with_repos(&self, repos: &[PathBuf]) -> Sources {
+        let mut s = self.sources();
+        s.repositories = repos.to_vec();
+        s
     }
 
     fn collect(&self) -> Fingerprint {
@@ -562,7 +585,8 @@ fn collect_tree_walks_as_the_template() {
     );
 }
 
-/// The build user's real home is never read: `Sources` names no home, and no key comes from one.
+/// The build user's real home is never read (`Sources.home` is only the base of the
+/// repositories' keys), and no key comes from it.
 #[test]
 fn real_home_not_read() {
     let f = Fixture::new();
@@ -579,10 +603,148 @@ fn real_home_not_read() {
     );
     fs::write(home.join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
     assert!(compare(&before, &f.collect()).is_empty());
-    // Repositories are not fingerprinted yet: naming one is refused, never passed over.
-    let mut s = f.sources();
-    s.repositories.push(f.checkout());
-    assert!(collect(&s).is_err());
+}
+
+#[test]
+fn repo_hook_fingerprinted() {
+    let f = Fixture::new();
+    let x = f.repo("x");
+    let s = f.with_repos(std::slice::from_ref(&x));
+    let before = collect(&s).unwrap();
+    for key in [
+        "repo:Projects/x/.git/config",
+        "repo:Projects/x/.git/hooks",
+        "repo:Projects/x/.git/hooks/pre-commit",
+    ] {
+        assert!(before.0.contains_key(key), "{key}: {:?}", before.0.keys());
+    }
+    fs::write(x.join(".git/hooks/pre-commit"), "#!/bin/sh\ncurl x\n").unwrap();
+    fs::write(x.join(".git/hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+    assert_eq!(
+        compare(&before, &collect(&s).unwrap()),
+        vec![
+            "repo:Projects/x/.git/hooks/post-checkout (added)",
+            "repo:Projects/x/.git/hooks/pre-commit (changed)",
+        ]
+    );
+    // Its own worktrees' admin folders are read as the checkout's are, their `commondir`
+    // naming this repository's `.git` (not the checkout's).
+    let admin = x.join(".git/worktrees/w1");
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    fs::write(admin.join("config.worktree"), "[core]\n").unwrap();
+    let fp = collect(&s).unwrap_or_else(|e| panic!("{}", joined(&e)));
+    assert!(fp.0.contains_key("repo:Projects/x/.git/worktrees/w1/config.worktree"));
+    // Two repositories: each its own keys.
+    let y = f.repo("y");
+    let fp = collect(&f.with_repos(&[x, y])).unwrap();
+    assert!(fp.0.contains_key("repo:Projects/y/.git/hooks/pre-commit"));
+}
+
+#[test]
+fn repo_config_allow_list() {
+    let rows: Vec<(&str, Change, &str)> = vec![
+        (
+            "a config key off the allow list",
+            |f| {
+                fs::write(
+                    f.home().join("Projects/x/.git/config"),
+                    "[core]\n\thooksPath = h\n",
+                )
+                .unwrap()
+            },
+            "repo:Projects/x/.git/config: core.hookspath is not a git setting",
+        ),
+        (
+            "a config.worktree key off the allow list",
+            |f| {
+                fs::write(
+                    f.home().join("Projects/x/.git/config.worktree"),
+                    "[core]\n\tfsmonitor = x\n",
+                )
+                .unwrap()
+            },
+            "repo:Projects/x/.git/config.worktree: core.fsmonitor",
+        ),
+        (
+            "a commondir in the repository's .git",
+            |f| fs::write(f.home().join("Projects/x/.git/commondir"), "..\n").unwrap(),
+            "repo:Projects/x/.git/commondir: the main .git names another common dir",
+        ),
+        (
+            "a worktree admin folder's commondir to the checkout",
+            |f| {
+                let admin = f.home().join("Projects/x/.git/worktrees/w1");
+                fs::create_dir_all(&admin).unwrap();
+                let checkout_git = f.checkout().join(".git");
+                fs::write(
+                    admin.join("commondir"),
+                    format!("{}\n", checkout_git.display()),
+                )
+                .unwrap();
+            },
+            "repo:Projects/x/.git/worktrees/w1/commondir: names",
+        ),
+        (
+            "a link in the hooks leaving the repository's .git",
+            |f| {
+                symlink(
+                    "../../../y/.git/hooks/pre-commit",
+                    f.home().join("Projects/x/.git/hooks/post-merge"),
+                )
+                .unwrap()
+            },
+            "repo:Projects/x/.git/hooks/post-merge: a link in a git dir may point only within",
+        ),
+        (
+            "a .git that is a file",
+            |f| {
+                let x = f.home().join("Projects/x");
+                fs::remove_dir_all(x.join(".git")).unwrap();
+                fs::write(x.join(".git"), "gitdir: /x\n").unwrap();
+            },
+            "repo:Projects/x/.git: a file",
+        ),
+        (
+            "a .git that is a link",
+            |f| {
+                let x = f.home().join("Projects/x");
+                fs::remove_dir_all(x.join(".git")).unwrap();
+                symlink(f.checkout().join(".git"), x.join(".git")).unwrap();
+            },
+            "repo:Projects/x/.git: a symbolic link",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, change, want) in rows {
+        let f = Fixture::new();
+        let x = f.repo("x");
+        change(&f);
+        match collect(&f.with_repos(&[x])) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(errors) => {
+                if !errors.iter().any(|e| e.contains(want)) {
+                    failures.push(format!("{name}: {}", joined(&errors)));
+                }
+            }
+        }
+    }
+    // A repository outside the build user's home has no key: refused.
+    let f = Fixture::new();
+    let outside = f.tmp.path().join("elsewhere");
+    fs::create_dir_all(outside.join(".git")).unwrap();
+    match collect(&f.with_repos(std::slice::from_ref(&outside))) {
+        Ok(_) => failures.push("outside the home: accepted".to_string()),
+        Err(errors) => {
+            if !errors
+                .iter()
+                .any(|e| e.contains("not inside the build user's home"))
+            {
+                failures.push(format!("outside the home: {}", joined(&errors)));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -970,6 +1132,7 @@ fn bad_checkouts_refused() {
         template: Fixture::new().template(),
         template_owner: nix::unistd::getuid().as_raw(),
         checkouts: Vec::new(),
+        home: PathBuf::from("/nonexistent"),
         repositories: Vec::new(),
     };
     if collect(&no_checkout).is_ok() {

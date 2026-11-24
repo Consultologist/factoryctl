@@ -1,6 +1,7 @@
 //! `factoryctl session --fingerprint`: the session service's root step (docs/06-safety.md,
 //! layer 6). systemd runs it as root (`ExecStartPre=+`) before every session. It fingerprints the
-//! build's template (the session's home) and what git reads in the checkout, compares it with
+//! build's template (the session's home) and what git reads in the checkout and in every git
+//! repository of the persistent folders ([`find_repositories`]), compares it with
 //! the baseline the owner accepted, and prints the reply's mandatory first line: `factoryctl:
 //! ready`, `factoryctl: accepted <nonce> <paths>` (after `factoryctl accept config`, the new
 //! baseline recorded first) or `factoryctl: refused <reason>` (exit 3, so the session does not
@@ -14,6 +15,7 @@ use crate::fingerprint::{
     self, Entry, Fingerprint, MAX_ENTRIES, Sources, sha256_hex, shown, worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
+use crate::service::repos::find_repositories;
 use crate::service::{build_from_env, control_line};
 use crate::state::{StatePaths, is_nonce, random_hex, read_accept_nonce};
 use serde::{Deserialize, Serialize};
@@ -379,16 +381,24 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         env.above_stop,
         &home,
     );
-    let now = worktrees.and_then(|w| {
-        let mut checkouts = vec![cfg.checkout.clone()];
-        checkouts.extend(w);
-        fingerprint::collect(&Sources {
-            template: template_dir_in(env.templates_root, &cfg.name),
-            template_owner: env.baseline_owner,
-            checkouts,
-            repositories: Vec::new(),
-        })
-    });
+    let repositories = find_repositories(
+        &cfg.home.binds,
+        &[cfg.checkout.clone(), cfg.worktrees.clone()],
+    );
+    let now = match (worktrees, repositories) {
+        (Ok(w), Ok(repositories)) => {
+            let mut checkouts = vec![cfg.checkout.clone()];
+            checkouts.extend(w);
+            fingerprint::collect(&Sources {
+                template: template_dir_in(env.templates_root, &cfg.name),
+                template_owner: env.baseline_owner,
+                checkouts,
+                home: home.clone(),
+                repositories,
+            })
+        }
+        (w, r) => Err(w.err().into_iter().chain(r.err()).flatten().collect()),
+    };
     let request_path = StatePaths::for_build(&cfg).accept_config();
     let request = read_accept_nonce(&request_path).and_then(|nonce| match nonce {
         None => Ok(None),

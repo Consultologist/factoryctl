@@ -1,5 +1,6 @@
 //! The fingerprint of a build's configuration: the whole template every session's home is filled
-//! from, and what git reads in the checkout and its worktrees, hashed so that the session
+//! from, and what git reads in the checkout, its worktrees and every git repository of the
+//! persistent folders, hashed so that the session
 //! service's root step can refuse a session whose configuration changed since the owner accepted
 //! it (docs/06-safety.md, layer 6). The build user's real home is never read.
 //!
@@ -44,13 +45,18 @@ pub struct Sources {
     /// The checkout first, then every worktree folder found under the worktrees folder (each
     /// holding a `.git`).
     pub checkouts: Vec<PathBuf>,
-    /// The git repositories found in the persistent folders (`binds`). Not fingerprinted yet:
-    /// any is refused until they are (plan 3c, Task 4).
+    /// The build user's home. Never read: a repository's key is its path below it
+    /// (`repo:Projects/x/.git/…`).
+    pub home: PathBuf,
+    /// The git repositories found in the persistent folders (`binds`,
+    /// [`crate::service::repos::find_repositories`]): each repository's `.git` is read as the
+    /// main checkout's is, as its own item.
     pub repositories: Vec<PathBuf>,
 }
 
 /// Every entry fingerprinted, by key: a path relative to its source, prefixed by where it came
-/// from (`template` itself and `template/<path>`, `checkout/`, `worktree:<name>/`).
+/// from (`template` itself and `template/<path>`, `checkout/`, `worktree:<name>/`,
+/// `repo:<path below the home>/`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint(pub BTreeMap<String, Entry>);
 
@@ -137,12 +143,7 @@ pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
     };
     w.tree(&s.template);
     w.checkouts(&s.checkouts);
-    for repo in &s.repositories {
-        w.fail(format!(
-            "{}: a repository in a persistent folder, which this build cannot fingerprint yet",
-            repo.display()
-        ));
-    }
+    w.repositories(&s.home, &s.repositories);
     w.finish()
 }
 
@@ -288,7 +289,7 @@ pub fn compare(baseline: &Fingerprint, now: &Fingerprint) -> Vec<String> {
 
 /// An entry's permission bits, owner and group.
 #[derive(Clone, Copy)]
-struct Meta {
+pub(crate) struct Meta {
     mode: u32,
     uid: u32,
     gid: u32,
@@ -305,7 +306,7 @@ impl Meta {
 }
 
 /// What a file system entry is, read with `lstat`.
-enum Kind {
+pub(crate) enum Kind {
     Missing,
     Link,
     File,
@@ -460,6 +461,41 @@ impl Walker {
                 continue;
             }
             self.checkout(folder, &prefix, Some(name));
+        }
+    }
+
+    /// Each repository's `.git`, as the main checkout's is (config, hooks, `config.worktree`, no
+    /// `commondir`, its own `.git/worktrees/<n>/` naming it as their common dir), keyed
+    /// `repo:<path below home>`.
+    fn repositories(&mut self, home: &Path, repos: &[PathBuf]) {
+        let mut seen = BTreeSet::new();
+        for repo in repos {
+            let below = match repo.strip_prefix(home) {
+                Ok(below) if is_clean_absolute(repo) && below.as_os_str() != "" => below,
+                _ => {
+                    self.fail(format!(
+                        "repository {}: not inside the build user's home {} as a clean absolute \
+                         path",
+                        repo.display(),
+                        home.display()
+                    ));
+                    continue;
+                }
+            };
+            let Some(below) = below.to_str() else {
+                self.fail(format!("repository {}: not UTF-8", repo.display()));
+                continue;
+            };
+            let prefix = format!("repo:{below}");
+            if !seen.insert(prefix.clone()) {
+                self.fail(format!("{prefix}: named twice"));
+                continue;
+            }
+            // Its own worktrees' `commondir` must name this repository's `.git`: the main
+            // `.git` for the time of this repository, then the checkout's again.
+            let checkout_git = self.main_git.replace(repo.join(".git"));
+            self.checkout(repo, &prefix, None);
+            self.main_git = checkout_git;
         }
     }
 
@@ -914,7 +950,7 @@ fn read_small_stat(dir: &OwnedFd, name: &str) -> Result<(Vec<u8>, FileStat), Str
 }
 
 /// What `name` in `dir` is, without following it.
-fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
+pub(crate) fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
     let st = match fstatat(
         dir.as_fd(),
         Path::new(name.as_ref()),
@@ -940,7 +976,7 @@ fn kind_of(st: &FileStat) -> Kind {
 }
 
 /// Opens a source folder (the template, a checkout or a worktree folder), refusing a link.
-fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
     let fd = open(
         path,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
@@ -967,7 +1003,10 @@ fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
 }
 
 /// Opens the folder `name` in `dir` without following a link.
-fn open_dir<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_dir<P: AsRef<OsStr> + ?Sized>(
+    dir: &OwnedFd,
+    name: &P,
+) -> Result<OwnedFd, Errno> {
     let fd = openat(
         dir.as_fd(),
         Path::new(name.as_ref()),
@@ -1496,7 +1535,7 @@ fn key_name(line: &[u8]) -> Option<(String, &[u8])> {
 /// names, so a huge folder is never held in memory. The folder is opened anew (`.`), not
 /// duplicated: a duplicate would share the caller's file offset, so a second listing would
 /// depend on the first having rewound it.
-fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
+pub(crate) fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
     let own = open_dir(dir, ".").map_err(|e| format!("cannot list: {e}"))?;
     let mut d = nix::dir::Dir::from_fd(own).map_err(|e| format!("cannot list: {e}"))?;
     let mut names = Vec::new();
