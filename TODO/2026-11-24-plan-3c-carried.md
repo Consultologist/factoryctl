@@ -84,3 +84,10 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
         wrapper later refuses: one rule, the known kinds only;
       - (ruling after Task 8) a tool must be an executable binary, not a script: the tool check is
         to refuse a file starting `#!` (its interpreter is not checked): built.
+
+## From the final fix wave's re-review (2026-11-24), parked for plan 4
+
+- [ ] **A bind that does not strip against the home is dropped silently** from the root step's mount points (`src/service/root_step.rs`, `mount_points`, `filter_map`), which turns the link rule off for it. It cannot happen today (the config resolves binds against the same home), but it should fail closed as `fill_home` does.
+- [ ] **The refusal "accept them first with `factoryctl accept config <build>` (no staged copy)"** does not say how to set the staged copy aside: `accept config` reviews `home-next` whenever it exists. The same holds after the rare "installed, baseline not recorded" refusal. Both fail closed; the owner needs a documented way (or a `stage config` mode) to set `home-next` aside.
+- [ ] **ssh's default identity names as aliases** (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`) are accepted as `ssh-<alias>`. A key placed there is offered to every host, not only its alias's. Refuse them with the other reserved names.
+- [ ] Two comment lines over 100 columns (`src/commands/accept.rs` ~148, `src/service/above.rs` ~37).
