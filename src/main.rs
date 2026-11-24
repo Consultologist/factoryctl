@@ -1,7 +1,8 @@
 mod cli;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
+use factoryctl::commands::{self, Style};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -14,12 +15,31 @@ fn main() -> ExitCode {
             Some(_) => factoryctl::guard::refuse_arguments(),
         };
     }
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let choice = cli.color.into();
+    let stdout = Style::for_stdout(choice);
+    let stderr = Style::for_stderr(choice);
+    let _ = stdout;
+    if cli.version {
+        println!("{}", commands::version::line());
+        return ExitCode::SUCCESS;
+    }
+    let result: Result<(), String> = match cli.command {
         // Unreachable in practice: a guard command line is handled above, before clap.
-        Command::Guard => factoryctl::guard::guard_main(),
-        Command::Version => {
-            println!("factoryctl {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+        Some(Command::Guard) => return factoryctl::guard::guard_main(),
+        Some(Command::Version { json }) => {
+            commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
+        }
+        None => {
+            let _ = Cli::command().print_help();
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {e}", stderr.red("factoryctl: error:"));
+            ExitCode::from(1)
         }
     }
 }

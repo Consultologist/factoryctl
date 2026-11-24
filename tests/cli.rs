@@ -72,3 +72,61 @@ fn guard_help_refuses() {
         );
     }
 }
+
+#[test]
+fn version_line_shape() {
+    let out = bin().arg("version").output().unwrap();
+    assert!(out.status.success());
+    let line = String::from_utf8(out.stdout).unwrap();
+    let re = regex::Regex::new(
+        r"^factoryctl 0\.1\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+\)\n$",
+    )
+    .unwrap();
+    assert!(re.is_match(&line), "got {line:?}");
+}
+
+#[test]
+fn version_json_has_formats() {
+    let out = bin().args(["version", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["version"], "0.1.0");
+    assert!(v["commit"].is_string() && v["date"].is_string());
+    assert!(v["tested_claude_code"].is_string());
+    assert_eq!(v["config_format"], 1);
+    assert_eq!(v["event_format"], 1);
+}
+
+#[test]
+fn dash_v_equals_version() {
+    let want = bin().arg("version").output().unwrap().stdout;
+    for flag in ["-V", "--version"] {
+        let out = bin().arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}");
+        assert_eq!(out.stdout, want, "{flag}");
+    }
+}
+
+#[test]
+fn unknown_command_exits_2() {
+    for args in [
+        &["frobnicate"][..],
+        &["stop", "frobnicate", "m39"],
+        &["--bogus"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn no_arguments_prints_help_and_exits_2() {
+    let out = bin().output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn help_exits_0() {
+    let out = bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+}

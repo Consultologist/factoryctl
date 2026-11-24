@@ -1,5 +1,6 @@
 //! factoryctl as a library: the binary, the tests and later plans use it.
 
+pub mod commands;
 pub mod config;
 pub mod driver;
 pub mod events;
