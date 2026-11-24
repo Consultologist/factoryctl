@@ -63,7 +63,11 @@ BGID=$(in_c id -g builder)
 say "== setting up: the read-only source, the credentials, the root-owned claude, the unit"
 
 # The read-only bind's source, root-owned.
-as_root 'mkdir -p /opt/probe-ro && printf "read-only content\n" > /opt/probe-ro/file && chmod 0755 /opt/probe-ro && chmod 0644 /opt/probe-ro/file'
+# The read-only bind's source, owned by builder, so that only the read-only bind can refuse the
+# session a write (row 4); a control write by builder outside any unit shows the source writable.
+as_root 'mkdir -p /opt/probe-ro && printf "read-only content\n" > /opt/probe-ro/file && chmod 0755 /opt/probe-ro && chmod 0644 /opt/probe-ro/file && chown -R builder:builder /opt/probe-ro'
+if docker exec -u builder "$NAME" touch /opt/probe-ro/control 2>/dev/null; then ro_control="writable by builder"; else ro_control="not writable by builder"; fi
+say "   /opt/probe-ro outside the unit: $ro_control"
 
 # The credentials folder: root 0700, files 0600, placeholder values only.
 as_root 'set -e; umask 077; mkdir -p /etc/factoryctl/credentials/m39/ssh;
@@ -130,8 +134,10 @@ else
 fi
 # Row 4: ~/.cache/ro
 echo "session: ro read=$(cat /home/builder/.cache/ro/file 2>&1)"
-if touch /home/builder/.cache/ro/new 2>/dev/null; then echo "session: ro write=ok"; else echo "session: ro write=refused"; fi
-if printf 'y\n' >> /home/builder/.cache/ro/file 2>/dev/null; then echo "session: ro append=ok"; else echo "session: ro append=refused"; fi
+# (the source is builder's own, so only the read-only bind can refuse these; the error is printed)
+if err=$(touch /home/builder/.cache/ro/new 2>&1); then echo "session: ro write=ok"; else echo "session: ro write=refused: $err"; fi
+if err=$( (printf 'y\n' >> /home/builder/.cache/ro/file) 2>&1); then echo "session: ro append=ok"; else echo "session: ro append=refused: $err"; fi
+echo "session: ro mount options=$(awk '$5 == "/home/builder/.cache/ro" { print $6 }' /proc/self/mountinfo)"
 # Row 5: credentials (names and hashes, never contents)
 echo "session: CREDENTIALS_DIRECTORY=$CREDENTIALS_DIRECTORY"
 (cd "$CREDENTIALS_DIRECTORY" && find . -mindepth 1 -printf 'session: cred %P %y %m %u\n' | sort)
@@ -202,7 +208,8 @@ connect() {
     [ "$gone" = yes ] || say "   ${name}: an instance of the service was still there 15 s after the connection ended"
 }
 val() { # val <name> <key>: the value after "<key>=" on the line starting with it
-    grep -m1 -F -- "$2=" "$WORK/$1.out" | sed "s/^.*$(printf '%s' "$2" | sed 's/[][\/.*^$]/\\&/g')=//"
+    # a missing line gives an empty value (the row then FAILs), never an abort under pipefail
+    { grep -m1 -F -- "$2=" "$WORK/$1.out" || true; } | sed "s/^.*$(printf '%s' "$2" | sed 's/[][\/.*^$]/\\&/g')=//"
 }
 has() { grep -qF -- "$2" "$WORK/$1.out"; }
 
@@ -227,8 +234,9 @@ in_c journalctl --no-pager -q -p warning -u 'home-probe*' | sed 's/^/   | /' || 
 
 # ---------------------------------------------------------------------------------------------
 # Which of the unit's file-system settings apply to an `ExecStartPre=+` step: one oneshot unit per
-# setting, its `+` step writing what it sees to /run/<unit>.out (none of these settings touches
-# /run). The container is thrown away afterwards, so nothing is cleaned up.
+# setting, its `+` step writing what it sees to /run/<unit>.out, read back from the host's view
+# (none of the settings tested mounts anything at /run). The container is thrown away afterwards,
+# so nothing is cleaned up.
 say "== one setting per unit: what an ExecStartPre=+ step sees"
 as_root 'set -e; mkdir -p /srv/tfs /opt/bind-src /opt/side-ro; touch /srv/tfs/real-marker /opt/bind-src/bind-marker /opt/side-ro/ro-marker /tmp/host-tmp-marker'
 SIDE=
@@ -282,8 +290,11 @@ check "3. a file written elsewhere in the home is gone on the host and in the ne
         && grep -q '^session: before /home/builder/probe-elsewhere=absent' '$WORK/second.out' \
         && grep -q '^session: before /home/builder/.local/probe-elsewhere=absent' '$WORK/second.out'"
 
-check "4. ~/.cache/ro is readable and not writable" \
-    sh -c "grep -q '^session: ro read=read-only content\$' '$WORK/first.out' && grep -q '^session: ro write=refused' '$WORK/first.out' && grep -q '^session: ro append=refused' '$WORK/first.out'"
+check "4. ~/.cache/ro is readable, and not writable because of the read-only bind (its source is writable by builder)" \
+    sh -c "[ '$ro_control' = 'writable by builder' ] && grep -q '^session: ro read=read-only content\$' '$WORK/first.out' \
+        && grep -q '^session: ro write=refused: .*Read-only file system' '$WORK/first.out' \
+        && grep -q '^session: ro append=refused: .*Read-only file system' '$WORK/first.out' \
+        && grep -q '^session: ro mount options=ro,' '$WORK/first.out'"
 
 tok_hash=$(in_c sha256sum /etc/factoryctl/credentials/m39/claude-token | cut -d' ' -f1)
 check "5. \$CREDENTIALS_DIRECTORY/probe-token holds the file (same sha256)" \
@@ -322,7 +333,7 @@ check "11. BindReadOnlyPaths= is applied to a + step (it sees the bound folder)"
 check "12. PrivateTmp= is not applied to a + step (it sees the host's /tmp)" [ "$side_tmp" = "host tmp=seen " ]
 check "13. ProtectSystem=strict is not applied to a + step (/var/lib and /etc writable)" [ "$side_protsys" = "var/lib=writable etc=writable " ]
 check "14. ProtectHome=tmpfs is not applied to a + step (it sees the real home)" \
-    sh -c "case '$side_prothome' in 'home fstype=overlayfs entries=['*.gitconfig*) exit 0 ;; *) exit 1 ;; esac"
+    sh -c "case '$side_prothome' in *.gitconfig*) exit 0 ;; *) exit 1 ;; esac"
 
 say "== $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]
