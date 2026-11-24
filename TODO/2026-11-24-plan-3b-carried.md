@@ -39,26 +39,39 @@ and this file is deleted. Plan 3a's note
 
 ## Later
 
-- [ ] **`docs/09-m39-handover.md` still says housekeeping fast-forwards `main`:** the wrapper
-      fast-forwards `origin/<base_branch>` on a clean base branch
-      ([04](../docs/04-commands.md#factoryctl-session)). The handover list is ticked when a build
-      moves over; update its wording then.
-- [ ] **Notifications and the control line:** U+2028, U+2029 and the bidi marks U+200E, U+200F and
-      U+061C are not escaped in a control line (the C1 controls and the bidi overrides and isolates
-      are). Decide when notifications carry the root step's reasons.
-- [ ] **The deferred minors of the plan 3b ledger**, open until the final review
+- [ ] **The deferred minors of the plan 3b ledger** still open after the final review's fix wave
       (`.superpowers/sdd/2026-11-23-3b-session-service/progress.md`):
-      - fingerprint: no test row pins a remote-name spelling mismatch (`branch.main.remote = Origin`
-        against `[remote "origin"]`; a dotted `[remote.Origin]`); `key ;comment` or `key #comment`
-        with no `=` is read as a boolean, where git refuses the line (it fails closed through git;
-        parity only);
-      - root step: a comment in `src/service/root_step.rs` says `collect` checks a worktree's admin
-        `gitdir` contents, which it only hashes; a worktree's `.git` may name a git dir at any
-        depth under `.git/worktrees/` or inside the worktree itself (nothing is hidden; the rule is
-        loose);
-      - wrapper: the drain grace in `real_capture_drain_grace` leaves about 0.2 s of margin (a
-        flake risk under load); no row drip-feeds the request to test its deadline (it holds by
-        construction);
-      - units and `main.rs`: `exit_line`'s unused `_service_result` parameter; a comment on the
-        refusal rows' socket condition; `session_main`'s refusal text omits `--report-exit`; a doc
-        line in `main.rs` over 100 characters.
+      - fingerprint (Task 2): no test row pins a remote-name spelling mismatch
+        (`branch.main.remote = Origin` against `[remote "origin"]`; a dotted `[remote.Origin]`);
+        `key ;comment` or `key #comment` with no `=` is read as a boolean, where git refuses the
+        line (it fails closed through git; parity only);
+      - wrapper (Task 5): the drain grace in `real_capture_drain_grace` leaves about 0.2 s of
+        margin (a flake risk under load); no row drip-feeds the request to test its deadline (it
+        holds by construction);
+      - units (Task 6): `exit_line`'s unused `_service_result` parameter; a comment on the refusal
+        rows' socket condition.
+- [ ] **A worktree whose folder name is not its admin dir's** (git names the admin dir `area-011`
+      when `area-01` is taken, for example after a worktree folder was deleted without `git
+      worktree prune`) is refused: its `.git` line must name `.git/worktrees/<its folder name>`.
+      Housekeeping that prunes before `git worktree add` would avoid it; fails closed meanwhile.
+
+## Fixed in the final review's fix wave (2026-11-24)
+
+- **A worktree's `.git` through `/proc/self/cwd`** (C1, reproduced): the line is now compared as
+  text with `gitdir: <checkout>/.git/worktrees/<n>`, never resolved; the admin dir opened without
+  following a link; a git dir inside the worktree no longer accepted; a new worktree's `.git`,
+  admin `gitdir` (pointing back) and `commondir` compared by content. Rows in the unit tests and
+  the container test.
+- **The worktrees folder itself** is checked for instruction files (I1); **`AGENTS.md`** counts (I2).
+- **A nonce mismatch** says the baseline was recorded and names the paths, for the owner (I5).
+- `/var/lib/factoryctl` created and required `0700` (M1); one `MAX_CONTROL_LINE` (M2); the accept
+  request trusted only as the driver user's (M3); the "already used" refusal no longer asks the
+  owner to remove the request (M4); the baseline's temporary file named at random (M5); docs/06
+  names `~/.claude/agent-memory/` (M6).
+- Every Unicode Cc, Cf, Zl and Zp character escaped in a control line (U+2028, U+2029 and the bidi
+  marks included: the former item on notifications is closed).
+- `session_main`'s refusal names `--report-exit`; the long doc line in `main.rs` wrapped; the stale
+  comment on admin `gitdir` contents; docs/04 says a first `accept config` is needed; docs/09 says
+  `base_branch`.
+- docs/10 gains two rows to verify: (I3) `@path` imports and local plugin sources outside the
+  fingerprinted items, (I4) a build-user-written `remote-settings.json` or `policy-limits.json`.
