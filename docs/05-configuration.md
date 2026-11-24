@@ -22,7 +22,8 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | `<state>/<build>/from` | driver user | `run background --from`'s area, read and removed by the service |
 | `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init` from the templates in `/usr/share/factoryctl/` ([07](07-build-server.md#the-session-service)) |
-| `/var/lib/factoryctl/<build>/` | root, `0700` | the baseline fingerprint of the build user's configuration, kept by the session service's root step ([06](06-safety.md#6-the-tamper-check-before-every-session)) |
+| `/var/lib/factoryctl/<build>/` | root, `0700` | the folder of the build's baseline, made by the root step if missing |
+| `/var/lib/factoryctl/<build>/baseline.json` | root, `0600` | the baseline fingerprint of the build user's configuration and the nonce of the accept request it was accepted with, written atomically by the session service's root step ([06](06-safety.md#the-root-steps-decision)) |
 
 `<state>` is `[paths] state`, in the driver user's home. State folders are `0700`, files `0600`,
 every write atomic (a temporary file in the same folder, then a rename), except the appends to
@@ -205,7 +206,7 @@ by the build user, which is acceptable; notifications carry no secrets.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `checks` | extra checks for this build: each a `name`, a `command` run as the build user (exit 0 passes) and a `fix` to print when it fails | required (may be empty) |
+| `checks` | extra checks for this build: each a `name`, a `command` run as the build user through `/bin/sh -c`, within 15 seconds (exit 0 passes), and a `fix` to print when it fails ([04](04-commands.md#factoryctl-session)) | required (may be empty) |
 
 M39 would list the Playwright browser here: the server cannot download it, so a missing browser
 blocks step 6 of the runbook ([m39-run-lessons](../reference/m39-run-lessons.md#verification-on-the-server)).

@@ -1,0 +1,14 @@
+[Unit]
+Description=factoryctl: start sessions of build @BUILD@ as @BUILD_USER@
+
+[Socket]
+ListenStream=/run/factoryctl/session-@BUILD@.sock
+SocketUser=root
+SocketGroup=factoryctl-drivers
+# the default is 0666: set it
+SocketMode=0660
+# one service instance per connection
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

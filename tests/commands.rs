@@ -354,6 +354,35 @@ fn accept_writes_request() {
     assert!(out.contains("at the next session"), "{out}");
 }
 
+/// The request holds one line `nonce <32 lowercase hex>`, fresh at every call, so a leftover
+/// request can never pass for a later one.
+#[test]
+fn accept_writes_a_nonce() {
+    let fx = Fx::new();
+    let mut nonces = Vec::new();
+    for _ in 0..2 {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        accept::config(&fx.env(), &mut out, &mut err).unwrap();
+        let text = std::fs::read_to_string(fx.paths.accept_config()).unwrap();
+        let hex = text
+            .strip_prefix("nonce ")
+            .and_then(|t| t.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("not `nonce <hex>`: {text:?}"));
+        assert_eq!(hex.len(), 32, "{text:?}");
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{text:?}"
+        );
+        assert_eq!(
+            factoryctl::state::read_accept_nonce(&fx.paths.accept_config()).unwrap(),
+            Some(hex.to_string())
+        );
+        nonces.push(hex.to_string());
+    }
+    assert_ne!(nonces[0], nonces[1]);
+}
+
 #[test]
 fn accept_logs_event() {
     let fx = Fx::new();

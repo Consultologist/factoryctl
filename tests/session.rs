@@ -130,6 +130,30 @@ fn first_line_is_mandatory() {
             "accepted without paths",
             b"factoryctl: accepted\nfactoryctl: exit 0\n",
         ),
+        (
+            "accepted with a nonce, no paths",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcdef\nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted with a nonce, empty paths",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcdef \nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted with a nonce, blank paths",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcdef   \nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted without a nonce",
+            b"factoryctl: accepted ~/.claude/settings.json\nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted, nonce in upper case",
+            b"factoryctl: accepted 0123456789ABCDEF0123456789ABCDEF x\nfactoryctl: exit 0\n",
+        ),
+        (
+            "accepted, nonce too short",
+            b"factoryctl: accepted 0123456789abcdef0123456789abcde x\nfactoryctl: exit 0\n",
+        ),
         ("partial ready", b"factoryctl: ready"),
         ("empty line first", b"\nfactoryctl: exit 0\n"),
     ];
@@ -234,25 +258,51 @@ fn refused_reply() {
     assert_eq!(logged, ready(b"out\nfactoryctl: refused x\n"));
 }
 
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
 #[test]
 fn accepted_noted() {
-    let (run, logged) = session_with(
-        b"factoryctl: accepted ~/.claude/settings.json ~/.gitconfig\nout\nfactoryctl: exit 0\n",
+    let line = format!("factoryctl: accepted {NONCE} ~/.claude/settings.json ~/.gitconfig\n");
+    let (run, logged) = session_with(format!("{line}out\nfactoryctl: exit 0\n").as_bytes());
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    assert_eq!(
+        run.accepted,
+        Some(Accepted {
+            nonce: NONCE.into(),
+            paths: "~/.claude/settings.json ~/.gitconfig".into()
+        })
+    );
+    assert_eq!(logged, format!("{line}out\n").into_bytes());
+
+    // Anywhere but the first line it is session output.
+    let late = format!("out\nfactoryctl: accepted {NONCE} x\nfactoryctl: exit 0\n");
+    let (run, logged) = session_with(&ready(late.as_bytes()));
+    assert_eq!(run.accepted, None);
+    assert_eq!(
+        logged,
+        ready(format!("out\nfactoryctl: accepted {NONCE} x\n").as_bytes())
+    );
+}
+
+/// `accepted <nonce> <paths>`: the nonce is the first word, the paths the rest (which may be
+/// the text `no change`). With no paths it is not the root step's line: `Closed`.
+#[test]
+fn accepted_line_parses_nonce() {
+    let (run, _) = session_with(
+        format!("factoryctl: accepted {NONCE} no change\nfactoryctl: exit 0\n").as_bytes(),
     );
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(
-        run.accepted.as_deref(),
-        Some("~/.claude/settings.json ~/.gitconfig")
+        run.accepted,
+        Some(Accepted {
+            nonce: NONCE.into(),
+            paths: "no change".into()
+        })
     );
-    assert_eq!(
-        logged,
-        b"factoryctl: accepted ~/.claude/settings.json ~/.gitconfig\nout\n"
-    );
-
-    // Anywhere but the first line it is session output.
-    let (run, logged) = session_with(&ready(b"out\nfactoryctl: accepted x\nfactoryctl: exit 0\n"));
+    let (run, _) =
+        session_with(format!("factoryctl: accepted {NONCE}\nfactoryctl: exit 0\n").as_bytes());
+    assert_eq!(run.reply, SessionReply::Closed);
     assert_eq!(run.accepted, None);
-    assert_eq!(logged, ready(b"out\nfactoryctl: accepted x\n"));
 }
 
 #[test]
@@ -306,10 +356,10 @@ fn long_lines_streamed() {
     assert_eq!(logged, reply);
 }
 
-#[test]
-fn read_error_is_closed_and_noted() {
-    // The server closes without reading the request: on Linux the client's next read gets
-    // ECONNRESET.
+/// One session against a server that writes `reply` and closes without reading the request:
+/// on Linux the client's read after the reply gets ECONNRESET (as the real service does after
+/// a refusal by its root step). The run and the log.
+fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("session-m39.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -317,19 +367,40 @@ fn read_error_is_closed_and_noted() {
         let (mut stream, _) = listener.accept().unwrap();
         // Wait until the request is in this socket's queue, unread, then close.
         thread::sleep(std::time::Duration::from_millis(200));
-        stream.write_all(b"factoryctl: ready\nout\n").unwrap();
+        stream.write_all(reply).unwrap();
         drop(stream);
     });
     let log = t.path().join("log.jsonl");
     let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
     handle.join().unwrap();
+    (run, fs::read_to_string(&log).unwrap_or_default())
+}
+
+#[test]
+fn read_error_is_closed_and_noted() {
+    let (run, logged) = session_reset_after(b"factoryctl: ready\nout\n");
     assert_eq!(run.reply, SessionReply::Closed);
-    let logged = fs::read_to_string(&log).unwrap();
     assert!(logged.starts_with("factoryctl: ready\n"), "{logged:?}");
     assert!(
         logged.contains("factoryctl-driver: reading the session socket failed"),
         "{logged:?}"
     );
+}
+
+#[test]
+fn reset_after_refusal_not_noted() {
+    // The real service after its root step refuses: the refusal, the advisory exit line, then
+    // a reset (the request was never read). The expected end of a refused session: no note.
+    let (run, logged) =
+        session_reset_after(b"factoryctl: refused no baseline\nfactoryctl: exit -1\n");
+    assert_eq!(run.reply, SessionReply::Refused("no baseline".into()));
+    assert!(!logged.contains("factoryctl-driver:"), "{logged:?}");
+    assert_eq!(logged, "factoryctl: refused no baseline\n");
+
+    // The refusal alone, then a reset: as a refusal that closed cleanly.
+    let (run, logged) = session_reset_after(b"factoryctl: refused changed\n");
+    assert_eq!(run.reply, SessionReply::Refused("changed".into()));
+    assert_eq!(logged, "");
 }
 
 #[test]
@@ -671,4 +742,14 @@ fn session_log_created_0600() {
         fs::metadata(&log).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+#[test]
+fn exit_three_is_not_a_refusal() {
+    // claude may exit 3, as the root step does when it refuses: only the first line tells them apart.
+    let (run, _) = session_with(&ready(b"out\nfactoryctl: exit 3\n"));
+    assert_eq!(run.reply, SessionReply::Exited(3));
+    // ExecStopPost runs after a refused ExecStartPre as well: the refusal wins.
+    let (run, _) = session_with(b"factoryctl: refused x\nfactoryctl: exit 3\n");
+    assert_eq!(run.reply, SessionReply::Refused("x".into()));
 }

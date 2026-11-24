@@ -21,6 +21,14 @@ fn main() -> ExitCode {
             Some(_) => factoryctl::guard::refuse_arguments(),
         };
     }
+    // Nor does the session service's: its root step's exit 0 lets the session start, and its
+    // first line must be a control line, so `--help` or a parse error must never answer it. This
+    // is the only way in: clap has no `session`, so a command line that reaches clap with it
+    // (`factoryctl --color never session …`) is a usage error, exit 2.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "session") {
+        return session_main(args.collect());
+    }
     let cli = Cli::parse();
     let choice = cli.color.into();
     let stdout = Style::for_stdout(choice);
@@ -192,4 +200,26 @@ fn with_env(build: &str, f: impl FnOnce(&Env) -> Result<(), String>) -> Result<(
         notifier: notifier.as_ref(),
         now: time::OffsetDateTime::now_utc(),
     })
+}
+
+/// `factoryctl session …`, run by systemd, never parsed by clap: with no argument it is the
+/// session wrapper; `--fingerprint` alone is the root step; `--report-exit` alone is the final
+/// exit line; anything else is refused with a control line and exit 3, so no session starts.
+fn session_main(args: Vec<std::ffi::OsString>) -> ExitCode {
+    use std::io::Write;
+    if args.is_empty() {
+        return factoryctl::service::wrapper::wrapper_main();
+    }
+    if args.len() == 1 && args[0] == "--fingerprint" {
+        return factoryctl::service::root_step::root_main();
+    }
+    if args.len() == 1 && args[0] == "--report-exit" {
+        return factoryctl::service::exit_line::report_exit_main();
+    }
+    let line = factoryctl::service::control_line(
+        "refused ",
+        b"factoryctl session takes no argument, --fingerprint alone or --report-exit alone",
+    );
+    let _ = std::io::stdout().write_all(line.as_bytes());
+    ExitCode::from(3)
 }

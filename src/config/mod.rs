@@ -152,7 +152,7 @@ pub struct DoctorCheck {
 }
 
 /// A build name is a file stem and a path part: `[A-Za-z0-9][A-Za-z0-9._-]*`.
-fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))

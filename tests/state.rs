@@ -320,3 +320,76 @@ fn ensure_creates_private_folders() {
         assert_eq!(fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
     }
 }
+
+/// The accept request is one line `nonce <32 lowercase hex>`; no file is no request; anything
+/// else is an error naming the file. A link is not followed, a FIFO is not read.
+#[test]
+fn read_accept_nonce_rows() {
+    let hex = "0123456789abcdef0123456789abcdef";
+    // (name, the file's bytes, the nonce read; None for an error)
+    let rows: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
+        (
+            "the request",
+            format!("nonce {hex}\n").into_bytes(),
+            Some(hex),
+        ),
+        ("3a's request", b"accept\n".to_vec(), None),
+        ("empty", Vec::new(), None),
+        ("no newline", format!("nonce {hex}").into_bytes(), None),
+        (
+            "two lines",
+            format!("nonce {hex}\nnonce {hex}\n").into_bytes(),
+            None,
+        ),
+        (
+            "upper case",
+            format!("nonce {}\n", hex.to_uppercase()).into_bytes(),
+            None,
+        ),
+        (
+            "short",
+            format!("nonce {}\n", &hex[..31]).into_bytes(),
+            None,
+        ),
+        ("long", format!("nonce {hex}0\n").into_bytes(), None),
+        (
+            "not hex",
+            format!("nonce {}g\n", &hex[..31]).into_bytes(),
+            None,
+        ),
+        ("cr", format!("nonce {hex}\r\n").into_bytes(), None),
+        ("big", vec![b'a'; 10_000], None),
+    ];
+    let mut failures = Vec::new();
+    for (name, bytes, want) in rows {
+        let t = tempfile::tempdir().unwrap();
+        let p = paths(t.path());
+        fs::write(p.accept_config(), &bytes).unwrap();
+        match (read_accept_nonce(&p.accept_config()), want) {
+            (Ok(Some(got)), Some(w)) if got == w => {}
+            (Err(e), None) if e.contains("accept-config") => {}
+            (got, _) => failures.push(format!("{name}: got {got:?}")),
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    if read_accept_nonce(&p.accept_config()) != Ok(None) {
+        failures.push("missing: not None".into());
+    }
+    let target = t.path().join("target");
+    fs::write(&target, format!("nonce {hex}\n")).unwrap();
+    std::os::unix::fs::symlink(&target, p.accept_config()).unwrap();
+    if read_accept_nonce(&p.accept_config()).is_ok() {
+        failures.push("a link: followed".into());
+    }
+    fs::remove_file(p.accept_config()).unwrap();
+    nix::unistd::mkfifo(
+        &p.accept_config(),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
+    if read_accept_nonce(&p.accept_config()).is_ok() {
+        failures.push("a FIFO: read".into());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

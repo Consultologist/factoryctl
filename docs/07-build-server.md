@@ -84,14 +84,20 @@ processes, and a check that cannot tell stops the build (`stray_process`).
 which runs `factoryctl session` as `<builder>`. The systemd 257 docs confirm the mechanisms
 (`reference/systemd-notes.md`), and the units below were **tested** on 2026-11-21 in an Ubuntu 26.04
 container running systemd 259 (the version Ubuntu 26.04 ships), with a stand-in for `factoryctl
-session` (results in the table below). Each behaviour also has a test in factoryctl's own suite
+session` (results in the table below), and again on 2026-11-24 with the real `factoryctl session`
+under the units it renders (Ubuntu 26.04.1, systemd 259.9, `tests/container/run.sh`, results in
+`reference/systemd-notes.md`). Each behaviour also has a test in factoryctl's own suite
 ([06](06-safety.md#tests)).
 
 **One socket and one service per build.** The root fingerprint step must know which build it
 checks, and it runs before `factoryctl session` has read the request, so the build comes from the
 unit itself. The `.deb` ships templates in `/usr/share/factoryctl/` and creates the
 `factoryctl-drivers` group ([08](08-distribution.md)); `factoryctl init` writes the build's two
-units from them, root-owned. The unit text is **Proposed**:
+units from them, root-owned. **Decided (plan 3b build, 2026-11-23/24):** the templates are
+`packaging/systemd/factoryctl-session@.socket.in` and `factoryctl-session@.service.in` in the
+source; those are source names only. The installed units are named per build, as below, and the
+text below is what `src/units.rs` renders for a build (tested in the container on 2026-11-24, with
+`<build>` `m39`):
 
 ```ini
 # /etc/systemd/system/factoryctl-session-<build>.socket   (written by factoryctl init)
@@ -125,6 +131,8 @@ Environment=PATH=/home/<builder>/.local/bin:/usr/local/bin:/usr/bin
 # as root ("+"): fingerprint the build user's configuration, refuse on a change
 ExecStartPre=+/usr/bin/factoryctl session --fingerprint
 ExecStart=/usr/bin/factoryctl session
+# as root ("+"), after the session's processes are stopped: the final advisory exit line
+ExecStopPost=+/usr/bin/factoryctl session --report-exit
 StandardInput=socket
 StandardOutput=socket
 StandardError=socket
@@ -137,14 +145,33 @@ ProtectSystem=strict
 ReadWritePaths=/home/<builder>
 ```
 
+**Open (2026-11-24):** the unit's `PATH` includes `~/.local/bin`, where a session can plant a `git` or `claude`. Plan 3c is to remove it ([10](10-open-questions.md), question 28; [06](06-safety.md#the-persistence-gap-open)).
+
 Then `sudo systemctl daemon-reload && sudo systemctl enable --now factoryctl-session-<build>.socket`.
+
+**The values are checked before rendering** (**Decided**, plan 3b build), since systemd reads `%`,
+`\`, quotes and whitespace in a unit file: the build name must be a valid build name; the build
+user `[a-z_][a-z0-9_-]*`, at most 32 characters; the build user's home absolute, only letters,
+digits and `. _ / -`, with no `..` component. Anything else is refused, naming the value. The units
+hold no secret.
+
+**The final exit line** (`ExecStopPost=+`, **Decided**, plan 3b build): `factoryctl session
+--report-exit` runs as root after systemd has stopped the session's processes, and writes
+`factoryctl: exit <n>` from `$EXIT_STATUS` when `$EXIT_CODE` is `exited` (a canonical 0 to 255),
+else `exit -1` ([04](04-commands.md#factoryctl-session)). **Observed** on 2026-11-24 (Ubuntu
+26.04.1, systemd 259.9): the line reaches the socket (with `ExecStopPost=` emptied by a drop-in,
+the client got no exit line); after a session that exited 0 it saw `EXIT_CODE=exited
+EXIT_STATUS=0 SERVICE_RESULT=success`; after a refusal by the root step only
+`SERVICE_RESULT=exit-code`, so the line is `exit -1`, and the first line's refusal decides
+(`reference/systemd-notes.md`).
 
 **The root step** (`ExecStartPre=+`, **Decided**, question 22; the `+` prefix runs that command
 with full privileges, without `User=`, `Group=` or file-system namespacing such as `PrivateTmp=`,
 while the other lines still run as `User=`: *confirmed*): `factoryctl session --fingerprint`
 reads the build user's configuration as root, compares it with the baseline in
-`/var/lib/factoryctl/<build>/`, writes the result to the socket for the driver, and exits non-zero on
-a change, so the session does not start ([06](06-safety.md#6-the-tamper-check-before-every-session)).
+`/var/lib/factoryctl/<build>/baseline.json`, writes the result to the socket for the driver, and
+exits 3 on a change, so the session does not start
+([06](06-safety.md#the-root-steps-decision)).
 To accept a change, the owner runs `factoryctl accept config <build>`: the driver
 leaves a request in its own state (which a session cannot write), and the root step records the new
 baseline and prints what changed. It reads no network and runs nothing it reads.

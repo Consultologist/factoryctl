@@ -3,30 +3,32 @@
 What plan 3a (the driver, the session socket's client and the commands) leaves for later plans.
 Each item says where it lands. When the `factoryctl` repository is on GitHub, each item becomes an
 issue there and this file is deleted. Plan 2's carried note
-([2026-11-23-plan-2-carried.md](2026-11-23-plan-2-carried.md)) still holds the items it gave 3b
-and plan 4.
+([2026-11-23-plan-2-carried.md](2026-11-23-plan-2-carried.md)) still holds the items it gave
+plan 4. Plan 3b's items are done; what plan 3b leaves is in
+[2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md).
 
 ## For the plan that writes the session service (plan 3b)
 
-- [ ] **The service always sends the first control line:** `factoryctl: ready`,
+- [x] **The service always sends the first control line:** `factoryctl: ready`,
       `factoryctl: accepted <paths>` or `factoryctl: refused <reason>`, from the root step, before
       the session starts. The driver counts a reply without one as a failed session
-      ([04](../docs/04-commands.md#factoryctl-session)).
-- [ ] **The final `exit <n>` line comes from `ExecStopPost=+`**, as root, from `$EXIT_STATUS`,
+      ([04](../docs/04-commands.md#factoryctl-session)). Done in 3b, as `accepted <nonce> <paths>`.
+- [x] **The final `exit <n>` line comes from `ExecStopPost=+`**, as root, from `$EXIT_STATUS`,
       after the cgroup is killed: the session cannot then write it, and no process of the build user
       is left when the driver checks for strays before the next session (*to verify*,
-      [10](../docs/10-open-questions.md)).
-- [ ] **No `ANTHROPIC_API_KEY` in the session service's environment**, checked by the root step or by
-      `doctor`: the driver refuses it in its own environment only.
-- [ ] **The root step only reads the accept request;** the driver removes it after the session, used
+      [10](../docs/10-open-questions.md)). Done in 3b, and observed in the container on 2026-11-24
+      (`exit -1` after a refusal by the root step).
+- [x] **No `ANTHROPIC_API_KEY` in the session service's environment**, checked by the root step or by
+      `doctor`: the driver refuses it in its own environment only. Done in 3b: the root step refuses.
+- [x] **The root step only reads the accept request;** the driver removes it after the session, used
       or not ([06, layer 6](../docs/06-safety.md#6-the-tamper-check-before-every-session)).
-- [ ] **Bind each accept request to one session:** a nonce the driver writes into the request and the
+- [x] **Bind each accept request to one session:** a nonce the driver writes into the request and the
       root step echoes in `accepted`, so a leftover request can never be accepted. Kept as defence
       in depth: 3a already removes every request after each session call, whether it was there
       before the call or written during it.
-- [ ] **`doctor` over the socket answers within 120 s:** the driver gives up after 120 s without a
-      byte.
-- [ ] **The instruction-file check above the checkout** (from plan 2's note): the root step refuses a
+- [x] **`doctor` over the socket answers within 120 s:** the driver gives up after 120 s without a
+      byte. Done in 3b: each check bounded, 100 s in all.
+- [x] **The instruction-file check above the checkout** (from plan 2's note): the root step refuses a
       `CLAUDE.md`, `CLAUDE.local.md` or `.claude/` in any folder above the checkout and the
       worktrees folder, up to `/`.
 

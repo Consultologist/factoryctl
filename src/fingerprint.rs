@@ -1,0 +1,1417 @@
+//! The fingerprint of the build user's configuration: the files through which Claude Code and git
+//! change what a session does, hashed so that the session service's root step can refuse a session
+//! whose configuration changed since the owner accepted it (docs/06-safety.md, layer 6).
+//!
+//! It runs as root on files the build user, and so any session, controls. So it never follows a
+//! link (a link must point, by its text alone, within its item, and is recorded by its target
+//! text; a link where git reads a config is refused), never opens anything but a regular file or a
+//! folder (a fifo, socket or device is an error, never a read that can hang), reads within bounds,
+//! and reports every problem rather than passing what it could not read.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, OsStr, OsString};
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
+use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// The most entries one fingerprint holds.
+pub const MAX_ENTRIES: usize = 100_000;
+/// The deepest a folder is walked, counted from the item's folder.
+pub const MAX_DEPTH: usize = 64;
+/// The largest file hashed. A larger one is an error, never hashed in part.
+pub const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// The largest `.git` file (a worktree's `gitdir:` line) read.
+pub const MAX_GITDIR_FILE: u64 = 4096;
+
+/// The items of the build user's home fingerprinted, as path components below the home. A folder
+/// item records the folder and everything below it.
+const HOME_ITEMS: &[&[&str]] = &[
+    &[".claude.json"],
+    &[".claude", "CLAUDE.md"],
+    &[".claude", "settings.json"],
+    &[".claude", "settings.local.json"],
+    &[".claude", "rules"],
+    &[".claude", "agents"],
+    &[".claude", "commands"],
+    &[".claude", "skills"],
+    &[".claude", "output-styles"],
+    &[".claude", "workflows"],
+    &[".claude", "plugins"],
+    &[".gitconfig"],
+    &[".config", "git"],
+];
+
+/// Where the configuration is read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    /// The build user's home.
+    pub home: PathBuf,
+    /// The checkout first, then every worktree folder found under the worktrees folder (each
+    /// holding a `.git`).
+    pub checkouts: Vec<PathBuf>,
+}
+
+/// Every entry fingerprinted, by key: a path relative to its source, prefixed by where it came
+/// from (`home/`, `checkout/`, `worktree:<name>/`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint(pub BTreeMap<String, Entry>);
+
+/// One entry, as read without following it.
+///
+/// Written as JSON tagged by `kind` (`{"kind":"file","mode":420,"uid":0,"gid":0,"sha256":"…"}`); read back
+/// strictly: an unknown kind, a missing field or a field the kind does not have is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", try_from = "RawEntry")]
+pub enum Entry {
+    /// A regular file: its permission bits (`mode & 0o7777`), its owner and group, and the hex
+    /// SHA-256 of its contents.
+    File {
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        sha256: String,
+    },
+    /// A symbolic link whose relative target stays, by its text alone, inside its item: the text
+    /// of its target. The target is never resolved; it is fingerprinted where it lies.
+    Link { target: String },
+    /// A folder: its permission bits, its owner and group.
+    Dir { mode: u32, uid: u32, gid: u32 },
+    /// An item that does not exist, so that adding it later is a change.
+    Absent,
+}
+
+/// An [`Entry`] as written, before its fields are checked against its kind. (A unit variant of an
+/// internally tagged enum would accept any extra field: this refuses them.)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEntry {
+    kind: RawKind,
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    sha256: Option<String>,
+    target: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawKind {
+    File,
+    Link,
+    Dir,
+    Absent,
+}
+
+impl TryFrom<RawEntry> for Entry {
+    type Error = String;
+
+    fn try_from(raw: RawEntry) -> Result<Self, String> {
+        let wrong = || "an entry's fields do not match its kind".to_string();
+        let owner = raw.uid.zip(raw.gid);
+        match (raw.kind, raw.mode, owner, raw.sha256, raw.target) {
+            (RawKind::File, Some(mode), Some((uid, gid)), Some(sha256), None) => Ok(Entry::File {
+                mode,
+                uid,
+                gid,
+                sha256,
+            }),
+            (RawKind::Link, None, None, None, Some(target))
+                if raw.uid.is_none() && raw.gid.is_none() =>
+            {
+                Ok(Entry::Link { target })
+            }
+            (RawKind::Dir, Some(mode), Some((uid, gid)), None, None) => {
+                Ok(Entry::Dir { mode, uid, gid })
+            }
+            (RawKind::Absent, None, None, None, None) if raw.uid.is_none() && raw.gid.is_none() => {
+                Ok(Entry::Absent)
+            }
+            _ => Err(wrong()),
+        }
+    }
+}
+
+/// The fingerprint of everything in `s`, or every problem met, each naming the key and why.
+pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
+    let mut w = Walker::default();
+    w.home(&s.home);
+    w.checkouts(&s.checkouts);
+    if w.errors.is_empty() {
+        Ok(Fingerprint(w.entries))
+    } else {
+        Err(w.errors)
+    }
+}
+
+/// A key as shown to people: `home/<path>` is `~/<path>`; any other key as it is. Every error
+/// that names a key names it this way, as the root step's change list does.
+pub fn shown(key: &str) -> String {
+    match key.strip_prefix("home/") {
+        Some(rest) => format!("~/{rest}"),
+        None => key.to_string(),
+    }
+}
+
+/// The keys that differ from `baseline` in `now`, sorted: `"<key> (added)"`, `"(removed)"` or
+/// `"(changed)"`. An absent item that appears is added; one that disappears is removed.
+pub fn compare(baseline: &Fingerprint, now: &Fingerprint) -> Vec<String> {
+    let keys: BTreeSet<&String> = baseline.0.keys().chain(now.0.keys()).collect();
+    let absent = |e: Option<&Entry>| matches!(e, None | Some(Entry::Absent));
+    let mut changes = Vec::new();
+    for key in keys {
+        let (before, after) = (baseline.0.get(key), now.0.get(key));
+        let what = match (absent(before), absent(after)) {
+            (true, true) => continue,
+            (true, false) => "added",
+            (false, true) => "removed",
+            (false, false) if before == after => continue,
+            (false, false) => "changed",
+        };
+        changes.push(format!("{key} ({what})"));
+    }
+    changes
+}
+
+/// An entry's permission bits, owner and group.
+#[derive(Clone, Copy)]
+struct Meta {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl Meta {
+    fn of(st: &FileStat) -> Meta {
+        Meta {
+            mode: st.st_mode & 0o7777,
+            uid: st.st_uid,
+            gid: st.st_gid,
+        }
+    }
+}
+
+/// What a file system entry is, read with `lstat`.
+enum Kind {
+    Missing,
+    Link,
+    File,
+    Dir(Meta),
+    Other(&'static str),
+}
+
+/// An open folder and the path it was opened at (where a link in it is resolved from).
+struct Folder {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl Folder {
+    /// The folder `name` in this one, opened without following a link.
+    fn open(&self, name: &OsStr) -> Result<Folder, Errno> {
+        Ok(Folder {
+            fd: open_dir(&self.fd, name)?,
+            path: self.path.join(name),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Walker {
+    entries: BTreeMap<String, Entry>,
+    errors: Vec<String>,
+    /// Set once the entry limit is passed: nothing more is recorded.
+    full: bool,
+    /// The main checkout's `.git` as configured (the checkout's path, clean and absolute,
+    /// joined with `.git`): the only common dir a worktree may name, and the start of the only
+    /// `gitdir:` line a worktree's `.git` file may hold.
+    main_git: Option<PathBuf>,
+}
+
+impl Walker {
+    fn fail(&mut self, error: String) {
+        self.errors.push(error);
+    }
+
+    fn record(&mut self, key: String, entry: Entry) {
+        if self.full {
+            return;
+        }
+        if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(&key) {
+            self.full = true;
+            self.fail(format!(
+                "more than {MAX_ENTRIES} entries to fingerprint (at {})",
+                shown(&key)
+            ));
+            return;
+        }
+        self.entries.insert(key, entry);
+    }
+
+    fn home(&mut self, home: &Path) {
+        let root = match open_source(home) {
+            Ok(fd) => Folder {
+                fd,
+                path: home.to_path_buf(),
+            },
+            Err(e) => return self.fail(format!("home: cannot open {}: {e}", home.display())),
+        };
+        for item in HOME_ITEMS {
+            self.item(&root, "home", item);
+        }
+    }
+
+    fn checkouts(&mut self, checkouts: &[PathBuf]) {
+        let Some((main, worktrees)) = checkouts.split_first() else {
+            return self.fail("no checkout to fingerprint".to_string());
+        };
+        if is_clean_absolute(main) {
+            self.main_git = Some(main.join(".git"));
+        } else {
+            self.fail(format!(
+                "checkout {}: not a clean absolute path (no `.`, `..`, `//` or trailing `/`)",
+                main.display()
+            ));
+        }
+        self.checkout(main, "checkout", None);
+        let mut seen = BTreeSet::new();
+        for folder in worktrees {
+            let Some(name) = folder.file_name().and_then(OsStr::to_str) else {
+                self.fail(format!(
+                    "worktree {}: its name is missing or not UTF-8",
+                    folder.display()
+                ));
+                continue;
+            };
+            let prefix = format!("worktree:{name}");
+            if !seen.insert(name.to_string()) {
+                self.fail(format!("{}: named twice", shown(&prefix)));
+                continue;
+            }
+            self.checkout(folder, &prefix, Some(name));
+        }
+    }
+
+    /// A checkout's `.git/config` and `.git/hooks/` (through a `.git` file's `gitdir:` line when
+    /// it is one), and for the main checkout (`worktree` `None`; otherwise the worktree folder's
+    /// name) every `.git/worktrees/<n>/config`.
+    fn checkout(&mut self, folder: &Path, prefix: &str, worktree: Option<&str>) {
+        let main = worktree.is_none();
+        let root = match open_source(folder) {
+            Ok(fd) => Folder {
+                fd,
+                path: folder.to_path_buf(),
+            },
+            Err(e) => {
+                return self.fail(format!(
+                    "{}: cannot open {}: {e}",
+                    shown(prefix),
+                    folder.display()
+                ));
+            }
+        };
+        let git_key = format!("{prefix}/.git");
+        match kind(&root.fd, ".git") {
+            Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&git_key))),
+            Ok(Kind::Missing) => {
+                self.fail(format!("{}: missing, so not a checkout", shown(&git_key)))
+            }
+            Ok(Kind::Link) => self.fail(format!(
+                "{}: a symbolic link, which git would follow",
+                shown(&git_key)
+            )),
+            Ok(Kind::Other(what)) => self.fail(format!("{}: {what}", shown(&git_key))),
+            Ok(Kind::Dir(_)) => {
+                let git = match root.open(OsStr::new(".git")) {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&git_key))),
+                };
+                self.git_dir(&git, &git_key, main);
+                if main {
+                    self.main_worktrees(&git, &git_key);
+                }
+            }
+            Ok(Kind::File) => {
+                let Some(name) = worktree else {
+                    return self.fail(format!(
+                        "{}: a file, but the main checkout's .git must be a folder",
+                        shown(&git_key)
+                    ));
+                };
+                let git = match self.gitdir(&root, &git_key, name) {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{}: {e}", shown(&git_key))),
+                };
+                self.git_dir(&git, &git_key, false);
+            }
+        }
+    }
+
+    /// The `config` of every folder in the main checkout's `.git/worktrees/`, if there is one.
+    fn main_worktrees(&mut self, git: &Folder, git_key: &str) {
+        let key = format!("{git_key}/worktrees");
+        match kind(&git.fd, "worktrees") {
+            Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&key))),
+            Ok(Kind::Missing) => {}
+            Ok(Kind::Dir(_)) => {
+                let dir = match git.open(OsStr::new("worktrees")) {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
+                };
+                let names = match list(&dir.fd) {
+                    Ok(names) => names,
+                    Err(e) => return self.fail(format!("{}: {e}", shown(&key))),
+                };
+                for name in names {
+                    match name.to_str() {
+                        Some(n) => self.worktree_git_dir(&dir, &key, n),
+                        None => self.fail(format!(
+                            "{}/{}: a name that is not UTF-8",
+                            shown(&key),
+                            name.to_string_lossy()
+                        )),
+                    }
+                }
+            }
+            // A file is recorded as what it is; a link (it is the item itself) and anything else
+            // are refused.
+            Ok(_) => self.item(git, git_key, &["worktrees"]),
+        }
+    }
+
+    /// What git reads from a git dir: `config`, `hooks/`, `config.worktree`, `commondir` and
+    /// `gitdir`. A `commondir` is refused in the main `.git`, and elsewhere must name the main
+    /// checkout's `.git` (whose `config` and `hooks/` git then uses, fingerprinted already).
+    fn git_dir(&mut self, git: &Folder, git_key: &str, main: bool) {
+        for name in GIT_DIR_ITEMS {
+            self.item(git, git_key, &[name]);
+        }
+        self.check_commondir(git, git_key, main);
+    }
+
+    /// A folder of the main checkout's `.git/worktrees/`: what git reads from it, but its `hooks/`
+    /// (git uses the common dir's).
+    fn worktree_git_dir(&mut self, worktrees: &Folder, key: &str, name: &str) {
+        for item in GIT_DIR_ITEMS.iter().filter(|i| **i != "hooks") {
+            self.item(worktrees, key, &[name, item]);
+        }
+        let dir_key = format!("{key}/{name}");
+        // Anything but a folder was recorded, or refused, by `item`.
+        if let Ok(Kind::Dir(_)) = kind(&worktrees.fd, name) {
+            match worktrees.open(OsStr::new(name)) {
+                Ok(dir) => self.check_commondir(&dir, &dir_key, false),
+                Err(e) => self.fail(format!("{}: cannot open: {e}", shown(&dir_key))),
+            }
+        }
+    }
+
+    /// A git dir's `commondir`, if there is one: one line, naming (relative to the git dir, with
+    /// no link on the way) the main checkout's `.git`, and never in the main `.git` itself.
+    fn check_commondir(&mut self, git: &Folder, git_key: &str, main: bool) {
+        let key = format!("{git_key}/commondir");
+        match kind(&git.fd, "commondir") {
+            Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
+            Ok(Kind::Missing) => return,
+            Ok(Kind::File) => {}
+            Ok(_) => return self.fail(format!("{}: not a regular file", shown(&key))),
+        }
+        if main {
+            return self.fail(format!(
+                "{}: the main .git names another common dir",
+                shown(&key)
+            ));
+        }
+        if let Err(e) = self.commondir_target(git) {
+            self.fail(format!("{}: {e}", shown(&key)));
+        }
+    }
+
+    /// Walks the `commondir` line from the git dir (or `/`) one component at a time, never
+    /// following a link (`..` is the physical parent, as the kernel takes it), and checks that it
+    /// ends at the main checkout's `.git` itself (same device and inode).
+    fn commondir_target(&self, git: &Folder) -> Result<(), String> {
+        let content = read_small(&git.fd, "commondir")?;
+        let line = content.strip_suffix(b"\n").unwrap_or(&content);
+        if line.is_empty() || line.contains(&b'\n') || line.contains(&0) {
+            return Err("not one path".to_string());
+        }
+        let line = Path::new(OsStr::from_bytes(line));
+        let shown = line.display();
+        let Some(main_git) = &self.main_git else {
+            return Err("the main checkout's .git is not known".to_string());
+        };
+        let main = open_canonical_dir(main_git)
+            .and_then(fstat)
+            .map_err(|e| format!("cannot open the main checkout's .git: {e}"))?;
+        let start = if line.is_absolute() {
+            open_source(Path::new("/")).map_err(|e| e.to_string())
+        } else {
+            git.fd.try_clone().map_err(|e| e.to_string())
+        };
+        let mut fd = start.map_err(|e| format!("cannot walk {shown}: {e}"))?;
+        for part in line.components() {
+            let name = match part {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => OsStr::new(".."),
+                Component::Normal(n) => n,
+                Component::Prefix(_) => return Err(format!("cannot walk {shown}")),
+            };
+            fd = open_dir(&fd, name).map_err(|e| {
+                format!(
+                    "cannot walk {shown} without following a link, at {}: {e}",
+                    name.display()
+                )
+            })?;
+        }
+        let end = fstat(&fd).map_err(|e| format!("cannot walk {shown}: {e}"))?;
+        if (end.st_dev, end.st_ino) != (main.st_dev, main.st_ino) {
+            return Err(format!("names {shown}, not the main checkout's .git"));
+        }
+        Ok(())
+    }
+
+    /// Reads a worktree's `.git` file (recording the file itself) and opens the git dir it names.
+    /// The file must hold exactly `gitdir: <main .git>/worktrees/<name>\n`, `<name>` being the
+    /// worktree folder's name, as `git worktree add` writes it: compared as text and never
+    /// resolved (root resolves `/proc/self/cwd`, `/proc/self/root` or `/dev/fd` differently from
+    /// git in the worktree), then opened from `/` one component at a time, never following a link.
+    fn gitdir(&mut self, root: &Folder, git_key: &str, name: &str) -> Result<Folder, String> {
+        let (content, st) = read_small_stat(&root.fd, ".git")?;
+        self.record(
+            git_key.to_string(),
+            Entry::File {
+                mode: st.st_mode & 0o7777,
+                uid: st.st_uid,
+                gid: st.st_gid,
+                sha256: hex(&Sha256::digest(&content)),
+            },
+        );
+        let Some(main_git) = &self.main_git else {
+            return Err("the main checkout's .git is not known".to_string());
+        };
+        let admin = main_git.join("worktrees").join(name);
+        if content != worktree_git_file(main_git, name) {
+            return Err(format!(
+                "it must hold exactly the line `gitdir: {}`, as git worktree add writes it",
+                admin.display()
+            ));
+        }
+        match open_canonical_dir(&admin) {
+            Ok(fd) => Ok(Folder { fd, path: admin }),
+            Err(e) => Err(format!(
+                "cannot open {} without following a link: {e}",
+                admin.display()
+            )),
+        }
+    }
+
+    /// One item of a source: `rel` is its path below `root`. Folders on the way that are missing
+    /// make the item absent; a link on the way is recorded as a link and not entered.
+    fn item(&mut self, root: &Folder, prefix: &str, rel: &[&str]) {
+        let Some((last, parents)) = rel.split_last() else {
+            return;
+        };
+        let mut key = prefix.to_string();
+        let mut owned: Option<Folder> = None;
+        for part in parents {
+            key = format!("{key}/{part}");
+            let dir = owned.as_ref().unwrap_or(root);
+            match kind(&dir.fd, part) {
+                Err(e) => return self.fail(format!("{}: cannot read: {e}", shown(&key))),
+                Ok(Kind::Missing) => {
+                    return self.record(format!("{prefix}/{}", rel.join("/")), Entry::Absent);
+                }
+                Ok(Kind::Link) => {
+                    let item = format!("{prefix}/{}", rel.join("/"));
+                    return self.link(dir, part, key, &item);
+                }
+                Ok(Kind::Dir(_)) => match dir.open(OsStr::new(part)) {
+                    Ok(fd) => owned = Some(fd),
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
+                },
+                Ok(Kind::File) => {
+                    return self.fail(format!("{}: a file, not a folder", shown(&key)));
+                }
+                Ok(Kind::Other(what)) => return self.fail(format!("{}: {what}", shown(&key))),
+            }
+        }
+        let dir = owned.as_ref().unwrap_or(root);
+        let item = format!("{key}/{last}");
+        self.node(dir, OsStr::new(last), item.clone(), &item, 0);
+    }
+
+    /// The entry `name` in `dir`, and everything below it if it is a folder.
+    fn node(&mut self, dir: &Folder, name: &OsStr, key: String, item: &str, depth: usize) {
+        let top = depth == 0;
+        if self.full {
+            return;
+        }
+        match kind(&dir.fd, name) {
+            Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&key))),
+            Ok(Kind::Missing) if top => self.record(key, Entry::Absent),
+            Ok(Kind::Missing) => self.fail(format!("{}: vanished while it was read", shown(&key))),
+            Ok(Kind::Link) => self.link(dir, name, key, item),
+            Ok(Kind::Other(what)) => self.fail(format!("{}: {what}, never read", shown(&key))),
+            Ok(Kind::File) => match hash_regular(&dir.fd, name, Treat::of(&key)) {
+                Ok(entry) => self.record(key, entry),
+                Err(e) => self.fail(format!("{}: {e}", shown(&key))),
+            },
+            Ok(Kind::Dir(meta)) => {
+                if depth >= MAX_DEPTH {
+                    return self.fail(format!("{}: deeper than {MAX_DEPTH} levels", shown(&key)));
+                }
+                let sub = match dir.open(name) {
+                    Ok(fd) => fd,
+                    Err(e) => return self.fail(format!("{}: cannot open: {e}", shown(&key))),
+                };
+                self.record(
+                    key.clone(),
+                    Entry::Dir {
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                    },
+                );
+                let names = match list(&sub.fd) {
+                    Ok(names) => names,
+                    Err(e) => return self.fail(format!("{}: {e}", shown(&key))),
+                };
+                for child in names {
+                    let Some(text) = child.to_str() else {
+                        self.fail(format!(
+                            "{}/{}: a name that is not UTF-8",
+                            shown(&key),
+                            child.to_string_lossy()
+                        ));
+                        continue;
+                    };
+                    let child_key = format!("{key}/{text}");
+                    self.node(&sub, &child, child_key, item, depth + 1);
+                }
+            }
+        }
+    }
+
+    /// A link inside the item `item` (a key): accepted only when its target text is relative and
+    /// stays strictly inside `item` ([`lexically_within`]). Nothing outside the item is read and
+    /// the target is never resolved: a refusal names only the link.
+    fn link<P: AsRef<OsStr> + ?Sized>(&mut self, dir: &Folder, name: &P, key: String, item: &str) {
+        let refused = |key: &str| {
+            format!(
+                "{}: a link in the build user's configuration may point only within {}",
+                shown(key),
+                shown(item)
+            )
+        };
+        let target = match readlinkat(dir.fd.as_fd(), Path::new(name.as_ref())) {
+            Ok(target) => target,
+            Err(e) => return self.fail(format!("{}: cannot read the link: {e}", shown(&key))),
+        };
+        let Ok(target) = target.into_string() else {
+            return self.fail(refused(&key));
+        };
+        if is_git_config(&key) {
+            return self.fail(format!(
+                "{}: a link where git reads a config, which the check would not have parsed",
+                shown(&key)
+            ));
+        }
+        if !lexically_within(dir, &key, &target, item) {
+            return self.fail(refused(&key));
+        }
+        self.record(key, Entry::Link { target });
+    }
+}
+
+/// Whether the link at `key` (in the folder `dir`) whose text is `target` stays strictly inside
+/// the item `item`, by its text alone: it must be relative, and its `.` and `..` are taken on a
+/// stack of the folders **below the item root** only, starting at the link's own folder; a `..`
+/// that would pop from an empty stack refuses the link, whatever follows. A `..` that undoes a
+/// name the target itself added is allowed only when every such name so far is a real folder
+/// (checked in the item, without following): otherwise the kernel would take the `..` from where
+/// a link leads.
+fn lexically_within(dir: &Folder, key: &str, target: &str, item: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let Some(below) = key.strip_prefix(item).and_then(|r| r.strip_prefix('/')) else {
+        return false;
+    };
+    let mut stack: Vec<&str> = below.split('/').collect();
+    stack.pop(); // the link's own name: the stack is its folder
+    // The target's path from the link's folder as the kernel walks it: `ups` leading `..`
+    // (physical parents of real folders), then the names it added.
+    let mut ups = 0;
+    let mut own: Vec<&str> = Vec::new();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if own.is_empty() {
+                    ups += 1;
+                } else {
+                    let real = (1..=own.len()).all(|n| {
+                        let mut path = vec![".."; ups];
+                        path.extend_from_slice(&own[..n]);
+                        matches!(kind(&dir.fd, &path.join("/")), Ok(Kind::Dir(_)))
+                    });
+                    if !real {
+                        return false;
+                    }
+                    own.pop();
+                }
+                if stack.pop().is_none() {
+                    return false;
+                }
+            }
+            name => {
+                stack.push(name);
+                own.push(name);
+            }
+        }
+    }
+    !stack.is_empty()
+}
+
+/// The files and folders of a git dir that git reads.
+const GIT_DIR_ITEMS: &[&str] = &["config", "config.worktree", "hooks", "commondir", "gitdir"];
+
+/// A small file (a `.git` file, a `commondir`) read whole: a regular file of at most
+/// [`MAX_GITDIR_FILE`] bytes, opened without following a link.
+fn read_small(dir: &OwnedFd, name: &str) -> Result<Vec<u8>, String> {
+    read_small_stat(dir, name).map(|(content, _)| content)
+}
+
+fn read_small_stat(dir: &OwnedFd, name: &str) -> Result<(Vec<u8>, FileStat), String> {
+    let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
+    let too_large = || format!("larger than {MAX_GITDIR_FILE} bytes");
+    if st.st_size as u64 > MAX_GITDIR_FILE {
+        return Err(too_large());
+    }
+    let mut content = Vec::new();
+    file.take(MAX_GITDIR_FILE + 1)
+        .read_to_end(&mut content)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if content.len() as u64 > MAX_GITDIR_FILE {
+        return Err(too_large());
+    }
+    Ok((content, st))
+}
+
+/// What `name` in `dir` is, without following it.
+fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
+    let st = match fstatat(
+        dir.as_fd(),
+        Path::new(name.as_ref()),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => st,
+        Err(Errno::ENOENT) => return Ok(Kind::Missing),
+        Err(e) => return Err(e),
+    };
+    Ok(kind_of(&st))
+}
+
+fn kind_of(st: &FileStat) -> Kind {
+    match SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT {
+        SFlag::S_IFLNK => Kind::Link,
+        SFlag::S_IFREG => Kind::File,
+        SFlag::S_IFDIR => Kind::Dir(Meta::of(st)),
+        SFlag::S_IFIFO => Kind::Other("a fifo"),
+        SFlag::S_IFSOCK => Kind::Other("a socket"),
+        SFlag::S_IFCHR | SFlag::S_IFBLK => Kind::Other("a device"),
+        _ => Kind::Other("not a file, a link nor a folder"),
+    }
+}
+
+/// Opens a source folder (the home, a checkout or a worktree folder), refusing a link.
+fn open_source(path: &Path) -> Result<OwnedFd, Errno> {
+    let fd = open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    if !matches!(kind_of(&fstat(&fd)?), Kind::Dir(_)) {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(fd)
+}
+
+/// Opens the folder at a clean absolute path one component at a time from `/`, never following
+/// a link: a link anywhere on the path is an error.
+fn open_canonical_dir(path: &Path) -> Result<OwnedFd, Errno> {
+    let mut fd = open_source(Path::new("/"))?;
+    for part in path.components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => fd = open_dir(&fd, name)?,
+            _ => return Err(Errno::EINVAL),
+        }
+    }
+    Ok(fd)
+}
+
+/// Opens the folder `name` in `dir` without following a link.
+fn open_dir<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<OwnedFd, Errno> {
+    let fd = openat(
+        dir.as_fd(),
+        Path::new(name.as_ref()),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    if !matches!(kind_of(&fstat(&fd)?), Kind::Dir(_)) {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(fd)
+}
+
+/// Opens `name` in `dir` without following a link and without blocking on a fifo, and keeps it
+/// only if what was opened is a regular file.
+fn open_regular<P: AsRef<OsStr> + ?Sized>(
+    dir: &OwnedFd,
+    name: &P,
+) -> Result<(File, FileStat), String> {
+    let fd = openat(
+        dir.as_fd(),
+        Path::new(name.as_ref()),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| e.to_string())?;
+    let st = fstat(&fd).map_err(|e| e.to_string())?;
+    if !matches!(kind_of(&st), Kind::File) {
+        return Err("changed while it was read".to_string());
+    }
+    Ok((File::from(fd), st))
+}
+
+/// How a file's contents are taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Treat {
+    /// Hashed as they are.
+    Plain,
+    /// A git config: hashed as it is, and refused if it sets a key a build may not use
+    /// ([`git_config_check`]).
+    GitConfig,
+    /// `~/.claude.json`: its projection is hashed ([`claude_json_projection`]).
+    ClaudeJson,
+}
+
+impl Treat {
+    fn of(key: &str) -> Treat {
+        if key == "home/.claude.json" {
+            Treat::ClaudeJson
+        } else if is_git_config(key) {
+            Treat::GitConfig
+        } else {
+            Treat::Plain
+        }
+    }
+}
+
+/// Whether the file at `key` is a git config git reads: `~/.gitconfig`, `~/.config/git/config`,
+/// and a git dir's `config` and `config.worktree` (the main `.git`, a worktree's, and each of
+/// the main `.git/worktrees/<n>/`).
+fn is_git_config(key: &str) -> bool {
+    if key == "home/.gitconfig" || key == "home/.config/git/config" {
+        return true;
+    }
+    if key.ends_with("/.git/config") || key.ends_with("/.git/config.worktree") {
+        return true;
+    }
+    match key.split_once("/.git/worktrees/") {
+        Some((_, rest)) => matches!(
+            rest.split_once('/'),
+            Some((_, file)) if file == "config" || file == "config.worktree"
+        ),
+        None => false,
+    }
+}
+
+/// The entry of the regular file `name` in `dir`, its contents hashed as they are read (or, for
+/// a file `treat` must look into, read whole within the same bound, checked, then hashed).
+fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<Entry, String> {
+    let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
+    let too_large = || format!("too large to fingerprint (over {MAX_FILE} bytes)");
+    if st.st_size as u64 > MAX_FILE {
+        return Err(too_large());
+    }
+    let mut hasher = Sha256::new();
+    let mut kept = Vec::new();
+    let mut reader = file.take(MAX_FILE + 1);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_FILE {
+            return Err(too_large());
+        }
+        hasher.update(&buf[..n]);
+        if treat != Treat::Plain {
+            kept.extend_from_slice(&buf[..n]);
+        }
+    }
+    let sha256 = match treat {
+        Treat::Plain => hex(&hasher.finalize()),
+        Treat::GitConfig => {
+            git_config_check(&kept)?;
+            hex(&hasher.finalize())
+        }
+        Treat::ClaudeJson => hex(&Sha256::digest(claude_json_projection(&kept)?)),
+    };
+    Ok(Entry::File {
+        mode: st.st_mode & 0o7777,
+        uid: st.st_uid,
+        gid: st.st_gid,
+        sha256,
+    })
+}
+
+/// Key paths of `~/.claude.json` that Claude Code rewrites on its own (counters, timestamps,
+/// usage, the last session's figures), left out of its fingerprint; `*` is any key. Every other
+/// key counts, a new one included.
+///
+/// Observed on Claude Code 2.1.330 on 2026-11-23, *to verify*: two snapshots of the owner's file
+/// (key paths and value hashes only) a few minutes apart, during one session, changed the first
+/// group. The second group did not change in that window; it is kept from the key names, as
+/// rewritten when a session starts or ends (to verify on the build server, across sessions).
+/// Remote caches (`cachedGrowthBookFeatures`, `cachedFeatureFlags`, …) are not left out.
+const CLAUDE_JSON_VOLATILE: &[&[&str]] = &[
+    // Seen to change within one session.
+    &["cachedFeatureFlagsAt"],
+    &["cachedGrowthBookFeaturesAt"],
+    &["promptQueueUseCount"],
+    &["pluginUsage"],
+    // Not seen to change, kept from their names (to verify).
+    &["numStartups"],
+    &["tipsHistory"],
+    &["tipsHistoryByCommand"],
+    &["tipLifetimeShownCounts"],
+    &["promoStartupSeenCount"],
+    &["changelogLastFetched"],
+    &["closedIssuesLastChecked"],
+    &["toolUsage"],
+    &["skillUsage"],
+    &["agentLastUsed"],
+    &["projects", "*", "lastAPIDuration"],
+    &["projects", "*", "lastAPIDurationWithoutRetries"],
+    &["projects", "*", "lastCost"],
+    &["projects", "*", "lastDuration"],
+    &["projects", "*", "lastFpsAverage"],
+    &["projects", "*", "lastFpsLow1Pct"],
+    &["projects", "*", "lastGracefulShutdown"],
+    &["projects", "*", "lastLinesAdded"],
+    &["projects", "*", "lastLinesRemoved"],
+    &["projects", "*", "lastModelUsage"],
+    &["projects", "*", "lastSessionId"],
+    &["projects", "*", "lastSessionMetrics"],
+    &["projects", "*", "lastStartTime"],
+    &["projects", "*", "lastToolDuration"],
+    &["projects", "*", "lastTotalCacheCreationInputTokens"],
+    &["projects", "*", "lastTotalCacheReadInputTokens"],
+    &["projects", "*", "lastTotalInputTokens"],
+    &["projects", "*", "lastTotalOutputTokens"],
+    &["projects", "*", "lastTotalWebSearchRequests"],
+];
+
+/// What of `~/.claude.json` is fingerprinted: the parsed JSON without the
+/// [`CLAUDE_JSON_VOLATILE`] key paths, written canonically (keys sorted, no spacing). A file that
+/// is not JSON is an error.
+fn claude_json_projection(content: &[u8]) -> Result<Vec<u8>, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(content).map_err(|e| format!("not valid JSON: {e}"))?;
+    for path in CLAUDE_JSON_VOLATILE {
+        remove_path(&mut value, path);
+    }
+    let mut out = Vec::new();
+    write_canonical(&value, &mut out)?;
+    Ok(out)
+}
+
+fn remove_path(value: &mut serde_json::Value, path: &[&str]) {
+    let (Some((first, rest)), serde_json::Value::Object(map)) = (path.split_first(), value) else {
+        return;
+    };
+    if rest.is_empty() {
+        if *first == "*" {
+            map.clear();
+        } else {
+            map.remove(*first);
+        }
+    } else if *first == "*" {
+        for v in map.values_mut() {
+            remove_path(v, rest);
+        }
+    } else if let Some(v) = map.get_mut(*first) {
+        remove_path(v, rest);
+    }
+}
+
+/// JSON with every object's keys sorted, whatever order the map keeps them in.
+fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), String> {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend(serde_json::to_vec(k).map_err(|e| e.to_string())?);
+                out.push(b':');
+                write_canonical(&map[k.as_str()], out)?;
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical(v, out)?;
+            }
+            out.push(b']');
+        }
+        leaf => out.extend(serde_json::to_vec(leaf).map_err(|e| e.to_string())?),
+    }
+    Ok(())
+}
+
+/// Whether an allowed key has a subsection: `[user] name`, or `[remote "origin"] url`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sub {
+    None,
+    Any,
+}
+
+/// The git config keys a factoryctl build may set, as (section, subsection, key), lower case;
+/// every other key is refused, naming it. An allow list, because a refusal list kept missing
+/// keys that run programs (`core.gitProxy`, `remote.*.uploadpack`, `pager.*`, `protocol.*`, …).
+/// The list is what a factoryctl build's git needs: identity and signing, the server's
+/// per-repository deploy-key aliases (`url.*.insteadOf`), and what `git clone`, `git init` and
+/// `git worktree` write. It is *to verify* against the build server's real config; a key it
+/// misses is a refusal that names it, never a silent pass. Three keys also have their value
+/// checked ([`git_value_allowed`]).
+const GIT_ALLOWED: &[(&str, Sub, &str)] = &[
+    ("user", Sub::None, "name"),
+    ("user", Sub::None, "email"),
+    ("user", Sub::None, "signingkey"),
+    ("commit", Sub::None, "gpgsign"),
+    ("tag", Sub::None, "gpgsign"),
+    ("gpg", Sub::None, "format"),
+    ("url", Sub::Any, "insteadof"),
+    ("core", Sub::None, "repositoryformatversion"),
+    ("core", Sub::None, "filemode"),
+    ("core", Sub::None, "bare"),
+    ("core", Sub::None, "logallrefupdates"),
+    ("core", Sub::None, "ignorecase"),
+    ("core", Sub::None, "symlinks"),
+    ("core", Sub::None, "precomposeunicode"),
+    ("remote", Sub::Any, "url"),
+    ("remote", Sub::Any, "fetch"),
+    ("branch", Sub::Any, "remote"),
+    ("branch", Sub::Any, "merge"),
+    ("init", Sub::None, "defaultbranch"),
+    ("pull", Sub::None, "ff"),
+    ("pull", Sub::None, "rebase"),
+    ("push", Sub::None, "default"),
+    ("fetch", Sub::None, "prune"),
+    ("safe", Sub::None, "directory"),
+    ("extensions", Sub::None, "worktreeconfig"),
+    ("extensions", Sub::None, "objectformat"),
+];
+
+/// Whether `section[.sub].key` (section and key lower case) is on [`GIT_ALLOWED`].
+fn git_key_allowed(section: &str, sub: Option<&str>, key: &str) -> bool {
+    let has_sub = if sub.is_some() { Sub::Any } else { Sub::None };
+    GIT_ALLOWED
+        .iter()
+        .any(|(s, h, k)| *s == section && *h == has_sub && *k == key)
+}
+
+/// The value checks of the allowed keys, by allowed form rather than forbidden prefix:
+/// `gpg.format` only `openpgp`; `remote.<x>.url`, and both the `url.<x>` subsection (the
+/// rewrite's result, which a rewritten URL starts with) and its `insteadOf` value, a
+/// [`plain_url`]; `branch.<x>.remote` a plain remote name, never `.` or `..` (and, checked
+/// by [`git_config_check`] once the file is read, a remote with a `url` in the same file). So
+/// no rewrite or remote can compose another transport (`ext::`, `fd::`, `file://`, a local
+/// path).
+///
+/// `value` is the value exactly as git reads it ([`ValueState`]) and `sub` the subsection as
+/// written: neither is trimmed here, since git trims neither further, and a URL with a blank
+/// at either end is refused.
+fn git_value_allowed(section: &str, sub: Option<&str>, key: &str, value: &[u8]) -> bool {
+    match (section, key) {
+        ("gpg", "format") => value == b"openpgp",
+        ("remote", "url") => plain_url(value),
+        ("url", "insteadof") => plain_url(value) && plain_url(sub.unwrap_or_default().as_bytes()),
+        ("branch", "remote") => {
+            !value.is_empty()
+                && value != b"."
+                && value != b".."
+                && value.iter().all(|b| name_char(*b))
+        }
+        _ => true,
+    }
+}
+
+fn name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-'
+}
+
+/// A URL a build's git may use: `https://…`, `ssh://…`, or `user@host:…` (`^[A-Za-z0-9._-]+@
+/// [A-Za-z0-9._-]+:`), with no blank at either end. Anything else, empty included, is refused.
+fn plain_url(url: &[u8]) -> bool {
+    if url.first().is_some_and(u8::is_ascii_whitespace)
+        || url.last().is_some_and(u8::is_ascii_whitespace)
+    {
+        return false;
+    }
+    if url.starts_with(b"https://") || url.starts_with(b"ssh://") {
+        return true;
+    }
+    let Some(at) = url.iter().position(|b| *b == b'@') else {
+        return false;
+    };
+    let Some(colon) = url[at + 1..].iter().position(|b| *b == b':') else {
+        return false;
+    };
+    let (user, host) = (&url[..at], &url[at + 1..at + 1 + colon]);
+    !user.is_empty()
+        && !host.is_empty()
+        && user.iter().all(|b| name_char(*b))
+        && host.iter().all(|b| name_char(*b))
+}
+
+/// A key being read: its name as an error shows it, and what [`git_value_allowed`] needs.
+struct PendingKey {
+    shown: String,
+    section: String,
+    sub: Option<String>,
+    key: String,
+}
+
+/// Reads a git config with a strict parser of git's syntax (sections `[name]`, `[name "sub"]`
+/// and `[name.sub]`; `key`, `key = value` with quotes, escapes and `\` continuations; `#` and
+/// `;` comments) and refuses every key not on [`GIT_ALLOWED`] (or whose value is refused), a
+/// control character other than a tab, and a line it cannot parse (rather than run git as root
+/// to read it). A `branch.<x>.remote` must name a `remote.<name>` with a `url` in the same file:
+/// git reads a name it does not know as a URL or a path. And every `remote.<name>` with a key
+/// must have a `url` in the same file: git reads a remote without one as a path of its own name.
+fn git_config_check(content: &[u8]) -> Result<(), String> {
+    let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
+    let mut section: Option<(String, Option<String>)> = None;
+    let mut value = ValueState::default();
+    let mut pending: Option<PendingKey> = None;
+    let mut found = Vec::new();
+    let mut remotes = BTreeSet::new();
+    let mut named_remotes = BTreeSet::new();
+    let mut branch_remotes = Vec::new();
+    for (n, line) in content.split(|b| *b == b'\n').enumerate() {
+        let bad = || format!("line {} cannot be parsed as git config", n + 1);
+        if line
+            .iter()
+            .any(|b| (*b < 0x20 && *b != b'\t') || *b == 0x7f)
+        {
+            return Err(format!("line {} holds a control character", n + 1));
+        }
+        if value.continued {
+            value.read(line).map_err(|_| bad())?;
+        } else {
+            let line = trim_start(line);
+            match line.first() {
+                None | Some(b'#') | Some(b';') => {}
+                Some(b'[') => section = Some(section_header(line).ok_or_else(bad)?),
+                Some(_) => {
+                    let Some((sec, sub)) = &section else {
+                        return Err(bad());
+                    };
+                    let (key, rest) = key_name(line).ok_or_else(bad)?;
+                    let rest = trim_start(rest);
+                    value = ValueState::default();
+                    match rest.first() {
+                        None | Some(b'#') | Some(b';') => {}
+                        Some(b'=') => value.read(&rest[1..]).map_err(|_| bad())?,
+                        Some(_) => return Err(bad()),
+                    }
+                    let shown = match sub {
+                        Some(sub) => format!("{sec}.{sub}.{key}"),
+                        None => format!("{sec}.{key}"),
+                    };
+                    pending = Some(PendingKey {
+                        shown,
+                        section: sec.clone(),
+                        sub: sub.clone(),
+                        key,
+                    });
+                }
+            }
+        }
+        if !value.continued
+            && let Some(k) = pending.take()
+        {
+            let allowed = git_key_allowed(&k.section, k.sub.as_deref(), &k.key)
+                && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &value.text);
+            if k.section == "remote"
+                && let Some(sub) = &k.sub
+            {
+                named_remotes.insert(sub.clone());
+            }
+            if !allowed {
+                found.push(not_allowed(&k.shown));
+            } else if let Some(sub) = k.sub {
+                match (k.section.as_str(), k.key.as_str()) {
+                    ("remote", "url") => {
+                        remotes.insert(sub);
+                    }
+                    ("branch", "remote") => branch_remotes.push((k.shown, value.text.clone())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if value.continued || value.quoted {
+        return Err("its last value is not closed".to_string());
+    }
+    for (shown, name) in branch_remotes {
+        if !remotes.contains(String::from_utf8_lossy(&name).as_ref()) {
+            found.push(not_allowed(&shown));
+        }
+    }
+    for name in named_remotes.difference(&remotes) {
+        found.push(format!(
+            "remote.{name} has no url in this file, so git would use its name as a path"
+        ));
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(found.join("; "))
+    }
+}
+
+fn not_allowed(key: &str) -> String {
+    format!("{key} is not a git setting a factoryctl build may use")
+}
+
+/// Where a value stands at the end of a line: inside quotes, continued on the next line, and
+/// its text so far (quotes taken away; `\"` and `\\` the only escapes allowed).
+///
+/// Blanks are kept or dropped as git's `parse_value` (config.c, git 2.47) does: unquoted blanks
+/// before the value are dropped, unquoted blanks at its end (before a comment or the end of
+/// the line) are dropped, and every other blank, inside quotes or between words, is kept.
+#[derive(Default)]
+struct ValueState {
+    quoted: bool,
+    continued: bool,
+    text: Vec<u8>,
+    /// Where the text ends if only unquoted blanks follow (git's `trim_len`); 0 for none.
+    trim_len: usize,
+}
+
+impl ValueState {
+    /// Reads the rest of a value from `bytes` (one line, without its newline).
+    fn read(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        self.continued = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if (b == b' ' || b == b'\t') && !self.quoted {
+                if self.trim_len == 0 {
+                    self.trim_len = self.text.len();
+                }
+                if !self.text.is_empty() {
+                    self.text.push(b);
+                }
+                i += 1;
+                continue;
+            }
+            if !(b == b'#' || b == b';') || self.quoted {
+                self.trim_len = 0;
+            }
+            match b {
+                b'\\' => {
+                    if i + 1 == bytes.len() {
+                        self.continued = true;
+                        return Ok(());
+                    }
+                    // Only `\"` and `\\`: git reads `\n`, `\t` and `\b` as other characters,
+                    // and refuses the rest, so the value read here is what git reads.
+                    if !matches!(bytes[i + 1], b'"' | b'\\') {
+                        return Err(());
+                    }
+                    self.text.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                b'"' => self.quoted = !self.quoted,
+                b'#' | b';' if !self.quoted => break,
+                b => self.text.push(b),
+            }
+            i += 1;
+        }
+        if self.quoted {
+            // git ends a value at the end of a line: an open quote there is an error.
+            return Err(());
+        }
+        if self.trim_len != 0 {
+            self.text.truncate(self.trim_len);
+            self.trim_len = 0;
+        }
+        Ok(())
+    }
+}
+
+fn trim_start(line: &[u8]) -> &[u8] {
+    let start = line
+        .iter()
+        .position(|b| *b != b' ' && *b != b'\t')
+        .unwrap_or(line.len());
+    &line[start..]
+}
+
+/// The section of a `[...]` line, lower case, and its subsection: as written for
+/// `[name "sub"]` (escapes taken away), lower case for the dotted `[name.sub]`. Only blanks or a
+/// comment may follow the `]`.
+fn section_header(line: &[u8]) -> Option<(String, Option<String>)> {
+    let rest = line.strip_prefix(b"[")?;
+    let end = rest
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.'))?;
+    let (name, mut rest) = rest.split_at(end);
+    if name.is_empty() || name.starts_with(b".") || name.ends_with(b".") {
+        return None;
+    }
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let (base, mut sub) = match lower.split_once('.') {
+        Some((base, sub)) => (base.to_string(), Some(sub.to_string())),
+        None => (lower, None),
+    };
+    if rest.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+        // `[name "subsection"]`: the dotted form takes no quoted subsection.
+        if sub.is_some() {
+            return None;
+        }
+        rest = trim_start(rest).strip_prefix(b"\"")?;
+        let mut text = Vec::new();
+        let mut i = 0;
+        loop {
+            match rest.get(i)? {
+                b'\\' => {
+                    text.push(*rest.get(i + 1)?);
+                    i += 2;
+                }
+                b'"' => break,
+                b => {
+                    text.push(*b);
+                    i += 1;
+                }
+            }
+        }
+        sub = Some(String::from_utf8_lossy(&text).into_owned());
+        rest = &rest[i + 1..];
+    }
+    let rest = trim_start(rest.strip_prefix(b"]")?);
+    if !matches!(rest.first(), None | Some(b'#') | Some(b';')) {
+        return None;
+    }
+    Some((base, sub))
+}
+
+/// A key's name, lower case, and what follows it: a letter, then letters, digits and `-`.
+fn key_name(line: &[u8]) -> Option<(String, &[u8])> {
+    if !line.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let end = line
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-'))
+        .unwrap_or(line.len());
+    let (name, rest) = line.split_at(end);
+    Some((String::from_utf8_lossy(name).to_ascii_lowercase(), rest))
+}
+
+/// The names in the folder `dir`, sorted, without `.` and `..`; an error past [`MAX_ENTRIES`]
+/// names, so a huge folder is never held in memory. The folder is opened anew (`.`), not
+/// duplicated: a duplicate would share the caller's file offset, so a second listing would
+/// depend on the first having rewound it.
+fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
+    let own = open_dir(dir, ".").map_err(|e| format!("cannot list: {e}"))?;
+    let mut d = nix::dir::Dir::from_fd(own).map_err(|e| format!("cannot list: {e}"))?;
+    let mut names = Vec::new();
+    for entry in d.iter() {
+        let entry = entry.map_err(|e| format!("cannot list: {e}"))?;
+        let name: &CStr = entry.file_name();
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if names.len() >= MAX_ENTRIES {
+            return Err(format!("holds more than {MAX_ENTRIES} entries"));
+        }
+        names.push(OsStr::from_bytes(bytes).to_os_string());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The contents of the `.git` file `git worktree add` writes in the worktree `name` of the
+/// checkout whose `.git` is `main_git`: `gitdir: <main_git>/worktrees/<name>\n`.
+pub fn worktree_git_file(main_git: &Path, name: &str) -> Vec<u8> {
+    let mut line = b"gitdir: ".to_vec();
+    line.extend_from_slice(main_git.join("worktrees").join(name).as_os_str().as_bytes());
+    line.push(b'\n');
+    line
+}
+
+/// The hex SHA-256 of `bytes`, as a file's entry records it.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Is `path` absolute, its text exactly its components (no `.`, `..`, `//` or trailing `/`)?
+fn is_clean_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_twice_lists_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+        }
+        let fd = open_source(tmp.path()).unwrap();
+        let first = list(&fd).unwrap();
+        let second = list(&fd).unwrap();
+        assert_eq!(first, vec!["a", "b", "c"]);
+        assert_eq!(second, first);
+    }
+}
