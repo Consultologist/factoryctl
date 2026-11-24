@@ -83,7 +83,16 @@ sandbox holds; the root step runs as root and a refusal stops the session. **Don
 on 2026-11-23** (recorded in `reference/github-notes.md`): after a re-run the default check-run list
 drops the failed attempt; a workflow's `GITHUB_TOKEN` with `checks: write` can post a run under a
 required check's name (every run counts, so it cannot hide a failure); an `evaluate` ruleset's rules
-are not listed by `rules/branches`; a branch name with `/` works encoded and unencoded. Still to run:
+are not listed by `rules/branches`; a branch name with `/` works encoded and unencoded. **Done in an
+Ubuntu 26.04 container on 2026-11-24** (systemd 259, git 2.53.0, recorded in
+`reference/systemd-notes.md`; `tests/container/run.sh`): the real `factoryctl session` under the
+units it renders; `ExecStopPost=+` writes the final `exit <n>` line to the socket after the
+session ends (`exit -1` after a refusal by the root step, whose first line decides), and no
+process of the build user is left; the root step refuses with no baseline, a changed
+configuration, an instruction file above the checkout, an API key in the unit or a link out of its
+item, accepts on the owner's request and never twice, and takes a new standard worktree as no
+change; a connection that sends nothing is refused after 30 s; the git configs `git init` and `git
+worktree add` write pass the allow list. Still to run:
 
 | What | How |
 |---|---|
@@ -99,5 +108,4 @@ are not listed by `rules/branches`; a branch name with `/` works encoded and une
 | that `/run/user/<uid>` exists at boot for a lingering user with nobody logged in | the server, or the test container |
 | a lingering user unit at boot against network availability (the driver's first GitHub calls) | the server, a reboot during a run |
 | `systemctl --user` from `sudo -u <driver>` (without the user's own session) | the server |
-| `ExecStopPost=+` writing the final `exit <n>` line to the socket after the cgroup is killed (plan 3b) | the test container |
 

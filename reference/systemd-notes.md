@@ -49,3 +49,57 @@ session` that reported what it could see and do.
 Instances were named like `factoryctl-session-probe@0-1-202_93657-1002.service`; do not depend on
 the form. Not tested here: .NET, Playwright, Claude Code and git under the sandbox.
 
+
+## Tested 2026-11-24: the real session service
+
+The real `factoryctl` (release build of commit `aeba95d`, branch `plan-3b-session-service`) as the
+session service, with the socket and service units it renders (`src/units.rs`), installed as
+`factoryctl-session-m39.socket` and `factoryctl-session-m39@.service` (docs/07's names). An Ubuntu
+26.04.1 LTS container (`ubuntu:26.04`, image `sha256:d66b366dac61…`) running systemd **259**
+(259.9-0ubuntu0.1), git **2.53.0**, socat 1.8.1.1, privileged, with its own cgroup namespace, under
+Docker 29.10.0 on the owner's laptop. Users `builder` (uid 1001) and `driver` (uid 1002, in
+`factoryctl-drivers`); a root-owned config for build `m39`; a stub `claude` in `~builder/.local/bin`
+that prints two stream-json lines, leaves a `setsid sleep` behind and exits with a chosen code.
+Connections by `socat` sending `session m39 00`; accept requests by `factoryctl accept config m39`
+as `driver`. The test is `tests/container/run.sh`; two runs, 35 of 35 rows passed in each.
+
+| Row | Observed (the lines the client received) |
+|---|---|
+| socket file | `srw-rw---- root factoryctl-drivers` |
+| `builder` connects | `connect(…): Permission denied` |
+| `driver` connects, no baseline | ``factoryctl: refused no baseline: run `factoryctl accept config m39` ``, then `factoryctl: exit -1`; the stub did not run |
+| `accept config`, then a connection | `factoryctl: accepted <the request's nonce> first baseline`, then the session; `/var/lib/factoryctl/m39/baseline.json` root `0600`, its folder root `0700` |
+| the same accept request left in place, then a connection | `factoryctl: refused this accept request was already used: remove it and run factoryctl accept config m39 again`; the stub did not run |
+| a connection, nothing changed | `factoryctl: ready`; two housekeeping lines (the checkout has no remote, so the fetch fails); the stub's two lines, the first showing uid 1001, user `builder`, folder `/home/builder/Projects/m39`; then `factoryctl: exit 0`, the only exit line |
+| the same, with a drop-in setting `ExecStopPost=` empty | `factoryctl: ready` … the stub's lines, and **no** exit line: the `exit` line comes from `ExecStopPost=+`, and it reaches the socket |
+| the stub exits 7 | `factoryctl: ready` … then `factoryctl: exit 7` |
+| after each session (the stub left a `setsid sleep`) | no process of `builder` (`pgrep -u builder` empty); no instance of the service left |
+| `builder` edits `~/.claude/settings.json` | `factoryctl: refused the build user's configuration changed since it was accepted (…), 1 paths: ~/.claude/settings.json (changed)`; the stub did not run |
+| `CLAUDE.md` in the checkout's parent | `factoryctl: refused Claude Code instruction files above the checkout or the worktrees folder, which a build never uses: /home/builder/Projects/CLAUDE.md` |
+| `ANTHROPIC_API_KEY` set in a drop-in | `factoryctl: refused ANTHROPIC_API_KEY is set in the session service's environment: …` |
+| a link `~/.claude/rules/x -> /etc/shadow` | `factoryctl: refused cannot check the build user's configuration: home/.claude/rules/x: a link in the build user's configuration may point only within home/.claude/rules`; nothing of the target in the line |
+| a link `~/.claude/rules/a -> b`, `b` a file there | refused as a change (`~/.claude/rules/a (added), ~/.claude/rules/b (added)`), then after an accept `factoryctl: accepted <nonce> ~/.claude/rules/a (added), ~/.claude/rules/b (added)`, then `factoryctl: ready` |
+| `builder` runs `git worktree add -q ../worktrees/area-00 -b area-00` | the next connection: `factoryctl: ready` |
+| a connection that sends nothing | `factoryctl: ready` (the root step), then after 30 s `factoryctl: refused cannot read the request: no whole request line within 30 s`, then `factoryctl: exit 1`; the stub did not run (the client's reply ended 33 to 34 s after it connected) |
+
+Also seen:
+
+- **On a refusal by the root step, the exit line is `factoryctl: exit -1`, not `exit 3`.**
+  `ExecStopPost=+` still runs after a failed `ExecStartPre=`, and its environment then holds
+  `SERVICE_RESULT=exit-code` and no `EXIT_CODE` or `EXIT_STATUS` (the main process never ran); after
+  a session that exited 0 it held `EXIT_CODE=exited`, `EXIT_STATUS=0`, `SERVICE_RESULT=success`
+  (printed by a drop-in's `ExecStopPost=+/bin/sh -c "env …"`). The driver reads the reply by its
+  first line, so a refusal stays a refusal.
+- **After a refusal by the root step, the client's read ends with `Connection reset by peer`,**
+  after it has received both lines (every refusal row, in both runs). The request line the client
+  sent was never read by anyone, and the connection was closed with it unread. The driver's reader
+  (`src/session.rs`) keeps the first line's refusal and notes the read error in the session log.
+- The checkout's `.git/config` from `git init` (git 2.53.0) holds `core.repositoryformatversion`,
+  `core.filemode`, `core.bare`, `core.logallrefupdates`: all on factoryctl's allow list. `git
+  worktree add` wrote `.git/worktrees/area-00/` with `HEAD`, `ORIG_HEAD`, `commondir`, `gitdir`,
+  `index`, `logs/`, `refs/` and no `config.worktree`, and the worktree's `.git` file `gitdir:
+  /home/builder/Projects/m39/.git/worktrees/area-00`.
+- With no `origin` remote, housekeeping printed `housekeeping: git fetch --prune origin failed (exit
+  128): and the repository exists.`: the last line of git's two-line message, which does not say
+  what failed.
+- Instance names were like `factoryctl-session-m39@0-7-119_41236-1002.service`, as on 2026-11-21.
