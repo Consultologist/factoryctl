@@ -144,12 +144,23 @@ unchanged (the already-used row matches on its prefix, the new wording after it)
 
 `tests/container/home-probe.sh`, standalone (no factoryctl code): `tests/container/Dockerfile` built
 with placeholder files in place of factoryctl's binary, config and units, in an Ubuntu 26.04.1 LTS
-container (`ubuntu:26.04`, image `sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db`)
+container (`ubuntu:26.04`, image id (local) `sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db`)
 running systemd **259** (259.9-0ubuntu0.1), privileged, with its own cgroup namespace, under Docker
-29.10.0 on the owner's laptop. User `builder` (uid 1001, gid 1002). A hand-written socket-activated
-unit (`Accept=yes`), connected to with `socat`, twice per run:
+29.10.0 on a laptop. User `builder` (uid 1001, gid 1002). A hand-written socket-activated unit,
+connected to with `socat`, twice per run:
 
 ```ini
+# home-probe.socket
+[Socket]
+ListenStream=/run/home-probe.sock
+Accept=yes
+SocketMode=0600
+
+# home-probe@.service
+[Unit]
+CollectMode=inactive-or-failed
+
+[Service]
 User=builder
 StandardInput=socket
 StandardOutput=socket
@@ -168,22 +179,24 @@ ExecStartPre=+/usr/local/libexec/probe-pre
 ExecStart=/usr/local/libexec/probe-session
 ```
 
-Then one `Type=oneshot` unit per file-system setting, each with an `ExecStartPre=+` step reporting
-what it saw. Two runs at commit `615a63d`, **17 of 17** rows passed in each (a first version of the
-probe, which expected the root step to see the real home, failed that row in two runs; it was
-restated as row 6 below).
+Then one `Type=oneshot` unit per file-system setting (`User=builder`, the setting, an
+`ExecStartPre=+` step reporting what it saw, `ExecStart=/bin/true`). Three runs, two just before commit `20694ba`
+(which then changed one row's label only) and one at it: **17 of 17** rows passed in each. A first version of the probe,
+which expected the root step to see the real home, failed that row in two runs; the row was
+restated as row 6 below.
 
 | Row | Observed |
 |---|---|
 | the session's home | a tmpfs (`rw,nosuid,nodev … mode=700,uid=1001,gid=1002`), `builder:builder 700`, holding only `.cache` and `Projects` (the mount points systemd made), `.cache` holding only `ro`. The `TemporaryFileSystem=` options `mode=`, `uid=`, `gid=` worked as written |
 | `~/Projects` (`BindPaths=`) | the real folder (`builder:builder 755`, holding `m39`), writable; a file written there was on the host afterwards, and seen by the next session |
 | elsewhere in the home | `~/probe-elsewhere` and `~/.local/probe-elsewhere`, written by the session, were not on the host afterwards and were absent in the next session |
-| `~/.cache/ro` (`BindReadOnlyPaths=`) | readable; creating a file and appending to one both refused (`Permission denied`) |
+| `~/.cache/ro` (`BindReadOnlyPaths=`) | its source `/opt/probe-ro` owned by `builder` (a write to it by `builder` outside the unit succeeded); in the session readable, and creating a file and appending to one both refused with `Read-only file system`; its mount options `ro,nosuid,relatime` |
 | `LoadCredential=` of a file | `$CREDENTIALS_DIRECTORY/probe-token` (`/run/credentials/<instance>.service/`) held the file (same sha256) |
-| `LoadCredential=` of a **folder** | **loads every file in it**, each as a credential named `<id>_<file name>`: `LoadCredential=ssh:…/ssh` gave `ssh_example-one` and `ssh_example-two` (same sha256 as the sources). Every credential file was owned by root, mode `0440` |
-| `/etc/factoryctl/credentials` (root `0700`, files `0600`) from the session | `ls`: `Permission denied`; reading the file: refused. Only `$CREDENTIALS_DIRECTORY` holds the secrets |
+| `LoadCredential=` of a **folder** | **loads every file in it**, each as a credential named `<id>_<file name>`: `LoadCredential=ssh:…/ssh` gave `ssh_example-one` and `ssh_example-two` (same sha256 as the sources) |
+| the credential files | each owned by root, mode `0440`; the session (uid 1001) read every one of them (it computed their hashes) |
+| `/etc/factoryctl/credentials` (root `0700`, files `0600`) from the session | `ls`: `Permission denied`; reading the file: refused |
 | `claude` | `PATH=/usr/local/bin:/usr/bin`; `command -v claude` is `/usr/local/bin/claude`, `root:root 755`; it ran as uid 1001 (the Dockerfile's other stub, in the real `~/.local/bin`, was hidden by the tmpfs) |
-| **row 6: the root step (`ExecStartPre=+`)** | uid 0; it sees **the session's mount view**, not the real home: `/home/builder` is the tmpfs, holding `.cache` and `Projects`, with the mounts `/home/builder`, `/home/builder/.cache/ro`, `/home/builder/Projects`. A bound folder is the host's own: `~/Projects` and `~/Projects/m39` had the same `stat -c '%d:%i'` in the root step as on the host (`75:6292781`, `75:6292782`). It wrote files under `/var/lib/factoryctl/` and `/etc/factoryctl/templates/`, which were on the host afterwards (`ProtectSystem=strict` not applied to it). The real home was still reachable to it as `/proc/1/root/home/builder` (observed, not relied on) |
+| **row 6: the root step (`ExecStartPre=+`)** | uid 0; it sees **the session's mount view**, not the real home: `/home/builder` is the tmpfs, holding `.cache` and `Projects`, with the mounts `/home/builder`, `/home/builder/.cache/ro`, `/home/builder/Projects`. A bound folder is the host's own: `~/Projects` and `~/Projects/m39` had the same `stat -c '%d:%i'` in the root step as on the host (`75:6292781`, `75:6292782`). It wrote files under `/var/lib/factoryctl/` and `/etc/factoryctl/templates/`, which were on the host afterwards. The real home was listed by it as `/proc/1/root/home/builder` |
 | `TemporaryFileSystem=/srv/tfs`, a `+` step | **applied**: it saw an empty tmpfs at `/srv/tfs` (the host's folder holds a file) |
 | `BindPaths=/opt/bind-src:/srv/bind`, a `+` step | **applied**: it saw the bound folder's file at `/srv/bind` |
 | `BindReadOnlyPaths=/opt/side-ro:/srv/robind`, a `+` step | **applied**: it saw the bound folder's file at `/srv/robind` |
@@ -191,17 +204,15 @@ restated as row 6 below).
 | `ProtectSystem=strict`, a `+` step | not applied: it wrote under `/var/lib` and `/etc` |
 | `ProtectHome=tmpfs`, a `+` step | not applied: it saw the real `/home/builder` |
 
-**systemd 259's manual is not the whole story for `+`.** `systemd.service(5)` (259) says that with
+**systemd 259's manual does not describe this for `+`.** `systemd.service(5)` (259) says that with
 `+`, "the various file system namespacing options (such as `PrivateDevices=`, `PrivateTmp=`) are not
 applied to the invoked command line". Here `PrivateTmp=`, `ProtectSystem=` and `ProtectHome=` were
-not applied, but **`TemporaryFileSystem=`, `BindPaths=` and `BindReadOnlyPaths=` were**: the root
-step runs in the service's mount namespace with those mounts in place. This corrects the earlier
-"confirmed" in the first table above and in `docs/07-build-server.md` (the root step "without …
-file-system namespacing"), which holds for `PrivateTmp=` and `ProtectSystem=` only; docs/07 is
-changed in a later task of plan 3c. Plan 3c's root step does not need the real home: it reads the
-template (under `/etc`), the bound folders (the host's own directories) and the folders above the
-checkout.
+not applied to the `+` step, but **`TemporaryFileSystem=`, `BindPaths=` and `BindReadOnlyPaths=`
+were**: it saw those mounts. This corrects the "confirmed" in the first table above, and the root
+step "without … file-system namespacing" in `docs/07-build-server.md`: both hold for `PrivateTmp=`,
+`ProtectSystem=` and `ProtectHome=`, not for these three. (docs/07 is to be corrected in a later task
+of plan 3c.)
 
-The plan renders one `LoadCredential=` line per file, with the ids it chooses (`claude-token`,
-`gh-token`, `signing-key`, `ssh-<host-alias>`), rather than the folder form and its `<id>_<file>`
-names.
+*To verify (plan 3c, later task):* that the root step needs nothing from the real home beyond what
+the session's mount view shows it; and that one `LoadCredential=` line per file, with the plan's own
+ids, rather than the folder form, works as the unit renders it.
