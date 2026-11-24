@@ -21,7 +21,7 @@ use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
-use factoryctl::session::{SessionReply, SessionRun, SessionStarter};
+use factoryctl::session::{SessionReply, SessionRun, SessionStarter, StartError};
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
 use factoryctl::tamper::TamperFailure;
 use serde_json::{Value, json};
@@ -168,7 +168,7 @@ impl<'a> Watching<'a> {
 }
 
 impl SessionStarter for Watching<'_> {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String> {
+    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
         self.calls.set(self.calls.get() + 1);
         self.used_during
             .borrow_mut()
@@ -1590,4 +1590,34 @@ fn unreachable_socket_rechecks_before_the_retry() {
     assert_eq!(got, end(3, RunEndReason::Owner));
     assert_eq!(owner_event(&w).0, OwnerReason::StrayProcess);
     assert_eq!(starter.calls().len(), 1);
+}
+
+/// A failure after the request was sent may come after the session started: it counts as a
+/// session that ran (`session_ended` `failed`, the error as detail), is never retried, and
+/// stops for the owner (`config`) without `wait_minutes`.
+#[test]
+fn failure_after_connect_stops_without_retry() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err_after("writing the session log: disk full");
+    starter.push_session(exited(0), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(starter.calls().len(), 1);
+    assert!(w.clock.sleeps().is_empty());
+    assert_eq!(used(&w, "07"), 1);
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("disk full"), "{detail}");
+    let ended = events(&w)
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::SessionEnded { reason, detail, .. } => Some((reason, detail)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(ended.0, factoryctl::events::SessionEndReason::Failed);
+    assert!(ended.1.contains("disk full"), "{}", ended.1);
 }

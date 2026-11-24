@@ -80,8 +80,13 @@ fn request_words_checked_before_connecting() {
         ("m39", ""),
         ("m39", "a\t1"),
     ] {
-        let err = starter.session(build, area, &log).unwrap_err();
-        assert!(err.contains("request"), "{build:?} {area:?} gave {err}");
+        // Refused before anything is sent: no session ran.
+        match starter.session(build, area, &log).unwrap_err() {
+            StartError::NotConnected(err) => {
+                assert!(err.contains("request"), "{build:?} {area:?} gave {err}")
+            }
+            other => panic!("{build:?} {area:?}: want NotConnected, got {other:?}"),
+        }
     }
     assert!(starter.doctor("m 39").unwrap_err().contains("request"));
 }
@@ -333,8 +338,12 @@ fn socket_missing() {
     let path = t.path().join("session-m39.sock");
     let starter = SocketStarter { path: path.clone() };
     let log = t.path().join("log.jsonl");
-    let err = starter.session("m39", "a1", &log).unwrap_err();
-    assert!(err.contains(&path.display().to_string()), "{err}");
+    match starter.session("m39", "a1", &log).unwrap_err() {
+        StartError::NotConnected(err) => {
+            assert!(err.contains(&path.display().to_string()), "{err}")
+        }
+        other => panic!("want NotConnected, got {other:?}"),
+    }
     assert!(!log.exists(), "no log for a session that never connected");
     let err = starter.doctor("m39").unwrap_err();
     assert!(err.contains(&path.display().to_string()), "{err}");
@@ -556,4 +565,18 @@ fn end_reason_skips_huge_lines() {
         end_reason(&SessionReply::Exited(1), &path),
         SessionEndReason::UsageLimit
     );
+}
+
+/// A failure once the request was sent (here, the session log cannot be opened) may come after
+/// the session started: `AfterConnect`, never retried as if no session ran.
+#[test]
+fn failure_after_connect_is_after_connect() {
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
+    let log = t.path().join("no-such-folder").join("log.jsonl");
+    match (SocketStarter { path }).session("m39", "a1", &log) {
+        Err(StartError::AfterConnect(e)) => assert!(e.contains("session log"), "{e}"),
+        other => panic!("want AfterConnect, got {other:?}"),
+    }
+    let _ = handle.join();
 }

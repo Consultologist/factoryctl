@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
-use factoryctl::session::{SessionRun, SessionStarter};
+use factoryctl::session::{SessionRun, SessionStarter, StartError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +28,7 @@ pub fn fixture_build(tmp: &Path) -> BuildConfig {
 }
 
 /// A scripted session's result, and the lines it writes to its log.
-type ScriptedSession = (Result<SessionRun, String>, Vec<String>);
+type ScriptedSession = (Result<SessionRun, StartError>, Vec<String>);
 /// A scripted doctor's lines and exit code, or its error.
 pub type DoctorAnswer = Result<(Vec<String>, i32), String>;
 
@@ -56,12 +56,21 @@ impl FakeStarter {
         self.runs.lock().unwrap().push_back((Ok(run), lines));
     }
 
-    /// The next session call fails with `err` (no connection).
+    /// The next session call fails with `err` before connecting (no session ran).
     pub fn push_session_err(&self, err: &str) {
         self.runs
             .lock()
             .unwrap()
-            .push_back((Err(err.to_string()), Vec::new()));
+            .push_back((Err(StartError::NotConnected(err.to_string())), Vec::new()));
+    }
+
+    /// The next session call fails with `err` after the request was sent (a session may have
+    /// run).
+    pub fn push_session_err_after(&self, err: &str) {
+        self.runs
+            .lock()
+            .unwrap()
+            .push_back((Err(StartError::AfterConnect(err.to_string())), Vec::new()));
     }
 
     pub fn push_doctor(&self, answer: DoctorAnswer) {
@@ -81,15 +90,15 @@ impl Default for FakeStarter {
 }
 
 impl SessionStarter for FakeStarter {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String> {
+    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
         self.calls
             .lock()
             .unwrap()
             .push((build.to_string(), area.to_string()));
         let Some((run, lines)) = self.runs.lock().unwrap().pop_front() else {
-            return Err(format!(
+            return Err(StartError::NotConnected(format!(
                 "FakeStarter: no session scripted for {build} {area}"
-            ));
+            )));
         };
         if !lines.is_empty() {
             use std::io::Write;

@@ -60,10 +60,28 @@ pub struct SessionRun {
     pub accepted: Option<String>,
 }
 
+/// Why a session call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartError {
+    /// Nothing reached the service (no socket, a refused or timed-out connect, a request not
+    /// sent or refused before sending): no session ran. Safe to try again.
+    NotConnected(String),
+    /// Something failed after the request was sent: a session may have run. Never retried.
+    AfterConnect(String),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartError::NotConnected(e) | StartError::AfterConnect(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Starts work as the build user. `SocketStarter` is the real one; tests script a fake.
 pub trait SessionStarter {
     /// Runs one session of `area`, writing its output to `log` as it arrives.
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String>;
+    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError>;
     /// The build user's side of `doctor`: its check lines and its exit code.
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String>;
 }
@@ -184,19 +202,28 @@ impl SocketStarter {
 }
 
 impl SessionStarter for SocketStarter {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, String> {
-        check_word("build", build)?;
-        check_word("area", area)?;
-        let stream = self.connect(&format!("session {build} {area}\n"))?;
+    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
+        check_word("build", build).map_err(StartError::NotConnected)?;
+        check_word("area", area).map_err(StartError::NotConnected)?;
+        let stream = self
+            .connect(&format!("session {build} {area}\n"))
+            .map_err(StartError::NotConnected)?;
+        // From here the request was sent: a session may be running.
         // Opened only once connected: an unreachable socket leaves no empty log.
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(log)
-            .map_err(|e| format!("cannot open the session log {}: {e}", log.display()))?;
+            .map_err(|e| {
+                StartError::AfterConnect(format!(
+                    "cannot open the session log {}: {e}",
+                    log.display()
+                ))
+            })?;
         let mut sink = |bytes: &[u8]| -> io::Result<()> { file.write_all(bytes) };
-        let outcome = read_reply(BufReader::new(stream), &mut sink)
-            .map_err(|e| format!("writing the session log {}: {e}", log.display()))?;
+        let outcome = read_reply(BufReader::new(stream), &mut sink).map_err(|e| {
+            StartError::AfterConnect(format!("writing the session log {}: {e}", log.display()))
+        })?;
         Ok(outcome.run)
     }
 

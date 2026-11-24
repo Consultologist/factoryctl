@@ -28,7 +28,9 @@ use crate::gate::run::Clock;
 use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
-use crate::session::{SessionReply, SessionStarter, end_reason, socket_path};
+use crate::session::{
+    SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
+};
 use crate::state::{
     Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_stop,
 };
@@ -343,76 +345,93 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     );
     let mut result = d.starter.session(&d.cfg.name, area, &log);
-    // Never connected (or failed before its reply could be read): once more a minute later,
-    // after the checks again, still as this one session; twice is the owner's.
+    // The accept request is spent by the call that just returned, before any retry.
+    let mut withdrawn = match spend_request(d, &log, had_request, &result)? {
+        Ok(w) => w,
+        Err(e) => {
+            session_over(d, status);
+            let (code, reason) = result_end(&result, &log);
+            emit(d, ended_with(code, reason, String::new()))?;
+            return owner(d, area, OwnerReason::Config, e);
+        }
+    };
+    let socket = socket_path(&d.cfg.name);
+    let after = |e: &str| {
+        format!(
+            "the session failed after connecting to {}: {e}; it may have run, so it is counted \
+             and not tried again",
+            socket.display()
+        )
+    };
+    // Nothing reached the service: once more a minute later, after the checks again, still as
+    // this one session; twice is the owner's. A failure after connecting may come from a
+    // session that ran: never retried.
     let mut stop: Option<(OwnerReason, String)> = None;
-    if let Err(e) = &result {
-        note(
-            &log,
-            &format!("factoryctl-driver: the session did not run: {e}; trying again in a minute"),
-        );
-        d.clock.sleep(RETRY);
-        match before_session(d) {
-            Err(why) => stop = Some(why),
-            Ok(_) => {
-                result = d.starter.session(&d.cfg.name, area, &log);
-                if let Err(e) = &result {
-                    stop = Some((
-                        OwnerReason::Config,
-                        format!(
-                            "the session socket {} could not be reached, twice a minute apart: {e}",
-                            socket_path(&d.cfg.name).display()
-                        ),
-                    ));
+    match &result {
+        Ok(_) => {}
+        Err(StartError::AfterConnect(e)) => stop = Some((OwnerReason::Config, after(e))),
+        Err(StartError::NotConnected(e)) => {
+            note(
+                &log,
+                &format!(
+                    "factoryctl-driver: the session did not run: {e}; trying again in a minute"
+                ),
+            );
+            d.clock.sleep(RETRY);
+            match before_session(d) {
+                Err(why) => stop = Some(why),
+                Ok(_) => {
+                    result = d.starter.session(&d.cfg.name, area, &log);
+                    match spend_request(d, &log, false, &result)? {
+                        Ok(w) if w.is_empty() => {}
+                        Ok(w) => withdrawn = w,
+                        Err(e) => {
+                            session_over(d, status);
+                            let (code, reason) = result_end(&result, &log);
+                            emit(d, ended_with(code, reason, String::new()))?;
+                            return owner(d, area, OwnerReason::Config, e);
+                        }
+                    }
+                    match &result {
+                        Ok(_) => {}
+                        Err(StartError::AfterConnect(e)) => {
+                            stop = Some((OwnerReason::Config, after(e)));
+                        }
+                        Err(StartError::NotConnected(e)) => {
+                            stop = Some((
+                                OwnerReason::Config,
+                                format!(
+                                    "the session socket {} could not be reached, twice a minute \
+                                     apart: {e}",
+                                    socket.display()
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         }
     }
-    // The session has ended: driver.json no longer shows one running. A failed write is only
-    // printed: the next session's write, before it starts, stops the run if it fails too.
-    status.session = None;
-    status.session_started = None;
-    if let Err(e) = status.write(d.paths) {
-        eprintln!("factoryctl: {e}");
-    }
-    // The request is removed after every session that had one, on every path: accepted by
-    // the root step (`config_accepted`), or not used and withdrawn, so a leftover request can
-    // never be accepted by a later session.
-    let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
-    let mut withdrawn = String::new();
-    if had_request || accepted.is_some() {
-        if let Err(e) = remove_accept_request(d.paths) {
-            let (code, reason) = match &result {
-                Ok(run) => ended_as(&run.reply, &log),
-                Err(_) => (NO_EXIT_CODE, SessionEndReason::Failed),
-            };
-            emit(d, ended_with(code, reason, String::new()))?;
-            return owner(d, area, OwnerReason::Config, e);
-        }
-        match accepted {
-            Some(paths) => emit(d, Event::ConfigAccepted { paths })?,
-            None => {
-                withdrawn = format!(
-                    "the accept request was not used and was withdrawn: run `factoryctl accept \
-                     config {}` again",
-                    d.cfg.name
-                );
-                note(&log, &format!("factoryctl-driver: {withdrawn}"));
-            }
-        }
-    }
+    session_over(d, status);
     let ended =
         |exit_code: i32, reason: SessionEndReason| ended_with(exit_code, reason, withdrawn.clone());
     let reply = match (result, stop) {
         (Ok(run), None) => run.reply,
         (result, stop) => {
-            if let Err(e) = result {
+            let mut detail = withdrawn.clone();
+            if let Err(e) = &result {
                 note(
                     &log,
                     &format!("factoryctl-driver: the session did not run: {e}"),
                 );
+                if let StartError::AfterConnect(e) = e {
+                    detail = join_detail(e, &withdrawn);
+                }
             }
-            emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
+            emit(
+                d,
+                ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
+            )?;
             let (reason, why) =
                 stop.unwrap_or((OwnerReason::Config, "the session did not run".to_string()));
             return owner(d, area, reason, why);
@@ -431,10 +450,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         SessionReply::LateRefused(why) => {
             let said = format!("the service said refused: {why} (unverified)");
             note(&log, &format!("factoryctl-driver: {said}"));
-            let detail = match withdrawn.as_str() {
-                "" => said,
-                w => format!("{said}; {w}"),
-            };
+            let detail = join_detail(&said, &withdrawn);
             emit(
                 d,
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
@@ -447,6 +463,66 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             emit(d, ended(code, reason))?;
             wait(d);
             Ok(())
+        }
+    }
+}
+
+/// `first; second`, or `first` alone when `second` is empty.
+fn join_detail(first: &str, second: &str) -> String {
+    match second {
+        "" => first.to_string(),
+        s => format!("{first}; {s}"),
+    }
+}
+
+/// The session has ended: `driver.json` no longer shows one running. A failed write is only
+/// printed: the next session's write, before it starts, stops the run if it fails too.
+fn session_over(d: &Driver, status: &mut DriverStatus) {
+    status.session = None;
+    status.session_started = None;
+    if let Err(e) = status.write(d.paths) {
+        eprintln!("factoryctl: {e}");
+    }
+}
+
+/// `session_ended`'s exit code and reason for a session call's result.
+fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, SessionEndReason) {
+    match result {
+        Ok(run) => ended_as(&run.reply, log),
+        Err(_) => (NO_EXIT_CODE, SessionEndReason::Failed),
+    }
+}
+
+/// Spends the accept request after a session call: removed when there was one (`had`) or the
+/// root step accepted. Accepted: `config_accepted`, and an empty note. Not used: withdrawn,
+/// noted in the session log, and the note returned for `session_ended`. A removal that fails
+/// is the inner `Err`, for the owner.
+fn spend_request(
+    d: &Driver,
+    log: &Path,
+    had: bool,
+    result: &Result<SessionRun, StartError>,
+) -> Step<Result<String, String>> {
+    let accepted = result.as_ref().ok().and_then(|r| r.accepted.clone());
+    if !had && accepted.is_none() {
+        return Ok(Ok(String::new()));
+    }
+    if let Err(e) = remove_accept_request(d.paths) {
+        return Ok(Err(e));
+    }
+    match accepted {
+        Some(paths) => {
+            emit(d, Event::ConfigAccepted { paths })?;
+            Ok(Ok(String::new()))
+        }
+        None => {
+            let w = format!(
+                "the accept request was not used and was withdrawn: run `factoryctl accept \
+                 config {}` again",
+                d.cfg.name
+            );
+            note(log, &format!("factoryctl-driver: {w}"));
+            Ok(Ok(w))
         }
     }
 }
