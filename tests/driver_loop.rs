@@ -149,6 +149,8 @@ struct Watching<'a> {
     stop_at: Option<(usize, StopMode)>,
     calls: Cell<usize>,
     used_during: RefCell<Vec<u32>>,
+    /// `driver.json`'s session number and start during each call.
+    status_during: RefCell<Vec<(Option<u32>, Option<String>)>>,
 }
 
 impl<'a> Watching<'a> {
@@ -159,6 +161,7 @@ impl<'a> Watching<'a> {
             stop_at: None,
             calls: Cell::new(0),
             used_during: RefCell::new(Vec::new()),
+            status_during: RefCell::new(Vec::new()),
         }
     }
 }
@@ -169,6 +172,10 @@ impl SessionStarter for Watching<'_> {
         self.used_during
             .borrow_mut()
             .push(Counts::load(self.paths).unwrap().used(area));
+        let status = DriverStatus::read(self.paths).unwrap().unwrap();
+        self.status_during
+            .borrow_mut()
+            .push((status.session, status.session_started));
         if let Some((at, mode)) = self.stop_at
             && at == self.calls.get()
         {
@@ -505,7 +512,8 @@ fn session_then_merge() {
         }));
     let status = DriverStatus::read(&w.paths).unwrap().unwrap();
     assert_eq!(status.area.as_deref(), Some("07"));
-    assert_eq!(status.session, Some(1));
+    // The session has ended: driver.json no longer shows one running.
+    assert_eq!((status.session, status.session_started), (None, None));
     assert_eq!(status.mode, Mode::Foreground);
     assert_eq!(status.last_exit, Some(0));
 }
@@ -1255,4 +1263,39 @@ fn pr_in_gate_and_owner_events() {
         Some((OwnerReason::ProtectedPath, Some(17))),
         "stopped_for_owner"
     );
+}
+
+/// `driver.json` shows the running session while it runs, and none once it has ended.
+#[test]
+fn driver_json_shows_the_running_session() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = Watching::new(&w.paths);
+    starter.inner.push_session(exited(0), &[]);
+    starter.inner.push_session(exited(1), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    let start = Some("2026-11-23T12:00:00Z".to_string());
+    assert_eq!(
+        *starter.status_during.borrow(),
+        [(Some(1), start.clone()), (Some(2), start)]
+    );
+    let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+    assert_eq!((status.session, status.session_started), (None, None));
+    assert_eq!(status.last_exit, Some(4));
+}
+
+/// The state folder is made before the first event; when it cannot be, exit 5 `setup`.
+#[test]
+fn state_folder_unusable_exits_5() {
+    let w = world(&["07"]);
+    std::fs::remove_dir_all(w.paths.logs()).unwrap();
+    std::fs::write(w.paths.logs(), "not a folder").unwrap();
+    let starter = FakeStarter::new();
+    let got = run(&w, FakeGh::new(), &starter, &Parts::good(), None);
+    assert_eq!(got, end(5, RunEndReason::Setup));
+    assert_eq!(names(&w), ["run_ended"]);
+    assert!(starter.calls().is_empty());
 }

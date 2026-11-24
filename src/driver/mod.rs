@@ -85,8 +85,9 @@ enum Halt {
 type Step<T = ()> = Result<T, Halt>;
 
 /// Runs the build's areas from `from` (the first area when `None`) to the last. `run_started`
-/// is the first event and `run_ended` the last, on every path; `driver.json`'s `last_exit` is
-/// the code returned.
+/// is the first event and `run_ended` the last, on every path, except that a state folder that
+/// cannot be made ends the run (exit 5) before `run_started`; `driver.json`'s `last_exit` is the
+/// code returned.
 pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
     let mut status = DriverStatus {
         run: d.log.run().to_string(),
@@ -118,6 +119,10 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
 }
 
 fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
+    if let Err(e) = d.paths.ensure() {
+        eprintln!("factoryctl: {}: {e}", d.paths.dir.display());
+        return Err(Halt::End(RunEndReason::Setup));
+    }
     let ids = &d.cfg.areas.ids;
     let start = match from {
         None => Some(0),
@@ -149,10 +154,6 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             areas: todo.to_vec(),
         },
     )?;
-    if let Err(e) = d.paths.ensure() {
-        eprintln!("factoryctl: {}: {e}", d.paths.dir.display());
-        return Err(Halt::End(RunEndReason::Setup));
-    }
     for area in todo {
         run_area(d, area, status)?;
     }
@@ -331,7 +332,15 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         exit_code,
         reason,
     };
-    let reply = match d.starter.session(&d.cfg.name, area, &log) {
+    let result = d.starter.session(&d.cfg.name, area, &log);
+    // The session has ended: driver.json no longer shows one running. A failed write is only
+    // printed: the next session's write, before it starts, stops the run if it fails too.
+    status.session = None;
+    status.session_started = None;
+    if let Err(e) = status.write(d.paths) {
+        eprintln!("factoryctl: {e}");
+    }
+    let reply = match result {
         Ok(run) => run.reply,
         Err(e) => {
             note(&log, &format!("factoryctl: the session did not run: {e}"));
