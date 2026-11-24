@@ -14,8 +14,10 @@ sessions through a socket-activated systemd service, with no sudo rule (**Decide
 ## Accounts
 
 **Decided:** one admin and two regular users. The existing build user (`<builder>`) keeps the
-sessions, since its Claude Code login, deploy keys, signing key and checkouts are already set up
-there; the driver user (`<driver>`) is new.
+sessions and its checkouts; the driver user (`<driver>`) is new. **Since plan 3c** (Decided,
+2026-11-24) the build user's Claude Code login, deploy keys and signing key move out of its home,
+into a root-owned credentials folder that systemd hands to each session
+([the session's home](#the-sessions-home-and-its-credentials)).
 
 **Why a second unprivileged account:** a session runs as `<builder>`, so it can read and write
 everything `<builder>` owns. The driver holds what a session must not reach: the token that can
@@ -34,8 +36,8 @@ A plain account with no sudo is the simplest of the three and gives the least aw
 | Account | Purpose | Rights |
 |---|---|---|
 | `<admin>` | you, administering the server | sudo **with a password**; SSH with key + password + TOTP |
-| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (`<builder>`'s Claude Code and git configuration is read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
-| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); the deploy keys, the signing key, the Claude Code login, the session token |
+| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `stage`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant`, `stage` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (the sessions' configuration, the template, and the repositories' `.git` are read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
+| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
 
 ```bash
 sudo adduser --disabled-password --gecos "" <driver>
@@ -59,7 +61,8 @@ changed to it, cancels an ACL entry: the ACL's mask follows the file's group bit
 tested: `user:<driver>:r-x  #effective:---`). Git writes files group-readable, so the checkouts are
 readable; Claude Code writes `~/.claude.json` as `0600` and `~/.claude/plugins/` as `700`, so its
 configuration is not. That is read by the session service's root step instead
-([the session service](#the-session-service)). `~/.gnupg` and `~/.ssh` get no ACL. When the driver
+([the session service](#the-session-service)); since plan 3c it is the root-owned template, which
+the driver user can read too. `~/.gnupg` and `~/.ssh` get no ACL. When the driver
 cannot read a file of a checkout, the tamper check fails and the build stops: it fails safe.
 
 - Remove any `NOPASSWD` sudo rule for `<admin>` (cloud images ship one, in
@@ -126,8 +129,8 @@ CollectMode=inactive-or-failed
 [Service]
 User=<builder>
 Environment=FACTORYCTL_BUILD=<build>
-# the system PATH does not include ~/.local/bin, where claude is installed
-Environment=PATH=/home/<builder>/.local/bin:/usr/local/bin:/usr/bin
+# the system's tools alone: nothing of the home is on the PATH
+Environment=PATH=/usr/local/bin:/usr/bin
 # as root ("+"): fingerprint the build user's configuration, refuse on a change
 ExecStartPre=+/usr/bin/factoryctl session --fingerprint
 ExecStart=/usr/bin/factoryctl session
@@ -140,12 +143,29 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
-# the whole system read-only, /home included; then the build user's home writable again
+# the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
-ReadWritePaths=/home/<builder>
+TemporaryFileSystem=/home/<builder>:mode=0700,uid=<builder uid>,gid=<builder gid>
+# one line per [home] binds folder
+BindPaths=/home/<builder>/Projects
+# one line per [home] read_only_binds target: <source>:<target>
+BindReadOnlyPaths=/opt/ms-playwright:/home/<builder>/ms-playwright
+# one line per credential file
+LoadCredential=claude-token:/etc/factoryctl/credentials/<build>/claude-token
+LoadCredential=gh-token:/etc/factoryctl/credentials/<build>/gh-token
+LoadCredential=signing-key:/etc/factoryctl/credentials/<build>/signing-key
+LoadCredential=ssh-<host-alias>:/etc/factoryctl/credentials/<build>/ssh/<host-alias>
+# only the binds are writable
+ReadWritePaths=/home/<builder>/Projects
 ```
 
-**Open (2026-11-24):** the unit's `PATH` includes `~/.local/bin`, where a session can plant a `git` or `claude`. Plan 3c is to remove it ([10](10-open-questions.md), question 28; [06](06-safety.md#the-persistence-gap-open)).
+**The session's home in the unit (Decided, plan 3c; rendered by `src/units.rs`, tested in the
+container on 2026-11-24).** The `PATH` holds no folder of the home, so a planted `git` or `claude`
+is never found. Every value is checked before rendering, as below; a credential id is
+`[A-Za-z0-9._-]+`, not starting with `.`, at most 255 long, given once (`ssh-<host-alias>` loads
+`ssh/<host-alias>`; an alias with capitals and dots, `github-Repo.x`, loaded); the session home's
+owner must not be root. One `LoadCredential=` line per file, with these ids, not systemd's folder
+form (which names each file `<id>_<file>`), so each credential is named explicitly.
 
 Then `sudo systemctl daemon-reload && sudo systemctl enable --now factoryctl-session-<build>.socket`.
 
@@ -166,11 +186,17 @@ EXIT_STATUS=0 SERVICE_RESULT=success`; after a refusal by the root step only
 (`reference/systemd-notes.md`).
 
 **The root step** (`ExecStartPre=+`, **Decided**, question 22; the `+` prefix runs that command
-with full privileges, without `User=`, `Group=` or file-system namespacing such as `PrivateTmp=`,
-while the other lines still run as `User=`: *confirmed*): `factoryctl session --fingerprint`
-reads the build user's configuration as root, compares it with the baseline in
-`/var/lib/factoryctl/<build>/baseline.json`, writes the result to the socket for the driver, and
-exits 3 on a change, so the session does not start
+with full privileges, without `User=` or `Group=`, while the other lines still run as `User=`:
+*confirmed*). **Corrected (plan 3c build, 2026-11-24):** this said the `+` step also runs without
+the unit's file-system namespacing, "*confirmed*". Observed under systemd 259, it does not apply
+`PrivateTmp=`, `ProtectSystem=` or `ProtectHome=` to it, but **does** apply `TemporaryFileSystem=`,
+`BindPaths=` and `BindReadOnlyPaths=`, despite its manual: the root step sees the session's mount
+view, the tmpfs home with the binds, whose folders are the host's own
+([06](06-safety.md#6-the-tamper-check-before-every-session),
+[`reference/systemd-notes.md`](../reference/systemd-notes.md)). `factoryctl session --fingerprint`
+reads the template and the persistent folders' repositories as root, compares them with the
+baseline in `/var/lib/factoryctl/<build>/baseline.json`, writes the result to the socket for the
+driver, and exits 3 on a change, so the session does not start
 ([06](06-safety.md#the-root-steps-decision)).
 To accept a change, the owner runs `factoryctl accept config <build>`: the driver
 leaves a request in its own state (which a session cannot write), and the root step records the new
@@ -184,9 +210,15 @@ baseline and prints what changed. It reads no network and runs nothing it reads.
 | a session cannot leave its control group | writing its process id to the root cgroup's or `user.slice`'s `cgroup.procs`: `Permission denied` |
 | a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` failed, and `user@<uid>.service` stayed inactive |
 | the sandbox holds, and leaves the home writable | `/etc` and `/usr/local` not writable, `/home/<builder>` writable, `/var/lib/factoryctl/` not writable, a private `/tmp`. *Still to try with a real build*: .NET, Playwright, Claude Code and git under it (add `ReadWritePaths=` where they write) |
-| the root step runs as root, outside the sandbox, and only it | the `ExecStartPre=+` step ran as `root` (uid 0), read a `0600` file of `<builder>`'s, wrote the baseline under `/var/lib/factoryctl/`, and saw the real `/tmp`; the session itself ran as `<builder>` |
+| the root step runs as root, outside the sandbox (`PrivateTmp=`, `ProtectSystem=`; the mounts of plan 3c do apply to it, above), and only it | the `ExecStartPre=+` step ran as `root` (uid 0), read a `0600` file of `<builder>`'s, wrote the baseline under `/var/lib/factoryctl/`, and saw the real `/tmp`; the session itself ran as `<builder>` |
 | a refusing root step stops the session | the root step exited 3: its message reached the driver, the connection closed, and the session never started ("Control process exited, status=3") |
 | a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `build_user`, and the socket is enabled only after `init` (in factoryctl's own tests) |
+
+**Tested again on 2026-11-24 with the session's home of plan 3c** (`tests/container/run.sh`, 109 of
+109 rows; `reference/systemd-notes.md`): nothing a session wrote outside `~/Projects` reached the
+next session; the home was a tmpfs, `<builder>` `0700`; the binds writable, the read-only binds and
+the pre-filled cache read-only; `/etc/factoryctl/credentials` unreadable by the session; a planted
+`git` or `claude` never ran.
 
 The container was privileged, with its own cgroup namespace; the server's own systemd and AppArmor
 may differ in detail, so `doctor`'s "session service" check makes a test request on the server
@@ -219,6 +251,37 @@ Fixing the user keeps root code to the least, and makes "which user runs this" a
 read in the unit files rather than a decision made while running, in line with the rest of the
 design, where safety comes from a fixed setup rather than checks inside a program. The cost is one
 more socket and service per role, written once by `setup` and unchanged during a run.
+
+### The session's home and its credentials
+
+**Decided (plan 3c, 2026-11-24).** Each session starts in an empty home filled from a root-owned
+template, so nothing it writes there outlives it ([06](06-safety.md#the-sessions-home-plan-3c)).
+Plan 4's `init` and `setup` create these; until then they are made by hand, as the container test
+does:
+
+| Path | Owner and mode | Holds |
+|---|---|---|
+| `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
+| `/etc/factoryctl/credentials/<build>/` | root `0700`, files `0600` | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
+| `/usr/local/bin/claude` | root, not writable by group or others, its folders too | Claude Code, root-owned outside the home, auto-update off; how its native single binary is installed so is *to verify* ([10](10-open-questions.md#still-to-test)) |
+| toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions | found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
+
+- **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
+  nothing about the login lives in the home. Its validity (about a year) is *to verify*; the owner
+  renews it, and `doctor` (plan 4) is to warn ahead of expiry.
+- **The tools are checked on every session:** `/usr/local/bin/claude`, `/usr/bin/git`,
+  `/usr/bin/ssh`, `/usr/bin/gh`, `/usr/bin/gpg` and `/usr/bin/sh`, and every folder up to `/`, are
+  root-owned and not writable by group or others (on Ubuntu 26.04 `/usr/local` and `/usr/local/bin`
+  are `root:root 0755`; an older Debian's `2775 root:staff` would be refused). `/usr/bin/sh`, not
+  `/bin/sh`: on a merged-`/usr` system `/bin` is a link.
+- **What a session gets:** the deploy keys in `~/.ssh/<host-alias>` (`0600`), the signing key
+  imported into `~/.gnupg` from standard input, and the two tokens in `claude`'s environment only
+  (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`). **A session can read its tokens and keys:** gh runs under
+  `claude`'s Bash tool, which passes its environment on. The tokens belong to machine accounts with
+  narrow permissions ([06](06-safety.md#10-the-accounts)).
+- **The build user's real home** stays, for interactive logins and setup; no session sees it. Plan
+  4's `doctor` is to warn when it holds Claude Code or git configuration that differs from the
+  template.
 
 ## SSH
 
@@ -332,14 +395,14 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 
 | What | How | Why |
 |---|---|---|
-| **Git over SSH, one deploy key per repository** | `~/.ssh/deploy_<repo>`, registered on that repository with write access; an SSH host alias `github-<repo>` per key | a leaked key reaches one repository |
-| **URL rewriting** | `git config --global url."git@github-<repo>:<org>/<repo>".insteadOf` for the `https://`, `git@` and `ssh://` forms | submodules (whose `.gitmodules` use https) fetch and push through the right key |
-| **GitHub's host keys** | taken from `https://api.github.com/meta` into `known_hosts` | not trusted on first use |
-| **The session token** (`<builder>`'s `gh`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents, Metadata and Checks: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets or Actions at all | issues, comments, labels, opening PRs, reading checks |
+| **Git over SSH, one deploy key per repository** | since plan 3c, `/etc/factoryctl/credentials/<build>/ssh/github-<repo>` (root `0600`), placed at `~/.ssh/github-<repo>` in each session; registered on that repository with write access; an SSH host alias `github-<repo>` per key, in the template's `.ssh/config` | a leaked key reaches one repository |
+| **URL rewriting** | `url."git@github-<repo>:<org>/<repo>".insteadOf` for the `https://`, `git@` and `ssh://` forms, in the template's `.gitconfig` | submodules (whose `.gitmodules` use https) fetch and push through the right key |
+| **GitHub's host keys** | taken from `https://api.github.com/meta` into the template's `.ssh/known_hosts` (ssh may add more keys to a session's copy, which vanishes) | not trusted on first use |
+| **The session token** (`<builder>`'s `gh`; since plan 3c the credential `gh-token`, given to `claude` as `GH_TOKEN`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents, Metadata and Checks: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets or Actions at all | issues, comments, labels, opening PRs, reading checks |
 | **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata and Checks: read (Metadata covers the branch rules and rulesets: *confirmed*); **read-only** Administration, Secrets and Actions (**Decided**, question 21) | merges, the `built` label and comment, creating the integration branch; `doctor`'s checks of interaction limits (Administration), secrets (Secrets, names only) and environments (Actions) |
 | **Neither token** | **write** on Administration, Workflows, Secrets or Actions, or any organisation permission | a token that can change rulesets or secrets would undo the rest. A token cannot report its own permissions (*confirmed*), so this is a setup step to follow, not something `doctor` can prove |
 | **Organisation approval** | an organisation can require its owners to approve a fine-grained token, by default (*confirmed*); until then the token reads public resources only | approve both tokens before the first run |
-| **`gh` uses SSH for git** | `gh config set git_protocol ssh` for `<builder>` | git operations go through the deploy keys, never the token |
+| **`gh` uses SSH for git** | `git_protocol: ssh` in the template's gh configuration | git operations go through the deploy keys, never the token |
 | **Secrets in environments only** | in every repository the build pushes to, secrets live in environments whose deployment branches are limited to `main`; no repository-level secrets | a workflow file pushed to an area branch runs without reaching them ([06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) |
 | **Rulesets** | `main` and the integration branch: pull request, required checks, block force pushes, **block deletion**; a **tag ruleset** blocking tag creation, update and deletion except for the owner | the deploy keys can push anything a ruleset does not stop |
 | **Interaction limits** | the repository's interactions limited to collaborators while a build runs, for six months (the longest; limits expire, *confirmed*), renewed before they end (`doctor` warns a month ahead) | sessions read issue comments ([06](06-safety.md#9-comments-from-strangers)) |
@@ -351,18 +414,23 @@ same steps; the script is the reference until then.
 ## Signing
 
 `<builder>` signs every commit with a GPG key of its own (AI attribution in commit messages is
-allowed for this key only, by the owner's choice). `git config --global commit.gpgsign true` and
-`user.signingkey`. The key's public half is added to the owner's GitHub account. **Note the key's
-expiry date**: an expired key stops every commit, and so the build.
+allowed for this key only, by the owner's choice). `commit.gpgsign true` and `user.signingkey` in
+the template's `.gitconfig`; since plan 3c the key is the credential `signing-key` (ASCII-armoured,
+no passphrase), imported into each session's fresh `~/.gnupg` (tested with GnuPG 2.4.8: imported
+unattended, commits signed). The key's public half is added to the owner's GitHub account. **Note
+the key's expiry date**: an expired key stops every commit, and so the build.
 
 ## Claude Code
 
-- **Logged in with the subscription** (`claude auth status`: `authMethod: claude.ai`).
-  `claude -p` draws from the same plan limits as interactive use.
+- **Logged in with the subscription,** through a long-lived token from `claude setup-token` in the
+  credentials folder (since plan 3c, [above](#the-sessions-home-and-its-credentials)), given to
+  `claude` as `CLAUDE_CODE_OAUTH_TOKEN`. What `claude auth status` says with it (`loggedIn`,
+  `authMethod`) is *to verify* with a real token. `claude -p` draws from the same plan limits as
+  interactive use.
 - **No `ANTHROPIC_API_KEY`** in `<builder>`'s environment: in `-p` mode it always takes precedence
   and moves billing to the API.
-- **The model** is set in `<builder>`'s `~/.claude/settings.json` (`/model`), the only settings file
-  sessions read besides the managed settings.
+- **The model** is set in the template's `.claude/settings.json`, the only settings file sessions
+  read besides the managed settings.
 - **Managed settings** (`/etc/claude-code/managed-settings.json`, root-owned, world-readable, valid
   JSON; the path is *confirmed*) hold the guard's hook for every tool, with a short `timeout`, and
   (**Proposed**) `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
@@ -381,7 +449,9 @@ expiry date**: an expired key stops every commit, and so the build.
   uses a bare repository only when named with `--git-dir` or `GIT_DIR`, which the guard refuses,
   as it refuses setting `safe.bareRepository` (**tested** on git 2.47.3, 2026-11-23: refused from
   the system config, honoured with `GIT_DIR`, ignored in the repository's own config). `doctor`
-  checks it.
+  checks it. Since plan 3c it is the second line of defence: the root step refuses a bare
+  repository or a git dir by names in the persistent folders
+  ([06](06-safety.md#the-repositories-in-the-persistent-folders)).
 - **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
   too. A Claude Code update mid-build can change the hook's event format, so updating is a step
@@ -389,10 +459,13 @@ expiry date**: an expired key stops every commit, and so the build.
   `requiredMaximumVersion` can also pin the version Claude Code agrees to start with (**Proposed**:
   pin to the version factoryctl was tested with). Claude Code installed from a package manager does
   not update itself (*confirmed*).
-- **Plugins:** the runbook's skills must be installed and enabled (M39: superpowers). An update is
-  a deliberate step between runs, accepted with `factoryctl accept config <build>`
+- **Plugins:** the runbook's skills must be installed and enabled in the template (M39:
+  superpowers). An update is a deliberate step between runs: `factoryctl stage config <build>`, the
+  update made in the staged copy, then `factoryctl accept config <build>`
   ([06](06-safety.md#6-the-tamper-check-before-every-session)).
-- **Trust:** open `claude` once in the checkout and accept the trust prompt.
+- **Trust:** accepted once in the checkout. Since plan 3c a session's `~/.claude.json` is the
+  template's, so the trust must be recorded there; whether a `-p` session needs it is *to verify*
+  with a real `claude` (the container test's row 13).
 - **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode).
   factoryctl waits `wait_minutes` and retries; `wait_minutes = 60` lets `max_sessions` span more than
   one five-hour window.
@@ -406,5 +479,7 @@ phone, for stops, blocks and merges; or none, on purpose.
 
 - **Playwright's browser download is refused** from the server's region. The browser suite runs
   there (the runbook's step 6, through the same `run-e2e.sh` as CI, since Consultologist-Blazor
-  #1518), with the browsers copied from the laptop (`copy-playwright-browsers.sh` in `vps-setup`). A
-  Playwright update needs a new copy; `doctor` checks the browser is present (`[doctor] checks`).
+  #1518), with the browsers copied from the laptop (`copy-playwright-browsers.sh` in `vps-setup`).
+  Since plan 3c the copy is root-owned outside the home (for example `/opt/ms-playwright`), found
+  through `PLAYWRIGHT_BROWSERS_PATH` in the template's settings. A Playwright update needs a new
+  copy; `doctor` checks the browser is present (`[doctor] checks`).

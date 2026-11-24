@@ -23,8 +23,8 @@ the details below unless marked.
   short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
   The only exceptions are `-h` and `-V`, which every Unix tool has ([below](#standard-options)).
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
-  config`, later `accept claude-version`; `grant sessions`. A name of several words inside one level
-  takes a hyphen: `claude-version`.
+  config`, later `accept claude-version`; `grant sessions`; `stage config` (plan 3c). A name of
+  several words inside one level takes a hyphen: `claude-version`.
 - Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`,
   `version`, `info`.
 
@@ -55,7 +55,7 @@ not weaken the design.
 |---|---|
 | `--config <path>`, or an environment variable naming another config | the config's place is fixed and root-owned on purpose: a flag would let whoever starts factoryctl point it at a weaker config. No path comes from the environment ([05](05-configuration.md#which-convention-each-file-follows)) |
 | `-v`/`--verbose`, `-q`/`--quiet` | one level of output: the log and the event stream carry everything, and `log`, `watch` and `events` choose the view. Levels would make some events appear only sometimes |
-| `-y`/`--yes` | the commands that change something (`accept config`, `grant sessions`, `stop`) are already explicit sentences; `init file` is `init ask` without questions |
+| `-y`/`--yes` | the commands that change something (`accept config`, `grant sessions`, `stop`) are already explicit sentences; `init file` is `init ask` without questions. `accept config` of a staged copy asks `[y/N]` at a terminal and refuses without one, so a change to the template is never accepted unattended (**Decided**, plan 3c build, 2026-11-24) |
 | `--dry-run` | the commands that would need it already print instead of acting (`setup`) or check without acting (`doctor`) |
 | other one-letter options | long flags only; `-h` and `-V` are the exceptions |
 
@@ -77,7 +77,8 @@ built, and installed by the `.deb` ([08](08-distribution.md)).
 | `factoryctl stop area <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop clear <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop status <build>` | driver user | no |
-| `factoryctl accept config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the build user's configuration baseline, at the next session |
+| `factoryctl stage config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the staged copy of the template, in the driver's state |
+| `factoryctl accept config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; with a staged copy, at a terminal | the template (a staged copy, installed by the root step) and the baseline, at the next session |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
 | `factoryctl list [--json]` | anyone | no |
 | `factoryctl init ask <build>` | admin user (`sudo`) | writes the config files |
@@ -96,7 +97,8 @@ factoryctl status m39                         # what is happening now
 factoryctl log follow m39                     # the driver's events (Ctrl-C leaves the build running)
 factoryctl watch text m39 07                  # area 07's session, readable
 factoryctl stop area m39                      # pause after this area
-factoryctl accept config m39                  # after a plugin update, between runs
+factoryctl stage config m39                   # a copy of the sessions' home template, to edit
+factoryctl accept config m39                  # shows the changes and asks; applied next session
 factoryctl grant sessions m39 07 --count 4    # after an exit 4 on area 07
 factoryctl run background m39                 # carry on
 ```
@@ -377,6 +379,19 @@ does it instead, as a herdr plugin installed for the driver user
 a pane the adapter opened with a command, and that herdr's socket is readable only by its own user
 ([10](10-open-questions.md)).
 
+## `factoryctl stage config <build>`
+
+**Decided (plan 3c, 2026-11-24; the name Decided with the owner).** The first half of changing the
+template every session's home is filled from ([06](06-safety.md#the-template-and-its-checks)).
+Run as the driver user, it copies the template (`/etc/factoryctl/templates/<build>/`) into
+`<state>/<build>/home-next/` (the driver user's, `0700`) for the owner to edit: links copied as
+links, never followed; files keep their modes. With no template yet, the staged copy is empty, and
+it says so. It refuses, changing nothing, when a staged copy already exists (it may hold the
+owner's edits): edit it or remove it. The copy is made under a temporary name and renamed into
+place only when complete. The owner then edits the staged copy (a plugin update, a new skill, a
+setting) and runs `accept config`. The driver removes the staged copy once the root step has
+installed it.
+
 ## `factoryctl accept config <build>`
 
 **Decided (2026-11-22), replacing `run --accept-config-changes`:** accepts a change to the build
@@ -399,6 +414,34 @@ are withdrawn (`config_accept_withdrawn`, notified) and must be given again. So 
 at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows
 one and a driver holds the run lock; `accept config` then prints what to do and exits 1, writing
 nothing (a `driver.json` that cannot be read under the lock is refused too).
+
+**With a staged copy (Decided, plan 3c build, 2026-11-24).** When `stage config`'s copy exists,
+`accept config`:
+
+- reads and checks it as the root step will: no secret-looking file, no git setting outside the
+  allow list, nothing at a persistent folder's mount point, no instruction file a session would see
+  above the checkout. A refusal names the files, never shows them; exit 1, nothing written;
+- **a persistent folder the driver user cannot read** (the build user's home is `0750`, as
+  `useradd` makes it on Ubuntu) is skipped with a note, `<folder>: not readable by the driver user;
+  checked by the root step at install`; the template's levels are still checked, and the root
+  step's check at install decides;
+- prints, file by file, what differs from the template now (added, removed, changed; a text file's
+  changed lines; never owners, groups or the top folder's mode). The template holds no secret, so
+  its lines may be shown;
+- **requires a terminal** and asks `Accept these changes? [y/N]`. Without a terminal it refuses;
+  any answer but `y` or `yes` exits 1, writing nothing. There is no `--yes`
+  ([above](#standard-options));
+- on `y`, writes the request with a second line, `staged <sha256>`: the hash of the staged copy as
+  read, with its modes normalised as the install makes them. At the next session the root step
+  installs the copy only if it still has that hash
+  ([06](06-safety.md#installing-a-staged-template)); a copy edited after the `y` is refused (`the
+  staged copy changed after accept config`), and the template stays as it was.
+
+**Without a staged copy** it writes only the nonce line, as in 3b, asking nothing: the template is
+accepted as it is now. That serves the first baseline over a template set up by hand, and an admin's
+direct edit of the template, which the next session otherwise refuses naming the files. A template
+whose own check fails cannot be repaired by a staged copy: an admin fixes it, then the owner accepts
+it this way.
 
 Accepting is a safety decision, so it is its own command, never an option of `run`. `accept` is a
 verb that can take more objects later; **noted for later:** `factoryctl accept claude-version
@@ -456,19 +499,23 @@ the build's session socket, with the connection as its standard input and output
 ([06](06-safety.md#1-two-users-the-driver-and-the-sessions), [07](07-build-server.md#the-session-service)).
 
 - It reads one request line from the socket and refuses anything but these two:
-  - `session <build> <area>`: housekeeping in the checkout, then `claude -p` in the checkout with
-    the fixed flags, the fixed prompt and `claude_args`. Its output streams back over the socket.
-  - `doctor <build>`: the build user's side of `doctor`, as setup advice only (`claude auth status`,
-    `gh` with the session token, signing without a prompt, `ssh -T` through each deploy key,
-    `[doctor] checks`). Nothing the driver merges or starts depends on it.
+  - `session <build> <area>`: the home filled from the template and the credentials placed (plan
+    3c), housekeeping in the checkout, then `claude -p` in the checkout with the fixed flags, the
+    fixed prompt and `claude_args`. Its output streams back over the socket.
+  - `doctor <build>`: the build user's side of `doctor`, in the same fresh home, as setup advice
+    only (`claude auth status` with the token, `gh api user` with the session token, signing
+    without a prompt, `ssh -T` through each deploy key, `[doctor] checks`). Nothing the driver
+    merges or starts depends on it.
 - The build and area must be in the root-owned config, the build must be the service's own
   (`FACTORYCTL_BUILD`), and the service's user must be that build's `build_user`; otherwise it
   refuses.
 - **`factoryctl session --fingerprint`** is the service's root step (`ExecStartPre=+`, **Decided**,
-  question 22), run before each connection's `factoryctl session`: it reads the build user's Claude
-  Code and git configuration as root, compares it with the baseline in `/var/lib/factoryctl/<build>/`,
-  and refuses (exits non-zero, so the session does not start) on a change, naming the paths; with the
-  driver's request from `factoryctl accept config` it records the new baseline instead
+  question 22), run before each connection's `factoryctl session`: it reads, as root, the template
+  of the session's home and the `.git` of every repository in the persistent folders (plan 3c),
+  compares it with the baseline in `/var/lib/factoryctl/<build>/`, and refuses (exits non-zero,
+  so the session does not start) on a change, naming the paths; with the driver's request from
+  `factoryctl accept config` it installs a staged copy it names, then records the new baseline
+  instead
   ([06](06-safety.md#6-the-tamper-check-before-every-session)). It decides in a fixed order: not
   root, no build or config: refused; an `ANTHROPIC_API_KEY` in the service's environment; anything
   it cannot read; an accept request already used; instruction files above the checkout; no
@@ -496,6 +543,12 @@ argument runs as the build user, after the root step has sent the first line:
    config's `build_user` (by uid); the request's build is the service's; the area is one of the
    config's `[areas] ids`. A failed read or check is one line, `factoryctl: refused <reason>`
    (advisory, since the root step's first line came before it), exit 1, and nothing runs.
+   **The home (Decided, plan 3c build, 2026-11-24):** every tool (`claude`, `git`, `ssh`, `gh`,
+   `gpg`, `/usr/bin/sh`) and every folder on its way up to `/` must be root-owned and not writable
+   by group or others; the home must be the unit's tmpfs, holding only the mount points; then the
+   home is filled from the template and the credentials are placed
+   ([06](06-safety.md#the-wrapper-plan-3c)). A failure is a refusal, as above. `PATH` is
+   `/usr/local/bin:/usr/bin`, and every tool is run by its absolute path.
 3. **Housekeeping** (`session` only; M39 parity). `git fetch --prune origin` (at most 120 s); then,
    only when `git branch --show-current` is the build's `base_branch` and `git status --porcelain`
    is empty (30 s each), `git merge --ff-only origin/<base_branch>` (60 s). The base branch is the
@@ -503,10 +556,12 @@ argument runs as the build user, after the root step has sent the first line:
    never a refusal: the session starts either way, from whatever the checkout holds. A failed git
    command's line carries git's whole message, its lines joined with ` / `, escaped as control
    lines are, and cut to fit 4096 bytes. After a failed fetch there is no fast-forward.
-4. **The session.** In the checkout, from this argv (no shell, no timeout):
-   `claude -p "<prompt>" --dangerously-skip-permissions --setting-sources user --output-format
-   stream-json --verbose <claude_args…>`, its standard output and error the socket. The prompt is
-   fixed, with the area, the build's title and name, the runbook path and `[gate] owner` filled in:
+4. **The session.** In the checkout, from this argv (no shell, no timeout), with
+   `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` in its environment (the only child that gets them):
+   `/usr/local/bin/claude -p "<prompt>" --dangerously-skip-permissions --setting-sources user
+   --output-format stream-json --verbose <claude_args…>`, its standard output and error the
+   socket. The prompt is fixed, with the area, the build's title and name, the runbook path and
+   `[gate] owner` filled in:
 
    > You are running area `<area>` of build "`<title>`" (`<build>`), unattended. Read the runbook
    > at `<runbook>` in full and follow it until its last step's done line holds or a block is
@@ -521,12 +576,15 @@ argument runs as the build user, after the root step has sent the first line:
 **`doctor` over the socket.** One line per check, `✓ <name>` or `✗ <name>: <fix>`, written as each
 ends; exit 0 when every check passed, 1 otherwise. Each check has its own timeout, and all of them
 together at most 100 seconds, under the driver's 120 (a check left when the 100 s are spent says
-`not run`): `claude auth status` 15 s (it passes when it exits 0 and says `loggedIn` with
-`authMethod` `claude.ai`); `gh auth status` 15 s; signing 20 s in all (an empty commit signed with
+`not run`): `claude auth status` 15 s, with the token (it passes when it exits 0 and says `loggedIn`
+with `authMethod` `claude.ai`; what it says with a long-lived token is *to verify*); `gh api user
+--jq .login` 15 s, with the session token as `GH_TOKEN` (it passes on exit 0 with a login printed;
+**Decided**, plan 3c build: `gh auth status` exited 0 with an invalid token, gh 2.46.0; that a
+valid machine-account token passes is *to verify*); signing 20 s in all (an empty commit signed with
 `-S` in a new temporary repository, under a fixed name and address, then `git verify-commit`;
 standard input is `/dev/null`, so a passphrase prompt fails); `ssh -T -o BatchMode=yes -o
 ConnectTimeout=10 git@github-<repo>` 15 s per repository (GitHub's greeting passes); each `[doctor]
-checks` entry 15 s. The `[doctor] checks` are the one place a shell runs: each is `/bin/sh -c
+checks` entry 15 s. The `[doctor] checks` are the one place a shell runs: each is `/usr/bin/sh -c
 <command>`, the owner's text from the root-owned config, run as the build user (**Decided**, plan
 3b build: a root-owned config's commands are the owner's; the request never reaches a shell).
 
@@ -652,10 +710,11 @@ the 2026-11-21 review are marked):
 |---|---|
 | config | loads and validates; root-owned and writable by neither user |
 | users | the build user and the driver user exist, differ, and neither has sudo; the driver user is in `factoryctl-drivers` and the build user is not; **the build user is not in any group of the driver user's**, its own group included (it could read the driver's state and token through it); the build user does not linger |
-| session service | the build's socket and service are installed, root-owned; the socket is mode `0660`, group `factoryctl-drivers`; the service runs as the configured build user, with `KillMode=control-group`, the `PATH` that finds `claude`, and the root fingerprint step; a test request answers |
+| session service | the build's socket and service are installed, root-owned; the socket is mode `0660`, group `factoryctl-drivers`; the service runs as the configured build user, with `KillMode=control-group`, `PATH` exactly `/usr/local/bin:/usr/bin`, the session's home settings (plan 3c) and the root fingerprint step; a test request answers |
+| session's home (plan 3c) | the template exists, root-owned, and a baseline is recorded; the credentials folder is root `0700` with files `0600`; the build user's real home holds no Claude Code or git configuration differing from the template (warning: an interactive login sees it, no session does); cron and `at` are denied to the build user |
 | access | the driver can read the build user's checkout and worktrees (the ACL; files git writes are group-readable) |
-| tools | `git`, `gh`, `claude` on `PATH`; `claude` at least the version factoryctl was tested with; **Claude Code's auto-update is off**: `DISABLE_AUTOUPDATER=1` in the managed settings' `env` (B7; *confirmed*: it stops plugin auto-update too) |
-| Claude | logged in with a subscription (`claude auth status`); no `ANTHROPIC_API_KEY` in the environment (it would move billing to the API); the login's expiry (warning) |
+| tools | `/usr/bin/git`, `/usr/bin/gh`, `/usr/local/bin/claude`, each root-owned with its folders, `claude` the native single binary (not a script); `claude` at least the version factoryctl was tested with; **Claude Code's auto-update is off**: `DISABLE_AUTOUPDATER=1` in the managed settings' `env` (B7; *confirmed*: it stops plugin auto-update too) |
+| Claude | logged in with a subscription (`claude auth status` with the long-lived token); no `ANTHROPIC_API_KEY` in the environment (it would move billing to the API); the token's expiry (warning, ahead of it) |
 | Claude settings | the managed settings file exists, is root-owned, readable by the build user and valid JSON (an unreadable file is skipped, an invalid one stops Claude Code); its hook runs `/usr/bin/factoryctl guard` for every tool with a short `timeout`; it sets `allowManagedHooksOnly`, force-enables the runbook's plugins, turns auto memory off, sets `syncClaudeAiPlugins: false` and `disableClaudeAiConnectors: true`, and allows only the runbook's MCP servers, each of them in the guard's `MCP_READ_SERVERS` (**Proposed**); the build user's configuration matches the root step's baseline (warning) |
 | git (**Proposed**) | the system git config `/etc/gitconfig` is root-owned and sets `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
 | GitHub | each token logged in and can read the repository; the session token can write issues and pull requests; the session token **cannot read** interaction limits or secrets (a sign it has no Administration or Secrets permission); the driver token can read rulesets, interaction limits, secrets and environments. That neither token can **write** Administration, Workflows, Secrets or Actions, and that the session token cannot merge, cannot be read from the API (a token cannot report its own permissions, *confirmed*): `doctor` prints it as a reminder of the setup step, not a check; `gh` uses SSH for git (`git_protocol ssh`) |

@@ -18,12 +18,15 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | `<state>/<build>/stop` | driver user | the stop file |
 | `<state>/<build>/sessions.toml` | driver user | sessions used **and granted** per area, across runs (B2) |
 | `<state>/<build>/sessions.toml.lock` | driver user | held while the driver or `grant sessions` updates the counts |
-| `<state>/<build>/accept-config` | driver user | `accept config`'s request, removed after the next session |
+| `<state>/<build>/accept-config` | driver user | `accept config`'s request (`nonce <hex>`, and `staged <hash>` when it accepts a staged copy), removed after the next session |
+| `<state>/<build>/home-next/` | driver user, `0700` | the staged copy of the template, made by `stage config` for the owner to edit, removed by the driver once the root step installed it ([04](04-commands.md#factoryctl-stage-config-build)) |
 | `<state>/<build>/from` | driver user | `run background --from`'s area, read and removed by the service |
 | `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init` from the templates in `/usr/share/factoryctl/` ([07](07-build-server.md#the-session-service)) |
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the folder of the build's baseline, made by the root step if missing |
-| `/var/lib/factoryctl/<build>/baseline.json` | root, `0600` | the baseline fingerprint of the build user's configuration and the nonce of the accept request it was accepted with, written atomically by the session service's root step ([06](06-safety.md#the-root-steps-decision)) |
+| `/var/lib/factoryctl/<build>/baseline.json` | root, `0600` | the baseline fingerprint of the build user's configuration (the template, and the `.git` of every repository in the persistent folders) and the nonce of the accept request it was accepted with, format 2, written atomically by the session service's root step ([06](06-safety.md#the-root-steps-decision)) |
+| `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template every session's home is filled from: a home folder's contents, no secret; installed by the root step from a staged copy, or edited by an admin ([06](06-safety.md#the-template-and-its-checks)) |
+| `/etc/factoryctl/credentials/<build>/` | root, `0700`; files `0600` | `claude-token`, `gh-token`, `signing-key`, `ssh/<host-alias>`: loaded into each session by systemd (`LoadCredential=`, [07](07-build-server.md#the-sessions-home-and-its-credentials)) |
 
 `<state>` is `[paths] state`, in the driver user's home. State folders are `0700`, files `0600`,
 every write atomic (a temporary file in the same folder, then a rename), except the appends to
@@ -59,6 +62,8 @@ unit sets `FACTORYCTL_MODE=background`; it names a mode, never a path, and is th
 | A cache, if one is ever needed | XDG cache | `~/.cache/factoryctl/` (none today) |
 | Build configs | FHS, `/etc/<package>/` | `/etc/factoryctl/builds/` (not `/etc/xdg`, which is found through `XDG_CONFIG_DIRS`, an environment variable) |
 | Root step baselines | FHS, system state | `/var/lib/factoryctl/<build>/` |
+| The session home's template and the credentials | FHS, `/etc/<package>/` | `/etc/factoryctl/templates/<build>/`, `/etc/factoryctl/credentials/<build>/` |
+| Pre-filled package caches, if any | FHS, system cache | for example `/var/cache/factoryctl/<build>/` (root's, read-only to sessions) |
 | Session sockets | FHS, system runtime | `/run/factoryctl/` |
 | Session service units | systemd, written by an administrator | `/etc/systemd/system/` |
 | The driver's user service unit | systemd, shipped by a package | `/usr/lib/systemd/user/factoryctl-driver@.service` |
@@ -188,6 +193,31 @@ means none.
 | `"Consultologist/consultologist-agents"` | `"~/Projects/consultologist-agents"` |
 | `"Consultologist/consultologist-provenance"` | `"~/Projects/consultologist-provenance"` |
 
+### `[home]`
+
+**Decided (plan 3c, 2026-11-24; the direct-child rule plan 3c build).** What a session's home keeps:
+everything else a session writes there vanishes when it ends
+([06](06-safety.md#the-sessions-home-plan-3c)). Both keys are required, with no default.
+
+| Key | Meaning | Default | M39 |
+|---|---|---|---|
+| `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["~/Projects"]` |
+| `read_only_binds` | `"~/<target>" = "<source>"`: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
+
+- **Each `binds` folder and each `read_only_binds` target must be a folder directly in the build
+  user's home** (`~/Projects`, not `~/Projects/x` or `~/.cache/x`), **not starting with `.`**.
+  systemd makes the folders on the way to a mount point in the session's empty home `root:root
+  0755`, where the session could write nothing (seen in the container test, 2026-11-24), and
+  configuration lives in dot folders, which must never persist.
+- `binds` must not nest; read-only targets must not nest or overlap a bind. A read-only source must
+  be absolute, without `.` or `..`, and outside the build user's home; the root step checks at each
+  session that it, and every folder above it, is root's, not writable by group or others, and not a
+  link.
+- **Caches and toolchains** are pointed at root-owned folders outside the home through the
+  template's settings, not bound under `~/.cache`: for example `PLAYWRIGHT_BROWSERS_PATH` in the
+  template's `.claude/settings.json` `env`, or NuGet's fallback folder in its `NuGet.Config` (the
+  setting's name is *to verify*). A session's own cache in its home is writable and vanishes.
+
 ### `[notify]`
 
 **Decided (B4):** notifications are a required choice: a topic, or none on purpose.
@@ -206,10 +236,14 @@ by the build user, which is acceptable; notifications carry no secrets.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `checks` | extra checks for this build: each a `name`, a `command` run as the build user through `/bin/sh -c`, within 15 seconds (exit 0 passes), and a `fix` to print when it fails ([04](04-commands.md#factoryctl-session)) | required (may be empty) |
+| `checks` | extra checks for this build: each a `name`, a `command` run as the build user through `/usr/bin/sh -c`, in the session's fresh home, within 15 seconds (exit 0 passes), and a `fix` to print when it fails ([04](04-commands.md#factoryctl-session)) | required (may be empty) |
 
 M39 would list the Playwright browser here: the server cannot download it, so a missing browser
 blocks step 6 of the runbook ([m39-run-lessons](../reference/m39-run-lessons.md#verification-on-the-server)).
+Since plan 3c the browser is a root-owned folder outside the home (`/opt/ms-playwright` below),
+which the template's `.claude/settings.json` names in `env` as `PLAYWRIGHT_BROWSERS_PATH`; the
+check names the folder itself, since a `[doctor] checks` command runs with the service's
+environment, not the template's settings.
 
 ### `[paths]`
 
@@ -271,6 +305,10 @@ max_sessions = 8
 wait_minutes = 60
 claude_args = []
 
+[home]
+binds = ["~/Projects"]
+read_only_binds = {}
+
 [content_repositories]
 "Consultologist/consultologist-package-format" = "~/Projects/consultologist-package-format"
 "Consultologist/consultologist-agents" = "~/Projects/consultologist-agents"
@@ -284,7 +322,7 @@ silent_hours = 6
 
 [doctor]
 checks = [
-  { name = "Playwright browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
+  { name = "Playwright browser", command = "ls -d /opt/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop into /opt/ms-playwright, root-owned (the template's PLAYWRIGHT_BROWSERS_PATH): scripts/copy-playwright-browsers.sh in vps-setup" },
 ]
 
 [paths]
@@ -311,6 +349,8 @@ The integration branch, the area branches and the three derived labels take thei
 - `ntfy_topic` and `ntfy_server` are set exactly when `method = "ntfy"`.
 - `silent_hours` at least 1, required with `ntfy`, refused with `none`.
 - `checkout` and `worktrees` not inside one another, either way, nor equal.
-- Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`
-  and the content repositories against the build user's; `state` against the driver user's. Never
-  root's.
+- `[home]` as above: each bind and read-only target directly in the home, not a dot folder, none
+  nesting; `checkout`, `worktrees` and the content repositories inside a bind.
+- Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`,
+  the content repositories, `binds` and the read-only targets against the build user's; `state`
+  against the driver user's. Never root's.

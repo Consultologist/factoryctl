@@ -21,7 +21,7 @@ things that run or are read **after** the check:
 
 Through any of these it can change the configuration after the check and put it back before the
 next one ([10](../../10-open-questions.md), question 28;
-[06](../../06-safety.md#the-persistence-gap-open)).
+[06](../../06-safety.md#the-persistence-gap-closed-except-cron-and-at)).
 
 A longer list of files to check is the refusal-list pattern the git checks already abandoned. Plan
 3c closes the gap **by construction**:
@@ -337,3 +337,39 @@ If the mounts in rows 1, 2 and 10 fail, the round comes back to the owner with d
 - the exact secret-looking patterns;
 - the repository search's bounds within the limits above;
 - test seams in the style of 3b (`RootEnv`, `WrapperEnv`).
+
+## Amended during the build (2026-11-24)
+
+The build changed the design where the code or the real system disagreed with it. Each change is a
+ruling in the build's ledger (`.superpowers/sdd/2026-11-24-3c-session-home/progress.md`, quoted by
+its heading); the docs describe what was built ([06](../../06-safety.md#the-sessions-home-plan-3c)).
+
+- **Binds and read-only targets are folders directly in the home,** not starting with `.` (not
+  "folders under the build user's home", and no `~/.cache/…` targets). systemd makes the folders
+  on the way to a mount point `root:root 0755`, where the session could write nothing. Ruling F1
+  (Task 10), replacing the Task 3 carry into Task 4 (no bind covering a dot path, `~/.cache/`
+  allowed).
+- **Caches and toolchains are pointed at root-owned folders outside the home** through the
+  template's settings (`PLAYWRIGHT_BROWSERS_PATH`, NuGet's fallback folder, its name *to verify*),
+  not bound under `~/.cache`. Ruling F1 (Task 10).
+- **`accept config` skips a persistent folder the driver user cannot read,** naming it ("checked by
+  the root step at install"); the template's levels are still checked. Ruling F2 (Task 10).
+- **`doctor` checks gh with `gh api user`,** not `gh auth status` (which exits 0 with an invalid
+  token in gh 2.46.0). Ruling F3 (Task 10).
+- **No `--yes` on `accept config`:** with a staged copy a terminal is required and `[y/N]` asked; a
+  declined prompt exits 1, writing nothing. docs/04 lists `--yes` as deliberately not provided.
+  Ruling "reverses A1's --yes" (Task 7) and the Task 7 fix round.
+- **The root step sees the session's mounts.** The constraint above ("the `+` prefix runs the root
+  step … without the unit's file-system namespacing, *confirmed*") is wrong for systemd 259:
+  `TemporaryFileSystem=`, `BindPaths=` and `BindReadOnlyPaths=` apply to `+` commands;
+  `PrivateTmp=`, `ProtectSystem=` and `ProtectHome=` do not. The design still holds: the template is
+  outside the home and the bound folders are the host's own. Ruling "T1 row 6" (Task 1).
+- **The repository search is full-depth,** not "depth 3": each bind searched to the bottom, the
+  checkout and worktrees included, with its own 1,000,000-entry limit and a depth cap of 256.
+  Rulings "replaces depth 3 and the shared-limit ruling" and "T4 concern 1" (Task 4).
+- **A bare repository, or any folder git could take for a git dir, is refused by names:** `HEAD`
+  beside `objects`, `refs` or `commondir`, whatever their kinds, inside `.git` folders too (except
+  their top, `worktrees/<n>` and, for `HEAD` with `refs`, `logs/`). Rulings "T4 fix round 2" and
+  "T4 round 2 concern 1" (Task 4).
+- **A worktree admin folder must hold a regular-file `commondir`,** else refused (an empty or
+  leftover one included). Ruling "T4 fix round 3" (Task 4).
