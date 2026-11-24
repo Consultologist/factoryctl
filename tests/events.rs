@@ -152,6 +152,12 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accepted","paths":".claude/settings.json"}"#,
             "2026-11-23 10:15:00Z  build user's configuration accepted as the new baseline: .claude/settings.json",
         ),
+        (
+            "config_accept_withdrawn",
+            Event::ConfigAcceptWithdrawn {},
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accept_withdrawn"}"#,
+            "2026-11-23 10:15:00Z  the accept request was not used and was withdrawn: give `accept config` again",
+        ),
     ]
 }
 

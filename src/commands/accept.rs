@@ -2,12 +2,34 @@
 
 use super::Env;
 use crate::events::Event;
-use crate::state::write_atomic;
+use crate::state::{DriverStatus, write_atomic};
 use std::io::Write;
 
+/// Writes the accept request for the next session, logs and notifies it. Refused (exit 1,
+/// nothing written) while a session runs: `driver.json` shows a session and a driver holds the
+/// run lock. A request given then would be withdrawn when that session ends. A `driver.json`
+/// that cannot be read under the lock is refused too: whether a session runs cannot be told.
 pub fn config(env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     let build = &env.cfg.name;
     env.require_driver_user(&format!("accept config {build}"))?;
+    if env.driver_running()? {
+        match DriverStatus::read(env.paths) {
+            Ok(Some(s)) if s.session.is_some() => {
+                return Err(format!(
+                    "a session of build {build} is running; a request given now would be \
+                     withdrawn when it ends. Give `factoryctl accept config {build}` after it \
+                     ends, or after `factoryctl stop session {build}`."
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "a driver of build {build} is running, and whether a session runs cannot be \
+                     told: {e}. Give `factoryctl accept config {build}` once the run has ended."
+                ));
+            }
+        }
+    }
     env.paths
         .ensure()
         .map_err(|e| format!("{}: {e}", env.paths.dir.display()))?;

@@ -1477,7 +1477,8 @@ fn unused_accept_request_withdrawn() {
                 starter.push_session_err("cannot connect to the session socket");
             }
         }
-        run(&w, gh, &starter, &Parts::good(), None);
+        let parts = Parts::good();
+        run(&w, gh, &starter, &parts, None);
         assert!(!w.paths.accept_config().exists(), "row {name}: withdrawn");
         let detail = events(&w)
             .into_iter()
@@ -1501,6 +1502,7 @@ fn unused_accept_request_withdrawn() {
                 .any(|e| matches!(e.event, Event::ConfigAccepted { .. })),
             "row {name}"
         );
+        assert_withdrawal_notified(&w, &parts, name);
     }
 }
 
@@ -1727,7 +1729,8 @@ fn accept_request_written_during_the_session_is_withdrawn() {
         let mut starter = Watching::new(&w.paths);
         starter.on_call = vec![(at, write_accept_request)];
         script(&starter.inner);
-        run(&w, gh, &starter, &Parts::good(), None);
+        let parts = Parts::good();
+        run(&w, gh, &starter, &parts, None);
         assert_eq!(starter.calls.get(), at, "row {name}");
         assert!(!w.paths.accept_config().exists(), "row {name}: removed");
         let detail = session_ended_detail(&w);
@@ -1741,7 +1744,22 @@ fn accept_request_written_during_the_session_is_withdrawn() {
                 .any(|e| matches!(e.event, Event::ConfigAccepted { .. })),
             "row {name}"
         );
+        assert_withdrawal_notified(&w, &parts, name);
     }
+}
+
+/// A withdrawal is its own event, `config_accept_withdrawn`, written once and notified.
+fn assert_withdrawal_notified(w: &World, parts: &Parts, name: &str) {
+    let n = events(w)
+        .iter()
+        .filter(|e| e.event == Event::ConfigAcceptWithdrawn {})
+        .count();
+    assert_eq!(n, 1, "row {name}: {:?}", names(w));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|(_, m)| m.contains("withdrawn")),
+        "row {name}: {sent:?}"
+    );
 }
 
 /// The stop file is read before every session start, the one retry after an unreachable

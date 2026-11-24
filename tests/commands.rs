@@ -365,6 +365,74 @@ fn accept_logs_event() {
     assert_eq!(fx.notifier.sent.lock().unwrap().len(), 1);
 }
 
+/// `driver.json` showing a running session of area 07 (or none), from a run in the background.
+fn status_with_session(fx: &Fx, session: Option<u32>) {
+    fx.paths.ensure().unwrap();
+    DriverStatus {
+        run: "2026-11-23T11:00:00Z".into(),
+        mode: Mode::Background,
+        area: Some("07".into()),
+        session,
+        session_started: session.map(|_| "2026-11-23T11:30:00Z".to_string()),
+        last_exit: None,
+    }
+    .write(&fx.paths)
+    .unwrap();
+}
+
+/// `accept config` is refused while a session runs (`driver.json` shows one and the run lock
+/// is held): a request given then would be withdrawn when the session ends. Exit 1, nothing
+/// written. With no session shown, or with the lock free (a stale `driver.json`), it is
+/// accepted.
+#[test]
+fn accept_refused_while_a_session_runs() {
+    // (name, the session shown, the lock held, refused)
+    let rows = [
+        ("a session, the lock held", Some(2), true, true),
+        ("no session, the lock held", None, true, false),
+        ("a session, the lock free", Some(2), false, false),
+    ];
+    for (name, session, held, refused) in rows {
+        let fx = Fx::new();
+        status_with_session(&fx, session);
+        let _lock = held.then(|| RunLock::acquire_in(&fx.lock_dir, "m39").unwrap());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let got = accept::config(&fx.env(), &mut out, &mut err);
+        if refused {
+            let e = got.unwrap_err();
+            assert_eq!(
+                e,
+                "a session of build m39 is running; a request given now would be withdrawn when \
+                 it ends. Give `factoryctl accept config m39` after it ends, or after \
+                 `factoryctl stop session m39`.",
+                "row {name}"
+            );
+            assert!(!fx.paths.accept_config().exists(), "row {name}");
+            assert!(fx.events().is_empty(), "row {name}");
+            assert!(fx.notifier.sent.lock().unwrap().is_empty(), "row {name}");
+        } else {
+            got.unwrap();
+            assert!(fx.paths.accept_config().exists(), "row {name}");
+            assert_eq!(fx.events().len(), 1, "row {name}");
+        }
+    }
+}
+
+/// A `driver.json` that cannot be read while the lock is held: whether a session runs cannot be
+/// told, so `accept config` refuses (fails closed) and writes nothing.
+#[test]
+fn accept_refused_when_driver_json_cannot_be_read_under_the_lock() {
+    let fx = Fx::new();
+    fx.paths.ensure().unwrap();
+    std::fs::write(fx.paths.status(), "not json").unwrap();
+    let _lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let e = accept::config(&fx.env(), &mut out, &mut err).unwrap_err();
+    assert!(e.contains("driver.json"), "{e}");
+    assert!(!fx.paths.accept_config().exists());
+    assert!(fx.events().is_empty());
+}
+
 // ---- the commands that read ----
 
 use factoryctl::commands::{list, log, rulings, status, watch};

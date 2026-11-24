@@ -99,6 +99,11 @@ fn notifies_table() {
             },
             true,
         ),
+        (
+            "config_accept_withdrawn",
+            Event::ConfigAcceptWithdrawn {},
+            true,
+        ),
     ];
     for (name, ev, want) in rows {
         assert_eq!(notifies(&ev), want, "row {name}");

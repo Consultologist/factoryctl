@@ -150,6 +150,9 @@ pub enum Event {
     /// The session service's root step accepted the build user's configuration (these paths)
     /// as the new baseline, and the driver removed the request.
     ConfigAccepted { paths: String },
+    /// An accept request was there after a session call, but the root step did not use it:
+    /// the driver removed it, and `accept config` must be given again.
+    ConfigAcceptWithdrawn {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +379,10 @@ pub fn render_text(e: &Envelope) -> String {
         }
         Event::ConfigAccepted { paths } => {
             format!("build user's configuration accepted as the new baseline: {paths}")
+        }
+        Event::ConfigAcceptWithdrawn {} => {
+            "the accept request was not used and was withdrawn: give `accept config` again"
+                .to_string()
         }
     };
     format!("{when}  {what}")

@@ -552,7 +552,8 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
 /// Spends the accept request after a session call: any request there is now is removed,
 /// whether it was there before the call or written during it, so one request accepts one
 /// change. The root step accepted: `config_accepted`, and an empty note. Not used: withdrawn,
-/// noted in the session log, and the note returned for `session_ended`. A removal that fails
+/// noted in the session log, `config_accept_withdrawn` (notified), and the note returned for
+/// `session_ended`. A removal that fails
 /// is the inner `Err`, for the owner.
 fn spend_request(
     d: &Driver,
@@ -576,6 +577,8 @@ fn spend_request(
                 d.cfg.name
             );
             note(log, &format!("factoryctl-driver: {w}"));
+            // Its own event, notified: the owner who gave the request learns it was not used.
+            emit(d, Event::ConfigAcceptWithdrawn {})?;
             Ok(Ok(w))
         }
         None => Ok(Ok(String::new())),
