@@ -293,6 +293,11 @@ fn ssh_keys_placed_0600() {
             "ssh-.config",
         ),
         (
+            "an id with a space",
+            |_, c| fs::write(c.join("ssh-a b"), SSH_KEY).unwrap(),
+            "ssh-a b",
+        ),
+        (
             "an unknown credential",
             |_, c| fs::write(c.join("aws-token"), SSH_KEY).unwrap(),
             "aws-token",

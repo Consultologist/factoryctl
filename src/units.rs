@@ -2,7 +2,7 @@
 //! `packaging/systemd/`. systemd reads `%`, `\`, quotes and whitespace in unit files, so every
 //! value is checked before it is put in.
 
-use crate::config::{BuildConfig, valid_name};
+use crate::config::{BuildConfig, valid_credential_id, valid_name};
 use std::path::Path;
 
 const SOCKET: &str = include_str!("../packaging/systemd/factoryctl-session@.socket.in");
@@ -49,22 +49,9 @@ fn check_user(user: &str) -> Result<(), UnitError> {
     }
 }
 
-/// Absolute, only `[A-Za-z0-9._/-]`, no `..` component.
+/// The build user's home: an absolute, clean path, not `/`.
 fn check_home(home: &Path) -> Result<&str, UnitError> {
-    let s = home.to_str().unwrap_or("");
-    let ok = s.starts_with('/')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
-        && !s.split('/').any(|p| p == "..");
-    if ok {
-        Ok(s)
-    } else {
-        Err(bad(
-            "the build user's home",
-            &home.to_string_lossy(),
-            "must be absolute, use only letters, digits and . _ / -, and have no \"..\"",
-        ))
-    }
+    check_path("the build user's home", home)
 }
 
 pub fn render_socket(cfg: &BuildConfig) -> Result<String, UnitError> {
@@ -78,8 +65,7 @@ pub fn render_socket(cfg: &BuildConfig) -> Result<String, UnitError> {
 /// Absolute and clean (no empty, `.` or `..` component, no trailing `/`), only `[A-Za-z0-9._/-]`.
 fn check_path<'a>(what: &'static str, path: &'a Path) -> Result<&'a str, UnitError> {
     let s = path.to_str().unwrap_or("");
-    let clean = s.starts_with('/')
-        && (s == "/" || s.split('/').skip(1).all(|p| !matches!(p, "" | "." | "..")));
+    let clean = s.starts_with('/') && s.split('/').skip(1).all(|p| !matches!(p, "" | "." | ".."));
     let chars = s
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
@@ -94,19 +80,15 @@ fn check_path<'a>(what: &'static str, path: &'a Path) -> Result<&'a str, UnitErr
     }
 }
 
-/// `[a-z0-9-]+`.
+/// The shared rule, [`valid_credential_id`].
 fn check_credential_id(id: &str) -> Result<(), UnitError> {
-    if !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
+    if valid_credential_id(id) {
         Ok(())
     } else {
         Err(bad(
             "a credential id",
             id,
-            "must be lower-case letters, digits and -",
+            "must be letters, digits and . _ -, not start with '.', and be at most 255 long",
         ))
     }
 }
@@ -132,6 +114,13 @@ pub fn render_service(
     check_build(&cfg.name)?;
     check_user(&cfg.build_user)?;
     let home = check_home(home)?;
+    if uid == 0 || gid == 0 {
+        return Err(bad(
+            "the session home's owner",
+            &format!("{uid}:{gid}"),
+            "must not be root",
+        ));
+    }
     let mut lines = vec![format!(
         "TemporaryFileSystem={home}:mode=0700,uid={uid},gid={gid}"
     )];
@@ -148,8 +137,11 @@ pub fn render_service(
     }
     let dir = cfg.credentials_dir();
     let dir = check_path("the credentials folder", &dir)?;
-    for id in credentials {
+    for (n, id) in credentials.iter().enumerate() {
         check_credential_id(id)?;
+        if credentials[..n].contains(id) {
+            return Err(bad("a credential id", id, "is given twice"));
+        }
         let file = credential_file(id);
         let path = format!("{dir}/{file}");
         check_path("a credential path", Path::new(&path))?;

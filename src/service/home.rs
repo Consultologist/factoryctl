@@ -10,6 +10,7 @@
 //! No credential is ever printed: errors name the credential's id, never its content; gpg's
 //! output is never shown; and what holds a token prints only its name when debugged.
 
+use crate::config::valid_credential_id;
 use crate::fingerprint::{MAX_DEPTH, MAX_ENTRIES, MAX_FILE, template_link_within};
 use crate::service::wrapper::{Captured, ChildEnv, Runner, open_regular, words};
 use nix::fcntl::{OFlag, open};
@@ -357,15 +358,6 @@ fn private_folder(path: &Path, shown: &str) -> Result<(), String> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(cannot)
 }
 
-/// A host alias as a file name: letters, digits, `.`, `_` and `-`, not starting with `.`.
-fn plain_alias(alias: &str) -> bool {
-    !alias.is_empty()
-        && !alias.starts_with('.')
-        && alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 /// Places the credentials systemd loaded into `dir` (`$CREDENTIALS_DIRECTORY`) for the session
 /// whose home is `home`, and returns the tokens for `claude`'s environment.
 ///
@@ -399,7 +391,7 @@ pub fn place_credentials(
     ids.sort();
     if let Some(id) = ids.iter().find(|id| {
         !matches!(id.as_str(), CLAUDE_TOKEN_ID | GH_TOKEN_ID | SIGNING_KEY_ID)
-            && !id.starts_with(SSH_PREFIX)
+            && !(id.starts_with(SSH_PREFIX) && valid_credential_id(id))
     }) {
         return Err(format!(
             "the credential {id} is of no known kind: only {CLAUDE_TOKEN_ID}, {GH_TOKEN_ID}, \
@@ -417,7 +409,7 @@ pub fn place_credentials(
         private_folder(&ssh, "~/.ssh")?;
         for id in keys {
             let alias = &id[SSH_PREFIX.len()..];
-            if !plain_alias(alias) {
+            if !valid_credential_id(id) {
                 return Err(format!(
                     "the credential {id}: its host alias must be a plain name (letters, digits, \
                      '.', '_' and '-', not starting with '.')"

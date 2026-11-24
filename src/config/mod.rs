@@ -192,6 +192,21 @@ pub fn valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// A credential id, as the unit's `LoadCredential=` names it and the wrapper finds it:
+/// `[A-Za-z0-9._-]+`, not starting with `.`, at most 255 characters; an `ssh-<alias>` also has
+/// an alias that is not empty. The one check of the unit and of the wrapper.
+pub fn valid_credential_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && id
+            .strip_prefix("ssh-")
+            .is_none_or(|alias| !alias.is_empty() && !alias.starts_with('.'))
+}
+
 /// Read and validate `<dir>/<name>.toml`.
 pub fn load_build(
     dir: &Path,

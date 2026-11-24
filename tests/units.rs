@@ -151,18 +151,91 @@ fn render_refuses_bad_bind() {
 #[test]
 fn render_refuses_bad_credential_id() {
     let mut failures = Vec::new();
-    for id in [
-        "", "Upper", "a b", "a%b", "a:b", "a/b", "a\nb", "a\"b", "a_b", "a.b", "a\\b",
-    ] {
+    let long = "a".repeat(256);
+    let refused: Vec<&str> = vec![
+        "", ".x", &long, "a b", "a%b", "a:b", "a/b", "a\\b", "a\"b", "a\nb", "é", "ssh-", "ssh-.x",
+        "ssh-..",
+    ];
+    for id in refused {
         let c = service_cfg();
         let r = render_service(&c, Path::new("/home/builder"), 1, 2, &[id.to_string()]);
         if r.is_ok() {
-            failures.push(format!("id {id:?}"));
+            failures.push(format!("rendered id {id:?}"));
         }
     }
-    assert!(failures.is_empty(), "rendered:\n{}", failures.join("\n"));
+    let long_ok = "a".repeat(255);
+    for id in [
+        "a.b",
+        "A_b",
+        "ssh-host.example.invalid",
+        "ssh-github-Repo",
+        &long_ok,
+    ] {
+        let c = service_cfg();
+        let r = render_service(&c, Path::new("/home/builder"), 1, 2, &[id.to_string()]);
+        if r.is_err() {
+            failures.push(format!("refused id {id:?}"));
+        }
+    }
+    // the unit and the wrapper accept the same set
+    for id in ["a.b", ".x", "ssh-.x", "ssh-", "A_b", "a b"] {
+        let c = service_cfg();
+        let unit = render_service(&c, Path::new("/home/builder"), 1, 2, &[id.to_string()]);
+        if unit.is_ok() != factoryctl::config::valid_credential_id(id) {
+            failures.push(format!("unit and shared check differ on {id:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "failing:\n{}", failures.join("\n"));
 }
 
+#[test]
+fn dotted_alias_exact() {
+    let c = service_cfg();
+    let got = render_service(
+        &c,
+        Path::new("/home/builder"),
+        1001,
+        1002,
+        &["ssh-host.example.invalid".to_string()],
+    )
+    .unwrap();
+    assert!(got.contains(
+        "\nLoadCredential=ssh-host.example.invalid:/etc/factoryctl/credentials/m39/ssh/host.example.invalid\n"
+    ));
+}
+
+#[test]
+fn no_binds_exact() {
+    let mut c = service_cfg();
+    with_home(&mut c, &[], &[]);
+    let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &[]).unwrap();
+    let want = SERVICE
+        .replace("BindPaths=/home/builder/Projects\n", "")
+        .replace(
+            "BindReadOnlyPaths=/opt/m39-ro:/home/builder/.cache/ro\n",
+            "",
+        )
+        .replace(
+            "LoadCredential=claude-token:/etc/factoryctl/credentials/m39/claude-token\n",
+            "",
+        )
+        .replace(
+            "LoadCredential=ssh-example-one:/etc/factoryctl/credentials/m39/ssh/example-one\n",
+            "",
+        )
+        .replace("ReadWritePaths=/home/builder/Projects\n", "");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn render_refuses_duplicates_and_root_ids() {
+    let c = service_cfg();
+    let h = Path::new("/home/builder");
+    let dup = vec!["a".to_string(), "a".to_string()];
+    assert!(render_service(&c, h, 1, 2, &dup).is_err());
+    assert!(render_service(&c, h, 0, 2, &[]).is_err());
+    assert!(render_service(&c, h, 1, 0, &[]).is_err());
+}
 #[test]
 fn render_refuses_bad_values() {
     let mut failures = Vec::new();
@@ -192,6 +265,10 @@ fn render_refuses_bad_values() {
         ("home with ..", "builder", "m39", "/home/../etc"),
         ("home with newline", "builder", "m39", "/home/a\nb"),
         ("home empty", "builder", "m39", ""),
+        ("home is /", "builder", "m39", "/"),
+        ("home trailing /", "builder", "m39", "/home/builder/"),
+        ("home //", "builder", "m39", "/home//builder"),
+        ("home with .", "builder", "m39", "/home/./x"),
     ];
     for (name, user, build, home) in rows {
         let c = cfg_as(user, build);
