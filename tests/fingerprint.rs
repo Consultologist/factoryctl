@@ -392,7 +392,7 @@ fn worktree_gitdir_outside_refused() {
                 f.checkout().join(".git/worktrees").display()
             )
         }),
-        ("through a link into .git/worktrees", |f| {
+        ("through a link to a folder outside", |f| {
             let link = f.tmp.path().join("via");
             symlink(f.tmp.path().join("elsewhere2"), &link).unwrap();
             fs::create_dir_all(f.tmp.path().join("elsewhere2")).unwrap();
@@ -457,7 +457,8 @@ fn round_trip_json() {
     assert_eq!(back, fp);
     // Unknown fields and kinds are refused.
     for bad in [
-        r#"{"a":{"kind":"file","mode":420,"sha256":"00","extra":1}}"#,
+        r#"{"a":{"kind":"file","mode":420,"uid":0,"gid":0,"sha256":"00","extra":1}}"#,
+        r#"{"a":{"kind":"file","mode":420,"sha256":"00"}}"#,
         r#"{"a":{"kind":"absent","extra":1}}"#,
         r#"{"a":{"kind":"fifo"}}"#,
         r#"{"a":{"kind":"dir"}}"#,
@@ -588,4 +589,31 @@ fn bad_checkouts_refused() {
         failures.push("no checkout: accepted".to_string());
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn owner_recorded() {
+    let f = Fixture::new();
+    let fp = f.collect();
+    let (uid, gid) = (
+        nix::unistd::getuid().as_raw(),
+        nix::unistd::getgid().as_raw(),
+    );
+    for key in ["home/.claude/settings.json", "home/.claude/rules"] {
+        match &fp.0[key] {
+            Entry::File { uid: u, gid: g, .. } | Entry::Dir { uid: u, gid: g, .. } => {
+                assert_eq!((*u, *g), (uid, gid), "{key}")
+            }
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    // A change of owner alone is a change.
+    let mut other = fp.clone();
+    if let Some(Entry::File { uid, .. }) = other.0.get_mut("home/.claude/settings.json") {
+        *uid += 1;
+    }
+    assert_eq!(
+        compare(&fp, &other),
+        vec!["home/.claude/settings.json (changed)"]
+    );
 }

@@ -65,17 +65,23 @@ pub struct Fingerprint(pub BTreeMap<String, Entry>);
 
 /// One entry, as read without following it.
 ///
-/// Written as JSON tagged by `kind` (`{"kind":"file","mode":420,"sha256":"…"}`); read back
+/// Written as JSON tagged by `kind` (`{"kind":"file","mode":420,"uid":0,"gid":0,"sha256":"…"}`); read back
 /// strictly: an unknown kind, a missing field or a field the kind does not have is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", try_from = "RawEntry")]
 pub enum Entry {
-    /// A regular file: its permission bits (`mode & 0o7777`) and the hex SHA-256 of its contents.
-    File { mode: u32, sha256: String },
+    /// A regular file: its permission bits (`mode & 0o7777`), its owner and group, and the hex
+    /// SHA-256 of its contents.
+    File {
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        sha256: String,
+    },
     /// A symbolic link: the text of its target, never followed.
     Link { target: String },
-    /// A folder: its permission bits.
-    Dir { mode: u32 },
+    /// A folder: its permission bits, its owner and group.
+    Dir { mode: u32, uid: u32, gid: u32 },
     /// An item that does not exist, so that adding it later is a change.
     Absent,
 }
@@ -87,6 +93,8 @@ pub enum Entry {
 struct RawEntry {
     kind: RawKind,
     mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
     sha256: Option<String>,
     target: Option<String>,
 }
@@ -105,11 +113,21 @@ impl TryFrom<RawEntry> for Entry {
 
     fn try_from(raw: RawEntry) -> Result<Self, String> {
         let wrong = || "an entry's fields do not match its kind".to_string();
-        match (raw.kind, raw.mode, raw.sha256, raw.target) {
-            (RawKind::File, Some(mode), Some(sha256), None) => Ok(Entry::File { mode, sha256 }),
-            (RawKind::Link, None, None, Some(target)) => Ok(Entry::Link { target }),
-            (RawKind::Dir, Some(mode), None, None) => Ok(Entry::Dir { mode }),
-            (RawKind::Absent, None, None, None) => Ok(Entry::Absent),
+        let owner = raw.uid.zip(raw.gid);
+        match (raw.kind, raw.mode, owner, raw.sha256, raw.target) {
+            (RawKind::File, Some(mode), Some((uid, gid)), Some(sha256), None) => Ok(Entry::File {
+                mode,
+                uid,
+                gid,
+                sha256,
+            }),
+            (RawKind::Link, None, None, None, Some(target)) => Ok(Entry::Link { target }),
+            (RawKind::Dir, Some(mode), Some((uid, gid)), None, None) => {
+                Ok(Entry::Dir { mode, uid, gid })
+            }
+            (RawKind::Absent, None, None, None, None) if raw.uid.is_none() && raw.gid.is_none() => {
+                Ok(Entry::Absent)
+            }
             _ => Err(wrong()),
         }
     }
@@ -147,12 +165,30 @@ pub fn compare(baseline: &Fingerprint, now: &Fingerprint) -> Vec<String> {
     changes
 }
 
+/// An entry's permission bits, owner and group.
+#[derive(Clone, Copy)]
+struct Meta {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl Meta {
+    fn of(st: &FileStat) -> Meta {
+        Meta {
+            mode: st.st_mode & 0o7777,
+            uid: st.st_uid,
+            gid: st.st_gid,
+        }
+    }
+}
+
 /// What a file system entry is, read with `lstat`.
 enum Kind {
     Missing,
     Link,
     File,
-    Dir(u32),
+    Dir(Meta),
     Other(&'static str),
 }
 
@@ -309,6 +345,8 @@ impl Walker {
             git_key.to_string(),
             Entry::File {
                 mode: st.st_mode & 0o7777,
+                uid: st.st_uid,
+                gid: st.st_gid,
                 sha256: hex(&Sha256::digest(&content)),
             },
         );
@@ -379,7 +417,7 @@ impl Walker {
                 Ok(entry) => self.record(key, entry),
                 Err(e) => self.fail(format!("{key}: {e}")),
             },
-            Ok(Kind::Dir(mode)) => {
+            Ok(Kind::Dir(meta)) => {
                 if depth >= MAX_DEPTH {
                     return self.fail(format!("{key}: deeper than {MAX_DEPTH} levels"));
                 }
@@ -387,7 +425,14 @@ impl Walker {
                     Ok(fd) => fd,
                     Err(e) => return self.fail(format!("{key}: cannot open: {e}")),
                 };
-                self.record(key.clone(), Entry::Dir { mode });
+                self.record(
+                    key.clone(),
+                    Entry::Dir {
+                        mode: meta.mode,
+                        uid: meta.uid,
+                        gid: meta.gid,
+                    },
+                );
                 let names = match list(&sub) {
                     Ok(names) => names,
                     Err(e) => return self.fail(format!("{key}: {e}")),
@@ -433,11 +478,10 @@ fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno
 }
 
 fn kind_of(st: &FileStat) -> Kind {
-    let mode = st.st_mode & 0o7777;
     match SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT {
         SFlag::S_IFLNK => Kind::Link,
         SFlag::S_IFREG => Kind::File,
-        SFlag::S_IFDIR => Kind::Dir(mode),
+        SFlag::S_IFDIR => Kind::Dir(Meta::of(st)),
         SFlag::S_IFIFO => Kind::Other("a fifo"),
         SFlag::S_IFSOCK => Kind::Other("a socket"),
         SFlag::S_IFCHR | SFlag::S_IFBLK => Kind::Other("a device"),
@@ -532,11 +576,14 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr) -> Result<Entry, String> {
     }
     Ok(Entry::File {
         mode: st.st_mode & 0o7777,
+        uid: st.st_uid,
+        gid: st.st_gid,
         sha256: hex(&hasher.finalize()),
     })
 }
 
-/// The names in the folder `dir`, sorted, without `.` and `..`.
+/// The names in the folder `dir`, sorted, without `.` and `..`; an error past [`MAX_ENTRIES`]
+/// names, so a huge folder is never held in memory.
 fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
     let dup = dir.try_clone().map_err(|e| format!("cannot list: {e}"))?;
     let mut d = nix::dir::Dir::from_fd(dup).map_err(|e| format!("cannot list: {e}"))?;
@@ -547,6 +594,9 @@ fn list(dir: &OwnedFd) -> Result<Vec<OsString>, String> {
         let bytes = name.to_bytes();
         if bytes == b"." || bytes == b".." {
             continue;
+        }
+        if names.len() >= MAX_ENTRIES {
+            return Err(format!("holds more than {MAX_ENTRIES} entries"));
         }
         names.push(OsStr::from_bytes(bytes).to_os_string());
     }
