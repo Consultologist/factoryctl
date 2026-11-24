@@ -76,6 +76,19 @@ fn notifies_table() {
             },
             true,
         ),
+        (
+            "sessions_granted",
+            Event::SessionsGranted {
+                area: "1".into(),
+                count: 2,
+            },
+            true,
+        ),
+        (
+            "config_accept_requested",
+            Event::ConfigAcceptRequested {},
+            true,
+        ),
     ];
     for (name, ev, want) in rows {
         assert_eq!(notifies(&ev), want, "row {name}");

@@ -133,6 +133,10 @@ pub enum Event {
         exit_code: i32,
         reason: RunEndReason,
     },
+    /// `grant sessions` gave an area `count` more sessions.
+    SessionsGranted { area: String, count: u32 },
+    /// `accept config` asked for the build user's configuration to become the new baseline.
+    ConfigAcceptRequested {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +149,7 @@ pub struct Envelope {
     pub event: Event,
 }
 
-fn rfc3339(t: OffsetDateTime) -> String {
+pub fn rfc3339(t: OffsetDateTime) -> String {
     // Formatting a valid UTC time as RFC 3339 does not fail; the fallback keeps this total.
     t.to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
@@ -324,6 +328,12 @@ pub fn render_text(e: &Envelope) -> String {
         ),
         Event::RunEnded { exit_code, reason } => {
             format!("run ended, exit {exit_code}, {}", reason.as_str())
+        }
+        Event::SessionsGranted { area, count } => {
+            format!("area {area}: {count} more sessions granted")
+        }
+        Event::ConfigAcceptRequested {} => {
+            "build user's configuration accepted, applies at the next session".to_string()
         }
     };
     format!("{when}  {what}")

@@ -300,6 +300,8 @@ follow` stay the way to read it as text.
   | `area_built` | `area`, `pr`, `merge_sha` |
   | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`; `detail` |
   | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `owner`, `sessions_used_up`, `setup` |
+  | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
+  | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
 
   A new `reason` word or a new field is added without a new `format`
   ([08](08-distribution.md#what-counts-as-breaking)); a program meeting a word it does not know

@@ -86,6 +86,8 @@ pub fn notifies(e: &Event) -> bool {
             | Event::AreaBuilt { .. }
             | Event::StoppedForOwner { .. }
             | Event::RunEnded { .. }
+            | Event::SessionsGranted { .. }
+            | Event::ConfigAcceptRequested { .. }
     )
 }
 

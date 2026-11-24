@@ -116,6 +116,21 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":3,"reason":"sessions_used_up"}"#,
             "2026-11-23 10:15:00Z  run ended, exit 3, sessions_used_up",
         ),
+        (
+            "sessions_granted",
+            Event::SessionsGranted {
+                area: "07".into(),
+                count: 3,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"sessions_granted","area":"07","count":3}"#,
+            "2026-11-23 10:15:00Z  area 07: 3 more sessions granted",
+        ),
+        (
+            "config_accept_requested",
+            Event::ConfigAcceptRequested {},
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accept_requested"}"#,
+            "2026-11-23 10:15:00Z  build user's configuration accepted, applies at the next session",
+        ),
     ]
 }
 
