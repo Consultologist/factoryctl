@@ -435,6 +435,40 @@ the build's session socket, with the connection as its standard input and output
 - The guard refuses `factoryctl session` and any connection to the socket inside a session, like
   `run` and `stop`; the socket's group refuses the build user anyway.
 
+**The request and the reply (Decided (2026-11-23)).** The socket is
+`/run/factoryctl/session-<build>.sock`. The session runs as the build user and can print anything,
+so the driver reads a control line only where the session cannot have written it.
+
+- **Request:** one line, UTF-8, ending `\n`: `session <build> <area>` or `doctor <build>`. The
+  driver refuses to send a build or area that is empty or holds whitespace, so a request is always
+  one line of exactly its words.
+- **Reply:** lines, split on `\n` (a `\r` before it is part of the line). A line starting
+  `factoryctl: ` is a control line; every other line is output (for `session`, the session's
+  stream-json; for `doctor`, the check lines) and goes to the log as it is, byte for byte, even when
+  it is not UTF-8. A control line must be valid UTF-8 and start with exactly `factoryctl: `.
+- **Control lines:** `factoryctl: refused <reason>` (the root step refused, for example a changed
+  configuration: the session did not start); `factoryctl: accepted <paths>` (the root step recorded
+  a new baseline after `accept config`); `factoryctl: exit <n>` (the session's or doctor's exit
+  code, `n` a 32-bit signed integer).
+- **Where each counts.** The root step runs before the session, so its lines come first:
+  `accepted` counts only as the **first** line, and `refused` as the first line (the root step
+  refused, then the connection closes). `exit` counts only as the **last** line before the
+  connection closes, and so does `refused` (the service refused the request). A refusal as the
+  first line stands whatever follows: the session did not start.
+- **The exit line counts only as the last line before the connection closes.** A control line
+  anywhere else is output, logged, and ignored: the session runs as the build user and can print
+  anything. The log gets every line as it arrives except the final control line. A last line with
+  no `\n` is output, not control. A connection that closes without an exit line is a failed
+  session.
+- **Timeouts:** connecting gives up after 10 seconds; a session has no timeout, since it can run
+  for hours. For `doctor`, a reply without a final exit line is an error.
+- **Why a session ended:** exit 0 is `finished`. A non-zero exit is `usage_limit` when the log's
+  last `result` object failed (`is_error: true`, or a `subtype` other than `success`) and its
+  `result` or `subtype` mentions a limit, or when a `system` object with `subtype: "api_retry"` has
+  an `error` mentioning a limit; otherwise `failed`. A refusal and a closed connection are `failed`.
+  The field names are *to verify* ([claude-code-notes](../reference/claude-code-notes.md)); a wrong
+  answer only changes the event's reason word.
+
 ## `factoryctl guard`
 
 The Claude Code `PreToolUse` hook, configured in the managed settings for every tool (matcher `*`).
