@@ -162,7 +162,11 @@ pub struct EventLog {
     build: String,
     run: String,
     last: Mutex<OffsetDateTime>,
+    /// Called with each event's text line after it is written (`run foreground` prints it).
+    echo: Option<Echo>,
 }
+
+type Echo = Box<dyn Fn(&str) + Send + Sync>;
 
 impl EventLog {
     /// Opens the log for appending, creating it with mode 0600. `run` is the run's start time.
@@ -181,7 +185,15 @@ impl EventLog {
             build: build.to_string(),
             run: rfc3339(run),
             last: Mutex::new(run),
+            echo: None,
         })
+    }
+
+    /// Also hands each event's text line (as `render_text` makes it) to `echo` once the event
+    /// is written; an event that could not be written is not echoed.
+    pub fn with_echo(mut self, echo: impl Fn(&str) + Send + Sync + 'static) -> EventLog {
+        self.echo = Some(Box::new(echo));
+        self
     }
 
     pub fn write(&self, event: Event) -> io::Result<()> {
@@ -206,6 +218,9 @@ impl EventLog {
         file.flush()?;
         if let Ok(mut last) = self.last.lock() {
             *last = time;
+        }
+        if let Some(echo) = &self.echo {
+            echo(&render_text(&env));
         }
         Ok(())
     }

@@ -1,9 +1,9 @@
 mod cli;
 
 use clap::{CommandFactory, Parser};
-use cli::{AcceptMode, Cli, Command, GrantMode, LogMode, StopMode, WatchMode};
+use cli::{AcceptMode, Cli, Command, GrantMode, LogMode, RunMode, StopMode, WatchMode};
 use factoryctl::commands::{
-    self, Env, Style, accept, grant, list, log, rulings, status, stop, stop::StopCmd, watch,
+    self, Env, Style, accept, grant, list, log, rulings, run, status, stop, stop::StopCmd, watch,
 };
 use factoryctl::driver::SystemMeta;
 use factoryctl::gate::run::SystemClock;
@@ -33,6 +33,14 @@ fn main() -> ExitCode {
         Some(Command::Guard) => return factoryctl::guard::guard_main(),
         Some(Command::Version { json }) => {
             commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
+        }
+        Some(Command::Run { mode }) => {
+            // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.
+            let code = match mode {
+                RunMode::Foreground(a) => run::foreground(&a.build, a.from.as_deref()),
+                RunMode::Background(a) => run::background(&a.build, a.from.as_deref()),
+            };
+            return ExitCode::from(code);
         }
         Some(Command::Stop { mode }) => {
             let (cmd, build) = match mode {

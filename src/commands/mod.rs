@@ -6,6 +6,7 @@ pub mod grant;
 pub mod list;
 pub mod log;
 pub mod rulings;
+pub mod run;
 pub mod status;
 pub mod stop;
 pub mod version;

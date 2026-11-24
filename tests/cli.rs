@@ -176,3 +176,14 @@ fn reading_commands_without_a_mode_exit_2() {
         );
     }
 }
+
+#[test]
+fn run_alone_prints_its_modes_and_exits_2() {
+    let out = bin().arg("run").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        text.contains("background") && text.contains("foreground"),
+        "{text}"
+    );
+}

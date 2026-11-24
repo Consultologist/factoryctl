@@ -1371,3 +1371,241 @@ fn rulings_refuses_an_unknown_area() {
     .unwrap_err();
     assert!(err.contains("no area 99"), "{err}");
 }
+
+// ---- run foreground|background ----
+
+use factoryctl::commands::run;
+use factoryctl::driver::{Driver, ProcessProbe, Tamper};
+use factoryctl::github::{Gh, GhError};
+use factoryctl::protected::Protected;
+use factoryctl::session::{SessionReply, SessionRun};
+
+#[test]
+fn systemctl_args_enable() {
+    assert_eq!(
+        run::systemctl_args("enable", "m39"),
+        ["--user", "enable", "--now", "factoryctl-driver@m39.service"]
+    );
+}
+
+#[test]
+fn systemctl_args_disable() {
+    assert_eq!(
+        run::systemctl_args("disable", "m39"),
+        ["--user", "disable", "factoryctl-driver@m39.service"]
+    );
+}
+
+#[test]
+fn unit_file_contents() {
+    let text = include_str!("../packaging/systemd/factoryctl-driver@.service");
+    let lines: Vec<&str> = text.lines().collect();
+    for want in [
+        "Environment=FACTORYCTL_MODE=background",
+        "ExecStart=/usr/bin/factoryctl run foreground %i",
+        "Restart=no",
+        "WantedBy=default.target",
+        "Type=simple",
+    ] {
+        assert!(lines.contains(&want), "missing line {want:?} in {text}");
+    }
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("Restart=") && *l != "Restart=no")
+    );
+}
+
+#[test]
+fn from_unknown_area_exits_2() {
+    let fx = Fx::new();
+    assert_eq!(run::check_from(&fx.cfg, None), Ok(()));
+    let first = fx.cfg.areas.ids[0].clone();
+    assert_eq!(run::check_from(&fx.cfg, Some(&first)), Ok(()));
+    let err = run::check_from(&fx.cfg, Some("99")).unwrap_err();
+    assert!(
+        err.starts_with("error: invalid value '99' for '--from <AREA>'"),
+        "{err}"
+    );
+    assert!(err.contains(&first), "{err}");
+}
+
+#[test]
+fn env_lookup_counts_a_non_utf8_value_as_set() {
+    use std::os::unix::ffi::OsStringExt;
+    let get = |k: &str| match k {
+        "ANTHROPIC_API_KEY" => Some(std::ffi::OsString::from_vec(vec![b's', b'k', 0xff])),
+        "EMPTY" => Some(std::ffi::OsString::new()),
+        _ => None,
+    };
+    let env = run::env_with(get);
+    assert!(env("ANTHROPIC_API_KEY").is_some());
+    assert_eq!(env("EMPTY").as_deref(), Some(""));
+    assert_eq!(env("OTHER"), None);
+}
+
+#[test]
+fn take_from_reads_then_deletes() {
+    let fx = Fx::new();
+    fx.paths.ensure().unwrap();
+    assert_eq!(run::take_from(&fx.paths), Ok(None));
+    std::fs::write(run::from_file(&fx.paths), "08\n").unwrap();
+    assert_eq!(run::take_from(&fx.paths), Ok(Some("08".to_string())));
+    assert!(!run::from_file(&fx.paths).exists());
+}
+
+struct WiringClock;
+impl Clock for WiringClock {
+    fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap()
+    }
+    fn sleep(&self, _: std::time::Duration) {}
+}
+
+struct AnySince(FakeGh);
+impl Gh for AnySince {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        let key = "/comments?since=";
+        let path = match path.find(key) {
+            Some(i) => {
+                let rest = &path[i + key.len()..];
+                let tail = rest.find('&').map_or("", |j| &rest[j..]);
+                format!("{}{key}*{tail}", &path[..i])
+            }
+            None => path.to_string(),
+        };
+        self.0.call(method, &path, fields)
+    }
+}
+
+struct NoProc;
+impl ProcessProbe for NoProc {
+    fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
+        Ok(vec![])
+    }
+}
+struct Untouched;
+impl Tamper for Untouched {
+    fn check(&self) -> Result<Vec<String>, Vec<String>> {
+        Ok(vec![])
+    }
+}
+
+#[test]
+fn foreground_wiring() {
+    const R: &str = "repos/Consultologist/Consultologist-Blazor";
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    let mut fx = Fx::new();
+    fx.cfg.areas.ids = vec!["07".to_string()];
+    fx.paths.ensure().unwrap();
+    let cfg = &fx.cfg;
+    let mut gh = FakeGh::new();
+    let issues = format!(
+        "{R}/issues?labels={}&state=all&per_page=100&page=1",
+        cfg.labels.area
+    );
+    let issue = json!({"number": 47, "title": "M39 build, area 07: the thing",
+        "labels": [{"name": cfg.labels.area}]});
+    gh.on(Method::Get, &issues, Ok(json!([])));
+    gh.on(Method::Get, &issues, Ok(json!([issue])));
+    gh.on(
+        Method::Get,
+        &format!(
+            "{R}/pulls?state=open&base={}&head=Consultologist%3Am39-area-07&per_page=100&page=1",
+            cfg.integration_branch
+        ),
+        Ok(json!([{"number": 17}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/pulls/17"),
+        Ok(json!({"number": 17, "draft": false,
+            "head": {"sha": HEAD, "ref": "m39-area-07"},
+            "base": {"ref": cfg.integration_branch},
+            "labels": [{"name": cfg.labels.area}],
+            "changed_files": 2, "merge_commit_sha": HEAD})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/pulls/17/files?per_page=100&page=1"),
+        Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/commits/{HEAD}/check-runs?per_page=100&page=1"),
+        Ok(json!({"total_count": 1, "check_runs": [
+            {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}]})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/issues/47/comments?since=*&per_page=100&page=1"),
+        Ok(json!([])),
+    );
+    gh.on(
+        Method::Put,
+        &format!("{R}/pulls/17/merge"),
+        Ok(json!({"sha": HEAD, "merged": true})),
+    );
+    gh.on(
+        Method::Post,
+        &format!("{R}/issues/47/labels"),
+        Ok(json!([])),
+    );
+    gh.on(
+        Method::Post,
+        &format!("{R}/issues/47/comments"),
+        Ok(json!({"id": 1})),
+    );
+    let gh = AnySince(gh);
+    let starter = common::FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: None,
+        },
+        &["{\"type\":\"result\"}"],
+    );
+    let printed = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = std::sync::Arc::clone(&printed);
+    let log = EventLog::open(&fx.paths, &fx.cfg.name, fx.now)
+        .unwrap()
+        .with_echo(move |l| sink.lock().unwrap().push(l.to_string()));
+    let protected = Protected::for_build(&fx.cfg).unwrap();
+    let d = Driver {
+        gh: &gh,
+        clock: &WiringClock,
+        starter: &starter,
+        notifier: &fx.notifier,
+        probe: &NoProc,
+        tamper: &Untouched,
+        cfg: &fx.cfg,
+        protected: &protected,
+        paths: &fx.paths,
+        log: &log,
+        mode: Mode::Foreground,
+    };
+    let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+    let disabled = Mutex::new(0);
+    let disable = || {
+        *disabled.lock().unwrap() += 1;
+        Ok(())
+    };
+    let mut err = Vec::new();
+    let code = run::run_with(&d, None, lock, Some(&disable), &mut err);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let lines = printed.lock().unwrap().clone();
+    let all = lines.join("\n");
+    for want in ["run started", "07", "run ended"] {
+        assert!(all.to_lowercase().contains(want), "no {want:?} in\n{all}");
+    }
+    // Every event written was printed once.
+    assert_eq!(lines.len(), fx.events().len(), "{all}");
+    assert!(
+        fx.events()
+            .iter()
+            .any(|e| matches!(e.event, Event::AreaBuilt { .. }))
+    );
+    // A background run disables its service; the lock is free afterwards.
+    assert_eq!(*disabled.lock().unwrap(), 1);
+    assert!(!RunLock::is_held_in(&fx.lock_dir, "m39").unwrap());
+}

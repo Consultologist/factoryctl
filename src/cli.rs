@@ -47,6 +47,12 @@ pub enum Command {
     /// The Claude Code PreToolUse hook (run by Claude Code, not people)
     #[command(hide = true)]
     Guard,
+    /// Run the build's areas: in this terminal, or as a background service
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Run {
+        #[command(subcommand)]
+        mode: RunMode,
+    },
     /// Ask a running driver to stop, at a point the mode names
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Stop {
@@ -178,4 +184,21 @@ pub enum WatchMode {
     Text(WatchArgs),
     /// The session log's lines as they are
     Raw(WatchArgs),
+}
+
+#[derive(clap::Args)]
+pub struct RunArgs {
+    /// The build
+    pub build: String,
+    /// Start at this area (default: the first not yet built)
+    #[arg(long, value_name = "AREA")]
+    pub from: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub enum RunMode {
+    /// Check, then start the driver as the driver user's systemd service and return
+    Background(RunArgs),
+    /// Run the driver in this terminal, printing its events, until it ends
+    Foreground(RunArgs),
 }

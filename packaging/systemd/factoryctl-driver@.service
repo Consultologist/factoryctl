@@ -1,0 +1,11 @@
+[Unit]
+Description=factoryctl driver of build %i
+
+[Service]
+Type=simple
+Environment=FACTORYCTL_MODE=background
+ExecStart=/usr/bin/factoryctl run foreground %i
+Restart=no
+
+[Install]
+WantedBy=default.target
