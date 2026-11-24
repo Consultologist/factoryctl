@@ -112,7 +112,17 @@ fn ntfy_argv() {
     for (name, server, topic, title, header, url) in rows {
         assert_eq!(
             ntfy_args(server, topic, title),
-            ["-fsS", "-m", "10", "-H", header, "--data-binary", "@-", url],
+            [
+                "-fsS",
+                "-m",
+                "10",
+                "-H",
+                header,
+                "--data-binary",
+                "@-",
+                "--url",
+                url
+            ],
             "row {name}"
         );
     }
@@ -168,7 +178,32 @@ fn silence_watch_ticks_once_and_stops_on_drop() {
         Arc::new(move || last),
         6,
         Arc::new(Fixed(last + Duration::hours(7))),
+        Arc::new(|_| {}),
     );
     drop(watch); // joins: the first check has run, the thread has ended
     assert_eq!(rec.0.lock().unwrap().len(), 1);
+}
+
+struct Failing;
+impl Notifier for Failing {
+    fn notify(&self, _t: &str, _m: &str) -> Result<(), String> {
+        Err("curl failed".into())
+    }
+}
+
+#[test]
+fn silence_failure_reported() {
+    use std::sync::{Arc, Mutex};
+    let errors: Arc<Mutex<Vec<String>>> = Default::default();
+    let sink = errors.clone();
+    let last = t("2026-11-23T00:00:00Z");
+    let watch = SilenceWatch::start(
+        Arc::new(Failing),
+        Arc::new(move || last),
+        6,
+        Arc::new(Fixed(last + Duration::hours(7))),
+        Arc::new(move |e| sink.lock().unwrap().push(e)),
+    );
+    drop(watch);
+    assert_eq!(*errors.lock().unwrap(), vec!["curl failed".to_string()]);
 }

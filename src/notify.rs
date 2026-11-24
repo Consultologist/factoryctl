@@ -28,11 +28,11 @@ pub struct Ntfy {
     pub topic: String,
 }
 
-/// The header value: no CR or LF (it could start a second header), at most 200 characters.
+/// The header value: no control character (a CR or LF could start a second header), at most 200 characters.
 fn clean_title(title: &str) -> String {
     title
         .chars()
-        .filter(|c| *c != '\r' && *c != '\n')
+        .filter(|c| !c.is_control())
         .take(200)
         .collect()
 }
@@ -47,6 +47,7 @@ pub fn ntfy_args(server: &str, topic: &str, title: &str) -> Vec<String> {
         format!("Title: {}", clean_title(title)),
         "--data-binary".into(),
         "@-".into(),
+        "--url".into(),
         format!("{}/{}", server.trim_end_matches('/'), topic),
     ]
 }
@@ -126,17 +127,20 @@ impl SilenceWatch {
         last_event: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
         silent_hours: u32,
         clock: Arc<dyn Clock + Send + Sync>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> SilenceWatch {
         let (tx, rx) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             let mut state = SilenceState::default();
             loop {
                 let last = last_event();
-                if state.tick(clock.now(), last, silent_hours) {
-                    let _ = notifier.notify(
+                if state.tick(clock.now(), last, silent_hours)
+                    && let Err(e) = notifier.notify(
                         "factoryctl: silent",
                         &format!("The driver has written no event for {silent_hours} hours."),
-                    );
+                    )
+                {
+                    on_error(e);
                 }
                 match rx.recv_timeout(Duration::from_secs(60)) {
                     Err(RecvTimeoutError::Timeout) => {}

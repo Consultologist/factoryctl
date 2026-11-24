@@ -199,7 +199,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
     let d = tempfile::tempdir().unwrap();
     let p = paths(d.path());
     let log = EventLog::open(&p, "m39", t("2026-11-23T10:00:00Z")).unwrap();
-    assert_eq!(log.last_time(), None);
+    assert_eq!(log.last_time(), t("2026-11-23T10:00:00Z"));
     let run_end = Event::RunEnded {
         exit_code: 0,
         reason: RunEndReason::Built,
@@ -207,7 +207,7 @@ fn log_appends_lines_mode_0600_and_tracks_last_time() {
     log.write_at(t("2026-11-23T10:15:00Z"), run_end.clone())
         .unwrap();
     log.write_at(t("2026-11-23T10:16:00Z"), run_end).unwrap();
-    assert_eq!(log.last_time(), Some(t("2026-11-23T10:16:00Z")));
+    assert_eq!(log.last_time(), t("2026-11-23T10:16:00Z"));
     let mode = std::fs::metadata(p.driver_log())
         .unwrap()
         .permissions()
@@ -240,4 +240,27 @@ fn unknown_lines_skipped() {
     .unwrap();
     let (events, skipped) = read_events(&f).unwrap();
     assert_eq!((events.len(), skipped), (2, 2));
+}
+
+#[test]
+fn unknown_reason_kept_rendered_and_notified() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("driver.log");
+    let line = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":null,"reason":"brand_new","detail":"x"}"#;
+    std::fs::write(&f, format!("{line}\n")).unwrap();
+    let (events, skipped) = read_events(&f).unwrap();
+    assert_eq!((events.len(), skipped), (1, 0));
+    assert!(render_text(&events[0]).contains("brand_new"));
+    assert!(factoryctl::notify::notifies(&events[0].event));
+    assert_eq!(serde_json::to_string(&events[0]).unwrap(), line);
+}
+
+#[test]
+fn other_format_skipped() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("driver.log");
+    let line = all()[0].2.replace("\"format\":1", "\"format\":2");
+    std::fs::write(&f, format!("{line}\n")).unwrap();
+    let (events, skipped) = read_events(&f).unwrap();
+    assert_eq!((events.len(), skipped), (0, 1));
 }

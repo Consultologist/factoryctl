@@ -14,49 +14,79 @@ use time::format_description::well_known::Rfc3339;
 
 pub const FORMAT: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionEndReason {
-    Finished,
-    UsageLimit,
-    Failed,
+/// A reason: one word from a fixed list. A word this version does not know is kept as
+/// `Unknown` (docs/04: a program meeting an unknown word treats it as `detail` only); writing
+/// never produces it.
+macro_rules! reason_enum {
+    ($name:ident { $($variant:ident => $word:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum $name {
+            $($variant,)+
+            Unknown(String),
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $($name::$variant => $word,)+
+                    $name::Unknown(w) => w,
+                }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let w = String::deserialize(d)?;
+                Ok(match w.as_str() {
+                    $($word => $name::$variant,)+
+                    _ => $name::Unknown(w),
+                })
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WaitReason {
-    NoPr,
-    Draft,
-    Checks,
-    RulingUnread,
-    Changed,
-    ChecksFailed,
-    MergeFailed,
-}
+reason_enum!(SessionEndReason {
+    Finished => "finished",
+    UsageLimit => "usage_limit",
+    Failed => "failed",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OwnerReason {
-    NeedsDecision,
-    WrongBranches,
-    ShortFileList,
-    ProtectedPath,
-    LabelWithoutMerge,
-    ConfigChanged,
-    Tamper,
-    StrayProcess,
-}
+reason_enum!(WaitReason {
+    NoPr => "no_pr",
+    Draft => "draft",
+    Checks => "checks",
+    RulingUnread => "ruling_unread",
+    Changed => "changed",
+    ChecksFailed => "checks_failed",
+    MergeFailed => "merge_failed",
+});
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunEndReason {
-    Built,
-    StopSession,
-    StopArea,
-    Owner,
-    SessionsUsedUp,
-    Setup,
-}
+reason_enum!(OwnerReason {
+    NeedsDecision => "needs_decision",
+    WrongBranches => "wrong_branches",
+    ShortFileList => "short_file_list",
+    ProtectedPath => "protected_path",
+    LabelWithoutMerge => "label_without_merge",
+    ConfigChanged => "config_changed",
+    Tamper => "tamper",
+    StrayProcess => "stray_process",
+});
+
+reason_enum!(RunEndReason {
+    Built => "built",
+    StopSession => "stop_session",
+    StopArea => "stop_area",
+    Owner => "owner",
+    SessionsUsedUp => "sessions_used_up",
+    Setup => "setup",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -122,7 +152,7 @@ pub struct EventLog {
     file: Mutex<File>,
     build: String,
     run: String,
-    last: Mutex<Option<OffsetDateTime>>,
+    last: Mutex<OffsetDateTime>,
 }
 
 impl EventLog {
@@ -141,7 +171,7 @@ impl EventLog {
             file: Mutex::new(file),
             build: build.to_string(),
             run: rfc3339(run),
-            last: Mutex::new(None),
+            last: Mutex::new(run),
         })
     }
 
@@ -166,14 +196,17 @@ impl EventLog {
         file.write_all(line.as_bytes())?;
         file.flush()?;
         if let Ok(mut last) = self.last.lock() {
-            *last = Some(time);
+            *last = time;
         }
         Ok(())
     }
 
-    /// The time of the last event this writer wrote.
-    pub fn last_time(&self) -> Option<OffsetDateTime> {
-        self.last.lock().ok().and_then(|l| *l)
+    /// The time of the last event this writer wrote; the run's start before the first.
+    pub fn last_time(&self) -> OffsetDateTime {
+        match self.last.lock() {
+            Ok(l) => *l,
+            Err(p) => *p.into_inner(),
+        }
     }
 }
 
@@ -188,18 +221,12 @@ pub fn read_events(path: &Path) -> io::Result<(Vec<Envelope>, usize)> {
             continue;
         }
         match serde_json::from_str::<Envelope>(&line) {
-            Ok(e) => events.push(e),
+            Ok(e) if e.format == FORMAT => events.push(e),
+            Ok(_) => skipped += 1,
             Err(_) => skipped += 1,
         }
     }
     Ok((events, skipped))
-}
-
-fn word<T: Serialize>(v: &T) -> String {
-    serde_json::to_value(v)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default()
 }
 
 fn pr_text(pr: Option<u64>) -> String {
@@ -246,7 +273,7 @@ pub fn render_text(e: &Envelope) -> String {
             reason,
         } => format!(
             "area {area}: session {session} ended, exit {exit_code}, {}",
-            word(reason)
+            reason.as_str()
         ),
         Event::GateWaiting {
             area,
@@ -256,7 +283,7 @@ pub fn render_text(e: &Envelope) -> String {
         } => format!(
             "area {area}: gate waiting{}, {}{}",
             pr_text(*pr),
-            word(reason),
+            reason.as_str(),
             detail_text(detail)
         ),
         Event::AreaBuilt {
@@ -272,11 +299,11 @@ pub fn render_text(e: &Envelope) -> String {
         } => format!(
             "area {area}: stopped for the owner{}, {}{}",
             pr_text(*pr),
-            word(reason),
+            reason.as_str(),
             detail_text(detail)
         ),
         Event::RunEnded { exit_code, reason } => {
-            format!("run ended, exit {exit_code}, {}", word(reason))
+            format!("run ended, exit {exit_code}, {}", reason.as_str())
         }
     };
     format!("{when}  {what}")
