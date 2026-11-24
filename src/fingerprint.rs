@@ -1014,14 +1014,15 @@ fn git_key_allowed(section: &str, sub: Option<&str>, key: &str) -> bool {
 /// rewrite's result, which a rewritten URL starts with) and its `insteadOf` value, a
 /// [`plain_url`]; `branch.<x>.remote` a plain remote name. So no rewrite can compose another
 /// transport (`ext::`, `fd::`, `file://`, a local path).
+///
+/// `value` is the value exactly as git reads it ([`ValueState`]) and `sub` the subsection as
+/// written: neither is trimmed here, since git trims neither further, and a URL with a blank
+/// at either end is refused.
 fn git_value_allowed(section: &str, sub: Option<&str>, key: &str, value: &[u8]) -> bool {
-    let value = trim_end(trim_start(value));
     match (section, key) {
         ("gpg", "format") => value == b"openpgp",
         ("remote", "url") => plain_url(value),
-        ("url", "insteadof") => {
-            plain_url(value) && plain_url(trim_end(trim_start(sub.unwrap_or_default().as_bytes())))
-        }
+        ("url", "insteadof") => plain_url(value) && plain_url(sub.unwrap_or_default().as_bytes()),
         ("branch", "remote") => !value.is_empty() && value.iter().all(|b| name_char(*b)),
         _ => true,
     }
@@ -1032,8 +1033,13 @@ fn name_char(b: u8) -> bool {
 }
 
 /// A URL a build's git may use: `https://…`, `ssh://…`, or `user@host:…` (`^[A-Za-z0-9._-]+@
-/// [A-Za-z0-9._-]+:`). Anything else, empty included, is refused.
+/// [A-Za-z0-9._-]+:`), with no blank at either end. Anything else, empty included, is refused.
 fn plain_url(url: &[u8]) -> bool {
+    if url.first().is_some_and(u8::is_ascii_whitespace)
+        || url.last().is_some_and(u8::is_ascii_whitespace)
+    {
+        return false;
+    }
     if url.starts_with(b"https://") || url.starts_with(b"ssh://") {
         return true;
     }
@@ -1135,11 +1141,17 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
 
 /// Where a value stands at the end of a line: inside quotes, continued on the next line, and
 /// its text so far (quotes taken away; `\"` and `\\` the only escapes allowed).
+///
+/// Blanks are kept or dropped as git's `parse_value` (config.c, git 2.47) does: unquoted blanks
+/// before the value are dropped, unquoted blanks at its end (before a comment or the end of
+/// the line) are dropped, and every other blank, inside quotes or between words, is kept.
 #[derive(Default)]
 struct ValueState {
     quoted: bool,
     continued: bool,
     text: Vec<u8>,
+    /// Where the text ends if only unquoted blanks follow (git's `trim_len`); 0 for none.
+    trim_len: usize,
 }
 
 impl ValueState {
@@ -1148,7 +1160,21 @@ impl ValueState {
         self.continued = false;
         let mut i = 0;
         while i < bytes.len() {
-            match bytes[i] {
+            let b = bytes[i];
+            if (b == b' ' || b == b'\t') && !self.quoted {
+                if self.trim_len == 0 {
+                    self.trim_len = self.text.len();
+                }
+                if !self.text.is_empty() {
+                    self.text.push(b);
+                }
+                i += 1;
+                continue;
+            }
+            if !(b == b'#' || b == b';') || self.quoted {
+                self.trim_len = 0;
+            }
+            match b {
                 b'\\' => {
                     if i + 1 == bytes.len() {
                         self.continued = true;
@@ -1173,16 +1199,12 @@ impl ValueState {
             // git ends a value at the end of a line: an open quote there is an error.
             return Err(());
         }
+        if self.trim_len != 0 {
+            self.text.truncate(self.trim_len);
+            self.trim_len = 0;
+        }
         Ok(())
     }
-}
-
-fn trim_end(line: &[u8]) -> &[u8] {
-    let end = line
-        .iter()
-        .rposition(|b| *b != b' ' && *b != b'\t')
-        .map_or(0, |i| i + 1);
-    &line[..end]
 }
 
 fn trim_start(line: &[u8]) -> &[u8] {

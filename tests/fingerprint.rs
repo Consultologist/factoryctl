@@ -1169,6 +1169,27 @@ fn git_config_outside_the_allow_list_refused() {
         ("[branch \"main\"]\n\tremote =\n", "branch.main.remote"),
         ("[user \"x\"]\n\tname = a\n", "user.x.name"),
         ("[remote]\n\turl = x\n", "remote.url"),
+        // Blanks at either end of a URL, as git reads it (a subsection verbatim, quoted blanks
+        // kept): refused, never trimmed.
+        (
+            "[url \" https://x\"]\n\tinsteadOf = git@h:\n",
+            "url. https://x.insteadof",
+        ),
+        (
+            "[url \"https://x \"]\n\tinsteadOf = git@h:\n",
+            "url.https://x .insteadof",
+        ),
+        (
+            "[url \"git@h:o/x\"]\n\tinsteadOf = \" https://\"\n",
+            "url.git@h:o/x.insteadof",
+        ),
+        (
+            "[url \"git@h:o/x\"]\n\tinsteadOf = \"https:// \"\n",
+            "url.git@h:o/x.insteadof",
+        ),
+        ("[remote \"o\"]\n\turl = \" https://x\"\n", "remote.o.url"),
+        ("[remote \"o\"]\n\turl = \"https://x \"\n", "remote.o.url"),
+        ("[remote \"o\"]\n\turl = https://x\" \"\n", "remote.o.url"),
     ];
     let mut failures = Vec::new();
     for (contents, what) in rows {
@@ -1261,6 +1282,14 @@ fn harmless_git_config_passes() {
     fs::write(
         f.home().join(".gitconfig"),
         "\u{feff}# hooksPath = x, in a comment\n[user]\n\tname = \"A \\\"B\\\" ; not a comment\"\n\temail = a@example.invalid ; hooksPath\n\tsigningkey = a \\\n\t  b\n[User]\n\tName = C\n[url \"git@github-x:o/y\"]\n\tinsteadOf = git@github.com:o/y\n",
+    )
+    .unwrap();
+    f.collect();
+    // Blanks git drops (unquoted, before and after a value): allowed. A branch's remote
+    // defined later in the same file: allowed.
+    fs::write(
+        f.home().join(".gitconfig"),
+        "[branch \"main\"]\n\tremote = origin  \n[remote \"origin\"]\n\turl =   https://x   \n[url \"git@github-x:o/z\"]\n\tinsteadOf =  \tgit@github.com:o/z\t ; c\n",
     )
     .unwrap();
     f.collect();
