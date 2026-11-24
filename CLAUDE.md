@@ -121,6 +121,8 @@ placeholders (`<admin>`, `<builder>`, `<driver>`, `<host>`) as the design does; 
 
 - **Plan before building,** and get the owner's approval of the plan.
 - **Small commits grouped by concern,** several per pull request.
+- **The branch head must pass every check; each commit should** (history is not rewritten to make an
+  old commit green).
 - **Signed with the owner's key** (`git commit --gpg-sign=<owner key id>`; the id is in `vps-setup`'s
   `example.toml`, `gpg.owner.key_id`). If the key is locked, ask the owner to unlock it; never commit
   unsigned. **No AI attribution** in commits, pull requests or files (on this laptop; the build server's
