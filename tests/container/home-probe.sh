@@ -3,7 +3,8 @@
 # code. Builds tests/container/Dockerfile with placeholder files where it expects factoryctl's
 # binary, config and units, starts it privileged with its own cgroup namespace, installs a
 # hand-written socket-activated unit for user builder (an empty private home from
-# TemporaryFileSystem=, binds, credentials), makes connections, and checks each row, printing
+# TemporaryFileSystem=, binds, credentials), makes connections, then starts one oneshot unit per
+# file-system setting to show which apply to an `ExecStartPre=+` step, and checks each row, printing
 # PASS or FAIL and the raw lines each connection received. Exits 1 on any FAIL.
 # Not part of `cargo test`. Needs Docker; see README.md.
 set -euo pipefail
@@ -88,7 +89,14 @@ echo "pre: home owner/mode=$(stat -c '%U:%G %a' /home/builder)"
 echo "pre: home entries=$(ls -A /home/builder | tr '\n' ' ')"
 echo "pre: /proc/1/root/home/builder entries=$(ls -A /proc/1/root/home/builder | tr '\n' ' ')"
 echo "pre: home mounts=$(awk '$5 == "/home/builder" || index($5, "/home/builder/") == 1 { print $5 }' /proc/self/mountinfo | tr '\n' ' ')"
+echo "pre: Projects dev:inode=$(stat -c '%d:%i' /home/builder/Projects)"
+echo "pre: Projects/m39 dev:inode=$(stat -c '%d:%i' /home/builder/Projects/m39)"
+if printf '%s\n' "$INVOCATION_ID" > /var/lib/factoryctl/probe-pre 2>/dev/null; then echo "pre: write /var/lib/factoryctl=ok"; else echo "pre: write /var/lib/factoryctl=refused"; fi
+if printf '%s\n' "$INVOCATION_ID" > /etc/factoryctl/templates/probe-pre 2>/dev/null; then echo "pre: write /etc/factoryctl/templates=ok"; else echo "pre: write /etc/factoryctl/templates=refused"; fi
 EOF
+
+# The root step writes here (ProtectSystem= is not applied to `+`, row 6).
+as_root 'mkdir -p /var/lib/factoryctl /etc/factoryctl/templates && chmod 0755 /var/lib/factoryctl /etc/factoryctl/templates'
 
 # What the session sees (ExecStart=, as builder).
 docker exec -i "$NAME" sh -c 'cat > /usr/local/libexec/probe-session && chmod 0755 /usr/local/libexec/probe-session' <<'EOF'
@@ -202,14 +210,58 @@ has() { grep -qF -- "$2" "$WORK/$1.out"; }
 say "== connections"
 host_before=$(in_c ls -A /home/builder | tr '\n' ' ')
 say "   the real /home/builder before: $host_before"
+host_projects=$(in_c stat -c '%d:%i' /home/builder/Projects)
+host_m39=$(in_c stat -c '%d:%i' /home/builder/Projects/m39)
 connect first
+host_pre_var=$(in_c sh -c 'cat /var/lib/factoryctl/probe-pre 2>/dev/null || echo missing')
+host_pre_etc=$(in_c sh -c 'cat /etc/factoryctl/templates/probe-pre 2>/dev/null || echo missing')
 host_written=$(in_c sh -c 'cat /home/builder/Projects/probe-written 2>/dev/null || echo missing')
 host_elsewhere=$(in_c sh -c 'for f in /home/builder/probe-elsewhere /home/builder/.local/probe-elsewhere; do test -e "$f" && echo "$f"; done; true')
 connect second
 say "   the real /home/builder after: $(in_c ls -A /home/builder | tr '\n' ' ')"
 say "   on the host: Projects/probe-written=$host_written; elsewhere files: ${host_elsewhere:-none}"
+say "   on the host: Projects dev:inode=$host_projects, Projects/m39 dev:inode=$host_m39"
+say "   on the host: /var/lib/factoryctl/probe-pre=$host_pre_var; /etc/factoryctl/templates/probe-pre=$host_pre_etc"
 say "   journal (warnings and errors of the probe units):"
 in_c journalctl --no-pager -q -p warning -u 'home-probe*' | sed 's/^/   | /' || true
+
+# ---------------------------------------------------------------------------------------------
+# Which of the unit's file-system settings apply to an `ExecStartPre=+` step: one oneshot unit per
+# setting, its `+` step writing what it sees to /run/<unit>.out (none of these settings touches
+# /run). The container is thrown away afterwards, so nothing is cleaned up.
+say "== one setting per unit: what an ExecStartPre=+ step sees"
+as_root 'set -e; mkdir -p /srv/tfs /opt/bind-src /opt/side-ro; touch /srv/tfs/real-marker /opt/bind-src/bind-marker /opt/side-ro/ro-marker /tmp/host-tmp-marker'
+SIDE=
+side() { # side <unit> <setting> <shell command run by the + step>
+    local unit=$1 setting=$2 cmd=$3
+    docker exec -i "$NAME" sh -c "cat > /usr/local/libexec/$unit-pre && chmod 0755 /usr/local/libexec/$unit-pre" <<EOF
+#!/bin/sh
+{ $cmd; } > /run/$unit.out 2>&1
+EOF
+    docker exec -i "$NAME" sh -c "cat > /etc/systemd/system/$unit.service" <<EOF
+[Service]
+Type=oneshot
+User=builder
+$setting
+ExecStartPre=+/usr/local/libexec/$unit-pre
+ExecStart=/bin/true
+EOF
+    as_root "systemctl daemon-reload && systemctl start $unit.service" || true
+    SIDE=$(in_c cat "/run/$unit.out" 2>&1 | tr '\n' ' ')
+    say "   $unit ($setting): $SIDE"
+}
+side side-tfs 'TemporaryFileSystem=/srv/tfs' 'echo "fstype=$(stat -f -c %T /srv/tfs) entries=[$(ls -A /srv/tfs | tr "\n" " ")]"'
+side_tfs=$SIDE
+side side-bind 'BindPaths=/opt/bind-src:/srv/bind' 'echo "entries=[$(ls -A /srv/bind 2>&1 | tr "\n" " ")]"'
+side_bind=$SIDE
+side side-robind 'BindReadOnlyPaths=/opt/side-ro:/srv/robind' 'echo "entries=[$(ls -A /srv/robind 2>&1 | tr "\n" " ")]"'
+side_robind=$SIDE
+side side-tmp 'PrivateTmp=yes' 'if test -e /tmp/host-tmp-marker; then echo "host tmp=seen"; else echo "host tmp=not seen"; fi'
+side_tmp=$SIDE
+side side-protsys 'ProtectSystem=strict' 'if touch /var/lib/side-marker; then echo "var/lib=writable"; else echo "var/lib=refused"; fi; if touch /etc/side-marker; then echo "etc=writable"; else echo "etc=refused"; fi'
+side_protsys=$SIDE
+side side-prothome 'ProtectHome=tmpfs' 'echo "home fstype=$(stat -f -c %T /home/builder) entries=[$(ls -A /home/builder | tr "\n" " ")]"'
+side_prothome=$SIDE
 
 # ---------------------------------------------------------------------------------------------
 say "== rows"
@@ -247,9 +299,15 @@ for f in example-one example-two; do
 done
 say "   5. the folder line loaded ssh/*: $folder"
 
-check "6. ExecStartPre=+ sees the real /home/builder (not the tmpfs)" \
-    sh -c "grep -q '^pre: uid=0' '$WORK/first.out' && ! grep -q '^pre: home fstype=tmpfs' '$WORK/first.out' \
-        && grep -q '^pre: home entries=.*\\.gitconfig' '$WORK/first.out' && grep -q '^pre: home owner/mode=builder:builder ' '$WORK/first.out'"
+check "6. ExecStartPre=+ sees the session's mount view (the tmpfs home and the binds)" \
+    sh -c "grep -q '^pre: uid=0' '$WORK/first.out' && grep -q '^pre: home fstype=tmpfs\$' '$WORK/first.out' \
+        && grep -q '^pre: home entries=.cache Projects \$' '$WORK/first.out' \
+        && grep -q '^pre: home mounts=/home/builder /home/builder/.cache/ro /home/builder/Projects \$' '$WORK/first.out'"
+check "6. a bound folder in the root step's view is the host's own (same dev:inode: $host_projects, $host_m39)" \
+    sh -c "grep -q '^pre: Projects dev:inode=$host_projects\$' '$WORK/first.out' && grep -q '^pre: Projects/m39 dev:inode=$host_m39\$' '$WORK/first.out'"
+check "6. the root step writes /var/lib/factoryctl and /etc/factoryctl/templates, and the files are on the host" \
+    sh -c "grep -q '^pre: write /var/lib/factoryctl=ok\$' '$WORK/first.out' && grep -q '^pre: write /etc/factoryctl/templates=ok\$' '$WORK/first.out' \
+        && [ '$host_pre_var' = '$host_written' ] && [ '$host_pre_etc' = '$host_written' ]"
 
 check "7. /etc/factoryctl/credentials is not readable by the session" \
     sh -c "grep -q '^session: ls credentials=.*Permission denied' '$WORK/first.out' && grep -q '^session: read credential file=refused' '$WORK/first.out'"
@@ -257,6 +315,14 @@ check "7. /etc/factoryctl/credentials is not readable by the session" \
 check "8. claude is the root-owned stub in /usr/local/bin, run with PATH=/usr/local/bin:/usr/bin" \
     sh -c "grep -q '^session: PATH=/usr/local/bin:/usr/bin\$' '$WORK/first.out' && grep -q '^session: command -v claude=/usr/local/bin/claude\$' '$WORK/first.out' \
         && grep -q '^session: claude owner/mode=root:root 755\$' '$WORK/first.out' && grep -q '^session: claude says=stub claude from /usr/local/bin, uid=$BUID\$' '$WORK/first.out'"
+
+check "9. TemporaryFileSystem= is applied to a + step (it sees an empty tmpfs)" [ "$side_tfs" = "fstype=tmpfs entries=[] " ]
+check "10. BindPaths= is applied to a + step (it sees the bound folder)" [ "$side_bind" = "entries=[bind-marker ] " ]
+check "11. BindReadOnlyPaths= is applied to a + step (it sees the bound folder)" [ "$side_robind" = "entries=[ro-marker ] " ]
+check "12. PrivateTmp= is not applied to a + step (it sees the host's /tmp)" [ "$side_tmp" = "host tmp=seen " ]
+check "13. ProtectSystem=strict is not applied to a + step (/var/lib and /etc writable)" [ "$side_protsys" = "var/lib=writable etc=writable " ]
+check "14. ProtectHome=tmpfs is not applied to a + step (it sees the real home)" \
+    sh -c "case '$side_prothome' in 'home fstype=overlayfs entries=['*.gitconfig*) exit 0 ;; *) exit 1 ;; esac"
 
 say "== $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]
