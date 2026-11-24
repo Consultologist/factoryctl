@@ -778,8 +778,8 @@ fn refused_exits_3_config_changed() {
     assert!(w.clock.sleeps().is_empty());
 }
 
-/// A non-zero exit, a closed connection or a starter error: `session_ended` `failed`, one
-/// wait of `wait_minutes`, then the next pass.
+/// A non-zero exit or a closed connection: `session_ended` `failed`, one wait of
+/// `wait_minutes`, then the next pass.
 #[test]
 fn failed_session_waits() {
     let rows: Vec<(&str, Option<SessionRun>, i32)> = vec![
@@ -792,7 +792,6 @@ fn failed_session_waits() {
             }),
             -1,
         ),
-        ("starter error", None, -1),
     ];
     for (name, first, code) in rows {
         let w = world(&["07"]);
@@ -943,11 +942,14 @@ fn resume_counts_interrupted_session() {
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = Watching::new(&w.paths);
     starter.inner.push_session_err("the connection dropped");
+    starter.inner.push_session_err("the connection dropped");
     let got = run(&w, gh, &starter, &Parts::good(), None);
-    assert_eq!(*starter.used_during.borrow(), [1]);
+    // One session counted, though the starter was tried twice.
+    assert_eq!(*starter.used_during.borrow(), [1, 1]);
     assert_eq!(used(&w, "07"), 1);
+    // Twice unreachable: the owner.
+    assert_eq!(got, end(3, RunEndReason::Owner));
     // The next run starts with the interrupted session counted: none left.
-    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = FakeStarter::new();
@@ -1511,4 +1513,81 @@ fn tamper_read_error_lasting_is_a_github_error() {
     assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
     assert!(starter.calls().is_empty());
     assert_eq!(used(&w, "07"), 0);
+}
+
+/// A session that never connected is tried once more a minute later, after the process probe
+/// and the tamper check again; `wait_minutes` is not spent, and it stays one session.
+#[test]
+fn unreachable_socket_retried_once() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket: refused");
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(parts.probe.0.calls(), 2);
+    assert_eq!(parts.tamper.0.calls(), 2);
+    let ended: Vec<String> = names(&w)
+        .into_iter()
+        .filter(|n| n.starts_with("session_"))
+        .collect();
+    assert_eq!(ended, ["session_started", "session_ended"]);
+    let log = w
+        .paths
+        .session_log("07", parse_time("2026-11-23T12:00:00Z").unwrap());
+    let text = std::fs::read_to_string(log).unwrap();
+    assert!(text.contains("refused"), "{text}");
+}
+
+/// Unreachable twice: the owner (`config`), naming the socket and the error; no long wait.
+#[test]
+fn unreachable_socket_twice_needs_owner() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session_err("cannot connect: no such file");
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(
+        detail.contains("/run/factoryctl/session-m39.sock"),
+        "{detail}"
+    );
+    assert!(detail.contains("no such file"), "{detail}");
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert_eq!(starter.calls().len(), 2);
+    assert_eq!(used(&w, "07"), 1);
+}
+
+/// The checks before the second try still stop the run: a process of the build user found
+/// after the first try is the owner's, and the starter is not called again.
+#[test]
+fn unreachable_socket_rechecks_before_the_retry() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot write the session log");
+    let parts = Parts {
+        probe: FakeProbe(Scripted::new(vec![Ok(vec![]), Ok(vec![4242])])),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::StrayProcess);
+    assert_eq!(starter.calls().len(), 1);
 }

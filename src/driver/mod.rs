@@ -28,7 +28,7 @@ use crate::gate::run::Clock;
 use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
-use crate::session::{SessionReply, SessionStarter, end_reason};
+use crate::session::{SessionReply, SessionStarter, end_reason, socket_path};
 use crate::state::{
     Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop, read_stop,
 };
@@ -290,51 +290,10 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     }
-    // 2. no process of the build user; a probe that cannot tell fails closed.
-    let user = &d.cfg.build_user;
-    match d.probe.build_user_processes(user) {
-        Ok(pids) if pids.is_empty() => {}
-        Ok(pids) => {
-            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-            return owner(
-                d,
-                area,
-                OwnerReason::StrayProcess,
-                format!("processes of {user} are running: {}", pids.join(", ")),
-            );
-        }
-        Err(e) => {
-            return owner(
-                d,
-                area,
-                OwnerReason::StrayProcess,
-                format!("cannot tell whether processes of {user} are running: {e}"),
-            );
-        }
-    }
-    // 3. the tamper check.
-    // GitHub's tree not read is no tamper: tried three times, a minute apart, then
-    // `github_error`.
-    let mut tries = 1;
-    let folder_links = loop {
-        match d.tamper.check() {
-            Ok(links) => break links,
-            Err(TamperFailure::Problems(problems)) => {
-                return owner(d, area, OwnerReason::Tamper, problems.join("; "));
-            }
-            Err(TamperFailure::Read(e)) if tries >= TAMPER_TRIES => {
-                return owner(
-                    d,
-                    area,
-                    OwnerReason::GithubError,
-                    format!("the tamper check could not read GitHub's tree, {tries} tries: {e}"),
-                );
-            }
-            Err(TamperFailure::Read(_)) => {
-                d.clock.sleep(RETRY);
-                tries += 1;
-            }
-        }
+    // 2 and 3: no process of the build user, the tamper check.
+    let folder_links = match before_session(d) {
+        Ok(links) => links,
+        Err((reason, why)) => return owner(d, area, reason, why),
     };
     // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
     // and the record are one update under the counts lock, so a grant written meanwhile is
@@ -383,7 +342,32 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         std::fs::symlink_metadata(d.paths.accept_config()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     );
-    let result = d.starter.session(&d.cfg.name, area, &log);
+    let mut result = d.starter.session(&d.cfg.name, area, &log);
+    // Never connected (or failed before its reply could be read): once more a minute later,
+    // after the checks again, still as this one session; twice is the owner's.
+    let mut stop: Option<(OwnerReason, String)> = None;
+    if let Err(e) = &result {
+        note(
+            &log,
+            &format!("factoryctl-driver: the session did not run: {e}; trying again in a minute"),
+        );
+        d.clock.sleep(RETRY);
+        match before_session(d) {
+            Err(why) => stop = Some(why),
+            Ok(_) => {
+                result = d.starter.session(&d.cfg.name, area, &log);
+                if let Err(e) = &result {
+                    stop = Some((
+                        OwnerReason::Config,
+                        format!(
+                            "the session socket {} could not be reached, twice a minute apart: {e}",
+                            socket_path(&d.cfg.name).display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     // The session has ended: driver.json no longer shows one running. A failed write is only
     // printed: the next session's write, before it starts, stops the run if it fails too.
     status.session = None;
@@ -419,13 +403,19 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     }
     let ended =
         |exit_code: i32, reason: SessionEndReason| ended_with(exit_code, reason, withdrawn.clone());
-    let reply = match result {
-        Ok(run) => run.reply,
-        Err(e) => {
-            note(&log, &format!("factoryctl: the session did not run: {e}"));
+    let reply = match (result, stop) {
+        (Ok(run), None) => run.reply,
+        (result, stop) => {
+            if let Err(e) = result {
+                note(
+                    &log,
+                    &format!("factoryctl-driver: the session did not run: {e}"),
+                );
+            }
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
-            wait(d);
-            return Ok(());
+            let (reason, why) =
+                stop.unwrap_or((OwnerReason::Config, "the session did not run".to_string()));
+            return owner(d, area, reason, why);
         }
     };
     match reply {
@@ -534,6 +524,52 @@ pub fn record_setup_failure(
     };
     if let Err(e) = status.write(paths) {
         eprintln!("factoryctl: {e}");
+    }
+}
+
+/// Checks 2 and 3 before a session: no process of the build user (a probe that cannot tell
+/// fails closed), and the tamper check (GitHub's tree not read is tried three times, a minute
+/// apart, then `github_error`). The folder links accepted, or why the owner is needed.
+fn before_session(d: &Driver) -> Result<Vec<String>, (OwnerReason, String)> {
+    // 2. no process of the build user; a probe that cannot tell fails closed.
+    let user = &d.cfg.build_user;
+    match d.probe.build_user_processes(user) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => {
+            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+            return Err((
+                OwnerReason::StrayProcess,
+                format!("processes of {user} are running: {}", pids.join(", ")),
+            ));
+        }
+        Err(e) => {
+            return Err((
+                OwnerReason::StrayProcess,
+                format!("cannot tell whether processes of {user} are running: {e}"),
+            ));
+        }
+    }
+    // 3. the tamper check.
+    // GitHub's tree not read is no tamper: tried three times, a minute apart, then
+    // `github_error`.
+    let mut tries = 1;
+    loop {
+        match d.tamper.check() {
+            Ok(links) => return Ok(links),
+            Err(TamperFailure::Problems(problems)) => {
+                return Err((OwnerReason::Tamper, problems.join("; ")));
+            }
+            Err(TamperFailure::Read(e)) if tries >= TAMPER_TRIES => {
+                return Err((
+                    OwnerReason::GithubError,
+                    format!("the tamper check could not read GitHub's tree, {tries} tries: {e}"),
+                ));
+            }
+            Err(TamperFailure::Read(_)) => {
+                d.clock.sleep(RETRY);
+                tries += 1;
+            }
+        }
     }
 }
 
