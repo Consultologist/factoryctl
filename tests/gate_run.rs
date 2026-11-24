@@ -499,8 +499,76 @@ fn retargeted_before_merge_not_yet() {
     assert!(puts(&gh).is_empty());
 }
 
+/// The re-read just before the merge fails once: no merge is attempted, the gate reads again at
+/// the next poll and merges.
 #[test]
-fn reread_before_merge_fails_not_yet() {
+fn reread_error_before_merge_retried() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![
+        Ok(detail(&cfg, HEAD)),
+        Ok(detail(&cfg, HEAD)),
+        http(502, "Bad Gateway"),
+        Ok(detail(&cfg, HEAD)),
+    ];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::Merged {
+            pr: 12,
+            sha: HEAD.to_string()
+        }
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+/// A transient error is waited out: one 502, then good answers, merges after one poll.
+#[test]
+fn gate_read_error_then_success_merges() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.details = vec![http(502, "Bad Gateway"), Ok(detail(&cfg, HEAD))];
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::Merged {
+            pr: 12,
+            sha: HEAD.to_string()
+        }
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60)]);
+    assert_eq!(puts(&gh), [fields("merge", HEAD)]);
+}
+
+/// An error that lasts the whole `check_minutes` needs the owner, naming the read.
+#[test]
+fn gate_read_error_until_timeout_needs_owner() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.gate.check_minutes = 2;
+    let mut script = Script::good(&cfg);
+    script.files = http(502, "Bad Gateway");
+    let gh = script.fake(&cfg);
+    let clock = FakeClock::new();
+    let got = run(&gh, &clock, &cfg, &protected);
+    assert_eq!(
+        got,
+        GateOutcome::NeedsOwner(
+            OwnerReason::GithubError,
+            "reading the files of PR #12: GitHub: Bad Gateway (HTTP 502)".to_string()
+        )
+    );
+    assert_eq!(clock.sleeps(), [Duration::from_secs(60); 2]);
+    assert!(puts(&gh).is_empty());
+}
+
+/// The re-read before the merge failing on every attempt: never a merge; the owner is needed.
+#[test]
+fn reread_before_merge_always_fails_needs_owner() {
     let (_t, cfg, protected) = m39();
     let mut script = Script::good(&cfg);
     script.details = vec![

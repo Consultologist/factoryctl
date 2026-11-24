@@ -1,10 +1,11 @@
 //! Running the gate: gather the facts from GitHub, wait for the checks, apply [`decide`], and
 //! merge exactly the head that was checked.
 //!
-//! This is the only code in factoryctl that merges. It never merges on doubt: any GitHub read
-//! error or unreadable answer needs the owner (`github_error`); a PR that changed between the
-//! check and the merge, or a merge answer without `"merged": true`, is `NotYet`. A merge is
-//! attempted at most once per run.
+//! This is the only code in factoryctl that merges. It never merges on doubt. A GitHub read error
+//! or unreadable answer is read again at the next poll, within the same `check_minutes`; one that
+//! lasts the whole wait needs the owner (`github_error`). A PR that changed between the check and
+//! the merge, or a merge call that fails or answers without `"merged": true`, is `NotYet`. A
+//! merge is attempted at most once per run.
 
 use std::time::Duration;
 
@@ -69,8 +70,8 @@ pub fn run_gate(
         // The facts are gathered fresh each time, so a moved head is read at its new SHA. `t0`
         // stays: a head that keeps moving, like checks that never finish, ends in `NotYet`.
         let waiting = match gather(gh, cfg, area, issue, session_started) {
-            Err(reason) => return GateOutcome::NeedsOwner(OwnerReason::GithubError, reason),
-            Ok(Pass::Moved(n)) => (
+            Err(read) => Waiting::Read(read),
+            Ok(Pass::Moved(n)) => Waiting::Gate(
                 WaitReason::Changed,
                 format!(
                     "PR #{n} kept changing while the gate was reading it for {}m",
@@ -78,12 +79,16 @@ pub fn run_gate(
                 ),
             ),
             Ok(Pass::Read(facts)) => match decide(&facts, &cfg.gate, &cfg.labels, protected) {
-                GateStep::Merge { pr, sha } => return merge(gh, cfg, &facts, pr, &sha),
+                GateStep::Merge { pr, sha } => match merge(gh, cfg, &facts, pr, &sha) {
+                    Ok(outcome) => return outcome,
+                    // The re-read before the merge failed: nothing was merged, read again.
+                    Err(read) => Waiting::Read(read),
+                },
                 GateStep::NotYet(r, s) => return GateOutcome::NotYet(r, s),
                 GateStep::NeedsOwner(r, s) => return GateOutcome::NeedsOwner(r, s),
                 GateStep::WaitForChecks(_) => {
                     let n = facts.pr.as_ref().map_or(0, |p| p.number);
-                    (
+                    Waiting::Gate(
                         WaitReason::Checks,
                         format!(
                             "checks on PR #{n} did not finish in {}m",
@@ -94,11 +99,21 @@ pub fn run_gate(
             },
         };
         if clock.now() - t0 >= limit {
-            let (reason, text) = waiting;
-            return GateOutcome::NotYet(reason, text);
+            return match waiting {
+                Waiting::Gate(reason, text) => GateOutcome::NotYet(reason, text),
+                Waiting::Read(read) => GateOutcome::NeedsOwner(OwnerReason::GithubError, read),
+            };
         }
         clock.sleep(POLL);
     }
+}
+
+/// Why the gate is still waiting when a poll ends.
+enum Waiting {
+    /// The gate's own wait (checks running, a moving head): `NotYet` when the time runs out.
+    Gate(WaitReason, String),
+    /// A GitHub read failed (the text names it): the owner is needed when the time runs out.
+    Read(String),
 }
 
 /// One gathering pass.
@@ -164,18 +179,37 @@ fn gather(
 }
 
 /// Merges PR `n` at `sha`, once. The PR is read again first: if its head or branches moved since
-/// the facts were read, it became a draft or was labelled needs-decision, or the read fails
-/// (the owner is needed), nothing is merged.
-fn merge(gh: &dyn Gh, cfg: &BuildConfig, facts: &GateFacts, n: u64, sha: &str) -> GateOutcome {
-    // Unreachable: `decide` returns `Merge` only with a PR read. Not merged, all the same.
+/// the facts were read, or it became a draft or was labelled needs-decision, nothing is merged.
+/// If that read fails, nothing is merged either and the error is returned, for the caller to read
+/// again at the next poll.
+fn merge(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    facts: &GateFacts,
+    n: u64,
+    sha: &str,
+) -> Result<GateOutcome, String> {
+    // Unreachable: `decide` returns `Merge` only with a PR read. Never merged; the owner looks.
     let Some(approved) = &facts.pr else {
-        return GateOutcome::NotYet(WaitReason::Changed, format!("PR #{n} was not read"));
+        return Ok(GateOutcome::NeedsOwner(
+            OwnerReason::GithubError,
+            format!("PR #{n} was to be merged, but it was not read"),
+        ));
     };
-    let now = match read_detail(gh, cfg, n) {
-        Ok(d) => d,
-        Err(reason) => return GateOutcome::NeedsOwner(OwnerReason::GithubError, reason),
-    };
-    if !unchanged(approved, &now, sha) {
+    let now = read_detail(gh, cfg, n)?;
+    Ok(merge_checked(gh, cfg, approved, &now, n, sha))
+}
+
+/// The merge after the re-read `now` of PR `n`, approved as `approved` at `sha`.
+fn merge_checked(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    approved: &PrDetail,
+    now: &PrDetail,
+    n: u64,
+    sha: &str,
+) -> GateOutcome {
+    if !unchanged(approved, now, sha) {
         return GateOutcome::NotYet(
             WaitReason::Changed,
             format!("PR #{n} changed while the gate was checking it"),
