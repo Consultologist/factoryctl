@@ -105,7 +105,9 @@ impl SocketStarter {
         }
     }
 
-    fn connect(&self, request: &str) -> Result<UnixStream, String> {
+    /// Connects and sends `request`: `NotConnected` until it is sent, `AfterConnect` after
+    /// ([`send_request`]).
+    fn connect(&self, request: &str) -> Result<UnixStream, StartError> {
         let path = self.path.clone();
         let (tx, rx) = mpsc::channel();
         // std has no connect timeout for unix sockets: connect on a thread and stop waiting
@@ -116,22 +118,55 @@ impl SocketStarter {
         let shown = self.path.display();
         let mut stream = match rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(format!("cannot connect to the session socket {shown}: {e}")),
+            Ok(Err(e)) => {
+                return Err(StartError::NotConnected(format!(
+                    "cannot connect to the session socket {shown}: {e}"
+                )));
+            }
             Err(_) => {
-                return Err(format!(
+                return Err(StartError::NotConnected(format!(
                     "cannot connect to the session socket {shown}: no answer in {} seconds",
                     CONNECT_TIMEOUT.as_secs()
-                ));
+                )));
             }
         };
-        let sent = stream
-            .set_write_timeout(Some(CONNECT_TIMEOUT))
-            .and_then(|_| stream.write_all(request.as_bytes()))
-            .and_then(|_| stream.flush())
-            .and_then(|_| stream.set_write_timeout(None));
-        sent.map_err(|e| format!("cannot send the request to the session socket {shown}: {e}"))?;
+        send_request(&mut stream, request, &shown.to_string())?;
         Ok(stream)
     }
+}
+
+/// What sending a request needs of a connection: writing, and a write timeout.
+pub trait Conn: Write {
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl Conn for UnixStream {
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_write_timeout(self, timeout)
+    }
+}
+
+/// Sends `request` on a connected socket (`shown` names it in errors). Every failure before the
+/// request is written and flushed is `NotConnected`: the service never read a whole request
+/// line. Once it is, every later failure (clearing the write timeout included) is
+/// `AfterConnect`: a session may be starting.
+pub fn send_request(conn: &mut dyn Conn, request: &str, shown: &str) -> Result<(), StartError> {
+    let sent = conn
+        .set_write_timeout(Some(CONNECT_TIMEOUT))
+        .and_then(|_| conn.write_all(request.as_bytes()))
+        .and_then(|_| conn.flush());
+    sent.map_err(|e| {
+        StartError::NotConnected(format!(
+            "cannot send the request to the session socket {shown}: {e}"
+        ))
+    })?;
+    // From here the request was sent.
+    conn.set_write_timeout(None).map_err(|e| {
+        StartError::AfterConnect(format!(
+            "the request was sent to the session socket {shown}, but clearing its write \
+             timeout failed: {e}"
+        ))
+    })
 }
 
 /// A word of the request: not empty, and no whitespace or control characters, so a request
@@ -153,7 +188,9 @@ impl SocketStarter {
         timeout: Duration,
     ) -> Result<(Vec<String>, i32), String> {
         check_word("build", build)?;
-        let stream = self.connect(&format!("doctor {build}\n"))?;
+        let stream = self
+            .connect(&format!("doctor {build}\n"))
+            .map_err(|e| e.to_string())?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|e| format!("cannot set a read timeout on {}: {e}", self.path.display()))?;
@@ -206,9 +243,7 @@ impl SessionStarter for SocketStarter {
     fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
         check_word("build", build).map_err(StartError::NotConnected)?;
         check_word("area", area).map_err(StartError::NotConnected)?;
-        let stream = self
-            .connect(&format!("session {build} {area}\n"))
-            .map_err(StartError::NotConnected)?;
+        let stream = self.connect(&format!("session {build} {area}\n"))?;
         // From here the request was sent: a session may be running.
         // Opened only once connected: an unreachable socket leaves no empty log.
         let mut file = OpenOptions::new()

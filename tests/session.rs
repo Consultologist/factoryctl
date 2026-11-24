@@ -581,6 +581,83 @@ fn failure_after_connect_is_after_connect() {
     let _ = handle.join();
 }
 
+/// A connection whose steps fail as scripted: the write timeout's `n`-th set (from 1), or the
+/// write. Records what was written and how often the timeout was set.
+struct FakeConn {
+    fail_timeout_at: Option<usize>,
+    fail_write: bool,
+    timeouts: std::cell::Cell<usize>,
+    written: Vec<u8>,
+}
+
+impl FakeConn {
+    fn new(fail_timeout_at: Option<usize>, fail_write: bool) -> FakeConn {
+        FakeConn {
+            fail_timeout_at,
+            fail_write,
+            timeouts: std::cell::Cell::new(0),
+            written: Vec::new(),
+        }
+    }
+}
+
+impl Write for FakeConn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.fail_write {
+            return Err(std::io::Error::other("broken pipe"));
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Conn for FakeConn {
+    fn set_write_timeout(&self, _: Option<std::time::Duration>) -> std::io::Result<()> {
+        let n = self.timeouts.get() + 1;
+        self.timeouts.set(n);
+        if self.fail_timeout_at == Some(n) {
+            return Err(std::io::Error::other("setsockopt failed"));
+        }
+        Ok(())
+    }
+}
+
+/// Only a session that never reached the service is retried: every step before the request
+/// is written and flushed is `NotConnected`; once it is, every later error (clearing the write
+/// timeout included) is `AfterConnect`.
+#[test]
+fn send_request_classifies_each_step() {
+    // (name, fail the n-th timeout set, fail the write, want AfterConnect)
+    let rows = [
+        ("setting the write timeout", Some(1), false, false),
+        ("writing the request", None, true, false),
+        (
+            "clearing the write timeout after sending",
+            Some(2),
+            false,
+            true,
+        ),
+    ];
+    for (name, fail_timeout_at, fail_write, after) in rows {
+        let mut conn = FakeConn::new(fail_timeout_at, fail_write);
+        let got = send_request(&mut conn, "session m39 a1\n", "the socket");
+        match (got, after) {
+            (Err(StartError::AfterConnect(e)), true)
+            | (Err(StartError::NotConnected(e)), false) => {
+                assert!(e.contains("the socket"), "row {name}: {e}")
+            }
+            (other, _) => panic!("row {name}: got {other:?}"),
+        }
+    }
+    let mut conn = FakeConn::new(None, false);
+    send_request(&mut conn, "session m39 a1\n", "the socket").unwrap();
+    assert_eq!(conn.written, b"session m39 a1\n");
+    assert_eq!(conn.timeouts.get(), 2);
+}
+
 /// The session log is the driver user's alone: created `0600`.
 #[test]
 fn session_log_created_0600() {
