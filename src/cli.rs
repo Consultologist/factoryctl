@@ -112,6 +112,13 @@ pub enum Command {
         /// Only this area
         area: Option<String>,
     },
+    /// Check everything the build depends on: fully with sudo, the driver user's part without
+    Doctor {
+        /// The build
+        build: String,
+        #[arg(long, hide = true)]
+        after_root: bool,
+    },
     /// The version of factoryctl, and the Claude Code version it was tested with
     Version {
         /// The same fields as a JSON object, with the config and event formats

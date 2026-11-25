@@ -1,0 +1,90 @@
+//! The doctor's report: one line per check, written and flushed as the check ends.
+
+use crate::commands::Style;
+use std::io::Write;
+
+pub struct Report<'a> {
+    out: &'a mut dyn Write,
+    style: Style,
+    needs_root: Vec<String>,
+    failed: bool,
+}
+
+impl<'a> Report<'a> {
+    pub fn new(out: &'a mut dyn Write, style: Style) -> Self {
+        Report {
+            out,
+            style,
+            needs_root: Vec::new(),
+            failed: false,
+        }
+    }
+
+    fn line(&mut self, mark: String, name: &str, text: &str) {
+        let mut s = format!("{mark} {name}");
+        if !text.is_empty() {
+            s.push_str(": ");
+            s.push_str(&text.replace('\n', "\n    "));
+        }
+        s.push('\n');
+        if self
+            .out
+            .write_all(s.as_bytes())
+            .and_then(|()| self.out.flush())
+            .is_err()
+        {
+            self.failed = true;
+        }
+    }
+
+    pub fn pass(&mut self, name: &str, detail: &str) {
+        let mark = self.style.green("✓");
+        self.line(mark, name, detail);
+    }
+
+    pub fn fail(&mut self, name: &str, fix: &str) {
+        self.failed = true;
+        let mark = self.style.red("✗");
+        self.line(mark, name, fix);
+    }
+
+    pub fn warn(&mut self, name: &str, warning: &str) {
+        let mark = self.style.yellow("!");
+        self.line(mark, name, warning);
+    }
+
+    /// A check only root can make: collected for the reminder, not written.
+    pub fn needs_root(&mut self, name: &str) {
+        self.needs_root.push(name.to_string());
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub fn needs_root_names(&self) -> &[String] {
+        &self.needs_root
+    }
+
+    /// Writes the reminder line when any name was collected (the driver half run directly).
+    pub fn finish_reminder(&mut self, build: &str) {
+        if self.needs_root.is_empty() {
+            return;
+        }
+        let text = format!(
+            "{} checks need root ({}): sudo factoryctl doctor {build}",
+            self.needs_root.len(),
+            self.needs_root.join(", ")
+        );
+        let mark = self.style.yellow("!");
+        let s = format!("{mark} {text}\n");
+        if self
+            .out
+            .write_all(s.as_bytes())
+            .and_then(|()| self.out.flush())
+            .is_err()
+        {
+            self.failed = true;
+        }
+    }
+}

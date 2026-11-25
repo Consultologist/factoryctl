@@ -44,6 +44,9 @@ fn main() -> ExitCode {
         Some(Command::Version { json }) => {
             commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
         }
+        Some(Command::Doctor { build, after_root }) => {
+            return factoryctl::doctor::doctor_main(&build, after_root, choice);
+        }
         Some(Command::Run { mode }) => {
             // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.
             let code = match mode {
