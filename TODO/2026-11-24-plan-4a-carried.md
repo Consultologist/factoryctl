@@ -15,9 +15,10 @@ gave `init` and `setup`, each now named 4b or 4c.
       `doctor`'s `managed settings` row checks that the managed settings force-enable exactly
       those ([04](../docs/04-commands.md#factoryctl-doctor-build)).
 - [ ] **The mode of `/etc/factoryctl/credentials`**, the parent of the builds' credentials folders:
-      `0700` (the driver half cannot see the build's folder and prints a `!` that the root half
-      checks it) or `0755` (the driver half checks the folder's own owner and mode). Both keep the
-      files from sessions, and the root half passes both. `init` picks one.
+      **Decided (the owner, 2026-11-25): `0700`.** `init` creates it root `0700`, and the root
+      half's `credential files` row then requires exactly `0700` (today it also passes `0755`).
+      The driver user's own `doctor` cannot see the build's folder and prints a `!` that the root
+      half checks it.
 - [ ] **The build's credentials folder at `0710 root:factoryctl-drivers`** stays an option
       (decision 3 of plan 4a keeps it root `0700`): see its item in
       [the 3c note](2026-11-24-plan-3c-carried.md#later).
@@ -26,8 +27,8 @@ gave `init` and `setup`, each now named 4b or 4c.
 
 - [ ] **The reminder that neither token may write** Administration, Workflows, Secrets or Actions,
       and that the session token cannot merge: a token cannot report its own permissions
-      (*confirmed*), so it is a setup step, not a check. docs/04 had `doctor` print it; plan 4a
-      does not.
+      (*confirmed*), so it is a setup step, not a check. **Decided (the owner, 2026-11-25):** in
+      `setup` only, with the step that creates the two tokens; `doctor` does not print it.
 - [ ] **`gh`'s `git_protocol ssh`**, in docs/04's former GitHub row: not checked by plan 4a.
 
 ## Later

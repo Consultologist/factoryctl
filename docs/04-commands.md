@@ -838,7 +838,7 @@ The root half, before it:
 | `sudo` | neither may use sudo (`sudo -n -l -U <user>`; the wording of sudo 1.9.17p2 and sudo-rs 0.2.13 both read, [systemd notes](../reference/systemd-notes.md)) |
 | `cloud-init sudo rule` | warning when `/etc/sudoers.d/90-cloud-init-users` exists |
 | `ssh` | warnings: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names the two users only at `127.0.0.1` or `localhost`; their keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
-| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, not writable by group or others (`0700` and `0755` both pass); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file no `LoadCredential=` line loads |
+| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, not writable by group or others (`0700` and `0755` both pass today; **Decided** (the owner, 2026-11-25): `0700`, which `init` sets and the row is to require, plan 4b); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file no `LoadCredential=` line loads |
 | `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
 | `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (a `pub` or `sec` record); a warning within 30 days |
 | `cron and at` | the build user can use neither (Debian's rules: with no `cron.allow`, cron allows all but `cron.deny`; with neither `at` file, only root) |
@@ -854,8 +854,9 @@ R5: the config does not name the runbook's plugins; `init` asks for them, plan 4
 token's "cannot read interaction limits or secrets" rows (ruling R6: they need the session token,
 which only the build user's side has); the reminder that neither token may **write**
 Administration, Workflows, Secrets or Actions (a token cannot report its own permissions,
-*confirmed*: a setup step, plan 4c); `gh`'s `git_protocol ssh`; that the build user cannot open the
-driver user's multiplexer sockets ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that
+*confirmed*: a setup step, plan 4c, and only there, **Decided** by the owner, 2026-11-25);
+`gh`'s `git_protocol ssh`; that the build user cannot open the driver user's multiplexer sockets
+([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that
 the session token can write issues and pull requests (with R6's rows, on the build user's side);
 that automatic reboots are off (only a pending reboot is checked); that the checkout's remote
 matches the build's repository (`run`'s `checkout` row only reads the folder).
