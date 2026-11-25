@@ -388,3 +388,64 @@ added keys were seen, not the mechanism). The correction paragraph's re-run used
   staged file holding an `sk-ant-` placeholder token refused, never printed; a staged accept
   refused while a hook is planted in `~/Projects/Repo.x`, naming it; and the `/proc/self/cwd`
   row's pattern tightened to `area-01` alone); `tests/container/home-probe.sh` 17 of 17.
+
+## Tested 2026-11-24: `doctor` as root, as the driver user and as others (plan 4a)
+
+Observed in the container of `tests/container/run.sh` (Ubuntu 26.04.1 LTS, systemd 259
+(259.9-0ubuntu0.1), gpg (GnuPG) 2.4.8, gh 2.46.0, OpenSSH 10.2p1, the binary built from the tree
+at `ac2945b` plus the new rows), no network. `tests/container/run.sh` **160 passed, 0 failed**
+(118 earlier rows and 42 new); `tests/container/home-probe.sh` 17 of 17 with the Dockerfile's
+added packages.
+
+- **The driver half's child** (`factoryctl --color never doctor m39 --after-root`), read from
+  `/proc` while it waited on the socket, with root's `doctor` at a pseudo-terminal (`script`,
+  its `tty_nr` 34816) and `FACTORYCTL_TEST_LEAK=1` in root's environment:
+  - `tty_nr` 0, and `pgrp` and `sid` equal to its pid: no controlling terminal, its own session;
+  - `Uid: 1002 1002 1002 1002`, `Gid: 1003 1003 1003 1003`, `Groups: 1001 1003`, exactly
+    `id -G driver` (1001 is `factoryctl-drivers`), so the socket accepted it;
+  - fd 0 `/dev/null`, fds 1 and 2 `pipe:[…]`, fd 3 the socket, none on `/dev/pts` or a tty;
+  - its environment exactly `HOME=/home/driver LANG=C.UTF-8 LOGNAME=driver
+    PATH=/usr/local/bin:/usr/bin USER=driver`; the variable root had did not reach it;
+  - the output in one piece: the root heading and rows, then `…: the driver user's checks (as
+    driver)`, then the child's lines; at the pseudo-terminal the marks are coloured, through
+    `| cat` there is no escape byte.
+- **sudo:** Ubuntu 26.04 has two implementations. With both packages installed (`sudo`
+  1.9.17p2-1ubuntu3.2 and `sudo-rs` 0.2.13-0ubuntu1.2) the alternative `/usr/bin/sudo` points at
+  `/usr/lib/cargo/bin/sudo` (sudo-rs) in auto mode; `sudo` alone points it at `/usr/bin/sudo.ws`.
+  `sudo -n -l -U builder`, as root:
+  - not allowed: `User builder is not allowed to run sudo on <host>.`, exit 0, from both. sudo.ws
+    also prints `sudo: unable to resolve host <host>: Temporary failure in name resolution` on
+    standard error with no network; doctor reads both streams, so it still passes;
+  - in the `sudo` group: `User builder may run the following commands on <host>:` then
+    `(ALL : ALL) ALL`, exit 0, from both (sudo.ws first prints its `Matching Defaults entries`).
+  doctor's rule (`is not allowed to run sudo` with exit 0 or 1; `may run the following commands`)
+  matches both: `✓ sudo: driver, builder cannot use sudo`, and `✗ sudo: builder may use sudo …`
+  in the group. No code change was needed.
+- **cron and at, as shipped** (`cron` 3.0pl1-200ubuntu1, `at` 3.2.5-2.2ubuntu2, installed with
+  `--no-install-recommends`): no `/etc/cron.allow`, `/etc/cron.deny` or `/etc/at.allow`;
+  `/etc/at.deny` `root:daemon 0640`, a list of system accounts (`alias`, `backup`, `bin`, …,
+  `www-data`) without `builder`. As `builder`: `crontab -l` says `no crontab for builder` (allowed)
+  and `at -l` exits 0 (allowed). doctor's line matches: `✗ cron and at: builder may use cron …
+  sudo tee -a /etc/cron.deny` and the same for `at`. After those two fixes, `✓ cron and at:
+  builder can use neither`, and `crontab -l` says `You (builder) are not allowed to use this
+  program (crontab)`, `at -l` `You do not have permission to use at.`. With neither `at` file,
+  `at -l` was refused too (`at`'s rule: neither file, only root), as doctor assumes; with neither
+  cron file, cron allows everyone (Debian's rule), as doctor assumes.
+- **gpg:** `gpg --batch --no-tty --no-autostart --homedir <empty> --with-colons --show-keys` on
+  the armoured secret-key export gives `sec` as its first record (gpg 2.4.8), and doctor reads
+  its expiry (`✓ signing key: no expiry`). After doctor, no `gpg-agent` process was running and
+  no `factoryctl-doctor-gpg-*` folder was left in `/root`.
+- **Found and fixed** (`05b720b`, `ac2945b`): with `/etc/factoryctl/credentials` root `0700`, the
+  driver half cannot `lstat` the build's credentials folder; it said `cannot be read … Fix its
+  permissions`, so `sudo factoryctl doctor` could never pass and the fix it named would open the
+  folder. It is now `! credentials folder: … cannot be seen by the driver user (a folder above it
+  is closed to it, which is right: leave it so). The root half checks the folder and its files`.
+- **An accept request pending:** doctor as the driver user and as root printed `✗ session
+  service: an accept request is pending (…)` and did not connect; the baseline's modification
+  time (`stat %y`, to the nanosecond) was unchanged and the request still there. Then `run
+  foreground` (with a stand-in `gh`, see `tests/container/README.md`) passed its preflight
+  without spending it: its first session's first line was `factoryctl: accepted <that nonce> no
+  change`, and the driver's log held `config_accepted` right after `session_started` (ruling R1).
+- **Not checked here** (as before): the driver user's lingering, the checkout readable by the
+  driver user, the managed settings and `/etc/gitconfig` are missing in the container, so doctor
+  shows their `✗` lines; they are a server's, and D7 set the first two up for itself only.

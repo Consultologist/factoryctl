@@ -4,8 +4,9 @@
 # claude, builds an Ubuntu 26.04 image running systemd, starts it privileged with its own cgroup
 # namespace and no network, sets up the build's template, credentials, read-only binds and
 # repositories (cloned over ssh from a local ssh server standing in for GitHub), and checks each
-# row, printing PASS or FAIL and the raw lines each connection received. Exits 1 on any FAIL.
-# Not part of `cargo test`. Needs Docker; see README.md.
+# row, printing PASS or FAIL and the raw lines each connection received. Then doctor's rows (plan
+# 4a, Task 9): as root, as the driver user and as others, and with an accept request pending.
+# Exits 1 on any FAIL. Not part of `cargo test`. Needs Docker; see README.md.
 #
 # Row 13, a real claude with a real long-lived token, runs only when FACTORYCTL_REAL_TOKEN names
 # the token's file (and FACTORYCTL_REAL_CLAUDE the native claude binary, by default the one on
@@ -899,6 +900,298 @@ check "12. nothing sent: no session" [ "$(runs)" = "$r0" ]
 connect driver 'doctor m39' doctor
 check "C4. doctor over the socket: signing with the imported key passes" has doctor "✓ signing"
 check "F3. doctor over the socket: gh login fails with a placeholder token and no network" has doctor "✗ gh login: "
+
+# ---------------------------------------------------------------------------------------------
+# Plan 4a, Task 9: `doctor` itself (D rows). As root (the root half, then the driver half in a
+# child dropped to the driver user), as the driver user, as another user, with an accept request
+# pending; and `run` after `accept config` (ruling R1). The GitHub rows fail here (no network,
+# placeholder tokens): the rows look at the lines they name, never at doctor's exit code, so they
+# hold with a network too.
+say "== doctor (plan 4a)"
+DRIVER_UID=$(in_c id -u driver)
+DRIVER_GID=$(in_c id -g driver)
+DRIVERS_GID=$(in_c getent group factoryctl-drivers | cut -d: -f3)
+say "   driver: uid $DRIVER_UID, gid $DRIVER_GID, groups $(in_c id -G driver); factoryctl-drivers is $DRIVERS_GID"
+say "   sudo: $(in_c sh -c 'readlink -f /usr/bin/sudo; dpkg-query -W -f "\${Package} \${Version}; " sudo sudo-rs cron at gnupg')"
+# A temporary [doctor] checks entry: the build user's side runs it as builder, and its sleep holds
+# the driver half's child on the socket while row D1 reads its /proc entry.
+as_root 'cp /etc/factoryctl/builds/m39.toml /root/m39.toml.saved &&
+    sed -i "s/^checks = \[\]\$/checks = [{ name = \"build user id\", command = \"[ \\\\\"\$(id -un)\\\\\" = builder ] \&\& sleep 3\", fix = \"the build user side must run as builder\" }]/" /etc/factoryctl/builds/m39.toml'
+say "   [doctor] for the D rows: $(in_c grep '^checks' /etc/factoryctl/builds/m39.toml)"
+
+# D1: doctor started by root at a pseudo-terminal (script), FACTORYCTL_TEST_LEAK=1 in its
+# environment. observe-doctor.sh, run beside it, finds the child (`--after-root`) and reads its
+# /proc entry while it waits on the socket (its build user's side sleeping).
+docker exec -i "$NAME" sh -c 'cat > /usr/local/libexec/observe-doctor.sh && chmod 0755 /usr/local/libexec/observe-doctor.sh' <<'EOF'
+#!/bin/bash
+# observe-doctor.sh <out>: key=value lines about doctor's driver-half child, read while it waits.
+out=$1
+pid=
+for _ in $(seq 1 200); do
+    pid=$(pgrep -f -- '--color never doctor m39 --after-root' | head -n1)
+    [ -n "$pid" ] && break
+    sleep 0.05
+done
+[ -n "$pid" ] || { echo "found=no" > "$out"; exit 0; }
+sleep 1
+{
+    echo "found=yes"
+    read -r -a st < <(sed 's/^.*) //' "/proc/$pid/stat")
+    # after "(comm) ": state ppid pgrp session tty_nr …
+    echo "pid=$pid ppid=${st[1]} pgrp=${st[2]} sid=${st[3]} tty=${st[4]}"
+    read -r -a pst < <(sed 's/^.*) //' "/proc/${st[1]}/stat")
+    echo "parent_tty=${pst[4]}"
+    grep -E '^(Uid|Gid|Groups):' "/proc/$pid/status" | tr '\t' ' ' | sed 's/ *$//'
+    for f in /proc/$pid/fd/*; do echo "fd $(basename "$f") $(readlink "$f")"; done
+    echo "environ $(tr '\0' '\n' < "/proc/$pid/environ" | sort | tr '\n' ' ')"
+    echo "cmdline $(tr '\0' ' ' < "/proc/$pid/cmdline")"
+} > "$out"
+EOF
+as_root '/usr/local/libexec/observe-doctor.sh /tmp/observe.out & script -qec "env FACTORYCTL_TEST_LEAK=1 factoryctl doctor m39" /dev/null > /tmp/doctor-pty.out 2>&1; wait'
+in_c cat /tmp/observe.out >"$WORK/observe.out"
+in_c sh -c 'tr -d "\r" < /tmp/doctor-pty.out' >"$WORK/doctor-pty.out"
+# The same doctor through a pipe, as the rows read it.
+as_root 'factoryctl doctor m39 | cat' >"$WORK/doctor-root.out" 2>&1 || true
+say "   doctor as root (through a pipe):"
+sed 's/^/   | /' "$WORK/doctor-root.out"
+say "   the driver half's child, read while it waited on the socket:"
+sed 's/^/   | /' "$WORK/observe.out"
+obs() { grep -m1 -- "^$1" "$WORK/observe.out" || true; }
+check "D1. doctor as root drops to the driver user: the driver-half heading reads (as driver)" \
+    grep -qxF "factoryctl doctor m39: the driver user's checks (as driver)" "$WORK/doctor-root.out"
+check "D1. the child was found waiting on the socket (an fd is a socket)" \
+    sh -c "grep -qx 'found=yes' '$WORK/observe.out' && grep -q '^fd [0-9]* socket:' '$WORK/observe.out'"
+check "D1. the child's Uid: is the driver's, all four" [ "$(obs Uid:)" = "Uid: $DRIVER_UID $DRIVER_UID $DRIVER_UID $DRIVER_UID" ]
+check "D1. the child's Gid: is the driver's, all four" [ "$(obs Gid:)" = "Gid: $DRIVER_GID $DRIVER_GID $DRIVER_GID $DRIVER_GID" ]
+child_groups=$(obs Groups: | cut -d' ' -f2- | tr ' ' '\n' | sort -n | tr '\n' ' ')
+check "D1/D2. the child's Groups: are exactly id -G driver, factoryctl-drivers among them" \
+    sh -c "[ '$child_groups' = '$(in_c id -G driver | tr ' ' '\n' | sort -n | tr '\n' ' ')' ] && echo ' $child_groups' | grep -q ' $DRIVERS_GID '"
+check "D1. the [doctor] checks entry ran as the build user (✓ build user id)" grep -qxF "  ✓ build user id" "$WORK/doctor-root.out"
+read -r _ ppid pgrp sid tty <<<"$(obs pid=)"
+cpid=$(obs pid= | sed 's/^pid=\([0-9]*\) .*/\1/')
+check "D1. the child has no controlling terminal (tty_nr 0; the root doctor at the pseudo-terminal: $(obs parent_tty=))" \
+    sh -c "[ '$tty' = tty=0 ] && [ '$(obs parent_tty=)' != parent_tty=0 ]"
+check "D1. the child leads its own session and process group (sid = pgrp = pid $cpid)" \
+    [ "$pgrp $sid" = "pgrp=$cpid sid=$cpid" ]
+fds_ok() {
+    [ "$(obs 'fd 0 ')" = "fd 0 /dev/null" ] && glob "$(obs 'fd 1 ')" 'fd 1 pipe:\[*\]' &&
+        glob "$(obs 'fd 2 ')" 'fd 2 pipe:\[*\]' && ! grep -qE '^fd [0-9]+ /dev/(pts/|tty)' "$WORK/observe.out"
+}
+check "D1. the child's stdin is /dev/null, stdout and stderr pipes, no fd on a terminal" fds_ok
+check "D1. the child's environment is exactly HOME, LANG, LOGNAME, PATH, USER (FACTORYCTL_TEST_LEAK did not reach it)" \
+    [ "$(obs environ)" = "environ HOME=/home/driver LANG=C.UTF-8 LOGNAME=driver PATH=/usr/local/bin:/usr/bin USER=driver " ]
+order_ok() {
+    local f=$WORK/doctor-root.out root_h driver_h last_root first_child
+    root_h=$(grep -nxF 'factoryctl doctor m39: the checks only root can make' "$f" | cut -d: -f1)
+    driver_h=$(grep -nxF "factoryctl doctor m39: the driver user's checks (as driver)" "$f" | cut -d: -f1)
+    last_root=$(grep -n -e '^[^ ]* real home' -e '^[^ ]* cron and at' "$f" | tail -n1 | cut -d: -f1)
+    first_child=$(grep -n '^[^ ]* users' "$f" | head -n1 | cut -d: -f1)
+    [ "$root_h" = 1 ] && [ -n "$last_root" ] && [ "$last_root" -lt "$driver_h" ] && [ "$driver_h" -lt "$first_child" ]
+}
+check "D1. the output is in one piece: the root heading and rows, then the driver heading, then the child's lines" order_ok
+colour_only_at_a_terminal() { grep -q $'\x1b' "$WORK/doctor-pty.out" && ! grep -q $'\x1b' "$WORK/doctor-root.out"; }
+check "D1. at the pseudo-terminal the marks are coloured (an escape byte); through | cat there is none" colour_only_at_a_terminal
+socket_reached() {
+    grep -q '^✓ session service: ' "$WORK/doctor-root.out" && ! grep 'session service' "$WORK/doctor-root.out" | grep -q 'Permission denied'
+}
+check "D2. the driver half reached the socket (factoryctl-drivers kept): ✓ session service, no Permission denied" socket_reached
+check "D3. the root rows: ✓ passwords: driver, builder locked" grep -qxF "✓ passwords: driver, builder locked" "$WORK/doctor-root.out"
+check "D3. the root rows: the sudo line (sudo-rs, the default alternative): ✓ sudo: driver, builder cannot use sudo" \
+    grep -qxF "✓ sudo: driver, builder cannot use sudo" "$WORK/doctor-root.out"
+check "D3. the root rows: ✓ credential files" grep -q '^✓ credential files: claude-token, gh-token, signing-key, ssh/github-m39, ssh/github-Repo.x$' "$WORK/doctor-root.out"
+check "D3. the driver half behind /etc/factoryctl/credentials (root 0700): a warning naming the root half, not a ✗" \
+    sh -c "grep -q '^! credentials folder: /etc/factoryctl/credentials/m39 cannot be seen by the driver user' '$WORK/doctor-root.out' && ! grep -q '^✗ credentials folder' '$WORK/doctor-root.out'"
+# The sudo wording of both implementations Ubuntu 26.04 has, each with the build user in the
+# sudo group and out of it.
+for alt in /usr/lib/cargo/bin/sudo /usr/bin/sudo.ws; do
+    as_root "update-alternatives --quiet --set sudo $alt"
+    impl=$(in_c sh -c '/usr/bin/sudo --version 2>/dev/null | head -n1')
+    say "   sudo -n -l -U builder with $impl: $(in_c sh -c '/usr/bin/sudo -n -l -U builder 2>&1; echo "exit $?"' | tr '\n' ' ')"
+    out=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* sudo: ' || true)
+    as_root 'usermod -aG sudo builder'
+    say "   ... in the sudo group: $(in_c sh -c '/usr/bin/sudo -n -l -U builder 2>&1; echo "exit $?"' | tr '\n' ' ')"
+    out_in=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* sudo: ' || true)
+    as_root 'gpasswd -d builder sudo >/dev/null'
+    check "D3. with $impl: ✓ sudo when neither may use it, ✗ naming builder when it is in the sudo group" \
+        sh -c "[ '$out' = '✓ sudo: driver, builder cannot use sudo' ] && case '$out_in' in '✗ sudo: builder may use sudo '*) true ;; *) false ;; esac"
+done
+as_root 'update-alternatives --quiet --auto sudo'
+# The signing key row's facts: gpg lists the secret-key export as sec; no agent is left.
+showkeys=$(in_c sh -c 'h=$(mktemp -d); gpg --batch --no-tty --no-autostart --homedir "$h" --with-colons --show-keys '"$CREDS"'/signing-key 2>/dev/null | cut -d: -f1 | head -n1; rm -rf "$h"')
+say "   gpg --show-keys on the signing key's export ($(in_c gpg --version | head -n1)): first record $showkeys"
+check "D3. gpg 2.4 --show-keys gives the secret-key export a sec record, and doctor reads its expiry (✓ signing key)" \
+    sh -c "[ '$showkeys' = sec ] && grep -qxF '✓ signing key: no expiry' '$WORK/doctor-root.out'"
+no_agent() {
+    local rc=0
+    in_c pgrep -x gpg-agent >/dev/null || rc=$?
+    [ "$rc" = 1 ] && [ -z "$(in_c sh -c 'ls -A /root | grep "^factoryctl-doctor-gpg-" || true')" ]
+}
+check "D3. after doctor (--no-autostart): no gpg-agent process anywhere, and no temporary gpg folder left in /root" no_agent
+
+# D4, D5: as the driver user, as another user.
+DRIVER_DOCTOR_RC=0
+as_driver 'factoryctl doctor m39' >"$WORK/doctor-driver.out" 2>&1 || DRIVER_DOCTOR_RC=$?
+say "   doctor as driver (exit $DRIVER_DOCTOR_RC; its last lines):"
+tail -n 8 "$WORK/doctor-driver.out" | sed 's/^/   | /'
+check "D4. doctor as the driver user prints the reminder line, last" \
+    [ "$(tail -n1 "$WORK/doctor-driver.out")" = "! 9 checks need root (passwords, sudo, cloud-init sudo rule, ssh, credential files, claude token age, signing key, cron and at, real home): sudo factoryctl doctor m39" ]
+check "D4. doctor as the driver user: no root row, no heading" \
+    sh -c "! grep -q -e '^[^ ]* passwords' -e '^factoryctl doctor m39:' '$WORK/doctor-driver.out'"
+OTHER_RC=0
+as_builder 'factoryctl doctor m39' >"$WORK/doctor-builder.out" 2>"$WORK/doctor-builder.err" || OTHER_RC=$?
+say "   doctor as builder (exit $OTHER_RC): $(cat "$WORK/doctor-builder.err")"
+check "D5. doctor as another user (builder) refuses: exit 1, doctor runs as the driver user, nothing on stdout" \
+    sh -c "[ '$OTHER_RC' = 1 ] && grep -qF 'doctor runs as the driver user driver (sudo -u driver factoryctl doctor m39), or fully as root (sudo factoryctl doctor m39)' '$WORK/doctor-builder.err' && [ ! -s '$WORK/doctor-builder.out' ]"
+
+# Refusals as root, with no child started.
+AR_RC=0
+as_root 'factoryctl doctor m39 --after-root' >"$WORK/after-root.out" 2>&1 || AR_RC=$?
+check "D1. sudo factoryctl doctor m39 --after-root: exit 1, the error line, no row" \
+    sh -c "[ '$AR_RC' = 1 ] && grep -qF -- '--after-root is for the child doctor starts as the driver user, never for root' '$WORK/after-root.out' && ! grep -q -e '^✓ ' -e '^✗ ' -e '^! ' '$WORK/after-root.out'"
+no_child_run() { # no_child_run <name>: doctor as root, with the observer; its output in $WORK/<name>.out
+    as_root "/usr/local/libexec/observe-doctor.sh /tmp/observe-$1.out & factoryctl doctor m39 > /tmp/$1.out 2>&1; echo \"exit \$?\" >> /tmp/$1.out; wait"
+    in_c cat "/tmp/$1.out" >"$WORK/$1.out"
+    in_c cat "/tmp/observe-$1.out" >"$WORK/observe-$1.out"
+}
+as_root 'gpasswd -d driver factoryctl-drivers >/dev/null'
+no_child_run not-member
+as_root 'usermod -aG factoryctl-drivers driver'
+say "   driver out of factoryctl-drivers: $(grep 'driver half' "$WORK/not-member.out")"
+check "D1. the driver user out of factoryctl-drivers: the refusal line, exit 1, no child started" \
+    sh -c "grep -qF '✗ driver half: driver is not in factoryctl-drivers (sudo usermod -aG factoryctl-drivers driver); the driver user' '$WORK/not-member.out' && [ \"\$(tail -n1 '$WORK/not-member.out')\" = 'exit 1' ] && grep -qx 'found=no' '$WORK/observe-not-member.out' && ! grep -q '(as driver)' '$WORK/not-member.out'"
+as_root 'groupdel factoryctl-drivers'
+no_child_run no-group
+as_root "groupadd -g $DRIVERS_GID factoryctl-drivers && usermod -aG factoryctl-drivers driver"
+say "   no factoryctl-drivers group: $(grep 'driver half' "$WORK/no-group.out")"
+check "D1. no factoryctl-drivers group: the refusal line, exit 1, no child started" \
+    sh -c "grep -qF '✗ driver half: there is no group factoryctl-drivers; create it and add driver to it.' '$WORK/no-group.out' && [ \"\$(tail -n1 '$WORK/no-group.out')\" = 'exit 1' ] && grep -qx 'found=no' '$WORK/observe-no-group.out'"
+check "D1. the group made again with its gid: the socket is root factoryctl-drivers 0660 again" \
+    [ "$(in_c stat -c '%A %U %G' "$SOCK")" = "srw-rw---- root factoryctl-drivers" ]
+as_root 'cp /root/m39.toml.saved /etc/factoryctl/builds/m39.toml && rm /root/m39.toml.saved'
+
+# D8: cron and at as Ubuntu 26.04 ships them, and doctor's line beside what they do.
+sched_files=$(in_c sh -c 'for f in /etc/cron.allow /etc/cron.deny /etc/at.allow /etc/at.deny; do if [ -e $f ]; then stat -c "%n %U:%G %a" $f; else echo "$f absent"; fi; done' | tr '\n' ';')
+say "   cron and at as shipped: $sched_files at.deny lists builder: $(in_c sh -c 'grep -cx builder /etc/at.deny || true')"
+crontab_says=$(as_builder 'crontab -l 2>&1; echo "exit $?"' | tr '\n' ' ')
+at_says=$(as_builder 'at -l 2>&1; echo "exit $?"' | tr '\n' ' ')
+say "   as builder: crontab -l: $crontab_says; at -l: $at_says"
+check "D8. as shipped: no cron.allow, cron.deny or at.allow; at.deny root:daemon 0640" \
+    [ "$sched_files" = "/etc/cron.allow absent;/etc/cron.deny absent;/etc/at.allow absent;/etc/at.deny root:daemon 640;" ]
+check "D8. as shipped, builder may use crontab and at (crontab -l: no crontab for builder; at -l: exit 0)" \
+    sh -c "[ '$crontab_says' = 'no crontab for builder exit 1 ' ] && [ '$at_says' = 'exit 0 ' ]"
+check "D8. doctor's cron and at line matches: ✗ for cron and ✗ for at, naming the deny files" \
+    sh -c "grep -qxF '✗ cron and at: builder may use cron, outside any session'\''s limits. Run: echo builder | sudo tee -a /etc/cron.deny' '$WORK/doctor-root.out' && grep -qxF '✗ cron and at: builder may use at, outside any session'\''s limits. Run: echo builder | sudo tee -a /etc/at.deny' '$WORK/doctor-root.out'"
+as_root 'echo builder | tee -a /etc/cron.deny >/dev/null && echo builder | tee -a /etc/at.deny >/dev/null'
+denied_line=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* cron and at' || true)
+crontab_denied=$(as_builder 'crontab -l 2>&1 | head -n1')
+at_denied=$(as_builder 'at -l 2>&1 | head -n1')
+say "   after doctor's two fixes: $denied_line; crontab -l: $crontab_denied; at -l: $at_denied"
+check "D8. after doctor's fixes (builder in cron.deny and at.deny): ✓ cron and at, and both refuse builder" \
+    sh -c "[ '$denied_line' = '✓ cron and at: builder can use neither' ] && [ '$crontab_denied' = 'You (builder) are not allowed to use this program (crontab)' ] && [ '$at_denied' = 'You do not have permission to use at.' ]"
+as_root 'rm /etc/cron.deny && sed -i "/^builder\$/d" /etc/at.deny'
+
+# D9: a credential file with mode 0644.
+as_root "chmod 0644 $CREDS/claude-token"
+cred_line=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* credential files' || true)
+as_root "chmod 0600 $CREDS/claude-token"
+cred_back=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* credential files' || true)
+say "   claude-token at 0644: $cred_line"
+check "D9. a credential file with mode 0644 fails the root half, naming it and the fix" \
+    glob "$cred_line" "✗ credential files: $CREDS/claude-token has mode 0644; it must be 0600*sudo chmod*"
+check "D9. restored to 0600: ✓ credential files" glob "$cred_back" '✓ credential files: *'
+
+# D6: an accept request pending (accept config, no staged copy): doctor does not connect.
+request=$(accept)
+nonce=${request#nonce }
+base_before=$(in_c stat -c '%y' /var/lib/factoryctl/m39/baseline.json)
+as_driver 'factoryctl doctor m39' >"$WORK/doctor-pending.out" 2>&1 || true
+as_root 'factoryctl doctor m39' >"$WORK/doctor-pending-root.out" 2>&1 || true
+base_after=$(in_c stat -c '%y' /var/lib/factoryctl/m39/baseline.json)
+say "   pending: $(grep 'session service' "$WORK/doctor-pending.out")"
+say "   the baseline's modification time: $base_before, then $base_after"
+pending_line="✗ session service: an accept request is pending ($STATE/accept-config): start the build to apply it at its first session"
+check "D6. doctor as the driver user with a request pending: an accept request is pending, no build user's side" \
+    sh -c "grep -qF '$pending_line' '$WORK/doctor-pending.out' && ! grep -q -e 'build user.s side' -e '^✓ session service' '$WORK/doctor-pending.out'"
+check "D6. doctor as root with a request pending: the same line" grep -qF "$pending_line" "$WORK/doctor-pending-root.out"
+check "D6. the baseline's modification time is unchanged, and the request is still there" \
+    sh -c "[ '$base_before' = '$base_after' ] && [ \"\$(docker exec -u driver '$NAME' cat $STATE/accept-config)\" = '$request' ]"
+
+# D7 (ruling R1): run foreground with the request still pending reaches its first session, and
+# that session's root step applies it. run needs what only a server has: the checkout readable
+# by the driver user (here: driver in builder's group), a runtime folder (lingering), and GitHub:
+# a stand-in gh, first on run's PATH only, answering the calls preflight and the loop make up to
+# the first session, from fixed JSON and the checkout's own tree. A stop file, written once the
+# session has started, ends the run after it.
+docker exec -i "$NAME" sh -c 'install -d -m 0755 /usr/local/lib/fake-gh && cat > /usr/local/lib/fake-gh/gh && chmod 0755 /usr/local/lib/fake-gh/gh' <<'EOF'
+#!/bin/sh
+# GitHub's stand-in for row D7: `gh api --method <M> <path>`, answered from fixed JSON enough for
+# run's preflight and its loop to reach a session. Every call is logged; any other is a 404.
+F=/usr/local/lib/fake-gh
+m=$3
+p=$4
+printf '%s %s\n' "$m" "$p" >> /tmp/fake-gh.log
+R=repos/example/m39
+rules='[{"type":"pull_request","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"required_status_checks","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"non_fast_forward","ruleset_id":ID,"parameters":{}},{"type":"deletion","ruleset_id":ID,"parameters":{}}]'
+case "$m $p" in
+"GET $R") echo '{"full_name":"example/m39"}' ;;
+"GET user") echo '{"login":"driver-bot"}' ;;
+"GET $R/hash-algorithm") echo '{"hash_algorithm":"sha1"}' ;;
+"GET $R/rules/branches/main?per_page=100&page=1") echo "$rules" | sed 's/ID/1/g' ;;
+"GET $R/rules/branches/m39-build?per_page=100&page=1") echo "$rules" | sed 's/ID/2/g' ;;
+"GET $R/rulesets/1") echo '{"id":1,"enforcement":"active"}' ;;
+"GET $R/rulesets/2") echo '{"id":2,"enforcement":"active"}' ;;
+"GET $R/rulesets?includes_parents=true&per_page=100&page=1") echo '[{"id":9,"target":"tag","enforcement":"active"}]' ;;
+"GET $R/rulesets/9") echo '{"id":9,"target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}},"rules":[{"type":"creation"},{"type":"update"},{"type":"deletion"}]}' ;;
+"GET $R/branches/main") printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$(cat $F/head)" "$(cat $F/tree-sha)" ;;
+"GET $R/git/trees/$(cat $F/tree-sha)?recursive=1") cat $F/tree.json ;;
+"GET $R/git/ref/heads/m39-build") printf '{"object":{"sha":"%s"}}\n' "$(cat $F/head)" ;;
+"GET $R/labels?per_page=100&page=1") echo '[{"name":"m39-area"},{"name":"m39-build-parent"},{"name":"m39-built"},{"name":"needs-decision"}]' ;;
+"GET $R/issues?labels=m39-area&state=all&per_page=100&page=1") echo '[]' ;;
+*)
+    printf 'MISS %s %s\n' "$m" "$p" >> /tmp/fake-gh.log
+    echo '{"message":"Not Found"}'
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+    ;;
+esac
+EOF
+as_root 'set -e; F=/usr/local/lib/fake-gh; C=/home/builder/Projects/m39
+    g() { git -c safe.directory="*" -C $C "$@"; }
+    g rev-parse HEAD > $F/head; g rev-parse "HEAD^{tree}" > $F/tree-sha
+    { printf "{\"sha\":\"%s\",\"truncated\":false,\"tree\":[" "$(cat $F/tree-sha)"
+      g ls-tree -r -t HEAD | awk -F"\t" "{ split(\$1, a, \" \"); printf \"%s{\\\"path\\\":\\\"%s\\\",\\\"mode\\\":\\\"%s\\\",\\\"type\\\":\\\"%s\\\",\\\"sha\\\":\\\"%s\\\"}\", (NR > 1 ? \",\" : \"\"), \$2, a[1], a[2], a[3] }"
+      printf "]}\n"; } > $F/tree.json
+    chmod 0644 $F/head $F/tree-sha $F/tree.json; rm -f /tmp/fake-gh.log
+    loginctl enable-linger driver; usermod -aG builder driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
+set_actions <<<'sleep 3'
+RUN_RC=0
+as_driver 'S=$HOME/.local/state/factoryctl/m39
+    started() { n=$(grep -cs "\"event\":\"session_started\"" $S/driver.log); echo "${n:-0}"; }
+    before=$(started)
+    PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 120 factoryctl run foreground m39 > /tmp/run.out 2>&1 &
+    pid=$!
+    for _ in $(seq 1 600); do [ "$(started)" -gt "$before" ] && break; sleep 0.1; done
+    factoryctl stop session m39 > /dev/null
+    wait $pid' || RUN_RC=$?
+as_root 'loginctl disable-linger driver; gpasswd -d driver builder >/dev/null'
+set_actions <<<"$DEFAULT_ACTIONS"
+in_c cat /tmp/run.out >"$WORK/run.out"
+as_driver "cat $STATE/driver.log" >"$WORK/driver-log.out"
+session_log=$(as_driver "grep '\"event\":\"session_started\"' $STATE/driver.log | tail -n1 | sed 's/.*\"log\":\"\\([^\"]*\\)\".*/\\1/'")
+as_driver "head -n1 '$session_log'" >"$WORK/run-session.out" 2>&1 || true
+say "   run foreground (exit $RUN_RC):"
+sed 's/^/   | /' "$WORK/run.out"
+say "   its first session's first line: $(cat "$WORK/run-session.out"); GitHub's stand-in was called: $(in_c sort /tmp/fake-gh.log | uniq -c | awk '{ print $1"x", $3 }' | tr '\n' ' ')"
+check "D7. run foreground after accept config: preflight passed, the first session ran, the run stopped for the stop file (exit 0)" \
+    sh -c "[ '$RUN_RC' = 0 ] && grep -q 'area 00: session [0-9]* started' '$WORK/run.out' && grep -q 'run ended, exit 0, stop_session' '$WORK/run.out'"
+check "D7. the first session's root step applied the request: factoryctl: accepted <the nonce>" \
+    starts_with "$(cat "$WORK/run-session.out")" "factoryctl: accepted $nonce "
+check "D7. the driver's log holds config_accepted, after session_started" \
+    sh -c "grep -A1 '\"event\":\"session_started\"' '$WORK/driver-log.out' | tail -n1 | grep -q '\"event\":\"config_accepted\"'"
+check "D7. the request was spent and removed; GitHub's stand-in answered every call (no 404)" \
+    sh -c "! docker exec '$NAME' test -e $STATE/accept-config && ! docker exec '$NAME' grep -q '^MISS' /tmp/fake-gh.log"
+check "D7. after the run: no process of builder" no_builder_processes
 
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
 # step run by hand as root (outside the unit: it reads the same real folders).

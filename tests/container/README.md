@@ -19,8 +19,9 @@ It needs Docker and the Rust toolchain. It builds the release binary, renders th
 throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
-Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, or the item it
-settles, C1 to C5), and every connection prints the raw lines it received (indented, after `|`).
+Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, the item it
+settles, C1 to C5, or plan 4a's `doctor` rows, D1 to D9), and every connection prints the raw
+lines it received (indented, after `|`).
 It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
 a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
 of 100,000 entries.
@@ -55,12 +56,15 @@ and fails its row.
   `factoryctl` renders them, under the names `docs/07-build-server.md` gives, with one
   `LoadCredential=` per credential (`claude-token`, `gh-token`, `signing-key`,
   `ssh-github-m39`, `ssh-github-Repo.x`); the socket enabled;
+- what `doctor`'s root half reads, from Ubuntu: `sudo` and `sudo-rs` (the alternative
+  `/usr/bin/sudo` points at `sudo-rs` by default), `cron` and `at` as their packages ship them;
 - the tools a session runs, root-owned: `git`, `ssh`, `gh`, `gpg` from Ubuntu, and the stub
   `claude` at `/usr/local/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
   stream-json lines (the first with its uid, user and folder), counts its runs in
   `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
   for each row) with `/usr/bin/sh`, as Claude Code's Bash tool would, and exits with the code in
   `/etc/stub-claude-exit` (0 when absent); for `claude auth status` it says it is not logged in;
+  for `claude --version` (doctor's check) it prints `2.1.330 (Claude Code)` and does nothing else;
 - made by `run.sh` at the start:
   - the credentials folder `/etc/factoryctl/credentials/m39/` (root `0700`, files `0600`):
     placeholder tokens, two deploy keys and an unprotected signing key generated in the container;
@@ -84,6 +88,36 @@ Connections are made with `socat` as `driver` (or `builder`), sending the exact 
 config m39`, run as `driver` (at a pseudo-terminal from `script` when a staged copy is confirmed),
 and staged copies by `factoryctl stage config m39`. Nothing reaches the network but the image's
 package installation (and row 13, when it is run).
+
+## The `doctor` rows (plan 4a, D1 to D9)
+
+After the session rows, `doctor` is run as root (`factoryctl doctor m39`: the root half, then the
+driver half in a child dropped to `driver`), as `driver` (the reminder line), as `builder`
+(refused), with an accept request pending (no connection), and `run foreground` after `accept
+config` (ruling R1). The GitHub rows fail here (no network, placeholder tokens); the rows look at
+the lines they name, never at doctor's exit code, so they hold with a network too.
+
+- **How D1 observes the child:** by reading its `/proc/<pid>/stat`, `status`, `fd/` and
+  `environ` while it waits on the socket. A temporary `[doctor] checks` entry in the config,
+  `[ "$(id -un)" = builder ] && sleep 3`, makes the build user's side check its own user and
+  hold the connection for three seconds; `observe-doctor.sh` (written by `run.sh` to
+  `/usr/local/libexec`) finds the child by its `--after-root` argument and reads it then. Root's
+  `doctor` runs at a pseudo-terminal (`script`) with `FACTORYCTL_TEST_LEAK=1` in its environment,
+  so the child's `tty_nr` of 0 and its exact environment mean something. No product code has a
+  test hook. The config is restored after the D1 rows.
+- **The refusals as root** (the driver out of `factoryctl-drivers`, no such group, `--after-root`
+  given by root) run the same observer, which must find no child.
+- **sudo** is checked with both of Ubuntu 26.04's implementations (`update-alternatives --set
+  sudo`), each with `builder` out of the `sudo` group and in it.
+- **cron and at:** doctor's line is compared with what `crontab -l` and `at -l` do as `builder`,
+  as shipped and after doctor's two fixes (`builder` in `/etc/cron.deny` and `/etc/at.deny`),
+  which are then undone.
+- **D7, `run foreground`,** needs what only a server has. For that row alone: `driver` is put in
+  `builder`'s group (the checkout readable), lingers (its runtime folder, for the run lock), and
+  finds first on `run`'s `PATH` a stand-in `gh` (`/usr/local/lib/fake-gh/gh`, root's) that
+  answers the calls preflight and the loop make before the first session from fixed JSON and the
+  checkout's own tree, logging each, and 404s anything else. A stop file written once the session
+  has started ends the run after it. All three are undone after the row.
 
 `home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
 the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).

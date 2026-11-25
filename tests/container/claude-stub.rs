@@ -2,6 +2,8 @@
 //! `/usr/local/bin/claude`. A compiled program, not a script: factoryctl runs only binaries as
 //! its tools. Built by `run.sh` on the host, beside the program that renders the units.
 //!
+//! - `claude --version` (doctor's check): prints `2.1.330 (Claude Code)`, the version
+//!   factoryctl was tested with, and exits 0; nothing else.
 //! - `claude auth status` (doctor's check): prints `{"loggedIn":false,…}` and exits 1, since its
 //!   token is a placeholder.
 //! - Otherwise, as a session: prints a stream-json `init` line with its user id, user and folder;
@@ -31,6 +33,10 @@ fn uid() -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = std::io::stdout();
+    if args.first().map(String::as_str) == Some("--version") {
+        let _ = writeln!(out, "2.1.330 (Claude Code)");
+        std::process::exit(0);
+    }
     if args.first().map(String::as_str) == Some("auth") {
         let _ = writeln!(
             out,
