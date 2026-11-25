@@ -277,7 +277,9 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             r.warn(
                 "credentials folder",
                 &format!(
-                    "{shown} cannot be seen by the driver user (a folder above it is closed to                      it, which is right: leave it so). The root half checks the folder and its                      files: sudo factoryctl doctor {}",
+                    "{shown} cannot be seen by the driver user (a folder above it is closed to \
+                     it, which is right: leave it so). The root half checks the folder and its \
+                     files: sudo factoryctl doctor {}",
                     cfg.name
                 ),
             );

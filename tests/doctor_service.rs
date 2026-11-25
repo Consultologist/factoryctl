@@ -447,6 +447,11 @@ fn credentials_folder_behind_a_closed_folder_warns() {
         ],
     );
     assert!(!out.contains("Fix its permissions"), "{out}");
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("! credentials folder: "))
+        .unwrap();
+    assert!(!line.contains("  "), "a run of blanks in: {line}");
 }
 
 #[test]
