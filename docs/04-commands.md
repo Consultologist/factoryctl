@@ -757,10 +757,12 @@ its content.
 **Read-only (Decided, plan 4a build).** `doctor` writes nothing: not the driver's state or log,
 not GitHub (it never creates the integration branch or the labels), not a file. Its only
 temporary folders are the signing checks': the build user's side's, as in plan 3b, and the root
-half's gpg home (a fresh root `0700` folder, removed after). Every child process it runs is named
-by an absolute path, with standard input `/dev/null`, its environment cleared to
-`PATH=/usr/local/bin:/usr/bin` and `LC_ALL=C`, and 15 seconds before it is killed with its process
-group and reported as "did not finish in 15 s". `gh` keeps the driver user's environment for its
+half's gpg home (a fresh root `0700` folder, removed after). Every probe it runs (`claude
+--version`, `sudo -l`, `sshd -T`, `gpg`, `crontab`, …) is named by an absolute path, with
+standard input `/dev/null`, its environment cleared to `PATH=/usr/local/bin:/usr/bin` and
+`LC_ALL=C`, and 15 seconds before it is killed with its process group and reported as "did not
+finish in 15 s". The driver half's child under root is the exception: its environment and its
+10-minute limit are those above. `gh` keeps the driver user's environment for its
 login, as in `run`, and each of `doctor`'s `gh` calls has the same 15 seconds.
 
 **An accept request pending (Decided, the owner, 2026-11-24).** While the driver's state holds an
@@ -780,7 +782,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `lingering` | the driver user lingers and the build user does not |
 | | `runtime folder` | the driver user's `/run/user/<uid>` exists (the lock lives there) |
 | | `process list` | process 1 can be read, so `/proc` does not hide other users' processes (`hidepid`) and `run`'s check for build-user processes works |
-| | `state` | the driver's state folder and its subfolders are plain folders `0700`, its files `0600`, no link or special file |
+| | `state` | the driver's state folder and its `logs/` are plain folders `0700`; the files directly in each are `0600`, with no link or special file there; the staged home (`home-next/`) is checked for its own mode only (`0700`: it holds the template's files, with their own modes); other subfolders are not scanned |
 | | `XDG_STATE_HOME` | warning when it is set and `[paths] state` is not under it ([05](05-configuration.md#paths)); under `sudo` the clean environment leaves it unset, so it passes |
 | | `checkout paths` | no link on the path of the checkout or the worktrees folder: they must be real paths ([05](05-configuration.md)) |
 | | `area ids` | no area id git treats as its own (a name ending in `.lock`, one with `..`, or `HEAD`) |
@@ -832,7 +834,10 @@ token's "cannot read interaction limits or secrets" rows (ruling R6: they need t
 which only the build user's side has); the reminder that neither token may **write**
 Administration, Workflows, Secrets or Actions (a token cannot report its own permissions,
 *confirmed*: a setup step, plan 4c); `gh`'s `git_protocol ssh`; that the build user cannot open the
-driver user's multiplexer sockets ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
+driver user's multiplexer sockets ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that
+the session token can write issues and pull requests (with R6's rows, on the build user's side);
+that automatic reboots are off (only a pending reboot is checked); that the checkout's remote
+matches the build's repository (`run`'s `checkout` row only reads the folder).
 
 ## `factoryctl setup [<build>]`
 

@@ -52,8 +52,9 @@ factoryctl doctor <build>`. The root half reads what only root can (`/etc/shadow
 `sshd -T`, the credential files, the build user's real home), then runs the driver user's checks
 as `<driver>`, in a child with its uid, gid, groups and a clean environment. `<driver>` alone runs
 the driver half, and one line names the checks that need root
-([04](04-commands.md#factoryctl-doctor-build)). No sudo rule is added for it: `<admin>`'s own sudo
-is used.
+([04](04-commands.md#factoryctl-doctor-build)).
+
+It follows that no sudo rule is added for `doctor`: `<admin>`'s own sudo is used.
 
 **Read access for the driver:** the driver reads `<builder>`'s checkouts and worktrees for the
 tamper check, and never writes them. A POSIX ACL, set on the folder and as a default for new files:

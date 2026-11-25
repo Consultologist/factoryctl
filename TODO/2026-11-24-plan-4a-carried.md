@@ -34,7 +34,13 @@ gave `init` and `setup`, each now named 4b or 4c.
 
 - [ ] **The session token's "cannot read interaction limits or secrets" rows** (ruling R6): they
       need the session token, which only the build user's side has, so they would change the
-      wrapper's fixed doctor checks (`src/service/wrapper.rs`).
+      wrapper's fixed doctor checks (`src/service/wrapper.rs`). With them, on the build user's
+      side: **the session token can write issues and pull requests** (docs/04's former GitHub
+      row; not checked by plan 4a).
+- [ ] **No automatic reboot:** a `doctor` row (docs/04's former server row). Plan 4a checks only
+      a pending reboot (`reboot`).
+- [ ] **The checkout's remote matches the build's repository:** a `doctor` row (docs/04's former
+      repository row). `run`'s `checkout` row only reads the folder; no remote is compared.
 - [ ] **`run` gets the bounded `gh`** (`BoundedGh`, 15 s a call): `doctor` uses it; `run` still uses
       the unbounded `GhCli`.
 - [ ] **The signing key row reads only the first `pub` or `sec` record:** a subkey's expiry and a
