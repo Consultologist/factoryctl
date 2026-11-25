@@ -8,7 +8,7 @@ use super::report::Report;
 use super::sys::Sys;
 use crate::config::{BuildConfig, valid_credential_id};
 use crate::fingerprint::{
-    MAX_FILE, collect_tree_in, content_hash, normalised, open_dir, open_source, sha256_hex,
+    MAX_FILE, collect_tree_in, content_hash, normalised, open_canonical_dir, open_dir, sha256_hex,
 };
 use crate::units::credential_file;
 use nix::errno::Errno;
@@ -549,6 +549,17 @@ fn token_age(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
 }
 
+/// Where gpg's temporary home is made: `/root` when it is a folder (not a link) of root's that
+/// group and others cannot write, else `/tmp`. Never `TMPDIR`: a folder the environment names
+/// could be one the build user can write, and swap before gpg reads its config from it.
+fn gpg_parent(sys: &Sys) -> PathBuf {
+    let root_home = sys.at("/root");
+    match fs::symlink_metadata(&root_home) {
+        Ok(m) if m.is_dir() && m.uid() == sys.owner && m.mode() & 0o022 == 0 => root_home,
+        _ => sys.at("/tmp"),
+    }
+}
+
 fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     const NAME: &str = "signing key";
     let shown = format!("{}/signing-key", cfg.credentials_dir().display());
@@ -584,16 +595,21 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         }
         Ok(Some(_)) => {}
     }
+    let parent = gpg_parent(sys);
     let home = match tempfile::Builder::new()
         .prefix("factoryctl-doctor-gpg-")
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(&parent)
     {
         Ok(d) => d,
         Err(e) => {
             return r.fail(
                 NAME,
-                &format!("a temporary folder for gpg cannot be made ({e}). Check the temporary folder (/tmp) is writable by root."),
+                &format!(
+                    "a temporary folder for gpg cannot be made in {} ({e}). Check it is a folder \
+                     root can write.",
+                    parent.display()
+                ),
             );
         }
     };
@@ -603,6 +619,7 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         GPG,
         "--batch",
         "--no-tty",
+        "--no-autostart",
         "--homedir",
         &home_text,
         "--with-colons",
@@ -783,14 +800,12 @@ fn kind_at(dir: &OwnedFd, name: &str) -> Result<Option<SFlag>, Errno> {
     }
 }
 
-/// The item `rel` (relative, `/`-separated) under the folder `base`, walked one component at a
-/// time from it, never following a link.
-fn read_item(base: &Path, rel: &str) -> Item {
-    let mut fd = match open_source(base) {
+/// The item `rel` (relative, `/`-separated) under the folder `base` (open, at `base_path`),
+/// walked one component at a time from it, never following a link.
+fn read_item(base: &OwnedFd, base_path: &Path, rel: &str) -> Item {
+    let mut fd = match base.try_clone() {
         Ok(fd) => fd,
-        Err(Errno::ENOENT) => return Item::Missing,
-        Err(Errno::ELOOP) => return Item::Link,
-        Err(e) => return Item::Unreadable(format!("{} cannot be opened: {e}", base.display())),
+        Err(e) => return Item::Unreadable(e.to_string()),
     };
     let parts: Vec<&str> = rel.split('/').collect();
     let (last, parents) = match parts.split_last() {
@@ -815,7 +830,7 @@ fn read_item(base: &Path, rel: &str) -> Item {
         Ok(None) => Item::Missing,
         Ok(Some(SFlag::S_IFLNK)) => Item::Link,
         Ok(Some(SFlag::S_IFDIR)) => match open_dir(&fd, *last) {
-            Ok(dir) => match collect_tree_in(&dir, &base.join(rel)) {
+            Ok(dir) => match collect_tree_in(&dir, &base_path.join(rel)) {
                 Ok(fp) => Item::Hash(content_hash(&normalised(&fp))),
                 Err(problems) => {
                     Item::Unreadable(format!("{} problem(s) reading it whole", problems.len()))
@@ -877,16 +892,35 @@ fn real_home(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let home_text = b.home.to_string_lossy().into_owned();
     let home = sys.at(&home_text);
     let template = sys.at(&cfg.template_dir().to_string_lossy());
+    // Every component of either path, from /, is opened without following a link.
+    let home_fd = match open_canonical_dir(&home) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return r.pass(NAME, ""),
+        Err(e) => {
+            return r.warn(
+                NAME,
+                &format!(
+                    "{home_text} cannot be opened without following a link ({e}): a link, or \
+                     something other than a folder, is on its path, so it cannot be compared \
+                     with the template. Make every folder on its path a real folder."
+                ),
+            );
+        }
+    };
+    let template_fd = open_canonical_dir(&template);
     let mut differ = Vec::new();
     for item in HOME_ITEMS {
         let shown = format!("{}/{item}", home_text.trim_end_matches('/'));
-        let why = match read_item(&home, item) {
+        let why = match read_item(&home_fd, &home, item) {
             Item::Missing => continue,
             Item::Link => "a link, never followed".to_string(),
             Item::Unreadable(e) => format!("cannot be compared: {e}"),
-            Item::Hash(h) => match read_item(&template, item) {
-                Item::Hash(t) if t == h => continue,
-                Item::Missing => "not in the template".to_string(),
+            Item::Hash(h) => match template_fd
+                .as_ref()
+                .map(|fd| read_item(fd, &template, item))
+            {
+                Ok(Item::Hash(t)) if t == h => continue,
+                Ok(Item::Missing) | Err(Errno::ENOENT) => "not in the template".to_string(),
                 _ => "differs from the template".to_string(),
             },
         };

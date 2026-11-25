@@ -34,13 +34,16 @@ struct RootRunner {
 impl Runner for RootRunner {
     fn run(&self, argv: &[&str]) -> Result<Ran, String> {
         if argv.first() == Some(&"/usr/bin/gpg") {
-            assert_eq!(&argv[1..4], &["--batch", "--no-tty", "--homedir"]);
-            let home = PathBuf::from(argv[4]);
+            assert_eq!(
+                &argv[1..5],
+                &["--batch", "--no-tty", "--no-autostart", "--homedir"]
+            );
+            let home = PathBuf::from(argv[5]);
             let m = fs::symlink_metadata(&home).unwrap();
             assert!(m.is_dir());
             assert_eq!(m.permissions().mode() & 0o7777, 0o700);
             assert_eq!(
-                &argv[5..],
+                &argv[6..],
                 &["--with-colons", "--show-keys", self.key.to_str().unwrap()]
             );
             self.homedirs.lock().unwrap().push(home);
@@ -149,6 +152,7 @@ impl World {
         w.file("/etc/at.deny", "builder\n", 0o640);
         w.dir(TEMPLATE, 0o755);
         w.file(&format!("{TEMPLATE}/.gitconfig"), "[user]\n", 0o644);
+        w.dir("/tmp", 0o1777);
         w.dir(HOME, 0o750);
         w.file(&format!("{HOME}/.gitconfig"), "[user]\n", 0o600);
         w
@@ -858,4 +862,52 @@ fn real_home_parent_link_not_followed() {
         !out.contains("SECRET") && !out.contains("elsewhere"),
         "{out}"
     );
+}
+
+#[test]
+fn gpg_homedir_under_root_when_safe_else_tmp() {
+    // /root a folder of root's, closed to group and others: the folder is made there.
+    let w = World::new();
+    w.dir("/root", 0o700);
+    let _ = w.rows();
+    // /root writable by others: never used; /tmp instead.
+    w.chmod("/root", 0o777);
+    let _ = w.rows();
+    // /root a link: never followed; /tmp instead.
+    fs::remove_dir(w.at("/root")).unwrap();
+    w.dir("/elsewhere", 0o700);
+    symlink(w.at("/elsewhere"), w.at("/root")).unwrap();
+    let _ = w.rows();
+    let parents: Vec<PathBuf> = w
+        .runner
+        .homedirs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| d.parent().unwrap().to_path_buf())
+        .collect();
+    assert_eq!(parents, [w.at("/root"), w.at("/tmp"), w.at("/tmp")]);
+}
+
+#[test]
+fn real_home_under_a_link_not_followed() {
+    // The home's own path holds a link (a folder above the home): nothing under it is read.
+    let mut w = World::new();
+    w.file(
+        &format!("{HOME}/.gitconfig"),
+        "[user]\n\tname = SECRET\n",
+        0o644,
+    );
+    symlink(w.at("/home"), w.at("/linkedhome")).unwrap();
+    w.users = users_with(Path::new("/linkedhome/builder"));
+    let (out, _) = w.rows();
+    let lines = lines_of(&out, "real home");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].starts_with(
+            "! real home: /linkedhome/builder cannot be opened without following a link"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("SECRET"), "{out}");
 }
