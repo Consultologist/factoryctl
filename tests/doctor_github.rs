@@ -12,6 +12,7 @@ use factoryctl::config::BuildConfig;
 use factoryctl::doctor::github::driver_rows;
 use factoryctl::doctor::report::Report;
 use factoryctl::doctor::sys::BoundedGh;
+use factoryctl::github::cli::parse_failure;
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{Gh, GhError, Method};
 use serde_json::{Value, json};
@@ -723,10 +724,11 @@ fn interaction_limits_private_repo_passes() {
     gh.on(
         Method::Get,
         &format!("{R}/interaction-limits"),
-        Err(GhError {
-            status: Some(405),
-            message: "Interaction limits are not available for private repositories.".to_string(),
-        }),
+        // What GitHub and gh 2.46.0 sent (2026-11-24), read as BoundedGh and GhCli read it.
+        Err(parse_failure(
+            r#"{"message":"Server Error","errors":"Interaction limits are not available for private repositories.","documentation_url":"https://docs.github.com/rest/interactions/repos#get-interaction-restrictions-for-a-repository","status":"405"}"#,
+            "gh: Interaction limits are not available for private repositories. (HTTP 405)\n",
+        )),
     );
     defaults(&mut gh);
     let (out, failed) = report(&gh);

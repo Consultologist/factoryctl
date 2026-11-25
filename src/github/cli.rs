@@ -25,16 +25,27 @@ pub fn gh_cli_args(method: Method, path: &str, fields: &[(&str, &str)]) -> Vec<S
 }
 
 /// The error for a failed `gh` run: the status is the NNN of `(HTTP NNN)` on stderr; the message
-/// is the `message` of stdout's JSON, else the first line of stderr.
+/// is the `message` of stdout's JSON, followed by its `errors` when they hold text
+/// (`<message>: <error>; <error>`), else the first line of stderr. GitHub sometimes puts the
+/// reason only in `errors`: a private repository's interaction limits answer
+/// `"message":"Server Error","errors":"Interaction limits are not available for private
+/// repositories."` (gh 2.46.0, 2026-11-24).
 pub fn parse_failure(stdout: &str, stderr: &str) -> GhError {
     let status = stderr.find("(HTTP ").and_then(|i| {
         let rest = &stderr[i + "(HTTP ".len()..];
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         digits.parse::<u16>().ok()
     });
-    let from_json = serde_json::from_str::<Value>(stdout)
-        .ok()
-        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string));
+    let json = serde_json::from_str::<Value>(stdout).ok();
+    let from_json = json.as_ref().and_then(|v| {
+        let message = v.get("message").and_then(Value::as_str)?;
+        let errors = errors_text(v.get("errors"));
+        Some(if errors.is_empty() {
+            message.to_string()
+        } else {
+            format!("{message}: {}", errors.join("; "))
+        })
+    });
     let message = from_json.unwrap_or_else(|| {
         let line = stderr.lines().next().unwrap_or("").trim();
         if line.is_empty() {
@@ -44,6 +55,25 @@ pub fn parse_failure(stdout: &str, stderr: &str) -> GhError {
         }
     });
     GhError { status, message }
+}
+
+/// The texts of a JSON answer's `errors`: a string, or a list of strings or of objects with a
+/// `message`. Anything else gives no text.
+fn errors_text(errors: Option<&Value>) -> Vec<String> {
+    match errors {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(list)) => list
+            .iter()
+            .filter_map(|e| match e {
+                Value::String(s) => Some(s.clone()),
+                other => other
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl Gh for GhCli {
