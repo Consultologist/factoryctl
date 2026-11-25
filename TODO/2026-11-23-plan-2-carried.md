@@ -59,20 +59,24 @@ Each item names the one that takes it.
 - [x] (3a) **The tokens are machine accounts** (question 25, decided): `run` refuses a driver token
       whose login (`GET /user`) is `[gate] owner`.
 
-## For the plan that writes `doctor` (plan 4)
+## For the plan that writes `doctor` (plan 4a; `setup` is 4c)
 
-- [ ] **`doctor` warns when the `pull_request` rule requires approving reviews**
-      (`required_approving_review_count` above 0): the driver's merge would fail forever.
-- [ ] **`doctor` checks the build user cannot write under `/usr` or `/opt`:** the tamper check
-      accepts links to files there.
-- [ ] **`doctor` refuses a driver token whose login is `[gate] owner`** (question 25).
-- [ ] **`info` with `doctor`:** `factoryctl info [<build>] [--json]` reports what is installed and
-      where, sharing `doctor`'s probes for versions and paths
+- [x] **`doctor` warns when the `pull_request` rule requires approving reviews**
+      (`required_approving_review_count` above 0): the driver's merge would fail forever. Done
+      (plan 4a): `approving reviews`, a warning, on the base and the integration branch.
+- [x] **`doctor` checks the build user cannot write under `/usr` or `/opt`:** the tamper check
+      accepts links to files there. Done (plan 4a, ruling R4): `system folders`, on the folders
+      where a planted file matters, not a walk of the whole tree.
+- [x] **`doctor` refuses a driver token whose login is `[gate] owner`** (question 25). Done (plan
+      4a): `run`'s `token owner` row.
+- [x] **`info` with `doctor`** (plan 4a): `factoryctl info [<build>] [--json]` reports what is
+      installed and where, sharing `doctor`'s probes for versions and paths
       ([04](../docs/04-commands.md#factoryctl-info-build---json)).
-- [ ] **No workflow grants `checks: write`** (tested 2026-11-23: a workflow's token can post a run
-      under a required check's name): `setup` prints the step; `doctor` warns when the repository's
+- [x] **No workflow grants `checks: write`, `doctor`'s half** (tested 2026-11-23: a workflow's
+      token can post a run under a required check's name): `doctor` warns when the repository's
       default workflow permissions are read and write, or a workflow on the base branch grants
-      `checks: write`.
+      `checks: write` (plan 4a: `workflow permissions` and `checks: write`).
+- [ ] (4c) **No workflow grants `checks: write`, `setup`'s half:** `setup` prints the step.
 
 ## For the owner
 

@@ -32,15 +32,17 @@ plan 4. Plan 3b's items are done; what plan 3b leaves is in
       `CLAUDE.md`, `CLAUDE.local.md` or `.claude/` in any folder above the checkout and the
       worktrees folder, up to `/`.
 
-## For the plan that writes `doctor` (plan 4)
+## For the plan that writes `doctor` (plan 4a)
 
-- [ ] **`doctor` warns about processes or logins of the build user between sessions:** the driver
-      stops the build before the next session when it finds one (`stray_process`).
-- [ ] **`doctor` checks `hidepid`** (pid 1 readable by the driver user), **lingering** for the driver
-      user, and that **`/run/user/<uid>`** exists.
-- [ ] **`doctor` checks the driver's state files are `0600`** and its folders `0700`: files written
-      before the mode was set are not changed by the driver.
-- [ ] **`info`** ([04](../docs/04-commands.md#factoryctl-info-build---json)).
+- [x] **`doctor` warns about processes or logins of the build user between sessions:** the driver
+      stops the build before the next session when it finds one (`stray_process`). Done (plan 4a):
+      `run`'s `processes` row, a `✗` in `doctor` as in `run` (a login is a process of the user).
+- [x] **`doctor` checks `hidepid`** (pid 1 readable by the driver user), **lingering** for the
+      driver user, and that **`/run/user/<uid>`** exists. Done (plan 4a): `process list`,
+      `lingering` (the build user's too), `runtime folder`.
+- [x] **`doctor` checks the driver's state files are `0600`** and its folders `0700`: files written
+      before the mode was set are not changed by the driver. Done (plan 4a): `state`.
+- [x] **`info`** ([04](../docs/04-commands.md#factoryctl-info-build---json)). Done (plan 4a).
 
 ## Later
 

@@ -792,8 +792,9 @@ none of these survives (tested in the container on 2026-11-24: a planted `~/.bas
 ran);
 what persists is named in the root-owned config and its repositories fingerprinted; tools run by
 root-owned absolute paths. **Except cron and `at`:** the stray-process check does not see a job that
-has not started. Denying them to the build user is plan 4 (a `setup` step and a `doctor` check);
-until then, layer 6 does not protect against a session that plants one.
+has not started. Denying them to the build user is a `setup` step (plan 4c) and a `doctor` check
+(the root half's `cron and at`, built in plan 4a); until they are denied, layer 6 does not protect
+against a session that plants one.
 
 #### The root step's decision
 
@@ -820,6 +821,9 @@ home, and that every `read_only_binds` source and the template's path are root's
 - **A used request is refused.** The baseline records the nonce of the request it was accepted
   with. A request left behind by a driver that died after the root step accepted it is never
   accepted twice.
+- **No `doctor` connection while an accept request is pending** (**Decided**, the owner,
+  2026-11-24; `run`'s check 5 too, plan 4a build): it would spend the request unlogged, so
+  `doctor` prints a `✗` and does not connect ([04](04-commands.md#factoryctl-doctor-build)).
 - **Reasons name the build** by its real name, so the owner can run the command as printed.
 - **A new or removed worktree of the standard shape is not a change.** Each area's first session
   runs `git worktree add` ([03](03-build-model.md#one-area-start-to-finish)), so without this every

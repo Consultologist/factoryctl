@@ -8,12 +8,17 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
 ([2026-11-23-plan-3a-carried.md](2026-11-23-plan-3a-carried.md)) and plan 2's
 ([2026-11-23-plan-2-carried.md](2026-11-23-plan-2-carried.md)) still hold the items they gave plan 4.
 
-## For the plan that writes `init`, `doctor` and `setup` (plan 4)
+## For the plan that writes `init`, `doctor` and `setup` (plan 4: 4a, 4b, 4c)
 
-- [ ] **Deny cron and `at` to the build user:** a `setup` step and a `doctor` check. Until then the
+Plan 4 is three plans (the owner, 2026-11-24): 4a `doctor` and `info`, 4b `init`, 4c `setup`.
+What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.md).
+
+- [x] **Deny cron and `at` to the build user: the `doctor` check** (plan 4a: the root half's
+      `cron and at`).
+- [ ] (4c) **Deny cron and `at` to the build user: the `setup` step.** Until then the
       persistence gap is closed except for them
       ([06](../docs/06-safety.md#the-persistence-gap-closed-except-cron-and-at)).
-- [ ] **`init` and `setup` create what the container test made by hand**
+- [ ] (4b, 4c) **`init` and `setup` create what the container test made by hand**
       ([07](../docs/07-build-server.md#the-sessions-home-and-its-credentials)):
       - the template `/etc/factoryctl/templates/<build>/` (root; folders `0755`, files `0644`), from
         the build user's current configuration, with no secret in it, then the first `accept
@@ -29,17 +34,24 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
         (where the native installer puts it, and how to install it so, *to verify*);
       - `safe.bareRepository=explicit` in `/etc/gitconfig`, the second line of defence behind the
         root step's git-dir rule.
-- [ ] **`doctor`:**
+- [x] **`doctor`** (plan 4a):
       - warns when the build user's real home holds Claude Code or git configuration that differs
-        from the template (an interactive login sees it; no session does);
-      - warns ahead of the Claude Code token's expiry (its validity, about a year, *to verify*);
+        from the template (an interactive login sees it; no session does): the root half's
+        `real home`, compared by content (ruling R3);
+      - warns ahead of the Claude Code token's expiry (its validity, about a year, *to verify*):
+        `claude token age`, a warning past 330 days (ruling R8);
       - the "session's home" row of [04](../docs/04-commands.md#factoryctl-doctor-build): the
-        template and a baseline exist, the credentials folder's modes, the tools root-owned with
-        their folders, `PATH` exactly `/usr/local/bin:/usr/bin`;
-      - the login checks' pass rules with real tokens (`claude auth status` with a long-lived
-        token; `gh api user` with a valid machine-account token), *to verify*
-        ([10](../docs/10-open-questions.md#still-to-test)).
-- [ ] **`doctor` and a pending accept request** (the final review of plan 3c, I5): a `doctor`
+        template (`template`) and a baseline exist (through the doctor connection, ruling R2), the
+        credentials folder's modes (`credentials folder`; the files in the root half's `credential
+        files`), the tools root-owned with their folders (`tools`), `PATH` exactly
+        `/usr/local/bin:/usr/bin` (`units`, compared with the rendered units).
+- [ ] **`doctor`'s login checks' pass rules with real tokens** (`claude auth status` with a
+      long-lived token; `gh api user` with a valid machine-account token), *to verify*
+      ([10](../docs/10-open-questions.md#still-to-test)): the build server, or the container with
+      `FACTORYCTL_REAL_TOKEN`.
+- [x] **`doctor` and a pending accept request** (plan 4a: decision 4, `doctor` does not connect
+      while one is pending; ruling R1, `run`'s check 5 skips its doctor request too; seen in the
+      container) (the final review of plan 3c, I5): a `doctor`
       connection runs the root step, which spends an accept request the owner gave, with neither
       the driver's log of it (`config_accepted`) nor its cleanup (the request and the staged copy
       removed). `doctor` must refuse while a request exists, or spend it exactly as the driver does.
@@ -47,8 +59,9 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
       (the container test's row 13): the owner's to run, `FACTORYCTL_REAL_TOKEN=<path>
       tests/container/run.sh`.
 - [ ] **The 3b items still open** in [the 3b note](2026-11-24-plan-3b-carried.md): installing the
-      units, the first baseline, `doctor`'s baseline and session-service checks, the sandbox with a
-      real build, the checks still to run on the server.
+      units (4b), the first baseline's `setup` step (4c), the sandbox with a real build, the checks
+      still to run on the server. `doctor`'s baseline and session-service checks are done (plan
+      4a).
 
 ## Later
 
@@ -60,7 +73,9 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
       listing the folder or reading a file, so the driver user's own `doctor` would check them
       too. Cost: the driver user learns each file's existence, size and times (when a token was
       replaced), nothing of its content; the build user is not in the group (`doctor` checks it).
-      Changes docs/05 and docs/07's decided `0700`; `init` (plan 4b) would set it.
+      Changes docs/05 and docs/07's decided `0700`; `init` (plan 4b) would set it. Still an option
+      after plan 4a, whose decision 3 keeps `0700`; carried in
+      [the 4a note](2026-11-24-plan-4a-carried.md).
 - [ ] **Network egress** ([10](../docs/10-open-questions.md), question 29, **Open**): an
       allow-listing proxy or a local package feed; not in 3c (the owner, 2026-11-24).
 - [x] **The guard does not refuse `factoryctl stage`** (done in the final wave, 2026-11-24: the rule

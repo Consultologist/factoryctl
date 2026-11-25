@@ -4,14 +4,23 @@ What plan 1 (the foundation and the guard) leaves for later plans. Each item say
 When the `factoryctl` repository is on GitHub, each item becomes an issue there and this file is
 deleted.
 
-## For the plan that writes the managed settings and `doctor` (plan 4)
+## For the plan that writes the managed settings and `doctor` (plan 4: `doctor` 4a, `setup` 4c)
 
-- [ ] **The hook entry:** `timeout` well above the guard's 5-second deadline (30), and
-      `onFailure: "block"`; Claude Code 2.1.295 or later ([guard-hook.md](../docs/guard-hook.md)).
-- [ ] **`allowedMcpServers` names only servers in the guard's `MCP_READ_SERVERS`** (`github`), and
+- [x] **The hook entry, `doctor`'s check:** `timeout` well above the guard's 5-second deadline,
+      and `onFailure: "block"`; Claude Code 2.1.295 or later
+      ([guard-hook.md](../docs/guard-hook.md)).
+      Done (plan 4a): `managed settings` requires the entry's keys to be exactly `type`,
+      `command`, `timeout` (at least 10) and `onFailure` `"block"`, with matcher `"*"`; `claude
+      version` requires 2.1.295.
+- [ ] (4c) **The hook entry, written:** `setup` prints it with `timeout` 30.
+- [x] **`allowedMcpServers` names only servers in the guard's `MCP_READ_SERVERS`** (`github`), and
       `doctor` checks it ([07](../docs/07-build-server.md#claude-code), [04](../docs/04-commands.md)).
-- [ ] **`safe.bareRepository=explicit` in `/etc/gitconfig`**, root-owned, and a `doctor` check for
-      it ([07](../docs/07-build-server.md#claude-code), [04](../docs/04-commands.md)).
+      Done (plan 4a): `managed settings`, with `allowManagedMcpServersOnly` true and the list
+      required.
+- [x] **A `doctor` check for `safe.bareRepository=explicit` in `/etc/gitconfig`**, root-owned
+      ([07](../docs/07-build-server.md#claude-code), [04](../docs/04-commands.md)). Done (plan 4a):
+      `git system config`.
+- [ ] (4c) **`safe.bareRepository=explicit` in `/etc/gitconfig`:** `setup` prints the step.
 
 ## For the owner's review
 

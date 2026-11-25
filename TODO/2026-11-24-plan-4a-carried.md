@@ -1,0 +1,51 @@
+# Carried from plan 4a (2026-11-24)
+
+What plan 4a (`doctor` and `info`) leaves for later plans. Plan 4 is three plans (the owner,
+2026-11-24): **4a** `doctor` and `info`, **4b** `init ask|file`, **4c** `setup`. Each item says
+where it lands. When the `factoryctl` repository is on GitHub, each item becomes an issue there
+and this file is deleted. The earlier notes ([3c](2026-11-24-plan-3c-carried.md),
+[3b](2026-11-24-plan-3b-carried.md), [3a](2026-11-23-plan-3a-carried.md),
+[2](2026-11-23-plan-2-carried.md), [1](2026-11-23-plan-1-carried.md)) still hold the items they
+gave `init` and `setup`, each now named 4b or 4c.
+
+## For `init` (plan 4b)
+
+- [ ] **`enabledPlugins`** (ruling R5): the config does not name the runbook's plugins, so nothing
+      says which should be enabled and `doctor` does not check them. `init` asks for them; then
+      `doctor`'s `managed settings` row checks that the managed settings force-enable exactly
+      those ([04](../docs/04-commands.md#factoryctl-doctor-build)).
+- [ ] **The mode of `/etc/factoryctl/credentials`**, the parent of the builds' credentials folders:
+      `0700` (the driver half cannot see the build's folder and prints a `!` that the root half
+      checks it) or `0755` (the driver half checks the folder's own owner and mode). Both keep the
+      files from sessions, and the root half passes both. `init` picks one.
+- [ ] **The build's credentials folder at `0710 root:factoryctl-drivers`** stays an option
+      (decision 3 of plan 4a keeps it root `0700`): see its item in
+      [the 3c note](2026-11-24-plan-3c-carried.md#later).
+
+## For `setup` (plan 4c)
+
+- [ ] **The reminder that neither token may write** Administration, Workflows, Secrets or Actions,
+      and that the session token cannot merge: a token cannot report its own permissions
+      (*confirmed*), so it is a setup step, not a check. docs/04 had `doctor` print it; plan 4a
+      does not.
+- [ ] **`gh`'s `git_protocol ssh`**, in docs/04's former GitHub row: not checked by plan 4a.
+
+## Later
+
+- [ ] **The session token's "cannot read interaction limits or secrets" rows** (ruling R6): they
+      need the session token, which only the build user's side has, so they would change the
+      wrapper's fixed doctor checks (`src/service/wrapper.rs`).
+- [ ] **`run` gets the bounded `gh`** (`BoundedGh`, 15 s a call): `doctor` uses it; `run` still uses
+      the unbounded `GhCli`.
+- [ ] **The signing key row reads only the first `pub` or `sec` record:** a subkey's expiry and a
+      revocation are not seen.
+- [ ] **That the build user cannot open the driver user's multiplexer sockets**
+      ([06](../docs/06-safety.md#1-two-users-the-driver-and-the-sessions)): not a `doctor` row yet.
+      A multiplexer running as the build user shows in `run`'s `processes` row.
+- [ ] **On the build server** ([10](../docs/10-open-questions.md#still-to-test)): the rows the
+      container could not show (the driver user's lingering, the checkout readable by the driver
+      user, the managed settings, `/etc/gitconfig`), the GitHub rows on a real repository, and
+      whether stock Ubuntu 26.04 makes `/usr/bin/sudo` sudo-rs (*to verify*).
+- [ ] **The deferred minors of the plan 4a ledger**
+      (`.superpowers/sdd/2026-11-24-4a-doctor-and-info/progress.md`, the lines marked "minor
+      (deferred)"), carried until the final review; those it fixes are ticked then.
