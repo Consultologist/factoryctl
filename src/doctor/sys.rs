@@ -2,8 +2,10 @@
 //! use fakes and a temporary folder.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const CHILD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -84,8 +86,10 @@ pub struct SystemRunner {
 }
 
 /// Reads to the end, keeping the first `KEEP` bytes; the rest is read and dropped so the
-/// child never blocks on a full pipe.
-fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+/// child never blocks on a full pipe. The text is sent when the pipe closes; a thread whose
+/// pipe stays open is abandoned by the caller.
+fn drain(mut r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
@@ -98,8 +102,9 @@ fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
                 }
             }
         }
-        String::from_utf8_lossy(&kept).into_owned()
-    })
+        let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+    });
+    rx
 }
 
 impl Runner for SystemRunner {
@@ -118,11 +123,18 @@ impl Runner for SystemRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // Its own process group, so a timeout kills grandchildren too.
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("{prog}: {e}"))?;
+        let pgid = nix::unistd::Pid::from_raw(child.id() as i32);
         let out = child.stdout.take().map(drain);
         let err = child.stderr.take().map(drain);
         let start = Instant::now();
+        let timed_out = || {
+            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+            format!("{prog} did not finish in {} s", self.timeout.as_secs())
+        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break s,
@@ -130,18 +142,25 @@ impl Runner for SystemRunner {
                 Err(e) => return Err(format!("{prog}: {e}")),
             }
             if start.elapsed() >= self.timeout {
+                let msg = timed_out();
                 let _ = child.kill();
                 let _ = child.wait();
-                // The reader threads are left to end on their own: a grandchild may hold the pipe.
-                return Err(format!(
-                    "{prog} did not finish in {} s",
-                    self.timeout.as_secs()
-                ));
+                return Err(msg);
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let stdout = out.and_then(|h| h.join().ok()).unwrap_or_default();
-        let stderr = err.and_then(|h| h.join().ok()).unwrap_or_default();
+        // The readers are bounded by the same deadline; one still open (a grandchild holds
+        // the pipe) is abandoned.
+        let read = |rx: Option<mpsc::Receiver<String>>| match rx {
+            None => Ok(String::new()),
+            Some(rx) => rx
+                .recv_timeout(self.timeout.saturating_sub(start.elapsed()))
+                .map_err(|_| ()),
+        };
+        let (stdout, stderr) = match (read(out), read(err)) {
+            (Ok(o), Ok(e)) => (o, e),
+            _ => return Err(timed_out()),
+        };
         Ok(Ran {
             code: status.code(),
             stdout,

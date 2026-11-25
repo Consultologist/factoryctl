@@ -187,3 +187,21 @@ impl Runner for SystemRunnerRef {
         Err("unused".into())
     }
 }
+
+#[test]
+fn runner_grandchild_holding_pipe_times_out() {
+    let t = Instant::now();
+    let e = runner()
+        .run(&["/usr/bin/sh", "-c", "/usr/bin/sleep 30 & echo started"])
+        .unwrap_err();
+    assert!(e.contains("did not finish"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn runner_bounds_output() {
+    let ran = runner()
+        .run(&["/usr/bin/head", "-c", "200000", "/dev/zero"])
+        .unwrap();
+    assert_eq!(ran.stdout.len(), 65536);
+}
