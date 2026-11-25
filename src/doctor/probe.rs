@@ -1,0 +1,326 @@
+//! Probes shared by `doctor` and `info`: tool versions, the installed units' credential ids,
+//! `systemctl is-enabled`, a root-owned file read without following a link, and the managed
+//! settings' rules. They report what they find; the rows judge it.
+
+use super::sys::Sys;
+use crate::guard::tools::MCP_READ_SERVERS;
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+/// The oldest Claude Code that understands the hook's `onFailure` (docs/guard-hook.md).
+pub const MIN_CLAUDE_CODE: &str = "2.1.295";
+pub const UNIT_DIR: &str = "/etc/systemd/system";
+pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
+pub const CLAUDE: &str = "/usr/local/bin/claude";
+pub const MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
+/// The most a unit or the managed settings may hold.
+pub const MAX_SYSTEM_FILE: u64 = 1024 * 1024;
+pub const GUARD_COMMAND: &str = "/usr/bin/factoryctl guard";
+/// The least hook timeout accepted, in seconds: well above the guard's own 5 s.
+pub const MIN_HOOK_TIMEOUT: f64 = 10.0;
+
+/// `factoryctl-session-<build>.socket`.
+pub fn socket_unit(build: &str) -> String {
+    format!("factoryctl-session-{build}.socket")
+}
+
+/// `factoryctl-session-<build>@.service`.
+pub fn service_unit(build: &str) -> String {
+    format!("factoryctl-session-{build}@.service")
+}
+
+/// The ids of the installed service's `LoadCredential=` lines, in order. Shared by
+/// service.rs, root.rs and info.
+pub fn unit_credential_ids(unit_text: &str) -> Vec<String> {
+    unit_text
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("LoadCredential="))
+        .map(|v| v.split(':').next().unwrap_or("").trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+/// The first line of a command's output, or why there is none: the command could not be run,
+/// exited with another code than 0, or printed nothing.
+fn first_line(sys: &Sys, argv: &[&str], ok_codes: &[i32]) -> Result<String, String> {
+    let shown = argv.join(" ");
+    let ran = sys.runner.run(argv)?;
+    let line = ran.stdout.lines().next().unwrap_or("").trim().to_string();
+    let code_ok = ran.code.is_some_and(|c| ok_codes.contains(&c));
+    if !code_ok || line.is_empty() {
+        let code = ran
+            .code
+            .map_or("was killed".to_string(), |c| format!("exited {c}"));
+        let why = ran.stderr.lines().next().unwrap_or("").trim();
+        return Err(if why.is_empty() {
+            format!("{shown} {code} and printed nothing")
+        } else {
+            format!("{shown} {code}: {why}")
+        });
+    }
+    Ok(line)
+}
+
+/// The first line of `<tool> --version`.
+pub fn tool_version(sys: &Sys, tool: &str) -> Result<String, String> {
+    first_line(sys, &[tool, "--version"], &[0])
+}
+
+/// "2.1.330" from `claude --version`'s first line ("2.1.330 (Claude Code)"); None if absent.
+pub fn claude_version(sys: &Sys) -> Result<Option<String>, String> {
+    let line = tool_version(sys, CLAUDE)?;
+    let word = line.split_whitespace().next().unwrap_or("");
+    Ok(parts(word).map(|_| word.to_string()))
+}
+
+/// The numbers of a dotted numeric version; None when it is not one.
+fn parts(v: &str) -> Option<Vec<u64>> {
+    v.split('.')
+        .map(|p| {
+            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                p.parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Compares dotted numeric versions: Less, Equal, Greater; None when either is not one. A
+/// missing part counts as 0 ("2.1" equals "2.1.0").
+pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    let (mut a, mut b) = (parts(a)?, parts(b)?);
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
+    Some(a.cmp(&b))
+}
+
+/// `systemctl is-enabled <unit>`'s first word ("enabled", "disabled", …). It exits non-zero for
+/// most states but `enabled`, so its code is not judged; output it does not print is an `Err`.
+pub fn unit_enabled(sys: &Sys, unit: &str) -> Result<String, String> {
+    let line = first_line(sys, &[SYSTEMCTL, "is-enabled", unit], &[0, 1])?;
+    Ok(line.split_whitespace().next().unwrap_or("").to_string())
+}
+
+/// A system file read as `doctor` reads every root-owned one: `shown` (absolute) under
+/// `sys.root`, never followed if it is a link, a regular file, owned by `sys.owner`, not
+/// writable by group or others, at most `limit` bytes, and text. `Ok(None)` only when it does
+/// not exist; `Err` is the sentence saying what is wrong and what to do.
+pub fn read_root_file(sys: &Sys, shown: &str, limit: u64) -> Result<Option<String>, String> {
+    let real = sys.at(shown);
+    let m = match std::fs::symlink_metadata(&real) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "{shown} cannot be read ({e}), so this check could not be made. Fix its \
+                 permissions."
+            ));
+        }
+    };
+    if m.file_type().is_symlink() {
+        return Err(format!(
+            "{shown} is a link, which is never followed. Replace it with a root-owned file."
+        ));
+    }
+    if !m.is_file() {
+        return Err(format!(
+            "{shown} is not a regular file. Replace it with a root-owned file."
+        ));
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_flags())
+        .open(&real)
+        .map_err(|e| {
+            format!(
+                "{shown} cannot be read ({e}), so this check could not be made. Fix its \
+                 permissions."
+            )
+        })?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{shown} cannot be read ({e})."))?;
+    if !m.is_file() {
+        return Err(format!(
+            "{shown} is not a regular file. Replace it with a root-owned file."
+        ));
+    }
+    file_meta_ok(sys, shown, &m)?;
+    let mut bytes = Vec::new();
+    f.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{shown} cannot be read ({e})."))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{shown} is larger than {} MiB, more than it can hold. Rewrite it.",
+            limit / (1024 * 1024)
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| format!("{shown} is not text (UTF-8). Rewrite it."))
+}
+
+fn libc_flags() -> i32 {
+    use nix::fcntl::OFlag;
+    (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits()
+}
+
+/// `shown`'s metadata `m`: owned by `sys.owner`, not writable by group or others.
+pub fn file_meta_ok(sys: &Sys, shown: &str, m: &std::fs::Metadata) -> Result<(), String> {
+    if m.uid() != sys.owner {
+        return Err(format!(
+            "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
+            m.uid()
+        ));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{shown} is writable by its group or others (mode {:04o}). Run: sudo chmod go-w \
+             {shown}",
+            m.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// What the managed settings `v` get wrong: one sentence per key, naming the key and the value
+/// expected. Empty when every rule holds. `enabledPlugins` is not checked (ruling R5).
+pub fn managed_settings_problems(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Err(e) = guard_hook(v) {
+        out.push(e);
+    }
+    let want = |out: &mut Vec<String>, key: &str, got: Option<&Value>, expected: Value| {
+        if got != Some(&expected) {
+            out.push(format!(
+                "{key} must be {expected}. Set it in the managed settings."
+            ));
+        }
+    };
+    want(
+        &mut out,
+        "allowManagedHooksOnly",
+        v.get("allowManagedHooksOnly"),
+        Value::Bool(true),
+    );
+    want(
+        &mut out,
+        "autoMemoryEnabled",
+        v.get("autoMemoryEnabled"),
+        Value::Bool(false),
+    );
+    want(
+        &mut out,
+        "syncClaudeAiPlugins",
+        v.get("syncClaudeAiPlugins"),
+        Value::Bool(false),
+    );
+    want(
+        &mut out,
+        "disableClaudeAiConnectors",
+        v.get("disableClaudeAiConnectors"),
+        Value::Bool(true),
+    );
+    want(
+        &mut out,
+        "env.DISABLE_AUTOUPDATER",
+        v.get("env").and_then(|e| e.get("DISABLE_AUTOUPDATER")),
+        Value::String("1".into()),
+    );
+    want(
+        &mut out,
+        "allowManagedMcpServersOnly",
+        v.get("allowManagedMcpServersOnly"),
+        Value::Bool(true),
+    );
+    let allowed = MCP_READ_SERVERS.join(", ");
+    match v.get("allowedMcpServers") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for entry in list {
+                match entry.get("serverName").and_then(Value::as_str) {
+                    Some(name) if MCP_READ_SERVERS.contains(&name) => {}
+                    Some(name) => out.push(format!(
+                        "allowedMcpServers names the server \"{name}\": every serverName must be \
+                         one the guard reads from ({allowed}). Remove it."
+                    )),
+                    None => out.push(format!(
+                        "allowedMcpServers holds an entry without a serverName ({entry}): every \
+                         entry must be {{\"serverName\": …}} naming one of {allowed}. Remove it."
+                    )),
+                }
+            }
+        }
+        Some(_) => out.push(format!(
+            "allowedMcpServers must be a list of {{\"serverName\": …}} naming only {allowed}."
+        )),
+    }
+    out
+}
+
+/// Whether the managed settings `v` hold the guard's hook entry (docs/guard-hook.md).
+pub fn has_guard_hook(v: &Value) -> bool {
+    guard_hook(v).is_ok()
+}
+
+/// `Ok` when `hooks.PreToolUse` holds an entry with `matcher` `"*"` whose `hooks` hold one
+/// running the guard as docs/guard-hook.md writes it; else what is wrong.
+fn guard_hook(v: &Value) -> Result<(), String> {
+    let guards: Vec<&Value> = v
+        .get("hooks")
+        .and_then(|h| h.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.get("matcher").and_then(Value::as_str) == Some("*"))
+        .filter_map(|e| e.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .filter(|h| h.get("command").and_then(Value::as_str) == Some(GUARD_COMMAND))
+        .collect();
+    if guards.is_empty() {
+        return Err(format!(
+            "hooks.PreToolUse must hold an entry with matcher \"*\" whose hooks run the command \
+             \"{GUARD_COMMAND}\" (type \"command\", onFailure \"block\", timeout 30). Write it as \
+             docs/guard-hook.md shows."
+        ));
+    }
+    let mut first_problem = None;
+    for h in guards {
+        let mut problems = Vec::new();
+        if h.get("type").and_then(Value::as_str) != Some("command") {
+            problems.push("its type must be \"command\"".to_string());
+        }
+        if h.get("onFailure").and_then(Value::as_str) != Some("block") {
+            problems.push(
+                "its onFailure must be \"block\" (Claude Code 2.1.295 or later), or a guard that \
+                 fails to start lets the call through"
+                    .to_string(),
+            );
+        }
+        if !h
+            .get("timeout")
+            .and_then(Value::as_f64)
+            .is_some_and(|t| t >= MIN_HOOK_TIMEOUT)
+        {
+            problems.push(
+                "its timeout must be a number of at least 10 (seconds, well above the guard's \
+                 own 5 s; docs/guard-hook.md uses 30)"
+                    .to_string(),
+            );
+        }
+        if problems.is_empty() {
+            return Ok(());
+        }
+        first_problem.get_or_insert(problems);
+    }
+    Err(format!(
+        "hooks.PreToolUse's entry running \"{GUARD_COMMAND}\": {}. Write it as \
+         docs/guard-hook.md shows.",
+        first_problem.unwrap_or_default().join("; ")
+    ))
+}

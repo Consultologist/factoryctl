@@ -1,0 +1,684 @@
+//! The driver half's session-service rows (`doctor::service::driver_rows`) and the shared
+//! probes (`doctor::probe`), under a temporary root with a scripted runner.
+
+mod common;
+
+use common::{FakeUsers, ScriptedRunner, healthy_users};
+use factoryctl::commands::{ColorChoice, Style};
+use factoryctl::config::BuildConfig;
+use factoryctl::doctor::probe::{compare_versions, unit_credential_ids};
+use factoryctl::doctor::report::Report;
+use factoryctl::doctor::service::driver_rows;
+use factoryctl::doctor::sys::Sys;
+use factoryctl::units::{render_service, render_socket};
+use std::cmp::Ordering;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+
+const SOCKET_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39.socket";
+const SERVICE_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39@.service";
+const SOCKET: &str = "/run/factoryctl/session-m39.sock";
+const MANAGED: &str = "/etc/claude-code/managed-settings.json";
+const TOOLS: [&str; 6] = [
+    "/usr/local/bin/claude",
+    "/usr/bin/git",
+    "/usr/bin/ssh",
+    "/usr/bin/gh",
+    "/usr/bin/gpg",
+    "/usr/bin/sh",
+];
+
+/// docs/guard-hook.md's entry, plus the other keys the managed settings must hold.
+const GOOD_MANAGED: &str = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/factoryctl guard",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  },
+  "allowManagedHooksOnly": true,
+  "autoMemoryEnabled": false,
+  "syncClaudeAiPlugins": false,
+  "disableClaudeAiConnectors": true,
+  "env": { "DISABLE_AUTOUPDATER": "1" },
+  "allowManagedMcpServersOnly": true,
+  "allowedMcpServers": [{ "serverName": "github" }]
+}"#;
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn all_ids() -> Vec<String> {
+    ids(&["claude-token", "gh-token", "signing-key", "ssh-github-x"])
+}
+
+struct World {
+    _cfg_dir: tempfile::TempDir,
+    root: tempfile::TempDir,
+    cfg: BuildConfig,
+    users: FakeUsers,
+    runner: ScriptedRunner,
+    _listener: UnixListener,
+}
+
+impl World {
+    /// A healthy server under a temporary root.
+    fn new() -> World {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let cfg = common::fixture_build(cfg_dir.path());
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut users = healthy_users();
+        // The socket a test binds gets the test's group: let that be factoryctl-drivers.
+        let my_gid = nix::unistd::getgid().as_raw();
+        users
+            .groups
+            .retain(|g| g.0 != "factoryctl-drivers" && g.1 != my_gid);
+        users
+            .groups
+            .push(("factoryctl-drivers".into(), my_gid, vec!["driver".into()]));
+        let at = |p: &str| root.path().join(p.trim_start_matches('/'));
+        dirs(root.path(), "/run/factoryctl");
+        let listener = UnixListener::bind(at(SOCKET)).unwrap();
+        let mut w = World {
+            _cfg_dir: cfg_dir,
+            root,
+            cfg,
+            users,
+            runner: ScriptedRunner::new(),
+            _listener: listener,
+        };
+        w.chmod(SOCKET, 0o660);
+        w.file(SOCKET_UNIT, &render_socket(&w.cfg).unwrap(), 0o644);
+        w.install_service(&all_ids());
+        w.dir("/etc/factoryctl/templates/m39", 0o755);
+        w.file(
+            "/etc/factoryctl/templates/m39/.gitconfig",
+            "[user]\n",
+            0o644,
+        );
+        w.dir("/etc/factoryctl/credentials/m39", 0o700);
+        for t in TOOLS {
+            w.file(t, "\x7fELF\x02\x01\x01\0", 0o755);
+        }
+        w.file(MANAGED, GOOD_MANAGED, 0o644);
+        w.file(
+            "/etc/gitconfig",
+            "[safe]\n\tbareRepository = explicit\n",
+            0o644,
+        );
+        w.claude("2.1.330 (Claude Code)\n");
+        w.runner.answer(
+            "/usr/bin/systemctl is-enabled factoryctl-session-m39.socket",
+            0,
+            "enabled\n",
+        );
+        let git = w.git_argv();
+        w.runner.answer(&git, 0, "explicit\n");
+        w
+    }
+    fn at(&self, p: &str) -> PathBuf {
+        self.root.path().join(p.trim_start_matches('/'))
+    }
+    fn dir(&self, p: &str, mode: u32) {
+        dirs(self.root.path(), p);
+        self.chmod(p, mode);
+    }
+    fn file(&self, p: &str, body: &str, mode: u32) {
+        dirs(
+            self.root.path(),
+            Path::new(p).parent().unwrap().to_str().unwrap(),
+        );
+        let _ = fs::remove_file(self.at(p));
+        fs::write(self.at(p), body).unwrap();
+        self.chmod(p, mode);
+    }
+    fn chmod(&self, p: &str, mode: u32) {
+        fs::set_permissions(self.at(p), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fn rendered_service(&self, credentials: &[String]) -> String {
+        render_service(
+            &self.cfg,
+            Path::new("/home/builder"),
+            1002,
+            1002,
+            credentials,
+        )
+        .unwrap()
+    }
+    fn install_service(&self, credentials: &[String]) {
+        self.file(SERVICE_UNIT, &self.rendered_service(credentials), 0o644);
+    }
+    fn claude(&mut self, out: &str) {
+        self.runner
+            .answer("/usr/local/bin/claude --version", 0, out);
+    }
+    fn git_argv(&self) -> String {
+        format!(
+            "/usr/bin/git config --file {} --get safe.bareRepository",
+            self.at("/etc/gitconfig").display()
+        )
+    }
+    fn managed(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        let mut v: serde_json::Value = serde_json::from_str(GOOD_MANAGED).unwrap();
+        edit(&mut v);
+        self.file(MANAGED, &serde_json::to_string_pretty(&v).unwrap(), 0o644);
+    }
+    fn rows(&self) -> (String, bool) {
+        let env = |_: &str| None;
+        let sys = Sys {
+            root: self.root.path(),
+            owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
+            runner: &self.runner,
+            env: &env,
+            now: time::OffsetDateTime::now_utc(),
+            uid: 1001,
+        };
+        let mut buf = Vec::new();
+        let failed = {
+            let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+            driver_rows(&sys, &self.cfg, &mut r);
+            r.failed()
+        };
+        (String::from_utf8(buf).unwrap(), failed)
+    }
+}
+
+/// Every folder of `p` under `root`, made 0755 whatever the umask.
+fn dirs(root: &Path, p: &str) {
+    let mut cur = root.to_path_buf();
+    for part in p.trim_start_matches('/').split('/') {
+        cur.push(part);
+        if !cur.exists() {
+            fs::create_dir(&cur).unwrap();
+            fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+const ROWS: [&str; 9] = [
+    "units",
+    "credentials named",
+    "socket",
+    "template",
+    "credentials folder",
+    "tools",
+    "claude version",
+    "managed settings",
+    "git system config",
+];
+
+fn assert_pass(out: &str, name: &str) {
+    let ok = out
+        .lines()
+        .any(|l| l == format!("✓ {name}") || l.starts_with(&format!("✓ {name}: ")));
+    assert!(ok, "no ✓ {name} line in:\n{out}");
+}
+
+fn assert_fail(out: &str, name: &str, needles: &[&str]) {
+    let prefix = format!("✗ {name}: ");
+    let any = out
+        .lines()
+        .filter(|l| l.starts_with(&prefix))
+        .any(|l| needles.iter().all(|n| l.contains(n)));
+    assert!(any, "no ✗ {name} line with {needles:?} in:\n{out}");
+}
+
+fn assert_warn(out: &str, name: &str, needles: &[&str]) {
+    let prefix = format!("! {name}: ");
+    let any = out
+        .lines()
+        .filter(|l| l.starts_with(&prefix))
+        .any(|l| needles.iter().all(|n| l.contains(n)));
+    assert!(any, "no ! {name} line with {needles:?} in:\n{out}");
+}
+
+#[test]
+fn healthy_world_passes_every_row() {
+    let (out, failed) = World::new().rows();
+    for name in ROWS {
+        assert_pass(&out, name);
+    }
+    assert!(!failed, "{out}");
+    assert!(!out.contains('✗') && !out.contains("! "), "{out}");
+}
+
+#[test]
+fn units_pass() {
+    let (out, _) = World::new().rows();
+    assert_pass(&out, "units");
+}
+
+#[test]
+fn units_differ_names_line() {
+    let w = World::new();
+    let rendered = w.rendered_service(&all_ids());
+    let old = "Environment=PATH=/usr/local/bin:/usr/bin";
+    let n = rendered.lines().position(|l| l == old).unwrap() + 1;
+    let new = "Environment=PATH=/home/builder/bin:/usr/bin";
+    w.file(SERVICE_UNIT, &rendered.replace(old, new), 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "units",
+        &[
+            "factoryctl-session-m39@.service",
+            "the installed unit differs from what factoryctl renders for this config: reinstall \
+             it (factoryctl setup prints how)",
+        ],
+    );
+    assert!(
+        out.contains(&format!("installed, line {n}: {new}")),
+        "{out}"
+    );
+    assert!(out.contains(&format!("rendered, line {n}: {old}")), "{out}");
+}
+
+#[test]
+fn unit_is_link_fails() {
+    let w = World::new();
+    w.file("/elsewhere/target-unit", "SECRET-UNIT-TEXT\n", 0o644);
+    fs::remove_file(w.at(SERVICE_UNIT)).unwrap();
+    symlink(w.at("/elsewhere/target-unit"), w.at(SERVICE_UNIT)).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "units",
+        &["factoryctl-session-m39@.service", "a link"],
+    );
+    assert!(!out.contains("SECRET"), "{out}");
+    assert!(!out.contains("elsewhere"), "{out}");
+}
+
+#[test]
+fn unit_writable_by_group_fails() {
+    let w = World::new();
+    w.chmod(SOCKET_UNIT, 0o664);
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "units",
+        &["factoryctl-session-m39.socket", "writable"],
+    );
+}
+
+#[test]
+fn unit_missing_fails() {
+    let w = World::new();
+    fs::remove_file(w.at(SOCKET_UNIT)).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "units",
+        &["factoryctl-session-m39.socket", "does not exist"],
+    );
+}
+
+#[test]
+fn unit_credential_ids_parses() {
+    let text = "[Service]\nUser=builder\nLoadCredential=claude-token:/etc/factoryctl/credentials/\
+                m39/claude-token\nLoadCredential=ssh-github-x:/etc/factoryctl/credentials/m39/ssh/\
+                github-x\nPrivateTmp=yes\n";
+    assert_eq!(
+        unit_credential_ids(text),
+        vec!["claude-token".to_string(), "ssh-github-x".to_string()]
+    );
+}
+
+#[test]
+fn credentials_missing_ssh_fails() {
+    let w = World::new();
+    w.install_service(&ids(&["claude-token", "gh-token", "signing-key"]));
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_pass(&out, "units");
+    assert_fail(&out, "credentials named", &["ssh-"]);
+}
+
+#[test]
+fn credentials_missing_token_fails() {
+    let w = World::new();
+    w.install_service(&ids(&["claude-token", "signing-key", "ssh-github-x"]));
+    let (out, _) = w.rows();
+    assert_fail(&out, "credentials named", &["gh-token"]);
+}
+
+#[test]
+fn socket_mode_0666_fails() {
+    let w = World::new();
+    w.chmod(SOCKET, 0o666);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "socket", &["0666", "0660"]);
+}
+
+#[test]
+fn socket_not_enabled_fails() {
+    let mut w = World::new();
+    w.runner.answer(
+        "/usr/bin/systemctl is-enabled factoryctl-session-m39.socket",
+        1,
+        "disabled\n",
+    );
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "socket",
+        &[
+            "disabled",
+            "sudo systemctl enable --now factoryctl-session-m39.socket",
+        ],
+    );
+}
+
+#[test]
+fn socket_missing_fails() {
+    let w = World::new();
+    fs::remove_file(w.at(SOCKET)).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "socket", &[SOCKET, "does not exist"]);
+}
+
+#[test]
+fn template_writable_fails() {
+    let w = World::new();
+    w.chmod("/etc/factoryctl/templates/m39", 0o777);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "template", &["templates/m39", "writable"]);
+}
+
+#[test]
+fn template_missing_fails() {
+    let w = World::new();
+    fs::remove_dir_all(w.at("/etc/factoryctl/templates/m39")).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "template", &["does not exist", "stage config m39"]);
+}
+
+#[test]
+fn credentials_folder_0755_fails() {
+    let w = World::new();
+    w.chmod("/etc/factoryctl/credentials/m39", 0o755);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "credentials folder",
+        &["0755", "sudo chmod 700 /etc/factoryctl/credentials/m39"],
+    );
+}
+
+#[test]
+fn credentials_folder_link_fails() {
+    let w = World::new();
+    fs::remove_dir(w.at("/etc/factoryctl/credentials/m39")).unwrap();
+    w.dir("/elsewhere/creds", 0o700);
+    symlink(
+        w.at("/elsewhere/creds"),
+        w.at("/etc/factoryctl/credentials/m39"),
+    )
+    .unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "credentials folder", &["a link"]);
+    assert!(!out.contains("elsewhere"), "{out}");
+}
+
+#[test]
+fn tool_group_writable_fails() {
+    let w = World::new();
+    w.chmod("/usr/bin/git", 0o775);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "tools", &["/usr/bin/git", "writable"]);
+}
+
+#[test]
+fn claude_old_fails() {
+    let mut w = World::new();
+    w.claude("2.1.200 (Claude Code)\n");
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "claude version", &["2.1.200", "2.1.295"]);
+
+    w.claude("2.1.330 (Claude Code)\n");
+    let (out, _) = w.rows();
+    assert_pass(&out, "claude version");
+
+    w.claude("2.1.400 (Claude Code)\n");
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert_warn(&out, "claude version", &["2.1.400", "2.1.330"]);
+
+    assert_eq!(compare_versions("2.1.10", "2.1.9"), Some(Ordering::Greater));
+    assert_eq!(compare_versions("2.1.9", "2.1.10"), Some(Ordering::Less));
+    assert_eq!(
+        compare_versions("2.1.330", "2.1.330"),
+        Some(Ordering::Equal)
+    );
+    assert_eq!(compare_versions("2.1.x", "2.1.9"), None);
+    assert_eq!(compare_versions("", "2.1.9"), None);
+}
+
+#[test]
+fn claude_not_a_version_fails() {
+    let mut w = World::new();
+    w.claude("Claude Code\n");
+    let (out, _) = w.rows();
+    assert_fail(&out, "claude version", &["/usr/local/bin/claude --version"]);
+}
+
+#[test]
+fn claude_cannot_run_fails() {
+    let mut w = World::new();
+    w.runner.error(
+        "/usr/local/bin/claude --version",
+        "/usr/local/bin/claude did not finish in 15 s",
+    );
+    let (out, _) = w.rows();
+    assert_fail(&out, "claude version", &["did not finish in 15 s"]);
+}
+
+#[test]
+fn managed_settings_good_passes() {
+    let (out, _) = World::new().rows();
+    assert_pass(&out, "managed settings");
+}
+
+fn hook(v: &mut serde_json::Value) -> &mut serde_json::Value {
+    &mut v["hooks"]["PreToolUse"][0]["hooks"][0]
+}
+
+#[test]
+fn managed_no_onfailure_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        hook(v).as_object_mut().unwrap().remove("onFailure");
+    });
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["onFailure", "\"block\""]);
+}
+
+#[test]
+fn managed_timeout_5_fails() {
+    let w = World::new();
+    w.managed(|v| hook(v)["timeout"] = 5.into());
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["timeout", "at least 10"]);
+}
+
+#[test]
+fn managed_other_command_fails() {
+    let w = World::new();
+    w.managed(|v| hook(v)["command"] = "factoryctl guard".into());
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["hooks.PreToolUse", "\"/usr/bin/factoryctl guard\""],
+    );
+}
+
+#[test]
+fn managed_hooks_only_missing_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v.as_object_mut().unwrap().remove("allowManagedHooksOnly");
+    });
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["allowManagedHooksOnly", "true"]);
+}
+
+#[test]
+fn managed_memory_on_fails() {
+    let w = World::new();
+    w.managed(|v| v["autoMemoryEnabled"] = true.into());
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["autoMemoryEnabled", "false"]);
+}
+
+#[test]
+fn managed_plugins_sync_fails() {
+    let w = World::new();
+    w.managed(|v| v["syncClaudeAiPlugins"] = true.into());
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["syncClaudeAiPlugins", "false"]);
+}
+
+#[test]
+fn managed_connectors_fails() {
+    let w = World::new();
+    w.managed(|v| v["disableClaudeAiConnectors"] = false.into());
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["disableClaudeAiConnectors", "true"],
+    );
+}
+
+#[test]
+fn managed_mcp_unlisted_server_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v["allowedMcpServers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"serverName": "slack"}));
+    });
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["allowedMcpServers", "slack", "github"],
+    );
+}
+
+#[test]
+fn managed_mcp_only_missing_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v.as_object_mut()
+            .unwrap()
+            .remove("allowManagedMcpServersOnly");
+    });
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["allowManagedMcpServersOnly", "true"],
+    );
+}
+
+#[test]
+fn managed_autoupdater_missing_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v.as_object_mut().unwrap().remove("env");
+    });
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["env.DISABLE_AUTOUPDATER", "\"1\""],
+    );
+}
+
+#[test]
+fn managed_not_json_fails() {
+    let w = World::new();
+    w.file(MANAGED, "{ \"hooks\": ", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["not JSON"]);
+}
+
+#[test]
+fn managed_too_big_fails() {
+    let w = World::new();
+    let big = format!("{GOOD_MANAGED}{}", " ".repeat(1024 * 1024));
+    w.file(MANAGED, &big, 0o644);
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["1 MiB"]);
+}
+
+#[test]
+fn managed_link_fails() {
+    let w = World::new();
+    w.file("/elsewhere/settings.json", GOOD_MANAGED, 0o644);
+    fs::remove_file(w.at(MANAGED)).unwrap();
+    symlink(w.at("/elsewhere/settings.json"), w.at(MANAGED)).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["a link"]);
+    assert!(!out.contains("elsewhere"), "{out}");
+}
+
+#[test]
+fn managed_missing_fails() {
+    let w = World::new();
+    fs::remove_file(w.at(MANAGED)).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &[MANAGED, "does not exist"]);
+}
+
+#[test]
+fn gitconfig_without_bare_setting_fails() {
+    let mut w = World::new();
+    let git = w.git_argv();
+    w.runner.answer(&git, 1, "");
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "git system config",
+        &[
+            "safe.bareRepository",
+            "sudo git config --system safe.bareRepository explicit",
+        ],
+    );
+}
+
+#[test]
+fn gitconfig_writable_fails() {
+    let w = World::new();
+    w.chmod("/etc/gitconfig", 0o666);
+    let (out, _) = w.rows();
+    assert_fail(&out, "git system config", &["/etc/gitconfig", "writable"]);
+}

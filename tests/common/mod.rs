@@ -182,3 +182,56 @@ pub fn healthy_users() -> FakeUsers {
         ],
     }
 }
+
+/// A `Runner` for the doctor's tests answering each command line (its words joined by one
+/// space) as scripted; a line with nothing scripted is an `Err` naming it. Every call is
+/// recorded.
+#[derive(Default)]
+pub struct ScriptedRunner {
+    answers: Vec<(String, Result<factoryctl::doctor::sys::Ran, String>)>,
+    pub calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl ScriptedRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// From now on `argv` exits with `code`, having printed `stdout`.
+    pub fn answer(&mut self, argv: &str, code: i32, stdout: &str) {
+        self.set(
+            argv,
+            Ok(factoryctl::doctor::sys::Ran {
+                code: Some(code),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            }),
+        );
+    }
+
+    /// From now on `argv` cannot be run: the runner's `Err` is `err`.
+    pub fn error(&mut self, argv: &str, err: &str) {
+        self.set(argv, Err(err.to_string()));
+    }
+
+    fn set(&mut self, argv: &str, ans: Result<factoryctl::doctor::sys::Ran, String>) {
+        self.answers.retain(|(a, _)| a != argv);
+        self.answers.push((argv.to_string(), ans));
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl factoryctl::doctor::sys::Runner for ScriptedRunner {
+    fn run(&self, argv: &[&str]) -> Result<factoryctl::doctor::sys::Ran, String> {
+        let line = argv.join(" ");
+        self.calls.lock().unwrap().push(line.clone());
+        self.answers
+            .iter()
+            .find(|(a, _)| *a == line)
+            .map(|(_, ans)| ans.clone())
+            .unwrap_or_else(|| Err(format!("ScriptedRunner: nothing scripted for {line}")))
+    }
+}

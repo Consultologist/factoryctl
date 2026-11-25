@@ -2,8 +2,10 @@
 //! driver user's half alone as the driver user; anyone else is told how to run it.
 
 pub mod local;
+pub mod probe;
 pub mod remote;
 pub mod report;
+pub mod service;
 pub mod sys;
 
 use crate::commands::run::{real_env, with_real_preflight};
@@ -93,6 +95,7 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
             uid,
         };
         local::driver_rows(&sys, &cfg, &paths, &mut report);
+        service::driver_rows(&sys, &cfg, &mut report);
         run_section(&cfg, &paths, &mut report);
         remote::driver_rows(&cfg, &paths, &SocketStarter::for_build(build), &mut report);
         if !after_root {
