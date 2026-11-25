@@ -71,6 +71,9 @@ impl World {
         fs::write(self.at(p), body).unwrap();
     }
     fn rows(&self) -> (String, bool) {
+        self.rows_owned_by(nix::unistd::getuid().as_raw())
+    }
+    fn rows_owned_by(&self, owner: u32) -> (String, bool) {
         let xdg = self.xdg.clone();
         let env = move |k: &str| {
             if k == "XDG_STATE_HOME" {
@@ -81,7 +84,7 @@ impl World {
         };
         let sys = Sys {
             root: self.root.path(),
-            owner: nix::unistd::getuid().as_raw(),
+            owner,
             users: &self.users,
             runner: &NoRun,
             env: &env,
@@ -408,12 +411,145 @@ fn system_folder_link_outside_usr_fails() {
 }
 
 #[test]
-fn system_folder_link_in_opt_is_skipped() {
+fn system_folder_link_in_opt_outside_fails() {
     let w = World::new();
     w.dir("/opt", 0o755);
     symlink("/tmp", w.at("/opt/l")).unwrap();
+    symlink("/home/builder/tool", w.at("/opt/m")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "system folders", &["/opt/l", "does not point within"]);
+    assert_fail(&out, "system folders", &["/opt/m", "does not point within"]);
+}
+
+#[test]
+fn system_folder_link_in_opt_within_passes() {
+    let w = World::new();
+    w.dir("/opt/real", 0o755);
+    symlink("real", w.at("/opt/a")).unwrap();
+    symlink("../usr/lib", w.at("/opt/b")).unwrap();
     let (out, _) = w.rows();
     assert!(line_of(&out, "✓", "system folders").is_some(), "{out}");
+}
+
+#[test]
+fn system_folder_link_wrong_owner_names_chown() {
+    let w = World::new();
+    w.dir("/usr/bin", 0o755);
+    symlink("bin", w.at("/usr/sbin")).unwrap();
+    let uid = nix::unistd::getuid().as_raw();
+    let (out, _) = w.rows_owned_by(uid + 1);
+    assert_fail(
+        &out,
+        "system folders",
+        &["/usr/sbin", "sudo chown -h root:root /usr/sbin"],
+    );
+    // Pointing within /usr, so the target message is not given for it.
+    assert!(
+        !out.contains("/usr/sbin is a link that does not point"),
+        "{out}"
+    );
+}
+
+#[test]
+fn system_folder_link_target_message_does_not_say_chown() {
+    let w = World::new();
+    w.dir("/usr", 0o755);
+    symlink("/elsewhere", w.at("/usr/lib")).unwrap();
+    let (out, _) = w.rows();
+    let l = out.lines().find(|l| l.contains("/usr/lib")).unwrap();
+    assert!(
+        l.contains("root-owned folder") && !l.contains("chown"),
+        "{l}"
+    );
+}
+
+/// Makes `p` unreadable for the test; the folder is restored when dropped.
+struct Locked(PathBuf);
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn lock(w: &World, p: &str) -> Option<Locked> {
+    if nix::unistd::getuid().is_root() {
+        return None; // root reads everything: the case cannot be made
+    }
+    w.dir(p, 0o755);
+    fs::set_permissions(w.at(p), fs::Permissions::from_mode(0o000)).unwrap();
+    Some(Locked(w.at(p)))
+}
+
+#[test]
+fn unreadable_checkout_parent_fails() {
+    let w = World::new();
+    let above = w.cfg.checkout.parent().unwrap().to_path_buf();
+    let Some(_l) = lock(&w, &above.to_string_lossy()) else {
+        return;
+    };
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "checkout paths", &["cannot be read"]);
+}
+
+#[test]
+fn unreadable_opt_fails() {
+    let w = World::new();
+    let Some(_l) = lock(&w, "/opt") else { return };
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "system folders", &["/opt", "cannot be read"]);
+}
+
+#[test]
+fn unreadable_state_folder_fails() {
+    let w = World::new();
+    let Some(_l) = lock(&w, &w.paths.dir.to_string_lossy()) else {
+        return;
+    };
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "state", &["cannot be read"]);
+}
+
+#[test]
+fn unreadable_linger_folder_fails() {
+    let w = World::new();
+    let Some(_l) = lock(&w, "/var/lib/systemd/linger") else {
+        return;
+    };
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "lingering", &["cannot be read"]);
+}
+
+#[test]
+fn unreadable_reboot_path_warns() {
+    let w = World::new();
+    let Some(_l) = lock(&w, "/var/run") else {
+        return;
+    };
+    let (out, _) = w.rows();
+    let l = line_of(&out, "!", "reboot").unwrap_or_else(|| panic!("no warning:\n{out}"));
+    assert!(l.contains("cannot be read"), "{l}");
+    assert!(line_of(&out, "✓", "reboot").is_none());
+}
+
+#[test]
+fn groups_driver_in_builders_primary_fails() {
+    let mut w = World::new();
+    w.users.groups[1].2.push("driver".into());
+    let (out, _) = w.rows();
+    assert_fail(&out, "groups", &["sudo gpasswd -d driver builder"]);
+}
+
+#[test]
+fn groups_same_primary_fails() {
+    let mut w = World::new();
+    w.users.users[1].gid = 1001;
+    let (out, _) = w.rows();
+    assert_fail(&out, "groups", &["primary group of its own", "usermod -g"]);
 }
 
 #[test]

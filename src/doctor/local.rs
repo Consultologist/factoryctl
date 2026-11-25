@@ -27,8 +27,30 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, paths: &StatePaths, r: &mut Rep
     reboot(sys, r);
 }
 
-fn lstat(p: &Path) -> Option<Metadata> {
-    fs::symlink_metadata(p).ok()
+/// `lstat`: `Ok(None)` only when the path does not exist; any other error is an error.
+fn lstat(p: &Path) -> Result<Option<Metadata>, std::io::Error> {
+    match fs::symlink_metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The sorted names directly in a folder; any error, on the folder or an entry, is the text of
+/// a check that could not be made.
+fn entries(real: &Path, shown: &str) -> Result<Vec<std::ffi::OsString>, String> {
+    let rd = fs::read_dir(real).map_err(|e| cannot(shown, &e))?;
+    let mut names = Vec::new();
+    for e in rd {
+        names.push(e.map_err(|e| cannot(shown, &e))?.file_name());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The text of a check that could not be made.
+fn cannot(shown: &str, e: &std::io::Error) -> String {
+    format!("{shown} cannot be read ({e}), so this check could not be made. Fix its permissions.")
 }
 
 fn accounts(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
@@ -119,14 +141,25 @@ fn groups(
     }
     let drivers_gid = sys.users.group_gid(DRIVERS_GROUP);
     for gid in &builder_groups {
-        if driver_groups.contains(gid) && Some(*gid) != drivers_gid {
-            let g = group_label(sys.users, *gid);
-            problems.push(format!(
-                "the build user {} shares the group {g} with the driver user. Run: sudo gpasswd \
-                 -d {} {g}",
-                builder.name, builder.name
-            ));
+        if !driver_groups.contains(gid) || Some(*gid) == drivers_gid {
+            continue;
         }
+        let g = group_label(sys.users, *gid);
+        let (b, d) = (&builder.name, &driver.name);
+        let fix = if builder.gid == *gid && driver.gid == *gid {
+            format!("give {b} a primary group of its own (sudo usermod -g <group> {b})")
+        } else if driver.gid == *gid {
+            // The group is the driver's primary group: the build user is a member of it.
+            format!("sudo gpasswd -d {b} {g}")
+        } else if builder.gid == *gid {
+            // The group is the build user's primary group: the driver is a member of it.
+            format!("sudo gpasswd -d {d} {g}")
+        } else {
+            format!("sudo gpasswd -d {b} {g}")
+        };
+        problems.push(format!(
+            "the build user {b} and the driver user {d} share the group {g}. Run: {fix}"
+        ));
     }
     if problems.is_empty() {
         r.pass("groups", "");
@@ -137,9 +170,20 @@ fn groups(
 }
 
 fn lingering(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    let linger = |u: &str| lstat(&sys.at(&format!("/var/lib/systemd/linger/{u}"))).is_some();
+    let linger = |u: &str| {
+        let shown = format!("/var/lib/systemd/linger/{u}");
+        lstat(&sys.at(&shown))
+            .map(|m| m.is_some())
+            .map_err(|e| cannot(&shown, &e))
+    };
     let mut ok = true;
-    if !linger(&cfg.driver_user) {
+    for who in [&cfg.driver_user, &cfg.build_user] {
+        if let Err(e) = linger(who) {
+            ok = false;
+            r.fail("lingering", &e);
+        }
+    }
+    if linger(&cfg.driver_user) == Ok(false) {
         ok = false;
         r.fail(
             "lingering",
@@ -149,7 +193,7 @@ fn lingering(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             ),
         );
     }
-    if linger(&cfg.build_user) {
+    if linger(&cfg.build_user) == Ok(true) {
         ok = false;
         r.fail(
             "lingering",
@@ -164,7 +208,13 @@ fn lingering(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
     if let Some(d) = sys.users.user(&cfg.driver_user) {
         let run = sys.at(&format!("/run/user/{}", d.uid));
-        if lstat(&run).is_some_and(|m| m.is_dir()) {
+        let found = lstat(&run);
+        if let Err(e) = &found {
+            r.fail(
+                "runtime folder",
+                &cannot(&format!("/run/user/{}", d.uid), e),
+            );
+        } else if found.is_ok_and(|m| m.is_some_and(|m| m.is_dir())) {
             r.pass("runtime folder", "");
         } else {
             r.fail(
@@ -203,7 +253,14 @@ fn state(sys: &Sys, paths: &StatePaths, r: &mut Report) {
     let mut problems = Vec::new();
     let folder = |p: &Path, scan: bool, problems: &mut Vec<String>| {
         let real = sys.at(&p.to_string_lossy());
-        let Some(m) = lstat(&real) else { return };
+        let m = match lstat(&real) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => {
+                problems.push(cannot(&p.to_string_lossy(), &e));
+                return;
+            }
+        };
         if !m.is_dir() {
             problems.push(format!(
                 "{} is not a plain folder (a link or a file). Remove it; `run` makes the folder.",
@@ -222,16 +279,22 @@ fn state(sys: &Sys, paths: &StatePaths, r: &mut Report) {
         if !scan {
             return;
         }
-        let Ok(rd) = fs::read_dir(&real) else {
-            problems.push(format!("{} cannot be read.", p.display()));
-            return;
+        let names = match entries(&real, &p.to_string_lossy()) {
+            Ok(n) => n,
+            Err(e) => {
+                problems.push(e);
+                return;
+            }
         };
-        let mut names: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
-        names.sort();
         for name in names {
             let shown = p.join(&name);
-            let Some(m) = lstat(&real.join(&name)) else {
-                continue;
+            let m = match lstat(&real.join(&name)) {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
+                Err(e) => {
+                    problems.push(cannot(&shown.to_string_lossy(), &e));
+                    continue;
+                }
             };
             let t = m.file_type();
             if t.is_symlink() {
@@ -267,16 +330,15 @@ fn state(sys: &Sys, paths: &StatePaths, r: &mut Report) {
     folder(&paths.logs(), true, &mut problems);
     // The staged copy holds template files with other modes: its own mode only.
     let next = paths.home_next();
-    if let Some(m) = lstat(&sys.at(&next.to_string_lossy()))
-        && m.is_dir()
-        && m.mode() & 0o7777 != 0o700
-    {
-        problems.push(format!(
+    match lstat(&sys.at(&next.to_string_lossy())) {
+        Ok(Some(m)) if m.is_dir() && m.mode() & 0o7777 != 0o700 => problems.push(format!(
             "{} has mode {:04o}. Run: chmod 700 {}",
             next.display(),
             m.mode() & 0o7777,
             next.display()
-        ));
+        )),
+        Err(e) => problems.push(cannot(&next.to_string_lossy(), &e)),
+        _ => {}
     }
     if problems.is_empty() {
         r.pass("state", "");
@@ -307,8 +369,13 @@ fn checkout_paths(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         for c in path.components() {
             let Component::Normal(part) = c else { continue };
             so_far.push(part);
-            let Some(m) = lstat(&sys.at(&so_far.to_string_lossy())) else {
-                break;
+            let m = match lstat(&sys.at(&so_far.to_string_lossy())) {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
+                Err(e) => {
+                    problems.push(cannot(&so_far.to_string_lossy(), &e));
+                    break;
+                }
             };
             if m.file_type().is_symlink() {
                 problems.push(format!(
@@ -350,9 +417,9 @@ fn area_ids(cfg: &BuildConfig, r: &mut Report) {
     }
 }
 
-/// `target` joined to the folder `link` lies in and normalised as text; true when it is within
-/// `/usr`. Never touches the disk.
-fn link_within_usr(link: &str, target: &Path) -> bool {
+/// `target` joined to the folder `link` lies in and normalised as text; true when its first
+/// component is one of `allowed`. Never touches the disk.
+fn link_resolves_within(link: &str, target: &Path, allowed: &[&str]) -> bool {
     let mut parts: Vec<String> = Vec::new();
     let start = if target.is_absolute() {
         PathBuf::from(target)
@@ -371,11 +438,12 @@ fn link_within_usr(link: &str, target: &Path) -> bool {
             _ => {}
         }
     }
-    parts.first().is_some_and(|p| p == "usr")
+    parts.first().is_some_and(|p| allowed.contains(&p.as_str()))
 }
 
 fn system_folders(sys: &Sys, r: &mut Report) {
-    let mut list: Vec<String> = [
+    // (path, the top folders a link there may point into)
+    let mut list: Vec<(String, &[&str])> = [
         "/usr",
         "/usr/bin",
         "/usr/sbin",
@@ -387,27 +455,53 @@ fn system_folders(sys: &Sys, r: &mut Report) {
         "/opt",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(|s| (s.to_string(), &["usr"][..]))
     .collect();
-    if let Ok(rd) = fs::read_dir(sys.at("/opt")) {
-        let mut names: Vec<_> = rd
-            .filter_map(|e| e.ok())
-            .filter(|e| lstat(&e.path()).is_some_and(|m| m.is_dir()))
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        list.extend(names.into_iter().map(|n| format!("/opt/{n}")));
-    }
     let mut problems = Vec::new();
-    for p in &list {
+    match lstat(&sys.at("/opt")) {
+        Ok(Some(m)) if m.is_dir() => match entries(&sys.at("/opt"), "/opt") {
+            Ok(names) => {
+                for n in names {
+                    let shown = format!("/opt/{}", n.to_string_lossy());
+                    match lstat(&sys.at(&shown)) {
+                        Ok(Some(m)) if m.is_dir() || m.file_type().is_symlink() => {
+                            list.push((shown, &["usr", "opt"][..]));
+                        }
+                        Ok(_) => {}
+                        Err(e) => problems.push(cannot(&shown, &e)),
+                    }
+                }
+            }
+            Err(e) => problems.push(e),
+        },
+        _ => {}
+    }
+    for (p, allowed) in &list {
         let real = sys.at(p);
-        let Some(m) = lstat(&real) else { continue };
+        let m = match lstat(&real) {
+            Ok(Some(m)) => m,
+            Ok(None) => continue,
+            Err(e) => {
+                problems.push(cannot(p, &e));
+                continue;
+            }
+        };
         if m.file_type().is_symlink() {
-            let within = fs::read_link(&real).is_ok_and(|t| link_within_usr(p, &t));
-            if m.uid() != sys.owner || !within {
+            if m.uid() != sys.owner {
                 problems.push(format!(
-                    "{p} is a link that is not root's, or does not point within /usr. Replace \
-                     it with a folder: sudo chown -h root:root {p}"
+                    "{p} is a link that is not root's. Run: sudo chown -h root:root {p}"
+                ));
+            }
+            let within = fs::read_link(&real).is_ok_and(|t| link_resolves_within(p, &t, allowed));
+            if !within {
+                let into = if allowed.contains(&"opt") {
+                    "/usr or /opt"
+                } else {
+                    "/usr"
+                };
+                problems.push(format!(
+                    "{p} is a link that does not point within {into}. Replace it with a \
+                     root-owned folder, or a link within {into}."
                 ));
             }
         } else if !m.is_dir() {
@@ -472,12 +566,12 @@ fn disk(cfg: &BuildConfig, r: &mut Report) {
 }
 
 fn reboot(sys: &Sys, r: &mut Report) {
-    if lstat(&sys.at("/var/run/reboot-required")).is_some() {
-        r.warn(
+    match lstat(&sys.at("/var/run/reboot-required")) {
+        Ok(Some(_)) => r.warn(
             "reboot",
             "a reboot is pending. Stop the build before rebooting: factoryctl stop session.",
-        );
-    } else {
-        r.pass("reboot", "");
+        ),
+        Ok(None) => r.pass("reboot", ""),
+        Err(e) => r.warn("reboot", &cannot("/var/run/reboot-required", &e)),
     }
 }
