@@ -388,29 +388,74 @@ fn compare_or_less(a: &str, b: &str) -> Ordering {
     probe::compare_versions(a, b).unwrap_or(Ordering::Less)
 }
 
-/// The build user can read `shown`: it is readable by others, or its group is one the build user
-/// is in (primary or supplementary) and readable by the group. Claude Code runs as the build user
-/// and skips a managed settings file it cannot read, so the guard would not run.
+/// The build user can reach and read `shown`: every folder from `/` down to the file's folder
+/// (under `sys.root`, read without following a link; a link on the way fails) can be searched by
+/// it, and the file can be read by it. Each is judged as the kernel judges it: the owner's bits
+/// when the build user owns it, else the group's when the build user is in its group (primary or
+/// supplementary), else the others' bits. ACLs are not considered. Claude Code runs as the build
+/// user and skips a managed settings file it cannot read, so the guard would not run.
 fn build_user_reads(sys: &Sys, cfg: &BuildConfig, shown: &str) -> Result<(), String> {
-    let m = fs::symlink_metadata(sys.at(shown)).map_err(|e| cannot(shown, &e))?;
-    if m.mode() & 0o004 != 0 {
-        return Ok(());
-    }
-    let Some(b) = sys.users.user(&cfg.build_user) else {
-        return Err(format!(
-            "{shown} is not readable by others (mode {:04o}), and the build user {} does not \
-             exist, so whether sessions read it cannot be told. Run: sudo chmod 644 {shown}",
-            m.mode() & 0o7777,
-            cfg.build_user
-        ));
+    let b = sys.users.user(&cfg.build_user);
+    let groups = b
+        .as_ref()
+        .map(|b| sys.users.groups_of(b))
+        .unwrap_or_default();
+    // Whether the build user has `bit` (4 read, 1 search) on `m`. With no build user, only
+    // the others' bits can be relied on.
+    let may = |m: &fs::Metadata, bit: u32| match &b {
+        Some(b) if m.uid() == b.uid => m.mode() & (bit << 6) != 0,
+        Some(_) if groups.contains(&m.gid()) => m.mode() & (bit << 3) != 0,
+        _ => m.mode() & bit != 0,
     };
-    if m.mode() & 0o040 != 0 && sys.users.groups_of(&b).contains(&m.gid()) {
+    let who = match &b {
+        Some(b) => format!("the build user {}", b.name),
+        None => format!(
+            "others (the build user {} does not exist, so only the others' bits count)",
+            cfg.build_user
+        ),
+    };
+    let real = sys.at(shown);
+    let mut folders: Vec<&Path> = real
+        .parent()
+        .map(|f| {
+            f.ancestors()
+                .take_while(|a| a.starts_with(sys.root))
+                .collect()
+        })
+        .unwrap_or_default();
+    folders.reverse();
+    for folder in folders {
+        let rel = folder.strip_prefix(sys.root).unwrap_or(folder);
+        let named = format!("/{}", rel.display());
+        let m = fs::symlink_metadata(folder).map_err(|e| cannot(&named, &e))?;
+        if m.file_type().is_symlink() {
+            return Err(format!(
+                "{named}, on the way to {shown}, is a link, which is never followed. Replace it \
+                 with a root-owned folder."
+            ));
+        }
+        if !m.is_dir() {
+            return Err(format!(
+                "{named}, on the way to {shown}, is not a folder. Replace it with a root-owned \
+                 folder."
+            ));
+        }
+        if !may(&m, 1) {
+            return Err(format!(
+                "{named} cannot be searched by {who} (mode {:04o}), so sessions cannot reach \
+                 {shown}: Claude Code skips it and the guard does not run. Run: sudo chmod 755 \
+                 {named}",
+                m.mode() & 0o7777
+            ));
+        }
+    }
+    let m = fs::symlink_metadata(&real).map_err(|e| cannot(shown, &e))?;
+    if may(&m, 4) {
         return Ok(());
     }
     Err(format!(
-        "{shown} cannot be read by the build user {} (mode {:04o}), so Claude Code skips it and \
-         the guard does not run. Run: sudo chmod 644 {shown}",
-        b.name,
+        "{shown} cannot be read by {who} (mode {:04o}), so Claude Code skips it and the guard \
+         does not run. Run: sudo chmod 644 {shown}",
         m.mode() & 0o7777
     ))
 }

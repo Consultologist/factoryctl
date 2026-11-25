@@ -765,6 +765,67 @@ fn managed_not_readable_by_build_user_fails() {
     assert_pass(&out, "managed settings");
 }
 
+/// The build user must reach the file, not only read it: every folder from / down to it must
+/// be searchable by it. `/etc/claude-code` at 0700 root's (here the test's, a group builder is
+/// not in) hides a readable file.
+#[test]
+fn managed_folder_closed_to_build_user_fails() {
+    let w = World::new();
+    w.chmod("/etc/claude-code", 0o700);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "managed settings",
+        &[
+            "/etc/claude-code cannot be searched",
+            "builder",
+            "0700",
+            MANAGED,
+        ],
+    );
+    // Searchable by the group only: passes once builder is in that group, not before.
+    w.chmod("/etc/claude-code", 0o710);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["/etc/claude-code", "0710"]);
+    let mut w = w;
+    let my_gid = nix::unistd::getgid().as_raw();
+    for g in &mut w.users.groups {
+        if g.1 == my_gid {
+            g.2.push("builder".into());
+        }
+    }
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert_pass(&out, "managed settings");
+}
+
+/// A link on the way to the managed settings is a `✗`, never followed.
+#[test]
+fn managed_folder_link_fails() {
+    let w = World::new();
+    fs::rename(w.at("/etc/claude-code"), w.at("/etc/claude-code-real")).unwrap();
+    symlink(w.at("/etc/claude-code-real"), w.at("/etc/claude-code")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "managed settings",
+        &["/etc/claude-code, on the way to", "is a link"],
+    );
+}
+
+/// The test's root stands for `/`: closed to the build user, nothing under it is reached.
+#[test]
+fn managed_root_closed_to_build_user_fails() {
+    let w = World::new();
+    w.chmod("/", 0o750);
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["/ cannot be searched", "0750"]);
+    w.chmod("/", 0o755);
+}
+
 #[test]
 fn managed_mcp_list_missing_fails() {
     let w = World::new();
