@@ -270,6 +270,19 @@ fn template(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
 fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let shown = cfg.credentials_dir().to_string_lossy().into_owned();
     let problem = match lstat(&sys.at(&shown)) {
+        // A folder above it closed to the driver user (`/etc/factoryctl/credentials` root
+        // `0700`, as the container test makes it) is no fault: never tell the owner to open it.
+        // The root half checks the folder and its files.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            r.warn(
+                "credentials folder",
+                &format!(
+                    "{shown} cannot be seen by the driver user (a folder above it is closed to                      it, which is right: leave it so). The root half checks the folder and its                      files: sudo factoryctl doctor {}",
+                    cfg.name
+                ),
+            );
+            return;
+        }
         Err(e) => Some(cannot(&shown, &e)),
         Ok(None) => Some(format!(
             "{shown} does not exist. Make it: sudo install -d -m 700 -o root -g root {shown}"

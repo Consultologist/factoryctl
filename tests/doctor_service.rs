@@ -425,6 +425,30 @@ fn credentials_folder_0755_fails() {
     );
 }
 
+/// A folder above the credentials folder closed to the driver user (`/etc/factoryctl/credentials`
+/// root `0700`, as the container test has it) is a warning naming the root half, never a `✗`
+/// that would have the owner open it (found by the container test, plan 4a Task 9).
+#[test]
+fn credentials_folder_behind_a_closed_folder_warns() {
+    if nix::unistd::getuid().is_root() {
+        return; // root passes any folder's mode: nothing to show
+    }
+    let w = World::new();
+    w.chmod("/etc/factoryctl/credentials", 0o000);
+    let (out, failed) = w.rows();
+    w.chmod("/etc/factoryctl/credentials", 0o755);
+    assert!(!failed, "{out}");
+    assert_warn(
+        &out,
+        "credentials folder",
+        &[
+            "cannot be seen by the driver user",
+            "sudo factoryctl doctor m39",
+        ],
+    );
+    assert!(!out.contains("Fix its permissions"), "{out}");
+}
+
 #[test]
 fn credentials_folder_link_fails() {
     let w = World::new();
