@@ -123,3 +123,12 @@ What follows: the gate's "every run counts" rule holds against a forged run, and
 merge, since the default list drops the failed attempt. A workflow that grants `checks: write` lets
 code from the repository post check runs under any name: no workflow in a build's repositories should
 grant it ([06](../docs/06-safety.md#3-the-gate-factoryctl)).
+
+## Seen on the organisation's repositories, 2026-11-24
+
+Read-only calls, `gh` 2.46.0 on the laptop, logged in as the owner.
+
+| Call | Answer |
+|---|---|
+| `GET repos/<private repo>/interaction-limits` | **HTTP 405**, `message`: `Interaction limits are not available for private repositories.` (on a private repository only people with access can comment, so `doctor` passes the row) |
+| `GET repos/<repo>/environments` on a repository with no environments | `{"total_count":0,"environments":[]}` |

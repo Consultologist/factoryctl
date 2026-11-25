@@ -253,9 +253,17 @@ fn interaction_limits(gh: &dyn Gh, repo: &str, now: OffsetDateTime, r: &mut Repo
     let path = format!("{repo}/interaction-limits");
     let set = "Set them to collaborators only for 6 months (Settings, Moderation options, \
                Interaction limits), and renew them before they end.";
-    let v = match get(gh, &path) {
+    let v = match gh.call(Method::Get, &path, &[]) {
         Ok(v) => v,
-        Err(e) => return r.fail(name, &e),
+        // GitHub's answer for a private repository (gh 2.46.0, 2026-11-24): there, only people
+        // with access can comment, so no limit is needed.
+        Err(e) if e.status == Some(405) && is_private_answer(&e.message) => {
+            return r.pass(
+                name,
+                "not available for a private repository; only people with access can comment",
+            );
+        }
+        Err(e) => return r.fail(name, &read_failed(&path, &e)),
     };
     let Some(limit) = v.get("limit").and_then(Value::as_str) else {
         return r.warn(
@@ -288,6 +296,13 @@ fn interaction_limits(gh: &dyn Gh, repo: &str, now: OffsetDateTime, r: &mut Repo
     } else {
         r.pass(name, &format!("collaborators only until {date}"));
     }
+}
+
+/// `Interaction limits are not available for private repositories.`, compared ignoring case.
+fn is_private_answer(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("interaction limits are not available for private repositories")
 }
 
 fn workflow_permissions(gh: &dyn Gh, repo: &str, r: &mut Report) {

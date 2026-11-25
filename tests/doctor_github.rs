@@ -716,3 +716,45 @@ fn bounded_gh_default_is_usr_bin_gh() {
     assert_eq!(g.program, PathBuf::from("/usr/bin/gh"));
     assert_eq!(g.timeout, Duration::from_secs(15));
 }
+
+#[test]
+fn interaction_limits_private_repo_passes() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Err(GhError {
+            status: Some(405),
+            message: "Interaction limits are not available for private repositories.".to_string(),
+        }),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "✓",
+        "interaction limits",
+        &[
+            "not available for a private repository",
+            "only people with access can comment",
+        ],
+    );
+}
+
+#[test]
+fn interaction_limits_other_405_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Err(GhError {
+            status: Some(405),
+            message: "Method Not Allowed".to_string(),
+        }),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "interaction limits", &["HTTP 405"]);
+}
