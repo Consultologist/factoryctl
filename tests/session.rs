@@ -770,6 +770,7 @@ fn doctor_reply_with_accepted_is_an_error() {
     let err = got.unwrap_err();
     assert!(err.contains("accepted the pending accept request"), "{err}");
     assert!(err.contains("0123456789abcdef0123456789abcdef"), "{err}");
-    assert!(err.contains("factoryctl log show m39"), "{err}");
+    assert!(err.contains("the driver's log does not show it"), "{err}");
+    assert!(!err.contains("log show"), "{err}");
     assert!(err.contains("factoryctl accept config m39"), "{err}");
 }

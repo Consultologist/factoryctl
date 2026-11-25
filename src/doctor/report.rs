@@ -1,6 +1,7 @@
 //! The doctor's report: one line per check, written and flushed as the check ends.
 
 use crate::commands::Style;
+use crate::service::escape_text;
 use std::io::Write;
 
 pub struct Report<'a> {
@@ -21,12 +22,17 @@ impl<'a> Report<'a> {
     }
 
     fn line(&mut self, mark: String, name: &str, text: &str) {
-        let mut s = format!("{mark} {name}");
+        let mut s = format!("{mark} {}", clean(name, "\n  "));
         if !text.is_empty() {
             s.push_str(": ");
-            s.push_str(&text.replace('\n', "\n    "));
+            s.push_str(&clean(text, "\n    "));
         }
         s.push('\n');
+        self.write(&s);
+    }
+
+    /// Writes `s` and flushes; a write error fails the report.
+    fn write(&mut self, s: &str) {
         if self
             .out
             .write_all(s.as_bytes())
@@ -53,19 +59,12 @@ impl<'a> Report<'a> {
         self.line(mark, name, warning);
     }
 
-    /// A line given by another side (the build user's, over the socket), written as it came,
-    /// indented two spaces. It is not a check of this report's: it never changes `failed()`
+    /// A line given by another side (the build user's, over the socket), written as it came but
+    /// escaped (as every text here is), indented two spaces. It is not a check of this report's: it never changes `failed()`
     /// (the caller writes the check's own line), except that a write error fails.
     pub fn indented(&mut self, text: &str) {
-        let s = format!("  {}\n", text.replace('\n', "\n  "));
-        if self
-            .out
-            .write_all(s.as_bytes())
-            .and_then(|()| self.out.flush())
-            .is_err()
-        {
-            self.failed = true;
-        }
+        let s = format!("  {}\n", clean(text, "\n  "));
+        self.write(&s);
     }
 
     /// A check only root can make: collected for the reminder, not written.
@@ -92,14 +91,16 @@ impl<'a> Report<'a> {
             self.needs_root.join(", ")
         );
         let mark = self.style.yellow("!");
-        let s = format!("{mark} {text}\n");
-        if self
-            .out
-            .write_all(s.as_bytes())
-            .and_then(|()| self.out.flush())
-            .is_err()
-        {
-            self.failed = true;
-        }
+        let s = format!("{mark} {}\n", clean(&text, "\n  "));
+        self.write(&s);
     }
+}
+
+/// `text` split into its lines, each escaped (no control character but the tab reaches the
+/// terminal: a line may come from the build user's side), joined again with `join`.
+fn clean(text: &str, join: &str) -> String {
+    text.split('\n')
+        .map(escape_text)
+        .collect::<Vec<_>>()
+        .join(join)
 }

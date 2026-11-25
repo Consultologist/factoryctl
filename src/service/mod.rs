@@ -46,6 +46,20 @@ pub fn control_line(head: &str, body: &[u8]) -> String {
     line
 }
 
+/// `s` with every control character escaped as [`escape_into`] does, except the tab, which is
+/// kept: for text shown on a terminal one line at a time (doctor's report), where a line break
+/// is the caller's to split on first. Never cut.
+pub fn escape_text(s: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in s.split('\t').enumerate() {
+        if i > 0 {
+            out.push('\t');
+        }
+        escape_into(&mut out, part.as_bytes(), usize::MAX);
+    }
+    out
+}
+
 /// Appends `bytes` to `out`, escaping as `\xNN` every byte below 0x20, 0x7f, the backslash and
 /// every byte that is not part of valid UTF-8, and as `\u{XXXX}` every other control, format,
 /// line or paragraph separator character (they reach the owner's terminal and notifications), so

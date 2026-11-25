@@ -38,7 +38,11 @@ pub fn driver_rows(
             return;
         }
         Err(e) => {
-            r.fail(NAME, &e);
+            let shown = request.display();
+            r.fail(
+                NAME,
+                &format!("{e}; look at {shown}, then remove it with rm {shown}"),
+            );
             return;
         }
     }

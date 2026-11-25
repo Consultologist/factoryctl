@@ -241,9 +241,8 @@ impl SocketStarter {
         if let Some(a) = outcome.run.accepted {
             return Err(format!(
                 "the doctor connection accepted the pending accept request {} ({}): the change \
-                 is accepted, but the driver did not log it; check it with factoryctl log show \
-                 {build}, and run factoryctl accept config {build} again if the next session \
-                 refuses",
+                 is accepted, but the driver's log does not show it; run factoryctl accept \
+                 config {build} again if the next session refuses",
                 a.nonce, a.paths
             ));
         }

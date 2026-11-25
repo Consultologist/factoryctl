@@ -66,6 +66,9 @@ fn unreadable_request_refuses_without_connecting() {
         out.starts_with("✗ session service: the accept request "),
         "{out}"
     );
+    assert!(out.contains("; look at "), "{out}");
+    assert!(out.trim_end().ends_with("accept-config"), "{out}");
+    assert!(out.contains("then remove it with rm "), "{out}");
 }
 
 #[test]
@@ -126,10 +129,23 @@ fn other_error_is_named() {
 fn accepted_race_is_a_failure() {
     let e = "the doctor connection accepted the pending accept request \
              0123456789abcdef0123456789abcdef (no change): the change is accepted, but the \
-             driver did not log it; check it with factoryctl log show m39, and run factoryctl \
-             accept config m39 again if the next session refuses";
+             driver's log does not show it; run factoryctl accept config m39 again if the next \
+             session refuses";
     let (out, failed) = rows(None, Fake(Some(Err(e.into()))));
     assert!(failed);
     assert_eq!(out, format!("✗ session service: {e}\n"));
     assert!(!out.contains('✓'), "{out}");
+}
+
+/// A refusal reason from the root step reaches the terminal escaped.
+#[test]
+fn refusal_reason_is_escaped() {
+    let (out, _) = rows(
+        None,
+        Fake(Some(Err(
+            "the doctor request was refused: bad\x1b]0;x\x07".into()
+        ))),
+    );
+    assert!(!out.as_bytes().contains(&0x1b), "{out:?}");
+    assert!(out.contains("bad\\x1b]0;x\\x07"), "{out:?}");
 }

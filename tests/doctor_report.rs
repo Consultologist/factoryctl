@@ -67,7 +67,7 @@ fn needs_root_does_not_fail() {
 }
 
 #[test]
-fn multi_line_text_indented() {
+fn newline_still_splits() {
     assert_eq!(text(|r| r.fail("x", "a\nb")), "✗ x: a\n    b\n");
 }
 
@@ -217,4 +217,40 @@ fn indented_line_never_fails() {
     };
     assert!(!failed);
     assert_eq!(String::from_utf8(buf).unwrap(), "  ✗ gh login: x\n");
+}
+
+/// Text from another side (the build user's, a refusal reason) may hold escape bytes: no
+/// control byte reaches the terminal, each shown as a visible escape; a tab is kept.
+#[test]
+fn escapes_control_bytes() {
+    let out = text(|r| r.fail("x", "\x1b[31mX\r\tend"));
+    assert!(!out.as_bytes().contains(&0x1b), "{out:?}");
+    assert!(!out.as_bytes().contains(&b'\r'), "{out:?}");
+    assert_eq!(out, "✗ x: \\x1b[31mX\\x0d\tend\n");
+}
+
+#[test]
+fn escapes_bidi() {
+    let out = text(|r| r.warn("a\u{202e}b", "c\u{202e}d"));
+    assert!(!out.contains('\u{202e}'), "{out:?}");
+    assert_eq!(out, "! a\\u{202e}b: c\\u{202e}d\n");
+}
+
+#[test]
+fn indented_escapes() {
+    let out = text(|r| r.indented("\u{9b}31m\x7f ok"));
+    assert_eq!(out, "  \\u{009b}31m\\x7f ok\n");
+}
+
+#[test]
+fn every_method_escapes() {
+    let out = text(|r| {
+        r.pass("p\x1b", "d\x07");
+        r.needs_root("n\x1b");
+        r.finish_reminder("m39");
+    });
+    assert!(
+        !out.as_bytes().iter().any(|b| *b < 0x20 && *b != b'\n'),
+        "{out:?}"
+    );
 }
