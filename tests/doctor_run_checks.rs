@@ -1,0 +1,306 @@
+//! `doctor`'s share of `run`'s checks: the read-only ones, named, with no lock, no session
+//! socket and nothing written. The fakes are those of `tests/preflight.rs`.
+
+mod common;
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use factoryctl::commands::{ColorChoice, Style};
+use factoryctl::config::BuildConfig;
+use factoryctl::doctor::report::Report;
+use factoryctl::doctor::run_rows;
+use factoryctl::driver::{
+    ConfigMeta, Named, Preflight, ProcessProbe, READ_ONLY_CHECKS, Tamper, read_only_checks,
+};
+use factoryctl::github::Method;
+use factoryctl::github::fake::FakeGh;
+use factoryctl::session::{SessionRun, SessionStarter, StartError};
+use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
+use factoryctl::tamper::TamperFailure;
+use serde_json::{Value, json};
+
+const R: &str = "repos/Consultologist/Consultologist-Blazor";
+const DRIVER_UID: u32 = 1001;
+
+// ---- fakes ----
+
+struct FakeMeta {
+    current: u32,
+}
+
+impl ConfigMeta for FakeMeta {
+    fn owner_and_mode(&self, path: &Path) -> io::Result<(u32, u32)> {
+        if path.extension().is_some_and(|e| e == "toml") {
+            Ok((0, 0o100644))
+        } else {
+            Ok((0, 0o040755))
+        }
+    }
+    fn is_symlink(&self, _path: &Path) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn uid_of(&self, user: &str) -> Option<u32> {
+        (user == "driver").then_some(DRIVER_UID)
+    }
+    fn current_uid(&self) -> u32 {
+        self.current
+    }
+}
+
+const GOOD_META: FakeMeta = FakeMeta {
+    current: DRIVER_UID,
+};
+
+/// A session socket that must never be reached.
+struct PanickingStarter;
+
+impl SessionStarter for PanickingStarter {
+    fn session(&self, _: &str, _: &str, _: &Path) -> Result<SessionRun, StartError> {
+        panic!("read_only_checks started a session");
+    }
+    fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {
+        panic!("read_only_checks connected to the session socket");
+    }
+}
+
+struct NoProcesses;
+
+impl ProcessProbe for NoProcesses {
+    fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
+        Ok(vec![])
+    }
+}
+
+struct Untampered;
+
+impl Tamper for Untampered {
+    fn check(&self) -> Result<Vec<String>, TamperFailure> {
+        Ok(vec![])
+    }
+}
+
+fn rules_path(b: &str) -> String {
+    format!(
+        "{R}/rules/branches/{}?per_page=100&page=1",
+        b.replace('/', "%2F")
+    )
+}
+
+/// GitHub passing every read check; no write is scripted.
+fn good_gh(cfg: &BuildConfig) -> FakeGh {
+    let mut f = FakeGh::new();
+    for (b, id) in [(&cfg.base_branch, 1u64), (&cfg.integration_branch, 2)] {
+        let rules: Vec<Value> = [
+            "pull_request",
+            "required_status_checks",
+            "non_fast_forward",
+            "deletion",
+        ]
+        .iter()
+        .map(|k| {
+            json!({ "type": k, "ruleset_id": id,
+                    "parameters": { "required_status_checks": [{ "context": "test" }] } })
+        })
+        .collect();
+        f.on(Method::Get, &rules_path(b), Ok(Value::Array(rules)));
+        f.on(
+            Method::Get,
+            &format!("{R}/rulesets/{id}"),
+            Ok(json!({ "id": id, "enforcement": "active" })),
+        );
+    }
+    f.on(
+        Method::Get,
+        &format!("{R}/rulesets?includes_parents=true&per_page=100&page=1"),
+        Ok(json!([{ "id": 9, "target": "tag", "enforcement": "active" }])),
+    );
+    f.on(
+        Method::Get,
+        &format!("{R}/rulesets/9"),
+        Ok(json!({ "id": 9, "target": "tag", "enforcement": "active",
+            "conditions": { "ref_name": { "include": ["~ALL"], "exclude": [] } },
+            "rules": [{ "type": "creation" }, { "type": "update" }, { "type": "deletion" }] })),
+    );
+    f.on(
+        Method::Get,
+        &format!("{R}/hash-algorithm"),
+        Ok(json!({ "hash_algorithm": "sha1" })),
+    );
+    f.on(Method::Get, R, Ok(json!({ "full_name": cfg.repository })));
+    f.on(Method::Get, "user", Ok(json!({ "login": "driver-bot" })));
+    f
+}
+
+struct World {
+    _tmp: tempfile::TempDir,
+    cfg: BuildConfig,
+    paths: StatePaths,
+    config_path: PathBuf,
+    lock_dir: PathBuf,
+}
+
+impl World {
+    fn new() -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = common::fixture_build(tmp.path());
+        let runbook = cfg.checkout.join(&cfg.runbook);
+        std::fs::create_dir_all(runbook.parent().unwrap()).unwrap();
+        std::fs::write(&runbook, "# runbook\n").unwrap();
+        World {
+            paths: StatePaths::for_build(&cfg),
+            config_path: tmp.path().join("etc").join("m39.toml"),
+            lock_dir: tmp.path().join("run"),
+            cfg,
+            _tmp: tmp,
+        }
+    }
+
+    fn checks(
+        &self,
+        gh: &FakeGh,
+        env: &dyn Fn(&str) -> Option<String>,
+        meta: &FakeMeta,
+    ) -> Vec<Named> {
+        let p = self.preflight(gh);
+        read_only_checks(&p, env, meta)
+    }
+
+    fn preflight<'a>(&'a self, gh: &'a FakeGh) -> Preflight<'a> {
+        Preflight {
+            gh,
+            starter: &PanickingStarter,
+            probe: &NoProcesses,
+            tamper: &Untampered,
+            cfg: &self.cfg,
+            paths: &self.paths,
+            config_path: &self.config_path,
+            lock_dir: &self.lock_dir,
+        }
+    }
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+fn plain() -> Style {
+    Style::resolve(ColorChoice::Never, false, None)
+}
+
+#[test]
+fn all_pass_gives_every_name() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    let found = w.checks(&gh, &no_env, &GOOD_META);
+    assert!(
+        found.is_empty(),
+        "problems on a passing setup: {:#?}",
+        found.iter().map(|n| &n.problem).collect::<Vec<_>>()
+    );
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, plain());
+    let p = w.preflight(&gh);
+    run_rows(&p, &no_env, &GOOD_META, &mut r);
+    assert!(!r.failed());
+    let want: String = READ_ONLY_CHECKS
+        .iter()
+        .map(|n| format!("✓ {n}\n"))
+        .collect();
+    assert_eq!(String::from_utf8(buf).unwrap(), want);
+    assert_eq!(READ_ONLY_CHECKS.len(), 12);
+}
+
+#[test]
+fn never_calls_the_session_socket() {
+    // The starter panics if called: reaching the end is the proof.
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    let _ = w.checks(&gh, &no_env, &GOOD_META);
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, plain());
+    run_rows(&w.preflight(&gh), &no_env, &GOOD_META, &mut r);
+}
+
+#[test]
+fn never_writes_github() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    let _ = w.checks(&gh, &no_env, &GOOD_META);
+    let calls = gh.calls();
+    assert!(!calls.is_empty(), "no GitHub check was made");
+    let writes: Vec<String> = calls
+        .into_iter()
+        .filter(|(m, _, _)| *m != Method::Get)
+        .map(|(_, p, _)| p)
+        .collect();
+    assert!(writes.is_empty(), "read_only_checks wrote: {writes:?}");
+}
+
+#[test]
+fn stop_file_named() {
+    let w = World::new();
+    w.paths.ensure().unwrap();
+    write_stop(&w.paths, StopMode::Session).unwrap();
+    let gh = good_gh(&w.cfg);
+    let found = w.checks(&gh, &no_env, &GOOD_META);
+    assert!(
+        found
+            .iter()
+            .any(|n| n.check == "stop file" && n.problem.contains("factoryctl stop clear m39")),
+        "{:#?}",
+        found
+            .iter()
+            .map(|n| (n.check, &n.problem))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn wrong_user_named() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    let found = w.checks(&gh, &no_env, &FakeMeta { current: 4242 });
+    assert!(
+        found.iter().any(|n| n.check == "config" && !n.transient),
+        "{:#?}",
+        found
+            .iter()
+            .map(|n| (n.check, &n.problem))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn api_key_named() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(String::new);
+    let found = w.checks(&gh, &env, &GOOD_META);
+    assert!(
+        found.iter().any(|n| n.check == "api key"),
+        "{:#?}",
+        found
+            .iter()
+            .map(|n| (n.check, &n.problem))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn no_lock_taken() {
+    let w = World::new();
+    let held = RunLock::acquire_in(&w.lock_dir, "m39").unwrap();
+    let gh = good_gh(&w.cfg);
+    let found = w.checks(&gh, &no_env, &GOOD_META);
+    assert!(
+        found.is_empty(),
+        "{:#?}",
+        found
+            .iter()
+            .map(|n| (n.check, &n.problem))
+            .collect::<Vec<_>>()
+    );
+    assert!(RunLock::is_held_in(&w.lock_dir, "m39").unwrap());
+    drop(held);
+}

@@ -170,13 +170,17 @@ fn systemctl(action: &str, build: &str) -> Result<(), String> {
     }
 }
 
-/// Checks (exit 5 and every problem printed, or the lock held), with the real system.
-fn real_preflight(
+/// Builds `Preflight` with the real system (the session socket, the process probe, the tamper
+/// check, the lock folder and config path of the current user and build) and hands it to `f`.
+/// `run`'s preflight and `doctor`'s read-only checks both build it here, so they check the same
+/// things.
+pub(crate) fn with_real_preflight<T>(
     cfg: &BuildConfig,
     paths: &StatePaths,
     gh: &GhCli,
     protected: &Protected,
-) -> Result<RunLock, Refusal> {
+    f: impl FnOnce(&Preflight) -> T,
+) -> T {
     let starter = SocketStarter::for_build(&cfg.name);
     let tamper = RealTamper { gh, cfg, protected };
     let lock_dir = lock::dir_for(nix::unistd::getuid().as_raw());
@@ -191,7 +195,19 @@ fn real_preflight(
         config_path: &config_path,
         lock_dir: &lock_dir,
     };
-    preflight(&p, &real_env, &SystemMeta as &dyn ConfigMeta)
+    f(&p)
+}
+
+/// Checks (exit 5 and every problem printed, or the lock held), with the real system.
+fn real_preflight(
+    cfg: &BuildConfig,
+    paths: &StatePaths,
+    gh: &GhCli,
+    protected: &Protected,
+) -> Result<RunLock, Refusal> {
+    with_real_preflight(cfg, paths, gh, protected, |p| {
+        preflight(p, &real_env, &SystemMeta as &dyn ConfigMeta)
+    })
 }
 
 fn print_problems(err: &mut dyn std::io::Write, problems: &[String]) {

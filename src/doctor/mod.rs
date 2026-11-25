@@ -4,14 +4,62 @@
 pub mod report;
 pub mod sys;
 
+use crate::commands::run::{real_env, with_real_preflight};
 use crate::commands::{self, ColorChoice, Style};
+use crate::driver::{ConfigMeta, Preflight, READ_ONLY_CHECKS, SystemMeta, read_only_checks};
+use crate::github::cli::GhCli;
+use crate::protected::Protected;
 use report::Report;
 use std::process::ExitCode;
 use sys::{SystemUsers, Users};
 
+/// `run`'s read-only checks, one line each in `READ_ONLY_CHECKS` order: `✓ <name>`, or one
+/// `✗ <name>: <problem>` per problem (a build user's process too, as for `run`). A problem
+/// under a name not in the list is still written, after them, never dropped.
+pub fn run_rows(
+    p: &Preflight,
+    env: &dyn Fn(&str) -> Option<String>,
+    meta: &dyn ConfigMeta,
+    r: &mut Report,
+) {
+    let found = read_only_checks(p, env, meta);
+    for name in READ_ONLY_CHECKS {
+        let mine: Vec<_> = found.iter().filter(|n| n.check == *name).collect();
+        if mine.is_empty() {
+            r.pass(name, "");
+        }
+        for n in mine {
+            r.fail(name, &n.problem);
+        }
+    }
+    for n in found
+        .iter()
+        .filter(|n| !READ_ONLY_CHECKS.contains(&n.check))
+    {
+        r.fail(n.check, &n.problem);
+    }
+}
+
+/// The driver half's `run` section, with `Preflight` built as `run` builds it.
+fn run_section(cfg: &crate::config::BuildConfig, paths: &crate::state::StatePaths, r: &mut Report) {
+    let protected = match Protected::for_build(cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            r.fail(
+                "protected paths",
+                &format!("{e}. Correct the build's protected paths in its config."),
+            );
+            return;
+        }
+    };
+    with_real_preflight(cfg, paths, &GhCli, &protected, |p| {
+        run_rows(p, &real_env, &SystemMeta, r)
+    });
+}
+
 pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCode {
-    let cfg = match commands::load(build) {
-        Ok((cfg, _)) => cfg,
+    let (cfg, paths) = match commands::load(build) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!(
                 "{} {e}",
@@ -28,7 +76,8 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
     if uid == 0 {
         // The root half and the child that runs the driver half come in a later task.
     } else if driver_uid == Some(uid) {
-        // The driver half's sections are called here, in order, by later tasks.
+        // The driver half's sections, in order; later tasks add theirs around `run`'s.
+        run_section(&cfg, &paths, &mut report);
         if !after_root {
             report.finish_reminder(build);
         }
