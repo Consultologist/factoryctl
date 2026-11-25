@@ -8,24 +8,29 @@ and this file is deleted. Plan 3a's note
 Plan 3c's items below are done; what plan 3c leaves is in
 [2026-11-24-plan-3c-carried.md](2026-11-24-plan-3c-carried.md).
 
-## For the plan that writes `init`, `doctor` and `setup` (plan 4)
+## For the plan that writes `init`, `doctor` and `setup` (plan 4: 4a, 4b, 4c)
 
-- [ ] **`init` installs the build's units** from `src/units.rs` (`render_socket`, `render_service`)
-      under the names in [07](../docs/07-build-server.md#the-session-service)
+- [ ] (4b) **`init` installs the build's units** from `src/units.rs` (`render_socket`,
+      `render_service`) under the names in [07](../docs/07-build-server.md#the-session-service)
       (`/etc/systemd/system/factoryctl-session-<build>.socket` and
       `factoryctl-session-<build>@.service`, root `0644`): the template names in
       `packaging/systemd/` are source names only. Then `daemon-reload` and `enable --now` of the
       socket, printed by `setup` or done by `init`.
-- [ ] **The first baseline:** after `init`, the root step refuses every session until the owner
-      runs `factoryctl accept config <build>`. `setup` prints the step, and `doctor` says when no
-      baseline is recorded.
-- [ ] **`doctor`'s "the build user's configuration matches the root step's baseline" (warning)**
+- [x] **The first baseline, `doctor`'s half** (plan 4a): `doctor` says when no baseline is
+      recorded, through the doctor connection's refusal (`✗ session service: the root step
+      refused: no baseline …`).
+- [ ] (4c) **The first baseline, `setup`'s half:** after `init`, the root step refuses every
+      session until the owner runs `factoryctl accept config <build>`; `setup` prints the step.
+- [x] **`doctor`'s "the build user's configuration matches the root step's baseline" (warning)**
       ([04](../docs/04-commands.md#factoryctl-doctor-build)): the baseline is root's `0600`, so the
       driver cannot read it. Decide how `doctor` learns it (a request over the socket, answered by
-      the root step, or dropped).
-- [ ] **`doctor`'s "session service" check** makes a test request on the server
+      the root step, or dropped). Done (plan 4a, ruling R2): through the doctor connection, whose
+      `ready` means the template and the repositories match the baseline; a change is a `✗`, the
+      refusal naming it.
+- [x] **`doctor`'s "session service" check** makes a test request on the server
       ([07](../docs/07-build-server.md#the-session-service)): a `doctor` request over the socket,
-      which also runs the root step.
+      which also runs the root step. Done (plan 4a): the `session service` and `build user's
+      side` rows, never while an accept request is pending; run on the server still to come.
 - [ ] **The session sandbox with a real build** (`ProtectSystem=strict`): .NET, Playwright, Claude
       Code and git under it; add `ReadWritePaths=` where they write
       ([10](../docs/10-open-questions.md#still-to-test)).
@@ -82,11 +87,14 @@ git checks abandoned for an allow list).
 
 ## Parked minors of the final re-review (2026-11-24)
 
+- [x] `doctor` checks that `checkout` and `worktrees` are real paths with no link (plan 4a:
+      `checkout paths`).
 - [ ] docs/05: `checkout` and `worktrees` must be real paths with no link (every session after the
-      first worktree is refused otherwise); plan 4's `doctor` checks it.
+      first worktree is refused otherwise); not yet written there.
 - [x] Two over-long lines in docs/06 to wrap (wrapped with plan 3c's docs).
-- [ ] Area ids that git renames for its admin dir (`x.lock`, `a..b`): plan 4's `init` and `doctor`
-      refuse them.
+- [x] Area ids that git renames for its admin dir (`x.lock`, `a..b`): `doctor` refuses them
+      (plan 4a: `area ids`, `HEAD` too).
+- [ ] (4b) The same area ids: `init` refuses them.
 - [x] The orphaned doc line above `worktree_git_file` in `src/fingerprint.rs` (removed).
 
 ## Later

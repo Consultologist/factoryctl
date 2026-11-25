@@ -52,6 +52,36 @@ fn message_from_json() {
     assert_eq!(e.message, "Not Found");
 }
 
+/// What GitHub and gh 2.46.0 sent for a private repository's interaction limits (2026-11-24).
+pub const PRIVATE_LIMITS_STDOUT: &str = r#"{"message":"Server Error","errors":"Interaction limits are not available for private repositories.","documentation_url":"https://docs.github.com/rest/interactions/repos#get-interaction-restrictions-for-a-repository","status":"405"}"#;
+pub const PRIVATE_LIMITS_STDERR: &str =
+    "gh: Interaction limits are not available for private repositories. (HTTP 405)\n";
+
+#[test]
+fn parse_failure_folds_errors_string() {
+    let e = parse_failure(PRIVATE_LIMITS_STDOUT, PRIVATE_LIMITS_STDERR);
+    assert_eq!(e.status, Some(405));
+    assert_eq!(
+        e.message,
+        "Server Error: Interaction limits are not available for private repositories."
+    );
+}
+
+#[test]
+fn parse_failure_folds_errors_array() {
+    let stdout = r#"{"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","message":"name already exists"},"second",{"code":"custom"}],"status":"422"}"#;
+    let e = parse_failure(stdout, "gh: Validation Failed (HTTP 422)");
+    assert_eq!(e.status, Some(422));
+    assert_eq!(e.message, "Validation Failed: name already exists; second");
+}
+
+#[test]
+fn parse_failure_errors_without_text_keeps_message() {
+    let stdout = r#"{"message":"Validation Failed","errors":[{"code":"missing_field"}]}"#;
+    let e = parse_failure(stdout, "gh: Validation Failed (HTTP 422)");
+    assert_eq!(e.message, "Validation Failed");
+}
+
 #[test]
 fn error_display() {
     let e = GhError {

@@ -47,6 +47,15 @@ sudo loginctl disable-linger <builder>            # new: the build user no longe
 sudo usermod -aG factoryctl-drivers <driver>      # the group the .deb creates
 ```
 
+**`doctor` as root (Decided, the owner, 2026-11-24):** `<admin>` runs the full check with `sudo
+factoryctl doctor <build>`. The root half reads what only root can (`/etc/shadow`, `sudo -l`,
+`sshd -T`, the credential files, the build user's real home), then runs the driver user's checks
+as `<driver>`, in a child with its uid, gid, groups and a clean environment. `<driver>` alone runs
+the driver half, and one line names the checks that need root
+([04](04-commands.md#factoryctl-doctor-build)).
+
+It follows that no sudo rule is added for `doctor`: `<admin>`'s own sudo is used.
+
 **Read access for the driver:** the driver reads `<builder>`'s checkouts and worktrees for the
 tamper check, and never writes them. A POSIX ACL, set on the folder and as a default for new files:
 
@@ -271,7 +280,8 @@ does:
 
 - **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
   nothing about the login lives in the home. Its validity (about a year) is *to verify*; the owner
-  renews it, and `doctor` (plan 4) is to warn ahead of expiry.
+  renews it, and `doctor`'s root half warns when the token file is older than 330 days, its age
+  standing in for its expiry (plan 4a, ruling R8).
 - **The tools are checked on every session:** `/usr/local/bin/claude`, `/usr/bin/git`,
   `/usr/bin/ssh`, `/usr/bin/gh`, `/usr/bin/gpg` and `/usr/bin/sh`, and every folder up to `/`, are
   root-owned and not writable by group or others (on Ubuntu 26.04 `/usr/local` and `/usr/local/bin`
@@ -284,9 +294,9 @@ does:
   (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`). **A session can read its tokens and keys:** gh runs under
   `claude`'s Bash tool, which passes its environment on. The tokens belong to machine accounts with
   narrow permissions ([06](06-safety.md#10-the-accounts)).
-- **The build user's real home** stays, for interactive logins and setup; no session sees it. Plan
-  4's `doctor` is to warn when it holds Claude Code or git configuration that differs from the
-  template.
+- **The build user's real home** stays, for interactive logins and setup; no session sees it.
+  `doctor`'s root half warns when it holds Claude Code or git configuration that differs from the
+  template (`real home`, plan 4a).
 
 ## SSH
 

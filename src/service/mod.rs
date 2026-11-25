@@ -46,6 +46,37 @@ pub fn control_line(head: &str, body: &[u8]) -> String {
     line
 }
 
+/// `s` with every control character escaped as [`escape_into`] does, except the tab, which is
+/// kept: for text shown on a terminal one line at a time (doctor's report), where a line break
+/// is the caller's to split on first. Never cut.
+pub fn escape_text(s: &str) -> String {
+    let mut out = String::new();
+    for (i, part) in s.split('\t').enumerate() {
+        if i > 0 {
+            out.push('\t');
+        }
+        escape_into(&mut out, part.as_bytes(), usize::MAX);
+    }
+    out
+}
+
+/// `s` with every control character escaped as [`escape_text`] escapes it (the tab kept), but
+/// the backslash left as it is: for text already escaped once (a child doctor's lines), so it
+/// reads as it was written and no raw control byte gets through.
+pub fn escape_controls(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c == '\t' || !(c < ' ' || c == '\x7f' || is_unicode_control(c)) {
+            out.push(c);
+        } else if (c as u32) < 0x80 {
+            out.push_str(&format!("\\x{:02x}", c as u32));
+        } else {
+            out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        }
+    }
+    out
+}
+
 /// Appends `bytes` to `out`, escaping as `\xNN` every byte below 0x20, 0x7f, the backslash and
 /// every byte that is not part of valid UTF-8, and as `\u{XXXX}` every other control, format,
 /// line or paragraph separator character (they reach the owner's terminal and notifications), so

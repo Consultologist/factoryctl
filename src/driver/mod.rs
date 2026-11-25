@@ -9,7 +9,10 @@ mod preflight;
 mod probe;
 
 pub use area::{Next, area_pass};
-pub use preflight::{ConfigMeta, Preflight, Refusal, SystemMeta, preflight};
+pub use preflight::{
+    ConfigMeta, Named, Preflight, READ_ONLY_CHECKS, Refusal, SystemMeta, preflight,
+    read_only_checks,
+};
 pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
 
 use std::io::Write;

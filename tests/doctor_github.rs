@@ -1,0 +1,860 @@
+//! `doctor`'s GitHub rows beyond `run`'s checks, against a scripted `FakeGh`, and the bounded
+//! `gh` it runs them with.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use factoryctl::commands::{ColorChoice, Style};
+use factoryctl::config::BuildConfig;
+use factoryctl::doctor::github::driver_rows;
+use factoryctl::doctor::report::Report;
+use factoryctl::doctor::sys::BoundedGh;
+use factoryctl::github::cli::parse_failure;
+use factoryctl::github::fake::FakeGh;
+use factoryctl::github::{Gh, GhError, Method};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+const R: &str = "repos/Consultologist/Consultologist-Blazor";
+const CONTENT: [&str; 3] = [
+    "repos/Consultologist/consultologist-agents",
+    "repos/Consultologist/consultologist-package-format",
+    "repos/Consultologist/consultologist-provenance",
+];
+fn now() -> OffsetDateTime {
+    factoryctl::github::parse_time("2026-11-24T12:00:00Z").unwrap()
+}
+const PAGE: &str = "per_page=100&page=1";
+
+fn cfg() -> BuildConfig {
+    let tmp = tempfile::tempdir().unwrap();
+    common::fixture_build(tmp.path())
+}
+
+fn b64(data: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.len();
+        let v = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= n {
+                out.push(A[(v >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        // GitHub wraps its base64 at 60 characters; a newline now and then proves it is
+        // tolerated.
+        if out.len() % 61 == 60 {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn status(code: u16) -> GhError {
+    GhError {
+        status: Some(code),
+        message: "scripted".to_string(),
+    }
+}
+
+/// Every call answered so that each row passes.
+fn good() -> FakeGh {
+    let mut gh = FakeGh::new();
+    defaults(&mut gh);
+    gh
+}
+
+/// Scripts the passing answers. FakeGh serves a path's answers in the order scripted, so a
+/// test scripts its own answers first and then these.
+fn defaults(gh: &mut FakeGh) {
+    for b in ["main", "m39-build"] {
+        gh.on(
+            Method::Get,
+            &format!("{R}/rules/branches/{b}?{PAGE}"),
+            Ok(json!([
+                {"type": "pull_request", "ruleset_id": 1,
+                 "parameters": {"required_approving_review_count": 0}},
+                {"type": "deletion", "ruleset_id": 1}
+            ])),
+        );
+    }
+    for r in std::iter::once(R).chain(CONTENT) {
+        gh.on(
+            Method::Get,
+            &format!("{r}/actions/secrets"),
+            Ok(json!({"total_count": 0, "secrets": []})),
+        );
+        gh.on(
+            Method::Get,
+            &format!("{r}/environments?{PAGE}"),
+            Ok(json!({"total_count": 0, "environments": []})),
+        );
+    }
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Ok(
+            json!({"limit": "collaborators_only", "origin": "repository",
+                  "expires_at": "2027-05-01T00:00:00Z"}),
+        ),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/actions/permissions/workflow"),
+        Ok(json!({"default_workflow_permissions": "read",
+                  "can_approve_pull_request_reviews": false})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/contents/.github/workflows?ref=main"),
+        Ok(json!([
+            {"type": "file", "name": "ci.yml", "path": ".github/workflows/ci.yml"},
+            {"type": "file", "name": "README.md", "path": ".github/workflows/README.md"}
+        ])),
+    );
+    workflow(
+        gh,
+        "ci.yml",
+        "on: push\npermissions:\n  contents: read\n  checks: read\n",
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Ok(json!({"name": "m39-build"})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/labels?{PAGE}"),
+        Ok(json!([
+            {"name": "M39-Area"}, {"name": "m39-build-parent"},
+            {"name": "m39-built"}, {"name": "needs-decision"}, {"name": "bug"}
+        ])),
+    );
+}
+
+fn workflow(gh: &mut FakeGh, name: &str, text: &str) {
+    gh.on(
+        Method::Get,
+        &format!("{R}/contents/.github/workflows/{name}?ref=main"),
+        Ok(json!({"type": "file", "encoding": "base64", "content": b64(text.as_bytes())})),
+    );
+}
+
+fn report(gh: &FakeGh) -> (String, bool) {
+    let cfg = cfg();
+    let mut buf = Vec::new();
+    let failed = {
+        let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+        driver_rows(gh, &cfg, now(), &mut r);
+        r.failed()
+    };
+    (String::from_utf8(buf).unwrap(), failed)
+}
+
+fn line<'a>(out: &'a str, mark: &str, name: &str) -> Option<&'a str> {
+    let head = format!("{mark} {name}");
+    out.lines()
+        .find(|l| *l == head || l.starts_with(&format!("{head}: ")))
+}
+
+fn assert_line(out: &str, mark: &str, name: &str, words: &[&str]) {
+    let Some(l) = line(out, mark, name) else {
+        panic!("no \"{mark} {name}\" line in:\n{out}");
+    };
+    for w in words {
+        assert!(l.contains(w), "{w:?} not in {l:?}\n{out}");
+    }
+}
+
+fn env(gh: &mut FakeGh, repo: &str, name: &str, policy: Value, secrets: u64) {
+    gh.on(
+        Method::Get,
+        &format!("{repo}/environments?{PAGE}"),
+        Ok(json!({"total_count": 1, "environments": [
+            {"name": name, "deployment_branch_policy": policy}
+        ]})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{repo}/environments/{name}/secrets"),
+        Ok(json!({"total_count": secrets, "secrets": []})),
+    );
+}
+
+fn policies(gh: &mut FakeGh, repo: &str, env: &str, list: Value) {
+    gh.on(
+        Method::Get,
+        &format!("{repo}/environments/{env}/deployment-branch-policies?{PAGE}"),
+        Ok(json!({"total_count": list.as_array().map_or(0, Vec::len), "branch_policies": list})),
+    );
+}
+
+// ---- every row passing ----
+
+#[test]
+fn all_pass() {
+    let (out, failed) = report(&good());
+    assert!(!failed, "{out}");
+    for name in [
+        "approving reviews",
+        "secrets",
+        "environments",
+        "interaction limits",
+        "workflow permissions",
+        "checks: write",
+        "integration branch",
+        "labels",
+    ] {
+        assert!(line(&out, "✓", name).is_some(), "no ✓ {name} in:\n{out}");
+    }
+    assert_eq!(out.lines().count(), 8, "{out}");
+}
+
+#[test]
+fn only_get_calls() {
+    let mut gh = FakeGh::new();
+    env(
+        &mut gh,
+        R,
+        "production",
+        json!({"protected_branches": false, "custom_branch_policies": true}),
+        2,
+    );
+    policies(
+        &mut gh,
+        R,
+        "production",
+        json!([{"name": "main", "type": "branch"}]),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Err(status(404)),
+    );
+    defaults(&mut gh);
+    report(&gh);
+    let calls = gh.calls();
+    assert!(!calls.is_empty());
+    for (m, p, f) in calls {
+        assert_eq!(m, Method::Get, "{p}");
+        assert!(f.is_empty(), "{p}");
+    }
+}
+
+// ---- approving reviews ----
+
+#[test]
+fn approving_reviews_required_warns() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/rules/branches/m39-build?{PAGE}"),
+        Ok(json!([{"type": "pull_request", "ruleset_id": 2,
+                   "parameters": {"required_approving_review_count": 1}}])),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "approving reviews",
+        &[
+            "m39-build",
+            "the driver's merge would wait forever for a review",
+        ],
+    );
+}
+
+#[test]
+fn approving_reviews_branch_name_is_encoded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = common::fixture_build(tmp.path());
+    cfg.integration_branch = "m39/build".to_string();
+    let gh = good();
+    let mut buf = Vec::new();
+    let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+    driver_rows(&gh, &cfg, now(), &mut r);
+    assert!(
+        gh.calls()
+            .iter()
+            .any(|(_, p, _)| p == &format!("{R}/rules/branches/m39%2Fbuild?{PAGE}"))
+    );
+    assert!(
+        gh.calls()
+            .iter()
+            .any(|(_, p, _)| p == &format!("{R}/branches/m39%2Fbuild"))
+    );
+}
+
+// ---- secrets ----
+
+#[test]
+fn repository_secret_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{}/actions/secrets", CONTENT[1]),
+        Ok(json!({"total_count": 1, "secrets": [{"name": "NPM_TOKEN"}]})),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed);
+    assert_line(
+        &out,
+        "✗",
+        "secrets",
+        &[
+            "Consultologist/consultologist-package-format",
+            "NPM_TOKEN",
+            "move them into environments limited to main",
+        ],
+    );
+}
+
+#[test]
+fn read_error_fails_naming_call() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/actions/secrets"),
+        Err(status(500)),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed);
+    assert_line(&out, "✗", "secrets", &["actions/secrets", "HTTP 500"]);
+}
+
+// ---- environments ----
+
+#[test]
+fn environment_limited_to_base_passes() {
+    let mut gh = FakeGh::new();
+    env(
+        &mut gh,
+        R,
+        "production",
+        json!({"protected_branches": false, "custom_branch_policies": true}),
+        2,
+    );
+    policies(
+        &mut gh,
+        R,
+        "production",
+        json!([{"name": "main", "type": "branch"}]),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert!(line(&out, "✓", "environments").is_some(), "{out}");
+}
+
+#[test]
+fn environment_secret_on_any_branch_fails() {
+    let mut gh = FakeGh::new();
+    env(&mut gh, R, "production", Value::Null, 1);
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed);
+    assert_line(&out, "✗", "environments", &["production", "main"]);
+}
+
+#[test]
+fn environment_secret_on_protected_branches_fails() {
+    let mut gh = FakeGh::new();
+    env(
+        &mut gh,
+        R,
+        "production",
+        json!({"protected_branches": true, "custom_branch_policies": false}),
+        1,
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed);
+    assert_line(&out, "✗", "environments", &["production", "main"]);
+}
+
+#[test]
+fn environment_policy_naming_another_branch_fails() {
+    let mut gh = FakeGh::new();
+    env(
+        &mut gh,
+        CONTENT[0],
+        "deploy",
+        json!({"protected_branches": false, "custom_branch_policies": true}),
+        1,
+    );
+    policies(
+        &mut gh,
+        CONTENT[0],
+        "deploy",
+        json!([{"name": "main", "type": "branch"}, {"name": "m39-*", "type": "branch"}]),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed);
+    assert_line(
+        &out,
+        "✗",
+        "environments",
+        &["deploy", "Consultologist/consultologist-agents", "m39-*"],
+    );
+}
+
+#[test]
+fn environment_tag_policy_fails() {
+    let mut gh = FakeGh::new();
+    env(
+        &mut gh,
+        R,
+        "production",
+        json!({"protected_branches": false, "custom_branch_policies": true}),
+        1,
+    );
+    policies(
+        &mut gh,
+        R,
+        "production",
+        json!([{"name": "main", "type": "tag"}]),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert!(line(&out, "✗", "environments").is_some(), "{out}");
+}
+
+#[test]
+fn environment_without_secrets_passes() {
+    let mut gh = FakeGh::new();
+    env(&mut gh, R, "preview", Value::Null, 0);
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert!(line(&out, "✓", "environments").is_some(), "{out}");
+    assert!(
+        !gh.calls()
+            .iter()
+            .any(|(_, p, _)| p.contains("deployment-branch-policies")),
+        "no policy needed"
+    );
+}
+
+#[test]
+fn environment_name_is_encoded() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments?{PAGE}"),
+        Ok(json!({"total_count": 1, "environments": [
+            {"name": "prod east", "deployment_branch_policy": null}
+        ]})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{R}/environments/prod%20east/secrets"),
+        Ok(json!({"total_count": 0, "secrets": []})),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+}
+
+// ---- interaction limits ----
+
+#[test]
+fn interaction_limits_pass_gives_date() {
+    let (out, _) = report(&good());
+    assert_line(&out, "✓", "interaction limits", &["2027-05-01"]);
+}
+
+#[test]
+fn interaction_limits_expiring_warns() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Ok(
+            json!({"limit": "collaborators_only", "origin": "repository",
+                  "expires_at": "2026-12-04T12:00:00Z"}),
+        ),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "!", "interaction limits", &["2026-12-04"]);
+}
+
+#[test]
+fn interaction_limits_none_warns() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Ok(json!({})),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "!", "interaction limits", &["collaborators"]);
+}
+
+#[test]
+fn interaction_limits_other_limit_warns() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Ok(json!({"limit": "existing_users", "expires_at": "2027-05-01T00:00:00Z"})),
+    );
+    defaults(&mut gh);
+    let (out, _) = report(&gh);
+    assert_line(&out, "!", "interaction limits", &["existing_users"]);
+}
+
+// ---- workflow permissions ----
+
+#[test]
+fn workflow_permissions_write_warns() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/actions/permissions/workflow"),
+        Ok(json!({"default_workflow_permissions": "write"})),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "!", "workflow permissions", &["write", "read"]);
+}
+
+// ---- checks: write ----
+
+#[test]
+fn workflow_checks_write_names_file() {
+    let mut gh = FakeGh::new();
+    workflow(&mut gh, "ci.yml", "permissions:\n  checks:  write\n");
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "!", "checks: write", &["ci.yml"]);
+}
+
+#[test]
+fn workflow_write_all_names_file() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/contents/.github/workflows?ref=main"),
+        Ok(json!([
+            {"type": "file", "name": "ci.yml", "path": ".github/workflows/ci.yml"},
+            {"type": "file", "name": "release.yaml", "path": ".github/workflows/release.yaml"}
+        ])),
+    );
+    workflow(&mut gh, "release.yaml", "permissions: write-all\n");
+    defaults(&mut gh);
+    let (out, _) = report(&gh);
+    assert_line(&out, "!", "checks: write", &["release.yaml"]);
+    assert!(!line(&out, "!", "checks: write").unwrap().contains("ci.yml"));
+}
+
+/// The workflows folder answering 404 passes only when the base branch exists (the folder is
+/// what is missing); a 404 or another failure for the branch is a `✗` naming the calls.
+#[test]
+fn workflows_404_passes_only_when_the_base_branch_exists() {
+    let cases: [(Result<Value, GhError>, bool); 3] = [
+        (Ok(json!({"name": "main"})), true),
+        (Err(status(404)), false),
+        (Err(status(500)), false),
+    ];
+    for (branch, passes) in cases {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &format!("{R}/contents/.github/workflows?ref=main"),
+            Err(status(404)),
+        );
+        gh.on(Method::Get, &format!("{R}/branches/main"), branch);
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        if passes {
+            assert!(!failed, "{out}");
+            assert_line(&out, "✓", "checks: write", &["no workflows on main"]);
+        } else {
+            assert!(failed, "{out}");
+            assert_line(
+                &out,
+                "✗",
+                "checks: write",
+                &[
+                    &format!("GET {R}/contents/.github/workflows?ref=main answered 404"),
+                    &format!("GET {R}/branches/main failed"),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_unreadable_content_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/contents/.github/workflows/ci.yml?ref=main"),
+        Ok(json!({"type": "file", "encoding": "base64", "content": "!!!"})),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed);
+    assert_line(&out, "✗", "checks: write", &["ci.yml"]);
+}
+
+// ---- integration branch ----
+
+#[test]
+fn branch_404_warns_not_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Err(status(404)),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "integration branch",
+        &["m39-build", "run will create it from main"],
+    );
+}
+
+#[test]
+fn branch_500_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/branches/m39-build"),
+        Err(status(500)),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed);
+    assert_line(&out, "✗", "integration branch", &["HTTP 500"]);
+}
+
+// ---- labels ----
+
+#[test]
+fn labels_missing_warn() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/labels?{PAGE}"),
+        Ok(json!([{"name": "m39-area"}, {"name": "bug"}])),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "!",
+        "labels",
+        &[
+            "run will create",
+            "m39-build-parent",
+            "m39-built",
+            "needs-decision",
+        ],
+    );
+    assert!(!line(&out, "!", "labels").unwrap().contains("m39-area,"));
+}
+
+// ---- BoundedGh ----
+
+/// The stand-in `gh` programs, written once before any test runs one (a script being written
+/// while another thread forks cannot be run: ETXTBSY).
+fn scripts() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let write = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/usr/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write("hang", "exec /usr/bin/sleep 30");
+        write(
+            "fail",
+            "echo '{\"message\":\"Not Found\"}'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1",
+        );
+        write(
+            "ok",
+            "echo \"{\\\"args\\\":\\\"$*\\\",\\\"home\\\":\\\"$HOME\\\"}\"",
+        );
+        dir
+    })
+}
+
+fn bounded(name: &str) -> BoundedGh {
+    BoundedGh {
+        program: scripts().join(name),
+        timeout: Duration::from_secs(1),
+    }
+}
+
+#[test]
+fn bounded_gh_times_out() {
+    let t = Instant::now();
+    let e = bounded("hang")
+        .call(Method::Get, "repos/a/b", &[])
+        .unwrap_err();
+    assert!(e.message.contains("did not finish"), "{e}");
+    assert_eq!(e.message, "gh did not finish in 1 s");
+    assert_eq!(e.status, None);
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn bounded_gh_parses_failure() {
+    let e = bounded("fail")
+        .call(Method::Get, "repos/a/b", &[])
+        .unwrap_err();
+    assert_eq!(e.status, Some(404));
+    assert_eq!(e.message, "Not Found");
+}
+
+#[test]
+fn bounded_gh_passes_args_and_keeps_environment() {
+    let v = bounded("ok")
+        .call(Method::Get, "repos/a/b", &[("k", "v")])
+        .unwrap();
+    assert_eq!(v["args"], "api --method GET repos/a/b -f k=v");
+    assert_eq!(
+        v["home"].as_str(),
+        std::env::var("HOME").ok().as_deref(),
+        "the driver user's environment is kept, for its gh login"
+    );
+}
+
+#[test]
+fn bounded_gh_default_is_usr_bin_gh() {
+    let g = BoundedGh::new();
+    assert_eq!(g.program, PathBuf::from("/usr/bin/gh"));
+    assert_eq!(g.timeout, Duration::from_secs(15));
+}
+
+#[test]
+fn interaction_limits_private_repo_passes() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        // What GitHub and gh 2.46.0 sent (2026-11-24), read as BoundedGh and GhCli read it.
+        Err(parse_failure(
+            r#"{"message":"Server Error","errors":"Interaction limits are not available for private repositories.","documentation_url":"https://docs.github.com/rest/interactions/repos#get-interaction-restrictions-for-a-repository","status":"405"}"#,
+            "gh: Interaction limits are not available for private repositories. (HTTP 405)\n",
+        )),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(
+        &out,
+        "✓",
+        "interaction limits",
+        &[
+            "not available for a private repository",
+            "only people with access can comment",
+        ],
+    );
+}
+
+#[test]
+fn interaction_limits_other_405_fails() {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Err(GhError {
+            status: Some(405),
+            message: "Method Not Allowed".to_string(),
+        }),
+    );
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "interaction limits", &["HTTP 405"]);
+}
+
+// ---- gh is checked before it runs ----
+
+/// A `gh` the build user could have replaced (here group-writable, under a test root) is never
+/// run: every call fails saying so, and the GitHub section is one `✗ github` line.
+#[test]
+fn unverified_gh_is_not_run() {
+    use factoryctl::doctor::github::section;
+    use factoryctl::doctor::sys::{DoctorGh, Sys};
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(root.path(), 0o755);
+    for d in ["usr", "usr/bin"] {
+        std::fs::create_dir(root.path().join(d)).unwrap();
+        mode(&root.path().join(d), 0o755);
+    }
+    let stand_in = root.path().join("usr/bin/gh");
+    std::fs::write(&stand_in, "\x7fELF").unwrap();
+    mode(&stand_in, 0o775);
+    let users = common::healthy_users();
+    let runner = common::ScriptedRunner::new();
+    let env = |_: &str| None;
+    let sys = Sys {
+        root: root.path(),
+        owner: nix::unistd::getuid().as_raw(),
+        users: &users,
+        runner: &runner,
+        env: &env,
+        now: now(),
+        uid: 1001,
+    };
+    // `NotRun` holds no program: no call can start one.
+    let gh = DoctorGh::checked(
+        &sys,
+        BoundedGh {
+            program: PathBuf::from("/usr/bin/gh"),
+            timeout: Duration::from_secs(1),
+        },
+    );
+    let DoctorGh::NotRun(why) = &gh else {
+        panic!("a group-writable gh passed its check");
+    };
+    assert!(
+        why.starts_with("/usr/bin/gh was not run: ") && why.contains("mode 0775"),
+        "{why}"
+    );
+    let e = gh.call(Method::Get, "repos/a/b", &[]).unwrap_err();
+    assert_eq!(&e.message, why);
+    let mut buf = Vec::new();
+    let failed = {
+        let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+        section(&gh, &cfg(), now(), &mut r);
+        r.failed()
+    };
+    let out = String::from_utf8(buf).unwrap();
+    assert!(failed);
+    assert_eq!(out, format!("✗ github: {why}\n"));
+}

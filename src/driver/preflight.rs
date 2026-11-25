@@ -17,8 +17,8 @@ use crate::config::BuildConfig;
 use crate::github::writes::{ensure_integration_branch, ensure_labels, token_login};
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
-use crate::session::{SessionStarter, socket_path};
-use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_stop};
+use crate::session::{DOCTOR_ACCEPTED, SessionStarter, socket_path};
+use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_accept_request, read_stop};
 use crate::tamper::TamperFailure;
 
 use super::{ProcessProbe, Tamper};
@@ -102,22 +102,41 @@ impl Refusal {
     }
 }
 
-/// The problems found after the lock, and whether one of them is lasting.
+/// One problem a check found, named for doctor's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The check's name, one of `READ_ONLY_CHECKS` (or `session socket`, run's alone).
+    pub check: &'static str,
+    /// What is wrong and what to do, as `run` prints it.
+    pub problem: String,
+    /// The problem may clear by itself (a GitHub read error, the socket not answering).
+    pub transient: bool,
+}
+
+/// The problems found after the lock, each named by the check that found it.
 #[derive(Default)]
 struct Found {
-    problems: Vec<String>,
-    lasting: bool,
+    problems: Vec<Named>,
+    /// The check now running, which names what it pushes.
+    current: &'static str,
 }
 
 impl Found {
     /// A problem that will not clear by itself.
     fn push(&mut self, problem: String) {
-        self.problems.push(problem);
-        self.lasting = true;
+        self.problems.push(Named {
+            check: self.current,
+            problem,
+            transient: false,
+        });
     }
     /// A problem that may clear by itself (a GitHub read error, the socket not answering).
     fn push_transient(&mut self, problem: String) {
-        self.problems.push(problem);
+        self.problems.push(Named {
+            check: self.current,
+            problem,
+            transient: true,
+        });
     }
     fn extend(&mut self, problems: Vec<String>, transient: bool) {
         for p in problems {
@@ -133,11 +152,145 @@ impl Found {
     }
     fn refusal(self, lock: RunLock) -> Refusal {
         Refusal {
-            transient: !self.lasting,
-            problems: self.problems,
+            transient: self.problems.iter().all(|n| n.transient),
+            problems: self.problems.into_iter().map(|n| n.problem).collect(),
             lock: Some(lock),
         }
     }
+}
+
+/// One of the checks made after the lock: it pushes its problems to the `Found` it is given.
+type CheckFn = fn(&Preflight, &dyn Fn(&str) -> Option<String>, &mut Found);
+
+/// A check after the lock, named; `read_only` when `doctor` makes it too (it takes no lock,
+/// reaches no session socket and writes nothing).
+struct Check {
+    name: &'static str,
+    run: CheckFn,
+    read_only: bool,
+}
+
+/// The checks after the lock, in run's order. `preflight` makes every one; `read_only_checks`
+/// makes the `read_only` ones, from this same list, so the two cannot drift.
+const CHECKS: &[Check] = &[
+    Check {
+        name: "api key",
+        run: api_key,
+        read_only: true,
+    },
+    Check {
+        name: "checkout",
+        run: checkout,
+        read_only: true,
+    },
+    Check {
+        name: "session socket",
+        run: sessions_side,
+        read_only: false,
+    },
+    Check {
+        name: "driver token",
+        run: repo_read,
+        read_only: true,
+    },
+    Check {
+        name: "stop file",
+        run: stop_file,
+        read_only: true,
+    },
+    Check {
+        name: "processes",
+        run: processes,
+        read_only: true,
+    },
+    Check {
+        name: "rulesets",
+        run: branch_rules,
+        read_only: true,
+    },
+    Check {
+        name: "tag ruleset",
+        run: tag_ruleset,
+        read_only: true,
+    },
+    Check {
+        name: "hash algorithm",
+        run: hash_algorithm,
+        read_only: true,
+    },
+    Check {
+        name: "tamper",
+        run: tamper,
+        read_only: true,
+    },
+    Check {
+        name: "token owner",
+        run: driver_token,
+        read_only: true,
+    },
+    Check {
+        name: "session counts",
+        run: session_counts,
+        read_only: true,
+    },
+];
+
+/// The name of check 1's problems (the config's trust and the user).
+const CONFIG: &str = "config";
+
+/// The names, in order, for doctor to print a ✓ for each check without problems: `config`,
+/// then the `read_only` entries of `CHECKS` (a test holds the two equal).
+pub const READ_ONLY_CHECKS: &[&str] = &[
+    "config",
+    "api key",
+    "checkout",
+    "driver token",
+    "stop file",
+    "processes",
+    "rulesets",
+    "tag ruleset",
+    "hash algorithm",
+    "tamper",
+    "token owner",
+    "session counts",
+];
+
+/// Makes `checks` in order into one `Found`.
+fn make(
+    checks: impl Iterator<Item = &'static Check>,
+    p: &Preflight,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Found {
+    let mut found = Found::default();
+    for c in checks {
+        found.current = c.name;
+        (c.run)(p, env, &mut found);
+    }
+    found
+}
+
+/// The read-only checks of run, in run's order, with no lock taken and nothing written:
+/// the config's trust and the user (check 1), the API key (3), the checkout and runbook (4),
+/// the driver token's read of the repository (the second half of 5), the stop file (6), the
+/// build user's processes (8), the branch and tag rulesets and the hash algorithm (9, 10),
+/// the tamper check, the driver token's login (question 25), the session counts.
+///
+/// Unlike `preflight`, a problem in check 1 does not end the checks: doctor reports them all.
+pub fn read_only_checks(
+    p: &Preflight,
+    env: &dyn Fn(&str) -> Option<String>,
+    meta: &dyn ConfigMeta,
+) -> Vec<Named> {
+    let mut named: Vec<Named> = config_and_user(p, meta)
+        .into_iter()
+        .map(|problem| Named {
+            check: CONFIG,
+            problem,
+            transient: false,
+        })
+        .collect();
+    named.extend(make(CHECKS.iter().filter(|c| c.read_only), p, env).problems);
+    named
 }
 
 /// A `Gh` that notes whether any call failed, so a check's failure can be told to come from a
@@ -210,60 +363,12 @@ pub fn preflight(
             }
         }])
     })?;
-    let mut problems = Found::default();
-    api_key(env, &mut problems);
-    checkout(p, &mut problems);
-    sessions_side(p, &mut problems);
-    stop_file(p, &mut problems);
-    processes(p, &mut problems);
-    let rule_checks: [(&str, RuleCheck); 2] = [
-        ("branch ruleset check", check_branch_rules),
-        ("tag ruleset check", check_tag_ruleset),
-    ];
-    // A check's failure is transient when one of its GitHub calls failed.
-    for (what, check) in rule_checks {
-        let gh = Watched::new(p.gh);
-        if let Err(e) = check(&gh, cfg) {
-            named_or_unnamed(what, e, gh.failed.get(), &mut problems);
-        }
-    }
-    let gh = Watched::new(p.gh);
-    if let Err(e) = check_hash_algorithm(&gh, cfg) {
-        problems.extend(vec![e], gh.failed.get());
-    }
-    match p.tamper.check() {
-        Ok(_) => {}
-        Err(TamperFailure::Read(e)) => problems.push_transient(format!(
-            "The tamper check could not read {} from GitHub: {e}. This is a GitHub error, not a \
-             change in the checkout: check GitHub's status and the driver token, then run again.",
-            cfg.base_branch
-        )),
-        Err(TamperFailure::Problems(found)) => {
-            let named: Vec<String> = found
-                .into_iter()
-                .map(|e| {
-                    format!(
-                        "The tamper check of {} failed: {e}. Restore the checkout's protected \
-                         files from {} on GitHub and find out what changed them.",
-                        cfg.checkout.display(),
-                        cfg.base_branch
-                    )
-                })
-                .collect();
-            named_or_unnamed("tamper check", named, false, &mut problems);
-        }
-    }
-    driver_token(p, &mut problems);
-    if let Err(e) = Counts::load(p.paths) {
-        problems.push(format!(
-            "{e}. The session counts cannot be read, and are never taken as zero: repair the file \
-             (`[areas.\"<id>\"]` with `used = <n>` and `granted = <n>`) or restore it."
-        ));
-    }
+    let mut problems = make(CHECKS.iter(), p, env);
     if !problems.is_empty() {
         return Err(problems.refusal(lock));
     }
     // 7 and 11, once everything else passed.
+    problems.current = "github writes";
     if let Err(e) = ensure_integration_branch(p.gh, cfg) {
         problems.push(format!(
             "Could not create the integration branch {} from {}: {e}. Check the driver token's \
@@ -373,7 +478,7 @@ fn root_only(meta: &dyn ConfigMeta, path: &Path, problems: &mut Vec<String>) {
 }
 
 /// Check 3: no API key, set at all (even empty): sessions would bill the API.
-fn api_key(env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     if env(API_KEY).is_some() {
         problems.push(format!(
             "{API_KEY} is set in the driver's environment: sessions would be billed to the API \
@@ -384,7 +489,7 @@ fn api_key(env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
 }
 
 /// Check 4: the checkout can be read and holds the runbook.
-fn checkout(p: &Preflight, problems: &mut Found) {
+fn checkout(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let cfg = p.cfg;
     let dir = cfg.checkout.display();
     if let Err(e) = std::fs::read_dir(&cfg.checkout) {
@@ -410,11 +515,29 @@ fn checkout(p: &Preflight, problems: &mut Found) {
     }
 }
 
-/// Check 5: the session socket answers and the build user's side of `doctor` passes; the
-/// driver token can read the repository.
-fn sessions_side(p: &Preflight, problems: &mut Found) {
+/// Check 5, its first half: the session socket answers and the build user's side of `doctor`
+/// passes. `run`'s alone: doctor reaches the socket in its own section.
+///
+/// While an accept request is pending, the doctor request is not sent (ruling R1): the root
+/// step would accept the request on it, and the driver would not log it, so the first session
+/// would find it spent. The first session's root step applies it instead, and the driver logs
+/// it. A request that cannot be read is a lasting problem.
+fn sessions_side(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let cfg = p.cfg;
     let b = &cfg.name;
+    let request = p.paths.accept_config();
+    match read_accept_request(&request) {
+        Ok(None) => {}
+        Ok(Some(_)) => return,
+        Err(e) => {
+            problems.push(format!(
+                "{e}. Look at {shown}, then remove it (`rm {shown}`) and run `factoryctl accept \
+                 config {b}` again if the change is still to be accepted.",
+                shown = request.display()
+            ));
+            return;
+        }
+    }
     match p.starter.doctor(b) {
         Ok((_, 0)) => {}
         Ok((lines, code)) => problems.push(format!(
@@ -422,12 +545,23 @@ fn sessions_side(p: &Preflight, problems: &mut Found) {
              `factoryctl doctor {b}` shows the same checks.",
             lines.join("\n  ")
         )),
+        // An accept request written after the look above, spent by this connection: lasting
+        // (the request is gone), and named, not the socket's advice.
+        Err(e) if e.starts_with(DOCTOR_ACCEPTED) => problems.push(format!(
+            "An accept request appeared while preflight ran, and its doctor connection spent \
+             it: {e}."
+        )),
         Err(e) => problems.push_transient(format!(
             "The session socket {} did not answer doctor: {e}. Check that the session service \
              is installed and its socket enabled (`factoryctl setup` prints how).",
             socket_path(b).display()
         )),
     }
+}
+
+/// Check 5, its second half: the driver token can read the repository.
+fn repo_read(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let cfg = p.cfg;
     if let Err(e) =
         p.gh.call(Method::Get, &format!("repos/{}", cfg.repository), &[])
     {
@@ -440,7 +574,7 @@ fn sessions_side(p: &Preflight, problems: &mut Found) {
 }
 
 /// Check 6: no pending stop, and the stop file, if any, reads.
-fn stop_file(p: &Preflight, problems: &mut Found) {
+fn stop_file(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let b = &p.cfg.name;
     match read_stop(p.paths) {
         Ok(None) => {}
@@ -458,7 +592,7 @@ fn stop_file(p: &Preflight, problems: &mut Found) {
 }
 
 /// Check 8: no process of the build user; a probe that cannot tell fails.
-fn processes(p: &Preflight, problems: &mut Found) {
+fn processes(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let user = &p.cfg.build_user;
     match p.probe.build_user_processes(user) {
         Ok(pids) if pids.is_empty() => {}
@@ -479,7 +613,7 @@ fn processes(p: &Preflight, problems: &mut Found) {
 }
 
 /// Question 25: the driver token is a machine account's, never the owner's.
-fn driver_token(p: &Preflight, problems: &mut Found) {
+fn driver_token(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let owner = &p.cfg.gate.owner;
     match token_login(p.gh) {
         Ok(login) if login.eq_ignore_ascii_case(owner) => problems.push(format!(
@@ -492,5 +626,92 @@ fn driver_token(p: &Preflight, problems: &mut Found) {
             "Cannot read which account the driver token belongs to (GET /user): {e}. Check the \
              driver user's gh login (`gh auth status`)."
         )),
+    }
+}
+
+/// Check 9, the branches' rulesets. A failure is transient when one of its GitHub calls failed.
+fn branch_rules(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    rule_check(p, "branch ruleset check", check_branch_rules, problems);
+}
+
+/// Check 9, the tag ruleset.
+fn tag_ruleset(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    rule_check(p, "tag ruleset check", check_tag_ruleset, problems);
+}
+
+fn rule_check(p: &Preflight, what: &str, check: RuleCheck, problems: &mut Found) {
+    let gh = Watched::new(p.gh);
+    if let Err(e) = check(&gh, p.cfg) {
+        named_or_unnamed(what, e, gh.failed.get(), problems);
+    }
+}
+
+/// Check 10: the repository's hash algorithm is SHA-1.
+fn hash_algorithm(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let gh = Watched::new(p.gh);
+    if let Err(e) = check_hash_algorithm(&gh, p.cfg) {
+        problems.extend(vec![e], gh.failed.get());
+    }
+}
+
+/// The tamper check: the checkout's protected files match the base branch on GitHub.
+fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let cfg = p.cfg;
+    match p.tamper.check() {
+        Ok(_) => {}
+        Err(TamperFailure::Read(e)) => problems.push_transient(format!(
+            "The tamper check could not read {} from GitHub: {e}. This is a GitHub error, not a \
+             change in the checkout: check GitHub's status and the driver token, then run again.",
+            cfg.base_branch
+        )),
+        Err(TamperFailure::Problems(found)) => {
+            let named: Vec<String> = found
+                .into_iter()
+                .map(|e| {
+                    format!(
+                        "The tamper check of {} failed: {e}. Restore the checkout's protected \
+                         files from {} on GitHub and find out what changed them.",
+                        cfg.checkout.display(),
+                        cfg.base_branch
+                    )
+                })
+                .collect();
+            named_or_unnamed("tamper check", named, false, problems);
+        }
+    }
+}
+
+/// The session counts read; they are never taken as zero.
+fn session_counts(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    if let Err(e) = Counts::load(p.paths) {
+        problems.push(format!(
+            "{e}. The session counts cannot be read, and are never taken as zero: repair the file \
+             (`[areas.\"<id>\"]` with `used = <n>` and `granted = <n>`) or restore it."
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `READ_ONLY_CHECKS` is `config` and the read-only entries of `CHECKS`, in order, so
+    /// doctor's ✓ lines name exactly the checks made.
+    #[test]
+    fn read_only_names_match_the_list() {
+        let mut names = vec![CONFIG];
+        names.extend(CHECKS.iter().filter(|c| c.read_only).map(|c| c.name));
+        assert_eq!(names, READ_ONLY_CHECKS);
+    }
+
+    /// The only check doctor leaves out is the session socket's.
+    #[test]
+    fn only_the_socket_is_run_s_alone() {
+        let alone: Vec<&str> = CHECKS
+            .iter()
+            .filter(|c| !c.read_only)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(alone, ["session socket"]);
     }
 }

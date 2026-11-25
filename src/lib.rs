@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod config;
+pub mod doctor;
 pub mod driver;
 pub mod events;
 pub mod fingerprint;

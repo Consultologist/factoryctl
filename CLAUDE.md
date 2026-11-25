@@ -9,8 +9,8 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-24): plans 1, 2, 3a, 3b and 3c built and merged; plan 4 (`init`, `doctor`,
-`setup`) next, not yet written.** The
+**Status (2026-11-24): plans 1, 2, 3a, 3b and 3c built and merged; plan 4 is three plans: 4a
+(`doctor`, `info`) built, not merged; 4b (`init`) and 4c (`setup`) not yet written.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -23,13 +23,17 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 3a | the driver and the commands: the loop, the gate's outcomes as actions, state and lock, exit codes, `run`, `log`, `watch`, `stop`, `accept config`, `grant sessions`, `list`, `status`, `rulings`, `events`, the standard options; the exact request and reply over the session socket, built against a fake session service. Tested on the laptop | built (subagent-driven), reviewed, merged (#20) (plan: `docs/superpowers/plans/2026-11-23-3a-driver-and-commands.md`) |
 | 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#21) (plan: `docs/superpowers/plans/2026-11-23-3b-session-service.md`; tested in an Ubuntu 26.04 container on 2026-11-24, `tests/container/`) |
 | 3c | the session's home: closing the persistence gap (a fresh home per session from a root-owned template, `stage config` and `accept config`, the persistent `[home] binds`, credentials through `LoadCredential=`, tools by root-owned absolute paths, `PATH` system-only). Tested in a container with systemd | built (subagent-driven), reviewed, merged (#23) (design: `docs/superpowers/specs/2026-11-24-3c-session-home-design.md`; plan: `docs/superpowers/plans/2026-11-24-3c-session-home.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 118 of 118 rows) |
-| 4 | `init`, `doctor`, `setup` | not written |
+| 4a | `doctor` (one command: fully as root through `sudo`, its driver half as the driver user, refused for anyone else; never connects while an accept request is pending, nor does `run`'s check 5) and `info`. Tested in a container with systemd | built (subagent-driven), not merged (plan: `docs/superpowers/plans/2026-11-24-4a-doctor-and-info.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 161 of 161 rows) |
+| 4b | `init ask\|file` | not written |
+| 4c | `setup` | not written |
 | 5 | the `.deb` and the apt repository | not written |
 
-What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 4 from
-`TODO/2026-11-24-plan-3c-carried.md`, with `TODO/2026-11-24-plan-3b-carried.md`,
-`TODO/2026-11-23-plan-3a-carried.md` and `TODO/2026-11-23-plan-2-carried.md` for the rest. The design's checks still to run are in
-`docs/10-open-questions.md`; the ones left need the server, the adapter, or GitHub Enterprise.
+What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plans 4b and 4c
+from `TODO/2026-11-24-plan-4a-carried.md`, with the items marked 4b or 4c in
+`TODO/2026-11-24-plan-3c-carried.md`, `TODO/2026-11-24-plan-3b-carried.md`,
+`TODO/2026-11-23-plan-2-carried.md` and `TODO/2026-11-23-plan-1-carried.md`. The design's checks
+still to run are in `docs/10-open-questions.md`; the ones left need the server, the adapter, or
+GitHub Enterprise.
 
 ## Where things are
 
@@ -38,7 +42,7 @@ What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; star
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
 | `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next (`*-plan-<n>-carried.md`) |
 | `docs/superpowers/plans/` | the implementation plans, one per plan number, each approved by the owner before it was built |
-| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`, `state`, `events`, `notify`, `commands`, `fingerprint`, `service` (the session service: the root step, the wrapper, the exit line), `units`; every gate, guard and tamper rule has a table test |
+| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`, `state`, `events`, `notify`, `commands`, `fingerprint`, `service` (the session service: the root step, the wrapper, the exit line), `units`, `doctor` (the rows, the root half, the driver half under root, the probes `info` shares); every gate, guard and tamper rule has a table test |
 | `TODO/v2/` | ideas for a second version (role users, a review stage, other shapes of work). **Not for v1:** v1 is the M39 shape |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |

@@ -39,6 +39,8 @@ pub struct FakeStarter {
     runs: std::sync::Mutex<std::collections::VecDeque<ScriptedSession>>,
     doctors: std::sync::Mutex<std::collections::VecDeque<DoctorAnswer>>,
     calls: std::sync::Mutex<Vec<(String, String)>>,
+    /// When set, any `doctor` call panics: a test proving no doctor connection is made.
+    doctor_panics: std::sync::atomic::AtomicBool,
 }
 
 impl FakeStarter {
@@ -47,7 +49,14 @@ impl FakeStarter {
             runs: Default::default(),
             doctors: Default::default(),
             calls: Default::default(),
+            doctor_panics: Default::default(),
         }
+    }
+
+    /// From now on, a `doctor` call panics.
+    pub fn panic_on_doctor(&self) {
+        self.doctor_panics
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The next session ends with `run`, after writing `lines` (each with a `\n`) to its log.
@@ -115,10 +124,114 @@ impl SessionStarter for FakeStarter {
     }
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        assert!(
+            !self.doctor_panics.load(std::sync::atomic::Ordering::SeqCst),
+            "FakeStarter: doctor called for {build}, which must not connect"
+        );
         self.doctors
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(format!("FakeStarter: no doctor scripted for {build}")))
+    }
+}
+
+/// A table of accounts and groups for the doctor's `Users` seam.
+pub struct FakeUsers {
+    pub users: Vec<factoryctl::doctor::sys::UserInfo>,
+    /// (name, gid, supplementary members)
+    pub groups: Vec<(String, u32, Vec<String>)>,
+}
+
+impl factoryctl::doctor::sys::Users for FakeUsers {
+    fn user(&self, name: &str) -> Option<factoryctl::doctor::sys::UserInfo> {
+        self.users.iter().find(|u| u.name == name).cloned()
+    }
+    fn group_gid(&self, name: &str) -> Option<u32> {
+        self.groups.iter().find(|g| g.0 == name).map(|g| g.1)
+    }
+    fn group_name(&self, gid: u32) -> Option<String> {
+        self.groups.iter().find(|g| g.1 == gid).map(|g| g.0.clone())
+    }
+    fn groups_of(&self, user: &factoryctl::doctor::sys::UserInfo) -> Vec<u32> {
+        let mut all = vec![user.gid];
+        for g in &self.groups {
+            if g.2.contains(&user.name) && !all.contains(&g.1) {
+                all.push(g.1);
+            }
+        }
+        all
+    }
+}
+
+/// The healthy table: `driver` (1001, group 1001, in `factoryctl-drivers` 900) and `builder`
+/// (1002, group 1002).
+pub fn healthy_users() -> FakeUsers {
+    let u = |name: &str, uid: u32| factoryctl::doctor::sys::UserInfo {
+        name: name.into(),
+        uid,
+        gid: uid,
+        home: PathBuf::from("/home").join(name),
+    };
+    FakeUsers {
+        users: vec![u("driver", 1001), u("builder", 1002)],
+        groups: vec![
+            ("driver".into(), 1001, vec![]),
+            ("builder".into(), 1002, vec![]),
+            ("factoryctl-drivers".into(), 900, vec!["driver".into()]),
+        ],
+    }
+}
+
+/// A `Runner` for the doctor's tests answering each command line (its words joined by one
+/// space) as scripted; a line with nothing scripted is an `Err` naming it. Every call is
+/// recorded.
+#[derive(Default)]
+pub struct ScriptedRunner {
+    answers: Vec<(String, Result<factoryctl::doctor::sys::Ran, String>)>,
+    pub calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl ScriptedRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// From now on `argv` exits with `code`, having printed `stdout`.
+    pub fn answer(&mut self, argv: &str, code: i32, stdout: &str) {
+        self.set(
+            argv,
+            Ok(factoryctl::doctor::sys::Ran {
+                code: Some(code),
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            }),
+        );
+    }
+
+    /// From now on `argv` cannot be run: the runner's `Err` is `err`.
+    pub fn error(&mut self, argv: &str, err: &str) {
+        self.set(argv, Err(err.to_string()));
+    }
+
+    fn set(&mut self, argv: &str, ans: Result<factoryctl::doctor::sys::Ran, String>) {
+        self.answers.retain(|(a, _)| a != argv);
+        self.answers.push((argv.to_string(), ans));
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl factoryctl::doctor::sys::Runner for ScriptedRunner {
+    fn run(&self, argv: &[&str]) -> Result<factoryctl::doctor::sys::Ran, String> {
+        let line = argv.join(" ");
+        self.calls.lock().unwrap().push(line.clone());
+        self.answers
+            .iter()
+            .find(|(a, _)| *a == line)
+            .map(|(_, ans)| ans.clone())
+            .unwrap_or_else(|| Err(format!("ScriptedRunner: nothing scripted for {line}")))
     }
 }

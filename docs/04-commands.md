@@ -83,7 +83,7 @@ built, and installed by the `.deb` ([08](08-distribution.md)).
 | `factoryctl list [--json]` | anyone | no |
 | `factoryctl init ask <build>` | admin user (`sudo`) | writes the config files |
 | `factoryctl init file <build> <file>` | admin user (`sudo`) | writes the config files |
-| `factoryctl doctor <build>` | driver user | no |
+| `factoryctl doctor <build>` | driver user; an admin with `sudo` for the full check (**Decided**, 2026-11-24) | no |
 | `factoryctl setup [<build>]` | anyone | no (prints) |
 | `factoryctl version [--json]` | anyone | no |
 | `factoryctl info [<build>] [--json]` | anyone; a build's driver-only parts say when they cannot be read | no |
@@ -130,7 +130,12 @@ area (default: the first not yet built).
 4. the build's checkout exists and the driver can read it; the runbook exists in it;
 5. the session socket answers, and the build user's side of `doctor` passes through it (`claude`
    on its `PATH`, logged in; `gh` can read the repository with the session token); the driver's
-   `gh` can read it with the driver token;
+   `gh` can read it with the driver token. While an accept request is pending, the doctor request
+   is not sent (**Decided**, plan 4a build, 2026-11-24, ruling R1): the root step would accept the
+   request on it, unlogged, and the first session would find it spent and stop the build; the
+   first session's root step applies it instead, and the driver logs it. A request that cannot be
+   read is a problem; so is one written after that look and spent by the doctor connection (the
+   reply names the request; a lasting refusal, not a socket that may answer later);
 6. no pending stop (unlike M39, where a stale stop file stopped a fresh run at once; `run` refuses
    and says `factoryctl stop clear <build>`);
 7. create the integration branch from `main` if it does not exist (through the API, with the
@@ -707,37 +712,153 @@ same validation and the same files written.
 ## `factoryctl doctor <build>`
 
 **Decided:** checks everything the driver depends on and says exactly what is missing and how to
-fix it. Read-only. Exits 0 when everything passes, 1 otherwise. One line per check, `✓` or `✗`
-with the fix, or `!` for a warning. Fatal: anything `run` would refuse; warnings: server hardening
-and expiry dates (open question 14).
+fix it. Read-only. Fatal: anything `run` would refuse; warnings: server hardening and expiry dates
+(open question 14). Built in plan 4a (2026-11-24) as below; `src/doctor/` holds the rows.
 
-**Proposed checks** (`check-server.sh` in `reference/vps-setup/` is the starting point; new ones from
-the 2026-11-21 review are marked):
+**Who runs it (Decided, the owner, 2026-11-24): one command, two halves.**
+- **As root** (`sudo factoryctl doctor <build>`): the checks only root can make, then the driver
+  user's checks, run as the driver user in a child. One report, one exit code. The full check.
+- **As the driver user:** the driver user's checks only. In place of the root half it prints one
+  line: `! <n> checks need root (<names>): sudo factoryctl doctor <build>`, naming each root row.
+- **As anyone else:** it refuses, saying both ways to run it, and exits 1. Root is told apart
+  before the config is read; the driver user is known only from it, so a user other than root
+  who cannot read the config gets the error and the same two ways, with the driver user named
+  generically (`sudo -u <driver> factoryctl doctor <build>`).
 
-| Area | Check |
+There is no mode and no `--json` (ruling R9: `--json` is for `status`, `info`, `list` and
+`version`).
+
+**The driver half under root (Decided, plan 4a build, 2026-11-24).** The child runs
+`factoryctl --color never doctor <build> --after-root` (a hidden flag; as root it is refused):
+- in its own session (`setsid`), with no controlling terminal, standard input `/dev/null`, and
+  standard output and error through pipes that the parent copies line by line, escaped, painting
+  the marks in its own style;
+- with the driver user's uid, gid and supplementary groups, its home as the current folder, and
+  exactly `HOME`, `USER`, `LOGNAME`, `PATH=/usr/local/bin:/usr/bin` and `LANG=C.UTF-8` in its
+  environment (observed in the container, [systemd notes](../reference/systemd-notes.md));
+- within 10 minutes in all, or it is killed and reported.
+
+A child that exits 1 without having written a `✗` line (it failed before its checks, its error
+on standard error) adds `✗ driver half: it ended before its checks; see the error above`.
+
+Nothing is handed over, and a `✗ driver half` line says why, when the driver user or
+`factoryctl-drivers` does not exist, the driver user has uid or gid 0 or is in the root group, or
+it is not in `factoryctl-drivers`; and a `✗ factoryctl binary` line when the running binary is not
+root-owned as a tool must be.
+
+**The lines.** Each is written as its check ends (the driver half streams), one of:
+- `✓ <name>` or `✓ <name>: <detail>`;
+- `✗ <name>: <fix>`;
+- `! <name>: <warning>`;
+- the reminder, above, and a plain heading before each half under root (`factoryctl doctor
+  <build>: the checks only root can make`, then `…: the driver user's checks (as <driver>)`).
+
+`<name>` is a short lowercase label; a fix is a sentence that says what to do. Exit 0 when no line
+is `✗`, 1 otherwise, 2 for a usage error; warnings and the reminder never change it. `✓` is green,
+`✗` red, `!` yellow, and with `--color never`, a pipe or `NO_COLOR` there is no escape byte. Every
+text is escaped before it is printed: control characters (C0 but the tab, DEL, C1, Unicode format
+and bidi marks, line and paragraph separators) show as visible escapes, and so a backslash shows
+as `\x5c`. Under root, the parent escapes the driver half's lines again as it copies them, but
+only their control characters, not the backslash (the child's lines are already escaped once), so
+no raw control byte reaches the terminal and a line reads the same with and without `sudo`. No secret is printed: a credential file's name, owner, mode, age or key expiry, never
+its content.
+
+**Read-only (Decided, plan 4a build).** `doctor` writes nothing: not the driver's state or log,
+not GitHub (it never creates the integration branch or the labels), not a file. Its only
+temporary folders are the signing checks': the build user's side's, as in plan 3b, and the root
+half's gpg home (a fresh root `0700` folder, removed after). Every probe it runs (`claude
+--version`, `sudo -l`, `sshd -T`, `gpg`, `crontab`, …) is named by an absolute path, with
+standard input `/dev/null`, its environment cleared to `PATH=/usr/local/bin:/usr/bin` and
+`LC_ALL=C`, and 15 seconds before it is killed with its process group and reported as "did not
+finish in 15 s". The root half has no deadline of its own beyond these 15 seconds per probe and
+the limits on what its walks read (entries and bytes, as the fingerprint's reader bounds them).
+The driver half's child under root is the exception: its environment and its
+10-minute limit are those above. `gh` keeps the driver user's environment for its
+login, as in `run`, and each of `doctor`'s `gh` calls has the same 15 seconds.
+
+**Nothing runs unchecked (plan 4a review).** Before `doctor` or `info` runs a program (`claude`,
+`git`, `gh`, `systemctl`, `sudo`, `sshd`, `gpg`), it checks it as a session's tools are checked:
+root's, with every folder on its way and any link it is, not writable by group or others, and not
+a script. A program that fails is not run, so one the build user could have replaced never runs
+as the driver user or as root: its row is `✗ <row>: <program> was not run: <reason>` (`!` in the
+`ssh` row, a warning row), and `info` writes `unknown (not run: <reason>)`. `gh` is checked once,
+before the `run` and GitHub sections: if it fails, the GitHub section is one `✗ github:
+/usr/bin/gh was not run: <reason>` line, and every `run` check that calls GitHub fails with the
+same reason.
+
+**An accept request pending (Decided, the owner, 2026-11-24).** While the driver's state holds an
+accept request, `doctor` does not connect to the session socket: its connection would run the root
+step, which would accept the request, with neither the driver's log of it nor its cleanup, and the
+first session would then find it spent and stop the build. It prints `✗ session service: an accept
+request is pending (<path>): start the build to apply it at its first session, or remove the
+request …` instead. `run`'s check 5 skips its doctor request for the same reason
+([above](#factoryctl-run-backgroundforeground-build---from-area)).
+
+**The rows, as built,** in the order printed. The driver half:
+
+| Section | Row | Check |
+|---|---|---|
+| local | `users` | the build user and the driver user exist, are not uid 0, and differ |
+| | `groups` | `factoryctl-drivers` exists; the driver user is in it and the build user is not; the build user shares no group with the driver user, the primary groups included (the fix depends on which side holds the shared group) |
+| | `lingering` | the driver user lingers and the build user does not |
+| | `runtime folder` | the driver user's `/run/user/<uid>` exists (the lock lives there) |
+| | `process list` | process 1 can be read, so `/proc` does not hide other users' processes (`hidepid`) and `run`'s check for build-user processes works |
+| | `state` | the driver's state folder and its `logs/` are plain folders `0700`; the files directly in each are `0600`, with no link or special file there; the staged home (`home-next/`) is checked for its own mode only (`0700`: it holds the template's files, with their own modes); other subfolders are not scanned |
+| | `XDG_STATE_HOME` | warning when it is set and `[paths] state` is not under it ([05](05-configuration.md#paths)); under `sudo` the clean environment leaves it unset, so it passes |
+| | `checkout paths` | no link on the path of the checkout or the worktrees folder: they must be real paths ([05](05-configuration.md)) |
+| | `area ids` | no area id git treats as its own (a name ending in `.lock`, one with `..`, or `HEAD`) |
+| | `system folders` | `/usr`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/local` and its `bin`, `lib` and `sbin`, `/opt` and every folder directly in it: root's, not writable by group or others; a link is accepted when it is root's and points within `/usr` (in `/opt`, within `/opt` or `/usr`) (ruling R4: the tamper check accepts links to files there; a whole walk of `/usr` is over 100,000 entries, so a writable folder deeper down is not seen) |
+| | `disk` | warning above 85 % used on the state's or the checkout's file system |
+| | `reboot` | warning when a reboot is pending |
+| service | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config (the first differing line is shown) |
+| | `credentials named` | the service loads each credential the build needs, and at least one `ssh-<alias>` |
+| | `socket` | `/run/factoryctl/session-<build>.sock` is a socket, mode `0660`, group `factoryctl-drivers`; the socket unit is enabled |
+| | `template` | the template exists, root's up to `/`, not writable by group or others |
+| | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0700`; when a folder above it is closed to the driver user (the parent at `0700`), a warning that the root half checks it |
+| | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
+| | `claude version` | at least 2.1.295 (the hook's `onFailure`); a warning when newer than the version factoryctl was tested with |
+| | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS` |
+| | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
+| run | `config`, `api key`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
+| GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
+| | `secrets` | no repository-level secrets in the repository or any content repository |
+| | `environments` | each environment with secrets limits its deployment branches to the build's `base_branch` (ruling R7) |
+| | `interaction limits` | warning when there are none, when they are not collaborators only, or when they end within a month. A private repository answers 405 ("not available for private repositories"), which passes: only people with access can comment ([GitHub notes](../reference/github-notes.md)) |
+| | `workflow permissions` | warning when the repository's default workflow permissions are not read |
+| | `checks: write` | warning when a workflow on the base branch grants `checks: write` or `write-all` (a text match). No `.github/workflows` (a 404) passes only when the base branch itself can be read: GitHub answers 404 for a missing ref too, so otherwise it is a `✗` naming both calls |
+| | `integration branch` | it exists; a warning when it does not: `run` will create it |
+| | `labels` | present; a warning naming those missing: `run` will create them |
+| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `gh login`, `signing`, `ssh -T` through each repository's host alias, and the build's `[doctor] checks` (B9) |
+
+The root half, before it:
+
+| Row | Check |
 |---|---|
-| config | loads and validates; root-owned and writable by neither user |
-| users | the build user and the driver user exist, differ, and neither has sudo; the driver user is in `factoryctl-drivers` and the build user is not; **the build user is not in any group of the driver user's**, its own group included (it could read the driver's state and token through it); the build user does not linger |
-| session service | the build's socket and service are installed, root-owned; the socket is mode `0660`, group `factoryctl-drivers`; the service runs as the configured build user, with `KillMode=control-group`, `PATH` exactly `/usr/local/bin:/usr/bin`, the session's home settings (plan 3c) and the root fingerprint step; a test request answers |
-| session's home (plan 3c) | the template exists, root-owned, and a baseline is recorded; the credentials folder is root `0700` with files `0600`; the build user's real home holds no Claude Code or git configuration differing from the template (warning: an interactive login sees it, no session does); cron and `at` are denied to the build user |
-| access | the driver can read the build user's checkout and worktrees (the ACL; files git writes are group-readable) |
-| tools | `/usr/bin/git`, `/usr/bin/gh`, `/usr/local/bin/claude`, each root-owned with its folders, `claude` the native single binary (not a script); `claude` at least the version factoryctl was tested with; **Claude Code's auto-update is off**: `DISABLE_AUTOUPDATER=1` in the managed settings' `env` (B7; *confirmed*: it stops plugin auto-update too) |
-| Claude | logged in with a subscription (`claude auth status` with the long-lived token); no `ANTHROPIC_API_KEY` in the environment (it would move billing to the API); the token's expiry (warning, ahead of it) |
-| Claude settings | the managed settings file exists, is root-owned, readable by the build user and valid JSON (an unreadable file is skipped, an invalid one stops Claude Code); its hook runs `/usr/bin/factoryctl guard` for every tool with a short `timeout`; it sets `allowManagedHooksOnly`, force-enables the runbook's plugins, turns auto memory off, sets `syncClaudeAiPlugins: false` and `disableClaudeAiConnectors: true`, and allows only the runbook's MCP servers, each of them in the guard's `MCP_READ_SERVERS` (**Proposed**); the build user's configuration matches the root step's baseline (warning) |
-| git (**Proposed**) | the system git config `/etc/gitconfig` is root-owned and sets `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
-| GitHub | each token logged in and can read the repository; the session token can write issues and pull requests; the session token **cannot read** interaction limits or secrets (a sign it has no Administration or Secrets permission); the driver token can read rulesets, interaction limits, secrets and environments. That neither token can **write** Administration, Workflows, Secrets or Actions, and that the session token cannot merge, cannot be read from the API (a token cannot report its own permissions, *confirmed*): `doctor` prints it as a reminder of the setup step, not a check; `gh` uses SSH for git (`git_protocol ssh`) |
-| keys | `ssh -T` through each repository's host alias answers "successfully authenticated" |
-| repository | the checkout exists, its remote matches, the runbook exists |
-| branches | the integration branch exists, or `run` will create it |
-| rulesets | `main` and the integration branch each have `pull_request`, `required_status_checks` (including the configured checks), `non_fast_forward` and `deletion`; a tag ruleset blocks tag creation |
-| secrets | **no repository-level secrets** in the repository or any content repository (Secrets: read, names only); each environment with secrets limits its deployment branches to `main` (Actions: read) (A5) |
-| comments | the repository's interaction limits allow only collaborators (Administration: read); warning when there are none, or when they expire within a month (A8) |
-| labels | present, or `run` will create them |
-| signing | a test commit in a temporary repository signs (`git log --show-signature` says Good) **without a passphrase prompt** (B9); the key's expiry (warning) |
-| tamper | the checkout's protected paths equal the base branch's on GitHub (the same check `run` makes, [06](06-safety.md#6-the-tamper-check-before-every-session)) |
-| state | no stale stop file (B9); the driver user's runtime folder `/run/user/<uid>` exists (lingering), since the lock lives there; a warning when the driver user's `XDG_STATE_HOME` is set and the configured `state` folder is not under it ([05](05-configuration.md#paths)) |
-| server (warnings) | lingering is on for the driver user, so the driver survives logout; disk space (B9); no automatic reboot; no pending reboot |
-| build-specific (B9) | the commands in the build's `[doctor] checks` list, each with the fix to print (**Proposed**; M39: the Playwright browser for the version the tests resolve, pointing at the copy procedure in `vps-setup`) |
+| `passwords` | `/etc/shadow` is `0640` or tighter, and the driver user and the build user each have a locked password (no hash is printed) |
+| `sudo` | neither may use sudo (`sudo -n -l -U <user>`; the wording of sudo 1.9.17p2 and sudo-rs 0.2.13 both read, [systemd notes](../reference/systemd-notes.md)) |
+| `cloud-init sudo rule` | warning when `/etc/sudoers.d/90-cloud-init-users` exists |
+| `ssh` | warnings: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names the two users only at `127.0.0.1` or `localhost`; their keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
+| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, not writable by group or others (`0700` and `0755` both pass); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file no `LoadCredential=` line loads |
+| `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
+| `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (a `pub` or `sec` record); a warning within 30 days |
+| `cron and at` | the build user can use neither (Debian's rules: with no `cron.allow`, cron allows all but `cron.deny`; with neither `at` file, only root) |
+| `real home` | warning when the build user's real home holds `.claude.json`, `.gitconfig`, `.claude/`, `.config/git/`, `.config/gh/` or `.ssh/config` differing from the template, compared by content, modes normalised, read without following a link (ruling R3: an interactive login sees them, no session does) |
+
+The credentials folder stays root `0700` (Decided, the owner, 2026-11-24): the root half checks
+the files; the driver half checks only the folder's own owner and mode. A `0710
+root:factoryctl-drivers` folder, so the driver half could check the files too, is noted as an
+option (`TODO/2026-11-24-plan-3c-carried.md`).
+
+**Not in plan 4a** (carried in `TODO/2026-11-24-plan-4a-carried.md`): `enabledPlugins` (ruling
+R5: the config does not name the runbook's plugins; `init` asks for them, plan 4b); the session
+token's "cannot read interaction limits or secrets" rows (ruling R6: they need the session token,
+which only the build user's side has); the reminder that neither token may **write**
+Administration, Workflows, Secrets or Actions (a token cannot report its own permissions,
+*confirmed*: a setup step, plan 4c); `gh`'s `git_protocol ssh`; that the build user cannot open the
+driver user's multiplexer sockets ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that
+the session token can write issues and pull requests (with R6's rows, on the build user's side);
+that automatic reboots are off (only a pending reboot is checked); that the checkout's remote
+matches the build's repository (`run`'s `checkout` row only reads the folder).
 
 ## `factoryctl setup [<build>]`
 
@@ -769,11 +890,23 @@ judgement and no network. What to read first when something is wrong, and to pas
   binary's path and whether it is root-owned.
 - **The tools it depends on:** `claude`, `gh`, `git` and systemd, each with its version and path.
 - **Where things are:** the config folder and the builds configured there; the managed settings file
-  and whether the guard's hook is in it; for the user running `info`, its state, log and runtime
-  folders.
+  and whether the guard's hook is in it; the user running `info` and its runtime folder.
 - **With a build named:** that build's checkout, worktrees, base and integration branches, session
-  socket and service names, and whether the socket is enabled. Parts only the driver user can read
-  say "not readable as `<user>`" rather than failing.
+  socket, service and socket unit names, whether the socket unit is enabled, and its state folder.
+
+**As built (Decided, plan 4a build, 2026-11-24).** `info` shares `doctor`'s probes
+(`src/doctor/probe.rs`) and runs its children as `doctor` does (absolute paths, a clean
+environment, 15 seconds each). A value that cannot be found says why instead of failing: "not
+readable as `<user>`" only for a permission denial; `unknown (<reason>)` for any other failure;
+`none (/etc/factoryctl/builds does not exist)` for a missing config folder. An unknown build, or a
+config that does not load, is an error (exit 1). With `--json`, one object:
+
+| Key | Holds |
+|---|---|
+| `factoryctl` | `version`, `commit`, `date`, `rust`, `path`, `root_owned` (true or false) |
+| `tools` | `claude`, `gh`, `git`, `systemd`: each `{path, version}` |
+| `where` | `config_dir`; `builds` (a list of names, or a `none (…)`, `unknown (…)` or "not readable" text); `managed_settings`: `{path, guard_hook}` (true, false, or a text); `user`: `{name, runtime_dir}` (`XDG_RUNTIME_DIR`, else `/run/user/<uid>`) |
+| `build` (with a build named) | `name`, `checkout`, `worktrees`, `base_branch`, `integration_branch`, `socket` (the socket's path), `service` (the service unit), `socket_unit`, `socket_enabled` (true, false, or `unknown (…)`), `state` |
 
 How it differs from its neighbours:
 
@@ -784,4 +917,4 @@ How it differs from its neighbours:
 | `doctor` | whether everything the driver needs is right: **checks**, each passing or failing, with the fix |
 | `info` | what is installed and where: **reports**, no pass or fail |
 
-`info` and `doctor` find versions and paths the same way, so they are built together (plan 4).
+`info` and `doctor` find versions and paths the same way, so they are built together (plan 4a).

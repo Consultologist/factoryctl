@@ -203,3 +203,31 @@ fn run_alone_prints_its_modes_and_exits_2() {
         "{text}"
     );
 }
+
+#[test]
+fn doctor_needs_a_build_and_hides_after_root() {
+    let out = bin().arg("doctor").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let out = bin().args(["doctor", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("after-root"), "{text}");
+}
+
+#[test]
+fn info_json_runs() {
+    let out = bin().args(["info", "--json"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["factoryctl"]["version"], "0.1.0");
+}
+
+#[test]
+fn info_unknown_build_exits_1() {
+    let out = bin().args(["info", "no-such-build"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}

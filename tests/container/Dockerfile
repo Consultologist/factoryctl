@@ -9,7 +9,7 @@ FROM ubuntu:26.04
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       systemd systemd-sysv dbus procps socat git ca-certificates gnupg openssh-client \
-      openssh-server gh >/dev/null \
+      openssh-server gh sudo sudo-rs cron at >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 
 # The accounts: the build user, the driver user and the group that may open the socket; and

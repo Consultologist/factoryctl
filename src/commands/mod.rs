@@ -3,6 +3,7 @@
 
 pub mod accept;
 pub mod grant;
+pub mod info;
 pub mod list;
 pub mod log;
 pub mod rulings;

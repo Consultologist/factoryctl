@@ -1,0 +1,481 @@
+//! The system seam of the doctor: users, a bounded command runner and a path root, so tests
+//! use fakes and a temporary folder.
+
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::github::cli::{gh_cli_args, parse_failure};
+use crate::github::{Gh, GhError, Method};
+
+pub const CHILD_TIMEOUT: Duration = Duration::from_secs(15);
+const KEEP: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInfo {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PathBuf,
+}
+
+pub trait Users {
+    fn user(&self, name: &str) -> Option<UserInfo>;
+    fn group_gid(&self, name: &str) -> Option<u32>;
+    fn group_name(&self, gid: u32) -> Option<String>;
+    /// Every gid the user is in: its primary group and the supplementary ones.
+    fn groups_of(&self, user: &UserInfo) -> Vec<u32>;
+}
+
+pub struct SystemUsers;
+
+impl Users for SystemUsers {
+    fn user(&self, name: &str) -> Option<UserInfo> {
+        let u = nix::unistd::User::from_name(name).ok().flatten()?;
+        Some(UserInfo {
+            name: u.name,
+            uid: u.uid.as_raw(),
+            gid: u.gid.as_raw(),
+            home: u.dir,
+        })
+    }
+
+    fn group_gid(&self, name: &str) -> Option<u32> {
+        nix::unistd::Group::from_name(name)
+            .ok()
+            .flatten()
+            .map(|g| g.gid.as_raw())
+    }
+
+    fn group_name(&self, gid: u32) -> Option<String> {
+        nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(gid))
+            .ok()
+            .flatten()
+            .map(|g| g.name)
+    }
+
+    fn groups_of(&self, user: &UserInfo) -> Vec<u32> {
+        let mut all = vec![user.gid];
+        if let Ok(cname) = std::ffi::CString::new(user.name.as_str())
+            && let Ok(list) =
+                nix::unistd::getgrouplist(&cname, nix::unistd::Gid::from_raw(user.gid))
+        {
+            for g in list {
+                if !all.contains(&g.as_raw()) {
+                    all.push(g.as_raw());
+                }
+            }
+        }
+        all
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Ran {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub trait Runner {
+    fn run(&self, argv: &[&str]) -> Result<Ran, String>;
+}
+
+pub struct SystemRunner {
+    pub timeout: Duration,
+}
+
+/// Reads to the end, keeping the first `keep` bytes; the rest is read and dropped so the
+/// child never blocks on a full pipe. The text is sent when the pipe closes; a thread whose
+/// pipe stays open is abandoned by the caller.
+fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = keep.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+    });
+    rx
+}
+
+/// Kills, with `SIGKILL`, the process group led by `pid` (a child started as its group's
+/// leader: `process_group(0)`, or `setsid` before exec). Called only while the leader is not
+/// yet reaped (alive, or a zombie this process has not waited for), so the pgid cannot have
+/// been reused.
+fn kill_group(pid: u32) {
+    if let Ok(raw) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+/// Whether `pid`, our child, has exited, without reaping it (`WNOWAIT`): it stays a zombie, so
+/// its pid and its process group's id cannot be reused until it is reaped.
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    let raw = i32::try_from(pid).map_err(|_| std::io::Error::other("pid out of range"))?;
+    match waitid(
+        Id::Pid(nix::unistd::Pid::from_raw(raw)),
+        WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+    ) {
+        Ok(WaitStatus::StillAlive) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(e) => Err(std::io::Error::from(e)),
+    }
+}
+
+/// How a bounded child ended.
+pub(crate) enum GroupEnd<T> {
+    /// It exited, and every reader finished: its status and the readers' results, in order.
+    Done(ExitStatus, Vec<T>),
+    /// The deadline passed (the child, or a reader whose pipe a grandchild holds): the group
+    /// was killed, then the child reaped.
+    TimedOut,
+}
+
+/// Waits for `child`, a process group's leader, and for `readers` (each sends once, when its
+/// pipe closes), all within `timeout` after `start`. The order makes a group kill safe: the
+/// child's exit is seen without reaping it (`waitid` with `WNOWAIT`), the readers are waited
+/// for, the group is killed if the deadline passed or a reader is still open, and only then is
+/// the child reaped. No group kill is ever sent after the reap.
+pub(crate) fn wait_group<T>(
+    child: &mut Child,
+    start: Instant,
+    timeout: Duration,
+    readers: Vec<mpsc::Receiver<T>>,
+) -> std::io::Result<GroupEnd<T>> {
+    wait_group_with(child, start, timeout, readers, &kill_group)
+}
+
+/// [`wait_group`] with the group kill given (a test records when it is called).
+fn wait_group_with<T>(
+    child: &mut Child,
+    start: Instant,
+    timeout: Duration,
+    readers: Vec<mpsc::Receiver<T>>,
+    kill: &dyn Fn(u32),
+) -> std::io::Result<GroupEnd<T>> {
+    let pid = child.id();
+    // Kill the group (the leader is unreaped here), then the child, then reap it.
+    let kill_then_reap = |child: &mut Child| {
+        kill(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    loop {
+        match exited_unreaped(pid) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => {
+                kill_then_reap(child);
+                return Err(e);
+            }
+        }
+        if start.elapsed() >= timeout {
+            kill_then_reap(child);
+            return Ok(GroupEnd::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut got = Vec::with_capacity(readers.len());
+    for rx in readers {
+        match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+            Ok(v) => got.push(v),
+            Err(_) => {
+                // A grandchild still holds the pipe: the group is killed while its leader is
+                // still an unreaped zombie, then the leader is reaped.
+                kill_then_reap(child);
+                return Ok(GroupEnd::TimedOut);
+            }
+        }
+    }
+    let status = child.wait()?;
+    Ok(GroupEnd::Done(status, got))
+}
+
+/// The environment a bounded child gets.
+#[derive(Clone, Copy)]
+enum ChildEnv {
+    /// Cleared, then `PATH=/usr/local/bin:/usr/bin` and `LC_ALL=C`.
+    Clean,
+    /// This process's own, unchanged (`gh`'s login is the driver user's).
+    Keep,
+}
+
+/// Runs `prog` (an absolute path) with `args`: stdin `/dev/null`, its own process group, at
+/// most `timeout`, keeping `keep` bytes of each output. On the deadline the whole group is
+/// killed and the error is `<label> did not finish in <n> s`.
+fn run_bounded(
+    prog: &Path,
+    args: &[String],
+    label: &str,
+    child_env: ChildEnv,
+    timeout: Duration,
+    keep: usize,
+) -> Result<Ran, String> {
+    if !prog.is_absolute() {
+        return Err(format!("{} is not an absolute path", prog.display()));
+    }
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    if let ChildEnv::Clean = child_env {
+        cmd.env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin")
+            .env("LC_ALL", "C");
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Its own process group, so a timeout kills grandchildren too.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("{label}: {e}"))?;
+    let readers: Vec<_> = [
+        child.stdout.take().map(|r| drain(r, keep)),
+        child.stderr.take().map(|r| drain(r, keep)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let start = Instant::now();
+    let (status, mut texts) = match wait_group(&mut child, start, timeout, readers) {
+        Ok(GroupEnd::Done(status, texts)) => (status, texts.into_iter()),
+        Ok(GroupEnd::TimedOut) => {
+            return Err(format!("{label} did not finish in {} s", timeout.as_secs()));
+        }
+        Err(e) => return Err(format!("{label}: {e}")),
+    };
+    // Both pipes were set to `piped`, so both readers exist, in this order.
+    let stdout = texts.next().unwrap_or_default();
+    let stderr = texts.next().unwrap_or_default();
+    Ok(Ran {
+        code: status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+impl Runner for SystemRunner {
+    fn run(&self, argv: &[&str]) -> Result<Ran, String> {
+        let Some((&prog, args)) = argv.split_first() else {
+            return Err("no command to run".to_string());
+        };
+        if !prog.starts_with('/') {
+            return Err(format!("{prog} is not an absolute path"));
+        }
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        run_bounded(
+            Path::new(prog),
+            &args,
+            prog,
+            ChildEnv::Clean,
+            self.timeout,
+            KEEP,
+        )
+    }
+}
+
+/// How much of `gh`'s answer is kept: a workflow file's base64 or a page of 100 labels is well
+/// over `KEEP`. An answer cut short is unparseable, so an error, never a misread.
+const GH_KEEP: usize = 16 * 1024 * 1024;
+
+/// The `Gh` trait over `gh api`, as `GhCli` runs it (the same arguments, the driver user's own
+/// environment for its login, failures parsed the same way), but with stdin `/dev/null`, in
+/// its own process group and bounded: a `gh` that hangs is killed at `timeout` and the call is
+/// an error, `gh did not finish in <n> s`. `doctor` uses it; `run` keeps `GhCli`.
+pub struct BoundedGh {
+    /// `/usr/bin/gh`; a test's stand-in in tests.
+    pub program: PathBuf,
+    pub timeout: Duration,
+}
+
+impl BoundedGh {
+    pub fn new() -> BoundedGh {
+        BoundedGh {
+            program: PathBuf::from("/usr/bin/gh"),
+            timeout: CHILD_TIMEOUT,
+        }
+    }
+}
+
+impl Default for BoundedGh {
+    fn default() -> Self {
+        BoundedGh::new()
+    }
+}
+
+impl Gh for BoundedGh {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        let ran = run_bounded(
+            &self.program,
+            &gh_cli_args(method, path, fields),
+            "gh",
+            ChildEnv::Keep,
+            self.timeout,
+            GH_KEEP,
+        )
+        .map_err(|message| GhError {
+            status: None,
+            message,
+        })?;
+        if ran.code != Some(0) {
+            return Err(parse_failure(&ran.stdout, &ran.stderr));
+        }
+        if ran.stdout.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&ran.stdout).map_err(|e| GhError {
+            status: None,
+            message: format!(
+                "unparseable answer: {e}: {}",
+                ran.stdout.chars().take(200).collect::<String>()
+            ),
+        })
+    }
+}
+
+/// `doctor`'s `gh`, verified once before the run and GitHub sections: the bounded `gh` when its
+/// program passed `probe::verified`, else one that runs nothing and answers every call with
+/// `<program> was not run: <reason>`, so every check that needs `gh` fails, saying why.
+pub enum DoctorGh {
+    Bounded(BoundedGh),
+    NotRun(String),
+}
+
+impl DoctorGh {
+    /// `gh` when its program passes `probe::verified` under `sys`, else `NotRun`.
+    pub fn checked(sys: &Sys, gh: BoundedGh) -> DoctorGh {
+        let program = gh.program.to_string_lossy().into_owned();
+        match super::probe::verified(sys, &program) {
+            Ok(()) => DoctorGh::Bounded(gh),
+            Err(why) => DoctorGh::NotRun(super::probe::not_run(&program, &why)),
+        }
+    }
+}
+
+impl Gh for DoctorGh {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        match self {
+            DoctorGh::Bounded(gh) => gh.call(method, path, fields),
+            DoctorGh::NotRun(why) => Err(GhError {
+                status: None,
+                message: why.clone(),
+            }),
+        }
+    }
+}
+
+pub struct Sys<'a> {
+    /// "/" in production; a test's folder in tests.
+    pub root: &'a Path,
+    /// Who system files must belong to: 0 in production, the test's uid in tests.
+    pub owner: u32,
+    pub users: &'a dyn Users,
+    pub runner: &'a dyn Runner,
+    pub env: &'a dyn Fn(&str) -> Option<String>,
+    pub now: time::OffsetDateTime,
+    /// The uid this process runs as.
+    pub uid: u32,
+}
+
+impl Sys<'_> {
+    /// `root` joined with the path's text after its leading "/".
+    pub fn at(&self, path: &str) -> PathBuf {
+        self.root.join(path.trim_start_matches('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The group kill is only ever sent while the leader is unreaped: at the kill, the child's
+    /// `/proc` entry (alive or a zombie) still exists, and `try_wait` has not yet taken it.
+    fn kills_before_reap(script: &str) {
+        let mut child = Command::new("/usr/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let readers = vec![drain(child.stdout.take().unwrap(), 16)];
+        let seen = Mutex::new(Vec::new());
+        let kill = |p: u32| {
+            let proc = Path::new("/proc").join(p.to_string());
+            seen.lock().unwrap().push((p, proc.exists()));
+            kill_group(p);
+        };
+        let end = wait_group_with(
+            &mut child,
+            Instant::now(),
+            Duration::from_millis(300),
+            readers,
+            &kill,
+        )
+        .unwrap();
+        assert!(matches!(end, GroupEnd::TimedOut));
+        assert_eq!(seen.into_inner().unwrap(), vec![(pid, true)]);
+    }
+
+    #[test]
+    fn no_group_kill_after_reap_when_a_grandchild_holds_the_pipe() {
+        // The leader exits at once; only the grandchild keeps the pipe open.
+        kills_before_reap("/usr/bin/sleep 30 &");
+    }
+
+    #[test]
+    fn no_group_kill_after_reap_at_the_deadline() {
+        kills_before_reap("/usr/bin/sleep 30");
+    }
+
+    #[test]
+    fn no_group_kill_when_all_is_done() {
+        let mut child = Command::new("/usr/bin/sh")
+            .args(["-c", "echo hi"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let readers = vec![drain(child.stdout.take().unwrap(), 16)];
+        let called = Mutex::new(false);
+        let kill = |_: u32| *called.lock().unwrap() = true;
+        let end = wait_group_with(
+            &mut child,
+            Instant::now(),
+            Duration::from_secs(10),
+            readers,
+            &kill,
+        )
+        .unwrap();
+        match end {
+            GroupEnd::Done(s, texts) => {
+                assert_eq!(s.code(), Some(0));
+                assert_eq!(texts, vec!["hi\n".to_string()]);
+            }
+            GroupEnd::TimedOut => panic!("timed out"),
+        }
+        assert!(!*called.lock().unwrap());
+    }
+}

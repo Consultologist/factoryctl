@@ -44,6 +44,24 @@ fn main() -> ExitCode {
         Some(Command::Version { json }) => {
             commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
         }
+        Some(Command::Info { build, json }) => {
+            let runner = factoryctl::doctor::sys::SystemRunner {
+                timeout: factoryctl::doctor::sys::CHILD_TIMEOUT,
+            };
+            let sys = factoryctl::doctor::sys::Sys {
+                root: std::path::Path::new("/"),
+                owner: 0,
+                users: &factoryctl::doctor::sys::SystemUsers,
+                runner: &runner,
+                env: &commands::run::real_env,
+                now: time::OffsetDateTime::now_utc(),
+                uid: nix::unistd::getuid().as_raw(),
+            };
+            commands::info::run(&sys, build.as_deref(), json, &mut std::io::stdout())
+        }
+        Some(Command::Doctor { build, after_root }) => {
+            return factoryctl::doctor::doctor_main(&build, after_root, choice);
+        }
         Some(Command::Run { mode }) => {
             // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.
             let code = match mode {
