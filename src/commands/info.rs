@@ -65,15 +65,27 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
             names.sort();
             json!(names)
         }
-        Err(_) => json!(unreadable),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            json!(format!("none ({CONFIG_DIR} does not exist)"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => json!(unreadable),
+        Err(e) => json!(format!("unknown ({e})")),
     };
-    let guard_hook = match read_root_file(sys, MANAGED_SETTINGS, MAX_SYSTEM_FILE) {
-        Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
-            Ok(v) => json!(has_guard_hook(&v)),
-            Err(_) => json!(false),
-        },
-        Ok(None) => json!(false),
-        Err(_) => json!(unreadable),
+    let denied = matches!(
+        std::fs::File::open(sys.at(MANAGED_SETTINGS)),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    let guard_hook = if denied {
+        json!(unreadable)
+    } else {
+        match read_root_file(sys, MANAGED_SETTINGS, MAX_SYSTEM_FILE) {
+            Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
+                Ok(v) => json!(has_guard_hook(&v)),
+                Err(_) => json!("unknown (not valid JSON)"),
+            },
+            Ok(None) => json!(false),
+            Err(e) => json!(format!("unknown ({e})")),
+        }
     };
     let runtime_dir = match (sys.env)("XDG_RUNTIME_DIR") {
         Some(d) if !d.is_empty() => d,
@@ -103,7 +115,7 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
         let socket = socket_unit(b);
         let enabled = match unit_enabled(sys, &socket) {
             Ok(s) => json!(s == "enabled"),
-            Err(_) => json!(unreadable),
+            Err(e) => json!(format!("unknown ({e})")),
         };
         all["build"] = json!({
             "name": cfg.name,

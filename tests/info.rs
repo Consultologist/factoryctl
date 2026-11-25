@@ -49,11 +49,21 @@ fn report(
     build: Option<&str>,
     json: bool,
 ) -> (Result<(), String>, String) {
+    report_owned_by(root, runner, build, json, nix::unistd::getuid().as_raw())
+}
+
+fn report_owned_by(
+    root: &Path,
+    runner: &ScriptedRunner,
+    build: Option<&str>,
+    json: bool,
+    owner: u32,
+) -> (Result<(), String>, String) {
     let users = healthy_users();
     let env = |_: &str| None;
     let sys = Sys {
         root,
-        owner: nix::unistd::getuid().as_raw(),
+        owner,
         users: &users,
         runner,
         env: &env,
@@ -114,6 +124,9 @@ fn json_shape() {
 
 #[test]
 fn unreadable_is_noted() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
     let root = root_with_config();
     let dir = root.path().join("etc/claude-code");
     fs::create_dir_all(&dir).unwrap();
@@ -145,4 +158,71 @@ fn unknown_build_is_an_error() {
     let root = root_with_config();
     let (r, _) = report(root.path(), &scripted(), Some("nope"), false);
     assert!(r.is_err());
+}
+
+fn settings(root: &Path, body: &str) {
+    let dir = root.join("etc/claude-code");
+    fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("managed-settings.json");
+    fs::write(&f, body).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn as_json(out: &str) -> serde_json::Value {
+    serde_json::from_str(out).unwrap()
+}
+
+#[test]
+fn wrong_owner_is_unknown_not_unreadable() {
+    let root = root_with_config();
+    settings(root.path(), "{}");
+    let other = nix::unistd::getuid().as_raw() + 1;
+    let (r, out) = report_owned_by(root.path(), &scripted(), None, true, other);
+    r.unwrap();
+    let g = as_json(&out)["where"]["managed_settings"]["guard_hook"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(g.starts_with("unknown ("), "{g}");
+    assert!(!g.contains("not readable"), "{g}");
+}
+
+#[test]
+fn systemctl_failure_is_unknown() {
+    let root = root_with_config();
+    let mut r = scripted();
+    r.error(
+        "/usr/bin/systemctl is-enabled factoryctl-session-m39.socket",
+        "did not finish in 15 s",
+    );
+    let (res, out) = report(root.path(), &r, Some("m39"), true);
+    res.unwrap();
+    let e = as_json(&out)["build"]["socket_enabled"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(e.starts_with("unknown (") && e.contains("15 s"), "{e}");
+}
+
+#[test]
+fn corrupt_managed_settings_is_unknown() {
+    let root = root_with_config();
+    settings(root.path(), "{ not json");
+    let (r, out) = report(root.path(), &scripted(), None, true);
+    r.unwrap();
+    assert_eq!(
+        as_json(&out)["where"]["managed_settings"]["guard_hook"],
+        "unknown (not valid JSON)"
+    );
+}
+
+#[test]
+fn missing_config_folder_is_none() {
+    let root = tempfile::tempdir().unwrap();
+    let (r, out) = report(root.path(), &scripted(), None, true);
+    r.unwrap();
+    assert_eq!(
+        as_json(&out)["where"]["builds"],
+        "none (/etc/factoryctl/builds does not exist)"
+    );
 }
