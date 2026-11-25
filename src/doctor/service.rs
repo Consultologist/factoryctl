@@ -32,7 +32,7 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     credentials_folder(sys, cfg, r);
     tools(sys, r);
     claude_version(sys, r);
-    managed_settings(sys, r);
+    managed_settings(sys, cfg, r);
     git_system_config(sys, r);
 }
 
@@ -364,7 +364,34 @@ fn compare_or_less(a: &str, b: &str) -> Ordering {
     probe::compare_versions(a, b).unwrap_or(Ordering::Less)
 }
 
-fn managed_settings(sys: &Sys, r: &mut Report) {
+/// The build user can read `shown`: it is readable by others, or its group is one the build user
+/// is in (primary or supplementary) and readable by the group. Claude Code runs as the build user
+/// and skips a managed settings file it cannot read, so the guard would not run.
+fn build_user_reads(sys: &Sys, cfg: &BuildConfig, shown: &str) -> Result<(), String> {
+    let m = fs::symlink_metadata(sys.at(shown)).map_err(|e| cannot(shown, &e))?;
+    if m.mode() & 0o004 != 0 {
+        return Ok(());
+    }
+    let Some(b) = sys.users.user(&cfg.build_user) else {
+        return Err(format!(
+            "{shown} is not readable by others (mode {:04o}), and the build user {} does not \
+             exist, so whether sessions read it cannot be told. Run: sudo chmod 644 {shown}",
+            m.mode() & 0o7777,
+            cfg.build_user
+        ));
+    };
+    if m.mode() & 0o040 != 0 && sys.users.groups_of(&b).contains(&m.gid()) {
+        return Ok(());
+    }
+    Err(format!(
+        "{shown} cannot be read by the build user {} (mode {:04o}), so Claude Code skips it and \
+         the guard does not run. Run: sudo chmod 644 {shown}",
+        b.name,
+        m.mode() & 0o7777
+    ))
+}
+
+fn managed_settings(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let text = match read_root_file(sys, MANAGED_SETTINGS, MAX_SYSTEM_FILE) {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -395,7 +422,11 @@ fn managed_settings(sys: &Sys, r: &mut Report) {
             return;
         }
     };
-    let problems = probe::managed_settings_problems(&v);
+    let mut problems = Vec::new();
+    if let Err(e) = build_user_reads(sys, cfg, MANAGED_SETTINGS) {
+        problems.push(e);
+    }
+    problems.extend(probe::managed_settings_problems(&v));
     if problems.is_empty() {
         r.pass("managed settings", "");
     }

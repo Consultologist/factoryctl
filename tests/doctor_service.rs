@@ -682,3 +682,68 @@ fn gitconfig_writable_fails() {
     let (out, _) = w.rows();
     assert_fail(&out, "git system config", &["/etc/gitconfig", "writable"]);
 }
+
+#[test]
+fn managed_guard_async_fails() {
+    let w = World::new();
+    w.managed(|v| hook(v)["async"] = true.into());
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["hooks.PreToolUse", "async"]);
+}
+
+#[test]
+fn managed_guard_if_fails() {
+    let w = World::new();
+    w.managed(|v| hook(v)["if"] = "Bash(git *)".into());
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["hooks.PreToolUse", "\"if\""]);
+}
+
+#[test]
+fn managed_disable_all_hooks_fails() {
+    let w = World::new();
+    w.managed(|v| v["disableAllHooks"] = true.into());
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["disableAllHooks", "false"]);
+    // Present and false is allowed.
+    w.managed(|v| v["disableAllHooks"] = false.into());
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+}
+
+#[test]
+fn managed_not_readable_by_build_user_fails() {
+    let mut w = World::new();
+    // The file's group (the test's) is factoryctl-drivers, which builder is not in.
+    w.chmod(MANAGED, 0o640);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &[MANAGED, "builder", "read"]);
+    // The same mode passes when the file's group is one the build user is in.
+    let my_gid = nix::unistd::getgid().as_raw();
+    for g in &mut w.users.groups {
+        if g.1 == my_gid {
+            g.2.push("builder".into());
+        }
+    }
+    let (out, _) = w.rows();
+    assert_pass(&out, "managed settings");
+}
+
+#[test]
+fn managed_mcp_list_missing_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v.as_object_mut().unwrap().remove("allowedMcpServers");
+    });
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["allowedMcpServers", "github"]);
+    // An empty list is allowed.
+    w.managed(|v| v["allowedMcpServers"] = serde_json::json!([]));
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+}

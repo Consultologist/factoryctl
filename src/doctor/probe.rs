@@ -20,6 +20,8 @@ pub const MAX_SYSTEM_FILE: u64 = 1024 * 1024;
 pub const GUARD_COMMAND: &str = "/usr/bin/factoryctl guard";
 /// The least hook timeout accepted, in seconds: well above the guard's own 5 s.
 pub const MIN_HOOK_TIMEOUT: f64 = 10.0;
+/// The only keys the guard's hook object may hold (docs/guard-hook.md's entry).
+pub const GUARD_HOOK_KEYS: &[&str] = &["type", "command", "timeout", "onFailure"];
 
 /// `factoryctl-session-<build>.socket`.
 pub fn socket_unit(build: &str) -> String {
@@ -238,9 +240,19 @@ pub fn managed_settings_problems(v: &Value) -> Vec<String> {
         v.get("allowManagedMcpServersOnly"),
         Value::Bool(true),
     );
+    if !matches!(v.get("disableAllHooks"), None | Some(Value::Bool(false))) {
+        out.push(
+            "disableAllHooks must be absent or false: in the managed settings it turns the \
+             guard's hook off. Remove it."
+                .to_string(),
+        );
+    }
     let allowed = MCP_READ_SERVERS.join(", ");
     match v.get("allowedMcpServers") {
-        None => {}
+        None => out.push(format!(
+            "allowedMcpServers must be present with allowManagedMcpServersOnly: a list of \
+             {{\"serverName\": …}} naming only {allowed} (an empty list allows none). Add it."
+        )),
         Some(Value::Array(list)) => {
             for entry in list {
                 match entry.get("serverName").and_then(Value::as_str) {
@@ -292,6 +304,18 @@ fn guard_hook(v: &Value) -> Result<(), String> {
     let mut first_problem = None;
     for h in guards {
         let mut problems = Vec::new();
+        // Any other key (`async`, `if`, …) could keep the guard from seeing or blocking a call.
+        if let Some(obj) = h.as_object() {
+            for key in obj.keys() {
+                if !GUARD_HOOK_KEYS.contains(&key.as_str()) {
+                    problems.push(format!(
+                        "it holds the key \"{key}\", which could keep the guard from deciding \
+                         every call: remove it (the entry holds only type, command, timeout and \
+                         onFailure)"
+                    ));
+                }
+            }
+        }
         if h.get("type").and_then(Value::as_str) != Some("command") {
             problems.push("its type must be \"command\"".to_string());
         }
