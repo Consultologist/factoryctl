@@ -68,8 +68,22 @@ pub fn root_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     cloud_init_rule(sys, r);
     ssh(sys, &users, r);
     credential_files(sys, cfg, r);
-    token_age(sys, cfg, r);
-    signing_key(sys, cfg, r);
+    // A credential is looked at (its age, or by gpg) only when nobody but root can have put it
+    // there: the folder, its parent and the file itself as `credential files` wants them.
+    for (name, file, row) in [
+        (
+            "claude token age",
+            "claude-token",
+            token_age as fn(&Sys, &BuildConfig, &mut Report),
+        ),
+        ("signing key", "signing-key", signing_key),
+    ] {
+        if credential_clean(sys, cfg, file) {
+            row(sys, cfg, r);
+        } else {
+            r.warn(name, "not checked (see credential files)");
+        }
+    }
     cron_and_at(sys, &cfg.build_user, r);
     real_home(sys, cfg, r);
 }
@@ -447,6 +461,24 @@ fn credentials_parent_problem(sys: &Sys, shown: &str) -> Option<String> {
             m.mode() & 0o7777
         )),
         Ok(Some(_)) => None,
+    }
+}
+
+/// Whether the credential `file` in the build's credentials folder is root's alone: the folder's
+/// parent, the folder and the file each pass the `credential files` row's checks.
+fn credential_clean(sys: &Sys, cfg: &BuildConfig, file: &str) -> bool {
+    let dir = cfg.credentials_dir();
+    let parent_ok = dir
+        .parent()
+        .is_none_or(|p| credentials_parent_problem(sys, &p.to_string_lossy()).is_none());
+    let dir_text = dir.to_string_lossy().into_owned();
+    if !parent_ok || credentials_dir_problem(sys, &dir_text).is_some() {
+        return false;
+    }
+    let shown = format!("{dir_text}/{file}");
+    match lstat(&sys.at(&shown)) {
+        Ok(m) => credential_problem(sys, &shown, m.as_ref()).is_none(),
+        Err(_) => false,
     }
 }
 

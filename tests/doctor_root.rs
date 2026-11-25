@@ -818,10 +818,69 @@ fn signing_key_link_is_not_given_to_gpg() {
     )
     .unwrap();
     let (out, _) = w.rows();
-    let lines = lines_of(&out, "signing key");
-    assert!(lines[0].contains("is a link"), "{out}");
+    // The credential files row names the link; the signing key row does not look at it.
+    assert!(
+        lines_of(&out, "credential files")
+            .iter()
+            .any(|l| l.contains("signing-key is a link")),
+        "{out}"
+    );
+    assert_eq!(
+        lines_of(&out, "signing key"),
+        ["! signing key: not checked (see credential files)"],
+        "{out}"
+    );
     assert!(!out.contains("other-key"), "{out}");
     assert!(w.runner.homedirs.lock().unwrap().is_empty());
+}
+
+/// gpg reads the signing key, and the token's age is read, only when nobody but root can have
+/// put the file there: a key that is 0644, a credentials folder that is a link, or a parent
+/// group or others can write, and neither row looks; gpg is never run.
+#[test]
+fn credentials_not_root_only_are_not_looked_at() {
+    type Setup = fn(&World);
+    let rows: [(&str, Setup); 3] = [
+        ("the key is 0644", |w| {
+            w.chmod(&format!("{CREDS}/signing-key"), 0o644)
+        }),
+        ("the folder is a link", |w| {
+            w.dir("/var", 0o755);
+            fs::rename(w.at(CREDS), w.at("/var/creds")).unwrap();
+            symlink(w.at("/var/creds"), w.at(CREDS)).unwrap();
+        }),
+        ("the parent is group-writable", |w| w.chmod(PARENT, 0o775)),
+    ];
+    for (case, setup) in rows {
+        let w = World::new();
+        setup(&w);
+        let (out, failed) = w.rows();
+        assert!(failed, "{case}: {out}");
+        assert_eq!(
+            lines_of(&out, "signing key"),
+            ["! signing key: not checked (see credential files)"],
+            "{case}: {out}"
+        );
+        if case != "the key is 0644" {
+            assert_eq!(
+                lines_of(&out, "claude token age"),
+                ["! claude token age: not checked (see credential files)"],
+                "{case}: {out}"
+            );
+        }
+        assert!(
+            w.runner.homedirs.lock().unwrap().is_empty(),
+            "{case}: gpg was run"
+        );
+        assert!(
+            !w.runner
+                .inner
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("/usr/bin/gpg")),
+            "{case}"
+        );
+    }
 }
 
 #[test]
