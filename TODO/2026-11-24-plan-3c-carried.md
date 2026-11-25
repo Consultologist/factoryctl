@@ -52,6 +52,15 @@ Plan 3b's note ([2026-11-24-plan-3b-carried.md](2026-11-24-plan-3b-carried.md)),
 
 ## Later
 
+- [ ] **The credentials folder at `0710 root:factoryctl-drivers`** (an option, not decided; the
+      owner, 2026-11-24, while planning 4a). Today `/etc/factoryctl/credentials/<build>/` (and its
+      `ssh/`) is root `0700`, so only `sudo factoryctl doctor` (its root half) can check the
+      files' modes. With `0710` and the group, the driver user could `stat` each file by the name
+      the config implies (`claude-token`, `gh-token`, `signing-key`, `ssh/<alias>`), without
+      listing the folder or reading a file, so the driver user's own `doctor` would check them
+      too. Cost: the driver user learns each file's existence, size and times (when a token was
+      replaced), nothing of its content; the build user is not in the group (`doctor` checks it).
+      Changes docs/05 and docs/07's decided `0700`; `init` (plan 4b) would set it.
 - [ ] **Network egress** ([10](../docs/10-open-questions.md), question 29, **Open**): an
       allow-listing proxy or a local package feed; not in 3c (the owner, 2026-11-24).
 - [x] **The guard does not refuse `factoryctl stage`** (done in the final wave, 2026-11-24: the rule
