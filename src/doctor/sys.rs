@@ -8,6 +8,11 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
+use crate::github::cli::{gh_cli_args, parse_failure};
+use crate::github::{Gh, GhError, Method};
+
 pub const CHILD_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEP: usize = 64 * 1024;
 
@@ -85,10 +90,10 @@ pub struct SystemRunner {
     pub timeout: Duration,
 }
 
-/// Reads to the end, keeping the first `KEEP` bytes; the rest is read and dropped so the
+/// Reads to the end, keeping the first `keep` bytes; the rest is read and dropped so the
 /// child never blocks on a full pipe. The text is sent when the pipe closes; a thread whose
 /// pipe stays open is abandoned by the caller.
-fn drain(mut r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -97,7 +102,7 @@ fn drain(mut r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let room = KEEP.saturating_sub(kept.len());
+                    let room = keep.saturating_sub(kept.len());
                     kept.extend_from_slice(&buf[..n.min(room)]);
                 }
             }
@@ -105,6 +110,85 @@ fn drain(mut r: impl Read + Send + 'static) -> mpsc::Receiver<String> {
         let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
     });
     rx
+}
+
+/// The environment a bounded child gets.
+#[derive(Clone, Copy)]
+enum ChildEnv {
+    /// Cleared, then `PATH=/usr/local/bin:/usr/bin` and `LC_ALL=C`.
+    Clean,
+    /// This process's own, unchanged (`gh`'s login is the driver user's).
+    Keep,
+}
+
+/// Runs `prog` (an absolute path) with `args`: stdin `/dev/null`, its own process group, at
+/// most `timeout`, keeping `keep` bytes of each output. On the deadline the whole group is
+/// killed and the error is `<label> did not finish in <n> s`.
+fn run_bounded(
+    prog: &Path,
+    args: &[String],
+    label: &str,
+    child_env: ChildEnv,
+    timeout: Duration,
+    keep: usize,
+) -> Result<Ran, String> {
+    if !prog.is_absolute() {
+        return Err(format!("{} is not an absolute path", prog.display()));
+    }
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    if let ChildEnv::Clean = child_env {
+        cmd.env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin")
+            .env("LC_ALL", "C");
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Its own process group, so a timeout kills grandchildren too.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("{label}: {e}"))?;
+    let pgid = nix::unistd::Pid::from_raw(child.id() as i32);
+    let out = child.stdout.take().map(|r| drain(r, keep));
+    let err = child.stderr.take().map(|r| drain(r, keep));
+    let start = Instant::now();
+    let timed_out = || {
+        let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+        format!("{label} did not finish in {} s", timeout.as_secs())
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => return Err(format!("{label}: {e}")),
+        }
+        if start.elapsed() >= timeout {
+            let msg = timed_out();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(msg);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The readers are bounded by the same deadline; one still open (a grandchild holds
+    // the pipe) is abandoned.
+    let read = |rx: Option<mpsc::Receiver<String>>| match rx {
+        None => Ok(String::new()),
+        Some(rx) => rx
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+            .map_err(|_| ()),
+    };
+    let (stdout, stderr) = match (read(out), read(err)) {
+        (Ok(o), Ok(e)) => (o, e),
+        _ => return Err(timed_out()),
+    };
+    Ok(Ran {
+        code: status.code(),
+        stdout,
+        stderr,
+    })
 }
 
 impl Runner for SystemRunner {
@@ -115,56 +199,73 @@ impl Runner for SystemRunner {
         if !prog.starts_with('/') {
             return Err(format!("{prog} is not an absolute path"));
         }
-        let mut child = Command::new(prog)
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Its own process group, so a timeout kills grandchildren too.
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("{prog}: {e}"))?;
-        let pgid = nix::unistd::Pid::from_raw(child.id() as i32);
-        let out = child.stdout.take().map(drain);
-        let err = child.stderr.take().map(drain);
-        let start = Instant::now();
-        let timed_out = || {
-            let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
-            format!("{prog} did not finish in {} s", self.timeout.as_secs())
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) => {}
-                Err(e) => return Err(format!("{prog}: {e}")),
-            }
-            if start.elapsed() >= self.timeout {
-                let msg = timed_out();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(msg);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        // The readers are bounded by the same deadline; one still open (a grandchild holds
-        // the pipe) is abandoned.
-        let read = |rx: Option<mpsc::Receiver<String>>| match rx {
-            None => Ok(String::new()),
-            Some(rx) => rx
-                .recv_timeout(self.timeout.saturating_sub(start.elapsed()))
-                .map_err(|_| ()),
-        };
-        let (stdout, stderr) = match (read(out), read(err)) {
-            (Ok(o), Ok(e)) => (o, e),
-            _ => return Err(timed_out()),
-        };
-        Ok(Ran {
-            code: status.code(),
-            stdout,
-            stderr,
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        run_bounded(
+            Path::new(prog),
+            &args,
+            prog,
+            ChildEnv::Clean,
+            self.timeout,
+            KEEP,
+        )
+    }
+}
+
+/// How much of `gh`'s answer is kept: a workflow file's base64 or a page of 100 labels is well
+/// over `KEEP`. An answer cut short is unparseable, so an error, never a misread.
+const GH_KEEP: usize = 16 * 1024 * 1024;
+
+/// The `Gh` trait over `gh api`, as `GhCli` runs it (the same arguments, the driver user's own
+/// environment for its login, failures parsed the same way), but with stdin `/dev/null`, in
+/// its own process group and bounded: a `gh` that hangs is killed at `timeout` and the call is
+/// an error, `gh did not finish in <n> s`. `doctor` uses it; `run` keeps `GhCli`.
+pub struct BoundedGh {
+    /// `/usr/bin/gh`; a test's stand-in in tests.
+    pub program: PathBuf,
+    pub timeout: Duration,
+}
+
+impl BoundedGh {
+    pub fn new() -> BoundedGh {
+        BoundedGh {
+            program: PathBuf::from("/usr/bin/gh"),
+            timeout: CHILD_TIMEOUT,
+        }
+    }
+}
+
+impl Default for BoundedGh {
+    fn default() -> Self {
+        BoundedGh::new()
+    }
+}
+
+impl Gh for BoundedGh {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        let ran = run_bounded(
+            &self.program,
+            &gh_cli_args(method, path, fields),
+            "gh",
+            ChildEnv::Keep,
+            self.timeout,
+            GH_KEEP,
+        )
+        .map_err(|message| GhError {
+            status: None,
+            message,
+        })?;
+        if ran.code != Some(0) {
+            return Err(parse_failure(&ran.stdout, &ran.stderr));
+        }
+        if ran.stdout.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&ran.stdout).map_err(|e| GhError {
+            status: None,
+            message: format!(
+                "unparseable answer: {e}: {}",
+                ran.stdout.chars().take(200).collect::<String>()
+            ),
         })
     }
 }

@@ -13,6 +13,7 @@ use crate::driver::{
 };
 use crate::events::{EventLog, rfc3339};
 use crate::gate::run::{Clock, SystemClock};
+use crate::github::Gh;
 use crate::github::cli::GhCli;
 use crate::guard::CONFIG_DIR;
 use crate::notify::{Notifier, Ntfy, SilenceWatch};
@@ -177,7 +178,7 @@ fn systemctl(action: &str, build: &str) -> Result<(), String> {
 pub(crate) fn with_real_preflight<T>(
     cfg: &BuildConfig,
     paths: &StatePaths,
-    gh: &GhCli,
+    gh: &dyn Gh,
     protected: &Protected,
     f: impl FnOnce(&Preflight) -> T,
 ) -> T {

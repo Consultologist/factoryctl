@@ -1,6 +1,7 @@
 //! `factoryctl doctor <build>`: checks everything the build depends on. Fully as root; the
 //! driver user's half alone as the driver user; anyone else is told how to run it.
 
+pub mod github;
 pub mod local;
 pub mod probe;
 pub mod remote;
@@ -11,12 +12,11 @@ pub mod sys;
 use crate::commands::run::{real_env, with_real_preflight};
 use crate::commands::{self, ColorChoice, Style};
 use crate::driver::{ConfigMeta, Preflight, READ_ONLY_CHECKS, SystemMeta, read_only_checks};
-use crate::github::cli::GhCli;
 use crate::protected::Protected;
 use crate::session::SocketStarter;
 use report::Report;
 use std::process::ExitCode;
-use sys::{CHILD_TIMEOUT, Sys, SystemRunner, SystemUsers, Users};
+use sys::{BoundedGh, CHILD_TIMEOUT, Sys, SystemRunner, SystemUsers, Users};
 
 /// `run`'s read-only checks, one line each in `READ_ONLY_CHECKS` order: `✓ <name>`, or one
 /// `✗ <name>: <problem>` per problem (a build user's process too, as for `run`). A problem
@@ -45,8 +45,14 @@ pub fn run_rows(
     }
 }
 
-/// The driver half's `run` section, with `Preflight` built as `run` builds it.
-fn run_section(cfg: &crate::config::BuildConfig, paths: &crate::state::StatePaths, r: &mut Report) {
+/// The driver half's `run` section, with `Preflight` built as `run` builds it (but with the
+/// bounded `gh`).
+fn run_section(
+    cfg: &crate::config::BuildConfig,
+    paths: &crate::state::StatePaths,
+    gh: &BoundedGh,
+    r: &mut Report,
+) {
     let protected = match Protected::for_build(cfg) {
         Ok(p) => p,
         Err(e) => {
@@ -57,7 +63,7 @@ fn run_section(cfg: &crate::config::BuildConfig, paths: &crate::state::StatePath
             return;
         }
     };
-    with_real_preflight(cfg, paths, &GhCli, &protected, |p| {
+    with_real_preflight(cfg, paths, gh, &protected, |p| {
         run_rows(p, &real_env, &SystemMeta, r)
     });
 }
@@ -96,7 +102,9 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
         };
         local::driver_rows(&sys, &cfg, &paths, &mut report);
         service::driver_rows(&sys, &cfg, &mut report);
-        run_section(&cfg, &paths, &mut report);
+        let gh = BoundedGh::new();
+        run_section(&cfg, &paths, &gh, &mut report);
+        github::driver_rows(&gh, &cfg, sys.now, &mut report);
         remote::driver_rows(&cfg, &paths, &SocketStarter::for_build(build), &mut report);
         if !after_root {
             report.finish_reminder(build);
