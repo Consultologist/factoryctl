@@ -67,6 +67,19 @@ impl<'a> Report<'a> {
         self.write(&s);
     }
 
+    /// A heading: a plain line with no mark, escaped as every text here is. It is not a check:
+    /// it never changes `failed()`, except that a write error fails.
+    pub fn heading(&mut self, text: &str) {
+        let s = format!("{}\n", clean(text, "\n"));
+        self.write(&s);
+    }
+
+    /// Another process's check failed and wrote its own line (the driver half, run as a child):
+    /// the report fails with no line of its own.
+    pub fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
     /// A check only root can make: collected for the reminder, not written.
     pub fn needs_root(&mut self, name: &str) {
         self.needs_root.push(name.to_string());

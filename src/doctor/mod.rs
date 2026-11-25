@@ -1,6 +1,7 @@
 //! `factoryctl doctor <build>`: checks everything the build depends on. Fully as root; the
 //! driver user's half alone as the driver user; anyone else is told how to run it.
 
+pub mod drop;
 pub mod github;
 pub mod local;
 pub mod probe;
@@ -84,9 +85,35 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
     let uid = nix::unistd::getuid().as_raw();
     let driver_uid = SystemUsers.user(driver).map(|u| u.uid);
     let mut stdout = std::io::stdout();
-    let mut report = Report::new(&mut stdout, Style::for_stdout(choice));
+    let style = Style::for_stdout(choice);
+    let mut report = Report::new(&mut stdout, style);
     if uid == 0 {
-        // The root half and the child that runs the driver half come in a later task.
+        let runner = SystemRunner {
+            timeout: CHILD_TIMEOUT,
+        };
+        let sys = Sys {
+            root: std::path::Path::new("/"),
+            owner: 0,
+            users: &SystemUsers,
+            runner: &runner,
+            env: &real_env,
+            now: time::OffsetDateTime::now_utc(),
+            uid,
+        };
+        let exe = std::env::current_exe().map_err(|e| format!("its own path is unknown: {e}"));
+        let exe = exe.and_then(|p| crate::service::home::check_tool(&p).map(|()| p));
+        // The child's environment is cleared (no NO_COLOR), so it is told the parent's resolved
+        // choice, never `auto`.
+        let color = if style.color { "always" } else { "never" };
+        drop::root_then_driver(
+            &sys,
+            &cfg,
+            &SystemUsers,
+            exe.as_deref().map_err(String::as_str),
+            color,
+            &|mut c| c.status(),
+            &mut report,
+        );
     } else if driver_uid == Some(uid) {
         // The driver half's sections, in order; later tasks add theirs around `run`'s.
         let runner = SystemRunner {
