@@ -113,8 +113,10 @@ fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<Strin
 }
 
 /// Kills, with `SIGKILL`, the process group led by `pid` (a child started as its group's
-/// leader: `process_group(0)`, or `setsid` before exec).
-pub(crate) fn kill_group(pid: u32) {
+/// leader: `process_group(0)`, or `setsid` before exec). Called only while the leader is not
+/// yet reaped (alive, or a zombie this process has not waited for), so the pgid cannot have
+/// been reused.
+fn kill_group(pid: u32) {
     if let Ok(raw) = i32::try_from(pid) {
         let _ = nix::sys::signal::killpg(
             nix::unistd::Pid::from_raw(raw),
@@ -123,25 +125,88 @@ pub(crate) fn kill_group(pid: u32) {
     }
 }
 
-/// Waits for `child`, a process group's leader, until `timeout` after `start`. At the deadline
-/// its whole group is killed, the child is killed and reaped, and the answer is `Ok(None)`.
-pub(crate) fn wait_or_kill(
+/// Whether `pid`, our child, has exited, without reaping it (`WNOWAIT`): it stays a zombie, so
+/// its pid and its process group's id cannot be reused until it is reaped.
+fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    let raw = i32::try_from(pid).map_err(|_| std::io::Error::other("pid out of range"))?;
+    match waitid(
+        Id::Pid(nix::unistd::Pid::from_raw(raw)),
+        WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+    ) {
+        Ok(WaitStatus::StillAlive) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(e) => Err(std::io::Error::from(e)),
+    }
+}
+
+/// How a bounded child ended.
+pub(crate) enum GroupEnd<T> {
+    /// It exited, and every reader finished: its status and the readers' results, in order.
+    Done(ExitStatus, Vec<T>),
+    /// The deadline passed (the child, or a reader whose pipe a grandchild holds): the group
+    /// was killed, then the child reaped.
+    TimedOut,
+}
+
+/// Waits for `child`, a process group's leader, and for `readers` (each sends once, when its
+/// pipe closes), all within `timeout` after `start`. The order makes a group kill safe: the
+/// child's exit is seen without reaping it (`waitid` with `WNOWAIT`), the readers are waited
+/// for, the group is killed if the deadline passed or a reader is still open, and only then is
+/// the child reaped. No group kill is ever sent after the reap.
+pub(crate) fn wait_group<T>(
     child: &mut Child,
     start: Instant,
     timeout: Duration,
-) -> std::io::Result<Option<ExitStatus>> {
+    readers: Vec<mpsc::Receiver<T>>,
+) -> std::io::Result<GroupEnd<T>> {
+    wait_group_with(child, start, timeout, readers, &kill_group)
+}
+
+/// [`wait_group`] with the group kill given (a test records when it is called).
+fn wait_group_with<T>(
+    child: &mut Child,
+    start: Instant,
+    timeout: Duration,
+    readers: Vec<mpsc::Receiver<T>>,
+    kill: &dyn Fn(u32),
+) -> std::io::Result<GroupEnd<T>> {
+    let pid = child.id();
+    // Kill the group (the leader is unreaped here), then the child, then reap it.
+    let kill_then_reap = |child: &mut Child| {
+        kill(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     loop {
-        if let Some(s) = child.try_wait()? {
-            return Ok(Some(s));
+        match exited_unreaped(pid) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => {
+                kill_then_reap(child);
+                return Err(e);
+            }
         }
         if start.elapsed() >= timeout {
-            kill_group(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
+            kill_then_reap(child);
+            return Ok(GroupEnd::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let mut got = Vec::with_capacity(readers.len());
+    for rx in readers {
+        match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+            Ok(v) => got.push(v),
+            Err(_) => {
+                // A grandchild still holds the pipe: the group is killed while its leader is
+                // still an unreaped zombie, then the leader is reaped.
+                kill_then_reap(child);
+                return Ok(GroupEnd::TimedOut);
+            }
+        }
+    }
+    let status = child.wait()?;
+    Ok(GroupEnd::Done(status, got))
 }
 
 /// The environment a bounded child gets.
@@ -182,31 +247,24 @@ fn run_bounded(
         .process_group(0)
         .spawn()
         .map_err(|e| format!("{label}: {e}"))?;
-    let out = child.stdout.take().map(|r| drain(r, keep));
-    let err = child.stderr.take().map(|r| drain(r, keep));
+    let readers: Vec<_> = [
+        child.stdout.take().map(|r| drain(r, keep)),
+        child.stderr.take().map(|r| drain(r, keep)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let start = Instant::now();
-    let pid = child.id();
-    let timed_out = || {
-        kill_group(pid);
-        format!("{label} did not finish in {} s", timeout.as_secs())
-    };
-    let status = match wait_or_kill(&mut child, start, timeout) {
-        Ok(Some(s)) => s,
-        Ok(None) => return Err(timed_out()),
+    let (status, mut texts) = match wait_group(&mut child, start, timeout, readers) {
+        Ok(GroupEnd::Done(status, texts)) => (status, texts.into_iter()),
+        Ok(GroupEnd::TimedOut) => {
+            return Err(format!("{label} did not finish in {} s", timeout.as_secs()));
+        }
         Err(e) => return Err(format!("{label}: {e}")),
     };
-    // The readers are bounded by the same deadline; one still open (a grandchild holds
-    // the pipe) is abandoned.
-    let read = |rx: Option<mpsc::Receiver<String>>| match rx {
-        None => Ok(String::new()),
-        Some(rx) => rx
-            .recv_timeout(timeout.saturating_sub(start.elapsed()))
-            .map_err(|_| ()),
-    };
-    let (stdout, stderr) = match (read(out), read(err)) {
-        (Ok(o), Ok(e)) => (o, e),
-        _ => return Err(timed_out()),
-    };
+    // Both pipes were set to `piped`, so both readers exist, in this order.
+    let stdout = texts.next().unwrap_or_default();
+    let stderr = texts.next().unwrap_or_default();
     Ok(Ran {
         code: status.code(),
         stdout,
@@ -310,5 +368,83 @@ impl Sys<'_> {
     /// `root` joined with the path's text after its leading "/".
     pub fn at(&self, path: &str) -> PathBuf {
         self.root.join(path.trim_start_matches('/'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The group kill is only ever sent while the leader is unreaped: at the kill, the child's
+    /// `/proc` entry (alive or a zombie) still exists, and `try_wait` has not yet taken it.
+    fn kills_before_reap(script: &str) {
+        let mut child = Command::new("/usr/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let readers = vec![drain(child.stdout.take().unwrap(), 16)];
+        let seen = Mutex::new(Vec::new());
+        let kill = |p: u32| {
+            let proc = Path::new("/proc").join(p.to_string());
+            seen.lock().unwrap().push((p, proc.exists()));
+            kill_group(p);
+        };
+        let end = wait_group_with(
+            &mut child,
+            Instant::now(),
+            Duration::from_millis(300),
+            readers,
+            &kill,
+        )
+        .unwrap();
+        assert!(matches!(end, GroupEnd::TimedOut));
+        assert_eq!(seen.into_inner().unwrap(), vec![(pid, true)]);
+    }
+
+    #[test]
+    fn no_group_kill_after_reap_when_a_grandchild_holds_the_pipe() {
+        // The leader exits at once; only the grandchild keeps the pipe open.
+        kills_before_reap("/usr/bin/sleep 30 &");
+    }
+
+    #[test]
+    fn no_group_kill_after_reap_at_the_deadline() {
+        kills_before_reap("/usr/bin/sleep 30");
+    }
+
+    #[test]
+    fn no_group_kill_when_all_is_done() {
+        let mut child = Command::new("/usr/bin/sh")
+            .args(["-c", "echo hi"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let readers = vec![drain(child.stdout.take().unwrap(), 16)];
+        let called = Mutex::new(false);
+        let kill = |_: u32| *called.lock().unwrap() = true;
+        let end = wait_group_with(
+            &mut child,
+            Instant::now(),
+            Duration::from_secs(10),
+            readers,
+            &kill,
+        )
+        .unwrap();
+        match end {
+            GroupEnd::Done(s, texts) => {
+                assert_eq!(s.code(), Some(0));
+                assert_eq!(texts, vec!["hi\n".to_string()]);
+            }
+            GroupEnd::TimedOut => panic!("timed out"),
+        }
+        assert!(!*called.lock().unwrap());
     }
 }

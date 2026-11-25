@@ -13,7 +13,7 @@ use nix::unistd::{Gid, Uid};
 
 use super::report::Report;
 use super::root::root_rows;
-use super::sys::{Sys, UserInfo, Users, kill_group, wait_or_kill};
+use super::sys::{GroupEnd, Sys, UserInfo, Users, wait_group};
 use crate::commands::Style;
 use crate::config::BuildConfig;
 use crate::service::escape_text;
@@ -173,7 +173,6 @@ pub fn run_child(
         Err(e) => return ChildEnd::NotStarted(e),
     };
     let start = Instant::now();
-    let pid = child.id();
     let copied: Vec<_> = [
         child.stdout.take().map(|r| copy_lines(r, out, Some(style))),
         child.stderr.take().map(|r| copy_lines(r, err, None)),
@@ -181,27 +180,13 @@ pub fn run_child(
     .into_iter()
     .flatten()
     .collect();
-    let status = match wait_or_kill(&mut child, start, timeout) {
-        Ok(Some(s)) => s,
-        Ok(None) => return ChildEnd::TimedOut(timeout),
-        Err(e) => {
-            kill_group(pid);
-            let _ = child.kill();
-            let _ = child.wait();
-            return ChildEnd::Lost(e);
-        }
-    };
-    for rx in copied {
-        if rx
-            .recv_timeout(timeout.saturating_sub(start.elapsed()))
-            .is_err()
-        {
-            // A grandchild still holds the pipe: its group is killed, the copier abandoned.
-            kill_group(pid);
-            return ChildEnd::TimedOut(timeout);
-        }
+    // The shared wait: the group is killed (at the deadline, or when a grandchild still holds a
+    // pipe) only while the child is unreaped, and the child is reaped after.
+    match wait_group(&mut child, start, timeout, copied) {
+        Ok(GroupEnd::Done(status, _)) => ChildEnd::Exited(status),
+        Ok(GroupEnd::TimedOut) => ChildEnd::TimedOut(timeout),
+        Err(e) => ChildEnd::Lost(e),
     }
-    ChildEnd::Exited(status)
 }
 
 /// A duration as the report says it: whole minutes when it is some, else seconds.
@@ -258,6 +243,16 @@ pub fn driver_half(
         return;
     };
     let groups = users.groups_of(&driver);
+    if groups.contains(&0) {
+        r.fail(
+            "driver half",
+            &format!(
+                "the driver user {name} is in the root group (gid 0); it must be an \
+                 unprivileged account. {not_run}"
+            ),
+        );
+        return;
+    }
     if !groups.contains(&drivers_gid) {
         r.fail(
             "driver half",

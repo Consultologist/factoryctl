@@ -527,3 +527,13 @@ fn run_child_not_started() {
     );
     assert!(matches!(end, ChildEnd::NotStarted(_)));
 }
+
+#[test]
+fn driver_in_root_group_is_refused() {
+    let mut users = healthy_users();
+    users.groups.push(("root".into(), 0, vec!["driver".into()]));
+    refused(
+        users,
+        "the driver user driver is in the root group (gid 0); it must be an unprivileged account",
+    );
+}
