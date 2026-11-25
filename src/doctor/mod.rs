@@ -70,6 +70,33 @@ fn run_section(
     });
 }
 
+/// Who `doctor` runs as, and so what it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAs {
+    /// Root: the root half, then the driver half as the driver user.
+    Root,
+    /// Root with `--after-root`, the flag of the child root starts: refused, nothing run.
+    RefuseAfterRoot,
+    /// The driver user: the driver half.
+    Driver,
+    /// Anyone else: refused.
+    Other,
+}
+
+pub fn run_as(uid: u32, driver_uid: Option<u32>, after_root: bool) -> RunAs {
+    if uid == 0 {
+        if after_root {
+            RunAs::RefuseAfterRoot
+        } else {
+            RunAs::Root
+        }
+    } else if driver_uid == Some(uid) {
+        RunAs::Driver
+    } else {
+        RunAs::Other
+    }
+}
+
 pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCode {
     let (cfg, paths) = match commands::load(build) {
         Ok(loaded) => loaded,
@@ -87,7 +114,16 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
     let mut stdout = std::io::stdout();
     let style = Style::for_stdout(choice);
     let mut report = Report::new(&mut stdout, style);
-    if uid == 0 {
+    let run = run_as(uid, driver_uid, after_root);
+    if run == RunAs::RefuseAfterRoot {
+        eprintln!(
+            "{} --after-root is for the child doctor starts as the driver user, never for root; \
+             run sudo factoryctl doctor {build}.",
+            Style::for_stderr(choice).red("factoryctl: error:")
+        );
+        return ExitCode::from(1);
+    }
+    if run == RunAs::Root {
         let runner = SystemRunner {
             timeout: CHILD_TIMEOUT,
         };
@@ -102,19 +138,25 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
         };
         let exe = std::env::current_exe().map_err(|e| format!("its own path is unknown: {e}"));
         let exe = exe.and_then(|p| crate::service::home::check_tool(&p).map(|()| p));
-        // The child's environment is cleared (no NO_COLOR), so it is told the parent's resolved
-        // choice, never `auto`.
-        let color = if style.color { "always" } else { "never" };
+        // The child is told `--color never` and holds no terminal; its lines come back through
+        // pipes, escaped, with their marks painted in this process's style.
         drop::root_then_driver(
             &sys,
             &cfg,
             &SystemUsers,
             exe.as_deref().map_err(String::as_str),
-            color,
-            &|mut c| c.status(),
+            &|c| {
+                drop::run_child(
+                    c,
+                    style,
+                    std::io::stdout(),
+                    std::io::stderr(),
+                    drop::DRIVER_HALF_TIMEOUT,
+                )
+            },
             &mut report,
         );
-    } else if driver_uid == Some(uid) {
+    } else if run == RunAs::Driver {
         // The driver half's sections, in order; later tasks add theirs around `run`'s.
         let runner = SystemRunner {
             timeout: CHILD_TIMEOUT,

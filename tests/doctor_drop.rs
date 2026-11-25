@@ -6,15 +6,21 @@ mod common;
 
 use common::{FakeUsers, ScriptedRunner, healthy_users};
 use factoryctl::commands::{ColorChoice, Style};
-use factoryctl::doctor::drop::{driver_command, driver_env, driver_half, root_then_driver};
+use factoryctl::doctor::drop::{
+    ChildEnd, DRIVER_HALF_TIMEOUT, driver_command, driver_env, driver_half, root_then_driver,
+    run_child,
+};
 use factoryctl::doctor::report::Report;
 use factoryctl::doctor::sys::{Sys, UserInfo};
+use factoryctl::doctor::{RunAs, run_as};
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 fn driver() -> UserInfo {
     UserInfo {
@@ -79,27 +85,27 @@ fn command_cwd_is_driver_home() {
     assert_eq!(cmd.get_current_dir(), Some(Path::new("/home/driver")));
 }
 
-/// A spawn that records the command it was given and answers `status`.
+/// A spawn that records the command it was given and answers with `end`.
 struct FakeSpawn {
-    status: io::Result<ExitStatus>,
+    end: RefCell<Option<ChildEnd>>,
     calls: RefCell<Vec<Vec<String>>>,
 }
 
 impl FakeSpawn {
-    fn exits(raw: i32) -> FakeSpawn {
+    fn ends(end: ChildEnd) -> FakeSpawn {
         FakeSpawn {
-            status: Ok(ExitStatus::from_raw(raw)),
+            end: RefCell::new(Some(end)),
             calls: RefCell::new(Vec::new()),
         }
     }
-    fn spawn(&self, cmd: Command) -> io::Result<ExitStatus> {
+    fn exits(raw: i32) -> FakeSpawn {
+        FakeSpawn::ends(ChildEnd::Exited(ExitStatus::from_raw(raw)))
+    }
+    fn spawn(&self, cmd: Command) -> ChildEnd {
         let mut argv = vec![cmd.get_program().to_string_lossy().into_owned()];
         argv.extend(cmd.get_args().map(|a| a.to_string_lossy().into_owned()));
         self.calls.borrow_mut().push(argv);
-        match &self.status {
-            Ok(s) => Ok(*s),
-            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-        }
+        self.end.borrow_mut().take().expect("spawned once")
     }
 }
 
@@ -111,7 +117,7 @@ fn half(users: &FakeUsers, exe: Result<&Path, &str>, spawn: &FakeSpawn) -> (Stri
     let failed;
     {
         let mut r = Report::new(&mut buf, plain());
-        driver_half(users, &cfg, exe, "never", &|c| spawn.spawn(c), &mut r);
+        driver_half(users, &cfg, exe, &|c| spawn.spawn(c), &mut r);
         failed = r.failed();
     }
     (String::from_utf8(buf).unwrap(), failed)
@@ -179,10 +185,7 @@ fn child_other_code_fails_naming_it() {
 
 #[test]
 fn spawn_error_fails() {
-    let spawn = FakeSpawn {
-        status: Err(io::Error::from_raw_os_error(1)),
-        calls: RefCell::new(Vec::new()),
-    };
+    let spawn = FakeSpawn::ends(ChildEnd::NotStarted(io::Error::from_raw_os_error(1)));
     let (out, failed) = half(&healthy_users(), exe(), &spawn);
     assert!(failed);
     assert!(out.contains("✗ driver half: "), "{out}");
@@ -259,15 +262,7 @@ fn root_then_driver_writes_root_heading_first_and_skips_spawn_without_driver() {
     let failed;
     {
         let mut r = Report::new(&mut buf, plain());
-        root_then_driver(
-            &sys,
-            &cfg,
-            &users,
-            exe(),
-            "never",
-            &|c| spawn.spawn(c),
-            &mut r,
-        );
+        root_then_driver(&sys, &cfg, &users, exe(), &|c| spawn.spawn(c), &mut r);
         failed = r.failed();
     }
     let out = String::from_utf8(buf).unwrap();
@@ -303,15 +298,7 @@ fn root_then_driver_spawns_after_the_root_rows() {
     let mut buf = Vec::new();
     {
         let mut r = Report::new(&mut buf, plain());
-        root_then_driver(
-            &sys,
-            &cfg,
-            &users,
-            exe(),
-            "never",
-            &|c| spawn.spawn(c),
-            &mut r,
-        );
+        root_then_driver(&sys, &cfg, &users, exe(), &|c| spawn.spawn(c), &mut r);
     }
     let out = String::from_utf8(buf).unwrap();
     assert_eq!(spawn.calls.borrow().len(), 1);
@@ -337,4 +324,206 @@ fn heading_is_escaped_and_does_not_fail() {
     let out = String::from_utf8(buf).unwrap();
     assert!(!out.contains('\x1b'), "{out:?}");
     assert!(!failed);
+}
+
+#[test]
+fn child_timeout_fails_naming_the_limit() {
+    let spawn = FakeSpawn::ends(ChildEnd::TimedOut(DRIVER_HALF_TIMEOUT));
+    let (out, failed) = half(&healthy_users(), exe(), &spawn);
+    assert!(failed);
+    assert!(
+        out.contains("✗ driver half: did not finish in 10 min"),
+        "{out}"
+    );
+}
+
+#[test]
+fn driver_half_timeout_is_ten_minutes() {
+    assert_eq!(DRIVER_HALF_TIMEOUT, Duration::from_secs(600));
+}
+
+fn refused(users: FakeUsers, want: &str) {
+    let spawn = FakeSpawn::exits(0);
+    let (out, failed) = half(&users, exe(), &spawn);
+    assert!(failed);
+    assert!(spawn.calls.borrow().is_empty(), "{out}");
+    assert!(out.starts_with("✗ driver half: "), "{out}");
+    assert!(out.contains(want), "{out}");
+    assert!(
+        out.contains("the driver user's checks were not run"),
+        "{out}"
+    );
+}
+
+#[test]
+fn driver_with_uid_0_is_refused() {
+    let mut users = healthy_users();
+    users
+        .users
+        .iter_mut()
+        .find(|u| u.name == "driver")
+        .unwrap()
+        .uid = 0;
+    refused(
+        users,
+        "the driver user driver has uid/gid 0; it must be an unprivileged account",
+    );
+}
+
+#[test]
+fn driver_with_gid_0_is_refused() {
+    let mut users = healthy_users();
+    users
+        .users
+        .iter_mut()
+        .find(|u| u.name == "driver")
+        .unwrap()
+        .gid = 0;
+    refused(
+        users,
+        "the driver user driver has uid/gid 0; it must be an unprivileged account",
+    );
+}
+
+#[test]
+fn driver_outside_drivers_group_is_refused() {
+    let mut users = healthy_users();
+    for g in users.groups.iter_mut() {
+        g.2.retain(|m| m != "driver");
+    }
+    refused(
+        users,
+        "driver is not in factoryctl-drivers (sudo usermod -aG factoryctl-drivers driver)",
+    );
+}
+
+#[test]
+fn after_root_as_root_is_refused() {
+    assert_eq!(run_as(0, Some(1001), true), RunAs::RefuseAfterRoot);
+    assert_eq!(run_as(0, Some(1001), false), RunAs::Root);
+    assert_eq!(run_as(0, None, false), RunAs::Root);
+    assert_eq!(run_as(1001, Some(1001), true), RunAs::Driver);
+    assert_eq!(run_as(1001, Some(1001), false), RunAs::Driver);
+    assert_eq!(run_as(1002, Some(1001), false), RunAs::Other);
+    assert_eq!(run_as(1002, None, true), RunAs::Other);
+}
+
+/// A writer the test reads after the copier threads are done.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Shared {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A stand-in child (no drop: that needs root) in its own process group, as `setsid` makes it.
+fn stand_in(script: &str) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new("/usr/bin/sh");
+    c.args(["-c", script]).process_group(0);
+    c
+}
+
+#[test]
+fn run_child_copies_escaped_lines_and_the_last_unterminated_one() {
+    let (out, err) = (Shared::default(), Shared::default());
+    let end = run_child(
+        stand_in(r"printf '\033[31mX\n\342\234\223 ok\nlast'; printf 'e\033\n' >&2"),
+        plain(),
+        out.clone(),
+        err.clone(),
+        Duration::from_secs(10),
+    );
+    assert!(matches!(end, ChildEnd::Exited(s) if s.code() == Some(0)));
+    let o = out.bytes();
+    let e = err.bytes();
+    assert!(!o.contains(&0x1b), "{o:?}");
+    assert!(!e.contains(&0x1b), "{e:?}");
+    let o = String::from_utf8(o).unwrap();
+    assert_eq!(o, "\\x1b[31mX\n✓ ok\nlast\n");
+    assert_eq!(String::from_utf8(e).unwrap(), "e\\x1b\n");
+}
+
+#[test]
+fn run_child_paints_the_marks_with_the_parents_style() {
+    let out = Shared::default();
+    let end = run_child(
+        stand_in(r"printf '\342\234\223 a\n\342\234\227 b: fix\n! c: w\n'"),
+        Style::resolve(ColorChoice::Always, false, None),
+        out.clone(),
+        Shared::default(),
+        Duration::from_secs(10),
+    );
+    assert!(matches!(end, ChildEnd::Exited(_)));
+    let o = String::from_utf8(out.bytes()).unwrap();
+    assert_eq!(
+        o,
+        "\x1b[32m✓\x1b[0m a\n\x1b[31m✗\x1b[0m b: fix\n\x1b[33m!\x1b[0m c: w\n"
+    );
+}
+
+#[test]
+fn run_child_passes_the_exit_code() {
+    let end = run_child(
+        stand_in("exit 1"),
+        plain(),
+        Shared::default(),
+        Shared::default(),
+        Duration::from_secs(10),
+    );
+    assert!(matches!(end, ChildEnd::Exited(s) if s.code() == Some(1)));
+}
+
+#[test]
+fn run_child_kills_the_group_at_the_deadline() {
+    let start = Instant::now();
+    // A grandchild holds the pipes too: the group is killed, not only the child.
+    let end = run_child(
+        stand_in("/usr/bin/sleep 30 & /usr/bin/sleep 30"),
+        plain(),
+        Shared::default(),
+        Shared::default(),
+        Duration::from_millis(300),
+    );
+    assert!(matches!(end, ChildEnd::TimedOut(_)));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn run_child_bounds_a_grandchild_holding_the_pipe() {
+    let start = Instant::now();
+    // The child exits at once; its grandchild keeps the pipe open past the deadline.
+    let end = run_child(
+        stand_in("/usr/bin/sleep 30 &"),
+        plain(),
+        Shared::default(),
+        Shared::default(),
+        Duration::from_millis(300),
+    );
+    assert!(matches!(end, ChildEnd::TimedOut(_)));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn run_child_not_started() {
+    let end = run_child(
+        Command::new("/nonexistent/factoryctl"),
+        plain(),
+        Shared::default(),
+        Shared::default(),
+        Duration::from_secs(1),
+    );
+    assert!(matches!(end, ChildEnd::NotStarted(_)));
 }

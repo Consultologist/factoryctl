@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,38 @@ fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<Strin
     rx
 }
 
+/// Kills, with `SIGKILL`, the process group led by `pid` (a child started as its group's
+/// leader: `process_group(0)`, or `setsid` before exec).
+pub(crate) fn kill_group(pid: u32) {
+    if let Ok(raw) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+/// Waits for `child`, a process group's leader, until `timeout` after `start`. At the deadline
+/// its whole group is killed, the child is killed and reaped, and the answer is `Ok(None)`.
+pub(crate) fn wait_or_kill(
+    child: &mut Child,
+    start: Instant,
+    timeout: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(Some(s));
+        }
+        if start.elapsed() >= timeout {
+            kill_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The environment a bounded child gets.
 #[derive(Clone, Copy)]
 enum ChildEnv {
@@ -150,27 +182,18 @@ fn run_bounded(
         .process_group(0)
         .spawn()
         .map_err(|e| format!("{label}: {e}"))?;
-    let pgid = nix::unistd::Pid::from_raw(child.id() as i32);
     let out = child.stdout.take().map(|r| drain(r, keep));
     let err = child.stderr.take().map(|r| drain(r, keep));
     let start = Instant::now();
+    let pid = child.id();
     let timed_out = || {
-        let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+        kill_group(pid);
         format!("{label} did not finish in {} s", timeout.as_secs())
     };
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {}
-            Err(e) => return Err(format!("{label}: {e}")),
-        }
-        if start.elapsed() >= timeout {
-            let msg = timed_out();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(msg);
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let status = match wait_or_kill(&mut child, start, timeout) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Err(timed_out()),
+        Err(e) => return Err(format!("{label}: {e}")),
     };
     // The readers are bounded by the same deadline; one still open (a grandchild holds
     // the pipe) is abandoned.

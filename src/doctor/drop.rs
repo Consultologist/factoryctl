@@ -2,23 +2,45 @@
 //! driver user (its uid, gid and supplementary groups, a clean environment), one report and one
 //! exit code for both.
 
-use std::io;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use nix::unistd::{Gid, Uid};
 
 use super::report::Report;
 use super::root::root_rows;
-use super::sys::{Sys, UserInfo, Users};
+use super::sys::{Sys, UserInfo, Users, kill_group, wait_or_kill};
+use crate::commands::Style;
 use crate::config::BuildConfig;
+use crate::service::escape_text;
 
 /// The group whose members may reach the session socket; the driver user must be in it.
 const DRIVERS_GROUP: &str = "factoryctl-drivers";
 
 /// The exit code of a child that could still become root after the drop: it never execs.
 const STILL_ROOT: i32 = 126;
+
+/// How long the driver half may take, all its checks together, before its process group is
+/// killed.
+pub const DRIVER_HALF_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The longest line copied from the child as one; a longer one is cut into several.
+const LINE_MAX: u64 = 64 * 1024;
+
+/// How the driver half's child ended.
+#[derive(Debug)]
+pub enum ChildEnd {
+    Exited(ExitStatus),
+    /// Killed, with its process group, at this deadline.
+    TimedOut(Duration),
+    NotStarted(io::Error),
+    /// Started, but waiting for it failed; its process group was killed.
+    Lost(io::Error),
+}
 
 /// The driver half's whole environment: nothing of root's reaches it.
 pub fn driver_env(driver: &UserInfo) -> Vec<(String, String)> {
@@ -34,7 +56,8 @@ pub fn driver_env(driver: &UserInfo) -> Vec<(String, String)> {
 /// The child that runs the driver half: `<exe> --color <when> doctor <build> --after-root`,
 /// with the environment cleared and set to HOME=<driver home>, USER and LOGNAME=<driver>,
 /// PATH=/usr/local/bin:/usr/bin, LANG=C.UTF-8; current folder the driver's home; stdin
-/// /dev/null; stdout and stderr inherited. The privilege drop is installed by `drop_to`.
+/// /dev/null; stdout and stderr pipes (`run_child` copies them), so the child never holds
+/// root's terminal. The privilege drop is installed by `drop_to`.
 pub fn driver_command(exe: &Path, build: &str, color: &str, driver: &UserInfo) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(["--color", color, "doctor", build, "--after-root"])
@@ -42,13 +65,15 @@ pub fn driver_command(exe: &Path, build: &str, color: &str, driver: &UserInfo) -
         .envs(driver_env(driver))
         .current_dir(&driver.home)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     cmd
 }
 
-/// Installs, through `pre_exec`, in this order: setgroups(groups), setgid(gid),
-/// setuid(uid); then a check that setuid(0) now fails, else the child exits 126 before exec.
+/// Installs, through `pre_exec`, in this order: setsid() (a new session with no controlling
+/// terminal, the child its process group's leader), setgroups(groups), setgid(gid),
+/// setuid(uid); then a check that setuid(0) and setgid(0) now fail, else the child exits 126
+/// before exec.
 /// `groups` is computed by the caller before the fork (getgrouplist allocates).
 pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
     // Every value the child needs is built here, before the fork.
@@ -56,15 +81,18 @@ pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
     let gid = Gid::from_raw(driver.gid);
     let uid = Uid::from_raw(driver.uid);
     let root = Uid::from_raw(0);
+    let root_gid = Gid::from_raw(0);
     // SAFETY: the closure runs in the forked child before exec. It calls only async-signal-safe
-    // functions (`setgroups`, `setgid`, `setuid`, `_exit`) on values built before the fork, and
-    // allocates nothing: an error becomes an `io::Error` from its raw errno, with no allocation.
+    // functions (`setsid`, `setgroups`, `setgid`, `setuid`, `_exit`) on values built before the
+    // fork, and allocates nothing: an error becomes an `io::Error` from its raw errno, with no
+    // allocation.
     unsafe {
         cmd.pre_exec(move || {
+            nix::unistd::setsid().map_err(io::Error::from)?;
             nix::unistd::setgroups(&groups).map_err(io::Error::from)?;
             nix::unistd::setgid(gid).map_err(io::Error::from)?;
             nix::unistd::setuid(uid).map_err(io::Error::from)?;
-            if nix::unistd::setuid(root).is_ok() {
+            if nix::unistd::setuid(root).is_ok() || nix::unistd::setgid(root_gid).is_ok() {
                 nix::libc::_exit(STILL_ROOT);
             }
             Ok(())
@@ -72,15 +100,130 @@ pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
     }
 }
 
-/// The driver half, run as root: looks up the driver user and its groups, then (when the binary
-/// passed its check, `exe`) spawns `driver_command` with `drop_to` through `spawn` and folds the
-/// child's exit into the report. A missing account means no spawn and a `✗`.
+/// Copies `from` to `to` line by line as the lines arrive, each escaped (no control character
+/// but the tab reaches the terminal) and ended with a line break, a last unterminated one too.
+/// With `style`, a line's leading mark (`✓`, `✗`, `!`) is painted in it. Signals the receiver
+/// when `from` closes.
+fn copy_lines(
+    from: impl Read + Send + 'static,
+    mut to: impl Write + Send + 'static,
+    style: Option<Style>,
+) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match (&mut from).take(LINE_MAX).read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+            }
+            let line = escape_text(&String::from_utf8_lossy(&buf));
+            let line = match style {
+                Some(st) => paint_mark(st, &line),
+                None => line,
+            };
+            if to
+                .write_all(format!("{line}\n").as_bytes())
+                .and_then(|()| to.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx
+}
+
+/// `line` with its leading report mark painted in `style`.
+fn paint_mark(style: Style, line: &str) -> String {
+    for (mark, paint) in [
+        ("✓", Style::green as fn(Style, &str) -> String),
+        ("✗", Style::red),
+        ("!", Style::yellow),
+    ] {
+        if let Some(rest) = line.strip_prefix(mark)
+            && rest.starts_with(' ')
+        {
+            return format!("{}{rest}", paint(style, mark));
+        }
+    }
+    line.to_string()
+}
+
+/// Runs the driver half's child: its stdout and stderr through pipes, copied to `out` and
+/// `err` line by line (escaped, the marks painted in `style`), so it never holds a terminal.
+/// The child must lead its own process group (`drop_to`'s `setsid`). At `timeout` the group is
+/// killed and the child reaped; a grandchild holding a pipe past it is killed the same way.
+pub fn run_child(
+    mut cmd: Command,
+    style: Style,
+    out: impl Write + Send + 'static,
+    err: impl Write + Send + 'static,
+    timeout: Duration,
+) -> ChildEnd {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ChildEnd::NotStarted(e),
+    };
+    let start = Instant::now();
+    let pid = child.id();
+    let copied: Vec<_> = [
+        child.stdout.take().map(|r| copy_lines(r, out, Some(style))),
+        child.stderr.take().map(|r| copy_lines(r, err, None)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let status = match wait_or_kill(&mut child, start, timeout) {
+        Ok(Some(s)) => s,
+        Ok(None) => return ChildEnd::TimedOut(timeout),
+        Err(e) => {
+            kill_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return ChildEnd::Lost(e);
+        }
+    };
+    for rx in copied {
+        if rx
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+            .is_err()
+        {
+            // A grandchild still holds the pipe: its group is killed, the copier abandoned.
+            kill_group(pid);
+            return ChildEnd::TimedOut(timeout);
+        }
+    }
+    ChildEnd::Exited(status)
+}
+
+/// A duration as the report says it: whole minutes when it is some, else seconds.
+fn say(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 && s.is_multiple_of(60) {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// The driver half, run as root: looks up the driver user and its groups, refuses a
+/// privileged driver or one outside `factoryctl-drivers`, then (when the binary passed its
+/// check, `exe`) runs `driver_command` with `drop_to` through `spawn` and folds the child's end
+/// into the report. Every refusal means no spawn and a `✗`. The child is always told
+/// `--color never`: its lines are painted again by `run_child` in the parent's style.
 pub fn driver_half(
     users: &dyn Users,
     cfg: &BuildConfig,
     exe: Result<&Path, &str>,
-    color: &str,
-    spawn: &dyn Fn(Command) -> io::Result<ExitStatus>,
+    spawn: &dyn Fn(Command) -> ChildEnd,
     r: &mut Report,
 ) {
     let name = &cfg.driver_user;
@@ -95,7 +238,17 @@ pub fn driver_half(
         );
         return;
     };
-    if users.group_gid(DRIVERS_GROUP).is_none() {
+    if driver.uid == 0 || driver.gid == 0 {
+        r.fail(
+            "driver half",
+            &format!(
+                "the driver user {name} has uid/gid 0; it must be an unprivileged account. \
+                 {not_run}"
+            ),
+        );
+        return;
+    }
+    let Some(drivers_gid) = users.group_gid(DRIVERS_GROUP) else {
         r.fail(
             "driver half",
             &format!(
@@ -103,8 +256,18 @@ pub fn driver_half(
             ),
         );
         return;
-    }
+    };
     let groups = users.groups_of(&driver);
+    if !groups.contains(&drivers_gid) {
+        r.fail(
+            "driver half",
+            &format!(
+                "{name} is not in {DRIVERS_GROUP} (sudo usermod -aG {DRIVERS_GROUP} {name}); \
+                 {not_run}"
+            ),
+        );
+        return;
+    }
     r.heading(&format!(
         "factoryctl doctor {}: the driver user's checks (as {name})",
         cfg.name
@@ -119,29 +282,38 @@ pub fn driver_half(
             return;
         }
     };
-    let mut cmd = driver_command(exe, &cfg.name, color, &driver);
+    let mut cmd = driver_command(exe, &cfg.name, "never", &driver);
     drop_to(&mut cmd, &driver, &groups);
+    let again = "run it again, and report it if it repeats";
     match spawn(cmd) {
-        Ok(status) => match (status.code(), status.signal()) {
+        ChildEnd::Exited(status) => match (status.code(), status.signal()) {
             (Some(0), _) => {}
             // The child wrote its own `✗` lines.
             (Some(1), _) => r.mark_failed(),
             (Some(code), _) => r.fail(
                 "driver half",
-                &format!("it ended with code {code}; run it again, and report it if it repeats"),
+                &format!("it ended with code {code}; {again}"),
             ),
             (None, Some(sig)) => r.fail(
                 "driver half",
-                &format!("it ended with signal {sig}; run it again, and report it if it repeats"),
+                &format!("it ended with signal {sig}; {again}"),
             ),
             (None, None) => r.fail(
                 "driver half",
                 "it ended with no code and no signal; run it again",
             ),
         },
-        Err(e) => r.fail(
+        ChildEnd::TimedOut(d) => r.fail(
+            "driver half",
+            &format!("did not finish in {}; {again}", say(d)),
+        ),
+        ChildEnd::NotStarted(e) => r.fail(
             "driver half",
             &format!("it could not be started as {name}: {e}. {not_run}"),
+        ),
+        ChildEnd::Lost(e) => r.fail(
+            "driver half",
+            &format!("it could not be waited for: {e}; it was killed. {again}"),
         ),
     }
 }
@@ -152,8 +324,7 @@ pub fn root_then_driver(
     cfg: &BuildConfig,
     users: &dyn Users,
     exe: Result<&Path, &str>,
-    color: &str,
-    spawn: &dyn Fn(Command) -> io::Result<ExitStatus>,
+    spawn: &dyn Fn(Command) -> ChildEnd,
     r: &mut Report,
 ) {
     r.heading(&format!(
@@ -161,5 +332,5 @@ pub fn root_then_driver(
         cfg.name
     ));
     root_rows(sys, cfg, r);
-    driver_half(users, cfg, exe, color, spawn, r);
+    driver_half(users, cfg, exe, spawn, r);
 }
