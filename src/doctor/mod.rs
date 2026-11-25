@@ -6,6 +6,7 @@ pub mod local;
 pub mod probe;
 pub mod remote;
 pub mod report;
+pub mod root;
 pub mod service;
 pub mod sys;
 
@@ -107,6 +108,9 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
         github::driver_rows(&gh, &cfg, sys.now, &mut report);
         remote::driver_rows(&cfg, &paths, &SocketStarter::for_build(build), &mut report);
         if !after_root {
+            for name in root::ROOT_ROWS {
+                report.needs_root(name);
+            }
             report.finish_reminder(build);
         }
     } else {

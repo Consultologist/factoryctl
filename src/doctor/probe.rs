@@ -112,6 +112,16 @@ pub fn unit_enabled(sys: &Sys, unit: &str) -> Result<String, String> {
 /// writable by group or others, at most `limit` bytes, and text. `Ok(None)` only when it does
 /// not exist; `Err` is the sentence saying what is wrong and what to do.
 pub fn read_root_file(sys: &Sys, shown: &str, limit: u64) -> Result<Option<String>, String> {
+    Ok(read_root_file_meta(sys, shown, limit)?.map(|(text, _)| text))
+}
+
+/// [`read_root_file`], with the metadata of the file read (from the open descriptor, so it is
+/// the file whose text is returned).
+pub fn read_root_file_meta(
+    sys: &Sys,
+    shown: &str,
+    limit: u64,
+) -> Result<Option<(String, std::fs::Metadata)>, String> {
     let real = sys.at(shown);
     let m = match std::fs::symlink_metadata(&real) {
         Ok(m) => m,
@@ -163,7 +173,7 @@ pub fn read_root_file(sys: &Sys, shown: &str, limit: u64) -> Result<Option<Strin
         ));
     }
     String::from_utf8(bytes)
-        .map(Some)
+        .map(|text| Some((text, m)))
         .map_err(|_| format!("{shown} is not text (UTF-8). Rewrite it."))
 }
 

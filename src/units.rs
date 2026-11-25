@@ -96,8 +96,8 @@ fn check_credential_id(id: &str) -> Result<(), UnitError> {
 }
 
 /// The file a credential id names under the build's credentials folder: `ssh-<alias>` is
-/// `ssh/<alias>`, any other id is the file of that name.
-fn credential_file(id: &str) -> String {
+/// `ssh/<alias>`, any other id is the file of that name. Shared with the doctor's root half.
+pub fn credential_file(id: &str) -> String {
     match id.strip_prefix("ssh-") {
         Some(alias) if !alias.is_empty() => format!("ssh/{alias}"),
         _ => id.to_string(),

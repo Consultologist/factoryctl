@@ -16,14 +16,13 @@ nix = { version = "0.30", features = ["user", "fs", "dir", "signal", "poll"] }
 time = { version = "0.3", features = ["parsing", "formatting"] }
 sha1 = "0.10"
 sha2 = "0.10"
+# The doctor's root half: gpg reads the signing key with a fresh 0700 home, removed after.
+tempfile = "3"
 
 [features]
 # Test-only: `evaluate` panics on an event whose tool_name is "__panic__", so the binary
 # test can see the panic hook refuse. Never a default feature, never in a release build.
 panic-test = []
-
-[dev-dependencies]
-tempfile = "3"
 
 [profile.release]
 # The guard must never fail open: a panic is caught and turned into a refusal,
