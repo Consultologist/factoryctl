@@ -271,16 +271,16 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let shown = cfg.credentials_dir().to_string_lossy().into_owned();
     let problem = match lstat(&sys.at(&shown)) {
         // A folder above it closed to the driver user (`/etc/factoryctl/credentials` root
-        // `0700`, as the container test makes it) is no fault: never tell the owner to open it.
-        // The root half checks the folder and its files.
+        // `0700`, as the container test makes it): say only what was not seen, never tell the
+        // owner to open it. The root half's `credential files` row checks the folder, its
+        // parent and its files.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             r.warn(
                 "credentials folder",
                 &format!(
-                    "{shown} cannot be seen by the driver user (a folder above it is closed to \
-                     it, which is right: leave it so). The root half checks the folder and its \
-                     files: sudo factoryctl doctor {}",
-                    cfg.name
+                    "{shown} cannot be seen as {} (a folder above it is closed to it); the root \
+                     half checks it: sudo factoryctl doctor {}",
+                    cfg.driver_user, cfg.name
                 ),
             );
             return;

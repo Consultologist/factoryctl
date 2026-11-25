@@ -18,6 +18,7 @@ use time::{Duration, OffsetDateTime};
 const SHADOW: &str = "/etc/shadow";
 const SERVICE_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39@.service";
 const CREDS: &str = "/etc/factoryctl/credentials/m39";
+const PARENT: &str = "/etc/factoryctl/credentials";
 const TEMPLATE: &str = "/etc/factoryctl/templates/m39";
 const HOME: &str = "/home/builder";
 const TOKEN: &str = "sk-ant-oat01-SECRET";
@@ -134,6 +135,7 @@ impl World {
             0o644,
         );
         w.dir(CREDS, 0o700);
+        w.chmod(PARENT, 0o755);
         w.file(&format!("{CREDS}/claude-token"), TOKEN, 0o600);
         w.file(&format!("{CREDS}/gh-token"), "ghp_SECRET", 0o600);
         w.file(
@@ -188,10 +190,14 @@ impl World {
         f.set_modified(when).unwrap();
     }
     fn rows(&self) -> (String, bool) {
+        self.rows_owned_by(nix::unistd::getuid().as_raw())
+    }
+    /// The rows with `owner` as "root": the test's own files then count as another user's.
+    fn rows_owned_by(&self, owner: u32) -> (String, bool) {
         let env = |_: &str| None;
         let sys = Sys {
             root: self.root.path(),
-            owner: nix::unistd::getuid().as_raw(),
+            owner,
             users: &self.users,
             runner: &self.runner,
             env: &env,
@@ -555,6 +561,109 @@ fn credential_ssh_folder_mode_fails() {
             .any(|l| l.starts_with("✗") && l.contains(&format!("{CREDS}/ssh has mode 0755"))),
         "{lines:?}"
     );
+}
+
+#[test]
+fn credentials_dir_link_fails() {
+    let w = World::new();
+    // A full folder elsewhere, with healthy files: none of them is checked through the link.
+    w.dir("/var/lib", 0o755);
+    fs::rename(w.at(CREDS), w.at("/var/lib/elsewhere-creds")).unwrap();
+    symlink(w.at("/var/lib/elsewhere-creds"), w.at(CREDS)).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    let lines = lines_of(&out, "credential files");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].starts_with(&format!("✗ credential files: {CREDS} is a link")),
+        "{out}"
+    );
+    assert!(lines[0].contains("no credential file was checked"), "{out}");
+    assert!(!out.contains("elsewhere"), "{out}");
+}
+
+#[test]
+fn credentials_dir_0755_fails() {
+    let w = World::new();
+    w.chmod(CREDS, 0o755);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    let lines = lines_of(&out, "credential files");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].contains(&format!("{CREDS} has mode 0755; it must be 0700"))
+            && lines[0].contains(&format!("sudo chmod 700 {CREDS}")),
+        "{out}"
+    );
+}
+
+#[test]
+fn credentials_dir_not_root_fails() {
+    let w = World::new();
+    let other = nix::unistd::getuid().as_raw() + 1;
+    let (out, failed) = w.rows_owned_by(other);
+    assert!(failed);
+    let me = nix::unistd::getuid().as_raw();
+    assert!(
+        lines_of(&out, "credential files")
+            .iter()
+            .any(|l| l.contains(&format!(
+                "{CREDS} is owned by user id {me}, not root. Run: sudo chown root:root {CREDS}"
+            ))),
+        "{out}"
+    );
+}
+
+#[test]
+fn credentials_parent_builder_owned_fails() {
+    // A parent of another user's, mode 0700: the driver half sees only Permission denied, so
+    // this row must name it.
+    let w = World::new();
+    w.chmod(PARENT, 0o700);
+    let other = nix::unistd::getuid().as_raw() + 1;
+    let (out, failed) = w.rows_owned_by(other);
+    assert!(failed);
+    let me = nix::unistd::getuid().as_raw();
+    assert!(
+        lines_of(&out, "credential files")
+            .iter()
+            .any(|l| l.contains(&format!(
+                "{PARENT} is owned by user id {me}, not root, so its owner could replace the \
+             build's credentials. Run: sudo chown root:root {PARENT}"
+            ))),
+        "{out}"
+    );
+}
+
+#[test]
+fn credentials_parent_group_writable_fails() {
+    let w = World::new();
+    w.chmod(PARENT, 0o775);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    let lines = lines_of(&out, "credential files");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].contains(&format!(
+            "{PARENT} has mode 0775; group or others can write it"
+        )) && lines[0].contains(&format!("sudo chmod go-w {PARENT}")),
+        "{out}"
+    );
+}
+
+#[test]
+fn credentials_parent_0700_and_0755_pass() {
+    for mode in [0o700, 0o755] {
+        let w = World::new();
+        w.chmod(PARENT, mode);
+        let (out, _) = w.rows();
+        let lines = lines_of(&out, "credential files");
+        assert_eq!(lines.len(), 1, "{mode:o}: {out}");
+        assert!(
+            lines[0].starts_with("✓ credential files: "),
+            "{mode:o}: {out}"
+        );
+    }
 }
 
 #[test]

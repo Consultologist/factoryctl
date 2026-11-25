@@ -384,6 +384,64 @@ fn credential_problem(sys: &Sys, shown: &str, m: Option<&fs::Metadata>) -> Optio
     None
 }
 
+/// What is wrong with the build's credentials folder `shown` itself: it must be a folder, not a
+/// link, root's, mode exactly 0700. `Some` means its files are not checked through it.
+fn credentials_dir_problem(sys: &Sys, shown: &str) -> Option<String> {
+    match lstat(&sys.at(shown)) {
+        Err(e) => Some(cannot(shown, &e)),
+        Ok(None) => Some(format!(
+            "{shown} does not exist, so a session cannot load its credentials. Make it: sudo \
+             install -d -m 700 -o root -g root {shown}"
+        )),
+        Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
+            "{shown} is a link, which is never followed; no credential file was checked through \
+             it. Replace it with a root-owned folder (mode 0700)."
+        )),
+        Ok(Some(m)) if !m.is_dir() => Some(format!(
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+        )),
+        Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
+            "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
+            m.uid()
+        )),
+        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
+            "{shown} has mode {:04o}; it must be 0700, so only root reads the credentials. Run: \
+             sudo chmod 700 {shown}",
+            m.mode() & 0o7777
+        )),
+        Ok(Some(_)) => None,
+    }
+}
+
+/// What is wrong with the folder `shown` holding the builds' credentials folders: not a link,
+/// root's, writable by neither group nor others (0700 and 0755 are both right), else whoever
+/// could write it could put another folder in the build's place.
+fn credentials_parent_problem(sys: &Sys, shown: &str) -> Option<String> {
+    match lstat(&sys.at(shown)) {
+        Err(e) => Some(cannot(shown, &e)),
+        // The build's folder is then named missing.
+        Ok(None) => None,
+        Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
+            "{shown} is a link, which is never followed. Replace it with a root-owned folder \
+             (mode 0700)."
+        )),
+        Ok(Some(m)) if !m.is_dir() => Some(format!(
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+        )),
+        Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
+            "{shown} is owned by user id {}, not root, so its owner could replace the build's \
+             credentials. Run: sudo chown root:root {shown}",
+            m.uid()
+        )),
+        Ok(Some(m)) if m.mode() & 0o022 != 0 => Some(format!(
+            "{shown} has mode {:04o}; group or others can write it, and so replace the build's \
+             credentials. Run: sudo chmod go-w {shown}",
+            m.mode() & 0o7777
+        )),
+        Ok(Some(_)) => None,
+    }
+}
+
 /// The names in the folder `real`, sorted; `Err` the sentence naming `shown`.
 fn names_in(real: &Path, shown: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
@@ -397,29 +455,42 @@ fn names_in(real: &Path, shown: &str) -> Result<Vec<String>, String> {
 
 fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     const NAME: &str = "credential files";
+    let dir = cfg.credentials_dir().to_string_lossy().into_owned();
+    // The folder and its parent first, whatever the unit says: the driver half may not see them
+    // (a closed parent), so they are checked here. Through a link or a non-folder, no file is
+    // checked.
+    let mut problems: Vec<String> = cfg
+        .credentials_dir()
+        .parent()
+        .and_then(|parent| credentials_parent_problem(sys, &parent.to_string_lossy()))
+        .into_iter()
+        .collect();
+    let fail_all = |r: &mut Report, problems: Vec<String>| {
+        for p in problems {
+            r.fail(NAME, &p);
+        }
+    };
+    if let Some(p) = credentials_dir_problem(sys, &dir) {
+        problems.push(p);
+        return fail_all(r, problems);
+    }
     let unit = format!("{UNIT_DIR}/{}", probe::service_unit(&cfg.name));
     let text = match read_root_file(sys, &unit, MAX_SYSTEM_FILE) {
         Ok(Some(t)) => t,
         Ok(None) => {
-            r.fail(
-                NAME,
-                &format!(
-                    "{unit} does not exist, so which credential files a session loads cannot be \
-                     told. Install the session service's units (factoryctl setup prints how)."
-                ),
-            );
-            return;
+            problems.push(format!(
+                "{unit} does not exist, so which credential files a session loads cannot be \
+                 told. Install the session service's units (factoryctl setup prints how)."
+            ));
+            return fail_all(r, problems);
         }
         Err(e) => {
-            r.fail(
-                NAME,
-                &format!("{e} Until then which credential files a session loads cannot be told."),
-            );
-            return;
+            problems.push(format!(
+                "{e} Until then which credential files a session loads cannot be told."
+            ));
+            return fail_all(r, problems);
         }
     };
-    let dir = cfg.credentials_dir().to_string_lossy().into_owned();
-    let mut problems = Vec::new();
     let mut files = Vec::new();
     for id in probe::unit_credential_ids(&text) {
         if !valid_credential_id(&id) {
@@ -475,17 +546,14 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         };
         problems.extend(ok);
     }
-    match lstat(&sys.at(&dir)) {
-        Ok(Some(m)) if m.is_dir() => match names_in(&sys.at(&dir), &dir) {
-            Ok(names) => extra.extend(
-                names
-                    .into_iter()
-                    .filter(|n| !(files.contains(n) || (has_ssh && n == "ssh"))),
-            ),
-            Err(e) => problems.push(e),
-        },
-        // The credentials folder row of the driver half names what is wrong with it.
-        _ => {}
+    // The folder was checked above: a folder of root's, mode 0700, not a link.
+    match names_in(&sys.at(&dir), &dir) {
+        Ok(names) => extra.extend(
+            names
+                .into_iter()
+                .filter(|n| !(files.contains(n) || (has_ssh && n == "ssh"))),
+        ),
+        Err(e) => problems.push(e),
     }
     extra.sort();
     let extra_line = (!extra.is_empty()).then(|| {

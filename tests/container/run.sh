@@ -1000,7 +1000,7 @@ check "D3. the root rows: the sudo line (sudo-rs, the default alternative): ✓ 
     grep -qxF "✓ sudo: driver, builder cannot use sudo" "$WORK/doctor-root.out"
 check "D3. the root rows: ✓ credential files" grep -q '^✓ credential files: claude-token, gh-token, signing-key, ssh/github-m39, ssh/github-Repo.x$' "$WORK/doctor-root.out"
 check "D3. the driver half behind /etc/factoryctl/credentials (root 0700): a warning naming the root half, not a ✗" \
-    sh -c "grep -q '^! credentials folder: /etc/factoryctl/credentials/m39 cannot be seen by the driver user' '$WORK/doctor-root.out' && ! grep -q '^✗ credentials folder' '$WORK/doctor-root.out'"
+    sh -c "grep -qxF '! credentials folder: /etc/factoryctl/credentials/m39 cannot be seen as driver (a folder above it is closed to it); the root half checks it: sudo factoryctl doctor m39' '$WORK/doctor-root.out' && ! grep -q '^✗ credentials folder' '$WORK/doctor-root.out'"
 # The sudo wording of both implementations Ubuntu 26.04 has, each with the build user in the
 # sudo group and out of it.
 for alt in /usr/lib/cargo/bin/sudo /usr/bin/sudo.ws; do
@@ -1099,6 +1099,12 @@ say "   claude-token at 0644: $cred_line"
 check "D9. a credential file with mode 0644 fails the root half, naming it and the fix" \
     glob "$cred_line" "✗ credential files: $CREDS/claude-token has mode 0644; it must be 0600*sudo chmod*"
 check "D9. restored to 0600: ✓ credential files" glob "$cred_back" '✓ credential files: *'
+as_root "chmod 0755 $CREDS"
+dir_line=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* credential files' || true)
+as_root "chmod 0700 $CREDS"
+say "   the credentials folder at 0755 (its parent root 0700): $dir_line"
+check "D9. the credentials folder itself at 0755: the root half fails naming it (the driver half cannot see it)" \
+    glob "$dir_line" "✗ credential files: $CREDS has mode 0755; it must be 0700*sudo chmod 700 $CREDS"
 
 # D6: an accept request pending (accept config, no staged copy): doctor does not connect.
 request=$(accept)

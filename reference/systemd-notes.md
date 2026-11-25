@@ -449,3 +449,12 @@ added packages.
 - **Not checked here** (as before): the driver user's lingering, the checkout readable by the
   driver user, the managed settings and `/etc/gitconfig` are missing in the container, so doctor
   shows their `✗` lines; they are a server's, and D7 set the first two up for itself only.
+- **Correction, the same day (Task 9 fix round 1).** The bullet "Found and fixed" above quotes a
+  warning that promised a check the root half did not make. The root half's `credential files`
+  row now checks `/etc/factoryctl/credentials/<build>` itself (a folder, not a link, root's,
+  `0700`; through a link or a non-folder no file is checked) and its parent (not a link, root's,
+  not writable by group or others), and the driver half's line is now `! credentials folder:
+  /etc/factoryctl/credentials/m39 cannot be seen as driver (a folder above it is closed to it);
+  the root half checks it: sudo factoryctl doctor m39`. Seen in the container: with the folder at
+  `0755` the root half says `✗ credential files: /etc/factoryctl/credentials/m39 has mode 0755;
+  it must be 0700 …`. `tests/container/run.sh` **161 passed, 0 failed**.

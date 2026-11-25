@@ -442,11 +442,12 @@ fn credentials_folder_behind_a_closed_folder_warns() {
         &out,
         "credentials folder",
         &[
-            "cannot be seen by the driver user",
-            "sudo factoryctl doctor m39",
+            "/etc/factoryctl/credentials/m39 cannot be seen as driver (a folder above it is \
+             closed to it); the root half checks it: sudo factoryctl doctor m39",
         ],
     );
     assert!(!out.contains("Fix its permissions"), "{out}");
+    assert!(!out.contains("leave it so"), "{out}");
     let line = out
         .lines()
         .find(|l| l.starts_with("! credentials folder: "))
