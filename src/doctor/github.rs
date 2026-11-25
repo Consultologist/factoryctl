@@ -345,8 +345,23 @@ fn checks_write(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
     let path = format!("{repo}/contents/.github/workflows?ref={base}");
     let entries = match gh.call(Method::Get, &path, &[]) {
         Ok(v) => v,
+        // A 404 is both "no such folder" and "no such ref" (or a repository it cannot see): a
+        // pass only when the base branch is there, so the folder is what is missing.
         Err(e) if e.status == Some(404) => {
-            return r.pass(name, &format!("no workflows on {}", cfg.base_branch));
+            let bpath = format!("{repo}/branches/{base}");
+            return match gh.call(Method::Get, &bpath, &[]) {
+                Ok(_) => r.pass(name, &format!("no workflows on {}", cfg.base_branch)),
+                Err(be) => r.fail(
+                    name,
+                    &format!(
+                        "GET {path} answered 404, and GET {bpath} failed too ({be}), so whether \
+                         {} has workflows cannot be told. Check the base branch exists and the \
+                         driver user's gh login can read it (gh auth status), then run doctor \
+                         again.",
+                        cfg.base_branch
+                    ),
+                ),
+            };
         }
         Err(e) => return r.fail(name, &read_failed(&path, &e)),
     };

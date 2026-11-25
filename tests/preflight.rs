@@ -954,6 +954,34 @@ fn pending_request_skips_doctor() {
     );
 }
 
+/// An accept request that appears after the look and is spent by the doctor connection: a
+/// lasting problem naming the spent request, never the socket's install advice.
+#[test]
+fn accepted_on_the_doctor_connection_is_lasting_and_named() {
+    let w = World::new();
+    let _ = factoryctl::session::SessionStarter::doctor(&w.starter, "m39");
+    w.starter.push_doctor(Err(format!(
+        "{}{NONCE} (the template): the change is accepted, but the driver's log does not show \
+         it; run factoryctl accept config m39 again if the next session refuses",
+        factoryctl::session::DOCTOR_ACCEPTED
+    )));
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let refusal = match w.run(&gh, &no_env, &FakeMeta::good()) {
+        Ok(_) => panic!("preflight passed; it should have refused"),
+        Err(r) => r,
+    };
+    named(&refusal.problems, &[NONCE, "spent"]);
+    assert!(
+        !refusal
+            .problems
+            .iter()
+            .any(|p| p.contains("setup` prints how")),
+        "{:#?}",
+        refusal.problems
+    );
+    assert!(!refusal.transient, "a spent request is not transient");
+}
+
 /// A request that cannot be read (here a folder) is a lasting problem naming the file.
 #[test]
 fn unreadable_request_is_a_problem() {

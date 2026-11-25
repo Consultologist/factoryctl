@@ -17,7 +17,7 @@ use crate::config::BuildConfig;
 use crate::github::writes::{ensure_integration_branch, ensure_labels, token_login};
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
-use crate::session::{SessionStarter, socket_path};
+use crate::session::{DOCTOR_ACCEPTED, SessionStarter, socket_path};
 use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_accept_request, read_stop};
 use crate::tamper::TamperFailure;
 
@@ -544,6 +544,12 @@ fn sessions_side(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems:
             "The build user's side of doctor failed (exit {code}):\n  {}\nFix what it names; \
              `factoryctl doctor {b}` shows the same checks.",
             lines.join("\n  ")
+        )),
+        // An accept request written after the look above, spent by this connection: lasting
+        // (the request is gone), and named, not the socket's advice.
+        Err(e) if e.starts_with(DOCTOR_ACCEPTED) => problems.push(format!(
+            "An accept request appeared while preflight ran, and its doctor connection spent \
+             it: {e}."
         )),
         Err(e) => problems.push_transient(format!(
             "The session socket {} did not answer doctor: {e}. Check that the session service \

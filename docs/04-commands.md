@@ -134,7 +134,8 @@ area (default: the first not yet built).
    is not sent (**Decided**, plan 4a build, 2026-11-24, ruling R1): the root step would accept the
    request on it, unlogged, and the first session would find it spent and stop the build; the
    first session's root step applies it instead, and the driver logs it. A request that cannot be
-   read is a problem;
+   read is a problem; so is one written after that look and spent by the doctor connection (the
+   reply names the request; a lasting refusal, not a socket that may answer later);
 6. no pending stop (unlike M39, where a stale stop file stopped a fresh run at once; `run` refuses
    and says `factoryctl stop clear <build>`);
 7. create the integration branch from `main` if it does not exist (through the API, with the
@@ -719,7 +720,10 @@ fix it. Read-only. Fatal: anything `run` would refuse; warnings: server hardenin
   user's checks, run as the driver user in a child. One report, one exit code. The full check.
 - **As the driver user:** the driver user's checks only. In place of the root half it prints one
   line: `! <n> checks need root (<names>): sudo factoryctl doctor <build>`, naming each root row.
-- **As anyone else:** it refuses, saying both ways to run it, and exits 1.
+- **As anyone else:** it refuses, saying both ways to run it, and exits 1. Root is told apart
+  before the config is read; the driver user is known only from it, so a user other than root
+  who cannot read the config gets the error and the same two ways, with the driver user named
+  generically (`sudo -u <driver> factoryctl doctor <build>`).
 
 There is no mode and no `--json` (ruling R9: `--json` is for `status`, `info`, `list` and
 `version`).
@@ -733,6 +737,9 @@ There is no mode and no `--json` (ruling R9: `--json` is for `status`, `info`, `
   exactly `HOME`, `USER`, `LOGNAME`, `PATH=/usr/local/bin:/usr/bin` and `LANG=C.UTF-8` in its
   environment (observed in the container, [systemd notes](../reference/systemd-notes.md));
 - within 10 minutes in all, or it is killed and reported.
+
+A child that exits 1 without having written a `✗` line (it failed before its checks, its error
+on standard error) adds `✗ driver half: it ended before its checks; see the error above`.
 
 Nothing is handed over, and a `✗ driver half` line says why, when the driver user or
 `factoryctl-drivers` does not exist, the driver user has uid or gid 0 or is in the root group, or
@@ -751,7 +758,9 @@ is `✗`, 1 otherwise, 2 for a usage error; warnings and the reminder never chan
 `✗` red, `!` yellow, and with `--color never`, a pipe or `NO_COLOR` there is no escape byte. Every
 text is escaped before it is printed: control characters (C0 but the tab, DEL, C1, Unicode format
 and bidi marks, line and paragraph separators) show as visible escapes, and so a backslash shows
-as `\x5c`. No secret is printed: a credential file's name, owner, mode, age or key expiry, never
+as `\x5c`. Under root, the parent escapes the driver half's lines again as it copies them, but
+only their control characters, not the backslash (the child's lines are already escaped once), so
+no raw control byte reaches the terminal and a line reads the same with and without `sudo`. No secret is printed: a credential file's name, owner, mode, age or key expiry, never
 its content.
 
 **Read-only (Decided, plan 4a build).** `doctor` writes nothing: not the driver's state or log,
@@ -761,7 +770,9 @@ half's gpg home (a fresh root `0700` folder, removed after). Every probe it runs
 --version`, `sudo -l`, `sshd -T`, `gpg`, `crontab`, …) is named by an absolute path, with
 standard input `/dev/null`, its environment cleared to `PATH=/usr/local/bin:/usr/bin` and
 `LC_ALL=C`, and 15 seconds before it is killed with its process group and reported as "did not
-finish in 15 s". The driver half's child under root is the exception: its environment and its
+finish in 15 s". The root half has no deadline of its own beyond these 15 seconds per probe and
+the limits on what its walks read (entries and bytes, as the fingerprint's reader bounds them).
+The driver half's child under root is the exception: its environment and its
 10-minute limit are those above. `gh` keeps the driver user's environment for its
 login, as in `run`, and each of `doctor`'s `gh` calls has the same 15 seconds.
 
@@ -814,10 +825,10 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `environments` | each environment with secrets limits its deployment branches to the build's `base_branch` (ruling R7) |
 | | `interaction limits` | warning when there are none, when they are not collaborators only, or when they end within a month. A private repository answers 405 ("not available for private repositories"), which passes: only people with access can comment ([GitHub notes](../reference/github-notes.md)) |
 | | `workflow permissions` | warning when the repository's default workflow permissions are not read |
-| | `checks: write` | warning when a workflow on the base branch grants `checks: write` or `write-all` (a text match) |
+| | `checks: write` | warning when a workflow on the base branch grants `checks: write` or `write-all` (a text match). No `.github/workflows` (a 404) passes only when the base branch itself can be read: GitHub answers 404 for a missing ref too, so otherwise it is a `✗` naming both calls |
 | | `integration branch` | it exists; a warning when it does not: `run` will create it |
 | | `labels` | present; a warning naming those missing: `run` will create them |
-| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket. The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `gh login`, `signing`, `ssh -T` through each repository's host alias, and the build's `[doctor] checks` (B9) |
+| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `gh login`, `signing`, `ssh -T` through each repository's host alias, and the build's `[doctor] checks` (B9) |
 
 The root half, before it:
 
@@ -827,7 +838,7 @@ The root half, before it:
 | `sudo` | neither may use sudo (`sudo -n -l -U <user>`; the wording of sudo 1.9.17p2 and sudo-rs 0.2.13 both read, [systemd notes](../reference/systemd-notes.md)) |
 | `cloud-init sudo rule` | warning when `/etc/sudoers.d/90-cloud-init-users` exists |
 | `ssh` | warnings: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names the two users only at `127.0.0.1` or `localhost`; their keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
-| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, not writable by group or others (`0700` and `0755` both pass); then each file the service loads is a plain file `0600`, root's, not empty, never read; a warning for a file no `LoadCredential=` line loads |
+| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, not writable by group or others (`0700` and `0755` both pass); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file no `LoadCredential=` line loads |
 | `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
 | `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (a `pub` or `sec` record); a warning within 30 days |
 | `cron and at` | the build user can use neither (Debian's rules: with no `cron.allow`, cron allows all but `cron.deny`; with neither `at` file, only root) |

@@ -11,8 +11,10 @@ use crate::doctor::probe::{
 use crate::doctor::sys::Sys;
 use crate::guard::CONFIG_DIR;
 use crate::service::home::{SYSTEM_TOOLS, check_tool};
+use nix::fcntl::OFlag;
 use serde_json::{Value, json};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 /// The compiler version recorded at build time.
@@ -78,8 +80,13 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => json!(unreadable),
         Err(e) => json!(format!("unknown ({e})")),
     };
+    // Only to tell a permission denial from other failures: never following a link, never
+    // blocking on a FIFO. `read_root_file` then reads it as doctor does.
     let denied = matches!(
-        std::fs::File::open(sys.at(MANAGED_SETTINGS)),
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
+            .open(sys.at(MANAGED_SETTINGS)),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
     );
     let guard_hook = if denied {

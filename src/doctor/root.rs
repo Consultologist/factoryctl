@@ -531,8 +531,15 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             return fail_all(r, problems);
         }
     };
+    let ids = probe::unit_credential_ids(&text);
+    if ids.is_empty() {
+        problems.push(format!(
+            "the installed service loads no credential ({unit} has no LoadCredential= line), so \
+             a session has none. Reinstall the unit (factoryctl setup prints how)."
+        ));
+    }
     let mut files = Vec::new();
-    for id in probe::unit_credential_ids(&text) {
+    for id in ids {
         if !valid_credential_id(&id) {
             problems.push(format!(
                 "{unit} loads the credential {id}, which is not one factoryctl writes. \
@@ -772,7 +779,7 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         );
     }
     // The primary key's record: `pub` for a public key, `sec` for the secret key export a
-    // session imports (gpg 2.4.7 lists that as `sec`).
+    // session imports (gpg 2.4.7 on the laptop and 2.4.8 in the container list it as `sec`).
     let Some(fields) = ran
         .stdout
         .lines()

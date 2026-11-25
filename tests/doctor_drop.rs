@@ -98,8 +98,10 @@ impl FakeSpawn {
             calls: RefCell::new(Vec::new()),
         }
     }
+    /// Exits with the raw status; a `✗ ` line was written when it is an exit 1.
     fn exits(raw: i32) -> FakeSpawn {
-        FakeSpawn::ends(ChildEnd::Exited(ExitStatus::from_raw(raw)))
+        let status = ExitStatus::from_raw(raw);
+        FakeSpawn::ends(ChildEnd::Exited(status, status.code() == Some(1)))
     }
     fn spawn(&self, cmd: Command) -> ChildEnd {
         let mut argv = vec![cmd.get_program().to_string_lossy().into_owned()];
@@ -159,6 +161,57 @@ fn child_exit_1_fails_overall() {
         out,
         "factoryctl doctor m39: the driver user's checks (as driver)\n"
     );
+}
+
+/// An exit 1 with no `✗ ` line copied (the child failed before its checks, its error on
+/// standard error): the parent says so, never a silent failure.
+#[test]
+fn child_exit_1_without_a_fail_line_says_so() {
+    let spawn = FakeSpawn::ends(ChildEnd::Exited(ExitStatus::from_raw(1 << 8), false));
+    let (out, failed) = half(&healthy_users(), exe(), &spawn);
+    assert!(failed);
+    assert!(
+        out.contains("✗ driver half: it ended before its checks; see the error above"),
+        "{out}"
+    );
+}
+
+#[test]
+fn run_child_tells_whether_a_fail_line_was_copied() {
+    let end = run_child(
+        stand_in(r"printf '\342\234\223 a\n\342\234\227 b: fix\n'; exit 1"),
+        plain(),
+        Shared::default(),
+        Shared::default(),
+        Duration::from_secs(10),
+    );
+    assert!(matches!(end, ChildEnd::Exited(s, true) if s.code() == Some(1)));
+    // On standard error, a `✗ ` line does not count: the checks write to standard output.
+    let end = run_child(
+        stand_in(r"printf '\342\234\227 b: fix\n' >&2; exit 1"),
+        plain(),
+        Shared::default(),
+        Shared::default(),
+        Duration::from_secs(10),
+    );
+    assert!(matches!(end, ChildEnd::Exited(s, false) if s.code() == Some(1)));
+}
+
+/// The child's lines are already escaped once: a backslash passes through as it is (the line
+/// reads as it does without sudo), and a raw control byte is still escaped.
+#[test]
+fn run_child_passes_a_backslash_once() {
+    let out = Shared::default();
+    let end = run_child(
+        stand_in(r"printf '\342\234\227 a: C:\\x5c and \\x1b\n'; printf 'raw \033\n'"),
+        plain(),
+        out.clone(),
+        Shared::default(),
+        Duration::from_secs(10),
+    );
+    assert!(matches!(end, ChildEnd::Exited(_, true)));
+    let o = String::from_utf8(out.bytes()).unwrap();
+    assert_eq!(o, "✗ a: C:\\x5c and \\x1b\nraw \\x1b\n");
 }
 
 #[test]
@@ -446,7 +499,7 @@ fn run_child_copies_escaped_lines_and_the_last_unterminated_one() {
         err.clone(),
         Duration::from_secs(10),
     );
-    assert!(matches!(end, ChildEnd::Exited(s) if s.code() == Some(0)));
+    assert!(matches!(end, ChildEnd::Exited(s, false) if s.code() == Some(0)));
     let o = out.bytes();
     let e = err.bytes();
     assert!(!o.contains(&0x1b), "{o:?}");
@@ -466,7 +519,7 @@ fn run_child_paints_the_marks_with_the_parents_style() {
         Shared::default(),
         Duration::from_secs(10),
     );
-    assert!(matches!(end, ChildEnd::Exited(_)));
+    assert!(matches!(end, ChildEnd::Exited(_, true)));
     let o = String::from_utf8(out.bytes()).unwrap();
     assert_eq!(
         o,
@@ -483,7 +536,7 @@ fn run_child_passes_the_exit_code() {
         Shared::default(),
         Duration::from_secs(10),
     );
-    assert!(matches!(end, ChildEnd::Exited(s) if s.code() == Some(1)));
+    assert!(matches!(end, ChildEnd::Exited(s, false) if s.code() == Some(1)));
 }
 
 #[test]

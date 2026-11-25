@@ -16,7 +16,7 @@ use super::root::root_rows;
 use super::sys::{GroupEnd, Sys, UserInfo, Users, wait_group};
 use crate::commands::Style;
 use crate::config::BuildConfig;
-use crate::service::escape_text;
+use crate::service::escape_controls;
 
 /// The group whose members may reach the session socket; the driver user must be in it.
 const DRIVERS_GROUP: &str = "factoryctl-drivers";
@@ -34,7 +34,9 @@ const LINE_MAX: u64 = 64 * 1024;
 /// How the driver half's child ended.
 #[derive(Debug)]
 pub enum ChildEnd {
-    Exited(ExitStatus),
+    /// It exited; `true` when it wrote a `✗ ` line (an exit 1 without one ended before its
+    /// checks).
+    Exited(ExitStatus, bool),
     /// Killed, with its process group, at this deadline.
     TimedOut(Duration),
     NotStarted(io::Error),
@@ -100,19 +102,22 @@ pub fn drop_to(cmd: &mut Command, driver: &UserInfo, groups: &[u32]) {
     }
 }
 
-/// Copies `from` to `to` line by line as the lines arrive, each escaped (no control character
-/// but the tab reaches the terminal) and ended with a line break, a last unterminated one too.
-/// With `style`, a line's leading mark (`✓`, `✗`, `!`) is painted in it. Signals the receiver
-/// when `from` closes.
+/// Copies `from` to `to` line by line as the lines arrive, each with its control characters
+/// escaped (no control character but the tab reaches the terminal; a backslash is left as it
+/// is, since the child's own lines are already escaped once, so a line reads as it does run
+/// without sudo) and ended with a line break, a last unterminated one too. With `style`, a
+/// line's leading mark (`✓`, `✗`, `!`) is painted in it. Sends, when `from` closes, whether a
+/// line began `✗ `.
 fn copy_lines(
     from: impl Read + Send + 'static,
     mut to: impl Write + Send + 'static,
     style: Option<Style>,
-) -> mpsc::Receiver<()> {
+) -> mpsc::Receiver<bool> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut from = BufReader::new(from);
         let mut buf = Vec::new();
+        let mut failed = false;
         loop {
             buf.clear();
             match (&mut from).take(LINE_MAX).read_until(b'\n', &mut buf) {
@@ -122,7 +127,8 @@ fn copy_lines(
             if buf.last() == Some(&b'\n') {
                 buf.pop();
             }
-            let line = escape_text(&String::from_utf8_lossy(&buf));
+            let line = escape_controls(&String::from_utf8_lossy(&buf));
+            failed |= line.starts_with("✗ ");
             let line = match style {
                 Some(st) => paint_mark(st, &line),
                 None => line,
@@ -135,7 +141,7 @@ fn copy_lines(
                 break;
             }
         }
-        let _ = tx.send(());
+        let _ = tx.send(failed);
     });
     rx
 }
@@ -183,7 +189,10 @@ pub fn run_child(
     // The shared wait: the group is killed (at the deadline, or when a grandchild still holds a
     // pipe) only while the child is unreaped, and the child is reaped after.
     match wait_group(&mut child, start, timeout, copied) {
-        Ok(GroupEnd::Done(status, _)) => ChildEnd::Exited(status),
+        // The first reader is stdout's, where the check lines are.
+        Ok(GroupEnd::Done(status, failed)) => {
+            ChildEnd::Exited(status, failed.first().copied().unwrap_or(false))
+        }
         Ok(GroupEnd::TimedOut) => ChildEnd::TimedOut(timeout),
         Err(e) => ChildEnd::Lost(e),
     }
@@ -281,10 +290,15 @@ pub fn driver_half(
     drop_to(&mut cmd, &driver, &groups);
     let again = "run it again, and report it if it repeats";
     match spawn(cmd) {
-        ChildEnd::Exited(status) => match (status.code(), status.signal()) {
+        ChildEnd::Exited(status, wrote_fail) => match (status.code(), status.signal()) {
             (Some(0), _) => {}
             // The child wrote its own `✗` lines.
-            (Some(1), _) => r.mark_failed(),
+            (Some(1), _) if wrote_fail => r.mark_failed(),
+            // It failed before any check (its error went to standard error).
+            (Some(1), _) => r.fail(
+                "driver half",
+                "it ended before its checks; see the error above",
+            ),
             (Some(code), _) => r.fail(
                 "driver half",
                 &format!("it ended with code {code}; {again}"),

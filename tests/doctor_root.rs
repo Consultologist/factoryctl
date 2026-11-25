@@ -834,6 +834,26 @@ fn signing_key_link_is_not_given_to_gpg() {
     assert!(w.runner.homedirs.lock().unwrap().is_empty());
 }
 
+/// A service with no LoadCredential= line is a `✗`, never a pass with nothing listed.
+#[test]
+fn credential_files_none_loaded_fails() {
+    let w = World::new();
+    w.file(
+        SERVICE_UNIT,
+        "[Service]\nExecStart=/usr/bin/factoryctl session\n",
+        0o644,
+    );
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    let lines = lines_of(&out, "credential files");
+    assert!(
+        lines.iter().any(|l| l
+            .starts_with("✗ credential files: the installed service loads no credential")),
+        "{out}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("✓ ")), "{out}");
+}
+
 /// gpg reads the signing key, and the token's age is read, only when nobody but root can have
 /// put the file there: a key that is 0644, a credentials folder that is a link, or a parent
 /// group or others can write, and neither row looks; gpg is never run.

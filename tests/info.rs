@@ -303,3 +303,40 @@ fn unverified_programs_are_not_run() {
         }
     }
 }
+
+/// The managed settings as a FIFO: `info` neither blocks opening it nor reads it; it says what
+/// it is. (Before, a plain open waited for a writer.)
+#[test]
+fn managed_settings_fifo_does_not_block() {
+    let root = root_with_config();
+    dirs(root.path(), "etc/claude-code");
+    let f = root.path().join("etc/claude-code/managed-settings.json");
+    nix::unistd::mkfifo(&f, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+    let (r, out) = report(root.path(), &scripted(), None, true);
+    r.unwrap();
+    let g = as_json(&out)["where"]["managed_settings"]["guard_hook"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        g.starts_with("unknown (") && g.contains("not a regular file"),
+        "{g}"
+    );
+}
+
+/// A link at the managed settings is never followed, by the pre-probe either.
+#[test]
+fn managed_settings_link_is_unknown() {
+    let root = root_with_config();
+    settings(root.path(), "{}");
+    let f = root.path().join("etc/claude-code/managed-settings.json");
+    fs::rename(&f, root.path().join("etc/claude-code/real.json")).unwrap();
+    std::os::unix::fs::symlink(root.path().join("etc/claude-code/real.json"), &f).unwrap();
+    let (r, out) = report(root.path(), &scripted(), None, true);
+    r.unwrap();
+    let g = as_json(&out)["where"]["managed_settings"]["guard_hook"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(g.starts_with("unknown (") && g.contains("is a link"), "{g}");
+}

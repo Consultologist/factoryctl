@@ -38,6 +38,11 @@ const CONTROL: &[u8] = b"factoryctl: ";
 /// How a `doctor` error refused by the root step begins; the reason, as given, follows.
 pub const DOCTOR_REFUSED: &str = "the doctor request was refused: ";
 
+/// How a `doctor` error begins when the connection spent a pending accept request (one that
+/// appeared after the caller looked): never a pass, and lasting, not a socket that may answer
+/// later.
+pub const DOCTOR_ACCEPTED: &str = "the doctor connection accepted the pending accept request ";
+
 /// The most bytes kept of one doctor check line.
 const DOCTOR_LINE_BYTES: usize = 64 * 1024;
 
@@ -240,9 +245,9 @@ impl SocketStarter {
         // log it. Never a pass, whatever the exit code.
         if let Some(a) = outcome.run.accepted {
             return Err(format!(
-                "the doctor connection accepted the pending accept request {} ({}): the change \
-                 is accepted, but the driver's log does not show it; run factoryctl accept \
-                 config {build} again if the next session refuses",
+                "{DOCTOR_ACCEPTED}{} ({}): the change is accepted, but the driver's log does \
+                 not show it; run factoryctl accept config {build} again if the next session \
+                 refuses",
                 a.nonce, a.paths
             ));
         }

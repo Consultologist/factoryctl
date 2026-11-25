@@ -567,6 +567,43 @@ fn workflow_write_all_names_file() {
     assert!(!line(&out, "!", "checks: write").unwrap().contains("ci.yml"));
 }
 
+/// The workflows folder answering 404 passes only when the base branch exists (the folder is
+/// what is missing); a 404 or another failure for the branch is a `✗` naming the calls.
+#[test]
+fn workflows_404_passes_only_when_the_base_branch_exists() {
+    let cases: [(Result<Value, GhError>, bool); 3] = [
+        (Ok(json!({"name": "main"})), true),
+        (Err(status(404)), false),
+        (Err(status(500)), false),
+    ];
+    for (branch, passes) in cases {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &format!("{R}/contents/.github/workflows?ref=main"),
+            Err(status(404)),
+        );
+        gh.on(Method::Get, &format!("{R}/branches/main"), branch);
+        defaults(&mut gh);
+        let (out, failed) = report(&gh);
+        if passes {
+            assert!(!failed, "{out}");
+            assert_line(&out, "✓", "checks: write", &["no workflows on main"]);
+        } else {
+            assert!(failed, "{out}");
+            assert_line(
+                &out,
+                "✗",
+                "checks: write",
+                &[
+                    &format!("GET {R}/contents/.github/workflows?ref=main answered 404"),
+                    &format!("GET {R}/branches/main failed"),
+                ],
+            );
+        }
+    }
+}
+
 #[test]
 fn workflow_unreadable_content_fails() {
     let mut gh = FakeGh::new();
