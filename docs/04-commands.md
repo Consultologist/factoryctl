@@ -765,6 +765,16 @@ finish in 15 s". The driver half's child under root is the exception: its enviro
 10-minute limit are those above. `gh` keeps the driver user's environment for its
 login, as in `run`, and each of `doctor`'s `gh` calls has the same 15 seconds.
 
+**Nothing runs unchecked (plan 4a review).** Before `doctor` or `info` runs a program (`claude`,
+`git`, `gh`, `systemctl`, `sudo`, `sshd`, `gpg`), it checks it as a session's tools are checked:
+root's, with every folder on its way and any link it is, not writable by group or others, and not
+a script. A program that fails is not run, so one the build user could have replaced never runs
+as the driver user or as root: its row is `✗ <row>: <program> was not run: <reason>` (`!` in the
+`ssh` row, a warning row), and `info` writes `unknown (not run: <reason>)`. `gh` is checked once,
+before the `run` and GitHub sections: if it fails, the GitHub section is one `✗ github:
+/usr/bin/gh was not run: <reason>` line, and every `run` check that calls GitHub fails with the
+same reason.
+
 **An accept request pending (Decided, the owner, 2026-11-24).** While the driver's state holds an
 accept request, `doctor` does not connect to the session socket: its connection would run the root
 step, which would accept the request, with neither the driver's log of it nor its cleanup, and the

@@ -21,6 +21,8 @@ const SOCKET_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39.socket";
 const SERVICE_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39@.service";
 const SOCKET: &str = "/run/factoryctl/session-m39.sock";
 const MANAGED: &str = "/etc/claude-code/managed-settings.json";
+/// Run by the socket row; checked as every program is before it runs.
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const TOOLS: [&str; 6] = [
     "/usr/local/bin/claude",
     "/usr/bin/git",
@@ -110,7 +112,7 @@ impl World {
             0o644,
         );
         w.dir("/etc/factoryctl/credentials/m39", 0o700);
-        for t in TOOLS {
+        for t in TOOLS.iter().chain(&[SYSTEMCTL]) {
             w.file(t, "\x7fELF\x02\x01\x01\0", 0o755);
         }
         w.file(MANAGED, GOOD_MANAGED, 0o644);
@@ -776,4 +778,35 @@ fn managed_mcp_list_missing_fails() {
     w.managed(|v| v["allowedMcpServers"] = serde_json::json!([]));
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
+}
+
+// ---- a program is checked before it runs ----
+
+/// A program the build user could have replaced (here group-writable) is never run as the
+/// driver user: its row says it was not run, and the runner records no call of it.
+#[test]
+fn unverified_programs_are_not_run() {
+    for (program, row) in [
+        ("/usr/local/bin/claude", "claude version"),
+        ("/usr/bin/git", "git system config"),
+        (SYSTEMCTL, "socket"),
+    ] {
+        let w = World::new();
+        w.chmod(program, 0o775);
+        let (out, failed) = w.rows();
+        assert!(failed, "{out}");
+        assert_fail(
+            &out,
+            row,
+            &[&format!("{program} was not run: "), "mode 0775"],
+        );
+        assert!(
+            !w.runner
+                .calls()
+                .iter()
+                .any(|c| c.starts_with(&format!("{program} "))),
+            "{program} was run: {:?}",
+            w.runner.calls()
+        );
+    }
 }

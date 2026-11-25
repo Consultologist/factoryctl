@@ -8,10 +8,20 @@ use time::{Duration, OffsetDateTime};
 
 use crate::config::BuildConfig;
 use crate::doctor::report::Report;
+use crate::doctor::sys::DoctorGh;
 use crate::github::{Gh, GhError, Method, enc, get_all, parse_time};
 
 /// An interaction limit ending sooner than this is a warning.
 const LIMIT_WARN_DAYS: i64 = 30;
+
+/// The GitHub section: when `gh`'s program did not pass its check, one `✗ github` line saying
+/// it was not run; else the rows.
+pub fn section(gh: &DoctorGh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut Report) {
+    match gh {
+        DoctorGh::NotRun(why) => r.fail("github", why),
+        DoctorGh::Bounded(_) => driver_rows(gh, cfg, now, r),
+    }
+}
 
 /// The rows, in order. `now` is the time the interaction limits' end is compared with.
 pub fn driver_rows(gh: &dyn Gh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut Report) {

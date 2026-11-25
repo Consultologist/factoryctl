@@ -214,16 +214,22 @@ fn socket(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             }
         }
     }
-    match probe::unit_enabled(sys, &unit) {
+    let enabled = match probe::verified(sys, probe::SYSTEMCTL) {
+        Err(why) => Err(probe::not_run(probe::SYSTEMCTL, &why)),
+        Ok(()) => probe::unit_enabled(sys, &unit).map_err(|e| {
+            format!(
+                "whether {unit} is enabled cannot be told ({e}). Run: sudo systemctl enable \
+                 --now {unit}"
+            )
+        }),
+    };
+    match enabled {
         Ok(state) if state == "enabled" => {}
         Ok(state) => problems.push(format!(
             "{unit} is {state}, so it does not listen after a reboot. Run: sudo systemctl \
              enable --now {unit}"
         )),
-        Err(e) => problems.push(format!(
-            "whether {unit} is enabled cannot be told ({e}). Run: sudo systemctl enable --now \
-             {unit}"
-        )),
+        Err(e) => problems.push(e),
     }
     if problems.is_empty() {
         r.pass("socket", "");
@@ -331,6 +337,9 @@ fn tools(sys: &Sys, r: &mut Report) {
 }
 
 fn claude_version(sys: &Sys, r: &mut Report) {
+    if let Err(why) = probe::verified(sys, probe::CLAUDE) {
+        return r.fail("claude version", &probe::not_run(probe::CLAUDE, &why));
+    }
     let v = match probe::claude_version(sys) {
         Err(e) => {
             r.fail(
@@ -469,6 +478,9 @@ fn git_system_config(sys: &Sys, r: &mut Report) {
     if let Err(e) = meta {
         r.fail("git system config", &e);
         return;
+    }
+    if let Err(why) = probe::verified(sys, GIT) {
+        return r.fail("git system config", &probe::not_run(GIT, &why));
     }
     let file = real.to_string_lossy().into_owned();
     let argv = [

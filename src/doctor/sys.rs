@@ -351,6 +351,37 @@ impl Gh for BoundedGh {
     }
 }
 
+/// `doctor`'s `gh`, verified once before the run and GitHub sections: the bounded `gh` when its
+/// program passed `probe::verified`, else one that runs nothing and answers every call with
+/// `<program> was not run: <reason>`, so every check that needs `gh` fails, saying why.
+pub enum DoctorGh {
+    Bounded(BoundedGh),
+    NotRun(String),
+}
+
+impl DoctorGh {
+    /// `gh` when its program passes `probe::verified` under `sys`, else `NotRun`.
+    pub fn checked(sys: &Sys, gh: BoundedGh) -> DoctorGh {
+        let program = gh.program.to_string_lossy().into_owned();
+        match super::probe::verified(sys, &program) {
+            Ok(()) => DoctorGh::Bounded(gh),
+            Err(why) => DoctorGh::NotRun(super::probe::not_run(&program, &why)),
+        }
+    }
+}
+
+impl Gh for DoctorGh {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        match self {
+            DoctorGh::Bounded(gh) => gh.call(method, path, fields),
+            DoctorGh::NotRun(why) => Err(GhError {
+                status: None,
+                message: why.clone(),
+            }),
+        }
+    }
+}
+
 pub struct Sys<'a> {
     /// "/" in production; a test's folder in tests.
     pub root: &'a Path,

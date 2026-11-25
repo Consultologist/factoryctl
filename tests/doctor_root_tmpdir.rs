@@ -42,12 +42,29 @@ fn gpg_homedir_ignores_tmpdir() {
     let cfg = common::fixture_build(cfg_dir.path());
     let root = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    fs::create_dir_all(root.path().join(KEY).parent().unwrap()).unwrap();
-    fs::write(root.path().join(KEY), "key").unwrap();
-    for (dir, mode) in [("root", 0o700), ("tmp", 0o1777)] {
+    // Every folder as the root half wants it, whatever the umask: the key's folder root's
+    // 0700 under a parent not writable by group or others, gpg a root-owned stand-in.
+    let chmod = |p: &str, mode: u32| {
+        fs::set_permissions(root.path().join(p), fs::Permissions::from_mode(mode)).unwrap()
+    };
+    chmod("", 0o755);
+    for (dir, mode) in [
+        ("root", 0o700),
+        ("tmp", 0o1777),
+        ("etc", 0o755),
+        ("etc/factoryctl", 0o755),
+        ("etc/factoryctl/credentials", 0o755),
+        ("etc/factoryctl/credentials/m39", 0o700),
+        ("usr", 0o755),
+        ("usr/bin", 0o755),
+    ] {
         fs::create_dir(root.path().join(dir)).unwrap();
-        fs::set_permissions(root.path().join(dir), fs::Permissions::from_mode(mode)).unwrap();
+        chmod(dir, mode);
     }
+    fs::write(root.path().join(KEY), "key").unwrap();
+    chmod(KEY, 0o600);
+    fs::write(root.path().join("usr/bin/gpg"), "\x7fELF").unwrap();
+    chmod("usr/bin/gpg", 0o755);
     // SAFETY: this binary's only test; nothing else reads the environment meanwhile.
     unsafe { std::env::set_var("TMPDIR", elsewhere.path()) };
     assert_eq!(std::env::temp_dir(), elsewhere.path());

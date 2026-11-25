@@ -117,7 +117,10 @@ impl World {
                 "authorizedkeysfile /etc/ssh/authorized_keys/%u\n",
             );
         }
-        w.file("/usr/sbin/sshd", "\x7fELF", 0o755);
+        // Every program the root half runs is checked before it runs: root-owned stand-ins.
+        for tool in ["/usr/sbin/sshd", "/usr/bin/sudo", "/usr/bin/gpg"] {
+            w.file(tool, "\x7fELF", 0o755);
+        }
         w.runner.inner.answer("/usr/sbin/sshd -T", 0, sshd_t());
         w.file(
             "/etc/ssh/authorized_keys/builder",
@@ -162,8 +165,17 @@ impl World {
     fn at(&self, p: &str) -> PathBuf {
         self.root.path().join(p.trim_start_matches('/'))
     }
+    /// Every missing folder of `p` made 0755 whatever the umask (the tools' folders are checked
+    /// like a session's), then `p` given `mode`.
     fn dir(&self, p: &str, mode: u32) {
-        fs::create_dir_all(self.at(p)).unwrap();
+        let mut cur = self.root.path().to_path_buf();
+        for part in p.trim_start_matches('/').split('/') {
+            cur.push(part);
+            if !cur.exists() {
+                fs::create_dir(&cur).unwrap();
+                fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         self.chmod(p, mode);
     }
     fn file(&self, p: &str, body: &str, mode: u32) {
@@ -1019,4 +1031,41 @@ fn real_home_under_a_link_not_followed() {
         "{out}"
     );
     assert!(!out.contains("SECRET"), "{out}");
+}
+
+// ---- a program is checked before it runs ----
+
+/// A program the build user could have replaced (here group-writable) is never run as root:
+/// its row says it was not run (the ssh row stays a warning), and the runner records no call.
+#[test]
+fn unverified_programs_are_not_run() {
+    for (program, row, mark) in [
+        ("/usr/bin/sudo", "sudo", "✗"),
+        ("/usr/sbin/sshd", "ssh", "!"),
+        ("/usr/bin/gpg", "signing key", "✗"),
+    ] {
+        let w = World::new();
+        w.chmod(program, 0o775);
+        let lines = w.row(row);
+        assert!(
+            lines.iter().any(
+                |l| l.starts_with(&format!("{mark} {row}: {program} was not run: "))
+                    && l.contains("mode 0775")
+            ),
+            "{lines:?}"
+        );
+        let mut calls = w.runner.inner.calls();
+        calls.extend(
+            w.runner
+                .homedirs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|_| "/usr/bin/gpg ".to_string()),
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with(&format!("{program} "))),
+            "{program} was run: {calls:?}"
+        );
+    }
 }

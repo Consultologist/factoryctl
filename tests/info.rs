@@ -35,11 +35,51 @@ fn scripted() -> ScriptedRunner {
     r
 }
 
+/// The programs `info` runs, each checked before it runs.
+const PROGRAMS: [&str; 4] = [
+    "/usr/local/bin/claude",
+    "/usr/bin/gh",
+    "/usr/bin/git",
+    "/usr/bin/systemctl",
+];
+
+/// Every missing folder of `rel` under `root` made 0755, whatever the umask.
+fn dirs(root: &Path, rel: &str) {
+    let mut cur = root.to_path_buf();
+    for part in rel.split('/') {
+        cur.push(part);
+        if !cur.exists() {
+            fs::create_dir(&cur).unwrap();
+            fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+/// A stand-in for the program `p` under `root` with `mode` (never run: the runner is scripted).
+fn program(root: &Path, p: &str, mode: u32) {
+    let at = root.join(p.trim_start_matches('/'));
+    dirs(
+        root,
+        at.parent()
+            .unwrap()
+            .strip_prefix(root)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    fs::write(&at, "\x7fELF").unwrap();
+    fs::set_permissions(&at, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 fn root_with_config() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    dirs(root.path(), "etc/factoryctl/builds");
     let dir = root.path().join("etc/factoryctl/builds");
-    fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), common::FIXTURE).unwrap();
+    for p in PROGRAMS {
+        program(root.path(), p, 0o755);
+    }
     root
 }
 
@@ -225,4 +265,41 @@ fn missing_config_folder_is_none() {
         as_json(&out)["where"]["builds"],
         "none (/etc/factoryctl/builds does not exist)"
     );
+}
+
+/// A program the build user could have replaced (here group-writable) is never run, even to
+/// ask its version: `info` may run as root.
+#[test]
+fn unverified_programs_are_not_run() {
+    for p in PROGRAMS {
+        let root = root_with_config();
+        program(root.path(), p, 0o775);
+        let runner = scripted();
+        let (r, out) = report(root.path(), &runner, Some("m39"), true);
+        r.unwrap();
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|c| c.starts_with(&format!("{p} "))),
+            "{p} was run: {:?}",
+            runner.calls()
+        );
+        let v = as_json(&out);
+        let key = match p {
+            "/usr/local/bin/claude" => "claude",
+            "/usr/bin/gh" => "gh",
+            "/usr/bin/git" => "git",
+            _ => "systemd",
+        };
+        let version = v["tools"][key]["version"].as_str().unwrap().to_string();
+        assert!(
+            version.starts_with("unknown (not run: ") && version.contains("mode 0775"),
+            "{version}"
+        );
+        if key == "systemd" {
+            let e = v["build"]["socket_enabled"].as_str().unwrap().to_string();
+            assert!(e.starts_with("unknown (not run: "), "{e}");
+        }
+    }
 }

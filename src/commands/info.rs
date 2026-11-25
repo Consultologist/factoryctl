@@ -6,7 +6,7 @@ use super::{current_user, not_readable};
 use crate::config::{HomeLookup, load_build};
 use crate::doctor::probe::{
     MANAGED_SETTINGS, MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, has_guard_hook, read_root_file,
-    service_unit, socket_unit, tool_version, unit_enabled,
+    service_unit, socket_unit, tool_version, unit_enabled, verified,
 };
 use crate::doctor::sys::Sys;
 use crate::guard::CONFIG_DIR;
@@ -27,13 +27,19 @@ impl HomeLookup for SysHomes<'_, '_> {
     }
 }
 
+/// What `probe` finds with the program at `path`, or why not: `unknown (not run: <reason>)`
+/// when the program did not pass `verified` (it is then never run, `info` may run as root),
+/// `unknown (<reason>)` when it ran and said nothing usable.
+fn probed(sys: &Sys, path: &str, probe: impl FnOnce() -> Result<String, String>) -> String {
+    match verified(sys, path) {
+        Err(why) => format!("unknown (not run: {why})"),
+        Ok(()) => probe().unwrap_or_else(|e| format!("unknown ({e})")),
+    }
+}
+
 /// One tool: its path and what it says its version is (or why it did not say).
-fn tool(path: &str, version: Result<String, String>) -> Value {
-    let v = match version {
-        Ok(v) => v,
-        Err(e) => format!("unknown ({e})"),
-    };
-    json!({"path": path, "version": v})
+fn tool(sys: &Sys, path: &str, probe: impl FnOnce() -> Result<String, String>) -> Value {
+    json!({"path": path, "version": probed(sys, path, probe)})
 }
 
 fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<String>), String> {
@@ -43,12 +49,13 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
         .as_ref()
         .map_or("unknown".to_string(), |p| p.display().to_string());
     let root_owned = exe.as_ref().is_ok_and(|p| check_tool(p).is_ok());
-    let claude = claude_version(sys).and_then(|v| v.ok_or("no version in its output".to_string()));
+    let claude =
+        || claude_version(sys).and_then(|v| v.ok_or("no version in its output".to_string()));
     let tools = json!({
-        "claude": tool(SYSTEM_TOOLS.claude, claude),
-        "gh": tool(SYSTEM_TOOLS.gh, tool_version(sys, SYSTEM_TOOLS.gh)),
-        "git": tool(SYSTEM_TOOLS.git, tool_version(sys, SYSTEM_TOOLS.git)),
-        "systemd": tool(SYSTEMCTL, tool_version(sys, SYSTEMCTL)),
+        "claude": tool(sys, SYSTEM_TOOLS.claude, claude),
+        "gh": tool(sys, SYSTEM_TOOLS.gh, || tool_version(sys, SYSTEM_TOOLS.gh)),
+        "git": tool(sys, SYSTEM_TOOLS.git, || tool_version(sys, SYSTEM_TOOLS.git)),
+        "systemd": tool(sys, SYSTEMCTL, || tool_version(sys, SYSTEMCTL)),
     });
     let config_dir = sys.at(CONFIG_DIR);
     let builds: Value = match std::fs::read_dir(&config_dir) {
@@ -113,9 +120,12 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
         let cfg = load_build(&config_dir, b, &SysHomes(sys)).map_err(|e| e.to_string())?;
         let state = crate::state::StatePaths::for_build(&cfg).dir;
         let socket = socket_unit(b);
-        let enabled = match unit_enabled(sys, &socket) {
-            Ok(s) => json!(s == "enabled"),
-            Err(e) => json!(format!("unknown ({e})")),
+        let enabled = match verified(sys, SYSTEMCTL) {
+            Err(why) => json!(format!("unknown (not run: {why})")),
+            Ok(()) => match unit_enabled(sys, &socket) {
+                Ok(s) => json!(s == "enabled"),
+                Err(e) => json!(format!("unknown ({e})")),
+            },
         };
         all["build"] = json!({
             "name": cfg.name,

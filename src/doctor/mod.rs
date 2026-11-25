@@ -18,7 +18,7 @@ use crate::protected::Protected;
 use crate::session::SocketStarter;
 use report::Report;
 use std::process::ExitCode;
-use sys::{BoundedGh, CHILD_TIMEOUT, Sys, SystemRunner, SystemUsers, Users};
+use sys::{BoundedGh, CHILD_TIMEOUT, DoctorGh, Sys, SystemRunner, SystemUsers, Users};
 
 /// `run`'s read-only checks, one line each in `READ_ONLY_CHECKS` order: `✓ <name>`, or one
 /// `✗ <name>: <problem>` per problem (a build user's process too, as for `run`). A problem
@@ -52,7 +52,7 @@ pub fn run_rows(
 fn run_section(
     cfg: &crate::config::BuildConfig,
     paths: &crate::state::StatePaths,
-    gh: &BoundedGh,
+    gh: &dyn crate::github::Gh,
     r: &mut Report,
 ) {
     let protected = match Protected::for_build(cfg) {
@@ -172,9 +172,10 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
         };
         local::driver_rows(&sys, &cfg, &paths, &mut report);
         service::driver_rows(&sys, &cfg, &mut report);
-        let gh = BoundedGh::new();
+        // `gh` is verified once, before the sections that run it.
+        let gh = DoctorGh::checked(&sys, BoundedGh::new());
         run_section(&cfg, &paths, &gh, &mut report);
-        github::driver_rows(&gh, &cfg, sys.now, &mut report);
+        github::section(&gh, &cfg, sys.now, &mut report);
         remote::driver_rows(&cfg, &paths, &SocketStarter::for_build(build), &mut report);
         if !after_root {
             for name in root::ROOT_ROWS {

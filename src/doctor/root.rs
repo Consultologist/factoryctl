@@ -157,6 +157,10 @@ fn passwords(sys: &Sys, users: &[&str], r: &mut Report) {
 }
 
 fn sudo(sys: &Sys, users: &[&str], r: &mut Report) {
+    // Every program is verified before it runs as root (probe::verified).
+    if let Err(why) = probe::verified(sys, SUDO) {
+        return r.fail("sudo", &probe::not_run(SUDO, &why));
+    }
     let mut problems = Vec::new();
     for u in users {
         let ran = match sys.runner.run(&[SUDO, "-n", "-l", "-U", u]) {
@@ -258,6 +262,10 @@ fn ssh(sys: &Sys, users: &[&str], r: &mut Report) {
             r.fail("ssh", &cannot(SSHD, &e));
             return;
         }
+    }
+    // The row's level stays a warning; sshd is not run.
+    if let Err(why) = probe::verified(sys, SSHD) {
+        return r.warn("ssh", &probe::not_run(SSHD, &why));
     }
     let mut warnings = Vec::new();
     match sshd_output(sys, &[SSHD, "-T"]) {
@@ -662,6 +670,9 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             );
         }
         Ok(Some(_)) => {}
+    }
+    if let Err(why) = probe::verified(sys, GPG) {
+        return r.fail(NAME, &probe::not_run(GPG, &why));
     }
     let parent = gpg_parent(sys);
     let home = match tempfile::Builder::new()

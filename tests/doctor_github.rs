@@ -760,3 +760,64 @@ fn interaction_limits_other_405_fails() {
     assert!(failed, "{out}");
     assert_line(&out, "✗", "interaction limits", &["HTTP 405"]);
 }
+
+// ---- gh is checked before it runs ----
+
+/// A `gh` the build user could have replaced (here group-writable, under a test root) is never
+/// run: every call fails saying so, and the GitHub section is one `✗ github` line.
+#[test]
+fn unverified_gh_is_not_run() {
+    use factoryctl::doctor::github::section;
+    use factoryctl::doctor::sys::{DoctorGh, Sys};
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(root.path(), 0o755);
+    for d in ["usr", "usr/bin"] {
+        std::fs::create_dir(root.path().join(d)).unwrap();
+        mode(&root.path().join(d), 0o755);
+    }
+    let stand_in = root.path().join("usr/bin/gh");
+    std::fs::write(&stand_in, "\x7fELF").unwrap();
+    mode(&stand_in, 0o775);
+    let users = common::healthy_users();
+    let runner = common::ScriptedRunner::new();
+    let env = |_: &str| None;
+    let sys = Sys {
+        root: root.path(),
+        owner: nix::unistd::getuid().as_raw(),
+        users: &users,
+        runner: &runner,
+        env: &env,
+        now: now(),
+        uid: 1001,
+    };
+    // `NotRun` holds no program: no call can start one.
+    let gh = DoctorGh::checked(
+        &sys,
+        BoundedGh {
+            program: PathBuf::from("/usr/bin/gh"),
+            timeout: Duration::from_secs(1),
+        },
+    );
+    let DoctorGh::NotRun(why) = &gh else {
+        panic!("a group-writable gh passed its check");
+    };
+    assert!(
+        why.starts_with("/usr/bin/gh was not run: ") && why.contains("mode 0775"),
+        "{why}"
+    );
+    let e = gh.call(Method::Get, "repos/a/b", &[]).unwrap_err();
+    assert_eq!(&e.message, why);
+    let mut buf = Vec::new();
+    let failed = {
+        let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+        section(&gh, &cfg(), now(), &mut r);
+        r.failed()
+    };
+    let out = String::from_utf8(buf).unwrap();
+    assert!(failed);
+    assert_eq!(out, format!("✗ github: {why}\n"));
+}

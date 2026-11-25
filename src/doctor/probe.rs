@@ -4,6 +4,7 @@
 
 use super::sys::Sys;
 use crate::guard::tools::MCP_READ_SERVERS;
+use crate::service::home::check_tool_owned_by;
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::io::Read;
@@ -44,10 +45,27 @@ pub fn unit_credential_ids(unit_text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The first line of a command's output, or why there is none: the command could not be run,
-/// exited with another code than 0, or printed nothing.
+/// Whether the program at `path` (absolute) may be run by `doctor` or `info`: it, every folder
+/// on its way from `sys.root`, and any link it is, are `sys.owner`'s and not writable by group or
+/// others, and it is not a script (`check_tool_owned_by`, the rule every session's tools meet).
+/// Called before every program either runs, so a program the build user could have replaced is
+/// never run as the driver user or root. `Err` is the reason; [`not_run`] makes the sentence.
+pub fn verified(sys: &Sys, path: &str) -> Result<(), String> {
+    check_tool_owned_by(&sys.at(path), sys.owner, sys.root)
+}
+
+/// `<path> was not run: <reason>`, for a program [`verified`] refused.
+pub fn not_run(path: &str, why: &str) -> String {
+    format!("{path} was not run: {why}")
+}
+
+/// The first line of a command's output, or why there is none: the program did not pass
+/// [`verified`] (and so was not run), could not be run, exited with another code than 0, or
+/// printed nothing.
 fn first_line(sys: &Sys, argv: &[&str], ok_codes: &[i32]) -> Result<String, String> {
     let shown = argv.join(" ");
+    let prog = argv.first().copied().unwrap_or("");
+    verified(sys, prog).map_err(|why| not_run(prog, &why))?;
     let ran = sys.runner.run(argv)?;
     let line = ran.stdout.lines().next().unwrap_or("").trim().to_string();
     let code_ok = ran.code.is_some_and(|c| ok_codes.contains(&c));
