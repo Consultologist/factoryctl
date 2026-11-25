@@ -1,0 +1,135 @@
+//! doctor's build-user side, over the session socket (`doctor::remote::driver_rows`), through a
+//! fake starter: the pending-request rule (no connection while an accept request is pending),
+//! the root step's answer, the build user's lines, and the race where the reply is `accepted`.
+
+mod common;
+
+use factoryctl::commands::{ColorChoice, Style};
+use factoryctl::doctor::remote::driver_rows;
+use factoryctl::doctor::report::Report;
+use factoryctl::session::{SessionRun, SessionStarter, StartError};
+use factoryctl::state::StatePaths;
+use std::path::Path;
+
+/// A starter whose doctor gives one fixed answer, or panics when there is none.
+struct Fake(Option<Result<(Vec<String>, i32), String>>);
+
+impl SessionStarter for Fake {
+    fn session(&self, _: &str, _: &str, _: &Path) -> Result<SessionRun, StartError> {
+        panic!("doctor never starts a session");
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        match &self.0 {
+            Some(a) => a.clone(),
+            None => panic!("doctor connected for {build}, which it must not"),
+        }
+    }
+}
+
+/// The report's text and `failed()`, with a request written first when `request` is given.
+fn rows(request: Option<&str>, fake: Fake) -> (String, bool) {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(t.path());
+    let paths = StatePaths::for_build(&cfg);
+    if let Some(body) = request {
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        std::fs::write(paths.accept_config(), body).unwrap();
+    }
+    let mut buf = Vec::new();
+    let failed = {
+        let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
+        driver_rows(&cfg, &paths, &fake, &mut r);
+        r.failed()
+    };
+    (String::from_utf8(buf).unwrap(), failed)
+}
+
+#[test]
+fn pending_request_refuses_without_connecting() {
+    let (out, failed) = rows(Some("nonce 0123456789abcdef0123456789abcdef\n"), Fake(None));
+    assert!(failed);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.starts_with("✗ session service: an accept request is pending ("),
+        "{out}"
+    );
+    assert!(out.contains("accept-config"), "{out}");
+    assert!(out.contains("rm "), "{out}");
+}
+
+#[test]
+fn unreadable_request_refuses_without_connecting() {
+    let (out, failed) = rows(Some("garbage\n"), Fake(None));
+    assert!(failed);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.starts_with("✗ session service: the accept request "),
+        "{out}"
+    );
+}
+
+#[test]
+fn ready_and_passing() {
+    let (out, failed) = rows(None, Fake(Some(Ok((vec!["✓ claude login".into()], 0)))));
+    assert!(!failed, "{out}");
+    assert_eq!(
+        out,
+        "✓ session service: the root step answered ready (the template and the repositories \
+         match the baseline)\n  ✓ claude login\n✓ build user's side\n"
+    );
+}
+
+#[test]
+fn ready_prints_build_user_lines() {
+    let (out, failed) = rows(
+        None,
+        Fake(Some(Ok((
+            vec!["✓ claude login".into(), "✗ gh login: x".into()],
+            1,
+        )))),
+    );
+    assert!(failed);
+    assert_eq!(
+        out,
+        "✓ session service: the root step answered ready (the template and the repositories \
+         match the baseline)\n  ✓ claude login\n  ✗ gh login: x\n✗ build user's side: exit 1; \
+         fix what the lines above name\n"
+    );
+}
+
+#[test]
+fn refusal_names_reason() {
+    let (out, failed) = rows(
+        None,
+        Fake(Some(Err(
+            "the doctor request was refused: no baseline recorded".into(),
+        ))),
+    );
+    assert!(failed);
+    assert_eq!(
+        out,
+        "✗ session service: the root step refused: no baseline recorded; factoryctl accept \
+         config m39 after checking the change, or fix what it names\n"
+    );
+}
+
+#[test]
+fn other_error_is_named() {
+    let (out, failed) = rows(None, Fake(Some(Err("cannot connect to the socket".into()))));
+    assert!(failed);
+    assert_eq!(out, "✗ session service: cannot connect to the socket\n");
+}
+
+/// Review Focus 4: a request that appeared between the pending check and the connection is
+/// spent by it; the reply names it, and the line is a ✗, never a ✓.
+#[test]
+fn accepted_race_is_a_failure() {
+    let e = "the doctor connection accepted the pending accept request \
+             0123456789abcdef0123456789abcdef (no change): the change is accepted, but the \
+             driver did not log it; check it with factoryctl log show m39, and run factoryctl \
+             accept config m39 again if the next session refuses";
+    let (out, failed) = rows(None, Fake(Some(Err(e.into()))));
+    assert!(failed);
+    assert_eq!(out, format!("✗ session service: {e}\n"));
+    assert!(!out.contains('✓'), "{out}");
+}

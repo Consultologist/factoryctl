@@ -753,3 +753,23 @@ fn exit_three_is_not_a_refusal() {
     let (run, _) = session_with(b"factoryctl: refused x\nfactoryctl: exit 3\n");
     assert_eq!(run.reply, SessionReply::Refused("x".into()));
 }
+
+/// The root step accepted a pending request on the doctor connection (a request that appeared
+/// after the pending check): the change is accepted but not logged, so it is an error, never a
+/// pass, whatever the exit code.
+#[test]
+fn doctor_reply_with_accepted_is_an_error() {
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(
+        t.path(),
+        b"factoryctl: accepted 0123456789abcdef0123456789abcdef no change\n\
+          \xe2\x9c\x93 claude login\n\xe2\x9c\x93 gh login\nfactoryctl: exit 0\n",
+    );
+    let got = SocketStarter { path }.doctor("m39");
+    handle.join().unwrap();
+    let err = got.unwrap_err();
+    assert!(err.contains("accepted the pending accept request"), "{err}");
+    assert!(err.contains("0123456789abcdef0123456789abcdef"), "{err}");
+    assert!(err.contains("factoryctl log show m39"), "{err}");
+    assert!(err.contains("factoryctl accept config m39"), "{err}");
+}

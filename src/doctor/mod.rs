@@ -1,6 +1,7 @@
 //! `factoryctl doctor <build>`: checks everything the build depends on. Fully as root; the
 //! driver user's half alone as the driver user; anyone else is told how to run it.
 
+pub mod remote;
 pub mod report;
 pub mod sys;
 
@@ -9,6 +10,7 @@ use crate::commands::{self, ColorChoice, Style};
 use crate::driver::{ConfigMeta, Preflight, READ_ONLY_CHECKS, SystemMeta, read_only_checks};
 use crate::github::cli::GhCli;
 use crate::protected::Protected;
+use crate::session::SocketStarter;
 use report::Report;
 use std::process::ExitCode;
 use sys::{SystemUsers, Users};
@@ -78,6 +80,7 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
     } else if driver_uid == Some(uid) {
         // The driver half's sections, in order; later tasks add theirs around `run`'s.
         run_section(&cfg, &paths, &mut report);
+        remote::driver_rows(&cfg, &paths, &SocketStarter::for_build(build), &mut report);
         if !after_root {
             report.finish_reminder(build);
         }

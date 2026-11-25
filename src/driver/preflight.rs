@@ -18,7 +18,7 @@ use crate::github::writes::{ensure_integration_branch, ensure_labels, token_logi
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
 use crate::session::{SessionStarter, socket_path};
-use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_stop};
+use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_accept_request, read_stop};
 use crate::tamper::TamperFailure;
 
 use super::{ProcessProbe, Tamper};
@@ -517,9 +517,27 @@ fn checkout(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut
 
 /// Check 5, its first half: the session socket answers and the build user's side of `doctor`
 /// passes. `run`'s alone: doctor reaches the socket in its own section.
+///
+/// While an accept request is pending, the doctor request is not sent (ruling R1): the root
+/// step would accept the request on it, and the driver would not log it, so the first session
+/// would find it spent. The first session's root step applies it instead, and the driver logs
+/// it. A request that cannot be read is a lasting problem.
 fn sessions_side(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let cfg = p.cfg;
     let b = &cfg.name;
+    let request = p.paths.accept_config();
+    match read_accept_request(&request) {
+        Ok(None) => {}
+        Ok(Some(_)) => return,
+        Err(e) => {
+            problems.push(format!(
+                "{e}. Look at {shown}, then remove it (`rm {shown}`) and run `factoryctl accept \
+                 config {b}` again if the change is still to be accepted.",
+                shown = request.display()
+            ));
+            return;
+        }
+    }
     match p.starter.doctor(b) {
         Ok((_, 0)) => {}
         Ok((lines, code)) => problems.push(format!(

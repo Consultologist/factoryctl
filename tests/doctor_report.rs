@@ -205,3 +205,16 @@ fn runner_bounds_output() {
         .unwrap();
     assert_eq!(ran.stdout.len(), 65536);
 }
+
+/// Another side's line is written as it came, indented, and is no check of the report's.
+#[test]
+fn indented_line_never_fails() {
+    let mut buf = Vec::new();
+    let failed = {
+        let mut r = Report::new(&mut buf, plain());
+        r.indented("✗ gh login: x");
+        r.failed()
+    };
+    assert!(!failed);
+    assert_eq!(String::from_utf8(buf).unwrap(), "  ✗ gh login: x\n");
+}

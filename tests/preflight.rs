@@ -928,3 +928,45 @@ fn tamper_read_error_is_a_github_error() {
     );
     assert!(refusal.transient);
 }
+
+// ---- a pending accept request (ruling R1) ----
+
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+/// A pending accept request is the first session's to apply: preflight's doctor connection
+/// would spend it, so it is not made, and the run is not refused for it.
+#[test]
+fn pending_request_skips_doctor() {
+    let w = World::new();
+    std::fs::create_dir_all(&w.paths.dir).unwrap();
+    std::fs::write(w.paths.accept_config(), format!("nonce {NONCE}\n")).unwrap();
+    w.starter.panic_on_doctor();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    if let Err(e) = w.run(&gh, &no_env, &FakeMeta::good()) {
+        panic!("refused: {e:#?}");
+    }
+    // The driver token's read of the repository is still made.
+    assert!(
+        gh.calls()
+            .iter()
+            .any(|(m, p, _)| *m == Method::Get && p == R),
+        "the repository read was skipped too"
+    );
+}
+
+/// A request that cannot be read (here a folder) is a lasting problem naming the file.
+#[test]
+fn unreadable_request_is_a_problem() {
+    let w = World::new();
+    std::fs::create_dir_all(w.paths.accept_config()).unwrap();
+    w.starter.panic_on_doctor();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let refusal = match w.run(&gh, &no_env, &FakeMeta::good()) {
+        Ok(_) => panic!("preflight passed; it should have refused"),
+        Err(r) => r,
+    };
+    let shown = w.paths.accept_config().display().to_string();
+    named(&refusal.problems, &[&shown]);
+    assert!(!refusal.transient, "an unreadable request is not transient");
+    assert_no_writes(&gh);
+}

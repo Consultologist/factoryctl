@@ -53,6 +53,21 @@ impl<'a> Report<'a> {
         self.line(mark, name, warning);
     }
 
+    /// A line given by another side (the build user's, over the socket), written as it came,
+    /// indented two spaces. It is not a check of this report's: it never changes `failed()`
+    /// (the caller writes the check's own line), except that a write error fails.
+    pub fn indented(&mut self, text: &str) {
+        let s = format!("  {}\n", text.replace('\n', "\n  "));
+        if self
+            .out
+            .write_all(s.as_bytes())
+            .and_then(|()| self.out.flush())
+            .is_err()
+        {
+            self.failed = true;
+        }
+    }
+
     /// A check only root can make: collected for the reminder, not written.
     pub fn needs_root(&mut self, name: &str) {
         self.needs_root.push(name.to_string());

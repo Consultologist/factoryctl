@@ -39,6 +39,8 @@ pub struct FakeStarter {
     runs: std::sync::Mutex<std::collections::VecDeque<ScriptedSession>>,
     doctors: std::sync::Mutex<std::collections::VecDeque<DoctorAnswer>>,
     calls: std::sync::Mutex<Vec<(String, String)>>,
+    /// When set, any `doctor` call panics: a test proving no doctor connection is made.
+    doctor_panics: std::sync::atomic::AtomicBool,
 }
 
 impl FakeStarter {
@@ -47,7 +49,14 @@ impl FakeStarter {
             runs: Default::default(),
             doctors: Default::default(),
             calls: Default::default(),
+            doctor_panics: Default::default(),
         }
+    }
+
+    /// From now on, a `doctor` call panics.
+    pub fn panic_on_doctor(&self) {
+        self.doctor_panics
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The next session ends with `run`, after writing `lines` (each with a `\n`) to its log.
@@ -115,6 +124,10 @@ impl SessionStarter for FakeStarter {
     }
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        assert!(
+            !self.doctor_panics.load(std::sync::atomic::Ordering::SeqCst),
+            "FakeStarter: doctor called for {build}, which must not connect"
+        );
         self.doctors
             .lock()
             .unwrap()
