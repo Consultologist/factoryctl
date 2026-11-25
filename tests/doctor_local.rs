@@ -130,11 +130,16 @@ fn healthy_world_passes_every_row() {
         "checkout paths",
         "area ids",
         "system folders",
-        "disk",
         "reboot",
     ] {
         assert!(line_of(&out, "✓", name).is_some(), "no ✓ {name} in:\n{out}");
     }
+    // The disk row reads the real file system the test's folders are on, so a full disk on the
+    // machine running the tests warns (`!`) in an otherwise healthy world: either mark is right.
+    assert!(
+        line_of(&out, "✓", "disk").is_some() || line_of(&out, "!", "disk").is_some(),
+        "no disk line in:\n{out}"
+    );
 }
 
 #[test]
