@@ -1,6 +1,7 @@
 //! `factoryctl doctor <build>`: checks everything the build depends on. Fully as root; the
 //! driver user's half alone as the driver user; anyone else is told how to run it.
 
+pub mod local;
 pub mod remote;
 pub mod report;
 pub mod sys;
@@ -13,7 +14,7 @@ use crate::protected::Protected;
 use crate::session::SocketStarter;
 use report::Report;
 use std::process::ExitCode;
-use sys::{SystemUsers, Users};
+use sys::{CHILD_TIMEOUT, Sys, SystemRunner, SystemUsers, Users};
 
 /// `run`'s read-only checks, one line each in `READ_ONLY_CHECKS` order: `✓ <name>`, or one
 /// `✗ <name>: <problem>` per problem (a build user's process too, as for `run`). A problem
@@ -79,6 +80,19 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
         // The root half and the child that runs the driver half come in a later task.
     } else if driver_uid == Some(uid) {
         // The driver half's sections, in order; later tasks add theirs around `run`'s.
+        let runner = SystemRunner {
+            timeout: CHILD_TIMEOUT,
+        };
+        let sys = Sys {
+            root: std::path::Path::new("/"),
+            owner: 0,
+            users: &SystemUsers,
+            runner: &runner,
+            env: &real_env,
+            now: time::OffsetDateTime::now_utc(),
+            uid,
+        };
+        local::driver_rows(&sys, &cfg, &paths, &mut report);
         run_section(&cfg, &paths, &mut report);
         remote::driver_rows(&cfg, &paths, &SocketStarter::for_build(build), &mut report);
         if !after_root {

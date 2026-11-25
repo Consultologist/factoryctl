@@ -135,3 +135,50 @@ impl SessionStarter for FakeStarter {
             .unwrap_or_else(|| Err(format!("FakeStarter: no doctor scripted for {build}")))
     }
 }
+
+/// A table of accounts and groups for the doctor's `Users` seam.
+pub struct FakeUsers {
+    pub users: Vec<factoryctl::doctor::sys::UserInfo>,
+    /// (name, gid, supplementary members)
+    pub groups: Vec<(String, u32, Vec<String>)>,
+}
+
+impl factoryctl::doctor::sys::Users for FakeUsers {
+    fn user(&self, name: &str) -> Option<factoryctl::doctor::sys::UserInfo> {
+        self.users.iter().find(|u| u.name == name).cloned()
+    }
+    fn group_gid(&self, name: &str) -> Option<u32> {
+        self.groups.iter().find(|g| g.0 == name).map(|g| g.1)
+    }
+    fn group_name(&self, gid: u32) -> Option<String> {
+        self.groups.iter().find(|g| g.1 == gid).map(|g| g.0.clone())
+    }
+    fn groups_of(&self, user: &factoryctl::doctor::sys::UserInfo) -> Vec<u32> {
+        let mut all = vec![user.gid];
+        for g in &self.groups {
+            if g.2.contains(&user.name) && !all.contains(&g.1) {
+                all.push(g.1);
+            }
+        }
+        all
+    }
+}
+
+/// The healthy table: `driver` (1001, group 1001, in `factoryctl-drivers` 900) and `builder`
+/// (1002, group 1002).
+pub fn healthy_users() -> FakeUsers {
+    let u = |name: &str, uid: u32| factoryctl::doctor::sys::UserInfo {
+        name: name.into(),
+        uid,
+        gid: uid,
+        home: PathBuf::from("/home").join(name),
+    };
+    FakeUsers {
+        users: vec![u("driver", 1001), u("builder", 1002)],
+        groups: vec![
+            ("driver".into(), 1001, vec![]),
+            ("builder".into(), 1002, vec![]),
+            ("factoryctl-drivers".into(), 900, vec!["driver".into()]),
+        ],
+    }
+}
