@@ -394,3 +394,88 @@ fn credentials_must_name_the_required_ids() {
     assert!(r.is_ok());
     assert!(out.contains("signing-key"), "{out}");
 }
+
+#[test]
+fn nested_bind_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "home.binds".into(),
+        "~/Projects/sub\n~/.cache\n~/Projects".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap();
+    assert_eq!(
+        r.get("home.binds").unwrap().as_array().unwrap().len(),
+        1,
+        "{out}"
+    );
+    assert!(out.contains("directly in the build user's home"), "{out}");
+    assert!(out.contains("starts with `.`"), "{out}");
+}
+
+#[test]
+fn checkout_outside_every_bind_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "build.checkout".into(),
+        "~/Elsewhere/repo\n~/Projects/Consultologist-Blazor".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap().get("build.checkout").and_then(|v| v.as_str()),
+        Some("~/Projects/Consultologist-Blazor")
+    );
+    assert!(out.contains("not inside any folder of home.binds"), "{out}");
+}
+
+#[test]
+fn nested_worktrees_and_content_repository_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "build.worktrees".into(),
+        "~/Projects/Consultologist-Blazor/wt\n~/Projects/worktrees".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok());
+    assert!(out.contains("are nested"), "{out}");
+    let mut a = m39();
+    a.insert(
+        "content_repositories".into(),
+        "o/r = ~/Other/r\no/r = ~/Projects/r\n\n".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok());
+    assert!(out.contains("not inside any folder of home.binds"), "{out}");
+}
+
+#[test]
+fn read_only_target_overlapping_a_bind_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "home.read_only_binds".into(),
+        "~/Projects = /opt/x\n~/tools = /opt/tools\n\n".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok());
+    assert!(out.contains("overlaps the bind"), "{out}");
+}
+
+#[test]
+fn final_parse_failure_installs_nothing() {
+    // The integration branch equal to the base branch is a cross-field rule the wizard does
+    // not mirror, so it reaches the final parse.
+    let mut a = m39();
+    a.insert("build.integration_branch".into(), "main".into());
+    let tmp = tempfile::tempdir().unwrap();
+    let t = Target {
+        base: tmp.path(),
+        owner: nix::unistd::getuid().as_raw(),
+    };
+    let mut input = script("m39", &a);
+    input.push_str("y\n");
+    let mut cur = Cursor::new(input.into_bytes());
+    let mut out = Vec::new();
+    let e = config_ask(&t, &homes(), "m39", &mut cur, &mut out).unwrap_err();
+    assert!(e.contains("nothing was installed"), "{e}");
+    assert!(!tmp.path().join("etc").exists());
+}

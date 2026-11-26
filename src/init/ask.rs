@@ -33,7 +33,7 @@ pub enum Kind {
     /// One line of text, checked.
     Text(fn(&str, &Ctx) -> Result<(), String>),
     /// A comma list, or `-` for an empty one; the whole list checked.
-    List(fn(&[String]) -> Result<(), String>),
+    List(fn(&[String], &Ctx) -> Result<(), String>),
     /// A range `00-13` or a comma list.
     Ids,
     /// A whole number of at least this much.
@@ -41,7 +41,7 @@ pub enum Kind {
     /// One of these words.
     Choice(&'static [&'static str]),
     /// `key = value` lines, an empty line ending them; each pair checked.
-    Pairs(fn(&str, &str) -> Result<(), String>),
+    Pairs(fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>),
     /// Repeated name, command and fix, an empty name ending them.
     Checks,
     /// Not asked: a value only one choice exists for.
@@ -177,7 +177,7 @@ fn check_area_pattern(s: &str, _: &Ctx) -> Result<(), String> {
     }
 }
 
-fn check_nonempty_items(items: &[String]) -> Result<(), String> {
+fn check_nonempty_items(items: &[String], _: &Ctx) -> Result<(), String> {
     if items.iter().any(|i| i.is_empty()) {
         Err("An item between commas is empty.".into())
     } else {
@@ -185,8 +185,8 @@ fn check_nonempty_items(items: &[String]) -> Result<(), String> {
     }
 }
 
-fn check_required_checks(items: &[String]) -> Result<(), String> {
-    check_nonempty_items(items)?;
+fn check_required_checks(items: &[String], c: &Ctx) -> Result<(), String> {
+    check_nonempty_items(items, c)?;
     if items.is_empty() {
         return Err(
             "At least one check is required: a gate that requires none would merge on an empty list."
@@ -196,7 +196,7 @@ fn check_required_checks(items: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_plugins(items: &[String]) -> Result<(), String> {
+fn check_plugins(items: &[String], _: &Ctx) -> Result<(), String> {
     for p in items {
         if !config::valid_plugin(p) {
             return Err(format!(
@@ -207,8 +207,8 @@ fn check_plugins(items: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_credentials(items: &[String]) -> Result<(), String> {
-    check_nonempty_items(items)?;
+fn check_credentials(items: &[String], c: &Ctx) -> Result<(), String> {
+    check_nonempty_items(items, c)?;
     for (i, id) in items.iter().enumerate() {
         if !config::valid_credential_id(id) {
             return Err(format!(
@@ -233,30 +233,95 @@ fn check_credentials(items: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_repo_pair(k: &str, v: &str) -> Result<(), String> {
-    if !repo_ok(k) {
-        return Err(format!("\"{k}\" is not owner/name."));
+/// The build user's home, and what `home.binds` and the read-only targets were answered.
+fn build_home(c: &Ctx) -> Result<std::path::PathBuf, String> {
+    let user = c.answers.str("build.build_user").unwrap_or_default();
+    c.homes
+        .home(user)
+        .ok_or_else(|| format!("There is no account \"{user}\" on this server."))
+}
+
+fn answered_binds(c: &Ctx, home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut binds = Vec::new();
+    if let Some(arr) = c.answers.get("home.binds").and_then(|v| v.as_array()) {
+        for b in arr.iter().filter_map(|v| v.as_str()) {
+            if let Ok(p) = config::check_bind(b, home, &binds) {
+                binds.push(p);
+            }
+        }
     }
-    if !(v.starts_with("~/") || v.starts_with('/')) {
-        return Err(format!(
-            "\"{v}\" must be an absolute path or start with ~/ (the build user's checkout)."
-        ));
+    binds
+}
+
+fn check_binds(items: &[String], c: &Ctx) -> Result<(), String> {
+    check_nonempty_items(items, c)?;
+    if items.is_empty() {
+        return Err("At least one folder must persist: the checkout lies inside one.".into());
+    }
+    let home = build_home(c)?;
+    let mut seen = Vec::new();
+    for b in items {
+        seen.push(config::check_bind(b, &home, &seen)?);
     }
     Ok(())
 }
 
-fn check_ro_pair(k: &str, v: &str) -> Result<(), String> {
-    if !k.starts_with("~/") {
-        return Err(format!(
-            "\"{k}\" must start with ~/ (a folder directly in the build user's home)."
-        ));
+fn resolved(v: &str, home: &std::path::Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(v.replacen("~/", &format!("{}/", home.display()), 1))
+}
+
+/// A path that must lie in a persistent folder and not nest with the paths already given
+/// (`extra`: the content repositories of the question being answered).
+fn check_persistent_path(
+    key: &str,
+    s: &str,
+    c: &Ctx,
+    extra: &[(String, std::path::PathBuf)],
+) -> Result<(), String> {
+    check_path(s, c)?;
+    let home = build_home(c)?;
+    let p = config::check_path_in_a_bind(key, s, &home, &answered_binds(c, &home))?;
+    let mut others: Vec<(String, std::path::PathBuf)> = extra.to_vec();
+    for k in ["build.checkout", "build.worktrees"] {
+        if let Some(v) = c.answers.str(k) {
+            others.push((k.to_string(), resolved(v, &home)));
+        }
     }
-    if !v.starts_with('/') {
-        return Err(format!(
-            "\"{v}\" must be an absolute path (the root-owned source)."
-        ));
+    config::check_not_nested_with(key, &p, &others)
+}
+
+fn check_checkout(s: &str, c: &Ctx) -> Result<(), String> {
+    check_persistent_path("build.checkout", s, c, &[])
+}
+
+fn check_worktrees(s: &str, c: &Ctx) -> Result<(), String> {
+    check_persistent_path("build.worktrees", s, c, &[])
+}
+
+fn check_repo_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(), String> {
+    if !repo_ok(k) {
+        return Err(format!("\"{k}\" is not owner/name."));
     }
-    Ok(())
+    let home = build_home(c)?;
+    let extra: Vec<(String, std::path::PathBuf)> = earlier
+        .iter()
+        .filter_map(|(r, p)| {
+            Some((
+                format!("content_repositories.\"{r}\""),
+                resolved(p.as_str()?, &home),
+            ))
+        })
+        .collect();
+    check_persistent_path(&format!("content_repositories.\"{k}\""), v, c, &extra)
+}
+
+fn check_ro_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(), String> {
+    let home = build_home(c)?;
+    let earlier: Vec<(std::path::PathBuf, std::path::PathBuf)> = earlier
+        .iter()
+        .filter_map(|(t, s)| config::check_read_only_bind(t, s.as_str()?, &home, &[], &[]).ok())
+        .collect();
+    config::check_read_only_bind(k, v, &home, &answered_binds(c, &home), &earlier).map(|_| ())
 }
 
 /// The questions, in docs/04's order, with every required key of docs/05 covered.
@@ -288,16 +353,28 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::Text(check_driver_user),
         ),
         q(
-            "build.checkout",
-            "The main checkout, in the build user's home (~/...)",
+            "home.binds",
+            "The folders that persist in a session's home, directly in it, comma-separated (~/Projects)",
             Default::None,
-            Kind::Text(check_path),
+            Kind::List(check_binds),
+        ),
+        q(
+            "home.read_only_binds",
+            "Root-owned folders bound read-only into the home, one `~/target = /source` per line, an empty line to end",
+            Default::None,
+            Kind::Pairs(check_ro_pair),
+        ),
+        q(
+            "build.checkout",
+            "The main checkout, in a persistent folder of the build user's home (~/...)",
+            Default::None,
+            Kind::Text(check_checkout),
         ),
         q(
             "build.worktrees",
-            "Where area worktrees go (~/...)",
+            "Where area worktrees go, in a persistent folder (~/...)",
             Default::None,
-            Kind::Text(check_path),
+            Kind::Text(check_worktrees),
         ),
         q(
             "build.base_branch",
@@ -426,22 +503,10 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::Pairs(check_repo_pair),
         ),
         q(
-            "home.binds",
-            "The folders that persist in a session's home, directly in it, comma-separated (~/Projects)",
-            Default::None,
-            Kind::List(check_nonempty_items),
-        ),
-        q(
             "home.credentials",
             "The credential ids a session loads, comma-separated: claude-token, gh-token, signing-key and at least one ssh-<alias>",
             Default::None,
             Kind::List(check_credentials),
-        ),
-        q(
-            "home.read_only_binds",
-            "Root-owned folders bound read-only into the home, one `~/target = /source` per line, an empty line to end",
-            Default::None,
-            Kind::Pairs(check_ro_pair),
         ),
         q(
             "sessions.max_sessions",
@@ -600,7 +665,7 @@ fn ask_one(
                     continue;
                 };
                 let (k, v) = (k.trim(), v.trim());
-                if let Err(e) = check(k, v) {
+                if let Err(e) = check(k, v, &ctx, &map) {
                     say(out, &format!("{e}\n"))?;
                     continue;
                 }
@@ -674,7 +739,7 @@ fn ask_one(
                     } else {
                         line.split(',').map(|i| i.trim().to_string()).collect()
                     };
-                    check(&items).map(|_| strings(items))
+                    check(&items, &ctx).map(|_| strings(items))
                 }
                 Kind::Pairs(_) | Kind::Checks | Kind::Fixed(_) => unreachable!(),
             };
