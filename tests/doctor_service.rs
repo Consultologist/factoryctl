@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 const SOCKET_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39.socket";
 const SERVICE_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39@.service";
 const SOCKET: &str = "/run/factoryctl/session-m39.sock";
+const CONFIG: &str = "/etc/factoryctl/builds/m39.toml";
 const MANAGED: &str = "/etc/claude-code/managed-settings.json";
 /// Run by the socket row; checked as every program is before it runs.
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -55,7 +56,8 @@ const GOOD_MANAGED: &str = r#"{
   "disableClaudeAiConnectors": true,
   "env": { "DISABLE_AUTOUPDATER": "1" },
   "allowManagedMcpServersOnly": true,
-  "allowedMcpServers": [{ "serverName": "github" }]
+  "allowedMcpServers": [{ "serverName": "github" }],
+  "enabledPlugins": { "superpowers@claude-plugins-official": true }
 }"#;
 
 fn ids(list: &[&str]) -> Vec<String> {
@@ -63,7 +65,7 @@ fn ids(list: &[&str]) -> Vec<String> {
 }
 
 fn all_ids() -> Vec<String> {
-    ids(&["claude-token", "gh-token", "signing-key", "ssh-github-x"])
+    ids(&["claude-token", "gh-token", "signing-key", "ssh-blazor"])
 }
 
 struct World {
@@ -116,6 +118,7 @@ impl World {
             w.file(t, "\x7fELF\x02\x01\x01\0", 0o755);
         }
         w.file(MANAGED, GOOD_MANAGED, 0o644);
+        w.file(CONFIG, common::FIXTURE, 0o644);
         w.file(
             "/etc/gitconfig",
             "[safe]\n\tbareRepository = explicit\n",
@@ -348,14 +351,15 @@ fn credentials_missing_ssh_fails() {
     w.install_service(&ids(&["claude-token", "gh-token", "signing-key"]));
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_pass(&out, "units");
+    // The unit no longer matches what the config renders, so `units` fails too.
+    assert_fail(&out, "units", &["factoryctl-session-m39@.service"]);
     assert_fail(&out, "credentials named", &["ssh-"]);
 }
 
 #[test]
 fn credentials_missing_token_fails() {
     let w = World::new();
-    w.install_service(&ids(&["claude-token", "signing-key", "ssh-github-x"]));
+    w.install_service(&ids(&["claude-token", "signing-key", "ssh-blazor"]));
     let (out, _) = w.rows();
     assert_fail(&out, "credentials named", &["gh-token"]);
 }
@@ -870,4 +874,139 @@ fn unverified_programs_are_not_run() {
             w.runner.calls()
         );
     }
+}
+
+const PLUGIN: &str = "superpowers@claude-plugins-official";
+
+/// The build config with its `[guard] plugins` replaced.
+fn config_with_plugins(list: &[&str]) -> String {
+    let line = format!(
+        "plugins = [{}]",
+        list.iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let old = common::FIXTURE
+        .lines()
+        .find(|l| l.starts_with("plugins = "))
+        .unwrap();
+    common::FIXTURE.replace(old, &line)
+}
+
+fn managed_with_plugins(w: &World, plugins: serde_json::Value) {
+    w.managed(|v| v["enabledPlugins"] = plugins);
+}
+
+#[test]
+fn plugins_exact_passes() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": true}));
+    let (out, failed) = w.rows();
+    assert_pass(&out, "managed settings");
+    assert!(!failed, "{out}");
+}
+
+#[test]
+fn plugin_missing_fails() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    managed_with_plugins(&w, serde_json::json!({"a@m": true}));
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["enabledPlugins", "b@m"]);
+}
+
+#[test]
+fn plugin_extra_fails() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    managed_with_plugins(
+        &w,
+        serde_json::json!({"a@m": true, "b@m": true, "c@m": true}),
+    );
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["enabledPlugins", "c@m"]);
+}
+
+#[test]
+fn plugin_disabled_fails() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": false}));
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["enabledPlugins", "b@m", "true"]);
+}
+
+#[test]
+fn enabled_plugins_absent_with_plugins_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v.as_object_mut().unwrap().remove("enabledPlugins");
+    });
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["enabledPlugins", PLUGIN]);
+}
+
+#[test]
+fn enabled_plugins_absent_and_none_configured_passes() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&[]), 0o644);
+    w.managed(|v| {
+        v.as_object_mut().unwrap().remove("enabledPlugins");
+    });
+    let (out, failed) = w.rows();
+    assert_pass(&out, "managed settings");
+    assert!(!failed, "{out}");
+}
+
+#[test]
+fn union_over_builds() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
+    w.file(
+        "/etc/factoryctl/builds/other.toml",
+        &config_with_plugins(&["b@m"]),
+        0o644,
+    );
+    managed_with_plugins(&w, serde_json::json!({"a@m": true}));
+    let (out, _) = w.rows();
+    assert_fail(&out, "managed settings", &["enabledPlugins", "b@m"]);
+    managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": true}));
+    let (out, _) = w.rows();
+    assert_pass(&out, "managed settings");
+}
+
+#[test]
+fn builds_unreadable_fails_managed_settings() {
+    let w = World::new();
+    w.file("/etc/factoryctl/builds/broken.toml", "not = [toml", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "managed settings",
+        &["cannot read the builds' plugins"],
+    );
+}
+
+#[test]
+fn service_rendered_from_config_credentials() {
+    // The installed service loads one id fewer than the config lists: the units row names the
+    // line.
+    let w = World::new();
+    w.install_service(&ids(&["claude-token", "gh-token", "signing-key"]));
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "units", &["factoryctl-session-m39@.service"]);
+    assert!(
+        out.lines()
+            .any(|l| l.trim_start().starts_with("rendered, line ")
+                && l.contains("LoadCredential=ssh-blazor")),
+        "{out}"
+    );
 }

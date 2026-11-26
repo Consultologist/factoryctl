@@ -3,7 +3,7 @@
 //! the signing key's expiry, cron and `at`, and the build user's real home against the
 //! template. Nothing is followed; no credential's content reaches a line; every read is bounded.
 
-use super::probe::{self, MAX_SYSTEM_FILE, UNIT_DIR, file_meta_ok, read_root_file};
+use super::probe::{self, MAX_SYSTEM_FILE, file_meta_ok, read_root_file};
 use super::report::Report;
 use super::sys::Sys;
 use crate::config::{BuildConfig, valid_credential_id};
@@ -372,8 +372,8 @@ fn ssh(sys: &Sys, users: &[&str], r: &mut Report) {
 fn credential_problem(sys: &Sys, shown: &str, m: Option<&fs::Metadata>) -> Option<String> {
     let Some(m) = m else {
         return Some(format!(
-            "{shown} does not exist, so a session cannot load it. Write it (factoryctl setup \
-             prints how)."
+            "{shown} does not exist, so a session cannot load it. Write it: sudo install -m 0600 \
+             -o root -g root /dev/stdin {shown}"
         ));
     };
     if m.file_type().is_symlink() {
@@ -436,8 +436,8 @@ fn credentials_dir_problem(sys: &Sys, shown: &str) -> Option<String> {
 }
 
 /// What is wrong with the folder `shown` holding the builds' credentials folders: not a link,
-/// root's, writable by neither group nor others (0700 and 0755 are both right), else whoever
-/// could write it could put another folder in the build's place.
+/// root's, mode exactly 0700 (a folder others can list or write lets whoever can put another
+/// folder in the build's place, or learn its name).
 fn credentials_parent_problem(sys: &Sys, shown: &str) -> Option<String> {
     match lstat(&sys.at(shown)) {
         Err(e) => Some(cannot(shown, &e)),
@@ -455,9 +455,9 @@ fn credentials_parent_problem(sys: &Sys, shown: &str) -> Option<String> {
              credentials. Run: sudo chown root:root {shown}",
             m.uid()
         )),
-        Ok(Some(m)) if m.mode() & 0o022 != 0 => Some(format!(
-            "{shown} has mode {:04o}; group or others can write it, and so replace the build's \
-             credentials. Run: sudo chmod go-w {shown}",
+        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
+            "{shown} has mode {:04o}; it must be 0700, so only root can list or replace the \
+             builds' credentials. Run: sudo chmod 0700 {shown}",
             m.mode() & 0o7777
         )),
         Ok(Some(_)) => None,
@@ -514,36 +514,16 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         problems.push(p);
         return fail_all(r, problems);
     }
-    let unit = format!("{UNIT_DIR}/{}", probe::service_unit(&cfg.name));
-    let text = match read_root_file(sys, &unit, MAX_SYSTEM_FILE) {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            problems.push(format!(
-                "{unit} does not exist, so which credential files a session loads cannot be \
-                 told. Install the session service's units (factoryctl setup prints how)."
-            ));
-            return fail_all(r, problems);
-        }
-        Err(e) => {
-            problems.push(format!(
-                "{e} Until then which credential files a session loads cannot be told."
-            ));
-            return fail_all(r, problems);
-        }
-    };
-    let ids = probe::unit_credential_ids(&text);
-    if ids.is_empty() {
-        problems.push(format!(
-            "the installed service loads no credential ({unit} has no LoadCredential= line), so \
-             a session has none. Reinstall the unit (factoryctl setup prints how)."
-        ));
-    }
+    // The ids are the config's, never the installed unit's: the units row compares the unit
+    // with what the config renders.
+    let ids = cfg.home.credentials.clone();
+    let unit = probe::service_unit(&cfg.name);
     let mut files = Vec::new();
     for id in ids {
         if !valid_credential_id(&id) {
             problems.push(format!(
-                "{unit} loads the credential {id}, which is not one factoryctl writes. \
-                 Reinstall the unit (factoryctl setup prints how)."
+                "the config lists the credential {id}, which is not one factoryctl writes. Correct \
+                 [home] credentials in the build's config."
             ));
             continue;
         }
@@ -605,8 +585,8 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     extra.sort();
     let extra_line = (!extra.is_empty()).then(|| {
         format!(
-            "{dir} holds {}, which no LoadCredential= line of {unit} loads. Remove them, or add \
-             them to the unit (factoryctl setup prints how).",
+            "{dir} holds {}, which [home] credentials in the build's config does not list, so \
+             {unit} does not load them. Remove them, or list them in the config.",
             extra.join(", ")
         )
     });

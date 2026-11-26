@@ -158,3 +158,16 @@ exec` without `-i`); they were re-run with the file checked, and only the re-run
 - The [sub-agents](https://code.claude.com/docs/en/sub-agents) page: a subagent with `memory: user`
   keeps its memory in `~/.claude/agent-memory/<agent>/`; turning auto memory off
   (`autoMemoryEnabled` or `CLAUDE_CODE_DISABLE_AUTO_MEMORY`) turns it off too.
+
+
+## `enabledPlugins`, checked against the docs, 2026-11-26
+
+Checked against the
+[settings reference](https://code.claude.com/docs/en/settings-reference#enabledplugins) on 2026-11-26 (the installed Claude Code is 2.1.332; the page names no version for the key):
+
+- `enabledPlugins` is an **object** mapping `plugin-name@marketplace-name` to a **Boolean**
+  (`true` enables, `false` disables); values are not arrays. Scope: any settings file.
+- In managed settings, a plugin set to `false` is blocked from installation at every scope and
+  hidden from the marketplace; a plugin force-enabled there cannot be disabled by local settings.
+- With no entry at any scope a plugin follows its `defaultEnabled`. This matches the shape the
+  design expected, so `doctor` requires exactly the builds' plugins, each `true`.
