@@ -3,6 +3,7 @@
 //! prints no secret.
 
 pub mod build;
+pub mod github;
 pub mod server;
 pub mod shell;
 
@@ -218,6 +219,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
     all.extend(build::before_caches(v));
     all.extend(server::caches(v));
     all.push(build::template(v));
+    all.extend(github::steps(v));
     all
 }
 
@@ -415,5 +417,133 @@ mod tests {
         }
         let err = setup_text_in(dir.path(), Some("m39")).unwrap_err();
         assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    fn all_titles() -> Vec<String> {
+        steps(&fixture_values())
+            .into_iter()
+            .map(|s| s.title)
+            .collect()
+    }
+
+    #[test]
+    fn all_titles_in_order() {
+        let want = [
+            "The accounts",
+            "The groups and lingering",
+            "SSH",
+            "No cron or at for the build user",
+            "Git ignores bare repositories",
+            "Claude Code, root-owned",
+            "The build's config",
+            "The credentials: tokens and keys",
+            "The checkouts, and the driver user's read access",
+            "The session units",
+            "The managed settings",
+            "The template, and its first baseline",
+            "GitHub: Consultologist/Consultologist-Blazor",
+            "GitHub: Consultologist/consultologist-agents",
+            "GitHub: Consultologist/consultologist-package-format",
+            "GitHub: Consultologist/consultologist-provenance",
+            "Notifications",
+            "The runbook's names",
+            "The full check, then the first run",
+        ];
+        assert_eq!(all_titles(), want);
+    }
+
+    #[test]
+    fn rows_are_doctors_rows() {
+        let text = [
+            include_str!("../doctor/local.rs"),
+            include_str!("../doctor/service.rs"),
+            include_str!("../doctor/github.rs"),
+            include_str!("../doctor/remote.rs"),
+        ]
+        .concat();
+        for v in [fixture_values(), Values::placeholders()] {
+            for step in steps(&v) {
+                if let Check::Rows(rows) = &step.check {
+                    for r in rows {
+                        let known = crate::doctor::root::ROOT_ROWS.contains(r)
+                            || crate::driver::READ_ONLY_CHECKS.contains(r)
+                            || text.contains(&format!("\"{r}\""));
+                        assert!(known, "{}: {r}", step.title);
+                    }
+                }
+            }
+        }
+    }
+
+    fn blocks(steps: &[Step], placeholder: bool) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for step in steps {
+            let mut cur: Vec<String> = Vec::new();
+            let mut flush = |cur: &mut Vec<String>| {
+                if !cur.is_empty() {
+                    out.push((step.title.clone(), cur.join("\n")));
+                    cur.clear();
+                }
+            };
+            for l in &step.lines {
+                match l {
+                    Line::Command(c) => cur.push(c.clone()),
+                    Line::Text(_) => flush(&mut cur),
+                }
+            }
+            flush(&mut cur);
+        }
+        if placeholder {
+            let re = regex::Regex::new("<[^>]*>").unwrap();
+            for (_, b) in &mut out {
+                *b = re.replace_all(b, "x").into_owned();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_block_parses() {
+        for (v, ph) in [(fixture_values(), false), (Values::placeholders(), true)] {
+            for (title, block) in blocks(&steps(&v), ph) {
+                let st = std::process::Command::new("/usr/bin/sh")
+                    .args(["-n", "-c", &block])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "{title}:\n{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn whose_shell_is_named() {
+        const PREFIXES: &[&str] = &[
+            "sudo ",
+            "echo ",
+            "printf ",
+            "gh ",
+            "ssh-keygen ",
+            "gpg ",
+            "export ",
+            "d=",
+            "key=",
+            "rm ",
+            "factoryctl ",
+        ];
+        for v in [fixture_values(), Values::placeholders()] {
+            for step in steps(&v) {
+                let mut named = false;
+                for l in &step.lines {
+                    match l {
+                        Line::Text(t) => named = t.starts_with("As "),
+                        Line::Command(c) => assert!(
+                            named || PREFIXES.iter().any(|p| c.starts_with(p)),
+                            "{}: {c}",
+                            step.title
+                        ),
+                    }
+                }
+            }
+        }
     }
 }

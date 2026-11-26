@@ -45,3 +45,27 @@ fn setup_bad_name_exits_1() {
 fn setup_extra_arg_exits_2() {
     assert_eq!(run(&["a", "b"]).status.code(), Some(2));
 }
+
+#[test]
+fn setup_without_build_lists_all_titles() {
+    let out = run(&[]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut at = 0;
+    for title in [
+        "The accounts",
+        "SSH",
+        "The build's config",
+        "The credentials: tokens and keys",
+        "The session units",
+        "The managed settings",
+        "The template, and its first baseline",
+        "GitHub: <owner>/<repo>",
+        "Notifications",
+        "The runbook's names",
+        "The full check, then the first run",
+    ] {
+        let pos = text[at..].find(title);
+        assert!(pos.is_some(), "{title} after {at}");
+        at += pos.unwrap();
+    }
+}
