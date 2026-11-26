@@ -264,6 +264,8 @@ mod tests {
                 "factoryctl run background m39"
             ]
         );
-        assert!(has(&s, "As driver (machinectl shell 'driver@'):") || has(&s, "machinectl shell"));
+        assert!(s.lines.contains(&Line::Text(
+            "As driver (machinectl shell driver@):".to_string()
+        )));
     }
 }
