@@ -9,8 +9,8 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-26): plans 1, 2, 3a, 3b, 3c and 4a (`doctor`, `info`) built and merged; plan
-4b (`init`) built, not yet merged; plan 4c (`setup`) next, not written yet.** The
+**Status (2026-11-26): plans 1, 2, 3a, 3b, 3c, 4a (`doctor`, `info`) and 4b (`init`) built and
+merged; plan 4c (`setup`) next, not written yet.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -24,7 +24,7 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 3b | the session service: `factoryctl session` behind the socket, the root fingerprint step and its baseline, `accept config`'s root half, the check of instruction files above the checkout, the systemd unit templates. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#21) (plan: `docs/superpowers/plans/2026-11-23-3b-session-service.md`; tested in an Ubuntu 26.04 container on 2026-11-24, `tests/container/`) |
 | 3c | the session's home: closing the persistence gap (a fresh home per session from a root-owned template, `stage config` and `accept config`, the persistent `[home] binds`, credentials through `LoadCredential=`, tools by root-owned absolute paths, `PATH` system-only). Tested in a container with systemd | built (subagent-driven), reviewed, merged (#23) (design: `docs/superpowers/specs/2026-11-24-3c-session-home-design.md`; plan: `docs/superpowers/plans/2026-11-24-3c-session-home.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 118 of 118 rows) |
 | 4a | `doctor` (one command: fully as root through `sudo`, its driver half as the driver user, refused for anyone else; never connects while an accept request is pending, nor does `run`'s check 5) and `info`. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#25) (plan: `docs/superpowers/plans/2026-11-24-4a-doctor-and-info.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 161 of 161 rows) |
-| 4b | `init config ask\|file`, `init units`, `init credentials`, `init settings` (root only; never replaces a file without asking; the config gains `[guard] plugins` and `[home] credentials`; `doctor`'s `managed settings` row checks `enabledPlugins`). Tested in a container with systemd | built (subagent-driven), reviewed, not merged (plan: `docs/superpowers/plans/2026-11-25-4b-init.md`; tested in an Ubuntu 26.04 container on 2026-11-26, 174 of 174 rows) |
+| 4b | `init config ask\|file`, `init units`, `init credentials`, `init settings` (root only; never replaces a file without asking; the config gains `[guard] plugins` and `[home] credentials`; `doctor`'s `managed settings` row checks `enabledPlugins`). Tested in a container with systemd | built (subagent-driven), reviewed, merged (#27) (plan: `docs/superpowers/plans/2026-11-25-4b-init.md`; tested in an Ubuntu 26.04 container on 2026-11-26, 174 of 174 rows) |
 | 4c | `setup` | not written |
 | 5 | the `.deb` and the apt repository | not written |
 
