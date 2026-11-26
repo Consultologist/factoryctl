@@ -1,7 +1,10 @@
 mod cli;
 
 use clap::{CommandFactory, Parser};
-use cli::{AcceptMode, Cli, Command, GrantMode, LogMode, RunMode, StageMode, StopMode, WatchMode};
+use cli::{
+    AcceptMode, Cli, Command, ConfigMode, GrantMode, InitCommand, LogMode, RunMode, StageMode,
+    StopMode, WatchMode,
+};
 use factoryctl::commands::{
     self, Env, Style, accept, grant, list, log, rulings, run, stage, status, stop, stop::StopCmd,
     watch,
@@ -61,6 +64,17 @@ fn main() -> ExitCode {
         }
         Some(Command::Doctor { build, after_root }) => {
             return factoryctl::doctor::doctor_main(&build, after_root, choice);
+        }
+        Some(Command::Init {
+            cmd:
+                InitCommand::Config {
+                    mode: ConfigMode::File { build, file },
+                },
+        }) => {
+            return factoryctl::init::init_main(
+                factoryctl::init::InitCommand::ConfigFile { build, file },
+                choice,
+            );
         }
         Some(Command::Run { mode }) => {
             // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.

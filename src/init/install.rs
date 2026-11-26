@@ -1,0 +1,355 @@
+//! The one install path every `init` subcommand writes through: the folders on the way checked
+//! with `lstat`, the file or the diff shown, `[y/N]` asked when R2 says to, and an atomic write
+//! (a temporary file in the same folder, `fsync`, rename, `fsync` of the folder). Nothing here
+//! follows a link or writes through one, and a temporary file is removed on every error.
+
+use crate::commands::plain;
+use std::fs;
+use std::io::{BufRead, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+/// The most an input or an installed file may hold.
+pub const MAX_BYTES: u64 = 1024 * 1024;
+
+pub struct Target<'a> {
+    /// `/` in production; a test's folder in tests. Not itself checked.
+    pub base: &'a Path,
+    /// Who the folders and files must belong to: 0, or the test's uid.
+    pub owner: u32,
+}
+
+pub enum Confirm<'a> {
+    /// Standard input is a terminal: ask.
+    Ask(&'a mut dyn BufRead),
+    /// It is not: a new file is written, a change is refused.
+    NoTerminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    Written,
+    Unchanged,
+    Declined,
+}
+
+/// Check every folder of `folders` (a path relative to `t.base`), from the top: it must be a
+/// folder (by `lstat`, so not a link), owned by `t.owner`, and writable by neither group nor
+/// others. A missing one is made with `make` (its mode, applied exactly, whatever the umask) when
+/// that is `Some`; with `None` a missing folder ends the check and the answer is `Ok(false)`.
+/// `Ok(true)` when every folder exists and passes.
+pub(crate) fn check_folders(t: &Target, folders: &Path, make: Option<u32>) -> Result<bool, String> {
+    let mut path = t.base.to_path_buf();
+    for c in folders.components() {
+        match c {
+            Component::Normal(name) => path.push(name),
+            Component::CurDir => continue,
+            _ => {
+                return Err(format!(
+                    "{} is not a path below the base folder: this is a bug in factoryctl.",
+                    folders.display()
+                ));
+            }
+        }
+        let shown = path.display().to_string();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(mode) = make else {
+                    return Ok(false);
+                };
+                make_folder(&path, mode)?;
+                fs::symlink_metadata(&path).map_err(|e| {
+                    format!("Cannot read {shown} after making it: {e}. Check the folder above it.")
+                })?
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {shown}: {e}. Check it and the folders above it."
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{shown} is a link: init never follows or writes through a link. Replace it with \
+                 a real folder owned by root (`sudo rm {shown}`, then run this again)."
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "{shown} is not a folder: move it away (`sudo mv {shown} {shown}.old`), then run \
+                 this again."
+            ));
+        }
+        if meta.uid() != t.owner {
+            return Err(format!(
+                "{shown} is owned by uid {}, not {}: whoever owns it could change what is \
+                 installed in it. Make it root's: `sudo chown root:root {shown}`.",
+                meta.uid(),
+                t.owner
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{shown} can be written by its group or by others (mode {:04o}): a user other \
+                 than root could change what is installed in it. `sudo chmod go-w {shown}`.",
+                meta.mode() & 0o7777
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn make_folder(path: &Path, mode: u32) -> Result<(), String> {
+    let shown = path.display();
+    fs::create_dir(path).map_err(|e| {
+        format!(
+            "Cannot make the folder {shown}: {e}. Check the folder above it, then run this again."
+        )
+    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        format!("Cannot set the mode of {shown} to {mode:04o}: {e}. Set it by hand (`sudo chmod {mode:04o} {shown}`).")
+    })
+}
+
+fn folder_of(rel: &Path) -> &Path {
+    rel.parent().unwrap_or(Path::new(""))
+}
+
+/// The file at `base/rel` as text, if any: a regular file, not a link, at most 1 MiB, UTF-8. The
+/// folders on the way are checked too (none are made).
+pub fn read_installed(t: &Target, rel: &Path) -> Result<Option<String>, String> {
+    if !check_folders(t, folder_of(rel), None)? {
+        return Ok(None);
+    }
+    let path = t.base.join(rel);
+    let shown = path.display().to_string();
+    match fs::symlink_metadata(&path) {
+        Ok(_) => read_regular(&path, &format!("The installed file {shown}")).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Cannot read {shown}: {e}.")),
+    }
+}
+
+/// Reads `<file>`: a regular file (`lstat`, not a link, not a FIFO), at most 1 MiB, UTF-8.
+pub fn read_input(path: &Path) -> Result<String, String> {
+    read_regular(path, &format!("The file {}", path.display()))
+}
+
+fn read_regular(path: &Path, what: &str) -> Result<String, String> {
+    let shown = path.display();
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{what} is a link: init never follows a link. Name the file itself."
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "{what} is not a regular file (a folder, a pipe or a device): name a regular file."
+        ));
+    }
+    // O_NOFOLLOW and O_NONBLOCK so that a file swapped for a link or a pipe after the check
+    // neither redirects the read nor blocks it; the open file is then checked again.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{what} is not a regular file: name a regular file."
+        ));
+    }
+    let too_big = || {
+        format!(
+            "{what} is larger than 1 MiB: a config is a few kilobytes. Check that it is the right file."
+        )
+    };
+    if meta.len() > MAX_BYTES {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(too_big());
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 text."))
+}
+
+/// Install `text` at `base/rel` (root-owned, 0644) under R2: check every folder below `base`
+/// (making missing ones 0755), show the file or the diff, ask when R2 says to, write atomically.
+/// `old_note` is printed above the diff when the caller found the old file invalid.
+pub fn install_file(
+    t: &Target,
+    rel: &Path,
+    text: &str,
+    old_note: Option<&str>,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+) -> Result<Installed, String> {
+    let path = t.base.join(rel);
+    let shown = path.display().to_string();
+    let werr = |e: std::io::Error| format!("Cannot write to the terminal: {e}.");
+    // Read first, before any folder is made, so a refusal leaves nothing behind.
+    let old = read_installed(t, rel)?;
+    match &old {
+        Some(old) if old == text => {
+            writeln!(out, "{shown} is unchanged.").map_err(werr)?;
+            return Ok(Installed::Unchanged);
+        }
+        Some(old) => {
+            if let Some(note) = old_note {
+                writeln!(out, "{note}").map_err(werr)?;
+            }
+            writeln!(out, "Changes to {shown}:\n{}", diff(old, text)).map_err(werr)?;
+        }
+        None => {
+            writeln!(out, "New file {shown}:\n{}", plain(text)).map_err(werr)?;
+        }
+    }
+    match (confirm, old.is_some()) {
+        (Confirm::NoTerminal, true) => {
+            return Err(format!(
+                "{shown} exists and differs, and there is no terminal to ask at: run this at a \
+                 terminal, so the change is shown and asked about. Nothing was written."
+            ));
+        }
+        (Confirm::NoTerminal, false) => {}
+        (Confirm::Ask(input), existing) => {
+            let verb = if existing { "Replace" } else { "Write" };
+            write!(out, "{verb} {shown}? [y/N] ").map_err(werr)?;
+            out.flush().map_err(werr)?;
+            let mut line = String::new();
+            let n = input
+                .read_line(&mut line)
+                .map_err(|e| format!("Cannot read the answer: {e}."))?;
+            let yes = n > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            if n == 0 {
+                writeln!(out).map_err(werr)?;
+            }
+            if !yes {
+                writeln!(out, "Nothing was written.").map_err(werr)?;
+                return Ok(Installed::Declined);
+            }
+        }
+    }
+    check_folders(t, folder_of(rel), Some(0o755))?;
+    write_atomic(&path, text)?;
+    writeln!(out, "Wrote {shown}.").map_err(werr)?;
+    Ok(Installed::Written)
+}
+
+/// A temporary file in the same folder (never through a link), `fsync`, rename, `fsync` of the
+/// folder. The temporary is removed on every error.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let shown = path.display().to_string();
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!(
+            "{shown} has no folder or no name: this is a bug in factoryctl."
+        ));
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp: PathBuf = folder.join(tmp_name);
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|e| format!("Cannot make a temporary file {}: {e}.", tmp.display()))?;
+        f.write_all(text.as_bytes())
+            .map_err(|e| format!("Cannot write {}: {e}.", tmp.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("Cannot set the mode of {}: {e}.", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Cannot sync {}: {e}.", tmp.display()))?;
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("Cannot move the new file onto {shown}: {e}."))?;
+        let dir = fs::File::open(folder)
+            .map_err(|e| format!("Cannot open {}: {e}.", folder.display()))?;
+        dir.sync_all()
+            .map_err(|e| format!("Cannot sync {}: {e}.", folder.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Same,
+    Del,
+    Add,
+}
+
+/// A line diff of `old` against `new`: lines prefixed ` `, `-`, `+`, three lines of context
+/// around each change, `@@` where unchanged lines are left out. Longest common subsequence on
+/// lines; the files are a few hundred lines, so quadratic is fine.
+pub fn diff(old: &str, new: &str) -> String {
+    let a: Vec<&str> = old.split_inclusive('\n').collect();
+    let b: Vec<&str> = new.split_inclusive('\n').collect();
+    let (n, m) = (a.len(), b.len());
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut ops: Vec<(Op, &str)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            ops.push((Op::Same, a[i]));
+            i += 1;
+            j += 1;
+        } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            ops.push((Op::Add, b[j]));
+            j += 1;
+        } else {
+            ops.push((Op::Del, a[i]));
+            i += 1;
+        }
+    }
+    const CONTEXT: usize = 3;
+    let shown: Vec<bool> = (0..ops.len())
+        .map(|k| {
+            let lo = k.saturating_sub(CONTEXT);
+            let hi = (k + CONTEXT + 1).min(ops.len());
+            ops[lo..hi].iter().any(|(op, _)| *op != Op::Same)
+        })
+        .collect();
+    let mut out = String::new();
+    let mut skipped = false;
+    for (k, (op, line)) in ops.iter().enumerate() {
+        if !shown[k] {
+            skipped = true;
+            continue;
+        }
+        if skipped {
+            out.push_str("@@\n");
+            skipped = false;
+        }
+        out.push(match op {
+            Op::Same => ' ',
+            Op::Del => '-',
+            Op::Add => '+',
+        });
+        out.push_str(&plain(line.trim_end_matches('\n')));
+        out.push('\n');
+    }
+    out
+}

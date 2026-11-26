@@ -262,7 +262,24 @@ pub fn load_build(
         path: path.clone(),
         source,
     })?;
-    let raw: Raw = toml::from_str(&text).map_err(|e| ConfigError::Parse {
+    parse_build(name, &text, &path, homes)
+}
+
+/// Validate a build's config text. `shown` is the path named in errors. [`load_build`] is the
+/// file read plus this, so the two cannot differ.
+pub fn parse_build(
+    name: &str,
+    text: &str,
+    shown: &Path,
+    homes: &dyn HomeLookup,
+) -> Result<BuildConfig, ConfigError> {
+    if !valid_name(name) {
+        return Err(ConfigError::BadName {
+            name: name.to_string(),
+        });
+    }
+    let path = shown.to_path_buf();
+    let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.clone(),
         message: e.to_string(),
     })?;

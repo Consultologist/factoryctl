@@ -127,11 +127,38 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Write a build's files: its config (root only)
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Init {
+        #[command(subcommand)]
+        cmd: InitCommand,
+    },
     /// The version of factoryctl, and the Claude Code version it was tested with
     Version {
         /// The same fields as a JSON object, with the config and event formats
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum InitCommand {
+    /// Install a build's config
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Config {
+        #[command(subcommand)]
+        mode: ConfigMode,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ConfigMode {
+    /// Install a build's config from a finished file
+    File {
+        /// The build
+        build: String,
+        /// The finished config file
+        file: std::path::PathBuf,
     },
 }
 
