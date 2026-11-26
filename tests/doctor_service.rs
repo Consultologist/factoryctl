@@ -6,7 +6,7 @@ mod common;
 use common::{FakeUsers, ScriptedRunner, healthy_users};
 use factoryctl::commands::{ColorChoice, Style};
 use factoryctl::config::BuildConfig;
-use factoryctl::doctor::probe::{compare_versions, unit_credential_ids};
+use factoryctl::doctor::probe::compare_versions;
 use factoryctl::doctor::report::Report;
 use factoryctl::doctor::service::driver_rows;
 use factoryctl::doctor::sys::Sys;
@@ -214,9 +214,8 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 9] = [
+const ROWS: [&str; 8] = [
     "units",
-    "credentials named",
     "socket",
     "template",
     "credentials folder",
@@ -332,36 +331,6 @@ fn unit_missing_fails() {
         "units",
         &["factoryctl-session-m39.socket", "does not exist"],
     );
-}
-
-#[test]
-fn unit_credential_ids_parses() {
-    let text = "[Service]\nUser=builder\nLoadCredential=claude-token:/etc/factoryctl/credentials/\
-                m39/claude-token\nLoadCredential=ssh-github-x:/etc/factoryctl/credentials/m39/ssh/\
-                github-x\nPrivateTmp=yes\n";
-    assert_eq!(
-        unit_credential_ids(text),
-        vec!["claude-token".to_string(), "ssh-github-x".to_string()]
-    );
-}
-
-#[test]
-fn credentials_missing_ssh_fails() {
-    let w = World::new();
-    w.install_service(&ids(&["claude-token", "gh-token", "signing-key"]));
-    let (out, failed) = w.rows();
-    assert!(failed);
-    // The unit no longer matches what the config renders, so `units` fails too.
-    assert_fail(&out, "units", &["factoryctl-session-m39@.service"]);
-    assert_fail(&out, "credentials named", &["ssh-"]);
-}
-
-#[test]
-fn credentials_missing_token_fails() {
-    let w = World::new();
-    w.install_service(&ids(&["claude-token", "signing-key", "ssh-blazor"]));
-    let (out, _) = w.rows();
-    assert_fail(&out, "credentials named", &["gh-token"]);
 }
 
 #[test]

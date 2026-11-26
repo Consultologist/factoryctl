@@ -203,7 +203,7 @@ everything else a session writes there vanishes when it ends
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["~/Projects"]` |
-| `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token` and `gh-token` (both required), optionally `signing-key` and `ssh-<alias>` (one per content repository's deploy key); each valid, none twice | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
+| `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token`, `gh-token` and `signing-key` (all required) and at least one `ssh-<alias>` (one per content repository's deploy key); each valid, none twice | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
 | `read_only_binds` | `"~/<target>" = "<source>"`: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
 
 - **Each `binds` folder and each `read_only_binds` target must be a folder directly in the build
@@ -362,8 +362,8 @@ The integration branch, the area branches and the three derived labels take thei
   nesting; `checkout`, `worktrees` and the content repositories inside a bind.
 - Each `[guard] plugins` entry is `<plugin>@<marketplace>`, both parts non-empty, letters, digits
   and `._-` only.
-- `[home] credentials` holds `claude-token` and `gh-token`, every id is a valid credential id, and
-  none appears twice.
+- `[home] credentials` holds `claude-token`, `gh-token`, `signing-key` and at least one
+  `ssh-<alias>`, every id is a valid credential id, and none appears twice.
 - Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`,
   the content repositories, `binds` and the read-only targets against the build user's; `state`
   against the driver user's. Never root's.

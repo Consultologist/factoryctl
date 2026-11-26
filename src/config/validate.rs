@@ -110,7 +110,8 @@ fn plugins_valid(raw: &Raw) -> Result<(), String> {
     Ok(())
 }
 
-/// R8: every id valid, no duplicates, and both tokens a session reads.
+/// R8: every id valid, no duplicates, the tokens and the signing key a session reads, and at
+/// least one `ssh-<alias>` deploy key.
 fn credentials_valid(raw: &Raw) -> Result<(), String> {
     let ids = &raw.home.credentials;
     let mut seen = HashSet::new();
@@ -125,12 +126,22 @@ fn credentials_valid(raw: &Raw) -> Result<(), String> {
             return Err(format!("home.credentials: \"{id}\" appears twice"));
         }
     }
-    for needed in ["claude-token", "gh-token"] {
+    for needed in ["claude-token", "gh-token", "signing-key"] {
         if !seen.contains(needed) {
             return Err(format!(
                 "home.credentials must include \"{needed}\": a session reads it"
             ));
         }
+    }
+    if !ids
+        .iter()
+        .any(|i| i.strip_prefix("ssh-").is_some_and(|a| !a.is_empty()))
+    {
+        return Err(
+            "home.credentials must include an \"ssh-<alias>\" deploy key: a session cannot reach \
+             the repository without one. Add one, such as \"ssh-blazor\""
+                .to_string(),
+        );
     }
     Ok(())
 }

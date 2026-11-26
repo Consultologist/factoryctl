@@ -35,17 +35,6 @@ pub fn service_unit(build: &str) -> String {
     format!("factoryctl-session-{build}@.service")
 }
 
-/// The ids of the installed service's `LoadCredential=` lines, in order. Shared by
-/// service.rs, root.rs and info.
-pub fn unit_credential_ids(unit_text: &str) -> Vec<String> {
-    unit_text
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("LoadCredential="))
-        .map(|v| v.split(':').next().unwrap_or("").trim().to_string())
-        .filter(|id| !id.is_empty())
-        .collect()
-}
-
 /// Whether the program at `path` (absolute) may be run by `doctor` or `info`: it, every folder
 /// on its way from `sys.root`, and any link it is, are `sys.owner`'s and not writable by group or
 /// others, and it is not a script (`check_tool_owned_by`, the rule every session's tools meet).

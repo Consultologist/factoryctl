@@ -27,8 +27,7 @@ const REINSTALL: &str = "the installed unit differs from what factoryctl renders
      (factoryctl setup prints how)";
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    let service_text = units(sys, cfg, r);
-    credentials_named(service_text.as_deref(), cfg, r);
+    units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
     credentials_folder(sys, cfg, r);
@@ -55,8 +54,8 @@ fn first_difference(installed: &str, rendered: &str) -> String {
     )
 }
 
-/// The `units` row; returns the installed service's text when it could be read.
-fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) -> Option<String> {
+/// The `units` row.
+fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let mut problems = Vec::new();
     let read = |name: &str, problems: &mut Vec<String>| {
         let shown = format!("{UNIT_DIR}/{name}");
@@ -120,43 +119,6 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) -> Option<String> {
     }
     for p in problems {
         r.fail("units", &p);
-    }
-    service_text
-}
-
-fn credentials_named(service: Option<&str>, cfg: &BuildConfig, r: &mut Report) {
-    let unit = probe::service_unit(&cfg.name);
-    let Some(text) = service else {
-        r.fail(
-            "credentials named",
-            &format!("{unit} could not be read (see units), so this check could not be made."),
-        );
-        return;
-    };
-    let ids = probe::unit_credential_ids(text);
-    let mut problems = Vec::new();
-    for id in ["claude-token", "gh-token", "signing-key"] {
-        if !ids.iter().any(|i| i == id) {
-            problems.push(format!(
-                "{unit} does not load {id}. Add it to the credentials folder and reinstall the \
-                 unit (factoryctl setup prints how)."
-            ));
-        }
-    }
-    if !ids
-        .iter()
-        .any(|i| i.strip_prefix("ssh-").is_some_and(|a| !a.is_empty()))
-    {
-        problems.push(format!(
-            "{unit} loads no ssh-<alias> key, so a session cannot reach the repository. Add one \
-             and reinstall the unit (factoryctl setup prints how)."
-        ));
-    }
-    if problems.is_empty() {
-        r.pass("credentials named", &ids.join(", "));
-    }
-    for p in problems {
-        r.fail("credentials named", &p);
     }
 }
 
