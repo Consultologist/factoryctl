@@ -32,7 +32,8 @@ pub struct Ctx<'a> {
 pub enum Kind {
     /// One line of text, checked.
     Text(fn(&str, &Ctx) -> Result<(), String>),
-    /// A comma list, or `-` for an empty one; the whole list checked.
+    /// One item per line, an empty line ending the list (an empty first line is an empty list);
+    /// the whole list checked.
     List(fn(&[String], &Ctx) -> Result<(), String>),
     /// A range `00-13` or a comma list.
     Ids,
@@ -179,7 +180,7 @@ fn check_area_pattern(s: &str, _: &Ctx) -> Result<(), String> {
 
 fn check_nonempty_items(items: &[String], _: &Ctx) -> Result<(), String> {
     if items.iter().any(|i| i.is_empty()) {
-        Err("An item between commas is empty.".into())
+        Err("An item is empty.".into())
     } else {
         Ok(())
     }
@@ -354,7 +355,7 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "home.binds",
-            "The folders that persist in a session's home, directly in it, comma-separated (~/Projects)",
+            "The folders that persist in a session's home, directly in it (~/Projects)",
             Default::None,
             Kind::List(check_binds),
         ),
@@ -444,13 +445,13 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "gate.required_checks",
-            "The required check runs, comma-separated (at least one)",
+            "The required check runs (at least one)",
             Default::None,
             Kind::List(check_required_checks),
         ),
         q(
             "gate.accepted_conclusions",
-            "The conclusions that pass for other checks, comma-separated, or - for none",
+            "The conclusions that pass for other checks",
             Default::None,
             Kind::List(check_nonempty_items),
         ),
@@ -480,19 +481,19 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "protected.extra",
-            "Extra protected path patterns, comma-separated, or - for none",
+            "Extra protected path patterns",
             Default::None,
             Kind::List(check_nonempty_items),
         ),
         q(
             "guard.forbid_commands",
-            "Commands a session may not run, comma-separated (az, gcloud), or - for none",
+            "Commands a session may not run (az, gcloud)",
             Default::None,
             Kind::List(check_nonempty_items),
         ),
         q(
             "guard.plugins",
-            "The runbook's Claude Code plugins, <plugin>@<marketplace>, comma-separated, or - for none",
+            "The runbook's Claude Code plugins, <plugin>@<marketplace>",
             Default::None,
             Kind::List(check_plugins),
         ),
@@ -504,7 +505,7 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "home.credentials",
-            "The credential ids a session loads, comma-separated: claude-token, gh-token, signing-key and at least one ssh-<alias>",
+            "The credential ids a session loads: claude-token, gh-token, signing-key and at least one ssh-<alias>",
             Default::None,
             Kind::List(check_credentials),
         ),
@@ -522,7 +523,7 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "sessions.claude_args",
-            "Extra arguments for claude -p, comma-separated, or - for none",
+            "Extra arguments for claude -p",
             Default::None,
             Kind::List(check_nonempty_items),
         ),
@@ -705,6 +706,27 @@ fn ask_one(
                 list.push(toml::Value::Table(t));
             }
         }
+        Kind::List(check) => loop {
+            say(
+                out,
+                &format!(
+                    "{} (one per line, an empty line to end):\n",
+                    question.prompt
+                ),
+            )?;
+            let mut items: Vec<String> = Vec::new();
+            loop {
+                let line = read_line(input, out)?;
+                if line.is_empty() {
+                    break;
+                }
+                items.push(line);
+            }
+            match check(&items, &ctx) {
+                Ok(()) => return Ok(strings(items)),
+                Err(e) => say(out, &format!("{e}\n"))?,
+            }
+        },
         Kind::Fixed(v) => Ok(toml::Value::String((*v).to_string())),
         kind => loop {
             say(out, &format!("{}{options}{suffix}: ", question.prompt))?;
@@ -733,15 +755,7 @@ fn ask_one(
                     Err(_) => Err(format!("\"{line}\" is not a whole number.")),
                 },
                 Kind::Ids => expand_ids(&line).map(strings),
-                Kind::List(check) => {
-                    let items: Vec<String> = if line == "-" {
-                        Vec::new()
-                    } else {
-                        line.split(',').map(|i| i.trim().to_string()).collect()
-                    };
-                    check(&items, &ctx).map(|_| strings(items))
-                }
-                Kind::Pairs(_) | Kind::Checks | Kind::Fixed(_) => unreachable!(),
+                Kind::List(_) | Kind::Pairs(_) | Kind::Checks | Kind::Fixed(_) => unreachable!(),
             };
             match parsed {
                 Ok(v) => return Ok(v),
@@ -763,7 +777,7 @@ pub fn ask(
     say(
         out,
         &format!(
-            "Questions for build \"{build}\". Lists are comma-separated; - is an empty list; Enter takes a value in brackets.\n"
+            "Questions for build \"{build}\". A list is asked one item per line: an empty line ends it, and an empty first line is an empty list. Area ids are a range (00-13) or a comma list. Enter takes a value in brackets.\n"
         ),
     )?;
     for question in questions(build) {

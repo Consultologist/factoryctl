@@ -36,22 +36,22 @@ fn m39() -> BTreeMap<String, String> {
         ("labels.built", "m39-built"),
         ("labels.needs_decision", "needs-decision"),
         ("gate.owner", "owner"),
-        ("gate.required_checks", "test"),
-        ("gate.accepted_conclusions", "success, skipped, neutral"),
+        ("gate.required_checks", "test\n\n"),
+        ("gate.accepted_conclusions", "success\nskipped\nneutral\n\n"),
         ("gate.merge_method", "merge"),
         ("gate.check_minutes", "120"),
         ("tamper.folder_links", "refuse"),
-        ("protected.extra", "-"),
-        ("guard.forbid_commands", "az"),
-        ("guard.plugins", "superpowers@claude-plugins-official"),
+        ("protected.extra", "\n"),
+        ("guard.forbid_commands", "az\n\n"),
+        ("guard.plugins", "superpowers@claude-plugins-official\n\n"),
         ("sessions.max_sessions", "8"),
         ("sessions.wait_minutes", "60"),
-        ("sessions.claude_args", "-"),
+        ("sessions.claude_args", "\n"),
         (
             "home.credentials",
-            "claude-token, gh-token, signing-key, ssh-blazor",
+            "claude-token\ngh-token\nsigning-key\nssh-blazor\n\n",
         ),
-        ("home.binds", "~/Projects"),
+        ("home.binds", "~/Projects\n\n"),
         ("home.read_only_binds", "\n"),
         (
             "content_repositories",
@@ -325,6 +325,49 @@ fn quotes_round_trip() {
 }
 
 #[test]
+fn list_items_holding_commas_round_trip() {
+    let check = "test (ubuntu-latest, 1.99)";
+    let mut a = m39();
+    a.insert("gate.required_checks".into(), format!("{check}\ntest\n\n"));
+    a.insert(
+        "sessions.claude_args".into(),
+        "--verbose\nBash(git:{a,b})\n\n".into(),
+    );
+    a.insert("protected.extra".into(), "docs/a{b,c}.md\n\n".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    let text = render("m39", &r.unwrap());
+    let table: toml::Table = text.parse().unwrap();
+    let list = |s: &str, k: &str| -> Vec<String> {
+        table[s][k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(list("gate", "required_checks"), [check, "test"]);
+    assert_eq!(
+        list("sessions", "claude_args"),
+        ["--verbose", "Bash(git:{a,b})"]
+    );
+    assert_eq!(list("protected", "extra"), ["docs/a{b,c}.md"]);
+    parse_build("m39", &text, Path::new("x"), &homes()).unwrap();
+}
+
+#[test]
+fn empty_first_line_is_an_empty_list_and_a_dash_is_an_item() {
+    let (r, _) = run_ask("m39", &script("m39", &m39()));
+    let text = render("m39", &r.unwrap());
+    let table: toml::Table = text.parse().unwrap();
+    assert!(table["protected"]["extra"].as_array().unwrap().is_empty());
+    let mut a = m39();
+    a.insert("protected.extra".into(), "-\n\n".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    let table: toml::Table = render("m39", &r.unwrap()).parse().unwrap();
+    assert_eq!(table["protected"]["extra"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn eof_midway_writes_nothing() {
     let full = script("m39", &m39());
     let three: String = full.lines().take(3).map(|l| format!("{l}\n")).collect();
@@ -388,7 +431,7 @@ fn credentials_must_name_the_required_ids() {
     let mut a = m39();
     a.insert(
         "home.credentials".into(),
-        "claude-token, gh-token\nclaude-token, gh-token, signing-key, ssh-blazor".into(),
+        "claude-token\ngh-token\n\nclaude-token\ngh-token\nsigning-key\nssh-blazor\n\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok());
@@ -400,7 +443,7 @@ fn nested_bind_asked_again() {
     let mut a = m39();
     a.insert(
         "home.binds".into(),
-        "~/Projects/sub\n~/.cache\n~/Projects".into(),
+        "~/Projects/sub\n\n~/.cache\n\n~/Projects\n\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     let r = r.unwrap();

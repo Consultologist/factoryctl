@@ -734,8 +734,10 @@ parse, both texts are still shown, the old one is said to be invalid, and the qu
   from the build's name ([05](05-configuration.md), the Default column) and the `state`
   suggestion `~/.local/state/factoryctl`, each shown in brackets and taken with Enter. Every
   other setting must be typed. It checks while asking that each account it is given exists.
-- A list is answered comma-separated, `-` is an empty list, and a pair table (`[home]
-  read_only_binds`, `[content_repositories]`) one `key = value` per line, an empty line to end.
+- A list is answered one item per line, an empty line ending it (an empty first line is an empty
+  list), so an item may hold a comma (`test (ubuntu-latest, 1.99)`, `{a,b}`). The area ids keep
+  their range (`00-13`) or comma form. A pair table (`[home] read_only_binds`,
+  `[content_repositories]`) is one `key = value` per line, an empty line to end.
   An answer that fails its check is explained and asked again. End of input (Ctrl-D) stops the
   command: nothing is written.
 - **The questions, in order:** the title; the repository; the build user; the driver user;
