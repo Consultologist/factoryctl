@@ -6,7 +6,7 @@
 use crate::commands::plain;
 use std::fs;
 use std::io::{BufRead, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// The most an input or an installed file may hold.
@@ -102,7 +102,9 @@ pub(crate) fn check_folders(t: &Target, folders: &Path, make: Option<u32>) -> Re
 
 fn make_folder(path: &Path, mode: u32) -> Result<(), String> {
     let shown = path.display();
-    fs::create_dir(path).map_err(|e| {
+    // The mode is given at creation, so the folder is never briefly the umask's; then it is set
+    // exactly, whatever the umask took away.
+    fs::DirBuilder::new().mode(mode).create(path).map_err(|e| {
         format!(
             "Cannot make the folder {shown}: {e}. Check the folder above it, then run this again."
         )

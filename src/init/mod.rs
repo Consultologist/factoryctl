@@ -2,6 +2,7 @@
 //! goes through [`install`].
 
 pub mod ask;
+pub mod credentials;
 pub mod install;
 pub mod units;
 
@@ -17,6 +18,7 @@ pub enum InitCommand {
     ConfigFile { build: String, file: PathBuf },
     ConfigAsk { build: String },
     Units { build: String },
+    Credentials { build: String },
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -100,11 +102,31 @@ pub fn config_ask(
     finish_config(t, homes, build, &rel, &text, &mut Confirm::Ask(input), out)
 }
 
+/// `init credentials <build>`: load the installed config, then [`credentials::init_credentials`].
+pub fn init_credentials_installed(
+    t: &Target,
+    homes: &dyn HomeLookup,
+    build: &str,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let dir = t.base.join("etc/factoryctl/builds");
+    let cfg = config::load_build(&dir, build, homes).map_err(|e| {
+        format!(
+            "Cannot load the config of {build}: {e}. Install it first: sudo factoryctl init \
+             config file|ask {build}."
+        )
+    })?;
+    credentials::init_credentials(t, &cfg, out)
+}
+
 /// What the subcommand writes, named in the refusal for anyone but root (R1).
 fn writes(cmd: &InitCommand) -> String {
     match cmd {
         InitCommand::ConfigFile { build, .. } | InitCommand::ConfigAsk { build } => {
             format!("/etc/factoryctl/builds/{build}.toml")
+        }
+        InitCommand::Credentials { build } => {
+            format!("{}/{build}", crate::config::CREDENTIALS_ROOT)
         }
         InitCommand::Units { build } => format!(
             "/etc/systemd/system/{} and {}",
@@ -125,7 +147,8 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
     let build = match &cmd {
         InitCommand::ConfigFile { build, .. }
         | InitCommand::ConfigAsk { build }
-        | InitCommand::Units { build } => build.clone(),
+        | InitCommand::Units { build }
+        | InitCommand::Credentials { build } => build.clone(),
     };
     if !config::valid_name(&build) {
         return fail(config::ConfigError::BadName { name: build }.to_string());
@@ -172,6 +195,17 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 &mut input,
                 &mut std::io::stdout(),
             )
+        }
+        InitCommand::Credentials { build } => {
+            return match init_credentials_installed(
+                &t,
+                &config::SystemHomes,
+                &build,
+                &mut std::io::stdout(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            };
         }
         InitCommand::Units { build } => {
             let mut confirm = if is_terminal {

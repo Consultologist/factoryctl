@@ -151,6 +151,8 @@ pub enum InitCommand {
     },
     /// Install a build's session socket and service
     Units(BuildArg),
+    /// Make a build's credentials folders (never writes a token)
+    Credentials(BuildArg),
 }
 
 #[derive(Subcommand)]
