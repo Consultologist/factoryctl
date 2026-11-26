@@ -31,6 +31,16 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     area_ids_unique(raw)?;
     plugins_valid(raw)?;
     credentials_valid(raw)?;
+    let repositories: Vec<String> = std::iter::once(raw.build.repository.clone())
+        .chain(raw.content_repositories.keys().cloned())
+        .collect();
+    let keys: Vec<(String, String)> = raw
+        .home
+        .deploy_keys
+        .iter()
+        .map(|(r, a)| (r.clone(), a.clone()))
+        .collect();
+    check_deploy_keys(&repositories, &keys, &raw.home.credentials)?;
     area_placeholders(raw, area_branch)?;
     integration_differs(raw, integration_branch)?;
     required_checks_not_empty(raw)?;
@@ -142,6 +152,75 @@ fn credentials_valid(raw: &Raw) -> Result<(), String> {
              the repository without one. Add one, such as \"ssh-blazor\""
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// One entry of `[home] deploy_keys`, against the build's repositories and the entries before it:
+/// a repository the build has, a valid alias, an alias no earlier entry has.
+pub fn check_deploy_key_entry(
+    repositories: &[String],
+    earlier: &[(String, String)],
+    repo: &str,
+    alias: &str,
+) -> Result<(), String> {
+    if !repositories.iter().any(|r| r == repo) {
+        return Err(format!(
+            "home.deploy_keys: \"{repo}\" is not the build's repository or one of \
+             [content_repositories]; remove it"
+        ));
+    }
+    if !crate::config::valid_credential_id(&format!("ssh-{alias}")) {
+        return Err(format!(
+            "home.deploy_keys: \"{alias}\" (for \"{repo}\") is not a host alias: letters, \
+             digits and ._- only, not starting with ., and not a name ssh reads in ~/.ssh"
+        ));
+    }
+    if let Some((other, _)) = earlier.iter().find(|(_, x)| x == alias) {
+        return Err(format!(
+            "home.deploy_keys: \"{alias}\" serves both \"{other}\" and \"{repo}\"; GitHub \
+             accepts a deploy key on one repository only"
+        ));
+    }
+    Ok(())
+}
+
+/// One deploy key per repository: the entries are exactly the build's repositories (compared
+/// exactly, case included), each alias is a valid `ssh-<alias>` credential id and serves one
+/// repository, and `credentials` holds exactly the `ssh-<alias>` ids of the aliases.
+pub fn check_deploy_keys(
+    repositories: &[String],
+    keys: &[(String, String)],
+    credentials: &[String],
+) -> Result<(), String> {
+    for (i, (repo, alias)) in keys.iter().enumerate() {
+        check_deploy_key_entry(repositories, &keys[..i], repo, alias)?;
+    }
+    for repo in repositories {
+        if !keys.iter().any(|(r, _)| r == repo) {
+            return Err(format!(
+                "home.deploy_keys has no key for \"{repo}\": add \"{repo}\" = \"<alias>\", \
+                 one deploy key per repository"
+            ));
+        }
+    }
+    for id in credentials {
+        if let Some(x) = id.strip_prefix("ssh-")
+            && !keys.iter().any(|(_, a)| a == x)
+        {
+            return Err(format!(
+                "home.credentials: \"{id}\" is no home.deploy_keys alias; add its repository \
+                 there, or remove it"
+            ));
+        }
+    }
+    for (repo, alias) in keys {
+        let id = format!("ssh-{alias}");
+        if !credentials.contains(&id) {
+            return Err(format!(
+                "home.credentials lacks \"{id}\", the deploy key of \"{repo}\""
+            ));
+        }
     }
     Ok(())
 }

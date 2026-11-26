@@ -120,10 +120,12 @@ claude_args = []
 
 [home]
 credentials = ["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]
+deploy_keys = { "example/m39" = "github-m39", "example/Repo.x" = "github-Repo.x" }
 binds = ["~/Projects"]
 read_only_binds = { "~/ms-playwright" = "/opt/ms-playwright" }
 
 [content_repositories]
+"example/Repo.x" = "~/Projects/Repo.x"
 
 [notify]
 method = "none"

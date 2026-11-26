@@ -3,6 +3,8 @@
 mod raw;
 mod validate;
 
+pub use validate::{check_deploy_key_entry, check_deploy_keys};
+
 use raw::{Raw, RawFolderLinks, RawMergeMethod, RawNotifyMethod, RawSubmodules};
 use std::fs;
 use std::io;
@@ -67,6 +69,8 @@ pub struct BuildConfig {
     /// The Claude Code plugins the runbook uses, each `<plugin>@<marketplace>`.
     pub plugins: Vec<String>,
     pub home: Home,
+    /// The build user's home, which `~` in the build user's paths resolved with.
+    pub build_home: PathBuf,
     pub sessions: Sessions,
     pub content_repositories: Vec<(String, PathBuf)>,
     pub notify: Notify,
@@ -83,6 +87,9 @@ pub struct Home {
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
     /// The credential ids a session loads (valid, unique, with `claude-token` and `gh-token`).
     pub credentials: Vec<String>,
+    /// (repository, host alias) of each deploy key, in the build's order: `[build] repository`
+    /// first, then the content repositories'. The key's credential is `ssh-<alias>`.
+    pub deploy_keys: Vec<(String, String)>,
 }
 
 /// The template of the build `build` under the templates' parent `root`: `<root>/<build>`. The one
@@ -340,9 +347,12 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
     validate::all(&raw, &integration_branch, &area_branch)?;
 
     let home_of = |user: &str| {
-        homes
-            .home(user)
-            .ok_or_else(|| format!("no home directory for user \"{user}\""))
+        homes.home(user).ok_or_else(|| {
+            format!(
+                "no home directory for user \"{user}\". Create the accounts first: \
+                     factoryctl setup, steps 1 to 6."
+            )
+        })
     };
     let build_home = home_of(&raw.build.build_user)?;
     let driver_home = home_of(&raw.build.driver_user)?;
@@ -371,7 +381,7 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
     let checkout = build_path("build.checkout", &raw.build.checkout)?;
     let worktrees = build_path("build.worktrees", &raw.build.worktrees)?;
     not_nested(&checkout, &worktrees, &content_repositories)?;
-    let home = resolve_home(&raw, &build_home)?;
+    let home = resolve_home(&raw, &build_home, &content_repositories)?;
     let mut persistent: Vec<(String, PathBuf)> = vec![
         ("build.checkout".to_string(), checkout.clone()),
         ("build.worktrees".to_string(), worktrees.clone()),
@@ -429,6 +439,7 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         forbid_commands: raw.guard.forbid_commands.clone(),
         plugins: raw.guard.plugins.clone(),
         home,
+        build_home: build_home.clone(),
         sessions: Sessions {
             max_sessions: raw.sessions.max_sessions,
             wait_minutes: raw.sessions.wait_minutes,
@@ -676,7 +687,11 @@ pub fn check_not_nested_with(
     not_nested_all(&all)
 }
 
-fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
+fn resolve_home(
+    raw: &Raw,
+    build_home: &Path,
+    content_repositories: &[(String, PathBuf)],
+) -> Result<Home, String> {
     let mut binds: Vec<PathBuf> = Vec::new();
     for b in &raw.home.binds {
         let bind = check_bind(b, build_home, &binds)?;
@@ -688,10 +703,21 @@ fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
         let pair = check_read_only_bind(target, source, build_home, &binds, &read_only_binds)?;
         read_only_binds.push(pair);
     }
+    // The validated entries are exactly the build's repositories; order them as the build does.
+    let deploy_keys = std::iter::once(&raw.build.repository)
+        .chain(content_repositories.iter().map(|(r, _)| r))
+        .filter_map(|r| {
+            raw.home
+                .deploy_keys
+                .get(r)
+                .map(|alias| (r.clone(), alias.clone()))
+        })
+        .collect();
     Ok(Home {
         binds,
         read_only_binds,
         credentials: raw.home.credentials.clone(),
+        deploy_keys,
     })
 }
 

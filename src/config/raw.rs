@@ -154,6 +154,8 @@ pub struct RawHome {
     pub binds: Vec<String>,
     /// The credential ids a session loads, one `LoadCredential=` line each.
     pub credentials: Vec<String>,
+    /// repository (`owner/name`) -> the host alias of its deploy key (`ssh-<alias>`).
+    pub deploy_keys: BTreeMap<String, String>,
     /// `~/` target in the home -> absolute source.
     pub read_only_binds: BTreeMap<String, String>,
 }

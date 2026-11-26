@@ -42,7 +42,8 @@ wait_minutes = 60
 claude_args = []
 
 [home]
-credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
+credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor", "ssh-package-format", "ssh-agents", "ssh-provenance"]
+deploy_keys = { "Consultologist/Consultologist-Blazor" = "blazor", "Consultologist/consultologist-package-format" = "package-format", "Consultologist/consultologist-agents" = "agents", "Consultologist/consultologist-provenance" = "provenance" }
 binds = ["~/Projects"]
 read_only_binds = {}
 

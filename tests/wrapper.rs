@@ -518,7 +518,7 @@ fn doctor_lines_and_code() {
         (
             "a key without the greeting",
             &[(
-                "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github-consultologist-agents",
+                "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@agents",
                 Ans::Code(255, "Permission denied (publickey).\n"),
             )],
             1,
@@ -527,7 +527,7 @@ fn doctor_lines_and_code() {
         (
             "the greeting with another code",
             &[(
-                "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github-consultologist-agents",
+                "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@agents",
                 Ans::Code(255, GREETING),
             )],
             1,
@@ -606,6 +606,45 @@ fn doctor_lines_and_code() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn deploy_key_uses_the_configured_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let fake = Fake::new(all_pass);
+    doctor(&fake, &cfg, &BARE, &tokens(), &mut Vec::new());
+    let calls = fake.calls.borrow();
+    let ssh: Vec<&str> = calls
+        .iter()
+        .map(|c| c.argv.as_str())
+        .filter(|a| a.contains("ssh -T"))
+        .collect();
+    let want = "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@agents";
+    assert!(
+        ssh.iter().any(|a| a.ends_with(want)),
+        "no {want:?} in {ssh:#?}"
+    );
+    assert_eq!(ssh.len(), 4, "{ssh:#?}");
+    assert!(ssh.iter().all(|a| !a.contains("github-")), "{ssh:#?}");
+}
+
+#[test]
+fn deploy_key_fix_names_the_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let fake = Fake::new(|argv| {
+        if argv == "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@agents" {
+            Ans::Code(255, "Permission denied (publickey).\n")
+        } else {
+            all_pass(argv)
+        }
+    });
+    let mut out = Vec::new();
+    doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("ssh/agents"), "{out}");
+    assert!(out.contains("the host alias agents"), "{out}");
 }
 
 #[test]

@@ -136,7 +136,9 @@ impl World {
             0o600,
         );
         w.dir(&format!("{CREDS}/ssh"), 0o700);
-        w.file(&format!("{CREDS}/ssh/blazor"), "SECRET key", 0o600);
+        for alias in ["blazor", "package-format", "agents", "provenance"] {
+            w.file(&format!("{CREDS}/ssh/{alias}"), "SECRET key", 0o600);
+        }
         w.token_age_days(10);
         let year = (now + Duration::days(365)).unix_timestamp().to_string();
         w.runner.gpg = Some(ok(&gpg_line(&year)));
