@@ -2,7 +2,7 @@ mod common;
 
 use common::{FIXTURE, TestHomes};
 use factoryctl::config::parse_build;
-use factoryctl::init::ask::{ask, questions, render};
+use factoryctl::init::ask::{Kind, ask, questions, render};
 use factoryctl::init::config_ask;
 use factoryctl::init::install::{Installed, Target};
 use std::collections::BTreeMap;
@@ -322,6 +322,31 @@ fn quotes_round_trip() {
     };
     assert_eq!(keys(&table), keys(&plain.parse::<toml::Table>().unwrap()));
     assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+}
+
+#[test]
+fn every_choice_literal_parses_into_its_enum() {
+    let mut tried = 0;
+    for q in questions("m39") {
+        let Kind::Choice(words) = q.kind else {
+            continue;
+        };
+        for word in words {
+            let mut a = m39();
+            a.insert(q.key.to_string(), word.to_string());
+            let (r, out) = run_ask("m39", &script("m39", &a));
+            let text = render(
+                "m39",
+                &r.unwrap_or_else(|e| panic!("{}={word}: {e}", q.key)),
+            );
+            // `none` notification drops the ntfy fields: the config must still load.
+            parse_build("m39", &text, Path::new("x"), &homes())
+                .unwrap_or_else(|e| panic!("{}={word} did not parse: {e}\n{out}", q.key));
+            tried += 1;
+        }
+    }
+    // folder_links (2), merge_method (3), notify.method (2) at least.
+    assert!(tried >= 7, "only {tried} choices tried");
 }
 
 #[test]

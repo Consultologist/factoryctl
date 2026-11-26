@@ -30,6 +30,42 @@ fn from_nothing_passes_doctor() {
     );
 }
 
+/// `v` without the keys R10 owns (the guard's entry is removed from `PreToolUse` separately).
+fn without_r10_keys(v: &Value) -> Value {
+    let mut v = v.clone();
+    let root = v.as_object_mut().unwrap();
+    for k in [
+        "allowManagedHooksOnly",
+        "autoMemoryEnabled",
+        "syncClaudeAiPlugins",
+        "disableClaudeAiConnectors",
+        "allowManagedMcpServersOnly",
+        "disableAllHooks",
+        "allowedMcpServers",
+        "enabledPlugins",
+    ] {
+        root.remove(k);
+    }
+    if let Some(env) = root.get_mut("env").and_then(Value::as_object_mut) {
+        env.remove("DISABLE_AUTOUPDATER");
+    }
+    v
+}
+
+fn guard_hooks_dropped(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(list) = v["hooks"]["PreToolUse"].as_array_mut() {
+        list.retain(|e| {
+            e["matcher"] != "*"
+                || e["hooks"].as_array().is_none_or(|h| {
+                    h.iter()
+                        .any(|h| h["command"] != "/usr/bin/factoryctl guard")
+                })
+        });
+    }
+    v
+}
+
 #[test]
 fn owner_keys_kept() {
     let p = plugins(&["a@m"]);
@@ -39,16 +75,46 @@ fn owner_keys_kept() {
         "model": "opus",
         "hooks": {"PreToolUse": [
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/local/bin/mine"}]}
-        ]}
+        ], "PostToolUse": [{"matcher": "*", "hooks": []}]},
+        "autoMemoryEnabled": true,
+        "disableAllHooks": true,
+        "enabledPlugins": {"blocked@m": false}
     });
     let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
-    assert_eq!(new["permissions"], old["permissions"]);
-    assert_eq!(new["env"]["FOO"], "bar");
-    assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
-    assert_eq!(new["model"], "opus");
-    let list = new["hooks"]["PreToolUse"].as_array().unwrap();
+    // Everything but R10's keys is exactly as it was.
+    let mut want = without_r10_keys(&old);
+    let mut got = without_r10_keys(&new);
+    let list = got["hooks"]["PreToolUse"].as_array().unwrap().clone();
     assert_eq!(list.len(), 2);
-    assert!(list.contains(&old["hooks"]["PreToolUse"][0]));
+    assert_eq!(list[0]["matcher"], "*", "the guard's entry is first");
+    got["hooks"]["PreToolUse"] = json!(list[1..].to_vec());
+    want["hooks"]["PreToolUse"] = old["hooks"]["PreToolUse"].clone();
+    assert_eq!(got, want);
+    assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
+}
+
+#[test]
+fn guard_hook_beside_an_owner_hook_keeps_the_owner_hook() {
+    let p = plugins(&[]);
+    let mine = json!({"type": "command", "command": "/usr/local/bin/mine"});
+    let old = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
+        {"type": "command", "command": "/usr/bin/factoryctl guard", "timeout": 5},
+        mine,
+    ]}]}});
+    let once = merge(Some(&old.to_string()), &p).unwrap();
+    let new = parse(&once);
+    let list = new["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[0]["hooks"][0]["command"], "/usr/bin/factoryctl guard");
+    assert_eq!(list[0]["hooks"][0]["onFailure"], "block");
+    assert_eq!(list[1], json!({"matcher": "*", "hooks": [mine]}));
+    assert_eq!(
+        guard_hooks_dropped(&new)["hooks"]["PreToolUse"],
+        json!([list[1]])
+    );
+    // A second run changes nothing.
+    assert_eq!(merge(Some(&once), &p).unwrap(), once);
     assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
 }
 
