@@ -147,11 +147,21 @@ fn never_opens_a_credential() {
     let base = env.base();
     run(&env, &base, &ALL).0.unwrap();
     let f = cred(&base).join("m39/gh-token");
-    fs::write(&f, "twelve bytes").unwrap();
+    let content = "SECRET-CONTENT-MARKER";
+    fs::write(&f, content).unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
     let (r, out) = run(&env, &base, &ALL);
     r.unwrap();
-    let line = out.lines().find(|l| l.contains("gh-token")).unwrap();
-    assert!(line.contains("present"), "{out}");
-    assert!(!out.contains("twelve") && !out.contains("12"), "{out}");
+    // The exact line: only the name, the word and the path; no size, no time, no content.
+    let want = format!("  gh-token: present ({})", f.display());
+    assert!(out.lines().any(|l| l == want), "{out}");
+    assert!(!out.contains("SECRET") && !out.contains("MARKER"), "{out}");
+    // The size as a word of its own (a temp path cannot be split into words by a space).
+    let size = content.len().to_string();
+    assert!(
+        !out.split_whitespace()
+            .any(|w| w.trim_matches(['(', ')', ',', ':']) == size),
+        "{out}"
+    );
+    assert!(!out.contains("bytes"), "{out}");
 }
