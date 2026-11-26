@@ -1,0 +1,257 @@
+mod common;
+
+use common::{FIXTURE, TestHomes};
+use factoryctl::doctor::probe::managed_settings_problems;
+use factoryctl::init::install::{Confirm, Target};
+use factoryctl::init::settings::{init_settings, merge};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+fn plugins(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn parse(s: &str) -> Value {
+    serde_json::from_str(s).unwrap()
+}
+
+#[test]
+fn from_nothing_passes_doctor() {
+    let p = plugins(&["a@m"]);
+    let text = merge(None, &p).unwrap();
+    assert!(text.ends_with("}\n"));
+    assert_eq!(
+        managed_settings_problems(&parse(&text), &p),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn owner_keys_kept() {
+    let p = plugins(&["a@m"]);
+    let old = json!({
+        "permissions": {"deny": ["Read(./secrets/**)"], "allow": ["Bash(ls)"]},
+        "env": {"FOO": "bar"},
+        "model": "opus",
+        "hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "/usr/local/bin/mine"}]}
+        ]}
+    });
+    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    assert_eq!(new["permissions"], old["permissions"]);
+    assert_eq!(new["env"]["FOO"], "bar");
+    assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert_eq!(new["model"], "opus");
+    let list = new["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list.contains(&old["hooks"]["PreToolUse"][0]));
+    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
+}
+
+#[test]
+fn old_guard_entry_replaced() {
+    let p = plugins(&[]);
+    let old = json!({"hooks": {"PreToolUse": [
+        {"matcher": "*", "hooks": [
+            {"type": "command", "command": "/usr/bin/factoryctl guard", "timeout": 5}
+        ]}
+    ]}});
+    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    let list = new["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        list[0],
+        json!({"matcher": "*", "hooks": [{
+            "type": "command", "command": "/usr/bin/factoryctl guard",
+            "timeout": 30, "onFailure": "block"
+        }]})
+    );
+}
+
+#[test]
+fn extra_mcp_server_removed() {
+    let p = plugins(&[]);
+    let old = json!({"allowedMcpServers": [{"serverName": "github"}, {"serverName": "evil"}]});
+    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    assert_eq!(new["allowedMcpServers"], json!([{"serverName": "github"}]));
+}
+
+#[test]
+fn absent_allowed_mcp_servers_is_empty_list() {
+    let new = parse(&merge(None, &plugins(&[])).unwrap());
+    assert_eq!(new["allowedMcpServers"], json!([]));
+}
+
+#[test]
+fn disable_all_hooks_removed() {
+    let p = plugins(&[]);
+    for old in [
+        json!({"disableAllHooks": true}),
+        json!({"disableAllHooks": "yes"}),
+    ] {
+        let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+        assert!(new.get("disableAllHooks").is_none());
+    }
+    let kept = parse(&merge(Some(r#"{"disableAllHooks": false}"#), &p).unwrap());
+    assert_eq!(kept["disableAllHooks"], false);
+}
+
+#[test]
+fn plugins_exactly_the_union() {
+    let p = plugins(&["a@m", "b@m"]);
+    let old = json!({"enabledPlugins": {"old@m": true, "a@m": false}});
+    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    assert_eq!(new["enabledPlugins"], json!({"a@m": true, "b@m": true}));
+}
+
+#[test]
+fn not_an_object_refused() {
+    for old in ["[]", "\"x\"", "not json"] {
+        let e = merge(Some(old), &plugins(&[])).unwrap_err();
+        assert!(e.contains("allowManagedHooksOnly"), "got {e:?}");
+        assert!(e.contains("/usr/bin/factoryctl guard"), "got {e:?}");
+    }
+}
+
+#[test]
+fn idempotent() {
+    let p = plugins(&["a@m"]);
+    let once = merge(None, &p).unwrap();
+    assert_eq!(merge(Some(&once), &p).unwrap(), once);
+}
+
+struct Env {
+    tmp: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Env {
+        Env {
+            tmp: tempfile::tempdir().unwrap(),
+        }
+    }
+    fn base(&self) -> PathBuf {
+        let b = self.tmp.path().join("root");
+        fs::create_dir_all(&b).unwrap();
+        b
+    }
+    fn configs(&self, base: &Path, files: &[(&str, &str)]) -> PathBuf {
+        let d = base.join("etc/factoryctl/builds");
+        fs::create_dir_all(&d).unwrap();
+        for (n, t) in files {
+            fs::write(d.join(n), t).unwrap();
+        }
+        for f in [base.join("etc"), base.join("etc/factoryctl"), d.clone()] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        d
+    }
+    fn homes(&self) -> TestHomes {
+        TestHomes(self.tmp.path().to_path_buf())
+    }
+}
+
+fn uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+fn run(env: &Env, base: &Path, dir: &Path, confirm: &mut Confirm) -> (Result<(), String>, String) {
+    let t = Target { base, owner: uid() };
+    let mut out = Vec::new();
+    let r = init_settings(&t, dir, &env.homes(), confirm, &mut out);
+    (r, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn writes_and_second_run_unchanged_and_doctor_passes() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    r.unwrap();
+    let path = base.join("etc/claude-code/managed-settings.json");
+    let v = parse(&fs::read_to_string(&path).unwrap());
+    let cfgs = factoryctl::config::load_all(&dir, &env.homes()).unwrap();
+    let p: BTreeSet<String> = cfgs.into_iter().flat_map(|b| b.plugins).collect();
+    assert_eq!(managed_settings_problems(&v, &p), Vec::<String>::new());
+    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    r.unwrap();
+    assert!(out.contains("unchanged"), "got {out:?}");
+}
+
+#[test]
+fn a_bad_config_refuses() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE), ("bad.toml", "not toml [")]);
+    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(e.contains("bad.toml"), "got {e:?}");
+    assert!(!base.join("etc/claude-code/managed-settings.json").exists());
+}
+
+#[test]
+fn no_builds_refused() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[]);
+    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(e.contains("install a build's config first"), "got {e:?}");
+    assert!(!base.join("etc/claude-code").exists());
+}
+
+#[test]
+fn change_needs_terminal() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let cc = base.join("etc/claude-code");
+    fs::create_dir_all(&cc).unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = cc.join("managed-settings.json");
+    fs::write(&file, "{\"model\": \"opus\"}\n").unwrap();
+    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    assert!(r.is_err());
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "{\"model\": \"opus\"}\n"
+    );
+}
+
+#[test]
+fn change_with_terminal_asks_and_keeps_owner_keys() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let cc = base.join("etc/claude-code");
+    fs::create_dir_all(&cc).unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = cc.join("managed-settings.json");
+    fs::write(&file, "{\"model\": \"opus\"}\n").unwrap();
+    let mut cur = Cursor::new(b"y\n".to_vec());
+    let (r, out) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
+    r.unwrap();
+    assert!(out.contains("allowManagedHooksOnly"), "got {out:?}");
+    assert_eq!(parse(&fs::read_to_string(&file).unwrap())["model"], "opus");
+}
+
+#[test]
+fn invalid_existing_file_refused_untouched() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let cc = base.join("etc/claude-code");
+    fs::create_dir_all(&cc).unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = cc.join("managed-settings.json");
+    fs::write(&file, "[1]").unwrap();
+    let mut cur = Cursor::new(b"y\n".to_vec());
+    let (r, _) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
+    assert!(r.is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
+}

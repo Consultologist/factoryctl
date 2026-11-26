@@ -153,6 +153,8 @@ pub enum InitCommand {
     Units(BuildArg),
     /// Make a build's credentials folders (never writes a token)
     Credentials(BuildArg),
+    /// Write the guard's entries into Claude Code's managed settings
+    Settings,
 }
 
 #[derive(Subcommand)]

@@ -4,6 +4,7 @@
 pub mod ask;
 pub mod credentials;
 pub mod install;
+pub mod settings;
 pub mod units;
 
 use crate::commands::{ColorChoice, Style};
@@ -19,6 +20,7 @@ pub enum InitCommand {
     ConfigAsk { build: String },
     Units { build: String },
     Credentials { build: String },
+    Settings,
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -128,6 +130,7 @@ fn writes(cmd: &InitCommand) -> String {
         InitCommand::Credentials { build } => {
             format!("{}/{build}", crate::config::CREDENTIALS_ROOT)
         }
+        InitCommand::Settings => crate::doctor::probe::MANAGED_SETTINGS.to_string(),
         InitCommand::Units { build } => format!(
             "/etc/systemd/system/{} and {}",
             crate::doctor::probe::socket_unit(build),
@@ -148,9 +151,12 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         InitCommand::ConfigFile { build, .. }
         | InitCommand::ConfigAsk { build }
         | InitCommand::Units { build }
-        | InitCommand::Credentials { build } => build.clone(),
+        | InitCommand::Credentials { build } => Some(build.clone()),
+        InitCommand::Settings => None,
     };
-    if !config::valid_name(&build) {
+    if let Some(build) = build
+        && !config::valid_name(&build)
+    {
         return fail(config::ConfigError::BadName { name: build }.to_string());
     }
     if !nix::unistd::getuid().is_root() {
@@ -201,6 +207,23 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 &t,
                 &config::SystemHomes,
                 &build,
+                &mut std::io::stdout(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            };
+        }
+        InitCommand::Settings => {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
+            return match settings::init_settings(
+                &t,
+                &t.base.join("etc/factoryctl/builds"),
+                &config::SystemHomes,
+                &mut confirm,
                 &mut std::io::stdout(),
             ) {
                 Ok(()) => ExitCode::SUCCESS,

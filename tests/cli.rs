@@ -241,6 +241,7 @@ fn init_alone_lists_its_subcommands() {
     assert!(text.contains("config"), "got {text:?}");
     assert!(text.contains("units"), "got {text:?}");
     assert!(text.contains("credentials"), "got {text:?}");
+    assert!(text.contains("settings"), "got {text:?}");
 }
 
 #[test]
@@ -308,4 +309,25 @@ fn init_credentials_as_non_root_says_sudo() {
         err.contains("/etc/factoryctl/credentials/m39"),
         "got {err:?}"
     );
+}
+
+#[test]
+fn init_settings_as_non_root_says_sudo() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let out = bin().args(["init", "settings"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("run it with sudo"), "got {err:?}");
+    assert!(
+        err.contains("/etc/claude-code/managed-settings.json"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn init_settings_takes_no_build() {
+    let out = bin().args(["init", "settings", "m39"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }
