@@ -111,6 +111,7 @@ extra = []
 
 [guard]
 forbid_commands = []
+plugins = []
 
 [sessions]
 max_sessions = 8
@@ -118,6 +119,7 @@ wait_minutes = 60
 claude_args = []
 
 [home]
+credentials = ["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]
 binds = ["~/Projects"]
 read_only_binds = { "~/ms-playwright" = "/opt/ms-playwright" }
 
