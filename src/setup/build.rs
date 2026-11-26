@@ -69,6 +69,15 @@ fn credentials_step(v: &Values) -> Step {
         text("This makes the folders and lists each credential the config names that is missing."),
         cmd(format!("sudo factoryctl init credentials {n}")),
     ];
+    if v.deploy_keys
+        .iter()
+        .any(|k| v.credentials.contains(&format!("ssh-{}", k.alias)))
+    {
+        lines.push(text(&format!(
+            "The gh api blocks below, and step 9's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); step 14 ends that login.",
+            v.owner
+        )));
+    }
     for id in &v.credentials {
         let src = source(id);
         let key = id
@@ -176,6 +185,7 @@ fn checkouts_step(v: &Values) -> Step {
         text(
             "GitHub's host keys come from GitHub's API, never trusted on first use; make the .ssh folder first if it is missing.",
         ),
+        text("gh api meta needs gh logged in as the owner, as in step 8."),
         cmd(format!("sudo -u {b} mkdir -p -m 0700 {ssh_dir}")),
         cmd(format!(
             "gh api meta --jq '.ssh_keys[] | \"github.com \" + .' | sudo -u {b} tee {known_q} >/dev/null"
@@ -210,6 +220,19 @@ fn checkouts_step(v: &Values) -> Step {
         lines.push(cmd(format!("sudo -u {b} rm \"$key\"")));
     }
     lines.push(cmd(format!("sudo -u {b} rm {known_q}")));
+    let mkdirs: Vec<&String> = v
+        .checkouts
+        .iter()
+        .filter(|c| !v.deploy_keys.iter().any(|k| &k.checkout == *c))
+        .collect();
+    if !mkdirs.is_empty() {
+        lines.push(text(
+            "No deploy key clones these folders, so make them first.",
+        ));
+        for c in mkdirs {
+            lines.push(cmd(format!("sudo -u {b} mkdir -p {}", v.q(c))));
+        }
+    }
     lines.push(text(
         "The driver user reads the checkouts to check them: search on each folder above them, read on the checkouts.",
     ));
@@ -466,6 +489,31 @@ mod tests {
         let once = |l: &str| cmds.iter().filter(|c| **c == l).count();
         assert_eq!(once("sudo setfacl -m u:driver:x /home/builder"), 1);
         assert_eq!(once("sudo setfacl -m u:driver:x /home/builder/Projects"), 1);
+    }
+
+    #[test]
+    fn mkdir_for_uncloned_checkouts_only() {
+        let v = fixture_values();
+        let s = step9(&v);
+        let cmds = commands(&s);
+        let pos = |l: &str| cmds.iter().position(|c| *c == l).unwrap();
+        let mk = pos("sudo -u builder mkdir -p /home/builder/Projects/worktrees");
+        assert!(mk < pos("sudo setfacl -R -m u:driver:rX /home/builder/Projects/worktrees"));
+        let mkdirs: Vec<&&str> = cmds
+            .iter()
+            .filter(|c| c.contains("mkdir -p") && !c.contains(".ssh"))
+            .collect();
+        assert_eq!(mkdirs.len(), 1, "{mkdirs:?}");
+    }
+
+    #[test]
+    fn gh_login_precondition_named() {
+        let v = fixture_values();
+        assert!(has(
+            &step8(&v),
+            "with gh logged in as owner first (gh auth login); step 14"
+        ));
+        assert!(has(&step9(&v), "gh api meta needs gh logged in"));
     }
 
     #[test]
