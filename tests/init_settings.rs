@@ -171,8 +171,12 @@ fn writes_and_second_run_unchanged_and_doctor_passes() {
     let env = Env::new();
     let base = env.base();
     let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
     r.unwrap();
+    assert!(
+        out.contains("Next: sudo factoryctl doctor m39 checks them.\n"),
+        "got {out:?}"
+    );
     let path = base.join("etc/claude-code/managed-settings.json");
     let v = parse(&fs::read_to_string(&path).unwrap());
     let cfgs = factoryctl::config::load_all(&dir, &env.homes()).unwrap();
@@ -181,6 +185,10 @@ fn writes_and_second_run_unchanged_and_doctor_passes() {
     let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
     r.unwrap();
     assert!(out.contains("unchanged"), "got {out:?}");
+    assert!(
+        out.contains("Next: sudo factoryctl doctor m39 checks them.\n"),
+        "got {out:?}"
+    );
 }
 
 #[test]
@@ -254,4 +262,19 @@ fn invalid_existing_file_refused_untouched() {
     let (r, _) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
     assert!(r.is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
+}
+
+#[test]
+fn declined_prints_no_next_step() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let cc = base.join("etc/claude-code");
+    fs::create_dir_all(&cc).unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(cc.join("managed-settings.json"), "{}\n").unwrap();
+    let mut cur = Cursor::new(b"n\n".to_vec());
+    let (r, out) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
+    assert!(r.is_err());
+    assert!(!out.contains("Next:"), "got {out:?}");
 }

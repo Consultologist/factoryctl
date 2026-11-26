@@ -146,12 +146,19 @@ pub fn init_settings(
             configs_dir.display()
         ));
     }
+    let names: Vec<String> = builds.iter().map(|b| b.name.clone()).collect();
     let plugins: BTreeSet<String> = builds.into_iter().flat_map(|b| b.plugins).collect();
     let rel = Path::new(MANAGED_SETTINGS.trim_start_matches('/'));
     let old = read_installed(t, rel)?;
     let text = merge(old.as_deref(), &plugins)?;
     match install_file(t, rel, &text, None, confirm, out)? {
         Installed::Declined => Err(format!("{MANAGED_SETTINGS} was not written.")),
-        _ => Ok(()),
+        _ => {
+            for name in names {
+                writeln!(out, "Next: sudo factoryctl doctor {name} checks them.")
+                    .map_err(|e| format!("Cannot write to the terminal: {e}."))?;
+            }
+            Ok(())
+        }
     }
 }
