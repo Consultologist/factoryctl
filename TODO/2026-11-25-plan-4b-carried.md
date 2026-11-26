@@ -41,6 +41,13 @@ What `setup` prints, in order, each step ending with the `doctor` row that confi
 
 ## Later
 
+- [ ] **`/etc/claude-code/managed-settings.d/` drop-ins are checked by nothing.** Claude Code may
+      merge files from that folder into the managed settings, so a file there could weaken what
+      `init settings` wrote (for example a `false` for the guard's hook, or an
+      `enabledPlugins` entry). For `doctor` and `init settings`: fail or warn when the folder
+      holds a file. How drop-ins merge, and whether they can override the single file, is *to
+      verify* against Claude Code's managed-settings documentation before either is coded.
+
 - [ ] **The runbook skeleton** (docs/10 question 4), if it is not part of `setup`.
 - [ ] **The container test's findings** (`tests/container/`, 174 of 174 rows, 2026-11-26): none
       left open by the rows; the real-token session (row 13 of plan 3c) is still the owner's to
@@ -54,10 +61,10 @@ What `setup` prints, in order, each step ending with the `doctor` row that confi
       which plan 4b did not add.
 - [ ] **The deferred minors of the plan 4b ledger**
       (`.superpowers/sdd/2026-11-25-4b-init/progress.md`, the lines marked "minor (deferred)").
-      They go to the final review, which may fix some; listed here so none is silent:
+      The final review fixed some (the choice literals, the units messages, the installed-config
+      reads, `owner_keys_kept` and the mixed `"*"` entry, the terminal test for the prompt); the
+      rest are listed here so none is silent:
       - **Task 1:**
-        - docs/05's `[home]` text said "Both keys are required" (fixed in Task 9: "Every key is
-          required");
         - the `credentials_bad_ids_refused` test's duplicate-id row should assert "twice";
         - `plugin_bad_forms_refused` lacks a non-ASCII case (`é@m`) and a bare `@`;
         - the check that an area id is not `HEAD` is case-sensitive, which matters on a
@@ -74,23 +81,15 @@ What `setup` prints, in order, each step ending with the `doctor` row that confi
           whole files above a limit;
         - a change of the trailing newline alone shows no difference in the diff;
         - the name check is written three times and the installed-file read twice;
-        - the prompt goes to standard output but only standard input is tested for a terminal;
         - the `BadName` message has no full stop and no way forward.
       - **Task 4:**
         - no tests for hostile characters in the pair and check values, for end of input at the
           `[y/N]` of `init config ask`, or for duplicate and bad credential ids;
         - a type named `Default` shadows the prelude's; `Question.fixed` repeats `Kind::Fixed`;
           `check_build_user` is a thin wrapper;
-        - the `Choice` literals (`inside-checkout`, `squash`, `rebase`, `none`) are not checked
-          against the config's own spellings;
         - two rules are still caught only at the end of the wizard: the integration branch
           against the base branch, and the `claude_args` rules;
         - `src/init/ask.rs` is 855 lines and could be split.
-      - **Task 5:**
-        - `init units` says "Install it first" for an invalid but existing config; it should
-          tell "not found" from "invalid";
-        - its tests do not check the underlying error in the messages, nor the cases of the
-          socket declined and the service accepted, or both declined.
       - **Task 6:**
         - no tests for `ssh/` as a link or with a wrong mode, a wrong owner, or a file where a
           folder should be;
@@ -101,13 +100,8 @@ What `setup` prints, in order, each step ending with the `doctor` row that confi
         - the `never_opens_a_credential` test's "bytes" probe could flake (about 1 in 10^8), and
           its name overstates what an output-only test shows.
       - **Task 7:**
-        - `owner_keys_kept` should assert that every key other than the ones `init settings`
-          sets is equal;
-        - no tests for a non-object `hooks`, a non-list `PreToolUse`, a non-object `env`, or a
-          mixed `"*"` entry staying idempotent;
+        - no tests for a non-object `hooks`, a non-list `PreToolUse` or a non-object `env`;
         - `change_needs_terminal` asserts only `is_err`;
-        - `serde_json` reformats the owner's numbers and collapses duplicate keys (noted in
-          [guard-hook.md](../docs/guard-hook.md#merging-into-an-existing-file));
         - no two-build test of the per-build `Next:` lines, and the declined test asserts only
           `is_err`.
       - **Task 8 (container rows):**
