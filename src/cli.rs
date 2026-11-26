@@ -160,6 +160,11 @@ pub enum ConfigMode {
         /// The finished config file
         file: std::path::PathBuf,
     },
+    /// Answer questions, and install the config built from the answers (needs a terminal)
+    Ask {
+        /// The build
+        build: String,
+    },
 }
 
 /// The build's name, as in `/etc/factoryctl/builds/<build>.toml`.

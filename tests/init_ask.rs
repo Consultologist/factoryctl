@@ -1,0 +1,396 @@
+mod common;
+
+use common::{FIXTURE, TestHomes};
+use factoryctl::config::parse_build;
+use factoryctl::init::ask::{ask, questions, render};
+use factoryctl::init::config_ask;
+use factoryctl::init::install::{Installed, Target};
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::Path;
+
+fn homes() -> TestHomes {
+    TestHomes(std::env::temp_dir().join("init-ask-homes"))
+}
+
+/// The M39 answers, keyed by question key. A multi-line answer carries its own terminator.
+fn m39() -> BTreeMap<String, String> {
+    let pairs: &[(&str, &str)] = &[
+        ("build.title", "Milestone 39: specVersion 31"),
+        ("build.repository", "Consultologist/Consultologist-Blazor"),
+        ("build.build_user", "builder"),
+        ("build.driver_user", "driver"),
+        ("build.checkout", "~/Projects/Consultologist-Blazor"),
+        ("build.worktrees", "~/Projects/worktrees"),
+        ("build.base_branch", "main"),
+        ("build.integration_branch", ""),
+        (
+            "build.runbook",
+            "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md",
+        ),
+        ("areas.ids", "00-13"),
+        ("areas.branch", "m39-area-{area}"),
+        ("areas.issue_title_prefix", "M39 build, area {area}:"),
+        ("labels.area", "m39-area"),
+        ("labels.parent", "m39-build-parent"),
+        ("labels.built", "m39-built"),
+        ("labels.needs_decision", "needs-decision"),
+        ("gate.owner", "owner"),
+        ("gate.required_checks", "test"),
+        ("gate.accepted_conclusions", "success, skipped, neutral"),
+        ("gate.merge_method", "merge"),
+        ("gate.check_minutes", "120"),
+        ("tamper.folder_links", "refuse"),
+        ("protected.extra", "-"),
+        ("guard.forbid_commands", "az"),
+        ("guard.plugins", "superpowers@claude-plugins-official"),
+        ("sessions.max_sessions", "8"),
+        ("sessions.wait_minutes", "60"),
+        ("sessions.claude_args", "-"),
+        (
+            "home.credentials",
+            "claude-token, gh-token, signing-key, ssh-blazor",
+        ),
+        ("home.binds", "~/Projects"),
+        ("home.read_only_binds", "\n"),
+        (
+            "content_repositories",
+            "Consultologist/consultologist-package-format = ~/Projects/consultologist-package-format\n\
+             Consultologist/consultologist-agents = ~/Projects/consultologist-agents\n\
+             Consultologist/consultologist-provenance = ~/Projects/consultologist-provenance\n\n",
+        ),
+        ("notify.method", "ntfy"),
+        ("notify.ntfy_topic", "test-topic"),
+        ("notify.ntfy_server", "https://ntfy.sh"),
+        ("notify.silent_hours", "6"),
+        (
+            "doctor.checks",
+            "Playwright browser\nls -d ~/.cache/ms-playwright/chromium_headless_shell-*\n\
+             copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup\n\n",
+        ),
+        ("paths.state", ""),
+    ];
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The script for `build`: each asked question's answer, in `questions` order. A question the
+/// answers lack is a test error. `skip` leaves a key out of the script.
+fn script(build: &str, answers: &BTreeMap<String, String>) -> String {
+    let mut s = String::new();
+    let asked_ntfy = answers.get("notify.method").map(String::as_str) == Some("ntfy");
+    for q in questions(build) {
+        if q.fixed {
+            continue;
+        }
+        if q.key.starts_with("notify.") && q.key != "notify.method" && !asked_ntfy {
+            continue;
+        }
+        let a = answers
+            .get(q.key)
+            .unwrap_or_else(|| panic!("no answer for {}", q.key));
+        s.push_str(a);
+        if !a.ends_with('\n') || a.is_empty() {
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn run_ask(build: &str, input: &str) -> (Result<factoryctl::init::ask::Answers, String>, String) {
+    let mut cur = Cursor::new(input.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let r = ask(build, &homes(), &mut cur, &mut out);
+    (r, String::from_utf8_lossy(&out).to_string())
+}
+
+fn render_m39() -> String {
+    let (a, _) = run_ask("m39", &script("m39", &m39()));
+    render("m39", &a.unwrap())
+}
+
+#[test]
+fn m39_answers_render_the_fixture() {
+    let text = render_m39();
+    let got = parse_build("m39", &text, Path::new("x"), &homes()).unwrap();
+    let want = parse_build("m39", FIXTURE, Path::new("x"), &homes()).unwrap();
+    assert_eq!(got, want, "text was:\n{text}");
+}
+
+/// The keys the fixture must hold for the config to load (those with no default).
+fn required_paths() -> Vec<Vec<&'static str>> {
+    let optional = [
+        "build.title",
+        "build.integration_branch",
+        "areas.branch",
+        "labels.area",
+        "labels.parent",
+        "labels.built",
+    ];
+    let mut v = Vec::new();
+    for (sec, keys) in [
+        (
+            "build",
+            vec![
+                "repository",
+                "build_user",
+                "driver_user",
+                "checkout",
+                "worktrees",
+                "base_branch",
+                "runbook",
+            ],
+        ),
+        ("areas", vec!["ids", "issue_title_prefix"]),
+        ("labels", vec!["needs_decision"]),
+        (
+            "gate",
+            vec![
+                "owner",
+                "required_checks",
+                "accepted_conclusions",
+                "merge_method",
+                "check_minutes",
+            ],
+        ),
+        ("tamper", vec!["folder_links", "submodules"]),
+        ("protected", vec!["extra"]),
+        ("guard", vec!["forbid_commands", "plugins"]),
+        (
+            "sessions",
+            vec!["max_sessions", "wait_minutes", "claude_args"],
+        ),
+        ("home", vec!["credentials", "binds", "read_only_binds"]),
+        (
+            "notify",
+            vec!["method", "ntfy_topic", "ntfy_server", "silent_hours"],
+        ),
+        ("doctor", vec!["checks"]),
+        ("paths", vec!["state"]),
+    ] {
+        for k in keys {
+            if !optional.contains(&format!("{sec}.{k}").as_str()) {
+                v.push(vec![sec, k]);
+            }
+        }
+    }
+    v.push(vec!["format"]);
+    v.push(vec!["content_repositories"]);
+    v
+}
+
+#[test]
+fn every_required_key_is_asked() {
+    let text = render_m39();
+    let table: toml::Table = text.parse().unwrap();
+    let asked: Vec<&str> = questions("m39").iter().map(|q| q.key).collect();
+    for path in required_paths() {
+        // The question for it exists (format is not asked).
+        let key = path.join(".");
+        if key != "format" {
+            assert!(asked.contains(&key.as_str()), "no question for {key}");
+        }
+        // Removing it makes the loader refuse the text.
+        let mut t = table.clone();
+        match path.as_slice() {
+            [k] => {
+                t.remove(*k);
+            }
+            [s, k] => {
+                t.get_mut(*s)
+                    .and_then(|v| v.as_table_mut())
+                    .unwrap()
+                    .remove(*k);
+            }
+            _ => unreachable!(),
+        }
+        let broken = toml::to_string(&t).unwrap();
+        assert!(
+            parse_build("m39", &broken, Path::new("x"), &homes()).is_err(),
+            "{key} removed and the config still loads"
+        );
+    }
+}
+
+#[test]
+fn derived_defaults_taken_with_enter() {
+    let mut a = m39();
+    for k in [
+        "build.title",
+        "build.integration_branch",
+        "areas.branch",
+        "labels.area",
+        "labels.parent",
+        "labels.built",
+    ] {
+        a.insert(k.to_string(), String::new());
+    }
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap();
+    let s = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap().to_string();
+    assert_eq!(s("build.title"), "m39");
+    assert_eq!(s("build.integration_branch"), "m39-build");
+    assert_eq!(s("areas.branch"), "m39-area-{area}");
+    assert_eq!(s("labels.area"), "m39-area");
+    assert_eq!(s("labels.parent"), "m39-build-parent");
+    assert_eq!(s("labels.built"), "m39-built");
+    // The derived values are not written, so the file keeps docs/05's shape.
+    let text = render("m39", &r);
+    assert!(!text.contains("integration_branch"), "{text}");
+    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+}
+
+#[test]
+fn required_key_has_no_default() {
+    let mut a = m39();
+    a.insert("build.repository".into(), "\nConsultologist/x".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap();
+    assert_eq!(
+        r.get("build.repository").and_then(|v| v.as_str()),
+        Some("Consultologist/x")
+    );
+    assert!(out.contains("An answer is needed"), "{out}");
+}
+
+#[test]
+fn bad_answer_asked_again() {
+    let mut a = m39();
+    a.insert("build.repository".into(), "nope\no/r".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap().get("build.repository").and_then(|v| v.as_str()),
+        Some("o/r")
+    );
+    assert!(out.contains("owner/name"), "{out}");
+}
+
+#[test]
+fn range_expands() {
+    let mut a = m39();
+    a.insert("areas.ids".into(), "00-03".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    let ids: Vec<String> = r
+        .unwrap()
+        .get("areas.ids")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["00", "01", "02", "03"]);
+    a.insert("areas.ids".into(), "3-1\n1, 2".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let ids = r.unwrap();
+    assert_eq!(ids.get("areas.ids").unwrap().as_array().unwrap().len(), 2);
+    assert!(out.contains("3-1"), "{out}");
+}
+
+#[test]
+fn missing_account_asked_again() {
+    let mut a = m39();
+    a.insert("build.build_user".into(), "ghost\nbuilder".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap().get("build.build_user").and_then(|v| v.as_str()),
+        Some("builder")
+    );
+    assert!(out.contains("ghost"), "{out}");
+}
+
+#[test]
+fn quotes_round_trip() {
+    let title = "M39 \"spec\" v31 # draft \\ é";
+    let mut a = m39();
+    a.insert("build.title".into(), title.into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    let text = render("m39", &r.unwrap());
+    let table: toml::Table = text.parse().unwrap();
+    assert_eq!(table["build"]["title"].as_str(), Some(title));
+    // No other key was injected: the same keys as without the awkward title.
+    let plain = render_m39();
+    let keys = |t: &toml::Table| -> Vec<String> {
+        t.iter()
+            .flat_map(|(s, v)| match v.as_table() {
+                Some(sub) => sub.keys().map(|k| format!("{s}.{k}")).collect::<Vec<_>>(),
+                None => vec![s.clone()],
+            })
+            .collect()
+    };
+    assert_eq!(keys(&table), keys(&plain.parse::<toml::Table>().unwrap()));
+    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+}
+
+#[test]
+fn eof_midway_writes_nothing() {
+    let full = script("m39", &m39());
+    let three: String = full.lines().take(3).map(|l| format!("{l}\n")).collect();
+    let (r, _) = run_ask("m39", &three);
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("init config ask stopped: nothing was written"),
+        "{e}"
+    );
+}
+
+#[test]
+fn eof_midway_installs_no_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = Target {
+        base: tmp.path(),
+        owner: nix::unistd::getuid().as_raw(),
+    };
+    let full = script("m39", &m39());
+    let few: String = full.lines().take(5).map(|l| format!("{l}\n")).collect();
+    let mut cur = Cursor::new(few.into_bytes());
+    let mut out = Vec::new();
+    let r = config_ask(&t, &homes(), "m39", &mut cur, &mut out);
+    assert!(r.is_err());
+    assert!(!tmp.path().join("etc").exists());
+}
+
+#[test]
+fn ntfy_fields_only_for_ntfy() {
+    let mut a = m39();
+    a.insert("notify.method".into(), "none".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap();
+    assert!(r.get("notify.ntfy_topic").is_none());
+    assert!(!out.contains("topic"), "{out}");
+    let text = render("m39", &r);
+    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+}
+
+#[test]
+fn ask_then_install_writes_the_file_and_names_the_next_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = Target {
+        base: tmp.path(),
+        owner: nix::unistd::getuid().as_raw(),
+    };
+    let mut input = script("m39", &m39());
+    input.push_str("y\n");
+    let mut cur = Cursor::new(input.into_bytes());
+    let mut out = Vec::new();
+    let r = config_ask(&t, &homes(), "m39", &mut cur, &mut out).unwrap();
+    assert_eq!(r, Installed::Written);
+    let text = std::fs::read_to_string(tmp.path().join("etc/factoryctl/builds/m39.toml")).unwrap();
+    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+    let out = String::from_utf8_lossy(&out);
+    assert!(out.contains("Next: factoryctl setup m39"), "{out}");
+}
+
+#[test]
+fn credentials_must_name_the_required_ids() {
+    let mut a = m39();
+    a.insert(
+        "home.credentials".into(),
+        "claude-token, gh-token\nclaude-token, gh-token, signing-key, ssh-blazor".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok());
+    assert!(out.contains("signing-key"), "{out}");
+}

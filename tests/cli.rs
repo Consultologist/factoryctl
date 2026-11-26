@@ -247,8 +247,8 @@ fn init_config_alone_lists_its_modes() {
     assert_eq!(out.status.code(), Some(2));
     let text =
         String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
-    // `ask` joins in a later task, which extends this assertion.
     assert!(text.contains("file"), "got {text:?}");
+    assert!(text.contains("ask"), "got {text:?}");
 }
 
 #[test]

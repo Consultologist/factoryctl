@@ -1,18 +1,20 @@
 //! `factoryctl init …`: the subcommands that write a build's files. Root only (R1); every file
 //! goes through [`install`].
 
+pub mod ask;
 pub mod install;
 
 use crate::commands::{ColorChoice, Style};
 use crate::config::{self, HomeLookup};
 use install::{Confirm, Installed, Target, install_file, read_input, read_installed};
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// What `init` takes from the command line, without clap.
 pub enum InitCommand {
     ConfigFile { build: String, file: PathBuf },
+    ConfigAsk { build: String },
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -36,15 +38,29 @@ pub fn config_file(
     config::parse_build(build, &text, file, homes).map_err(|e| {
         format!("{e}. Correct the file, then run this again; nothing was installed.")
     })?;
-    let note = match read_installed(t, &rel)? {
-        Some(old) => config::parse_build(build, &old, &t.base.join(&rel), homes)
+    finish_config(t, homes, build, &rel, &text, confirm, out)
+}
+
+/// The shared end of `init config …`: note an installed config that does not load, install the
+/// text, and name the next step (R4).
+fn finish_config(
+    t: &Target,
+    homes: &dyn HomeLookup,
+    build: &str,
+    rel: &Path,
+    text: &str,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+) -> Result<Installed, String> {
+    let note = match read_installed(t, rel)? {
+        Some(old) => config::parse_build(build, &old, &t.base.join(rel), homes)
             .err()
             .map(|e| {
                 format!("The installed config is not valid ({e}); it is shown below as it is.")
             }),
         None => None,
     };
-    let result = install_file(t, &rel, &text, note.as_deref(), confirm, out)?;
+    let result = install_file(t, rel, text, note.as_deref(), confirm, out)?;
     if result != Installed::Declined {
         writeln!(
             out,
@@ -56,6 +72,32 @@ pub fn config_file(
     Ok(result)
 }
 
+/// `init config ask <build>`: the questions, the text built from the answers, checked with the
+/// loader `run` uses, then installed. `input` answers the questions and the `[y/N]` alike.
+pub fn config_ask(
+    t: &Target,
+    homes: &dyn HomeLookup,
+    build: &str,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Installed, String> {
+    if !config::valid_name(build) {
+        return Err(config::ConfigError::BadName {
+            name: build.to_string(),
+        }
+        .to_string());
+    }
+    let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
+    let answers = ask::ask(build, homes, input, out)?;
+    let text = ask::render(build, &answers);
+    config::parse_build(build, &text, &t.base.join(&rel), homes).map_err(|e| {
+        format!(
+            "The answers do not make a valid config: {e}. Run this again; nothing was installed."
+        )
+    })?;
+    finish_config(t, homes, build, &rel, &text, &mut Confirm::Ask(input), out)
+}
+
 /// The entry point of `factoryctl init …`. The build name is checked first (it reads nothing),
 /// then R1: only root.
 pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
@@ -64,14 +106,11 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         eprintln!("{} {msg}", red.red("factoryctl: error:"));
         ExitCode::from(1)
     };
-    let InitCommand::ConfigFile { build, file } = cmd;
+    let build = match &cmd {
+        InitCommand::ConfigFile { build, .. } | InitCommand::ConfigAsk { build } => build.clone(),
+    };
     if !config::valid_name(&build) {
-        return fail(
-            config::ConfigError::BadName {
-                name: build.clone(),
-            }
-            .to_string(),
-        );
+        return fail(config::ConfigError::BadName { name: build }.to_string());
     }
     if !nix::unistd::getuid().is_root() {
         return fail(format!(
@@ -83,20 +122,40 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         owner: 0,
     };
     let stdin = std::io::stdin();
+    let is_terminal = stdin.is_terminal();
     let mut input = stdin.lock();
-    let mut confirm = if stdin.is_terminal() {
-        Confirm::Ask(&mut input)
-    } else {
-        Confirm::NoTerminal
+    let result = match cmd {
+        InitCommand::ConfigFile { build, file } => {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
+            config_file(
+                &t,
+                &config::SystemHomes,
+                &build,
+                &file,
+                &mut confirm,
+                &mut std::io::stdout(),
+            )
+        }
+        InitCommand::ConfigAsk { build } => {
+            if !is_terminal {
+                return fail(
+                    "init config ask needs a terminal; use init config file for scripts.".into(),
+                );
+            }
+            config_ask(
+                &t,
+                &config::SystemHomes,
+                &build,
+                &mut input,
+                &mut std::io::stdout(),
+            )
+        }
     };
-    match config_file(
-        &t,
-        &config::SystemHomes,
-        &build,
-        &file,
-        &mut confirm,
-        &mut std::io::stdout(),
-    ) {
+    match result {
         Ok(Installed::Declined) => ExitCode::from(1),
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => fail(e),

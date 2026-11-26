@@ -76,6 +76,17 @@ fn main() -> ExitCode {
                 choice,
             );
         }
+        Some(Command::Init {
+            cmd:
+                InitCommand::Config {
+                    mode: ConfigMode::Ask { build },
+                },
+        }) => {
+            return factoryctl::init::init_main(
+                factoryctl::init::InitCommand::ConfigAsk { build },
+                choice,
+            );
+        }
         Some(Command::Run { mode }) => {
             // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.
             let code = match mode {
