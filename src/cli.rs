@@ -127,7 +127,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Write a build's files: its config (root only)
+    /// Write factoryctl's own files: a build's config, session units, credential folders, and the
+    /// guard's managed settings (root only)
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Init {
         #[command(subcommand)]

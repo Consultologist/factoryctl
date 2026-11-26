@@ -707,13 +707,18 @@ checked first (`config::valid_name`), so a name like `../x` is refused.
 **The confirm rule (Decided (plan 4b build), ruling R2).** `init` never replaces a file without
 asking:
 - **it exists and differs:** a unified diff of old against new, then `Replace <path>? [y/N]` at a
-  terminal (standard input a terminal); without a terminal it refuses, exit 1, writing nothing. So
-  a script can do a first install, never a change (there is no `--yes`);
-- **identical:** `<path> is unchanged.`, exit 0;
+  terminal (standard input **and** standard output both terminals, so the admin never answers
+  blind); without a terminal it refuses, exit 1, writing nothing. So a script can do a first
+  install, never a change (there is no `--yes`);
+- **identical:** `<path> is unchanged.`, exit 0. The text alone is not enough: the file must also
+  be root's with mode `0644`. With the right text and another owner or mode it is treated as
+  differing (the message says so) and goes through the same ask-or-refuse path, which rewrites it;
 - **new:** shown in full and asked about (`Write <path>? [y/N]`) at a terminal; without one it is
   written.
-- `init units` asks once per unit file. A "no" for one leaves the other as answered, and the
-  command exits 1, naming the file not written. End of input at a `[y/N]` is a "no".
+- `init units` asks once per unit file. A "no", or a refusal (a changed file without a terminal),
+  for one leaves the other as answered, and the command exits 1, saying which file was not written
+  and which was. `Next:` is printed whenever a file was written. End of input at a `[y/N]` is a
+  "no".
 - The write: a temporary file in the same folder, `fsync`, rename, `fsync` of the folder; the
   temporary file is removed on every error. Each file is root, `0644`.
 - The folders on the way (`/etc/factoryctl`, `/etc/factoryctl/builds`, `/etc/claude-code`) are made
@@ -728,7 +733,7 @@ rule set, so a config that `init` installs always loads in `run`. If the install
 parse, both texts are still shown, the old one is said to be invalid, and the question is asked.
 
 **`init config ask <build>` (Decided (plan 4b build, 2026-11-26), rulings R3 and R7).**
-- It needs a terminal (`init config file` is for scripts).
+- It needs a terminal, standard input and output both (`init config file` is for scripts).
 - It reads nothing from GitHub or from the build user's files: root has no `gh` login, and the
   build user's files are not trusted by root. Its only suggestions are the defaults that follow
   from the build's name ([05](05-configuration.md), the Default column) and the `state`

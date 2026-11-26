@@ -133,6 +133,12 @@ fn writes(cmd: &InitCommand) -> String {
     }
 }
 
+/// Questions are asked only when the admin can see them and answer: standard input and standard
+/// output both terminals. With either redirected the command behaves as without a terminal.
+pub fn can_ask(stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    stdin_is_terminal && stdout_is_terminal
+}
+
 /// The entry point of `factoryctl init …`. The build name is checked first (it reads nothing),
 /// then R1: only root.
 pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
@@ -164,7 +170,8 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         owner: 0,
     };
     let stdin = std::io::stdin();
-    let is_terminal = stdin.is_terminal();
+    // Ask only when the admin can see the questions: standard input and output both terminals.
+    let is_terminal = can_ask(stdin.is_terminal(), std::io::stdout().is_terminal());
     let mut input = stdin.lock();
     let result = match cmd {
         InitCommand::ConfigFile { build, file } => {
@@ -185,7 +192,9 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         InitCommand::ConfigAsk { build } => {
             if !is_terminal {
                 return fail(
-                    "init config ask needs a terminal; use init config file for scripts.".into(),
+                    "init config ask needs a terminal (standard input and output both); use init config \
+                     file for scripts."
+                        .into(),
                 );
             }
             config_ask(
@@ -247,5 +256,18 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         Ok(Installed::Declined) => ExitCode::from(1),
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => fail(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_ask;
+
+    #[test]
+    fn ask_only_when_both_are_terminals() {
+        assert!(can_ask(true, true));
+        assert!(!can_ask(true, false));
+        assert!(!can_ask(false, true));
+        assert!(!can_ask(false, false));
     }
 }

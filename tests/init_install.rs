@@ -140,6 +140,31 @@ fn identical_is_unchanged() {
 }
 
 #[test]
+fn same_text_with_the_wrong_mode_is_not_unchanged() {
+    let env = Env::new();
+    let base = env.base();
+    run_config(&env, &base, FIXTURE, None).0.unwrap();
+    fs::set_permissions(installed(&base), fs::Permissions::from_mode(0o666)).unwrap();
+    // Without a terminal the normal R2 path refuses.
+    let (r, out) = run_config(&env, &base, FIXTURE, None);
+    let e = r.unwrap_err();
+    assert!(e.contains("terminal"), "{e}");
+    assert!(!out.contains("is unchanged"), "{out}");
+    assert_eq!(
+        fs::metadata(installed(&base)).unwrap().mode() & 0o7777,
+        0o666
+    );
+    // At a terminal the file is rewritten with the right mode.
+    let (r, out) = run_config(&env, &base, FIXTURE, Some("y\n"));
+    assert_eq!(r.unwrap(), Installed::Written);
+    assert!(out.contains("mode 0666"), "{out}");
+    assert_eq!(
+        fs::metadata(installed(&base)).unwrap().mode() & 0o7777,
+        0o644
+    );
+}
+
+#[test]
 fn different_without_terminal_refused() {
     let env = Env::new();
     let base = env.base();

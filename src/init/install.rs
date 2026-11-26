@@ -216,6 +216,11 @@ fn read_regular(path: &Path, what: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 text."))
 }
 
+/// Whether the installed file is owned by `t.owner` with mode exactly 0644.
+fn owner_and_mode_right(t: &Target, path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.uid() == t.owner && m.mode() & 0o7777 == 0o644)
+}
+
 /// Install `text` at `base/rel` (root-owned, 0644) under R2: check every folder below `base`
 /// (making missing ones 0755), show the file or the diff, ask when R2 says to, write atomically.
 /// `old_note` is printed above the diff when the caller found the old file invalid.
@@ -233,9 +238,22 @@ pub fn install_file(
     // Read first, before any folder is made, so a refusal leaves nothing behind.
     let old = read_installed(t, rel)?;
     match &old {
-        Some(old) if old == text => {
+        Some(old) if old == text && owner_and_mode_right(t, &path) => {
             writeln!(out, "{shown} is unchanged.").map_err(werr)?;
             return Ok(Installed::Unchanged);
+        }
+        Some(old) if old == text => {
+            // The text is right but the file is not what init installs: rewrite it (R2).
+            let (uid, mode) = fs::symlink_metadata(&path)
+                .map(|m| (m.uid(), m.mode() & 0o7777))
+                .unwrap_or((u32::MAX, 0));
+            writeln!(
+                out,
+                "{shown} has the right text, but is owned by uid {uid} with mode {mode:04o}; it \
+                 is installed owned by uid {} with mode 0644.",
+                t.owner
+            )
+            .map_err(werr)?;
         }
         Some(old) => {
             if let Some(note) = old_note {
@@ -251,7 +269,7 @@ pub fn install_file(
         (Confirm::NoTerminal, true) => {
             return Err(format!(
                 "{shown} exists and differs, and there is no terminal to ask at: run this at a \
-                 terminal, so the change is shown and asked about. Nothing was written."
+                 terminal, so the change is shown and asked about. {shown} was not written."
             ));
         }
         (Confirm::NoTerminal, false) => {}
@@ -268,7 +286,7 @@ pub fn install_file(
                 writeln!(out).map_err(werr)?;
             }
             if !yes {
-                writeln!(out, "Nothing was written.").map_err(werr)?;
+                writeln!(out, "{shown} was not written.").map_err(werr)?;
                 return Ok(Installed::Declined);
             }
         }

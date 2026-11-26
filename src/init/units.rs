@@ -47,20 +47,25 @@ pub fn init_units(
             format!("The service cannot be rendered for this config ({e}). Correct the config.")
         })?;
     let unit_dir = UNIT_DIR.trim_start_matches('/');
-    let mut declined = Vec::new();
-    let mut written = false;
+    let mut written = Vec::new();
+    let mut not_written = Vec::new();
+    let mut errors = Vec::new();
     for (name, text) in [
         (socket_unit(build), socket_text),
         (service_unit(build), service_text),
     ] {
         let rel = Path::new(unit_dir).join(&name);
-        match install_file(t, &rel, &text, None, confirm, out)? {
-            Installed::Written => written = true,
-            Installed::Unchanged => {}
-            Installed::Declined => declined.push(name),
+        match install_file(t, &rel, &text, None, confirm, out) {
+            Ok(Installed::Written) => written.push(name),
+            Ok(Installed::Unchanged) => {}
+            Ok(Installed::Declined) => not_written.push(name),
+            Err(e) => {
+                errors.push(e);
+                not_written.push(name);
+            }
         }
     }
-    if written {
+    if !written.is_empty() {
         writeln!(
             out,
             "Next: sudo systemctl daemon-reload, then sudo systemctl enable --now \
@@ -69,9 +74,26 @@ pub fn init_units(
         )
         .map_err(|e| format!("Cannot write to the terminal: {e}."))?;
     }
-    if declined.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("Not written: {}.", declined.join(", ")))
+    if not_written.is_empty() {
+        return Ok(());
     }
+    // Say what was and what was not written: a first file may have been written before the
+    // second was refused.
+    let mut msg = errors.join("\n");
+    if !msg.is_empty() {
+        msg.push('\n');
+    }
+    let list = |names: &[String], verb: &str| {
+        names
+            .iter()
+            .map(|n| format!("{n} was {verb}."))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    msg.push_str(&list(&not_written, "not written"));
+    if !written.is_empty() {
+        msg.push(' ');
+        msg.push_str(&list(&written, "written"));
+    }
+    Err(msg)
 }

@@ -170,11 +170,79 @@ fn one_declined_one_written() {
     env.with_config(&base);
     let (r, out) = run(&env, &base, &healthy_users(), Some("y\nn\n"));
     let e = r.unwrap_err();
-    assert!(e.contains("factoryctl-session-m39@.service"), "{e}");
-    assert!(!e.contains("factoryctl-session-m39.socket"), "{e}");
+    assert!(
+        e.contains("factoryctl-session-m39@.service was not written"),
+        "{e}"
+    );
+    assert!(
+        e.contains("factoryctl-session-m39.socket was written"),
+        "{e}"
+    );
     assert!(socket(&base).exists());
     assert!(!service(&base).exists());
     assert!(out.contains("Next:"), "{out}");
+}
+
+const SOCKET_NAME: &str = "factoryctl-session-m39.socket";
+const SERVICE_NAME: &str = "factoryctl-session-m39@.service";
+
+/// Install both, then change one of them on disk, so a rerun without a terminal refuses it.
+fn installed_then_changed(env: &Env, base: &Path, file: &Path) -> String {
+    env.with_config(base);
+    run(env, base, &healthy_users(), None).0.unwrap();
+    let old = format!("{}# old\n", fs::read_to_string(file).unwrap());
+    fs::write(file, &old).unwrap();
+    old
+}
+
+#[test]
+fn socket_written_then_service_refused_names_both_and_prints_next() {
+    let env = Env::new();
+    let base = env.base();
+    let old = installed_then_changed(&env, &base, &service(&base));
+    fs::remove_file(socket(&base)).unwrap();
+    let (r, out) = run(&env, &base, &healthy_users(), None);
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&format!("{SERVICE_NAME} was not written")),
+        "{e}"
+    );
+    assert!(e.contains(&format!("{SOCKET_NAME} was written")), "{e}");
+    assert!(!e.contains("Nothing was written"), "{e}");
+    assert!(socket(&base).exists());
+    assert_eq!(fs::read_to_string(service(&base)).unwrap(), old);
+    assert!(out.contains("Next: sudo systemctl daemon-reload"), "{out}");
+}
+
+#[test]
+fn service_written_after_socket_refused_names_both_and_prints_next() {
+    let env = Env::new();
+    let base = env.base();
+    let old = installed_then_changed(&env, &base, &socket(&base));
+    fs::remove_file(service(&base)).unwrap();
+    let (r, out) = run(&env, &base, &healthy_users(), None);
+    let e = r.unwrap_err();
+    assert!(e.contains(&format!("{SOCKET_NAME} was not written")), "{e}");
+    assert!(e.contains(&format!("{SERVICE_NAME} was written")), "{e}");
+    assert!(service(&base).exists());
+    assert_eq!(fs::read_to_string(socket(&base)).unwrap(), old);
+    assert!(out.contains("Next: sudo systemctl daemon-reload"), "{out}");
+}
+
+#[test]
+fn both_declined_names_both_and_prints_no_next() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let (r, out) = run(&env, &base, &healthy_users(), Some("n\nn\n"));
+    let e = r.unwrap_err();
+    assert!(e.contains(&format!("{SOCKET_NAME} was not written")), "{e}");
+    assert!(
+        e.contains(&format!("{SERVICE_NAME} was not written")),
+        "{e}"
+    );
+    assert!(!e.contains("was written"), "{e}");
+    assert!(!out.contains("Next:"), "{out}");
 }
 
 #[test]
