@@ -10,7 +10,9 @@ Plan 3c's items below are done; what plan 3c leaves is in
 
 ## For the plan that writes `init`, `doctor` and `setup` (plan 4: 4a, 4b, 4c)
 
-- [ ] (4b) **`init` installs the build's units** from `src/units.rs` (`render_socket`,
+- [x] (4b, done: `init units`; `daemon-reload` and `enable --now` are printed, never run, and
+      `setup` (4c) prints them in its order)
+      **`init` installs the build's units** from `src/units.rs` (`render_socket`,
       `render_service`) under the names in [07](../docs/07-build-server.md#the-session-service)
       (`/etc/systemd/system/factoryctl-session-<build>.socket` and
       `factoryctl-session-<build>@.service`, root `0644`): the template names in
@@ -94,7 +96,8 @@ git checks abandoned for an allow list).
 - [x] Two over-long lines in docs/06 to wrap (wrapped with plan 3c's docs).
 - [x] Area ids that git renames for its admin dir (`x.lock`, `a..b`): `doctor` refuses them
       (plan 4a: `area ids`, `HEAD` too).
-- [ ] (4b) The same area ids: `init` refuses them.
+- [x] (4b, done) The same area ids: `init` refuses them (plan 4b, ruling R5: the config's own
+      validation refuses them, so `run`, `doctor`, the guard and `init` share the rule).
 - [x] The orphaned doc line above `worktree_git_file` in `src/fingerprint.rs` (removed).
 
 ## Later

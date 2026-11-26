@@ -101,15 +101,16 @@ under the units it renders (Ubuntu 26.04.1, systemd 259.9, `tests/container/run.
 `reference/systemd-notes.md`). Each behaviour also has a test in factoryctl's own suite
 ([06](06-safety.md#tests)).
 
-**One socket and one service per build.** The root fingerprint step must know which build it
-checks, and it runs before `factoryctl session` has read the request, so the build comes from the
-unit itself. The `.deb` ships templates in `/usr/share/factoryctl/` and creates the
-`factoryctl-drivers` group ([08](08-distribution.md)); `factoryctl init` writes the build's two
-units from them, root-owned. **Decided (plan 3b build, 2026-11-23/24):** the templates are
-`packaging/systemd/factoryctl-session@.socket.in` and `factoryctl-session@.service.in` in the
-source; those are source names only. The installed units are named per build, as below, and the
-text below is what `src/units.rs` renders for a build (tested in the container on 2026-11-24, with
-`<build>` `m39`):
+**One socket and one service per build.** The root fingerprint step must know which build it checks,
+and it runs before `factoryctl session` has read the request, so the build comes from the unit
+itself. The `.deb` ships templates in `/usr/share/factoryctl/` and creates the `factoryctl-drivers`
+group ([08](08-distribution.md)); `factoryctl init units <build>` (plan 4b) writes the build's two
+units, rendered from the config as `doctor` renders them, root-owned; the admin then runs
+`daemon-reload` and enables the socket (printed by `setup`, plan 4c). **Decided (plan 3b build,
+2026-11-23/24):** the templates are `packaging/systemd/factoryctl-session@.socket.in` and
+`factoryctl-session@.service.in` in the source; those are source names only. The installed units are
+named per build, as below, and the text below is what `src/units.rs` renders for a build (tested in
+the container on 2026-11-24, with `<build>` `m39`):
 
 ```ini
 # /etc/systemd/system/factoryctl-session-<build>.socket   (written by factoryctl init)
@@ -268,8 +269,12 @@ more socket and service per role, written once by `setup` and unchanged during a
 
 **Decided (plan 3c, 2026-11-24).** Each session starts in an empty home filled from a root-owned
 template, so nothing it writes there outlives it ([06](06-safety.md#the-sessions-home-plan-3c)).
-Plan 4's `init` and `setup` create these; until then they are made by hand, as the container test
-does:
+**Decided (the owner, 2026-11-26, plan 4b):** `init credentials` makes the credentials folders and
+lists the files to put there, never writing a token; `init units` writes the units; `init settings`
+merges the managed settings. `setup` (plan 4c) prints the rest, in order: the template's first
+`stage config` and `accept config`, the groups, the driver user's read access and lingering,
+`safe.bareRepository`, denying cron and `at`, the tokens, and `daemon-reload` with enabling the
+socket. Until `setup` is built they are made by hand, as the container test does:
 
 | Path | Owner and mode | Holds |
 |---|---|---|
@@ -452,7 +457,8 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the claude.ai connectors
   off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
   (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`
-  rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init` writes it.
+  rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init settings` (plan 4b) writes and
+  merges it, apart from `permissions.deny` ([guard-hook.md](guard-hook.md#other-managed-keys)).
 - **Only read-only MCP servers (Proposed):** the managed `allowedMcpServers` names only servers in
   the guard's `MCP_READ_SERVERS` (`github`). The guard allows a listed server's tools whose names
   start `get_`, `list_` or `search_`, which is safe only for a server whose tools so named only

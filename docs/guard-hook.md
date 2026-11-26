@@ -1,8 +1,8 @@
 # The guard's hook entry in the managed settings
 
-How `factoryctl guard` is installed in Claude Code, written down exactly for `init` (plan 4) to write
-into the **managed settings** (root-owned, so a session cannot change it). The reasoning is in
-[06-safety.md](06-safety.md), layers 4 and 5.
+How `factoryctl guard` is installed in Claude Code, written down exactly for `init settings` (plan
+4b) to write into the **managed settings** (root-owned, so a session cannot change it). The
+reasoning is in [06-safety.md](06-safety.md), layers 4 and 5.
 
 ```json
 {
@@ -50,7 +50,36 @@ into the **managed settings** (root-owned, so a session cannot change it). The r
 ## Other managed keys
 
 The full managed settings carry more than the entry above (listed in
-[06, layer 5](06-safety.md#5-the-sessions-read-only-trusted-settings)): `disableClaudeAiConnectors`,
-`allowManagedMcpServersOnly` with `allowedMcpServers`, `autoMemoryEnabled: false`,
-`syncClaudeAiPlugins: false`, `enabledPlugins`, `permissions.deny` and `env.DISABLE_AUTOUPDATER`. Their
-values are left to plan 4.
+[06, layer 5](06-safety.md#5-the-sessions-read-only-trusted-settings)). **Decided (the owner,
+2026-11-25, plan 4b build):** `factoryctl init settings` writes, and `doctor`'s `managed settings`
+row requires:
+
+| Key | Value |
+|---|---|
+| `allowManagedHooksOnly` | `true` |
+| `autoMemoryEnabled` | `false` |
+| `syncClaudeAiPlugins` | `false` |
+| `disableClaudeAiConnectors` | `true` |
+| `allowManagedMcpServersOnly` | `true` |
+| `allowedMcpServers` | a list; entries the guard does not read from are removed, `[]` when absent (allows none) |
+| `env.DISABLE_AUTOUPDATER` | `"1"` |
+| `disableAllHooks` | absent, or `false` |
+| `enabledPlugins` | exactly the union of every installed build's `[guard] plugins`, each `true` |
+
+`permissions.deny` is not written by `init settings` and not checked by `doctor`.
+
+## Merging into an existing file
+
+**Decided (the owner, 2026-11-26).** `init settings` merges: it keeps every key it does not own,
+sets the ones above, shows the diff and asks (the confirm rule of
+[04](04-commands.md#factoryctl-init-config-askfile-units-credentials-settings)).
+- Any other `PreToolUse` entry with matcher `"*"` that runs `/usr/bin/factoryctl guard` is replaced
+  by the entry above; other entries are kept.
+- A file that is not a JSON object, or whose `hooks`, `hooks.PreToolUse` or `env` has the wrong
+  type, is refused, and the entries to add are printed.
+- The file is written with `serde_json`'s pretty form, so its **keys come out sorted**. A
+  hand-written file's first diff can therefore reorder keys and reformat numbers (`1e3` becomes
+  `1000.0`), and duplicate keys collapse to one. The values are kept.
+- **To verify:** whether Claude Code rejects a whole managed-settings file over one malformed hook
+  entry. `init settings` keeps a hook entry it does not own as it is, so one malformed entry would
+  stay.

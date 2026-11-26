@@ -65,8 +65,8 @@ editing scripts.
 
 ## What success looks like
 
-- A new build on another repository is started by: `sudo factoryctl init ask <name>` (answering its
-  questions), `factoryctl doctor <name>` until it is clean, writing the runbook, and
+- A new build on another repository is started by: `sudo factoryctl init config ask <name>`
+  (answering its questions), `factoryctl doctor <name>` until it is clean, writing the runbook, and
   `factoryctl run background <name>`.
 - The M39 behaviours all still hold (the parity list in [09](09-m39-handover.md)).
 - Installing or upgrading factoryctl on a server is `apt install factoryctl` / `apt upgrade`.

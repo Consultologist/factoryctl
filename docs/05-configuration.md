@@ -10,8 +10,8 @@ name, and every other setting is required (an empty list is a choice, a missing 
 
 | File | Owner and mode | Holds |
 |---|---|---|
-| `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config |
-| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); the path is *confirmed*). Readable by the build user, and valid JSON |
+| `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config; written by `factoryctl init config ask` or `init config file` (plan 4b) |
+| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); the path is *confirmed*). Readable by the build user, and valid JSON; written (merged into what is there, with a diff) by `factoryctl init settings` (plan 4b) |
 | `<state>/<build>/driver.log` | driver user | the events, one JSON object per line ([04](04-commands.md#factoryctl-events-build)) |
 | `<state>/<build>/driver.json` | driver user | what the driver is doing: the run, its mode, the area and session, `last_exit` |
 | `<state>/<build>/logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl` | driver user | one session's log |
@@ -22,11 +22,11 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | `<state>/<build>/home-next/` | driver user, `0700` | the staged copy of the template, made by `stage config` for the owner to edit, removed by the driver once the root step installed it ([04](04-commands.md#factoryctl-stage-config-build)) |
 | `<state>/<build>/from` | driver user | `run background --from`'s area, read and removed by the service |
 | `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
-| `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init` from the templates in `/usr/share/factoryctl/` ([07](07-build-server.md#the-session-service)) |
+| `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init units` (plan 4b), rendered from the config as `doctor` renders them ([07](07-build-server.md#the-session-service)); the admin then runs `daemon-reload` and enables the socket (printed by `setup`, plan 4c) |
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the folder of the build's baseline, made by the root step if missing |
 | `/var/lib/factoryctl/<build>/baseline.json` | root, `0600` | the baseline fingerprint of the build user's configuration (the template, and the `.git` of every repository in the persistent folders) and the nonce of the accept request it was accepted with, format 2, written atomically by the session service's root step ([06](06-safety.md#the-root-steps-decision)) |
-| `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template every session's home is filled from: a home folder's contents, no secret; installed by the root step from a staged copy, or edited by an admin ([06](06-safety.md#the-template-and-its-checks)) |
-| `/etc/factoryctl/credentials/<build>/` | root, `0700`; files `0600` | `claude-token`, `gh-token`, `signing-key`, `ssh/<host-alias>`: loaded into each session by systemd (`LoadCredential=`, [07](07-build-server.md#the-sessions-home-and-its-credentials)); no other kind, and no alias ssh reads in `~/.ssh` by name (`config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`) (**Decided**, plan 3c build, 2026-11-24) |
+| `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template every session's home is filled from: a home folder's contents, no secret; installed by the root step from a staged copy, or edited by an admin ([06](06-safety.md#the-template-and-its-checks)); **not written by `init`** (**Decided**, the owner, 2026-11-26): `setup` (plan 4c) prints `stage config` then `accept config` |
+| `/etc/factoryctl/credentials/<build>/` | root, `0700`; files `0600` | `claude-token`, `gh-token`, `signing-key`, `ssh/<host-alias>`: loaded into each session by systemd (`LoadCredential=`, [07](07-build-server.md#the-sessions-home-and-its-credentials)); no other kind, and no alias ssh reads in `~/.ssh` by name (`config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`) (**Decided**, plan 3c build, 2026-11-24). `init credentials` makes the folders: `/etc/factoryctl/credentials/` (the parent, exactly `0700`, **Decided**, the owner, 2026-11-25), this folder and `ssh/`, all root `0700`, and never a file (the ids are the config's `[home] credentials`) |
 
 `<state>` is `[paths] state`, in the driver user's home. State folders are `0700`, files `0600`,
 every write atomic (a temporary file in the same folder, then a rename), except the appends to
@@ -34,8 +34,9 @@ every write atomic (a temporary file in the same folder, then a rename), except 
 
 **Why root-owned:** the config names the protected paths and the rules the gate applies. If the
 build user could edit it, so could an agent session, and the protection would be advisory (an
-anti-goal in [01](01-intent.md)). `factoryctl init` writes these files with `sudo`. The build user
-and the driver user need only to read them; `run` refuses a config either of them can write (B6).
+anti-goal in [01](01-intent.md)). `factoryctl init` writes these files with `sudo` (root only). The
+build user and the driver user need only to read them; `run` refuses a config either of them can
+write (B6).
 
 **Why the state is the driver user's:** a session runs as the build user and cannot write there. It
 cannot clear the owner's stop, reset an area's session count, or start a second driver
@@ -198,12 +199,12 @@ means none.
 
 **Decided (plan 3c, 2026-11-24; the direct-child rule plan 3c build).** What a session's home keeps:
 everything else a session writes there vanishes when it ends
-([06](06-safety.md#the-sessions-home-plan-3c)). Both keys are required, with no default.
+([06](06-safety.md#the-sessions-home-plan-3c)). Every key is required, with no default.
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["~/Projects"]` |
-| `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token`, `gh-token` and `signing-key` (all required) and at least one `ssh-<alias>` (one per content repository's deploy key); each valid, none twice | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
+| `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token`, `gh-token` and `signing-key` (all required) and at least one `ssh-<alias>` (one per content repository's deploy key); each valid, none twice. **Decided** (the owner, 2026-11-26): the config is the one statement of them; `init units` renders the service from it, and `doctor` checks the files against it | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
 | `read_only_binds` | `"~/<target>" = "<source>"`: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
 
 - **Each `binds` folder and each `read_only_binds` target must be a folder directly in the build

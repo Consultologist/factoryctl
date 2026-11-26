@@ -1,7 +1,8 @@
 # Carried from plan 4a (2026-11-24)
 
 What plan 4a (`doctor` and `info`) leaves for later plans. Plan 4 is three plans (the owner,
-2026-11-24): **4a** `doctor` and `info`, **4b** `init ask|file`, **4c** `setup`. Each item says
+2026-11-24): **4a** `doctor` and `info`, **4b** `init` (`config ask|file`, `units`, `credentials`,
+`settings`), **4c** `setup`. Each item says
 where it lands. When the `factoryctl` repository is on GitHub, each item becomes an issue there
 and this file is deleted. The earlier notes ([3c](2026-11-24-plan-3c-carried.md),
 [3b](2026-11-24-plan-3b-carried.md), [3a](2026-11-23-plan-3a-carried.md),
@@ -10,11 +11,12 @@ gave `init` and `setup`, each now named 4b or 4c.
 
 ## For `init` (plan 4b)
 
-- [ ] **`enabledPlugins`** (ruling R5): the config does not name the runbook's plugins, so nothing
-      says which should be enabled and `doctor` does not check them. `init` asks for them; then
+- [x] **`enabledPlugins`** (ruling R5): Done (plan 4b): the config names them (`[guard] plugins`,
+      required), `init config ask` asks for them, `init settings` writes the union, and
       `doctor`'s `managed settings` row checks that the managed settings force-enable exactly
-      those ([04](../docs/04-commands.md#factoryctl-doctor-build)).
-- [ ] **The mode of `/etc/factoryctl/credentials`**, the parent of the builds' credentials folders:
+      that ([04](../docs/04-commands.md#factoryctl-doctor-build)).
+- [x] **The mode of `/etc/factoryctl/credentials`** (done, plan 4b: `init credentials`), the
+      parent of the builds' credentials folders:
       **Decided (the owner, 2026-11-25): `0700`.** `init` creates it root `0700`, and the root
       half's `credential files` row then requires exactly `0700` (today it also passes `0755`).
       The driver user's own `doctor` cannot see the build's folder and prints a `!` that the root
