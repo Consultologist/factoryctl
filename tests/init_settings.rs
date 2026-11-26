@@ -106,6 +106,22 @@ fn plugins_exactly_the_union() {
     let old = json!({"enabledPlugins": {"old@m": true, "a@m": false}});
     let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
     assert_eq!(new["enabledPlugins"], json!({"a@m": true, "b@m": true}));
+    // A non-object enabledPlugins is replaced by the union.
+    let new = parse(&merge(Some(r#"{"enabledPlugins": 3}"#), &p).unwrap());
+    assert_eq!(new["enabledPlugins"], json!({"a@m": true, "b@m": true}));
+}
+
+#[test]
+fn false_plugin_blocks_kept() {
+    let p = plugins(&["a@m"]);
+    let old = json!({"enabledPlugins": {
+        "old@m": true, "blocked@m": false, "a@m": false, "weird@m": "yes"}});
+    let new = parse(&merge(Some(&old.to_string()), &p).unwrap());
+    assert_eq!(
+        new["enabledPlugins"],
+        json!({"a@m": true, "blocked@m": false})
+    );
+    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
 }
 
 #[test]

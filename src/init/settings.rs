@@ -116,7 +116,19 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
         _ => Vec::new(),
     };
     root.insert("allowedMcpServers".into(), Value::Array(servers));
-    let enabled: Map<String, Value> = plugins.iter().map(|p| (p.clone(), json!(true))).collect();
+    // The owner's `false` entries block a plugin at every scope: kept, unless the plugin is in
+    // the union (then `true`). Every other entry goes.
+    let mut enabled: Map<String, Value> = match root.get("enabledPlugins") {
+        Some(Value::Object(m)) => m
+            .iter()
+            .filter(|(k, v)| !plugins.contains(*k) && **v == Value::Bool(false))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        _ => Map::new(),
+    };
+    for p in plugins {
+        enabled.insert(p.clone(), json!(true));
+    }
     root.insert("enabledPlugins".into(), Value::Object(enabled));
     let mut text = serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|e| format!("Cannot write the settings as JSON: {e}."))?;

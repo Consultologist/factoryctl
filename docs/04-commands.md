@@ -780,13 +780,15 @@ settings, with a diff:
 - It renders from every installed config. A config that fails to load refuses the whole command,
   naming it; with no build installed it refuses (install a build's config first).
 - It sets exactly the keys `doctor`'s `managed settings` row requires: the guard's
-  `hooks.PreToolUse` entry ([guard-hook.md](guard-hook.md); any other entry with matcher `"*"` that
-  runs the guard is replaced by it, other entries are kept); `allowManagedHooksOnly: true`,
+  `hooks.PreToolUse` entry ([guard-hook.md](guard-hook.md); it is put first, and in any other entry
+  with matcher `"*"` only the hook running the guard is dropped, the entry going when none is left;
+  other entries are kept); `allowManagedHooksOnly: true`,
   `autoMemoryEnabled: false`, `syncClaudeAiPlugins: false`, `disableClaudeAiConnectors: true`,
   `allowManagedMcpServersOnly: true`, `env.DISABLE_AUTOUPDATER: "1"`; `disableAllHooks` removed when
   it is not `false`; `allowedMcpServers` with the entries the guard does not read from removed (`[]`
-  when absent, which allows none); and `enabledPlugins`, exactly the union of every build's `[guard]
-  plugins`, each `true`. Every other key is kept.
+  when absent, which allows none); and `enabledPlugins`: each plugin of the union of every build's
+  `[guard] plugins` set `true`, every entry whose value is `false` kept (a `false` blocks a plugin
+  at every scope), every other entry removed. Every other key is kept.
 - An existing file that is not a JSON object (or holds a `hooks`, `hooks.PreToolUse` or `env` of
   the wrong type) is refused, with the entries to add by hand.
 - The text is `serde_json`'s pretty form and a newline. Its keys come out sorted, so a hand-written
@@ -913,7 +915,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0700`; when a folder above it is closed to the driver user (the parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
 | | `claude version` | at least 2.1.295 (the hook's `onFailure`); a warning when newer than the version factoryctl was tested with |
-| | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object holding exactly the union of every installed build's `[guard] plugins`, each `true` (**Decided**, the owner, 2026-11-25; `init settings` writes it) |
+| | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each plugin of the union of every installed build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25; `init settings` writes it) |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
 | run | `config`, `api key`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |

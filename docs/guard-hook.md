@@ -64,7 +64,7 @@ row requires:
 | `allowedMcpServers` | a list; entries the guard does not read from are removed, `[]` when absent (allows none) |
 | `env.DISABLE_AUTOUPDATER` | `"1"` |
 | `disableAllHooks` | absent, or `false` |
-| `enabledPlugins` | exactly the union of every installed build's `[guard] plugins`, each `true` |
+| `enabledPlugins` | every plugin in the union of the installed builds' `[guard] plugins` is `true`; no other key, except one whose value is `false` (the owner's block, which holds at every scope) |
 
 `permissions.deny` is not written by `init settings` and not checked by `doctor`.
 
@@ -73,8 +73,12 @@ row requires:
 **Decided (the owner, 2026-11-26).** `init settings` merges: it keeps every key it does not own,
 sets the ones above, shows the diff and asks (the confirm rule of
 [04](04-commands.md#factoryctl-init-config-askfile-units-credentials-settings)).
-- Any other `PreToolUse` entry with matcher `"*"` that runs `/usr/bin/factoryctl guard` is replaced
-  by the entry above; other entries are kept.
+- The guard's entry is put first. In any other `PreToolUse` entry with matcher `"*"`, only the hook
+  that runs `/usr/bin/factoryctl guard` is dropped: the entry is removed when that leaves it no
+  hook, and kept with its other hooks otherwise. Entries with other matchers are kept.
+- `enabledPlugins`: every entry whose value is `false` is kept (a `false` blocks a plugin at every
+  scope), unless its key is in the union, which is set `true`; the union's plugins are set `true`;
+  every other entry is removed.
 - A file that is not a JSON object, or whose `hooks`, `hooks.PreToolUse` or `env` has the wrong
   type, is refused, and the entries to add are printed.
 - The file is written with `serde_json`'s pretty form, so its **keys come out sorted**. A

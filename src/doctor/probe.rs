@@ -414,10 +414,15 @@ fn enabled_plugins_problems(got: Option<&Value>, plugins: &BTreeSet<String>) -> 
             )),
         }
     }
-    for k in map.keys().filter(|k| !plugins.contains(*k)) {
+    // A `false` outside the union blocks that plugin at every scope: the owner's choice, kept.
+    for (k, _) in map
+        .iter()
+        .filter(|(k, v)| !plugins.contains(*k) && **v != Value::Bool(false))
+    {
         out.push(format!(
             "enabledPlugins names {k}, which no build's [guard] plugins lists: the managed \
-             settings must force-enable exactly the builds' plugins. Remove it, or add it to a \
+             settings must force-enable exactly the builds' plugins (a plugin outside them may \
+             only be false, which blocks it). Remove it, set it to false, or add it to a \
              build's plugins."
         ));
     }

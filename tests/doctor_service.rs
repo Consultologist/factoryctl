@@ -901,6 +901,26 @@ fn plugin_extra_fails() {
 }
 
 #[test]
+fn false_block_outside_union_passes() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
+    managed_with_plugins(&w, serde_json::json!({"a@m": true, "blocked@m": false}));
+    let (out, failed) = w.rows();
+    assert_pass(&out, "managed settings");
+    assert!(!failed, "{out}");
+}
+
+#[test]
+fn non_false_value_outside_union_fails() {
+    let w = World::new();
+    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
+    managed_with_plugins(&w, serde_json::json!({"a@m": true, "x@m": "yes"}));
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "managed settings", &["enabledPlugins", "x@m"]);
+}
+
+#[test]
 fn plugin_disabled_fails() {
     let w = World::new();
     w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
