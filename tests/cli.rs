@@ -287,4 +287,9 @@ fn init_units_as_non_root_says_sudo() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("run it with sudo"), "got {err:?}");
+    assert!(
+        err.contains("/etc/systemd/system/factoryctl-session-m39.socket")
+            && err.contains("factoryctl-session-m39@.service"),
+        "got {err:?}"
+    );
 }

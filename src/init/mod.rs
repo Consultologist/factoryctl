@@ -100,6 +100,20 @@ pub fn config_ask(
     finish_config(t, homes, build, &rel, &text, &mut Confirm::Ask(input), out)
 }
 
+/// What the subcommand writes, named in the refusal for anyone but root (R1).
+fn writes(cmd: &InitCommand) -> String {
+    match cmd {
+        InitCommand::ConfigFile { build, .. } | InitCommand::ConfigAsk { build } => {
+            format!("/etc/factoryctl/builds/{build}.toml")
+        }
+        InitCommand::Units { build } => format!(
+            "/etc/systemd/system/{} and {}",
+            crate::doctor::probe::socket_unit(build),
+            crate::doctor::probe::service_unit(build)
+        ),
+    }
+}
+
 /// The entry point of `factoryctl init …`. The build name is checked first (it reads nothing),
 /// then R1: only root.
 pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
@@ -118,7 +132,8 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
     }
     if !nix::unistd::getuid().is_root() {
         return fail(format!(
-            "init writes /etc/factoryctl/builds/{build}.toml, which is root's: run it with sudo."
+            "init writes {}, which is root's: run it with sudo.",
+            writes(&cmd)
         ));
     }
     let t = Target {
