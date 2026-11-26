@@ -1,0 +1,542 @@
+//! Steps 7 to 11 and 13: factoryctl's own steps, from the build's config to the template.
+
+use super::{Check, DeployKey, Line, Step, Values, shell_quote};
+use crate::config::CREDENTIALS_ROOT;
+use crate::doctor::probe::{MANAGED_SETTINGS, socket_unit};
+use crate::init::credentials::source;
+use crate::units::credential_file;
+use std::path::Path;
+
+fn text(t: &str) -> Line {
+    Line::Text(t.to_string())
+}
+
+fn cmd(c: String) -> Line {
+    Line::Command(c)
+}
+
+/// Where the credential `id` of the build lives, as a word of a command.
+fn cred_path(v: &Values, id: &str) -> String {
+    v.q(&format!(
+        "{CREDENTIALS_ROOT}/{}/{}",
+        v.build,
+        credential_file(id)
+    ))
+}
+
+const INSTALL: &str = "sudo install -m 0600 -o root -g root";
+
+fn config_step(v: &Values) -> Step {
+    let n = v.q(&v.build);
+    Step {
+        title: "The build's config".to_string(),
+        lines: vec![
+            text("The wizard writes the root-owned config a session cannot change."),
+            cmd(format!("sudo factoryctl init config ask {n}")),
+            text(
+                "Or install a finished config with: sudo factoryctl init config file <build> <file>. docs/05 lists every key, [home] deploy_keys among them.",
+            ),
+        ],
+        check: Check::Rows(vec!["config"]),
+    }
+}
+
+/// The deploy key block: made, installed, registered on its repository, then removed.
+fn deploy_key_block(v: &Values, k: &DeployKey, lines: &mut Vec<Line>) {
+    let a = v.q(&k.alias);
+    let id = format!("ssh-{}", k.alias);
+    let title = v.q(&format!("{}-{}", v.build, k.alias));
+    lines.push(text(&format!(
+        "As the owner, with gh logged in as {}:",
+        v.owner
+    )));
+    lines.push(cmd("d=$(mktemp -d)".to_string()));
+    lines.push(cmd(format!(
+        "ssh-keygen -t ed25519 -N '' -C {title} -f \"$d\"/{a}"
+    )));
+    lines.push(cmd(format!("{INSTALL} \"$d\"/{a} {}", cred_path(v, &id))));
+    lines.push(cmd(format!(
+        "gh api -X POST repos/{} -f title={title} -f \"key=$(cat \"$d\"/{})\" -F read_only=false",
+        v.q(&format!("{}/keys", k.repository)),
+        v.q(&format!("{}.pub", k.alias)),
+    )));
+    lines.push(cmd("rm -r \"$d\"".to_string()));
+}
+
+fn credentials_step(v: &Values) -> Step {
+    let n = v.q(&v.build);
+    let mut lines = vec![
+        text("This makes the folders and lists each credential the config names that is missing."),
+        cmd(format!("sudo factoryctl init credentials {n}")),
+    ];
+    for id in &v.credentials {
+        let src = source(id);
+        let key = id
+            .strip_prefix("ssh-")
+            .and_then(|alias| v.deploy_keys.iter().find(|k| k.alias == alias));
+        if let Some(k) = key {
+            lines.push(text(&format!("{id}: {src}.")));
+            deploy_key_block(v, k, &mut lines);
+        } else if id == "signing-key" {
+            lines.push(text(&format!("{id}: {src}.")));
+            lines.push(cmd("export GNUPGHOME=$(mktemp -d)".to_string()));
+            lines.push(cmd(
+                "gpg --batch --passphrase '' --quick-generate-key '<name> <email>' ed25519 sign 1y"
+                    .to_string(),
+            ));
+            lines.push(cmd(format!(
+                "gpg --armor --export-secret-keys | {INSTALL} /dev/stdin {}",
+                cred_path(v, id)
+            )));
+            lines.push(cmd("gpg --armor --export".to_string()));
+            lines.push(cmd("rm -r \"$GNUPGHOME\"".to_string()));
+            lines.push(text(
+                "Add the public half to the GitHub account the commits are pushed as; note the key's expiry.",
+            ));
+        } else {
+            lines.push(text(&format!("{id}: {src}. Paste it, then press Ctrl-D.")));
+            if id == "claude-token" {
+                lines.push(text(
+                    "Run claude setup-token as the build's machine account, on any machine, and paste the token.",
+                ));
+            }
+            lines.push(cmd(format!("{INSTALL} /dev/stdin {}", cred_path(v, id))));
+        }
+    }
+    lines.push(text(
+        "The session's gh-token and the driver's token are fine-grained tokens of the machine accounts, for the build's repositories only.",
+    ));
+    lines.push(text(
+        "Session token: Issues and Pull requests read and write; Contents, Metadata and Checks read.",
+    ));
+    lines.push(text(
+        "Driver token: Contents, Issues and Pull requests read and write; Metadata and Checks read; Administration, Secrets and Actions read only.",
+    ));
+    lines.push(text(
+        "Neither token may write Administration, Workflows, Secrets or Actions, or hold an organisation permission. The session token cannot merge. An organisation owner approves both.",
+    ));
+    let d = v.q(&v.driver);
+    lines.push(text(&format!(
+        "As {d} (machinectl shell {}):",
+        v.q(&format!("{}@", v.driver))
+    )));
+    lines.push(cmd("gh auth login --with-token".to_string()));
+    lines.push(text(
+        "Paste the driver token, then press Ctrl-D. The tokens' permissions: no row can check them, since a token cannot report its own.",
+    ));
+    Step {
+        title: "The credentials: tokens and keys".to_string(),
+        lines,
+        check: Check::Rows(vec![
+            "credentials folder",
+            "credential files",
+            "claude token age",
+            "signing key",
+            "driver token",
+            "token owner",
+        ]),
+    }
+}
+
+/// The folders `setfacl -m u:D:x` goes on: `home`, then every folder between it and each
+/// checkout's parent, each once, in path order. Placeholders give `home` alone.
+fn acl_folders(v: &Values) -> Vec<String> {
+    let mut folders = vec![v.home.clone()];
+    if !v.filled {
+        return folders;
+    }
+    let home = Path::new(&v.home);
+    for c in &v.checkouts {
+        let Some(parent) = Path::new(c).parent() else {
+            continue;
+        };
+        let mut cur = if parent.starts_with(home) {
+            home.to_path_buf()
+        } else {
+            Path::new("/").to_path_buf()
+        };
+        let rest = parent.strip_prefix(&cur).unwrap_or(parent).to_path_buf();
+        for comp in rest.components() {
+            cur.push(comp);
+            let f = cur.to_string_lossy().into_owned();
+            if !folders.contains(&f) {
+                folders.push(f);
+            }
+        }
+    }
+    folders
+}
+
+fn checkouts_step(v: &Values) -> Step {
+    let b = v.q(&v.builder);
+    let known = format!("{}/.ssh/known_hosts.setup", v.home);
+    let known_q = v.q(&known);
+    let ssh_dir = v.q(&format!("{}/.ssh", v.home));
+    let mut lines = vec![
+        text(
+            "GitHub's host keys come from GitHub's API, never trusted on first use; make the .ssh folder first if it is missing.",
+        ),
+        cmd(format!("sudo -u {b} mkdir -p -m 0700 {ssh_dir}")),
+        cmd(format!(
+            "gh api meta --jq '.ssh_keys[] | \"github.com \" + .' | sudo -u {b} tee {known_q} >/dev/null"
+        )),
+        text(
+            "Each checkout is cloned as the build user with its own deploy key, copied to a temporary file and removed.",
+        ),
+    ];
+    // A path with a quote or a space needs its own quoting inside the command string git runs.
+    let plain = !v.filled || shell_quote(&known) == known;
+    for k in &v.deploy_keys {
+        lines.push(cmd(format!("key=$(sudo -u {b} mktemp)")));
+        lines.push(cmd(format!(
+            "sudo cat {} | sudo -u {b} tee \"$key\" >/dev/null",
+            cred_path(v, &format!("ssh-{}", k.alias))
+        )));
+        let ssh_cmd = if plain {
+            format!(
+                "GIT_SSH_COMMAND=\"ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile={known}\""
+            )
+        } else {
+            format!(
+                "GIT_SSH_COMMAND='ssh -i '\"$key\"' -o IdentitiesOnly=yes -o UserKnownHostsFile='{}",
+                shell_quote(&known_q)
+            )
+        };
+        lines.push(cmd(format!(
+            "sudo -u {b} env {ssh_cmd} git clone git@github.com:{}.git {}",
+            v.q(&k.repository),
+            v.q(&k.checkout)
+        )));
+        lines.push(cmd(format!("sudo -u {b} rm \"$key\"")));
+    }
+    lines.push(cmd(format!("sudo -u {b} rm {known_q}")));
+    lines.push(text(
+        "The driver user reads the checkouts to check them: search on each folder above them, read on the checkouts.",
+    ));
+    let acl = v.q(&format!("u:{}:x", v.driver));
+    for f in acl_folders(v) {
+        lines.push(cmd(format!("sudo setfacl -m {acl} {}", v.q(&f))));
+    }
+    let rx = v.q(&format!("u:{}:rX", v.driver));
+    for c in &v.checkouts {
+        let c = v.q(c);
+        lines.push(cmd(format!("sudo setfacl -R -m {rx} {c}")));
+        lines.push(cmd(format!("sudo setfacl -R -d -m {rx} {c}")));
+    }
+    Step {
+        title: "The checkouts, and the driver user's read access".to_string(),
+        lines,
+        check: Check::Rows(vec!["checkout", "checkout paths", "tamper"]),
+    }
+}
+
+fn units_step(v: &Values) -> Step {
+    let n = v.q(&v.build);
+    Step {
+        title: "The session units".to_string(),
+        lines: vec![
+            text("The units are written from the config, then the socket is started."),
+            cmd(format!("sudo factoryctl init units {n}")),
+            cmd("sudo systemctl daemon-reload".to_string()),
+            cmd(format!(
+                "sudo systemctl enable --now {}",
+                v.q(&socket_unit(&v.build))
+            )),
+        ],
+        check: Check::Rows(vec!["units", "socket"]),
+    }
+}
+
+fn settings_step(_v: &Values) -> Step {
+    Step {
+        title: "The managed settings".to_string(),
+        lines: vec![
+            text(&format!(
+                "It merges the guard's hook (timeout 30), auto-update off and every installed build's [guard] plugins into {MANAGED_SETTINGS}."
+            )),
+            text("It shows a diff and asks first."),
+            cmd("sudo factoryctl init settings".to_string()),
+        ],
+        check: Check::Rows(vec!["managed settings"]),
+    }
+}
+
+/// Steps 7 to 11, before the caches (step 12).
+pub fn before_caches(v: &Values) -> Vec<Step> {
+    vec![
+        config_step(v),
+        credentials_step(v),
+        checkouts_step(v),
+        units_step(v),
+        settings_step(v),
+    ]
+}
+
+/// Step 13: the template's staged copy, and its first baseline.
+pub fn template(v: &Values) -> Step {
+    let n = v.q(&v.build);
+    let d = v.q(&v.driver);
+    let mut lines = vec![
+        text(&format!(
+            "As {d} (machinectl shell {}):",
+            v.q(&format!("{}@", v.driver))
+        )),
+        cmd(format!("factoryctl stage config {n}")),
+        text("That stages an empty copy when there is no template yet."),
+        text(&format!(
+            "Fill the staged copy at {}, with no secret:",
+            v.q(&v.staged)
+        )),
+    ];
+    let mut rewrites = Vec::new();
+    for k in &v.deploy_keys {
+        let r = &k.repository;
+        rewrites.push(format!(
+            "url.\"git@{}:{r}\".insteadOf for https://github.com/{r}, git@github.com:{r} and ssh://git@github.com/{r}",
+            k.alias
+        ));
+    }
+    lines.push(text(&format!(
+        ".gitconfig: user.name, user.email, commit.gpgsign true, user.signingkey, and {}.",
+        rewrites.join("; ")
+    )));
+    let hosts: Vec<String> = v
+        .deploy_keys
+        .iter()
+        .map(|k| {
+            format!(
+                "Host {a}, HostName github.com, IdentityFile ~/.ssh/{a}, IdentitiesOnly yes",
+                a = k.alias
+            )
+        })
+        .collect();
+    lines.push(text(&format!(".ssh/config: {}.", hosts.join("; "))));
+    lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
+    lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
+    lines.push(text(".claude/settings.json: with the model."));
+    lines.push(text(&format!(
+        "The plugins named by [guard] plugins, installed: {}.",
+        v.plugins.join(", ")
+    )));
+    lines.push(text(
+        ".claude.json: with the checkout trusted (whether -p needs it is to verify).",
+    ));
+    lines.push(text("Then, still as the driver user:"));
+    lines.push(cmd(format!("factoryctl accept config {n}")));
+    lines.push(text(
+        "The first session's root step records the first baseline. Until then every session is refused, and doctor's session service row says the request is pending.",
+    ));
+    Step {
+        title: "The template, and its first baseline".to_string(),
+        lines,
+        check: Check::Rows(vec!["template", "session service"]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::test_support::fixture_values;
+
+    fn commands(s: &Step) -> Vec<&str> {
+        s.lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Command(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn all(s: &Step) -> Vec<&str> {
+        s.lines
+            .iter()
+            .map(|l| match l {
+                Line::Command(c) | Line::Text(c) => c.as_str(),
+            })
+            .collect()
+    }
+
+    fn has(s: &Step, needle: &str) -> bool {
+        all(s).iter().any(|l| l.contains(needle))
+    }
+
+    #[test]
+    fn factoryctl_titles_in_order() {
+        let v = fixture_values();
+        let t: Vec<String> = before_caches(&v).into_iter().map(|s| s.title).collect();
+        assert_eq!(
+            t,
+            [
+                "The build's config",
+                "The credentials: tokens and keys",
+                "The checkouts, and the driver user's read access",
+                "The session units",
+                "The managed settings"
+            ]
+        );
+        assert_eq!(template(&v).title, "The template, and its first baseline");
+    }
+
+    fn step8(v: &Values) -> Step {
+        before_caches(v).remove(1)
+    }
+
+    fn step9(v: &Values) -> Step {
+        before_caches(v).remove(2)
+    }
+
+    #[test]
+    fn one_install_per_credential() {
+        let s = step8(&fixture_values());
+        let installs: Vec<&str> = all(&s)
+            .into_iter()
+            .filter(|l| l.contains("sudo install -m 0600 -o root -g root"))
+            .collect();
+        assert_eq!(installs.len(), 7, "{installs:?}");
+        let root = "/etc/factoryctl/credentials/m39/";
+        for id in ["claude-token", "gh-token", "signing-key"] {
+            assert!(installs.iter().any(|l| l.ends_with(&format!("{root}{id}"))));
+        }
+        for a in ["blazor", "package-format", "agents", "provenance"] {
+            assert!(
+                installs
+                    .iter()
+                    .any(|l| l.ends_with(&format!("{root}ssh/{a}")))
+            );
+        }
+    }
+
+    #[test]
+    fn deploy_key_registered_on_its_repository() {
+        let s = step8(&fixture_values());
+        assert!(has(
+            &s,
+            "gh api -X POST repos/Consultologist/consultologist-agents/keys -f title=m39-agents"
+        ));
+    }
+
+    #[test]
+    fn token_reminder_present() {
+        let s = step8(&fixture_values());
+        assert!(has(
+            &s,
+            "Neither token may write Administration, Workflows, Secrets or Actions"
+        ));
+        assert!(has(&s, "The session token cannot merge"));
+    }
+
+    #[test]
+    fn sources_shared_with_init() {
+        let s = step8(&fixture_values());
+        assert!(has(&s, &crate::init::credentials::source("claude-token")));
+    }
+
+    #[test]
+    fn clone_per_deploy_key() {
+        let s = step9(&fixture_values());
+        assert!(has(
+            &s,
+            "git clone git@github.com:Consultologist/consultologist-agents.git /home/builder/Projects/consultologist-agents"
+        ));
+    }
+
+    #[test]
+    fn units_lines() {
+        let s = before_caches(&fixture_values()).remove(3);
+        assert_eq!(
+            commands(&s),
+            [
+                "sudo factoryctl init units m39",
+                "sudo systemctl daemon-reload",
+                "sudo systemctl enable --now factoryctl-session-m39.socket"
+            ]
+        );
+    }
+
+    #[test]
+    fn acl_for_each_checkout() {
+        let v = fixture_values();
+        let s = step9(&v);
+        let cmds = commands(&s);
+        for c in &v.checkouts {
+            assert!(cmds.contains(&format!("sudo setfacl -R -m u:driver:rX {c}").as_str()));
+            assert!(cmds.contains(&format!("sudo setfacl -R -d -m u:driver:rX {c}").as_str()));
+        }
+        let once = |l: &str| cmds.iter().filter(|c| **c == l).count();
+        assert_eq!(once("sudo setfacl -m u:driver:x /home/builder"), 1);
+        assert_eq!(once("sudo setfacl -m u:driver:x /home/builder/Projects"), 1);
+    }
+
+    #[test]
+    fn acl_quotes_a_space() {
+        let mut v = fixture_values();
+        v.checkouts.push("/home/builder/My Projects/x".to_string());
+        let s = step9(&v);
+        let cmds = commands(&s);
+        assert!(cmds.contains(&"sudo setfacl -R -m u:driver:rX '/home/builder/My Projects/x'"));
+        assert!(cmds.contains(&"sudo setfacl -m u:driver:x '/home/builder/My Projects'"));
+    }
+
+    #[test]
+    fn acl_outside_home_walks_from_root() {
+        let mut v = fixture_values();
+        v.checkouts = vec!["/srv/build/x".to_string()];
+        let cmds: Vec<String> = commands(&step9(&v)).iter().map(|c| c.to_string()).collect();
+        let pos = |l: &str| cmds.iter().position(|c| c == l).unwrap();
+        assert!(
+            pos("sudo setfacl -m u:driver:x /home/builder")
+                < pos("sudo setfacl -m u:driver:x /srv")
+        );
+        assert!(
+            pos("sudo setfacl -m u:driver:x /srv") < pos("sudo setfacl -m u:driver:x /srv/build")
+        );
+    }
+
+    #[test]
+    fn template_names_staged_path_and_accept() {
+        let v = fixture_values();
+        let s = template(&v);
+        assert!(has(&s, "factoryctl stage config m39"));
+        assert!(has(&s, &v.staged));
+        assert!(has(
+            &s,
+            "url.\"git@blazor:Consultologist/Consultologist-Blazor\".insteadOf"
+        ));
+        assert!(has(&s, "factoryctl accept config m39"));
+    }
+
+    #[test]
+    fn placeholders_use_one_key_and_home_only() {
+        let v = Values::placeholders();
+        let s = step9(&v);
+        let cmds = commands(&s);
+        assert!(cmds.contains(&"sudo setfacl -m u:<driver>:x <home>"));
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| c.starts_with("sudo setfacl -m "))
+                .count(),
+            1
+        );
+        assert!(has(
+            &s,
+            "git clone git@github.com:<owner>/<repo>.git <checkout>"
+        ));
+    }
+
+    #[test]
+    fn step_12_sits_between_11_and_13() {
+        let mut v = fixture_values();
+        v.read_only_sources = vec!["/opt/pw".to_string()];
+        let t: Vec<String> = crate::setup::steps(&v)
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        let i12 = t
+            .iter()
+            .position(|x| x == "Caches and toolchains, root-owned")
+            .unwrap();
+        assert_eq!(t[i12 - 1], "The managed settings");
+        assert_eq!(t[i12 + 1], "The template, and its first baseline");
+    }
+}
