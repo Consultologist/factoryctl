@@ -64,6 +64,8 @@ pub struct BuildConfig {
     pub tamper: TamperSettings,
     pub protected_extra: Vec<String>,
     pub forbid_commands: Vec<String>,
+    /// The Claude Code plugins the runbook uses, each `<plugin>@<marketplace>`.
+    pub plugins: Vec<String>,
     pub home: Home,
     pub sessions: Sessions,
     pub content_repositories: Vec<(String, PathBuf)>,
@@ -79,6 +81,8 @@ pub struct Home {
     pub binds: Vec<PathBuf>,
     /// (target directly in the home, absolute root-owned source), bound read-only.
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
+    /// The credential ids a session loads (valid, unique, with `claude-token` and `gh-token`).
+    pub credentials: Vec<String>,
 }
 
 /// The template of the build `build` under the templates' parent `root`: `<root>/<build>`. The one
@@ -225,6 +229,21 @@ pub fn valid_credential_id(id: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
                 && !RESERVED_SSH_ALIASES.contains(&alias)
         })
+}
+
+/// A plugin as `[guard] plugins` names it: `<plugin>@<marketplace>`, both parts non-empty, ASCII
+/// letters, digits and `._-` only.
+pub fn valid_plugin(s: &str) -> bool {
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let mut parts = s.split('@');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), None) if part_ok(a) && part_ok(b)
+    )
 }
 
 /// Read and validate `<dir>/<name>.toml`.
@@ -382,6 +401,7 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         },
         protected_extra: raw.protected.extra.clone(),
         forbid_commands: raw.guard.forbid_commands.clone(),
+        plugins: raw.guard.plugins.clone(),
         home,
         sessions: Sessions {
             max_sessions: raw.sessions.max_sessions,
@@ -596,6 +616,7 @@ fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
     Ok(Home {
         binds,
         read_only_binds,
+        credentials: raw.home.credentials.clone(),
     })
 }
 

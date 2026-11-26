@@ -409,7 +409,7 @@ fn load_all_names_a_file_with_a_bad_stem() {
 
 fn with_home(home_table: &str) -> String {
     edit(
-        "[home]\nbinds = [\"~/Projects\"]\nread_only_binds = {}\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\"]\nbinds = [\"~/Projects\"]\nread_only_binds = {}\n",
         home_table,
     )
 }
@@ -430,7 +430,7 @@ fn binds_resolved_against_build_user_home() {
     assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
     assert!(c.home.read_only_binds.is_empty());
     let c = load_text(&with_home(
-        "[home]\nbinds = [\"~/Projects/./\"]\nread_only_binds = {}\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = [\"~/Projects/./\"]\nread_only_binds = {}\n",
     ))
     .unwrap();
     assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
@@ -445,7 +445,7 @@ fn binds_must_be_under_home() {
         ("other user's home", "/home/driver/Projects"),
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
         )));
         assert!(e.contains("home.binds"), "{row}: {e}");
     }
@@ -455,7 +455,7 @@ fn binds_must_be_under_home() {
 fn binds_not_nested() {
     for list in ["[\"~/a\", \"~/a\"]", "[\"~/a\", \"~/a/\"]"] {
         let e = problem(&with_home(&format!(
-            "[home]\nbinds = {list}\nread_only_binds = {{}}\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = {list}\nread_only_binds = {{}}\n"
         )));
         assert!(
             e.contains("home.binds") && e.contains("nested"),
@@ -476,7 +476,7 @@ fn binds_directly_in_the_home() {
         "[\"~/Projects/x\"]",
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\nbinds = {list}\nread_only_binds = {{}}\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = {list}\nread_only_binds = {{}}\n"
         )));
         assert!(
             e.contains("home.binds") && e.contains("directly in the build user's home"),
@@ -525,7 +525,7 @@ fn checkout_worktrees_content_inside_a_bind() {
 #[test]
 fn read_only_binds_source_absolute_target_under_home() {
     let good = load_text(&with_home(
-        "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"~/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"~/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
     ))
     .unwrap();
     assert_eq!(
@@ -544,7 +544,7 @@ fn read_only_binds_source_absolute_target_under_home() {
         ("source dotdot", "~/nuget", "/var/cache/../x"),
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
         )));
         assert!(e.contains("home.read_only_binds"), "{row}: {e}");
     }
@@ -552,7 +552,7 @@ fn read_only_binds_source_absolute_target_under_home() {
 
 fn ro(binds: &str, entries: &str) -> String {
     problem(&with_home(&format!(
-        "[home]\nbinds = {binds}\n[home.read_only_binds]\n{entries}"
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = {binds}\n[home.read_only_binds]\n{entries}"
     )))
 }
 
@@ -623,7 +623,7 @@ fn binds_not_configuration_paths() {
         "~/.cache/x",
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
         )));
         assert!(
             e.contains("home.binds") && e.contains("configuration"),
@@ -658,7 +658,7 @@ fn read_only_targets_not_configuration_paths() {
         ("~/tools", "/home/builder/tools"),
     ] {
         let c = load_text(&with_home(&format!(
-            "[home]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
         )))
         .unwrap_or_else(|e| panic!("{target}: {e}"));
         assert_eq!(
@@ -672,7 +672,7 @@ fn read_only_targets_not_configuration_paths() {
 #[test]
 fn home_unknown_key_refused() {
     let e = problem(&with_home(
-        "[home]\nbinds = [\"~/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\"]\nbinds = [\"~/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
     ));
     assert!(e.contains("unknown field"), "{e}");
 }
@@ -701,4 +701,99 @@ fn fixed_paths() {
         factoryctl::config::CREDENTIALS_ROOT,
         "/etc/factoryctl/credentials"
     );
+}
+
+// ---- plan 4b task 1: [guard] plugins, [home] credentials, area ids git renames ----
+
+const PLUGINS_LINE: &str = "plugins = [\"superpowers@claude-plugins-official\"]\n";
+const CREDS_LINE: &str =
+    "credentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\"]\n";
+
+#[test]
+fn plugins_required() {
+    let e = problem(&edit(PLUGINS_LINE, ""));
+    assert!(e.contains("missing field `plugins`"), "{e}");
+}
+
+#[test]
+fn plugins_empty_allowed() {
+    let c = load_text(&edit(PLUGINS_LINE, "plugins = []\n")).unwrap();
+    assert!(c.plugins.is_empty());
+}
+
+#[test]
+fn plugins_loaded() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(c.plugins, ["superpowers@claude-plugins-official"]);
+}
+
+#[test]
+fn plugin_bad_forms_refused() {
+    for bad in ["superpowers", "@m", "p@", "p@m@x", "p m@x", "p@m/x"] {
+        let e = problem(&edit(PLUGINS_LINE, &format!("plugins = [\"{bad}\"]\n")));
+        assert!(e.contains("guard.plugins") && e.contains(bad), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn credentials_required() {
+    let e = problem(&edit(CREDS_LINE, ""));
+    assert!(e.contains("missing field `credentials`"), "{e}");
+}
+
+#[test]
+fn credentials_need_both_tokens() {
+    for (list, missing) in [
+        ("[\"claude-token\"]", "gh-token"),
+        ("[\"gh-token\"]", "claude-token"),
+    ] {
+        let e = problem(&edit(CREDS_LINE, &format!("credentials = {list}\n")));
+        assert!(
+            e.contains("home.credentials") && e.contains(missing),
+            "{list}: {e}"
+        );
+    }
+}
+
+#[test]
+fn credentials_bad_ids_refused() {
+    for (list, bad) in [
+        ("\"ssh\"", "ssh"),
+        ("\"ssh-config\"", "ssh-config"),
+        ("\"other\"", "other"),
+        ("\"gh-token\"", "gh-token"),
+    ] {
+        let e = problem(&edit(
+            CREDS_LINE,
+            &format!("credentials = [\"claude-token\", \"gh-token\", {list}]\n"),
+        ));
+        assert!(
+            e.contains("home.credentials") && e.contains(bad),
+            "{list}: {e}"
+        );
+    }
+}
+
+#[test]
+fn credentials_loaded() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(
+        c.home.credentials,
+        ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
+    );
+}
+
+#[test]
+fn area_id_git_names_refused() {
+    for bad in ["x.lock", "a..b", "HEAD"] {
+        let e = problem(&edit("ids = [", &format!("ids = [\"{bad}\", ")));
+        assert!(e.contains(bad) && e.contains("git renames"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn fixture_loads_with_both_keys() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(c.plugins.len(), 1);
+    assert_eq!(c.home.credentials.len(), 4);
 }

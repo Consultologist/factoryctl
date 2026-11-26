@@ -101,6 +101,7 @@ pub struct RawProtected {
 #[serde(deny_unknown_fields)]
 pub struct RawGuard {
     pub forbid_commands: Vec<String>,
+    pub plugins: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +152,8 @@ pub struct RawPaths {
 #[serde(deny_unknown_fields)]
 pub struct RawHome {
     pub binds: Vec<String>,
+    /// The credential ids a session loads, one `LoadCredential=` line each.
+    pub credentials: Vec<String>,
     /// `~/` target in the home -> absolute source.
     pub read_only_binds: BTreeMap<String, String>,
 }

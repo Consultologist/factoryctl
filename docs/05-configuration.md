@@ -167,6 +167,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `forbid_commands` | commands a session may not run at all (cloud CLIs) | required | `["az"]` |
+| `plugins` | the runbook's Claude Code plugins, each `<plugin>@<marketplace>` (letters, digits, `._-`); `doctor` checks that the managed settings force-enable exactly the union of every build's list, and `init settings` writes it | required (may be empty) | `["superpowers@claude-plugins-official"]` (*to verify* against the plugin installed on the M39 server) |
 
 ### `[sessions]`
 
@@ -202,6 +203,7 @@ everything else a session writes there vanishes when it ends
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["~/Projects"]` |
+| `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token` and `gh-token` (both required), optionally `signing-key` and `ssh-<alias>` (one per content repository's deploy key); each valid, none twice | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
 | `read_only_binds` | `"~/<target>" = "<source>"`: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
 
 - **Each `binds` folder and each `read_only_binds` target must be a folder directly in the build
@@ -302,6 +304,7 @@ extra = []
 
 [guard]
 forbid_commands = ["az"]
+plugins = ["superpowers@claude-plugins-official"]
 
 [sessions]
 max_sessions = 8
@@ -309,6 +312,7 @@ wait_minutes = 60
 claude_args = []
 
 [home]
+credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
 binds = ["~/Projects"]
 read_only_binds = {}
 
@@ -340,6 +344,8 @@ The integration branch, the area branches and the three derived labels take thei
 - `format = 1`.
 - `[areas] ids` not empty; each id and the build name match `[A-Za-z0-9][A-Za-z0-9._-]*` (they
   become file names).
+- An area id does not end in `.lock`, hold `..`, or equal `HEAD`: git renames such a worktree's
+  admin folder.
 - Area ids unique; `--from` must name one of them.
 - Every pattern that should hold `{area}` does.
 - The integration branch is not the base branch.
@@ -354,6 +360,10 @@ The integration branch, the area branches and the three derived labels take thei
 - `checkout` and `worktrees` not inside one another, either way, nor equal.
 - `[home]` as above: each bind and read-only target directly in the home, not a dot folder, none
   nesting; `checkout`, `worktrees` and the content repositories inside a bind.
+- Each `[guard] plugins` entry is `<plugin>@<marketplace>`, both parts non-empty, letters, digits
+  and `._-` only.
+- `[home] credentials` holds `claude-token` and `gh-token`, every id is a valid credential id, and
+  none appears twice.
 - Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`,
   the content repositories, `binds` and the read-only targets against the build user's; `state`
   against the driver user's. Never root's.

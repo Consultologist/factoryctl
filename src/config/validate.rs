@@ -29,6 +29,8 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     area_ids_not_empty(raw)?;
     area_ids_safe(raw)?;
     area_ids_unique(raw)?;
+    plugins_valid(raw)?;
+    credentials_valid(raw)?;
     area_placeholders(raw, area_branch)?;
     integration_differs(raw, integration_branch)?;
     required_checks_not_empty(raw)?;
@@ -84,6 +86,49 @@ fn area_ids_safe(raw: &Raw) -> Result<(), String> {
         if !ok {
             return Err(format!(
                 "areas.ids: \"{id}\" is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
+            ));
+        }
+        if id.ends_with(".lock") || id.contains("..") || id == "HEAD" {
+            return Err(format!(
+                "areas.ids: \"{id}\" is not allowed; git renames a worktree's admin folder named \
+                 like that (an id ending .lock, holding .., or equal to HEAD)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn plugins_valid(raw: &Raw) -> Result<(), String> {
+    for p in &raw.guard.plugins {
+        if !crate::config::valid_plugin(p) {
+            return Err(format!(
+                "guard.plugins: \"{p}\" is not allowed; a plugin is <plugin>@<marketplace>, \
+                 each part letters, digits and . _ - only"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// R8: every id valid, no duplicates, and both tokens a session reads.
+fn credentials_valid(raw: &Raw) -> Result<(), String> {
+    let ids = &raw.home.credentials;
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !crate::config::valid_credential_id(id) {
+            return Err(format!(
+                "home.credentials: \"{id}\" is not a credential id; use claude-token, gh-token, \
+                 signing-key or ssh-<alias>"
+            ));
+        }
+        if !seen.insert(id.as_str()) {
+            return Err(format!("home.credentials: \"{id}\" appears twice"));
+        }
+    }
+    for needed in ["claude-token", "gh-token"] {
+        if !seen.contains(needed) {
+            return Err(format!(
+                "home.credentials must include \"{needed}\": a session reads it"
             ));
         }
     }
