@@ -9,6 +9,7 @@ pub mod fingerprint;
 pub mod gate;
 pub mod github;
 pub mod guard;
+pub mod init;
 pub mod notify;
 pub mod protected;
 pub mod repo_checks;

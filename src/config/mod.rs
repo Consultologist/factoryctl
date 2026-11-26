@@ -64,6 +64,8 @@ pub struct BuildConfig {
     pub tamper: TamperSettings,
     pub protected_extra: Vec<String>,
     pub forbid_commands: Vec<String>,
+    /// The Claude Code plugins the runbook uses, each `<plugin>@<marketplace>`.
+    pub plugins: Vec<String>,
     pub home: Home,
     pub sessions: Sessions,
     pub content_repositories: Vec<(String, PathBuf)>,
@@ -79,6 +81,8 @@ pub struct Home {
     pub binds: Vec<PathBuf>,
     /// (target directly in the home, absolute root-owned source), bound read-only.
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
+    /// The credential ids a session loads (valid, unique, with `claude-token` and `gh-token`).
+    pub credentials: Vec<String>,
 }
 
 /// The template of the build `build` under the templates' parent `root`: `<root>/<build>`. The one
@@ -227,6 +231,21 @@ pub fn valid_credential_id(id: &str) -> bool {
         })
 }
 
+/// A plugin as `[guard] plugins` names it: `<plugin>@<marketplace>`, both parts non-empty, ASCII
+/// letters, digits and `._-` only.
+pub fn valid_plugin(s: &str) -> bool {
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let mut parts = s.split('@');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), None) if part_ok(a) && part_ok(b)
+    )
+}
+
 /// Read and validate `<dir>/<name>.toml`.
 pub fn load_build(
     dir: &Path,
@@ -243,7 +262,24 @@ pub fn load_build(
         path: path.clone(),
         source,
     })?;
-    let raw: Raw = toml::from_str(&text).map_err(|e| ConfigError::Parse {
+    parse_build(name, &text, &path, homes)
+}
+
+/// Validate a build's config text. `shown` is the path named in errors. [`load_build`] is the
+/// file read plus this, so the two cannot differ.
+pub fn parse_build(
+    name: &str,
+    text: &str,
+    shown: &Path,
+    homes: &dyn HomeLookup,
+) -> Result<BuildConfig, ConfigError> {
+    if !valid_name(name) {
+        return Err(ConfigError::BadName {
+            name: name.to_string(),
+        });
+    }
+    let path = shown.to_path_buf();
+    let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.clone(),
         message: e.to_string(),
     })?;
@@ -336,7 +372,16 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
     let worktrees = build_path("build.worktrees", &raw.build.worktrees)?;
     not_nested(&checkout, &worktrees, &content_repositories)?;
     let home = resolve_home(&raw, &build_home)?;
-    inside_a_bind(&home.binds, &checkout, &worktrees, &content_repositories)?;
+    let mut persistent: Vec<(String, PathBuf)> = vec![
+        ("build.checkout".to_string(), checkout.clone()),
+        ("build.worktrees".to_string(), worktrees.clone()),
+    ];
+    persistent.extend(
+        content_repositories
+            .iter()
+            .map(|(r, p)| (format!("content_repositories.\"{r}\""), p.clone())),
+    );
+    inside_a_bind(&home.binds, &persistent)?;
 
     Ok(BuildConfig {
         name: name.to_string(),
@@ -382,6 +427,7 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         },
         protected_extra: raw.protected.extra.clone(),
         forbid_commands: raw.guard.forbid_commands.clone(),
+        plugins: raw.guard.plugins.clone(),
         home,
         sessions: Sessions {
             max_sessions: raw.sessions.max_sessions,
@@ -441,14 +487,19 @@ fn not_nested(
     content: &[(String, PathBuf)],
 ) -> Result<(), String> {
     let mut all: Vec<(String, PathBuf)> = vec![
-        ("build.checkout".to_string(), clean(checkout)),
-        ("build.worktrees".to_string(), clean(worktrees)),
+        ("build.checkout".to_string(), checkout.to_path_buf()),
+        ("build.worktrees".to_string(), worktrees.to_path_buf()),
     ];
     all.extend(
         content
             .iter()
-            .map(|(r, p)| (format!("content_repositories.\"{r}\""), clean(p))),
+            .map(|(r, p)| (format!("content_repositories.\"{r}\""), p.clone())),
     );
+    not_nested_all(&all)
+}
+
+fn not_nested_all(paths: &[(String, PathBuf)]) -> Result<(), String> {
+    let all: Vec<(String, PathBuf)> = paths.iter().map(|(k, p)| (k.clone(), clean(p))).collect();
     for (i, (ka, a)) in all.iter().enumerate() {
         for (kb, b) in &all[i + 1..] {
             if a.starts_with(b) || b.starts_with(a) {
@@ -493,129 +544,160 @@ fn directly_in_home(p: &Path, home: &Path) -> bool {
         .is_ok_and(|below| below.components().count() == 1)
 }
 
+/// One `home.binds` entry, resolved: strictly inside the build user's home, not in a dot folder,
+/// directly in the home, and not nested with an `earlier` bind. `resolve_home` and
+/// `init config ask` both call this, so the wizard asks again at the answer that breaks it.
+pub fn check_bind(value: &str, build_home: &Path, earlier: &[PathBuf]) -> Result<PathBuf, String> {
+    let p = resolve("home.binds", value, build_home)?;
+    let bind = under_home("home.binds", &p, build_home)?;
+    if in_a_dot_folder(&bind, build_home) {
+        return Err(format!(
+            "home.binds: {} is in or is a folder whose name starts with `.`, where \
+             configuration lives, which may not persist",
+            bind.display()
+        ));
+    }
+    if !directly_in_home(&bind, build_home) {
+        return Err(format!(
+            "home.binds: {} must be a folder directly in the build user's home {} (systemd \
+             makes the folders on the way to a bind root's, where the session could write \
+             nothing)",
+            bind.display(),
+            build_home.display()
+        ));
+    }
+    if let Some(a) = earlier
+        .iter()
+        .find(|a| a.starts_with(&bind) || bind.starts_with(a))
+    {
+        return Err(format!(
+            "home.binds: {} and {} are nested (equal or one inside the other)",
+            a.display(),
+            bind.display()
+        ));
+    }
+    Ok(bind)
+}
+
+/// One `read_only_binds` entry, resolved: the target directly in the home and not overlapping a
+/// bind or an `earlier` target, the source absolute, clean and outside the home.
+pub fn check_read_only_bind(
+    target: &str,
+    source: &str,
+    build_home: &Path,
+    binds: &[PathBuf],
+    earlier: &[(PathBuf, PathBuf)],
+) -> Result<(PathBuf, PathBuf), String> {
+    let key = "home.read_only_binds";
+    if !target.starts_with("~/") {
+        return Err(format!(
+            "{key}: the target \"{target}\" must start with ~/ (a folder in the build user's home)"
+        ));
+    }
+    let t = under_home(key, &resolve(key, target, build_home)?, build_home)?;
+    if in_a_dot_folder(&t, build_home) {
+        return Err(format!(
+            "{key}: the target {} is in or is a folder whose name starts with `.`, where \
+             configuration lives",
+            t.display()
+        ));
+    }
+    if !directly_in_home(&t, build_home) {
+        return Err(format!(
+            "{key}: the target {} must be a folder directly in the build user's home {} \
+             (systemd makes the folders on the way to a bind root's, where the session could \
+             write nothing)",
+            t.display(),
+            build_home.display()
+        ));
+    }
+    if !source.starts_with('/') {
+        return Err(format!(
+            "{key}: the source \"{source}\" of {target} must be an absolute path"
+        ));
+    }
+    let src = Path::new(source);
+    if src.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(format!(
+            "{key}: the source \"{source}\" of {target} must not hold . or .. parts"
+        ));
+    }
+    if clean(src).starts_with(clean(build_home)) {
+        return Err(format!(
+            "{key}: the source \"{source}\" of {target} is inside the build user's home, where a session could write it"
+        ));
+    }
+    if let Some(b) = binds.iter().find(|b| t.starts_with(b) || b.starts_with(&t)) {
+        return Err(format!(
+            "{key}: the target {} overlaps the bind {} in home.binds",
+            t.display(),
+            b.display()
+        ));
+    }
+    if let Some((other, _)) = earlier
+        .iter()
+        .find(|(o, _)| t.starts_with(o) || o.starts_with(&t))
+    {
+        return Err(format!(
+            "{key}: the targets {} and {} are nested (equal or one inside the other)",
+            other.display(),
+            t.display()
+        ));
+    }
+    Ok((t, PathBuf::from(source)))
+}
+
+/// A path key (`build.checkout`, `build.worktrees`, a content repository) resolved against the
+/// build user's home and required to lie inside one of `binds`, the only folders that persist.
+pub fn check_path_in_a_bind(
+    key: &str,
+    value: &str,
+    build_home: &Path,
+    binds: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let p = resolve(key, value, build_home)?;
+    inside_a_bind(binds, std::slice::from_ref(&(key.to_string(), p.clone())))?;
+    Ok(p)
+}
+
+/// `p` (resolved) is not equal to or inside, nor does it hold, any of the `others`.
+pub fn check_not_nested_with(
+    key: &str,
+    p: &Path,
+    others: &[(String, PathBuf)],
+) -> Result<(), String> {
+    let mut all = others.to_vec();
+    all.push((key.to_string(), p.to_path_buf()));
+    not_nested_all(&all)
+}
+
 fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
     let mut binds: Vec<PathBuf> = Vec::new();
     for b in &raw.home.binds {
-        let p = resolve("home.binds", b, build_home)?;
-        let bind = under_home("home.binds", &p, build_home)?;
-        if in_a_dot_folder(&bind, build_home) {
-            return Err(format!(
-                "home.binds: {} is in or is a folder whose name starts with `.`, where \
-                 configuration lives, which may not persist",
-                bind.display()
-            ));
-        }
-        if !directly_in_home(&bind, build_home) {
-            return Err(format!(
-                "home.binds: {} must be a folder directly in the build user's home {} (systemd \
-                 makes the folders on the way to a bind root's, where the session could write \
-                 nothing)",
-                bind.display(),
-                build_home.display()
-            ));
-        }
+        let bind = check_bind(b, build_home, &binds)?;
         binds.push(bind);
     }
-    for (i, a) in binds.iter().enumerate() {
-        for b in &binds[i + 1..] {
-            if a.starts_with(b) || b.starts_with(a) {
-                return Err(format!(
-                    "home.binds: {} and {} are nested (equal or one inside the other)",
-                    a.display(),
-                    b.display()
-                ));
-            }
-        }
-    }
-    let mut read_only_binds = Vec::new();
+    let mut read_only_binds: Vec<(PathBuf, PathBuf)> = Vec::new();
     // BTreeMap iterates sorted by target.
     for (target, source) in &raw.home.read_only_binds {
-        let key = "home.read_only_binds";
-        if !target.starts_with("~/") {
-            return Err(format!(
-                "{key}: the target \"{target}\" must start with ~/ (a folder in the build user's home)"
-            ));
-        }
-        let t = under_home(key, &resolve(key, target, build_home)?, build_home)?;
-        if in_a_dot_folder(&t, build_home) {
-            return Err(format!(
-                "{key}: the target {} is in or is a folder whose name starts with `.`, where \
-                 configuration lives",
-                t.display()
-            ));
-        }
-        if !directly_in_home(&t, build_home) {
-            return Err(format!(
-                "{key}: the target {} must be a folder directly in the build user's home {} \
-                 (systemd makes the folders on the way to a bind root's, where the session could \
-                 write nothing)",
-                t.display(),
-                build_home.display()
-            ));
-        }
-        if !source.starts_with('/') {
-            return Err(format!(
-                "{key}: the source \"{source}\" of {target} must be an absolute path"
-            ));
-        }
-        let src = Path::new(source);
-        if src.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        }) {
-            return Err(format!(
-                "{key}: the source \"{source}\" of {target} must not hold . or .. parts"
-            ));
-        }
-        if clean(src).starts_with(clean(build_home)) {
-            return Err(format!(
-                "{key}: the source \"{source}\" of {target} is inside the build user's home, where a session could write it"
-            ));
-        }
-        if let Some(b) = binds.iter().find(|b| t.starts_with(b) || b.starts_with(&t)) {
-            return Err(format!(
-                "{key}: the target {} overlaps the bind {} in home.binds",
-                t.display(),
-                b.display()
-            ));
-        }
-        if let Some((other, _)) = read_only_binds
-            .iter()
-            .find(|(o, _): &&(PathBuf, PathBuf)| t.starts_with(o) || o.starts_with(&t))
-        {
-            return Err(format!(
-                "{key}: the targets {} and {} are nested (equal or one inside the other)",
-                other.display(),
-                t.display()
-            ));
-        }
-        read_only_binds.push((t, PathBuf::from(source)));
+        let pair = check_read_only_bind(target, source, build_home, &binds, &read_only_binds)?;
+        read_only_binds.push(pair);
     }
     Ok(Home {
         binds,
         read_only_binds,
+        credentials: raw.home.credentials.clone(),
     })
 }
 
 /// The checkout, the worktrees folder and each content repository must lie inside
 /// a `home.binds` folder: only those persist, so anything else would vanish.
-fn inside_a_bind(
-    binds: &[PathBuf],
-    checkout: &Path,
-    worktrees: &Path,
-    content: &[(String, PathBuf)],
-) -> Result<(), String> {
-    let mut all: Vec<(String, &Path)> = vec![
-        ("build.checkout".to_string(), checkout),
-        ("build.worktrees".to_string(), worktrees),
-    ];
-    all.extend(
-        content
-            .iter()
-            .map(|(r, p)| (format!("content_repositories.\"{r}\""), p.as_path())),
-    );
+fn inside_a_bind(binds: &[PathBuf], all: &[(String, PathBuf)]) -> Result<(), String> {
     for (key, p) in all {
         let c = clean(p);
         if !binds.iter().any(|b| c.starts_with(b)) {

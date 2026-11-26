@@ -14,10 +14,10 @@ the details below unless marked.
 
 **The sentence form (Decided, 2026-11-22):**
 - **A command with more than one mode names it**, as a word after the command: `run background`,
-  `run foreground`, `log show`, `log follow`, `watch text`, `watch raw`, `stop area`, `init ask`.
-  There is no default mode: the command on its own prints its modes and does nothing, as `stop`
-  already did. So every mode is said out loud, and a mistyped mode fails with "unknown mode, expected
-  …" rather than being read as a build's name.
+  `run foreground`, `log show`, `log follow`, `watch text`, `watch raw`, `stop area`, `init config
+  ask`. There is no default mode: the command on its own prints its modes and does nothing, as
+  `stop` already did. So every mode is said out loud, and a mistyped mode fails with "unknown mode,
+  expected …" rather than being read as a build's name.
 - **The build's name comes after the mode,** then an area where one is needed: `watch text m39 07`.
 - **Options that carry a value are long flags:** `--from <area>`, `--lines <n>`, `--count <n>`. No
   short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
@@ -55,7 +55,7 @@ not weaken the design.
 |---|---|
 | `--config <path>`, or an environment variable naming another config | the config's place is fixed and root-owned on purpose: a flag would let whoever starts factoryctl point it at a weaker config. No path comes from the environment ([05](05-configuration.md#which-convention-each-file-follows)) |
 | `-v`/`--verbose`, `-q`/`--quiet` | one level of output: the log and the event stream carry everything, and `log`, `watch` and `events` choose the view. Levels would make some events appear only sometimes |
-| `-y`/`--yes` | the commands that change something (`accept config`, `grant sessions`, `stop`) are already explicit sentences; `init file` is `init ask` without questions. `accept config` of a staged copy asks `[y/N]` at a terminal and refuses without one, so a change to the template is never accepted unattended (**Decided**, plan 3c build, 2026-11-24) |
+| `-y`/`--yes` | the commands that change something (`accept config`, `grant sessions`, `stop`) are already explicit sentences; `init config file` is `init config ask` without questions; `init` never replaces a file without asking, and without a terminal refuses a change. `accept config` of a staged copy asks `[y/N]` at a terminal and refuses without one, so a change to the template is never accepted unattended (**Decided**, plan 3c build, 2026-11-24) |
 | `--dry-run` | the commands that would need it already print instead of acting (`setup`) or check without acting (`doctor`) |
 | other one-letter options | long flags only; `-h` and `-V` are the exceptions |
 
@@ -81,8 +81,11 @@ built, and installed by the `.deb` ([08](08-distribution.md)).
 | `factoryctl accept config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; with a staged copy, at a terminal | the template (a staged copy, installed by the root step) and the baseline, at the next session |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
 | `factoryctl list [--json]` | anyone | no |
-| `factoryctl init ask <build>` | admin user (`sudo`) | writes the config files |
-| `factoryctl init file <build> <file>` | admin user (`sudo`) | writes the config files |
+| `factoryctl init config ask <build>` | root (`sudo`); needs a terminal | `/etc/factoryctl/builds/<build>.toml` |
+| `factoryctl init config file <build> <file>` | root (`sudo`) | the same, from a finished config |
+| `factoryctl init units <build>` | root (`sudo`) | the build's socket and service units in `/etc/systemd/system/` |
+| `factoryctl init credentials <build>` | root (`sudo`) | the credentials folders, never a token |
+| `factoryctl init settings` | root (`sudo`) | the guard's entries in the managed settings, merged |
 | `factoryctl doctor <build>` | driver user; an admin with `sudo` for the full check (**Decided**, 2026-11-24) | no |
 | `factoryctl setup [<build>]` | anyone | no (prints) |
 | `factoryctl version [--json]` | anyone | no |
@@ -680,34 +683,137 @@ applies every build's protected paths when it cannot tell
 [06](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook). Must be fast and must never fail
 open: every error, and a panic, exits 2.
 
-## `factoryctl init ask|file <build> [<file>]`
+## `factoryctl init config ask|file`, `units`, `credentials`, `settings`
 
-**Decided:** a guided wizard that writes the config, so a build doesn't start from a blank file.
-**Decided (2026-11-22):** two modes, in the sentence form: `init ask <build>` asks the questions
-below; `init file <build> <file>` writes the config from a file instead (for scripting), with the
-same validation and the same files written.
+**Decided (2026-11-22):** a guided wizard writes the config, so a build doesn't start from a blank
+file. **Decided (the owner, 2026-11-26, plan 4b; replaces "`init` writes only the config" of
+2026-11-25):** `init` has subcommands, each writing one kind of factoryctl's own files. A command
+with more than one mode names it (the sentence form), so `init` alone and `init config` alone are
+usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 
-**Proposed behaviour:**
-- Run with `sudo`: it writes `/etc/factoryctl/builds/<build>.toml`, the guard's hook into
-  `/etc/claude-code/managed-settings.json` if it is not there yet, and the build's session socket
-  and service from the templates in `/usr/share/factoryctl/`
-  ([07](07-build-server.md#the-session-service)), all root-owned and read-only to the build user and
-  the driver user ([06](06-safety.md)). It prints, and does not run, the commands that add the driver
-  user to `factoryctl-drivers`, give it read access to the build user's checkouts, and enable the
-  socket, if `doctor` finds them missing.
-- Asks, one at a time: the repository; the build user and the driver user; where the checkout and
-  the worktrees are; the base branch; the integration branch (default `<build>-build`); the area
-  ids (a range like `00-13`, or a list); the issue-title prefix; the runbook path; the owner's
-  GitHub account; the required check (offering the check names seen on the base branch's latest
-  commit); the conclusions accepted for other checks; the merge method; how long to wait for
-  checks; content repositories; extra protected paths; forbidden commands; session limits;
-  notifications (a topic, or none on purpose); the state folder (suggesting the XDG default,
-  `~/.local/state/factoryctl`; the answer is the `state` setting, never `XDG_STATE_HOME`, [05](05-configuration.md#paths)).
-- Offers what it can read as suggestions (the remote of the checkout, the default branch, the CI
-  workflow's job names), but every required setting is answered, not assumed
-  ([05](05-configuration.md)).
-- Shows the finished file and asks before writing. Never overwrites without asking.
-- Ends by running `factoryctl doctor <build>` as the driver user.
+| Subcommand | Writes |
+|---|---|
+| `init config ask <build>` | `/etc/factoryctl/builds/<build>.toml`, from answers |
+| `init config file <build> <file>` | the same, from a finished config (for scripting) |
+| `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` |
+| `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0700`. Never a token: it prints which files to put there |
+| `init settings` | the guard's entries in `/etc/claude-code/managed-settings.json` (no build: one file for the server) |
+
+**Root only (Decided (plan 4b build, 2026-11-26), ruling R1).** Every subcommand runs as uid 0.
+Anyone else is refused before any question is asked or any file read, exit 1, with what the
+subcommand writes: `init writes <path>, which is root's: run it with sudo.` The build name is
+checked first (`config::valid_name`), so a name like `../x` is refused.
+
+**The confirm rule (Decided (plan 4b build), ruling R2).** `init` never replaces a file without
+asking:
+- **it exists and differs:** a unified diff of old against new, then `Replace <path>? [y/N]` at a
+  terminal (standard input **and** standard output both terminals, so the admin never answers
+  blind); without a terminal it refuses, exit 1, writing nothing. So a script can do a first
+  install, never a change (there is no `--yes`);
+- **identical:** `<path> is unchanged.`, exit 0. The text alone is not enough: the file must also
+  be root's with mode `0644`. With the right text and another owner or mode it is treated as
+  differing (the message says so) and goes through the same ask-or-refuse path, which rewrites it;
+- **new:** shown in full and asked about (`Write <path>? [y/N]`) at a terminal; without one it is
+  written.
+- `init units` asks once per unit file. A "no", or a refusal (a changed file without a terminal),
+  for one leaves the other as answered, and the command exits 1, saying which file was not written
+  and which was. `Next:` is printed whenever a file was written. End of input at a `[y/N]` is a
+  "no".
+- The write: a temporary file in the same folder, `fsync`, rename, `fsync` of the folder; the
+  temporary file is removed on every error. Each file is root, `0644`.
+- The folders on the way (`/etc/factoryctl`, `/etc/factoryctl/builds`, `/etc/claude-code`) are made
+  root `0755` when missing. An existing one that is a link, not root's, or writable by group or
+  others is refused, named, with its fix (the rule of `run`'s check 1); `init` never follows or
+  writes through a link.
+
+**`init config file <build> <file>` (Decided, the owner, 2026-11-25).** Reads a complete config,
+the same TOML as `/etc/factoryctl/builds/<build>.toml` ([05](05-configuration.md)); the M39
+example there is a valid input. The file is checked with the loader `run` uses, never a second
+rule set, so a config that `init` installs always loads in `run`. If the installed config does not
+parse, both texts are still shown, the old one is said to be invalid, and the question is asked.
+
+**`init config ask <build>` (Decided (plan 4b build, 2026-11-26), rulings R3 and R7).**
+- It needs a terminal, standard input and output both (`init config file` is for scripts).
+- It reads nothing from GitHub or from the build user's files: root has no `gh` login, and the
+  build user's files are not trusted by root. Its only suggestions are the defaults that follow
+  from the build's name ([05](05-configuration.md), the Default column) and the `state`
+  suggestion `~/.local/state/factoryctl`, each shown in brackets and taken with Enter. Every
+  other setting must be typed. It checks while asking that each account it is given exists.
+- A list is answered one item per line, an empty line ending it (an empty first line is an empty
+  list), so an item may hold a comma (`test (ubuntu-latest, 1.99)`, `{a,b}`). The area ids keep
+  their range (`00-13`) or comma form. A pair table (`[home] read_only_binds`,
+  `[content_repositories]`) is one `key = value` per line, an empty line to end.
+  An answer that fails its check is explained and asked again. End of input (Ctrl-D) stops the
+  command: nothing is written.
+- **The questions, in order:** the title; the repository; the build user; the driver user;
+  **`[home] binds` and `read_only_binds`** (right after the driver user, so each path asked next
+  is checked against them while asking); the checkout; the worktrees folder; the base branch; the
+  integration branch (default `<build>-build`); the runbook's path; the area ids (a range like
+  `00-13`, or a list); the area branch pattern (default `<build>-area-{area}`); the issue-title
+  prefix; the four labels (defaults `<build>-area`, `<build>-build-parent`, `<build>-built`; the
+  needs-decision label is typed); the owner's account; the required checks; the accepted
+  conclusions; the merge method; the minutes to wait for checks; `[tamper] folder_links` (its
+  `submodules` is fixed to `refuse`, not asked); extra protected paths; forbidden commands; the
+  runbook's plugins; content repositories; `[home] credentials`; the session limits and
+  `claude_args`; notifications (`ntfy` with its topic, server and silent hours, or `none`); extra
+  `doctor` checks; the state folder.
+- Two rules are checked only at the end, when the whole text is parsed back: the integration
+  branch differs from the base branch, and the `claude_args` flag rules.
+- The text is written in docs/05's order and layout, every value quoted with `toml`'s own
+  escaping, no comments, then parsed back by the install path. A title such as `M39 "spec" v31 #
+  draft` round-trips exactly and cannot inject a key.
+- Area ids git renames for its admin folder (an id ending `.lock`, holding `..`, or equal to
+  `HEAD`) are refused by the config's validation (ruling R5), so `run`, `doctor`, the guard and
+  `init` share the one rule.
+
+**`init units <build>`.** Loads the installed config, renders the socket and the service exactly
+as `doctor`'s `units` row renders them (the service's `LoadCredential=` lines from the config's
+`[home] credentials`), and installs each through the confirm rule. When a file was written it
+prints `Next: sudo systemctl daemon-reload, then sudo systemctl enable --now
+factoryctl-session-<build>.socket`; it never runs `systemctl`.
+
+**`init credentials <build>` (ruling R9).** It asks nothing, and only makes missing empty folders,
+so nothing is replaced. An existing folder that is root's, not a link, and exactly `0700` is
+`unchanged`; any other existing one (a link, another owner, another mode, not a folder) is refused,
+named, with its fix, and never changed. Then it lists every file the config's `[home] credentials`
+names, `present` or `missing`, from `lstat` alone: it never opens one and never prints a size or a
+time. A missing one says where it comes from (`claude-token`: `claude setup-token`, as the build's
+machine account; `gh-token`: the session's token; `signing-key`: ASCII-armoured, no passphrase;
+`ssh-<alias>`: the deploy key the template's `.ssh/config` names) and the command
+`sudo install -m 0600 -o root -g root /dev/stdin <path>`.
+
+**`init settings` (Decided, the owner, 2026-11-26; ruling R10).** It merges into the managed
+settings, with a diff:
+- It renders from every installed config. A config that fails to load refuses the whole command,
+  naming it; with no build installed it refuses (install a build's config first).
+- It sets exactly the keys `doctor`'s `managed settings` row requires: the guard's
+  `hooks.PreToolUse` entry ([guard-hook.md](guard-hook.md); it is put first, and in any other entry
+  with matcher `"*"` only the hook running the guard is dropped, the entry going when none is left;
+  other entries are kept); `allowManagedHooksOnly: true`,
+  `autoMemoryEnabled: false`, `syncClaudeAiPlugins: false`, `disableClaudeAiConnectors: true`,
+  `allowManagedMcpServersOnly: true`, `env.DISABLE_AUTOUPDATER: "1"`; `disableAllHooks` removed when
+  it is not `false`; `allowedMcpServers` with the entries the guard does not read from removed (`[]`
+  when absent, which allows none); and `enabledPlugins`: each plugin of the union of every build's
+  `[guard] plugins` set `true`, every entry whose value is `false` kept (a `false` blocks a plugin
+  at every scope), every other entry removed. Every other key is kept.
+- An existing file that is not a JSON object (or holds a `hooks`, `hooks.PreToolUse` or `env` of
+  the wrong type) is refused, with the entries to add by hand.
+- The text is `serde_json`'s pretty form and a newline. Its keys come out sorted, so a hand-written
+  file's first diff can reorder keys and reformat numbers (`1e3` becomes `1000.0`), and duplicate
+  keys collapse ([guard-hook.md](guard-hook.md#merging-into-an-existing-file)).
+- It prints one `Next: sudo factoryctl doctor <build> checks them.` line per installed build.
+
+**The last lines (Decided (plan 4b build), ruling R4).** Each subcommand ends by printing the next
+step; none runs `doctor` or `systemctl`. This replaces "Ends by running `factoryctl doctor
+<build>`". `init config …` prints `Next: factoryctl setup <build> prints the steps that remain; then
+sudo factoryctl doctor <build> checks them.`
+
+**Not `init`'s, printed by `setup` (plan 4c) for the admin to run (Decided, the owner,
+2026-11-26):** the template (`stage config`, empty when there is no template yet, then `accept
+config`, whose checks and first baseline plan 3c built); the accounts, the groups, the driver
+user's read access and lingering; `/etc/gitconfig` and denying cron and `at`; the tokens and keys;
+`daemon-reload` and enabling the socket; and the runbook skeleton, which stays Open
+([10](10-open-questions.md), question 4).
 
 ## `factoryctl doctor <build>`
 
@@ -810,14 +916,13 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `system folders` | `/usr`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/local` and its `bin`, `lib` and `sbin`, `/opt` and every folder directly in it: root's, not writable by group or others; a link is accepted when it is root's and points within `/usr` (in `/opt`, within `/opt` or `/usr`) (ruling R4: the tamper check accepts links to files there; a whole walk of `/usr` is over 100,000 entries, so a writable folder deeper down is not seen) |
 | | `disk` | warning above 85 % used on the state's or the checkout's file system |
 | | `reboot` | warning when a reboot is pending |
-| service | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config (the first differing line is shown) |
-| | `credentials named` | the service loads each credential the build needs, and at least one `ssh-<alias>` |
+| service | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from `[home] credentials`, whose rule (the three required ids and at least one `ssh-<alias>`) the config's own validation holds (the first differing line is shown; `init units` writes them) |
 | | `socket` | `/run/factoryctl/session-<build>.sock` is a socket, mode `0660`, group `factoryctl-drivers`; the socket unit is enabled |
 | | `template` | the template exists, root's up to `/`, not writable by group or others |
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0700`; when a folder above it is closed to the driver user (the parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
 | | `claude version` | at least 2.1.295 (the hook's `onFailure`); a warning when newer than the version factoryctl was tested with |
-| | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS` |
+| | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each plugin of the union of every installed build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25; `init settings` writes it) |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
 | run | `config`, `api key`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
@@ -838,7 +943,7 @@ The root half, before it:
 | `sudo` | neither may use sudo (`sudo -n -l -U <user>`; the wording of sudo 1.9.17p2 and sudo-rs 0.2.13 both read, [systemd notes](../reference/systemd-notes.md)) |
 | `cloud-init sudo rule` | warning when `/etc/sudoers.d/90-cloud-init-users` exists |
 | `ssh` | warnings: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names the two users only at `127.0.0.1` or `localhost`; their keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
-| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, not writable by group or others (`0700` and `0755` both pass today; **Decided** (the owner, 2026-11-25): `0700`, which `init` sets and the row is to require, plan 4b); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file no `LoadCredential=` line loads |
+| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, mode exactly `0700` (**Decided**, the owner, 2026-11-25; `init credentials` makes it so); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file the config's `[home] credentials` does not list (the ids come from the config, never from the installed unit) |
 | `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
 | `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (a `pub` or `sec` record); a warning within 30 days |
 | `cron and at` | the build user can use neither (Debian's rules: with no `cron.allow`, cron allows all but `cron.deny`; with neither `at` file, only root) |
@@ -849,17 +954,16 @@ the files; the driver half checks only the folder's own owner and mode. A `0710
 root:factoryctl-drivers` folder, so the driver half could check the files too, is noted as an
 option (`TODO/2026-11-24-plan-3c-carried.md`).
 
-**Not in plan 4a** (carried in `TODO/2026-11-24-plan-4a-carried.md`): `enabledPlugins` (ruling
-R5: the config does not name the runbook's plugins; `init` asks for them, plan 4b); the session
-token's "cannot read interaction limits or secrets" rows (ruling R6: they need the session token,
-which only the build user's side has); the reminder that neither token may **write**
-Administration, Workflows, Secrets or Actions (a token cannot report its own permissions,
-*confirmed*: a setup step, plan 4c, and only there, **Decided** by the owner, 2026-11-25);
-`gh`'s `git_protocol ssh`; that the build user cannot open the driver user's multiplexer sockets
-([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that
-the session token can write issues and pull requests (with R6's rows, on the build user's side);
-that automatic reboots are off (only a pending reboot is checked); that the checkout's remote
-matches the build's repository (`run`'s `checkout` row only reads the folder).
+**Not in plan 4a** (carried in `TODO/2026-11-24-plan-4a-carried.md`; `enabledPlugins` was
+carried to plan 4b and is built, above): the session token's "cannot read interaction limits or
+secrets" rows (ruling R6: they need the session token, which only the build user's side has); the
+reminder that neither token may **write** Administration, Workflows, Secrets or Actions (a token
+cannot report its own permissions, *confirmed*: a setup step, plan 4c, and only there, **Decided**
+by the owner, 2026-11-25); `gh`'s `git_protocol ssh`; that the build user cannot open the driver
+user's multiplexer sockets ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that the
+session token can write issues and pull requests (with R6's rows, on the build user's side); that
+automatic reboots are off (only a pending reboot is checked); that the checkout's remote matches
+the build's repository (`run`'s `checkout` row only reads the folder).
 
 ## `factoryctl setup [<build>]`
 

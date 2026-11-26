@@ -231,3 +231,103 @@ fn info_unknown_build_exits_1() {
     let out = bin().args(["info", "no-such-build"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn init_alone_lists_its_subcommands() {
+    let out = bin().arg("init").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let text =
+        String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("config"), "got {text:?}");
+    assert!(text.contains("units"), "got {text:?}");
+    assert!(text.contains("credentials"), "got {text:?}");
+    assert!(text.contains("settings"), "got {text:?}");
+}
+
+#[test]
+fn init_config_alone_lists_its_modes() {
+    let out = bin().args(["init", "config"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let text =
+        String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("file"), "got {text:?}");
+    assert!(text.contains("ask"), "got {text:?}");
+}
+
+#[test]
+fn init_config_file_as_non_root_says_sudo() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let out = bin()
+        .args(["init", "config", "file", "m39", "/dev/null"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("run it with sudo"), "got {err:?}");
+}
+
+#[test]
+fn init_config_file_refuses_a_bad_build_name() {
+    let out = bin()
+        .args(["init", "config", "file", "../x", "/dev/null"])
+        .output()
+        .unwrap();
+    let code = out.status.code();
+    assert!(code == Some(1) || code == Some(2), "got {code:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("build name"), "got {err:?}");
+}
+
+#[test]
+fn init_units_as_non_root_says_sudo() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let out = bin().args(["init", "units", "m39"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("run it with sudo"), "got {err:?}");
+    assert!(
+        err.contains("/etc/systemd/system/factoryctl-session-m39.socket")
+            && err.contains("factoryctl-session-m39@.service"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn init_credentials_as_non_root_says_sudo() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let out = bin().args(["init", "credentials", "m39"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("run it with sudo"), "got {err:?}");
+    assert!(
+        err.contains("/etc/factoryctl/credentials/m39"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn init_settings_as_non_root_says_sudo() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let out = bin().args(["init", "settings"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("run it with sudo"), "got {err:?}");
+    assert!(
+        err.contains("/etc/claude-code/managed-settings.json"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn init_settings_takes_no_build() {
+    let out = bin().args(["init", "settings", "m39"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

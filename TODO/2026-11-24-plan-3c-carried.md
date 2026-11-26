@@ -18,22 +18,26 @@ What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.
 - [ ] (4c) **Deny cron and `at` to the build user: the `setup` step.** Until then the
       persistence gap is closed except for them
       ([06](../docs/06-safety.md#the-persistence-gap-closed-except-cron-and-at)).
-- [ ] (4b, 4c) **`init` and `setup` create what the container test made by hand**
+- [ ] (4b done in part, 4c) **`init` and `setup` create what the container test made by hand**
+      (**Decided**, the owner, 2026-11-26: `init` writes the units, the credentials folders and the
+      managed settings; everything marked 4c below is `setup`'s, printed for the admin to run)
       ([07](../docs/07-build-server.md#the-sessions-home-and-its-credentials)):
-      - the template `/etc/factoryctl/templates/<build>/` (root; folders `0755`, files `0644`), from
-        the build user's current configuration, with no secret in it, then the first `accept
-        config`;
-      - the credentials folder `/etc/factoryctl/credentials/<build>/` (root `0700`, files `0600`):
+      - (4c) the template `/etc/factoryctl/templates/<build>/` (root; folders `0755`, files
+        `0644`), from the build user's current configuration, with no secret in it, then the first
+        `accept config`;
+      - (4b done: `init credentials` makes the folders, parent `0700`, and `init units` renders the
+        unit from `[home] credentials`; 4c: the tokens and keys) the credentials folder
+        `/etc/factoryctl/credentials/<build>/` (root `0700`, files `0600`):
         `claude-token` (`claude setup-token`), `gh-token`, `signing-key`, `ssh/<host-alias>`;
         and the unit rendered with one credential id per file (`render_service`'s `credentials`);
-      - the pre-filled package caches and toolchains, root-owned outside the home (for example
+      - (4c) the pre-filled package caches and toolchains, root-owned outside the home (for example
         `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`), and the template's settings
         that point at them (`PLAYWRIGHT_BROWSERS_PATH`; NuGet's fallback folder, its name *to
         verify*);
-      - a root-owned `claude` at `/usr/local/bin/claude`, the native single binary, auto-update off
-        (where the native installer puts it, and how to install it so, *to verify*);
-      - `safe.bareRepository=explicit` in `/etc/gitconfig`, the second line of defence behind the
-        root step's git-dir rule.
+      - (4c) a root-owned `claude` at `/usr/local/bin/claude`, the native single binary,
+        auto-update off (where the native installer puts it, and how to install it so, *to verify*);
+      - (4c) `safe.bareRepository=explicit` in `/etc/gitconfig`, the second line of defence
+        behind the root step's git-dir rule.
 - [x] **`doctor`** (plan 4a):
       - warns when the build user's real home holds Claude Code or git configuration that differs
         from the template (an interactive login sees it; no session does): the root half's
@@ -59,9 +63,9 @@ What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.
       (the container test's row 13): the owner's to run, `FACTORYCTL_REAL_TOKEN=<path>
       tests/container/run.sh`.
 - [ ] **The 3b items still open** in [the 3b note](2026-11-24-plan-3b-carried.md): installing the
-      units (4b), the first baseline's `setup` step (4c), the sandbox with a real build, the checks
-      still to run on the server. `doctor`'s baseline and session-service checks are done (plan
-      4a).
+      units (4b, done), the first baseline's `setup` step (4c), the sandbox with a real build,
+      the checks still to run on the server. `doctor`'s baseline and session-service checks are done
+      (plan 4a).
 
 ## Later
 

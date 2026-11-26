@@ -127,11 +127,50 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Write factoryctl's own files: a build's config, session units, credential folders, and the
+    /// guard's managed settings (root only)
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Init {
+        #[command(subcommand)]
+        cmd: InitCommand,
+    },
     /// The version of factoryctl, and the Claude Code version it was tested with
     Version {
         /// The same fields as a JSON object, with the config and event formats
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum InitCommand {
+    /// Install a build's config
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Config {
+        #[command(subcommand)]
+        mode: ConfigMode,
+    },
+    /// Install a build's session socket and service
+    Units(BuildArg),
+    /// Make a build's credentials folders (never writes a token)
+    Credentials(BuildArg),
+    /// Write the guard's entries into Claude Code's managed settings
+    Settings,
+}
+
+#[derive(Subcommand)]
+pub enum ConfigMode {
+    /// Install a build's config from a finished file
+    File {
+        /// The build
+        build: String,
+        /// The finished config file
+        file: std::path::PathBuf,
+    },
+    /// Answer questions, and install the config built from the answers (needs a terminal)
+    Ask {
+        /// The build
+        build: String,
     },
 }
 

@@ -16,7 +16,6 @@ use std::sync::Mutex;
 use time::{Duration, OffsetDateTime};
 
 const SHADOW: &str = "/etc/shadow";
-const SERVICE_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39@.service";
 const CREDS: &str = "/etc/factoryctl/credentials/m39";
 const PARENT: &str = "/etc/factoryctl/credentials";
 const TEMPLATE: &str = "/etc/factoryctl/templates/m39";
@@ -127,18 +126,8 @@ impl World {
             "ssh-ed25519 AAAA\n",
             0o644,
         );
-        w.file(
-            SERVICE_UNIT,
-            &format!(
-                "[Service]\nLoadCredential=claude-token:{CREDS}/claude-token\n\
-                 LoadCredential=gh-token:{CREDS}/gh-token\n\
-                 LoadCredential=signing-key:{CREDS}/signing-key\n\
-                 LoadCredential=ssh-github-x:{CREDS}/ssh/github-x\n"
-            ),
-            0o644,
-        );
         w.dir(CREDS, 0o700);
-        w.chmod(PARENT, 0o755);
+        w.chmod(PARENT, 0o700);
         w.file(&format!("{CREDS}/claude-token"), TOKEN, 0o600);
         w.file(&format!("{CREDS}/gh-token"), "ghp_SECRET", 0o600);
         w.file(
@@ -147,7 +136,7 @@ impl World {
             0o600,
         );
         w.dir(&format!("{CREDS}/ssh"), 0o700);
-        w.file(&format!("{CREDS}/ssh/github-x"), "SECRET key", 0o600);
+        w.file(&format!("{CREDS}/ssh/blazor"), "SECRET key", 0o600);
         w.token_age_days(10);
         let year = (now + Duration::days(365)).unix_timestamp().to_string();
         w.runner.gpg = Some(ok(&gpg_line(&year)));
@@ -546,7 +535,7 @@ fn credential_link_fails() {
 #[test]
 fn credential_missing_and_empty_fail() {
     let w = World::new();
-    fs::remove_file(w.at(&format!("{CREDS}/ssh/github-x"))).unwrap();
+    fs::remove_file(w.at(&format!("{CREDS}/ssh/blazor"))).unwrap();
     w.file(&format!("{CREDS}/gh-token"), "", 0o600);
     let lines = w.row("credential files");
     assert_eq!(lines.len(), 2, "{lines:?}");
@@ -558,7 +547,7 @@ fn credential_missing_and_empty_fail() {
     assert!(
         lines
             .iter()
-            .any(|l| l.contains(&format!("{CREDS}/ssh/github-x does not exist")))
+            .any(|l| l.contains(&format!("{CREDS}/ssh/blazor does not exist")))
     );
 }
 
@@ -656,26 +645,89 @@ fn credentials_parent_group_writable_fails() {
     let lines = lines_of(&out, "credential files");
     assert_eq!(lines.len(), 1, "{out}");
     assert!(
-        lines[0].contains(&format!(
-            "{PARENT} has mode 0775; group or others can write it"
-        )) && lines[0].contains(&format!("sudo chmod go-w {PARENT}")),
+        lines[0].contains(&format!("{PARENT} has mode 0775; it must be 0700"))
+            && lines[0].contains(&format!("sudo chmod 0700 {PARENT}")),
         "{out}"
     );
 }
 
 #[test]
-fn credentials_parent_0700_and_0755_pass() {
-    for mode in [0o700, 0o755] {
-        let w = World::new();
-        w.chmod(PARENT, mode);
-        let (out, _) = w.rows();
-        let lines = lines_of(&out, "credential files");
-        assert_eq!(lines.len(), 1, "{mode:o}: {out}");
-        assert!(
-            lines[0].starts_with("✓ credential files: "),
-            "{mode:o}: {out}"
-        );
-    }
+fn credentials_parent_0755_fails() {
+    let w = World::new();
+    w.chmod(PARENT, 0o755);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    let lines = lines_of(&out, "credential files");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].starts_with("✗ credential files: ")
+            && lines[0].contains(&format!("{PARENT} has mode 0755; it must be 0700"))
+            && lines[0].contains(&format!("sudo chmod 0700 {PARENT}")),
+        "{out}"
+    );
+}
+
+#[test]
+fn credentials_parent_0700_passes() {
+    let w = World::new();
+    w.chmod(PARENT, 0o700);
+    let (out, _) = w.rows();
+    let lines = lines_of(&out, "credential files");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(lines[0].starts_with("✓ credential files: "), "{out}");
+}
+
+#[test]
+fn listed_credential_missing_fails() {
+    let w = World::new();
+    fs::remove_file(w.at(&format!("{CREDS}/gh-token"))).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    let lines = lines_of(&out, "credential files");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].contains(&format!("{CREDS}/gh-token does not exist"))
+            && lines[0].contains(&format!(
+                "sudo install -m 0600 -o root -g root /dev/stdin {CREDS}/gh-token"
+            )),
+        "{out}"
+    );
+}
+
+#[test]
+fn unlisted_credential_warns() {
+    let w = World::new();
+    w.file(&format!("{CREDS}/old-token"), "x", 0o600);
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    let lines = lines_of(&out, "credential files");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].starts_with("! credential files: ") && lines[0].contains("old-token"),
+        "{out}"
+    );
+}
+
+#[test]
+fn ssh_alias_file_checked() {
+    // `ssh-blazor` is listed in the config; `ssh/blazor` at 0600 passes.
+    let w = World::new();
+    let (out, _) = w.rows();
+    let lines = lines_of(&out, "credential files");
+    assert!(
+        lines[0].starts_with("✓ credential files: ") && lines[0].contains("ssh/blazor"),
+        "{out}"
+    );
+    // At 0644 it fails, naming it.
+    w.chmod(&format!("{CREDS}/ssh/blazor"), 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert!(
+        lines_of(&out, "credential files")
+            .iter()
+            .any(|l| l.contains(&format!("{CREDS}/ssh/blazor has mode 0644"))),
+        "{out}"
+    );
 }
 
 #[test]
@@ -691,20 +743,6 @@ fn credential_extra_entry_warns() {
     assert!(
         lines[0].contains("old-token") && lines[0].contains("ssh/other"),
         "{out}"
-    );
-}
-
-#[test]
-fn credential_unit_missing_fails() {
-    let w = World::new();
-    fs::remove_file(w.at(SERVICE_UNIT)).unwrap();
-    let lines = w.row("credential files");
-    assert_eq!(lines.len(), 1);
-    assert!(
-        lines[0].starts_with(&format!(
-            "✗ credential files: {SERVICE_UNIT} does not exist"
-        )),
-        "{lines:?}"
     );
 }
 
@@ -832,26 +870,6 @@ fn signing_key_link_is_not_given_to_gpg() {
     );
     assert!(!out.contains("other-key"), "{out}");
     assert!(w.runner.homedirs.lock().unwrap().is_empty());
-}
-
-/// A service with no LoadCredential= line is a `✗`, never a pass with nothing listed.
-#[test]
-fn credential_files_none_loaded_fails() {
-    let w = World::new();
-    w.file(
-        SERVICE_UNIT,
-        "[Service]\nExecStart=/usr/bin/factoryctl session\n",
-        0o644,
-    );
-    let (out, failed) = w.rows();
-    assert!(failed, "{out}");
-    let lines = lines_of(&out, "credential files");
-    assert!(
-        lines.iter().any(|l| l
-            .starts_with("✗ credential files: the installed service loads no credential")),
-        "{out}"
-    );
-    assert!(!lines.iter().any(|l| l.starts_with("✓ ")), "{out}");
 }
 
 /// gpg reads the signing key, and the token's age is read, only when nobody but root can have

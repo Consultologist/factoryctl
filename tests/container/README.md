@@ -20,7 +20,7 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, the item it
-settles, C1 to C5, or plan 4a's `doctor` rows, D1 to D9), and every connection prints the raw
+settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, or plan 4b's `init` rows, I1 to I7), and every connection prints the raw
 lines it received (indented, after `|`).
 It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
 a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
@@ -118,6 +118,27 @@ the lines they name, never at doctor's exit code, so they hold with a network to
   answers the calls preflight and the loop make before the first session from fixed JSON and the
   checkout's own tree, logging each, and 404s anything else. A stop file written once the session
   has started ends the run after it. All three are undone after the row.
+
+## The `init` rows (plan 4b, I1 to I7)
+
+After the `doctor` rows, the `init` subcommands run as root and as others, into a fresh build name,
+`m40` (the config of `m39` with one plugin, `fixture@market`), so the hand-made files of `m39` keep
+testing what they did; everything of `m40` is removed at the end of the section.
+
+- **I1** `init config file` installs the config: root `0644`, identical to the file, and `doctor
+  m40`'s `config` row is `✓`. **I3** a different config over it, with no terminal: exit 1, the file
+  unchanged.
+- **I2** every `init` subcommand as the driver user: exit 1, `run it with sudo`, nothing written.
+- **I4** `run foreground m40` (as the driver user) does not complain about the config (check 1).
+  The row looks for the absence of check 1's messages: the run then stops at the run lock (the
+  driver is not lingering here) or at GitHub (no network).
+- **I5** `init units`, then `daemon-reload`: `doctor m40`'s `units` row is `✓`.
+- **I6** `init credentials`: the folders root `0700`, the output lists every missing file; with
+  `m39`'s files copied in, it lists them present and `doctor m40`'s `credential files` row is `✓`.
+- **I7** `init settings`, at a pseudo-terminal (a change to an existing file asks): the container
+  has no managed settings of its own, so one is made by hand with an owner key and a wrong
+  `enabledPlugins`; the owner's key is kept, `managed settings` is `✓` with the fixture's plugin,
+  and `✗` naming it when `enabledPlugins` lacks it.
 
 `home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
 the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).

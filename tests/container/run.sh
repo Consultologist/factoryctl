@@ -111,6 +111,7 @@ extra = []
 
 [guard]
 forbid_commands = []
+plugins = []
 
 [sessions]
 max_sessions = 8
@@ -118,6 +119,7 @@ wait_minutes = 60
 claude_args = []
 
 [home]
+credentials = ["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]
 binds = ["~/Projects"]
 read_only_binds = { "~/ms-playwright" = "/opt/ms-playwright" }
 
@@ -1198,6 +1200,117 @@ check "D7. the driver's log holds config_accepted, after session_started" \
 check "D7. the request was spent and removed; GitHub's stand-in answered every call (no 404)" \
     sh -c "! docker exec '$NAME' test -e $STATE/accept-config && ! docker exec '$NAME' grep -q '^MISS' /tmp/fake-gh.log"
 check "D7. after the run: no process of builder" no_builder_processes
+
+# ---------------------------------------------------------------------------------------------
+# Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
+# fresh name, m40, so the rows above keep testing the hand-made files of m39; m40 is the same
+# config with one plugin named, and everything of it is removed at the end of the section.
+say "== init (plan 4b)"
+INIT_RC=0
+init_run() { # init_run <name> <user> <args…>: factoryctl init <args> as <user>; output in $WORK/<name>.out, exit in INIT_RC
+    local name=$1 user=$2
+    shift 2
+    INIT_RC=0
+    docker exec -u "$user" -w / "$NAME" factoryctl init "$@" </dev/null >"$WORK/$name.out" 2>&1 || INIT_RC=$?
+    say "   $name: init $* (as $user, exit $INIT_RC):"
+    sed 's/^/   | /' "$WORK/$name.out"
+}
+doctor_row() { # doctor_row <row> <build>: root's doctor line for the row (without the mark's colour)
+    as_root "factoryctl doctor $2 2>&1" | grep -E "^[^ ]* $1" || true
+}
+as_root 'sed -e "s/^title = .*/title = \"Container test, second build\"/" -e "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" /etc/factoryctl/builds/m39.toml > /tmp/m40.toml; chmod 0644 /tmp/m40.toml'
+M40_SUM=$(in_c sha256sum /tmp/m40.toml | cut -d' ' -f1)
+
+# I2 first (nothing installed yet): every subcommand as the driver user refuses, writes nothing.
+before=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
+refused=yes
+for args in "config file m40 /tmp/m40.toml" "config ask m40" "units m40" "credentials m40" "settings"; do
+    init_run init-refused driver $args
+    { [ "$INIT_RC" = 1 ] && grep -q 'run it with sudo' "$WORK/init-refused.out"; } || refused=no
+done
+after=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
+check "I2. every init subcommand as the driver user: exit 1, 'run it with sudo', nothing written" \
+    sh -c "[ '$refused' = yes ] && [ \"\$1\" = \"\$2\" ]" _ "$before" "$after"
+
+# I1: init config file from the container's own config text.
+init_run init-config root config file m40 /tmp/m40.toml
+config_stat=$(in_c stat -c '%U:%G %a' /etc/factoryctl/builds/m40.toml)
+config_row=$(doctor_row config m40)
+say "   m40.toml: $config_stat; doctor m40: $config_row"
+check "I1. init config file installs the config: exit 0, root:root 0644, identical to the file" \
+    sh -c "[ '$INIT_RC' = 0 ] && [ '$config_stat' = 'root:root 644' ] && [ \"\$(docker exec '$NAME' sha256sum /etc/factoryctl/builds/m40.toml | cut -d' ' -f1)\" = '$M40_SUM' ]"
+check "I1. doctor m40: ✓ config" starts_with "$config_row" "✓ config"
+
+# I3: a different config over the installed one, without a terminal: refused, the file unchanged.
+as_root 'sed "s/^title = .*/title = \"Another title\"/" /tmp/m40.toml > /tmp/m40-other.toml'
+init_run init-config-other root config file m40 /tmp/m40-other.toml
+check "I3. init config file with a different config and no terminal: exit 1, the installed file unchanged" \
+    sh -c "[ '$INIT_RC' = 1 ] && [ \"\$(docker exec '$NAME' sha256sum /etc/factoryctl/builds/m40.toml | cut -d' ' -f1)\" = '$M40_SUM' ]"
+
+# I4: the installed config passes run's check 1 (the driver user runs it; later checks fail
+# without the network, and nothing is asserted of them).
+as_driver 'timeout 60 factoryctl run foreground m40 </dev/null' >"$WORK/run-m40.out" 2>&1 || true
+say "   run foreground m40 (the first lines):"
+head -n 8 "$WORK/run-m40.out" | sed 's/^/   | /'
+check "I4. run foreground m40: no complaint about the config (check 1)" \
+    sh -c "! grep -qE 'm40\.toml|symbolic link|must be a plain file|is not a user on this system' '$WORK/run-m40.out'"
+as_driver "rm -rf $(dirname "$STATE")/m40" || true
+
+# I5: init units writes what doctor renders.
+init_run init-units root units m40
+as_root 'systemctl daemon-reload'
+units_row=$(doctor_row units m40)
+say "   doctor m40: $units_row"
+check "I5. init units: exit 0, both units written, and doctor m40's units row has no difference" \
+    sh -c "[ '$INIT_RC' = 0 ] && docker exec '$NAME' test -f /etc/systemd/system/factoryctl-session-m40.socket && docker exec '$NAME' test -f '/etc/systemd/system/factoryctl-session-m40@.service'" 
+check "I5. doctor m40: ✓ units" starts_with "$units_row" "✓ units"
+
+# I6: init credentials makes the folders root 0700, lists what is missing; with the files placed
+# the root half's credential files row passes.
+init_run init-creds root credentials m40
+cred_modes=$(in_c stat -c '%n %U:%G %a' /etc/factoryctl/credentials /etc/factoryctl/credentials/m40 /etc/factoryctl/credentials/m40/ssh | tr '\n' ';')
+say "   folders: $cred_modes"
+check "I6. init credentials: exit 0, the folders root:root 0700" \
+    [ "$INIT_RC $cred_modes" = "0 /etc/factoryctl/credentials root:root 700;/etc/factoryctl/credentials/m40 root:root 700;/etc/factoryctl/credentials/m40/ssh root:root 700;" ]
+missing_ok() {
+    local id
+    for id in claude-token gh-token signing-key ssh-github-m39 ssh-github-Repo.x; do
+        grep -q "^  $id: missing" "$WORK/init-creds.out" || return 1
+    done
+}
+check "I6. the output lists every missing credential, none present" missing_ok
+as_root "cp -a $CREDS/. /etc/factoryctl/credentials/m40/"
+init_run init-creds-again root credentials m40
+cred_row=$(doctor_row 'credential files' m40)
+say "   doctor m40: $cred_row"
+creds_placed_ok() {
+    [ "$INIT_RC" = 0 ] && ! grep -q missing "$WORK/init-creds-again.out" && starts_with "$cred_row" "✓ credential files"
+}
+check "I6. with the files placed: init credentials lists them present, and doctor m40: ✓ credential files" creds_placed_ok
+
+# I7: init settings keeps an owner's key and sets the guard's entries and the builds' plugins.
+# The container has no managed settings of its own; this one is made by hand, with an owner key
+# and no plugins, and then merged into at a pseudo-terminal (a change to an existing file asks).
+as_root 'install -d -m 0755 /etc/claude-code && printf "{\n  \"ownerKey\": \"keep-me\",\n  \"enabledPlugins\": {\"other@market\": true}\n}\n" > /etc/claude-code/managed-settings.json && chmod 0644 /etc/claude-code/managed-settings.json'
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings' /dev/null <<<"y" >"$WORK/init-settings.out" 2>&1 || true
+say "   init settings at a terminal:"
+tr -d '\r' <"$WORK/init-settings.out" | sed 's/^/   | /'
+kept=$(in_c sh -c 'grep -c keep-me /etc/claude-code/managed-settings.json || true')
+ms_row=$(doctor_row 'managed settings' m40)
+say "   doctor m40: $ms_row"
+check "I7. init settings: the owner's key is kept" [ "$kept" = 1 ]
+settings_ok() {
+    in_c grep -q 'fixture@market' /etc/claude-code/managed-settings.json && starts_with "$ms_row" "✓ managed settings"
+}
+check "I7. doctor m40: ✓ managed settings with the fixture's plugin" settings_ok
+as_root 'sed -i "s/fixture@market/other@market/" /etc/claude-code/managed-settings.json'
+ms_bad=$(doctor_row 'managed settings' m40)
+say "   without the plugin: $ms_bad"
+check "I7. with an enabledPlugins that lacks the fixture's plugin: ✗ managed settings naming it" \
+    glob "$ms_bad" '✗ managed settings*fixture@market*'
+
+# What the section made is removed.
+as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload'
 
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
 # step run by hand as root (outside the unit: it reads the same real folders).

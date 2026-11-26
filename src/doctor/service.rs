@@ -9,14 +9,16 @@ use super::probe::{
 use super::report::Report;
 use super::sys::Sys;
 use crate::commands::version::TESTED_CLAUDE_CODE;
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, HomeLookup, load_all};
+use crate::guard::CONFIG_DIR;
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
 use crate::service::root_step::check_read_only_source;
 use crate::units::{render_service, render_socket};
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DRIVERS_GROUP: &str = "factoryctl-drivers";
 const GIT: &str = "/usr/bin/git";
@@ -25,8 +27,7 @@ const REINSTALL: &str = "the installed unit differs from what factoryctl renders
      (factoryctl setup prints how)";
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    let service_text = units(sys, cfg, r);
-    credentials_named(service_text.as_deref(), cfg, r);
+    units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
     credentials_folder(sys, cfg, r);
@@ -53,8 +54,8 @@ fn first_difference(installed: &str, rendered: &str) -> String {
     )
 }
 
-/// The `units` row; returns the installed service's text when it could be read.
-fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) -> Option<String> {
+/// The `units` row.
+fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let mut problems = Vec::new();
     let read = |name: &str, problems: &mut Vec<String>| {
         let shown = format!("{UNIT_DIR}/{name}");
@@ -98,8 +99,8 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) -> Option<String> {
                 cfg.build_user
             )),
             Some(b) => {
-                let ids = probe::unit_credential_ids(installed);
-                match render_service(cfg, &b.home, b.uid, b.gid, &ids) {
+                // The ids are the config's: the one statement of what a session loads.
+                match render_service(cfg, &b.home, b.uid, b.gid, &cfg.home.credentials) {
                     Ok(want) if want == *installed => {}
                     Ok(want) => problems.push(format!(
                         "{service_name}: {REINSTALL}.{}",
@@ -118,43 +119,6 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) -> Option<String> {
     }
     for p in problems {
         r.fail("units", &p);
-    }
-    service_text
-}
-
-fn credentials_named(service: Option<&str>, cfg: &BuildConfig, r: &mut Report) {
-    let unit = probe::service_unit(&cfg.name);
-    let Some(text) = service else {
-        r.fail(
-            "credentials named",
-            &format!("{unit} could not be read (see units), so this check could not be made."),
-        );
-        return;
-    };
-    let ids = probe::unit_credential_ids(text);
-    let mut problems = Vec::new();
-    for id in ["claude-token", "gh-token", "signing-key"] {
-        if !ids.iter().any(|i| i == id) {
-            problems.push(format!(
-                "{unit} does not load {id}. Add it to the credentials folder and reinstall the \
-                 unit (factoryctl setup prints how)."
-            ));
-        }
-    }
-    if !ids
-        .iter()
-        .any(|i| i.strip_prefix("ssh-").is_some_and(|a| !a.is_empty()))
-    {
-        problems.push(format!(
-            "{unit} loads no ssh-<alias> key, so a session cannot reach the repository. Add one \
-             and reinstall the unit (factoryctl setup prints how)."
-        ));
-    }
-    if problems.is_empty() {
-        r.pass("credentials named", &ids.join(", "));
-    }
-    for p in problems {
-        r.fail("credentials named", &p);
     }
 }
 
@@ -495,13 +459,33 @@ fn managed_settings(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     if let Err(e) = build_user_reads(sys, cfg, MANAGED_SETTINGS) {
         problems.push(e);
     }
-    problems.extend(probe::managed_settings_problems(&v));
+    match builds_plugins(sys) {
+        Ok(plugins) => problems.extend(probe::managed_settings_problems(&v, &plugins)),
+        Err(e) => problems.push(format!("cannot read the builds' plugins: {e}")),
+    }
     if problems.is_empty() {
         r.pass("managed settings", "");
     }
     for p in problems {
         r.fail("managed settings", &p);
     }
+}
+
+/// The account database as the config loader's home lookup.
+struct UsersHomes<'a>(&'a dyn super::sys::Users);
+
+impl HomeLookup for UsersHomes<'_> {
+    fn home(&self, user: &str) -> Option<PathBuf> {
+        self.0.user(user).map(|u| u.home)
+    }
+}
+
+/// The union of every installed build's `[guard] plugins`; `Err` the sentence when any config
+/// cannot be loaded.
+fn builds_plugins(sys: &Sys) -> Result<BTreeSet<String>, String> {
+    let dir = sys.at(CONFIG_DIR);
+    let builds = load_all(&dir, &UsersHomes(sys.users)).map_err(|e| e.to_string())?;
+    Ok(builds.into_iter().flat_map(|b| b.plugins).collect())
 }
 
 fn git_system_config(sys: &Sys, r: &mut Report) {

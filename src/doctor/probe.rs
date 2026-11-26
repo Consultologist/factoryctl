@@ -7,6 +7,7 @@ use crate::guard::tools::MCP_READ_SERVERS;
 use crate::service::home::check_tool_owned_by;
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -32,17 +33,6 @@ pub fn socket_unit(build: &str) -> String {
 /// `factoryctl-session-<build>@.service`.
 pub fn service_unit(build: &str) -> String {
     format!("factoryctl-session-{build}@.service")
-}
-
-/// The ids of the installed service's `LoadCredential=` lines, in order. Shared by
-/// service.rs, root.rs and info.
-pub fn unit_credential_ids(unit_text: &str) -> Vec<String> {
-    unit_text
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix("LoadCredential="))
-        .map(|v| v.split(':').next().unwrap_or("").trim().to_string())
-        .filter(|id| !id.is_empty())
-        .collect()
 }
 
 /// Whether the program at `path` (absolute) may be run by `doctor` or `info`: it, every folder
@@ -219,8 +209,11 @@ pub fn file_meta_ok(sys: &Sys, shown: &str, m: &std::fs::Metadata) -> Result<(),
 }
 
 /// What the managed settings `v` get wrong: one sentence per key, naming the key and the value
-/// expected. Empty when every rule holds. `enabledPlugins` is not checked (ruling R5).
-pub fn managed_settings_problems(v: &Value) -> Vec<String> {
+/// expected. Empty when every rule holds. `plugins` is the union of every build's `[guard]
+/// plugins`: `enabledPlugins` must force-enable exactly those, each `true` (an object of
+/// `plugin@marketplace` to a Boolean, checked against the docs on 2026-11-26, see
+/// reference/claude-code-notes.md).
+pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
     if let Err(e) = guard_hook(v) {
         out.push(e);
@@ -268,6 +261,7 @@ pub fn managed_settings_problems(v: &Value) -> Vec<String> {
         v.get("allowManagedMcpServersOnly"),
         Value::Bool(true),
     );
+    out.extend(enabled_plugins_problems(v.get("enabledPlugins"), plugins));
     if !matches!(v.get("disableAllHooks"), None | Some(Value::Bool(false))) {
         out.push(
             "disableAllHooks must be absent or false: in the managed settings it turns the \
@@ -375,4 +369,62 @@ fn guard_hook(v: &Value) -> Result<(), String> {
          docs/guard-hook.md shows.",
         first_problem.unwrap_or_default().join("; ")
     ))
+}
+
+/// What is wrong with `enabledPlugins` against the plugins the builds name.
+fn enabled_plugins_problems(got: Option<&Value>, plugins: &BTreeSet<String>) -> Vec<String> {
+    let list = || plugins.iter().cloned().collect::<Vec<_>>().join(", ");
+    let want_all = || {
+        if plugins.is_empty() {
+            "absent or empty".to_string()
+        } else {
+            format!("{{{}}}, each true", list())
+        }
+    };
+    let mut out = Vec::new();
+    let map = match got {
+        None if plugins.is_empty() => return out,
+        None => {
+            out.push(format!(
+                "enabledPlugins must force-enable the builds' plugins ({}), each true. Add it \
+                 to the managed settings.",
+                list()
+            ));
+            return out;
+        }
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            out.push(format!(
+                "enabledPlugins must be an object of plugin@marketplace to true: {}.",
+                want_all()
+            ));
+            return out;
+        }
+    };
+    for p in plugins {
+        match map.get(p) {
+            Some(Value::Bool(true)) => {}
+            Some(other) => out.push(format!(
+                "enabledPlugins has {p} as {other}: it must be true, since a build's [guard] \
+                 plugins names it. Set it to true."
+            )),
+            None => out.push(format!(
+                "enabledPlugins is missing {p}, which a build's [guard] plugins names. Add it \
+                 as true."
+            )),
+        }
+    }
+    // A `false` outside the union blocks that plugin at every scope: the owner's choice, kept.
+    for (k, _) in map
+        .iter()
+        .filter(|(k, v)| !plugins.contains(*k) && **v != Value::Bool(false))
+    {
+        out.push(format!(
+            "enabledPlugins names {k}, which no build's [guard] plugins lists: the managed \
+             settings must force-enable exactly the builds' plugins (a plugin outside them may \
+             only be false, which blocks it). Remove it, set it to false, or add it to a \
+             build's plugins."
+        ));
+    }
+    out
 }

@@ -53,7 +53,7 @@ fn gpg_homedir_ignores_tmpdir() {
         ("tmp", 0o1777),
         ("etc", 0o755),
         ("etc/factoryctl", 0o755),
-        ("etc/factoryctl/credentials", 0o755),
+        ("etc/factoryctl/credentials", 0o700),
         ("etc/factoryctl/credentials/m39", 0o700),
         ("usr", 0o755),
         ("usr/bin", 0o755),

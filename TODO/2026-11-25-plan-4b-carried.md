@@ -1,0 +1,112 @@
+# Carried from plan 4b (2026-11-26)
+
+What plan 4b (`init`: `config ask|file`, `units`, `credentials`, `settings`) leaves for later
+plans. Plan 4 is three plans (the owner, 2026-11-24): 4a `doctor` and `info`, 4b `init`, 4c
+`setup`. Each item says where it lands. When the `factoryctl` repository is on GitHub, each item
+becomes an issue there and this file is deleted. The earlier notes
+([4a](2026-11-24-plan-4a-carried.md),
+[3c](2026-11-24-plan-3c-carried.md), [3b](2026-11-24-plan-3b-carried.md),
+[3a](2026-11-23-plan-3a-carried.md), [2](2026-11-23-plan-2-carried.md),
+[1](2026-11-23-plan-1-carried.md)) still hold the items they gave `setup`, each named 4c.
+
+## For `setup` (plan 4c)
+
+**Decided (the owner, 2026-11-26):** `setup` **prints** these steps for the admin to run, never
+performs them; `init` does not write the template, the accounts, the tokens or `/etc/gitconfig`.
+What `setup` prints, in order, each step ending with the `doctor` row that confirms it:
+
+- [ ] **The accounts:** the driver user and the build user, their groups (`factoryctl-drivers`),
+      the driver user's read access to the build user's checkouts (an ACL), lingering for the
+      driver user.
+- [ ] **`sudo factoryctl init config ask <build>`** (or `init config file`).
+- [ ] **`sudo factoryctl init credentials <build>`, then the tokens and keys** it lists: the files
+      to put in the folders (`claude-token`, `gh-token`, `signing-key`, each `ssh/<alias>`), and
+      the reminder that neither token may write Administration, Workflows, Secrets or Actions
+      (the 4a note).
+- [ ] **`sudo factoryctl init units <build>`, then `sudo systemctl daemon-reload` and
+      `sudo systemctl enable --now factoryctl-session-<build>.socket`.**
+- [ ] **The template:** `stage config` (empty when there is no template yet), the owner's edit,
+      then `accept config`, whose checks and first baseline plan 3c built (the 3b note's first
+      baseline).
+- [ ] **`sudo factoryctl init settings`**, then the hook entry's `timeout` of 30 (plan 1 note).
+- [ ] **The rest of Decision 1's list:**
+      - `safe.bareRepository=explicit` in `/etc/gitconfig`;
+      - deny cron and `at` to the build user;
+      - the pre-filled caches and toolchains, and a root-owned `claude` at `/usr/local/bin/claude`
+        (the 3c note);
+      - no workflow grants `checks: write` (the plan 2 note);
+      - `gh`'s `git_protocol ssh` (the 4a note).
+- [ ] **The runbook skeleton** ([10](../docs/10-open-questions.md), question 4): stays **Open**.
+      `init` does not write it; `setup` could print it, or a later plan write it.
+
+## Later
+
+- [ ] **`/etc/claude-code/managed-settings.d/` drop-ins are checked by nothing.** Claude Code may
+      merge files from that folder into the managed settings, so a file there could weaken what
+      `init settings` wrote (for example a `false` for the guard's hook, or an
+      `enabledPlugins` entry). For `doctor` and `init settings`: fail or warn when the folder
+      holds a file. How drop-ins merge, and whether they can override the single file, is *to
+      verify* against Claude Code's managed-settings documentation before either is coded.
+
+- [ ] **The runbook skeleton** (docs/10 question 4), if it is not part of `setup`.
+- [ ] **The container test's findings** (`tests/container/`, 174 of 174 rows, 2026-11-26): none
+      left open by the rows; the real-token session (row 13 of plan 3c) is still the owner's to
+      run.
+- [ ] **Whether Claude Code rejects a whole managed-settings file over one malformed hook entry**
+      (*to verify*, [guard-hook.md](../docs/guard-hook.md#merging-into-an-existing-file)): `init
+      settings` keeps a hook entry it does not own as it is.
+- [ ] **`init settings` rewrites the file with sorted keys,** so a hand-written file's first diff
+      can reorder keys, reformat numbers (`1e3` becomes `1000.0`) and collapse duplicate keys. A
+      form that keeps the owner's order needs a crate feature (`preserve_order`) or a new crate,
+      which plan 4b did not add.
+- [ ] **The deferred minors of the plan 4b ledger**
+      (`.superpowers/sdd/2026-11-25-4b-init/progress.md`, the lines marked "minor (deferred)").
+      The final review fixed some (the choice literals, the units messages, the installed-config
+      reads, `owner_keys_kept` and the mixed `"*"` entry, the terminal test for the prompt); the
+      rest are listed here so none is silent:
+      - **Task 1:**
+        - the `credentials_bad_ids_refused` test's duplicate-id row should assert "twice";
+        - `plugin_bad_forms_refused` lacks a non-ASCII case (`é@m`) and a bare `@`;
+        - the check that an area id is not `HEAD` is case-sensitive, which matters on a
+          case-insensitive file system (out of scope on Linux).
+      - **Task 2:** the `config_with_plugins` test helper calls `find().unwrap()` on its fixture.
+      - **Task 3:**
+        - `write_atomic`'s cleanup removes a pre-existing temporary file on `EEXIST`; it should
+          remove only a file it opened itself;
+        - a failed `fsync` of the folder after the rename is reported as a failure without saying
+          the file was written;
+        - `read_regular`'s messages for an installed link, non-UTF-8 text and a file over 1 MiB
+          give no way forward;
+        - the diff takes memory in proportion to old lines times new lines: cap it, and show the
+          whole files above a limit;
+        - a change of the trailing newline alone shows no difference in the diff;
+        - the name check is written three times and the installed-file read twice;
+        - the `BadName` message has no full stop and no way forward.
+      - **Task 4:**
+        - no tests for hostile characters in the pair and check values, for end of input at the
+          `[y/N]` of `init config ask`, or for duplicate and bad credential ids;
+        - a type named `Default` shadows the prelude's; `Question.fixed` repeats `Kind::Fixed`;
+          `check_build_user` is a thin wrapper;
+        - two rules are still caught only at the end of the wizard: the integration branch
+          against the base branch, and the `claude_args` rules;
+        - `src/init/ask.rs` is 855 lines and could be split.
+      - **Task 6:**
+        - no tests for `ssh/` as a link or with a wrong mode, a wrong owner, or a file where a
+          folder should be;
+        - `set_permissions` after `mkdir` follows a link (a race that needs root's parent to be
+          writable; the same in `install.rs`'s `make_folder`);
+        - a credential that is a link is reported "present"; it could say "present (a link)"
+          (`doctor` fails it anyway);
+        - the `never_opens_a_credential` test's "bytes" probe could flake (about 1 in 10^8), and
+          its name overstates what an output-only test shows.
+      - **Task 7:**
+        - no tests for a non-object `hooks`, a non-list `PreToolUse` or a non-object `env`;
+        - `change_needs_terminal` asserts only `is_err`;
+        - no two-build test of the per-build `Next:` lines, and the declined test asserts only
+          `is_err`.
+      - **Task 8 (container rows):**
+        - I4 asserts an absence only, and part of its pattern holds strings the source never
+          prints, so it should also assert a positive condition;
+        - I3 checks the exit code and a hash, not the refusal's text;
+        - I7 ends its script with `|| true`; `run.sh` has trailing whitespace (line 1267) and the
+          container README has a long line.

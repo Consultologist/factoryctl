@@ -34,6 +34,7 @@ extra = []
 
 [guard]
 forbid_commands = ["az"]
+plugins = ["superpowers@claude-plugins-official"]
 
 [sessions]
 max_sessions = 8
@@ -41,6 +42,7 @@ wait_minutes = 60
 claude_args = []
 
 [home]
+credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
 binds = ["~/Projects"]
 read_only_binds = {}
 
