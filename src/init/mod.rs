@@ -3,6 +3,7 @@
 
 pub mod ask;
 pub mod install;
+pub mod units;
 
 use crate::commands::{ColorChoice, Style};
 use crate::config::{self, HomeLookup};
@@ -15,6 +16,7 @@ use std::process::ExitCode;
 pub enum InitCommand {
     ConfigFile { build: String, file: PathBuf },
     ConfigAsk { build: String },
+    Units { build: String },
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -107,7 +109,9 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         ExitCode::from(1)
     };
     let build = match &cmd {
-        InitCommand::ConfigFile { build, .. } | InitCommand::ConfigAsk { build } => build.clone(),
+        InitCommand::ConfigFile { build, .. }
+        | InitCommand::ConfigAsk { build }
+        | InitCommand::Units { build } => build.clone(),
     };
     if !config::valid_name(&build) {
         return fail(config::ConfigError::BadName { name: build }.to_string());
@@ -153,6 +157,24 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 &mut input,
                 &mut std::io::stdout(),
             )
+        }
+        InitCommand::Units { build } => {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
+            return match units::init_units_installed(
+                &t,
+                &config::SystemHomes,
+                &crate::doctor::sys::SystemUsers,
+                &build,
+                &mut confirm,
+                &mut std::io::stdout(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            };
         }
     };
     match result {

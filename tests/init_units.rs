@@ -1,0 +1,229 @@
+mod common;
+
+use common::{FIXTURE, FakeUsers, TestHomes, healthy_users};
+use factoryctl::init::install::{Confirm, Target};
+use factoryctl::init::units::{init_units, init_units_installed};
+use factoryctl::units::{render_service, render_socket};
+use std::fs;
+use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+fn uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+struct Env {
+    tmp: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Env {
+        Env {
+            tmp: tempfile::tempdir().unwrap(),
+        }
+    }
+    fn base(&self) -> PathBuf {
+        let b = self.tmp.path().join("root");
+        fs::create_dir_all(&b).unwrap();
+        b
+    }
+    fn homes(&self) -> TestHomes {
+        TestHomes(self.tmp.path().to_path_buf())
+    }
+    /// Install the fixture config under `base`, as `init config file` would have.
+    fn with_config(&self, base: &Path) {
+        let d = base.join("etc/factoryctl/builds");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("m39.toml"), FIXTURE).unwrap();
+        for f in [base.join("etc"), base.join("etc/factoryctl"), d] {
+            fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+fn socket(base: &Path) -> PathBuf {
+    base.join("etc/systemd/system/factoryctl-session-m39.socket")
+}
+fn service(base: &Path) -> PathBuf {
+    base.join("etc/systemd/system/factoryctl-session-m39@.service")
+}
+
+fn run(
+    env: &Env,
+    base: &Path,
+    users: &FakeUsers,
+    answers: Option<&str>,
+) -> (Result<(), String>, String) {
+    let t = Target { base, owner: uid() };
+    let mut out = Vec::new();
+    let homes = env.homes();
+    let r = match answers {
+        Some(a) => {
+            let mut cur = Cursor::new(a.as_bytes().to_vec());
+            init_units_installed(
+                &t,
+                &homes,
+                users,
+                "m39",
+                &mut Confirm::Ask(&mut cur),
+                &mut out,
+            )
+        }
+        None => init_units_installed(&t, &homes, users, "m39", &mut Confirm::NoTerminal, &mut out),
+    };
+    (r, String::from_utf8(out).unwrap())
+}
+
+fn wants(env: &Env, users: &FakeUsers) -> (String, String) {
+    let cfg = factoryctl::config::load_build(
+        &env.base().join("etc/factoryctl/builds"),
+        "m39",
+        &env.homes(),
+    )
+    .unwrap();
+    let b = factoryctl::doctor::sys::Users::user(users, &cfg.build_user).unwrap();
+    (
+        render_socket(&cfg).unwrap(),
+        render_service(&cfg, &b.home, b.uid, b.gid, &cfg.home.credentials).unwrap(),
+    )
+}
+
+#[test]
+fn both_written_and_equal_to_doctors_rendering() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let users = healthy_users();
+    let (r, out) = run(&env, &base, &users, None);
+    r.unwrap();
+    let (sock, svc) = wants(&env, &users);
+    assert_eq!(fs::read_to_string(socket(&base)).unwrap(), sock);
+    assert_eq!(fs::read_to_string(service(&base)).unwrap(), svc);
+    for p in [socket(&base), service(&base)] {
+        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o644);
+    }
+    assert!(out.contains("Next: sudo systemctl daemon-reload"), "{out}");
+    assert!(
+        out.contains("sudo systemctl enable --now factoryctl-session-m39.socket"),
+        "{out}"
+    );
+}
+
+#[test]
+fn credentials_come_from_the_config() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    run(&env, &base, &healthy_users(), None).0.unwrap();
+    let svc = fs::read_to_string(service(&base)).unwrap();
+    let ids: Vec<&str> = svc
+        .lines()
+        .filter_map(|l| l.strip_prefix("LoadCredential="))
+        .map(|l| l.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
+    );
+}
+
+#[test]
+fn unchanged_when_identical() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let users = healthy_users();
+    run(&env, &base, &users, None).0.unwrap();
+    let (r, out) = run(&env, &base, &users, None);
+    r.unwrap();
+    assert_eq!(out.matches("is unchanged.").count(), 2, "{out}");
+    assert!(!out.contains("Next:"), "{out}");
+}
+
+#[test]
+fn changed_service_needs_terminal() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let users = healthy_users();
+    run(&env, &base, &users, None).0.unwrap();
+    let old = fs::read_to_string(service(&base))
+        .unwrap()
+        .replace("LoadCredential=ssh-blazor:", "LoadCredential=ssh-old:");
+    fs::write(service(&base), &old).unwrap();
+    let (r, _) = run(&env, &base, &users, None);
+    let e = r.unwrap_err();
+    assert!(e.contains("no terminal"), "{e}");
+    assert_eq!(fs::read_to_string(service(&base)).unwrap(), old);
+    let (r, out) = run(&env, &base, &users, Some("y\n"));
+    r.unwrap();
+    assert!(out.contains("-LoadCredential=ssh-old:"), "{out}");
+    assert!(out.contains("+LoadCredential=ssh-blazor:"), "{out}");
+}
+
+#[test]
+fn one_declined_one_written() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let (r, out) = run(&env, &base, &healthy_users(), Some("y\nn\n"));
+    let e = r.unwrap_err();
+    assert!(e.contains("factoryctl-session-m39@.service"), "{e}");
+    assert!(!e.contains("factoryctl-session-m39.socket"), "{e}");
+    assert!(socket(&base).exists());
+    assert!(!service(&base).exists());
+    assert!(out.contains("Next:"), "{out}");
+}
+
+#[test]
+fn missing_build_user_refused() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    let users = FakeUsers {
+        users: vec![],
+        groups: vec![],
+    };
+    let (r, _) = run(&env, &base, &users, None);
+    let e = r.unwrap_err();
+    assert!(e.contains("builder"), "{e}");
+    assert!(!socket(&base).exists());
+    assert!(!service(&base).exists());
+}
+
+#[test]
+fn no_config_refused() {
+    let env = Env::new();
+    let base = env.base();
+    let (r, _) = run(&env, &base, &healthy_users(), None);
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("sudo factoryctl init config file|ask m39"),
+        "{e}"
+    );
+    assert!(!socket(&base).exists());
+}
+
+#[test]
+fn init_units_takes_a_loaded_config() {
+    let env = Env::new();
+    let base = env.base();
+    let cfg = common::fixture_build(env.tmp.path());
+    let t = Target {
+        base: &base,
+        owner: uid(),
+    };
+    let mut out = Vec::new();
+    init_units(
+        &t,
+        "m39",
+        &cfg,
+        &healthy_users(),
+        &mut Confirm::NoTerminal,
+        &mut out,
+    )
+    .unwrap();
+    assert!(socket(&base).exists());
+}

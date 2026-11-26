@@ -149,6 +149,8 @@ pub enum InitCommand {
         #[command(subcommand)]
         mode: ConfigMode,
     },
+    /// Install a build's session socket and service
+    Units(BuildArg),
 }
 
 #[derive(Subcommand)]
