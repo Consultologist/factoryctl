@@ -111,13 +111,7 @@ pub fn init_credentials_installed(
     build: &str,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let dir = t.base.join("etc/factoryctl/builds");
-    let cfg = config::load_build(&dir, build, homes).map_err(|e| {
-        format!(
-            "Cannot load the config of {build}: {e}. Install it first: sudo factoryctl init \
-             config file|ask {build}."
-        )
-    })?;
+    let cfg = install::load_installed_build(t, homes, build)?;
     credentials::init_credentials(t, &cfg, out)
 }
 

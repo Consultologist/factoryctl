@@ -133,6 +133,38 @@ pub fn read_installed(t: &Target, rel: &Path) -> Result<Option<String>, String> 
     }
 }
 
+/// The installed config of `build` (`<base>/etc/factoryctl/builds/<build>.toml`), read through
+/// [`read_installed`] (the folders checked, no link followed, a size cap, no blocking on a pipe)
+/// and then the config's own validation. "Not installed" and "installed but invalid" are told
+/// apart.
+pub fn load_installed_build(
+    t: &Target,
+    homes: &dyn crate::config::HomeLookup,
+    build: &str,
+) -> Result<crate::config::BuildConfig, String> {
+    if !crate::config::valid_name(build) {
+        return Err(crate::config::ConfigError::BadName {
+            name: build.to_string(),
+        }
+        .to_string());
+    }
+    let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
+    let shown = t.base.join(&rel);
+    let Some(text) = read_installed(t, &rel)? else {
+        return Err(format!(
+            "The config of {build} is not installed ({} is missing). Install it first: sudo \
+             factoryctl init config file|ask {build}.",
+            shown.display()
+        ));
+    };
+    crate::config::parse_build(build, &text, &shown, homes).map_err(|e| {
+        format!(
+            "The config of {build} is installed but invalid: {e}. Correct it (sudo factoryctl \
+             init config file {build} <file> installs a corrected one); nothing was written."
+        )
+    })
+}
+
 /// Reads `<file>`: a regular file (`lstat`, not a link, not a FIFO), at most 1 MiB, UTF-8.
 pub fn read_input(path: &Path) -> Result<String, String> {
     read_regular(path, &format!("The file {}", path.display()))

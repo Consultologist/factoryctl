@@ -1,8 +1,8 @@
 //! `init units <build>`: the session socket and the service template, rendered exactly as
 //! `doctor` renders them, installed through the one install path.
 
-use super::install::{Confirm, Installed, Target, install_file};
-use crate::config::{self, BuildConfig, HomeLookup};
+use super::install::{Confirm, Installed, Target, install_file, load_installed_build};
+use crate::config::{BuildConfig, HomeLookup};
 use crate::doctor::probe::{UNIT_DIR, service_unit, socket_unit};
 use crate::doctor::sys::Users;
 use crate::units::{render_service, render_socket};
@@ -18,13 +18,7 @@ pub fn init_units_installed(
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let dir = t.base.join("etc/factoryctl/builds");
-    let cfg = config::load_build(&dir, build, homes).map_err(|e| {
-        format!(
-            "Cannot load the config of {build}: {e}. Install it first: sudo factoryctl init \
-             config file|ask {build}."
-        )
-    })?;
+    let cfg = load_installed_build(t, homes, build)?;
     init_units(t, build, &cfg, users, confirm, out)
 }
 

@@ -1,7 +1,7 @@
 //! `init settings`: merge the guard's entries into Claude Code's managed settings (R10), keeping
 //! every key factoryctl does not own, and install the result through the one install path.
 
-use super::install::{Confirm, Installed, Target, install_file, read_installed};
+use super::install::{Confirm, Installed, Target, check_folders, install_file, read_installed};
 use crate::config::{self, HomeLookup};
 use crate::doctor::probe::{GUARD_COMMAND, MANAGED_SETTINGS};
 use crate::guard::tools::MCP_READ_SERVERS;
@@ -145,6 +145,16 @@ pub fn init_settings(
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    // The folders on the way are checked as for every other read (not a link, root's, not
+    // writable by others); a missing one means no build is installed.
+    let rel_dir = configs_dir.strip_prefix(t.base).unwrap_or(configs_dir);
+    if !check_folders(t, rel_dir, None)? {
+        return Err(format!(
+            "No build is installed in {}: install a build's config first (sudo factoryctl init \
+             config file|ask <build>).",
+            configs_dir.display()
+        ));
+    }
     let builds = config::load_all(configs_dir, homes).map_err(|e| {
         format!(
             "Cannot load the installed configs: {e}. Correct them, or install a build's config \
