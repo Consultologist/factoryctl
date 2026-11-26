@@ -2,6 +2,7 @@
 //! filled in or as placeholders. It runs nothing, opens no file but the build's config, and
 //! prints no secret.
 
+pub mod server;
 pub mod shell;
 
 use crate::config::{self, BuildConfig, Notify, SystemHomes};
@@ -210,9 +211,12 @@ impl Values {
     }
 }
 
-/// The steps, in order. Empty until the steps are written.
-pub fn steps(_v: &Values) -> Vec<Step> {
-    Vec::new()
+/// The steps, in order. Step 12 (`server::caches`) is appended here for now; it moves after
+/// steps 7 to 11 when they are written.
+pub fn steps(v: &Values) -> Vec<Step> {
+    let mut all = server::steps(v);
+    all.extend(server::caches(v));
+    all
 }
 
 /// Writes the heading, the placeholder note when `v` holds placeholders, then each step, with
@@ -354,7 +358,7 @@ mod tests {
         ] {
             assert!(!text.contains(word), "{word}");
         }
-        assert!(text.contains("<builder>") || v.builder == "<builder>");
+        assert!(text.contains("<builder>"));
     }
 
     #[test]
