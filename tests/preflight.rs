@@ -32,6 +32,10 @@ struct FakeMeta {
     driver_known: bool,
     /// The config file is a symbolic link.
     symlink: bool,
+    /// `lstat` of the config fails (and so does `stat`).
+    unreadable: bool,
+    /// The user lookup itself fails.
+    lookup_error: bool,
     /// Other paths' owner and mode (the config's folders); any path not here is root's, 0755.
     folders: Vec<(PathBuf, (u32, u32))>,
 }
@@ -44,6 +48,8 @@ impl FakeMeta {
             current: DRIVER_UID,
             driver_known: true,
             symlink: false,
+            unreadable: false,
+            lookup_error: false,
             folders: Vec::new(),
         }
     }
@@ -54,6 +60,9 @@ impl ConfigMeta for FakeMeta {
         if let Some((_, om)) = self.folders.iter().find(|(p, _)| p == path) {
             return Ok(*om);
         }
+        if self.unreadable && path.extension().is_some_and(|e| e == "toml") {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         if path.extension().is_some_and(|e| e == "toml") {
             Ok((self.owner, self.mode))
         } else {
@@ -61,7 +70,18 @@ impl ConfigMeta for FakeMeta {
         }
     }
     fn is_symlink(&self, _path: &Path) -> io::Result<bool> {
+        if self.unreadable {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         Ok(self.symlink)
+    }
+    fn uid_lookup(&self, user: &str) -> Result<Option<u32>, String> {
+        if self.lookup_error {
+            return Err(format!(
+                "Cannot look up the user {user}: the name service failed."
+            ));
+        }
+        Ok(self.uid_of(user))
     }
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver" && self.driver_known).then_some(DRIVER_UID)
@@ -403,6 +423,41 @@ fn config_symlink_refused() {
     named(
         &errs,
         &["m39.toml", "symbolic link", "plain file owned by root"],
+    );
+}
+
+/// One "Cannot read" for the config, not two: `lstat` and `stat` fail on the same path.
+#[test]
+fn an_unreadable_config_is_one_message() {
+    let w = World::new();
+    let meta = FakeMeta {
+        unreadable: true,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    let reads: Vec<&String> = errs.iter().filter(|e| e.contains("Cannot read")).collect();
+    assert_eq!(reads.len(), 1, "{errs:#?}");
+    assert!(reads[0].contains("m39.toml") && reads[0].contains("Check that the file exists"));
+}
+
+/// A user lookup that fails is reported as a failed lookup, not as a user that does not exist.
+#[test]
+fn a_failed_user_lookup_is_not_a_missing_user() {
+    let w = World::new();
+    let meta = FakeMeta {
+        lookup_error: true,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("Cannot look up the user driver")),
+        "{errs:#?}"
+    );
+    assert!(
+        !errs
+            .iter()
+            .any(|e| e.contains("is not a user on this system"))
     );
 }
 

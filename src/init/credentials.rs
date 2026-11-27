@@ -310,6 +310,13 @@ pub fn init_credentials(
     for id in &cfg.home.credentials {
         let path = build_dir.join(credential_file(id));
         match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => writeln!(
+                out,
+                "  {id}: present (a link) ({shown}). A link is never followed: replace it with a \
+                 regular file (`sudo rm {shown}`, then install the credential).",
+                shown = path.display()
+            )
+            .map_err(werr)?,
             Ok(_) => writeln!(out, "  {id}: present ({})", path.display()).map_err(werr)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => writeln!(
                 out,
@@ -320,7 +327,10 @@ pub fn init_credentials(
             )
             .map_err(werr)?,
             Err(e) => {
-                return Err(format!("Cannot read {}: {e}.", path.display()));
+                return Err(format!(
+                    "Cannot read {}: {e}. Check it and the folders above it, then run this again.",
+                    path.display()
+                ));
             }
         }
     }

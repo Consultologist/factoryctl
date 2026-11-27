@@ -394,6 +394,23 @@ fn lists_present_and_missing() {
     assert!(!out.contains("secret-value"), "{out}");
 }
 
+/// A credential that is a link is reported as one, never followed.
+#[test]
+fn a_linked_credential_is_reported_as_a_link() {
+    let env = Env::new();
+    let base = env.base();
+    run(&env, &base, &ALL).0.unwrap();
+    let f = cred(&base).join("m39/gh-token");
+    std::os::unix::fs::symlink("/etc/hostname", &f).unwrap();
+    let (r, out) = run(&env, &base, &ALL);
+    r.unwrap();
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("  gh-token: present (a link)") && l.contains("never followed")),
+        "{out}"
+    );
+}
+
 #[test]
 fn never_opens_a_credential() {
     let env = Env::new();

@@ -82,6 +82,11 @@ pub trait ConfigMeta {
     }
     /// The uid of a user by name; `None` when there is no such user (or it cannot be told).
     fn uid_of(&self, user: &str) -> Option<u32>;
+    /// [`uid_of`](Self::uid_of), but a failed lookup is an error, not a missing user. The
+    /// default trusts `uid_of`.
+    fn uid_lookup(&self, user: &str) -> Result<Option<u32>, String> {
+        Ok(self.uid_of(user))
+    }
     /// A user's home by name; `None` when there is no such user. [`check_accounts`] compares it
     /// with the home the config declares.
     fn home_of(&self, user: &str) -> Option<std::path::PathBuf>;
@@ -111,6 +116,15 @@ impl ConfigMeta for SystemMeta {
         match nix::unistd::User::from_name(user) {
             Ok(Some(u)) => Some(u.uid.as_raw()),
             _ => None,
+        }
+    }
+    fn uid_lookup(&self, user: &str) -> Result<Option<u32>, String> {
+        match nix::unistd::User::from_name(user) {
+            Ok(found) => Ok(found.map(|u| u.uid.as_raw())),
+            Err(e) => Err(format!(
+                "Cannot look up the user {user}: {e}. Check the system's user database (the \
+                 name service and its logs), then run this again."
+            )),
         }
     }
     fn home_of(&self, user: &str) -> Option<std::path::PathBuf> {
@@ -499,17 +513,25 @@ fn named_or_unnamed(what: &str, found: Vec<String>, transient: bool, problems: &
 fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
     let mut problems = Vec::new();
     let path = p.config_path.display();
+    let mut unreadable = false;
     match meta.is_symlink(p.config_path) {
         Ok(false) => {}
         Ok(true) => problems.push(format!(
             "{path} is a symbolic link; the config must be a plain file owned by root. Replace \
              the link with the file itself."
         )),
-        Err(e) => problems.push(format!(
-            "Cannot read {path}: {e}. Check that the file exists and the driver user can read it."
-        )),
+        Err(e) => {
+            // One message: `root_only` would only repeat that the same path cannot be read.
+            unreadable = true;
+            problems.push(format!(
+                "Cannot read {path}: {e}. Check that the file exists and the driver user can read \
+                 it."
+            ));
+        }
     }
-    root_only(meta, p.config_path, &mut problems);
+    if !unreadable {
+        root_only(meta, p.config_path, &mut problems);
+    }
     let folder = p.config_path.parent();
     let parent = folder.and_then(Path::parent);
     match (folder, parent) {
@@ -523,19 +545,21 @@ fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
     }
     let user = &p.cfg.driver_user;
     let current = meta.current_uid();
-    match meta.uid_of(user) {
-        Some(uid) if uid == current => {}
-        Some(uid) => problems.push(format!(
+    let found = meta.uid_lookup(user);
+    match &found {
+        Err(e) => problems.push(e.clone()),
+        Ok(Some(uid)) if *uid == current => {}
+        Ok(Some(uid)) => problems.push(format!(
             "`run` is running as uid {current}, not as the driver user {user} (uid {uid}): run it \
              as {user}."
         )),
-        None => problems.push(format!(
+        Ok(None) => problems.push(format!(
             "The driver user {user} (accounts.driver in {path}) is not a user on this system: \
              run sudo factoryctl init accounts {}, or correct the setting.",
             p.cfg.name
         )),
     }
-    if meta.uid_of(user).is_some()
+    if matches!(found, Ok(Some(_)))
         && let Err(e) = check_accounts(p.cfg, &MetaHomes(meta))
     {
         problems.push(e);

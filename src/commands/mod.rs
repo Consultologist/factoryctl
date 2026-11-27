@@ -61,9 +61,10 @@ pub fn lock_dir_for(
     cfg: &BuildConfig,
     meta: &dyn ConfigMeta,
 ) -> Result<std::path::PathBuf, String> {
-    let uid = meta.uid_of(&cfg.driver_user).ok_or_else(|| {
+    let uid = meta.uid_lookup(&cfg.driver_user)?.ok_or_else(|| {
         format!(
-            "The driver user {} of build {} does not exist.",
+            "The driver user {} of build {} does not exist. Create it (`sudo factoryctl init \
+             accounts {1}`) or correct accounts.driver.",
             cfg.driver_user, cfg.name
         )
     })?;
@@ -76,9 +77,10 @@ impl Env<'_> {
     /// `factoryctl`.
     pub fn require_driver_user(&self, again: &str) -> Result<(), String> {
         let driver = &self.cfg.driver_user;
-        match self.meta.uid_of(driver) {
+        match self.meta.uid_lookup(driver)? {
             None => Err(format!(
-                "The driver user {driver} of build {} does not exist.",
+                "The driver user {driver} of build {} does not exist. Create it (`sudo factoryctl \
+                 init accounts {0}`) or correct accounts.driver.",
                 self.cfg.name
             )),
             Some(uid) if uid == self.meta.current_uid() => Ok(()),

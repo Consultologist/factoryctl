@@ -76,7 +76,7 @@ pub enum ConfigError {
     #[error("{}: {problem}", path.display())]
     Invalid { path: PathBuf, problem: String },
     #[error(
-        "\"{name}\" is not a valid build name: it must start with a letter or digit and hold only letters, digits, '.', '_' and '-'"
+        "\"{name}\" is not a valid build name. Use letters, digits and ._-, not starting with . _ or -."
     )]
     BadName { name: String },
     #[error("no build configurations (*.toml) in {}", dir.display())]
@@ -347,7 +347,7 @@ pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
                     return Err(ConfigError::Invalid {
                         path: path.clone(),
                         problem: format!(
-                            "\"{stem}\" is not a valid build name (letters, digits, '.', '_', '-', starting with a letter or digit)"
+                            "\"{stem}\" is not a valid build name. Use letters, digits and ._-, not starting with . _ or -; rename the file."
                         ),
                     });
                 }

@@ -381,7 +381,12 @@ fn load_build_refuses_bad_names() {
     for name in ["", "a/b", "..", ".hidden", "a b"] {
         match load_build(dir.path(), name) {
             Err(e @ ConfigError::BadName { .. }) => {
-                assert!(e.to_string().contains("build name"), "{name:?}: {e}")
+                assert!(e.to_string().contains("build name"), "{name:?}: {e}");
+                assert!(
+                    e.to_string()
+                        .ends_with("Use letters, digits and ._-, not starting with . _ or -."),
+                    "{name:?}: {e}"
+                )
             }
             other => panic!("{name:?} should be refused, got {other:?}"),
         }

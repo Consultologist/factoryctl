@@ -35,7 +35,12 @@ fn not_newer_writes_nothing() {
     let probe = Probe(Ok(Some(TESTED_CLAUDE_CODE.into())));
     claude_version("m39", &root, me(), &probe, Confirm::NoTerminal, &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("nothing to accept"), "{text}");
+    assert_eq!(
+        text.trim_end(),
+        format!(
+            "Claude Code {TESTED_CLAUDE_CODE} is not newer than {TESTED_CLAUDE_CODE}: nothing to accept."
+        )
+    );
     assert!(!root.exists());
 }
 

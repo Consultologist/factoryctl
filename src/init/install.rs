@@ -200,8 +200,8 @@ pub fn read_input(path: &Path) -> Result<String, String> {
 }
 
 fn read_regular(path: &Path, what: &str) -> Result<String, String> {
-    let shown = path.display();
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    let shown = path.display().to_string();
+    let meta = fs::symlink_metadata(path).map_err(|e| cannot_read(&shown, &e))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "{what} is a link: init never follows a link. Name the file itself."
@@ -218,10 +218,8 @@ fn read_regular(path: &Path, what: &str) -> Result<String, String> {
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
-        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+        .map_err(|e| cannot_read(&shown, &e))?;
+    let meta = file.metadata().map_err(|e| cannot_read(&shown, &e))?;
     if !meta.is_file() {
         return Err(format!(
             "{what} is not a regular file: name a regular file."
@@ -238,11 +236,23 @@ fn read_regular(path: &Path, what: &str) -> Result<String, String> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+        .map_err(|e| cannot_read(&shown, &e))?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(too_big());
     }
-    String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 text."))
+    String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "{what} is not UTF-8 text: save it as UTF-8 (no other encoding), then run this again."
+        )
+    })
+}
+
+/// The sentence for a read that failed: what failed and what to check.
+fn cannot_read(shown: &str, e: &std::io::Error) -> String {
+    format!(
+        "Cannot read {shown}: {e}. Check that it exists and that this user may read it, then run \
+         this again."
+    )
 }
 
 /// Whether the installed file is owned by `t.owner` with mode exactly 0644.
@@ -356,23 +366,45 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
             )
         })?;
     let result = (|| {
-        f.write_all(text.as_bytes())
-            .map_err(|e| format!("Cannot write {}: {e}.", tmp.display()))?;
+        f.write_all(text.as_bytes()).map_err(|e| {
+            format!(
+                "Cannot write {}: {e}. Check the disk's free space, then run this again.",
+                tmp.display()
+            )
+        })?;
         f.set_permissions(fs::Permissions::from_mode(0o644))
-            .map_err(|e| format!("Cannot set the mode of {}: {e}.", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("Cannot sync {}: {e}.", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("Cannot move the new file onto {shown}: {e}."))?;
-        let dir = fs::File::open(folder)
-            .map_err(|e| format!("Cannot open {}: {e}.", folder.display()))?;
-        dir.sync_all()
-            .map_err(|e| format!("Cannot sync {}: {e}.", folder.display()))
+            .map_err(|e| {
+                format!(
+                    "Cannot set the mode of {}: {e}. Run this again.",
+                    tmp.display()
+                )
+            })?;
+        f.sync_all().map_err(|e| {
+            format!(
+                "Cannot sync {}: {e}. Check the disk, then run this again.",
+                tmp.display()
+            )
+        })?;
+        fs::rename(&tmp, path).map_err(|e| {
+            format!(
+                "Cannot move the new file onto {shown}: {e}. Check the folder, then run this again."
+            )
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+        return result;
     }
-    result
+    // After the rename the file is in place: a failure here says so, and is not a failed write.
+    fs::File::open(folder)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| {
+            format!(
+                "{shown} was written, but syncing {} failed: {e}. The file is in place; it may be \
+                 lost if the machine stops before the disk catches up (run `sync`).",
+                folder.display()
+            )
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

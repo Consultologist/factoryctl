@@ -344,7 +344,7 @@ fn read_input_refuses_fifo_link_and_big() {
     let bad = dir.join("bad");
     fs::write(&bad, [0xff, 0xfe]).unwrap();
     let e = read_input(&bad).unwrap_err();
-    assert!(e.contains("UTF-8"), "{e}");
+    assert!(e.contains("not UTF-8 text: save it as UTF-8"), "{e}");
 
     assert_eq!(read_input(&real).unwrap(), "x");
     assert!(read_input(&dir.join("missing")).is_err());

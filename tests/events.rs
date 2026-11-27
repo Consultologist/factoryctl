@@ -107,7 +107,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 detail: "pid 9".into(),
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":null,"reason":"stray_process","detail":"pid 9"}"#,
-            "2026-11-23 10:15:00Z  area 07: stopped for the owner, stray_process: pid 9",
+            "2026-11-23 10:15:00Z  area 07: stopped for the owner, stray_process: pid 9. End the build user's processes, or find what started them, then run the build again.",
         ),
         (
             "run_ended",

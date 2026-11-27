@@ -43,7 +43,12 @@ pub fn accepted(root: &Path, build: &str, owner: u32) -> Result<Option<String>, 
     match std::fs::symlink_metadata(root) {
         Ok(m) if m.file_type().is_dir() && root_only(&m, owner) => {}
         Ok(m) if m.file_type().is_dir() => return Err(fix(root)),
-        Ok(_) => return Err(format!("{} is not a folder", root.display())),
+        Ok(_) => {
+            return Err(format!(
+                "{0} is not a folder: move it away (`sudo mv {0} {0}.old`), then run this again.",
+                root.display()
+            ));
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", root.display())),
     }
@@ -126,7 +131,12 @@ pub fn write_accepted(root: &Path, build: &str, version: &str, owner: u32) -> Re
     let w = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     match std::fs::symlink_metadata(root) {
         Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => return Err(format!("{} is not a folder", root.display())),
+        Ok(_) => {
+            return Err(format!(
+                "{0} is not a folder: move it away (`sudo mv {0} {0}.old`), then run this again.",
+                root.display()
+            ));
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             std::fs::create_dir_all(root).map_err(|e| w(root, e))?;
         }

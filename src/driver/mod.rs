@@ -151,7 +151,11 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
 fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
     if let Err(e) = d.paths.ensure() {
         let why = format!("{}: {e}", d.paths.dir.display());
-        eprintln!("factoryctl: {why}");
+        eprintln!(
+            "factoryctl: Cannot make the state folder {}: {e}. Check that the folder above it is \
+             the driver user's, then run again.",
+            d.paths.dir.display()
+        );
         return Err(Halt::Setup(why));
     }
     let ids = &d.cfg.areas.ids;
@@ -174,7 +178,10 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             d.cfg.name,
             ids.join(", ")
         );
-        eprintln!("factoryctl: {why}");
+        eprintln!(
+            "factoryctl: {why}. Name one of the build's areas, or leave --from out to start at the \
+             first."
+        );
         return Err(Halt::Setup(why));
     };
     let todo = ids.get(start..).unwrap_or_default();

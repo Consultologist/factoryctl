@@ -86,12 +86,21 @@ pub fn take_from(paths: &StatePaths) -> Result<Option<String>, String> {
     let file = from_file(paths);
     match std::fs::read_to_string(&file) {
         Ok(text) => {
-            std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            std::fs::remove_file(&file).map_err(|e| from_problem(&file, &e))?;
             Ok(Some(text.trim().to_string()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", file.display())),
+        Err(e) => Err(from_problem(&file, &e)),
     }
+}
+
+/// The sentence for a `--from` file that cannot be read or removed.
+fn from_problem(file: &Path, e: &std::io::Error) -> String {
+    format!(
+        "Cannot use {}: {e}. It is the driver user's file in the state folder: check its owner \
+         and mode, remove it, then run again.",
+        file.display()
+    )
 }
 
 /// The part of `run foreground` after the checks: runs the driver, holding `lock` until the
@@ -168,7 +177,10 @@ fn systemctl(action: &str, build: &str) -> Result<(), String> {
                 plain(stderr.trim())
             ))
         }
-        Err(e) => Err(format!("cannot run `{shown}`: {e}")),
+        Err(e) => Err(format!(
+            "Cannot run `{shown}`: {e}. Check that systemd is installed and `systemctl` is on \
+             the driver user's path."
+        )),
     }
 }
 
@@ -417,7 +429,11 @@ fn foreground_inner(
         // No log to write `run_ended` to: printed, and notified in a background run, which
         // nobody watches, so it is never silent. The lock is released on return.
         Err(e) => {
-            let problems = [format!("{}: {e}", paths.driver_log().display())];
+            let problems = [format!(
+                "Cannot write {}: {e}. Check that the state folder is the driver user's and has \
+                 free space, then run again.",
+                paths.driver_log().display()
+            )];
             print_problems(err, &problems);
             notify_early(&setup, &problems, err);
             // Best effort, for `status`: a failure here is ignored (the error is out already).
@@ -568,7 +584,12 @@ pub fn background_with(
     drop(lock);
     // A first run has no state folder yet, and `from` is written into it.
     if let Err(e) = paths.ensure() {
-        let _ = writeln!(err, "factoryctl: {}: {e}", paths.dir.display());
+        let _ = writeln!(
+            err,
+            "factoryctl: Cannot make the state folder {}: {e}. Check that the folder above it is \
+             the driver user's, then run again.",
+            paths.dir.display()
+        );
         return 5;
     }
     let file = from_file(&paths);
@@ -580,7 +601,7 @@ pub fn background_with(
         },
     };
     if let Err(e) = left {
-        let _ = writeln!(err, "factoryctl: {}: {e}", file.display());
+        let _ = writeln!(err, "factoryctl: {}", from_problem(&file, &e));
         return 5;
     }
     if let Err(e) = enable() {
