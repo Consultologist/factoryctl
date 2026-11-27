@@ -288,12 +288,14 @@ after the current area"; its owner expected an area boundary. The two modes answ
 other modes, and also **while a session runs**: it reads the session socket with a two-second
 timeout (`WATCH_EVERY`) and looks at the stop file at each one. Every wait of the driver and the
 gate is cut into slices of the same length and looks too. On `abort` it shuts its connection to
-the session service down both ways, which ends the session (the session service's side ends
-`claude` when the driver hangs up); no sudo rule, no new privilege, and the session still cannot
-reach the stop file. The session log ends with `factoryctl: the driver ended the session (abort)`;
+the session service down both ways, which ends the session (the session service's side, which ends
+`claude` when the driver hangs up, is built with it; *to verify in the container*); no sudo rule, no new privilege, and the session still cannot
+reach the stop file. The session log ends with `factoryctl-driver: the driver ended the session (abort)`
+(`(signal)` for a signal);
 `session_ended` has `exit_code` `-1` and reason `aborted`. **No gate pass runs on the aborted
 session's work**, so nothing it left is merged on the way out; the next `run` gates the area as
-usual. The aborted session counts against the area's limit (it used one). The driver removes the
+usual. A merge already made when the abort comes is never hidden: if marking its issue built then
+fails, the run stops for the owner (`github_error`, naming the merge), not on the abort. The aborted session counts against the area's limit (it used one). The driver removes the
 stop file, writes `run_ended` with `stop_abort`, and exits 0. In a wait or between sessions there
 is nothing to end: it stops at once. With no driver running, `abort` stays pending and the next
 `run` refuses it until `stop clear`, as `area` does.

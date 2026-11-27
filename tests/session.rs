@@ -828,7 +828,7 @@ fn watch_ends_a_silent_session() {
     let logged = fs::read_to_string(&log).unwrap();
     assert_eq!(
         logged,
-        "factoryctl: ready\nworking\nfactoryctl: the driver ended the session (abort)\n"
+        "factoryctl: ready\nworking\nfactoryctl-driver: the driver ended the session (abort)\n"
     );
 }
 

@@ -333,12 +333,11 @@ fn mark_built_failure_needs_owner() {
     let got = pass(&gh, &cfg, &protected);
     assert_eq!(
         got,
-        Next::NeedsOwner(
-            OwnerReason::GithubError,
-            Some(12),
-            "PR #12 merged as merge-commit, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
+        Next::MergedNotMarked {
+            pr: 12,
+            detail: "PR #12 merged as merge-commit, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
                 .to_string()
-        )
+        }
     );
     let puts = writes(&gh)
         .iter()
@@ -523,13 +522,12 @@ fn repair_label_failure_needs_owner() {
     let gh = merged_pr(&cfg, |s| s.label = http(502, "Bad Gateway"));
     assert_eq!(
         pass(&gh, &cfg, &protected),
-        Next::NeedsOwner(
-            OwnerReason::GithubError,
-            Some(22),
-            format!(
+        Next::MergedNotMarked {
+            pr: 22,
+            detail: format!(
                 "PR #22 merged as {MERGE_COMMIT}, but marking issue #5 built failed: GitHub: Bad Gateway (HTTP 502)"
             )
-        )
+        }
     );
 }
 

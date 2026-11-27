@@ -84,6 +84,10 @@ pub enum Next {
     },
     /// Stop: the owner is needed; the PR concerned, when one is known.
     NeedsOwner(OwnerReason, Option<u64>, String),
+    /// Stop: PR `pr` is merged (by the gate in this pass, or found merged without its label),
+    /// but marking the area's issue built failed (`detail` names the merge). A `github_error`
+    /// for the owner, kept apart so that no interrupt ever hides a merge.
+    MergedNotMarked { pr: u64, detail: String },
     /// Another session; `Some` with the gate's reason and the PR it read (when there is one)
     /// when it said "not yet" (the `gate_waiting` event), `None` when there is no area issue yet.
     Session(Option<(WaitReason, Option<u64>, String)>),
@@ -159,11 +163,12 @@ pub fn area_pass(
                 head_sha,
             },
             // The merge stands; only the marking is the owner's to finish.
-            Err(e) => Next::NeedsOwner(
-                OwnerReason::GithubError,
-                Some(pr),
-                format!("PR #{pr} merged as {merge_sha}, but marking issue #{n} built failed: {e}"),
-            ),
+            Err(e) => Next::MergedNotMarked {
+                pr,
+                detail: format!(
+                    "PR #{pr} merged as {merge_sha}, but marking issue #{n} built failed: {e}"
+                ),
+            },
         },
         // The gate reads the open PR again: a "no PR" from it names none.
         GateOutcome::NotYet(WaitReason::NoPr, text) => {
@@ -197,9 +202,11 @@ fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, iss
             merge_sha,
             head_sha,
         },
-        Err(e) => github(
-            Some(pr),
-            format!("PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}"),
-        ),
+        Err(e) => Next::MergedNotMarked {
+            pr,
+            detail: format!(
+                "PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}"
+            ),
+        },
     }
 }

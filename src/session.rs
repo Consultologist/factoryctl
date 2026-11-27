@@ -523,7 +523,7 @@ fn read_reply<R: BufRead>(
     if let Some(i) = interrupted {
         let sep = if partial { "\n" } else { "" };
         let note = format!(
-            "{sep}factoryctl: the driver ended the session ({})\n",
+            "{sep}factoryctl-driver: the driver ended the session ({})\n",
             i.word()
         );
         sink(note.as_bytes())?;

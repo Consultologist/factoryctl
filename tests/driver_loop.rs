@@ -2463,28 +2463,6 @@ fn abort_cuts_every_wait_short() {
             );
             gate(gh, cfg, "07", vec![merged_ok()], "src/b.rs", "success");
         }),
-        ("marking built", |gh, cfg, _, _| {
-            issues(gh, cfg, vec![vec![issue(cfg, "07", &[])]]);
-            gh.on(Method::Get, &pulls_path(cfg, "07", "open"), Ok(json!([])));
-            gh.on(
-                Method::Get,
-                &pulls_path(cfg, "07", "closed"),
-                Ok(json!([{"number": pr_no("07"), "merged_at": "2026-11-20T10:00:00Z"}])),
-            );
-            gh.on(
-                Method::Get,
-                &format!("{R}/pulls/{}", pr_no("07")),
-                Ok(json!({"number": pr_no("07"), "merge_commit_sha": MERGE_SHA, "head": {"sha": HEAD}})),
-            );
-            gh.on(
-                Method::Post,
-                &format!("{R}/issues/{}/labels", issue_no("07")),
-                Err(GhError {
-                    status: Some(502),
-                    message: "Bad Gateway".into(),
-                }),
-            );
-        }),
         ("tamper read", |gh, cfg, _, parts| {
             issues(gh, cfg, vec![vec![]]);
             parts.tamper = FakeTamper(Scripted::new(vec![Err(TamperFailure::Read("502".into()))]));
@@ -2663,4 +2641,77 @@ fn watch_reads_the_stop_file() {
     std::fs::write(w.paths.stop(), "garbage").unwrap();
     assert_eq!(watch.check(), None);
     assert_eq!(watch.check(), None, "printed once, still no interrupt");
+}
+
+/// A merge already made when an abort comes is never hidden: marking its issue built fails
+/// (its retry cut short by the abort), and the run stops for the owner, naming the merge, both
+/// when the gate merged in this pass and when a merged PR was found without its label.
+#[test]
+fn abort_never_hides_a_merge() {
+    type Setup = fn(&mut FakeGh, &BuildConfig);
+    let rows: Vec<(&str, Setup)> = vec![
+        ("merged by the gate", |gh, cfg| {
+            issues(gh, cfg, vec![vec![issue(cfg, "07", &[])]]);
+            // The marking's first try fails (scripted before the gate's answers).
+            gh.on(
+                Method::Post,
+                &format!("{R}/issues/{}/labels", issue_no("07")),
+                Err(GhError {
+                    status: Some(502),
+                    message: "Bad Gateway".into(),
+                }),
+            );
+            gate_passes(gh, cfg, "07", vec![merged_ok()]);
+        }),
+        ("found merged, repaired", |gh, cfg| {
+            issues(gh, cfg, vec![vec![issue(cfg, "07", &[])]]);
+            gh.on(Method::Get, &pulls_path(cfg, "07", "open"), Ok(json!([])));
+            gh.on(
+                Method::Get,
+                &pulls_path(cfg, "07", "closed"),
+                Ok(json!([{"number": pr_no("07"), "merged_at": "2026-11-20T10:00:00Z"}])),
+            );
+            gh.on(
+                Method::Get,
+                &format!("{R}/pulls/{}", pr_no("07")),
+                Ok(json!({"number": pr_no("07"), "merge_commit_sha": MERGE_SHA, "head": {"sha": HEAD}})),
+            );
+            gh.on(
+                Method::Post,
+                &format!("{R}/issues/{}/labels", issue_no("07")),
+                Err(GhError {
+                    status: Some(502),
+                    message: "Bad Gateway".into(),
+                }),
+            );
+        }),
+    ];
+    for (name, setup) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        setup(&mut gh, &w.cfg);
+        w.clock.interrupt.set(Some(Interrupt::Abort));
+        let starter = FakeStarter::new();
+        let parts = Parts::good();
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        assert_eq!(w.clock.sleeps(), [MINUTE], "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::GithubError, "row {name}");
+        assert!(
+            detail.contains(&format!("PR #{} merged as {MERGE_SHA}", pr_no("07"))),
+            "row {name}: {detail}"
+        );
+        assert!(
+            parts
+                .notifier
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, m)| m.contains(MERGE_SHA)),
+            "row {name}: the owner is notified"
+        );
+        assert!(starter.calls().is_empty(), "row {name}");
+    }
 }

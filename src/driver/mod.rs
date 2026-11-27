@@ -216,7 +216,8 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         let last = d.paths.last_session_start(area);
         let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, last);
         // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
-        // that might have cleared): the run ends on the interrupt instead.
+        // that might have cleared): the run ends on the interrupt instead. A merge whose marking
+        // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
         if let Next::Session(_) | Next::NeedsOwner(OwnerReason::GithubError, ..) = next
             && let Some(i) = d.clock.interrupted()
         {
@@ -249,6 +250,9 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 return Ok(());
             }
             Next::NeedsOwner(r, pr, text) => return owner_pr(d, area, r, pr, text),
+            Next::MergedNotMarked { pr, detail } => {
+                return owner_pr(d, area, OwnerReason::GithubError, Some(pr), detail);
+            }
             Next::Session(wait) => wait,
         };
         if let Some((reason, pr, detail)) = wait {
