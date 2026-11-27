@@ -824,3 +824,39 @@ fn merged_without_a_merge_commit_needs_owner() {
         other => panic!("want NeedsOwner(github_error), got {other:?}"),
     }
 }
+
+/// `WatchedClock` sleeps in slices of at most `WATCH_EVERY`, returns once the watch says to
+/// stop, and reports the watch as `interrupted`.
+#[test]
+fn watched_clock_sleeps_in_slices_and_stops_early() {
+    use factoryctl::gate::run::WatchedClock;
+    use factoryctl::session::{Interrupt, WATCH_EVERY};
+
+    let inner = FakeClock::new();
+    let never = || None;
+    let clock = WatchedClock {
+        inner: &inner,
+        watch: &never,
+    };
+    clock.sleep(Duration::from_secs(5));
+    assert_eq!(
+        inner.sleeps(),
+        [WATCH_EVERY, WATCH_EVERY, Duration::from_secs(1)]
+    );
+    assert_eq!(clock.interrupted(), None);
+    assert_eq!(clock.now(), inner.now());
+
+    let inner = FakeClock::new();
+    let calls = Cell::new(0);
+    let third = || {
+        calls.set(calls.get() + 1);
+        (calls.get() >= 3).then_some(Interrupt::Abort)
+    };
+    let clock = WatchedClock {
+        inner: &inner,
+        watch: &third,
+    };
+    clock.sleep(Duration::from_secs(3600));
+    assert_eq!(inner.sleeps(), [WATCH_EVERY, WATCH_EVERY]);
+    assert_eq!(clock.interrupted(), Some(Interrupt::Abort));
+}

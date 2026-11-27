@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
-use factoryctl::session::{SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -68,6 +68,11 @@ pub fn fixture_build_declared(tmp: &Path) -> BuildConfig {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
     load_build(&dir, "m39").unwrap()
+}
+
+/// A watch that never interrupts: for session calls in tests that do not stop them.
+pub fn no_watch() -> Option<Interrupt> {
+    None
 }
 
 /// A scripted session's result, and the lines it writes to its log.
@@ -142,7 +147,13 @@ impl Default for FakeStarter {
 }
 
 impl SessionStarter for FakeStarter {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
         self.calls
             .lock()
             .unwrap()

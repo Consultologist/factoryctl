@@ -129,6 +129,7 @@ fn main() -> ExitCode {
             let (cmd, build) = match mode {
                 StopMode::Session(b) => (StopCmd::Session, b.build),
                 StopMode::Area(b) => (StopCmd::Area, b.build),
+                StopMode::Abort(b) => (StopCmd::Abort, b.build),
                 StopMode::Clear(b) => (StopCmd::Clear, b.build),
                 StopMode::Status(b) => (StopCmd::Status, b.build),
             };

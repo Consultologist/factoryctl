@@ -194,6 +194,8 @@ pub enum StopMode {
     Session(BuildArg),
     /// Stop once the current area is merged (or blocks), before the next area starts
     Area(BuildArg),
+    /// End the running session now, then stop: only the task in progress is lost
+    Abort(BuildArg),
     /// Withdraw a pending stop
     Clear(BuildArg),
     /// Show the pending stop and whether a driver is running

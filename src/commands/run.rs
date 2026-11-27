@@ -10,9 +10,10 @@ use crate::config::{BuildConfig, Notify};
 use crate::driver::{
     ConfigMeta, Driver, Preflight, ProcProbe, RealTamper, Refusal, RunEnd, SystemMeta, preflight,
     record_setup_failure, run_driver,
+    signals::{self, Watch},
 };
 use crate::events::{EventLog, rfc3339};
-use crate::gate::run::{Clock, SystemClock};
+use crate::gate::run::{Clock, SystemClock, WatchedClock};
 use crate::github::Gh;
 use crate::github::cli::GhCli;
 use crate::guard::CONFIG_DIR;
@@ -462,9 +463,31 @@ fn foreground_inner(
         cfg: &cfg,
         protected: &protected,
     };
+    // From here SIGTERM and SIGINT end the run through the driver's watch, which also reads
+    // the stop file for `abort`, in every wait and while a session runs.
+    if let Err(e) = signals::install() {
+        let problems = [e];
+        print_problems(err, &problems);
+        record_setup_failure(
+            &cfg,
+            &paths,
+            notifier.as_ref(),
+            setup.mode,
+            started,
+            time::OffsetDateTime::now_utc(),
+            &problems,
+        );
+        return 5;
+    }
+    let watch = Watch::new(&paths);
+    let watch_fn = || watch.check();
+    let clock = WatchedClock {
+        inner: &SystemClock,
+        watch: &watch_fn,
+    };
     let d = Driver {
         gh: &gh,
-        clock: &SystemClock,
+        clock: &clock,
         starter: &starter,
         notifier: notifier.as_ref(),
         probe: &ProcProbe,

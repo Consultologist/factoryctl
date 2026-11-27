@@ -1,5 +1,7 @@
 mod common;
 
+use common::no_watch;
+
 use common::TestHomes;
 use factoryctl::fingerprint::{
     Entry, Fingerprint, collect_tree, content_hash, normalised, sha256_hex,
@@ -1393,7 +1395,9 @@ fn through_driver(reply: &[u8]) -> SessionRun {
         writer.write_all(&reply).unwrap();
     });
     let log = t.path().join("area-a1.jsonl");
-    let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    let run = SocketStarter { path }
+        .session("m39", "a1", &log, &no_watch)
+        .unwrap();
     handle.join().unwrap();
     run
 }

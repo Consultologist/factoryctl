@@ -56,6 +56,7 @@ reason_enum!(SessionEndReason {
     Finished => "finished",
     UsageLimit => "usage_limit",
     Failed => "failed",
+    Aborted => "aborted",
 });
 
 reason_enum!(WaitReason {
@@ -86,6 +87,8 @@ reason_enum!(RunEndReason {
     Built => "built",
     StopSession => "stop_session",
     StopArea => "stop_area",
+    StopAbort => "stop_abort",
+    Interrupted => "interrupted",
     Owner => "owner",
     SessionsUsedUp => "sessions_used_up",
     Setup => "setup",

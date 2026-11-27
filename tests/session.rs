@@ -1,5 +1,7 @@
 mod common;
 
+use common::no_watch;
+
 use factoryctl::events::SessionEndReason;
 use factoryctl::session::*;
 use std::fs;
@@ -31,7 +33,9 @@ fn session_with(reply: &[u8]) -> (SessionRun, Vec<u8>) {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), reply);
     let log = t.path().join("area-a1.jsonl");
-    let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    let run = SocketStarter { path }
+        .session("m39", "a1", &log, &no_watch)
+        .unwrap();
     handle.join().unwrap();
     let logged = fs::read(&log).unwrap_or_default();
     (run, logged)
@@ -57,7 +61,9 @@ fn request_line_exact() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("log.jsonl");
-    SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    SocketStarter { path }
+        .session("m39", "a1", &log, &no_watch)
+        .unwrap();
     assert_eq!(handle.join().unwrap(), "session m39 a1\n");
 
     let t = tempfile::tempdir().unwrap();
@@ -81,7 +87,7 @@ fn request_words_checked_before_connecting() {
         ("m39", "a\t1"),
     ] {
         // Refused before anything is sent: no session ran.
-        match starter.session(build, area, &log).unwrap_err() {
+        match starter.session(build, area, &log, &no_watch).unwrap_err() {
             StartError::NotConnected(err) => {
                 assert!(err.contains("request"), "{build:?} {area:?} gave {err}")
             }
@@ -371,7 +377,9 @@ fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
         drop(stream);
     });
     let log = t.path().join("log.jsonl");
-    let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    let run = SocketStarter { path }
+        .session("m39", "a1", &log, &no_watch)
+        .unwrap();
     handle.join().unwrap();
     (run, fs::read_to_string(&log).unwrap_or_default())
 }
@@ -409,7 +417,7 @@ fn socket_missing() {
     let path = t.path().join("session-m39.sock");
     let starter = SocketStarter { path: path.clone() };
     let log = t.path().join("log.jsonl");
-    match starter.session("m39", "a1", &log).unwrap_err() {
+    match starter.session("m39", "a1", &log, &no_watch).unwrap_err() {
         StartError::NotConnected(err) => {
             assert!(err.contains(&path.display().to_string()), "{err}")
         }
@@ -598,10 +606,10 @@ fn fake_starter_scripts_and_records() {
     );
     fake.push_doctor(Ok((vec!["ok".into()], 0)));
     let log = t.path().join("log.jsonl");
-    let run = fake.session("m39", "a1", &log).unwrap();
+    let run = fake.session("m39", "a1", &log, &no_watch).unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(fs::read_to_string(&log).unwrap(), "{\"type\":\"result\"}\n");
-    assert!(fake.session("m39", "a2", &log).is_err());
+    assert!(fake.session("m39", "a2", &log, &no_watch).is_err());
     assert_eq!(fake.doctor("m39").unwrap(), (vec!["ok".to_string()], 0));
     assert_eq!(
         fake.calls(),
@@ -645,7 +653,7 @@ fn failure_after_connect_is_after_connect() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("no-such-folder").join("log.jsonl");
-    match (SocketStarter { path }).session("m39", "a1", &log) {
+    match (SocketStarter { path }).session("m39", "a1", &log, &no_watch) {
         Err(StartError::AfterConnect(e)) => assert!(e.contains("session log"), "{e}"),
         other => panic!("want AfterConnect, got {other:?}"),
     }
@@ -736,7 +744,9 @@ fn session_log_created_0600() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"out\nfactoryctl: exit 0\n"));
     let log = t.path().join("area-a1.jsonl");
-    SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    SocketStarter { path }
+        .session("m39", "a1", &log, &no_watch)
+        .unwrap();
     handle.join().unwrap();
     assert_eq!(
         fs::metadata(&log).unwrap().permissions().mode() & 0o777,
@@ -773,4 +783,63 @@ fn doctor_reply_with_accepted_is_an_error() {
     assert!(err.contains("the driver's log does not show it"), "{err}");
     assert!(!err.contains("log show"), "{err}");
     assert!(err.contains("factoryctl accept config m39"), "{err}");
+}
+
+/// A server that sends `ready` and some output, then never replies again: the driver's watch
+/// turns `Some(Abort)` at its second call, so the session returns `Interrupted(Abort)` within
+/// three `WATCH_EVERY`, the server sees the connection shut down, and the log ends with the
+/// driver's note.
+#[test]
+fn watch_ends_a_silent_session() {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("session-m39.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut writer = stream;
+        writer.write_all(b"factoryctl: ready\nworking").unwrap();
+        // Never another byte: wait for the driver to hang up (read gives 0 at its shutdown).
+        let mut rest = Vec::new();
+        let n = reader.read_to_end(&mut rest).unwrap();
+        (request, n)
+    });
+    let log = t.path().join("area-a1.jsonl");
+    let calls = AtomicUsize::new(0);
+    let watch = || {
+        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        (n >= 2).then_some(Interrupt::Abort)
+    };
+    let started = std::time::Instant::now();
+    let run = SocketStarter { path }
+        .session("m39", "a1", &log, &watch)
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(run.reply, SessionReply::Interrupted(Interrupt::Abort));
+    assert!(took < WATCH_EVERY * 3, "took {took:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let (request, after) = handle.join().unwrap();
+    assert_eq!(request, "session m39 a1\n");
+    assert_eq!(after, 0, "the server saw the connection shut down");
+    let logged = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logged,
+        "factoryctl: ready\nworking\nfactoryctl: the driver ended the session (abort)\n"
+    );
+}
+
+#[test]
+fn interrupted_session_is_aborted() {
+    let t = tempfile::tempdir().unwrap();
+    let log = t.path().join("log.jsonl");
+    for i in [Interrupt::Abort, Interrupt::Signal] {
+        assert_eq!(
+            end_reason(&SessionReply::Interrupted(i), &log),
+            SessionEndReason::Aborted
+        );
+    }
 }

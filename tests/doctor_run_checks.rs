@@ -15,7 +15,7 @@ use factoryctl::driver::{
 };
 use factoryctl::github::Method;
 use factoryctl::github::fake::FakeGh;
-use factoryctl::session::{SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
 use factoryctl::tamper::TamperFailure;
 use serde_json::{Value, json};
@@ -59,7 +59,13 @@ const GOOD_META: FakeMeta = FakeMeta {
 struct PanickingStarter;
 
 impl SessionStarter for PanickingStarter {
-    fn session(&self, _: &str, _: &str, _: &Path) -> Result<SessionRun, StartError> {
+    fn session(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Path,
+        _: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
         panic!("read_only_checks started a session");
     }
     fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {

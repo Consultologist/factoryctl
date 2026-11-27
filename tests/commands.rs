@@ -176,6 +176,27 @@ fn stop_modes_print_when() {
 }
 
 #[test]
+fn stop_abort_prints_what_it_does() {
+    let fx = Fx::new();
+    let text = stop_out(&fx, StopCmd::Abort).unwrap();
+    assert!(
+        text.contains(
+            "The running session is ended now, then the driver stops. Only the task in progress \
+             is lost; the next run resumes from what was pushed."
+        ),
+        "{text}"
+    );
+    assert_eq!(read_stop(&fx.paths).unwrap(), Some(StopMode::Abort));
+    let status = stop_out(&fx, StopCmd::Status).unwrap();
+    assert!(status.contains("Stop: abort pending"), "{status}");
+    let text = stop_out(&fx, StopCmd::Clear).unwrap();
+    assert!(
+        text.contains("The abort stop of build m39 is withdrawn"),
+        "{text}"
+    );
+}
+
+#[test]
 fn stop_replaces_mode_and_clear_withdraws() {
     let fx = Fx::new();
     stop_out(&fx, StopCmd::Session).unwrap();

@@ -16,13 +16,17 @@ use factoryctl::config::BuildConfig;
 use factoryctl::driver::{
     Driver, ProcProbe, ProcessProbe, RunEnd, Tamper, proc_processes, run_driver,
 };
-use factoryctl::events::{Envelope, Event, EventLog, OwnerReason, RunEndReason, read_events};
+use factoryctl::events::{
+    Envelope, Event, EventLog, OwnerReason, RunEndReason, SessionEndReason, read_events,
+};
 use factoryctl::gate::run::Clock;
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
-use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, StartError};
+use factoryctl::session::{
+    Accepted, Interrupt, SessionReply, SessionRun, SessionStarter, StartError,
+};
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
 use factoryctl::tamper::TamperFailure;
 use serde_json::{Value, json};
@@ -43,6 +47,10 @@ struct FakeClock {
     sleeps: RefCell<Vec<Duration>>,
     /// Run once, at the next sleep (as if done during the wait).
     on_sleep: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// What `interrupted` answers once the clock has slept (as if the stop file or a signal
+    /// came during the wait), and from the start when `interrupt_now` is set.
+    interrupt: Cell<Option<Interrupt>>,
+    interrupt_now: Cell<bool>,
 }
 
 impl FakeClock {
@@ -51,6 +59,8 @@ impl FakeClock {
             now: Cell::new(parse_time("2026-11-23T12:00:00Z").unwrap()),
             sleeps: RefCell::new(Vec::new()),
             on_sleep: RefCell::new(None),
+            interrupt: Cell::new(None),
+            interrupt_now: Cell::new(false),
         }
     }
     fn sleeps(&self) -> Vec<Duration> {
@@ -69,6 +79,16 @@ impl Clock for FakeClock {
         }
         self.now
             .set(self.now.get() + time::Duration::try_from(d).unwrap());
+        if self.interrupt.get().is_some() {
+            self.interrupt_now.set(true);
+        }
+    }
+    fn interrupted(&self) -> Option<Interrupt> {
+        if self.interrupt_now.get() {
+            self.interrupt.get()
+        } else {
+            None
+        }
     }
 }
 
@@ -191,7 +211,13 @@ impl<'a> Watching<'a> {
 }
 
 impl SessionStarter for Watching<'_> {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
         self.calls.set(self.calls.get() + 1);
         self.used_during
             .borrow_mut()
@@ -210,7 +236,7 @@ impl SessionStarter for Watching<'_> {
                 f(self.paths);
             }
         }
-        self.inner.session(build, area, log)
+        self.inner.session(build, area, log, watch)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -2120,13 +2146,19 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         status_during: RefCell<Option<Option<u32>>>,
     }
     impl SessionStarter for AfterReaderGone<'_> {
-        fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
+        fn session(
+            &self,
+            build: &str,
+            area: &str,
+            log: &Path,
+            watch: &dyn Fn() -> Option<Interrupt>,
+        ) -> Result<SessionRun, StartError> {
             self.gone
                 .recv_timeout(WAIT_AT_MOST)
                 .expect("the pipe's reader did not go away in time");
             *self.status_during.borrow_mut() =
                 Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
-            self.inner.session(build, area, log)
+            self.inner.session(build, area, log, watch)
         }
         fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
             self.inner.doctor(build)
@@ -2270,4 +2302,365 @@ fn claude_version_changes_before_the_retry() {
     assert_eq!(reason, OwnerReason::ClaudeVersion);
     assert!(detail.contains("99.0.0"), "{detail}");
     assert_eq!(starter.calls().len(), 1, "no second attempt");
+}
+
+// ---- stop abort and signals (D3) ----
+
+fn interrupted_run(i: Interrupt) -> SessionRun {
+    SessionRun {
+        reply: SessionReply::Interrupted(i),
+        accepted: None,
+    }
+}
+
+/// The session ended by `stop abort`: no gate pass on its work, `session_ended(-1, aborted)`,
+/// `run_ended(stop_abort)`, exit 0; it counts against the area's limit; the stop file is
+/// removed.
+#[test]
+fn abort_during_session_skips_the_gate() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    // No issue before the session; after it, an open PR that would pass the gate: an aborted
+    // session's work is not merged.
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let mut starter = Watching::new(&w.paths);
+    starter.stop_at = Some((1, StopMode::Abort));
+    starter
+        .inner
+        .push_session(interrupted_run(Interrupt::Abort), &[]);
+    let gh = CountingGh::new(gh);
+    let got = run_counting(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::StopAbort));
+    assert_eq!(starter.calls.get(), 1);
+    assert_eq!(used(&w, "07"), 1, "the aborted session counts");
+    assert!(
+        w.clock.sleeps().is_empty(),
+        "no wait after an aborted session"
+    );
+    assert_eq!(
+        gh.calls_after_session(),
+        0,
+        "no GitHub call after the aborted session"
+    );
+    assert!(!w.paths.stop().exists(), "the stop file is removed");
+    let evs = events(&w);
+    let n = evs.len();
+    assert_eq!(
+        evs[n - 2].event,
+        Event::SessionEnded {
+            area: "07".into(),
+            session: 1,
+            exit_code: -1,
+            reason: SessionEndReason::Aborted,
+            detail: String::new(),
+        }
+    );
+    assert_eq!(
+        evs[n - 1].event,
+        Event::RunEnded {
+            exit_code: 0,
+            reason: RunEndReason::StopAbort,
+            detail: String::new(),
+        }
+    );
+    assert!(!names(&w).contains(&"area_built".to_string()));
+}
+
+/// SIGTERM or SIGINT during a session: `run_ended(interrupted)`, exit 1, the stop file left.
+#[test]
+fn signal_during_session() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let mut starter = Watching::new(&w.paths);
+    // A stop the owner wrote meanwhile is not the signal's to remove.
+    starter.stop_at = Some((1, StopMode::Area));
+    starter
+        .inner
+        .push_session(interrupted_run(Interrupt::Signal), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(1, RunEndReason::Interrupted));
+    assert_eq!(read_stop(&w.paths).unwrap(), Some(StopMode::Area));
+    let evs = events(&w);
+    let n = evs.len();
+    assert!(matches!(
+        &evs[n - 2].event,
+        Event::SessionEnded {
+            exit_code: -1,
+            reason: SessionEndReason::Aborted,
+            ..
+        }
+    ));
+    assert_eq!(
+        evs[n - 1].event,
+        Event::RunEnded {
+            exit_code: 1,
+            reason: RunEndReason::Interrupted,
+            detail: String::new(),
+        }
+    );
+    assert_eq!(
+        DriverStatus::read(&w.paths).unwrap().unwrap().last_exit,
+        Some(1)
+    );
+}
+
+/// `abort` written during the `wait_minutes` pause after a failed session: the run ends at
+/// once, without another session and without `stopped_for_owner`.
+#[test]
+fn abort_while_waiting() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(1), &[]);
+    starter.push_session(exited(0), &[]);
+    w.clock.interrupt.set(Some(Interrupt::Abort));
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        write_stop(&paths, StopMode::Abort).unwrap();
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopAbort));
+    assert_eq!(starter.calls().len(), 1, "no session after the abort");
+    assert_eq!(w.clock.sleeps(), [HOUR]);
+    assert!(!names(&w).contains(&"stopped_for_owner".to_string()));
+    assert!(!w.paths.stop().exists());
+}
+
+/// Every waiting loop returns at its first sleep once the clock reports an interrupt: GitHub
+/// down (the area pass's retries), the gate's poll on running checks, the tamper check's
+/// retry, the retry after an unreachable socket: one sleep each, then the run ends
+/// `stop_abort` without `stopped_for_owner`.
+#[test]
+fn abort_cuts_every_wait_short() {
+    type Setup = fn(&mut FakeGh, &BuildConfig, &FakeStarter, &mut Parts);
+    let rows: Vec<(&str, Setup)> = vec![
+        ("github down", |gh, cfg, _, _| {
+            gh.on(
+                Method::Get,
+                &issues_path(cfg),
+                Err(GhError {
+                    status: Some(502),
+                    message: "Bad Gateway".into(),
+                }),
+            );
+        }),
+        ("checks running", |gh, cfg, _, _| {
+            issues(gh, cfg, vec![vec![issue(cfg, "07", &[])]]);
+            // Still running at the first poll (scripted before the gate's green answer).
+            gh.on(
+                Method::Get,
+                &format!("{R}/commits/{HEAD}/check-runs?per_page=100&page=1"),
+                Ok(json!({"total_count": 1, "check_runs": [
+                    {"id": 1, "name": "test", "status": "in_progress", "conclusion": null}
+                ]})),
+            );
+            gate(gh, cfg, "07", vec![merged_ok()], "src/b.rs", "success");
+        }),
+        ("marking built", |gh, cfg, _, _| {
+            issues(gh, cfg, vec![vec![issue(cfg, "07", &[])]]);
+            gh.on(Method::Get, &pulls_path(cfg, "07", "open"), Ok(json!([])));
+            gh.on(
+                Method::Get,
+                &pulls_path(cfg, "07", "closed"),
+                Ok(json!([{"number": pr_no("07"), "merged_at": "2026-11-20T10:00:00Z"}])),
+            );
+            gh.on(
+                Method::Get,
+                &format!("{R}/pulls/{}", pr_no("07")),
+                Ok(json!({"number": pr_no("07"), "merge_commit_sha": MERGE_SHA, "head": {"sha": HEAD}})),
+            );
+            gh.on(
+                Method::Post,
+                &format!("{R}/issues/{}/labels", issue_no("07")),
+                Err(GhError {
+                    status: Some(502),
+                    message: "Bad Gateway".into(),
+                }),
+            );
+        }),
+        ("tamper read", |gh, cfg, _, parts| {
+            issues(gh, cfg, vec![vec![]]);
+            parts.tamper = FakeTamper(Scripted::new(vec![Err(TamperFailure::Read("502".into()))]));
+        }),
+        ("socket unreachable", |gh, cfg, starter, _| {
+            issues(gh, cfg, vec![vec![]]);
+            starter.push_session_err("cannot connect to the session socket");
+        }),
+    ];
+    for (name, setup) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        let starter = FakeStarter::new();
+        let mut parts = Parts::good();
+        setup(&mut gh, &w.cfg, &starter, &mut parts);
+        w.clock.interrupt.set(Some(Interrupt::Abort));
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(0, RunEndReason::StopAbort), "row {name}");
+        assert_eq!(
+            w.clock.sleeps().len(),
+            1,
+            "row {name}: {:?}",
+            w.clock.sleeps()
+        );
+        assert!(
+            !names(&w).contains(&"stopped_for_owner".to_string()),
+            "row {name}: {:?}",
+            names(&w)
+        );
+        assert!(starter.calls().len() <= 1, "row {name}");
+    }
+}
+
+/// A merge that failed in transport is retried after `MERGE_RETRY`: an abort during that wait
+/// ends the run with one sleep and no second merge.
+#[test]
+fn abort_during_merge_retry() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(GhError {
+            status: Some(502),
+            message: "Bad Gateway".into(),
+        })],
+    );
+    w.clock.interrupt.set(Some(Interrupt::Abort));
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopAbort));
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert!(starter.calls().is_empty());
+}
+
+/// An `abort` pending before the first session: the run ends `stop_abort` at the loop's top.
+#[test]
+fn abort_at_loop_top() {
+    let w = world(&["07"]);
+    write_stop(&w.paths, StopMode::Abort).unwrap();
+    let gh = FakeGh::new();
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::StopAbort));
+    assert!(starter.calls().is_empty());
+    assert_eq!(names(&w), ["run_started", "run_ended"]);
+    assert!(!w.paths.stop().exists());
+}
+
+/// A signal received before the loop's top (the clock reports it at once): the run ends
+/// `interrupted`, exit 1, without a session.
+#[test]
+fn signal_at_loop_top() {
+    let w = world(&["07"]);
+    w.clock.interrupt.set(Some(Interrupt::Signal));
+    w.clock.interrupt_now.set(true);
+    let gh = FakeGh::new();
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(1, RunEndReason::Interrupted));
+    assert!(starter.calls().is_empty());
+    assert_eq!(names(&w), ["run_started", "run_ended"]);
+}
+
+/// `FakeGh`, counting the calls made after the first session started.
+struct CountingGh {
+    inner: AnySince,
+    in_session: Cell<bool>,
+    after: Cell<usize>,
+}
+
+impl CountingGh {
+    fn new(gh: FakeGh) -> Self {
+        CountingGh {
+            inner: AnySince(gh),
+            in_session: Cell::new(false),
+            after: Cell::new(0),
+        }
+    }
+    fn calls_after_session(&self) -> usize {
+        self.after.get()
+    }
+}
+
+impl Gh for CountingGh {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        if self.in_session.get() {
+            self.after.set(self.after.get() + 1);
+        }
+        self.inner.call(method, path, fields)
+    }
+}
+
+/// A starter that marks `gh` as past the session once called.
+struct Marking<'a> {
+    inner: &'a dyn SessionStarter,
+    gh: &'a CountingGh,
+}
+
+impl SessionStarter for Marking<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        let r = self.inner.session(build, area, log, watch);
+        self.gh.in_session.set(true);
+        r
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+}
+
+fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts: &Parts) -> RunEnd {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let marking = Marking { inner: starter, gh };
+    let d = Driver {
+        gh,
+        clock: &w.clock,
+        starter: &marking,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        accepted_root: &w.accepted,
+        accepted_owner: nix::unistd::getuid().as_raw(),
+    };
+    run_driver(&d, None)
+}
+
+/// The driver's watch: `abort` in the stop file is `Some(Abort)`; no file, `session` or `area`
+/// is `None`; an unreadable stop file is `None` (the loop's own read stops for the owner).
+#[test]
+fn watch_reads_the_stop_file() {
+    use factoryctl::driver::signals::Watch;
+    let w = world(&["07"]);
+    let watch = Watch::new(&w.paths);
+    assert_eq!(watch.check(), None);
+    for (mode, want) in [
+        (StopMode::Session, None),
+        (StopMode::Area, None),
+        (StopMode::Abort, Some(Interrupt::Abort)),
+    ] {
+        write_stop(&w.paths, mode).unwrap();
+        assert_eq!(watch.check(), want, "{mode:?}");
+    }
+    std::fs::write(w.paths.stop(), "garbage").unwrap();
+    assert_eq!(watch.check(), None);
+    assert_eq!(watch.check(), None, "printed once, still no interrupt");
 }

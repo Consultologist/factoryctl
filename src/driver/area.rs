@@ -32,8 +32,12 @@ fn tried<T>(clock: &dyn Clock, mut read: impl FnMut() -> Result<T, GhError>) -> 
         match read() {
             Ok(v) => return Ok(v),
             Err(e) if tries >= TRIES => return Err(e),
-            Err(_) => {
+            Err(e) => {
                 clock.sleep(RETRY);
+                // Interrupted during the wait: the last error, as if every try had failed.
+                if clock.interrupted().is_some() {
+                    return Err(e);
+                }
                 tries += 1;
             }
         }

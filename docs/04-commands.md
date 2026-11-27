@@ -3,7 +3,7 @@
 One binary, `factoryctl`, with subcommands. Every subcommand that acts on a build takes the build's
 name (the config file's name without `.toml`).
 
-**Decided:** `run`, `stop session|area|clear|status` (no default mode), `watch`, `list`, `guard`,
+**Decided:** `run`, `stop session|area|abort|clear|status` (no default mode), `watch`, `list`, `guard`,
 `init`, `doctor`, `setup` (instructions only). **Decided (2026-11-21 review):** the driver runs as its
 own user, apart from the sessions ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)).
 **Decided (2026-11-22):** `run` has a background and a foreground mode, `log` shows the driver's
@@ -41,7 +41,7 @@ not weaken the design.
 | `--color auto\|always\|never` | colour only when writing to a terminal (`auto`, the default). A set `NO_COLOR` turns it off ([no-color.org](https://no-color.org)); piped or redirected output has none |
 | `--` | ends the options, so an argument starting with `-` is read as an argument (`clap` handles it) |
 
-**Exit codes of every command.** The driver's own codes (0, 3, 4, 5) are in
+**Exit codes of every command.** The driver's own codes (0, 1 on a signal, 3, 4, 5) are in
 [`run`'s section](#factoryctl-run-backgroundforeground-build---from-area) and are never reused for anything else; two more are the conventional ones:
 
 | Code | Meaning |
@@ -215,7 +215,8 @@ that matter also go to the notifier.
 
 | Code | Meaning |
 |---|---|
-| 0 | every area is built, or the build stopped on the stop file |
+| 0 | every area is built, or the build stopped on the stop file (`stop session`, `area` or `abort`) |
+| 1 | the driver received SIGTERM or SIGINT (`run_ended` reason `interrupted`): it ended the running session first, as `stop abort` does, but this is not a stop asked for through `stop` (**Decided**, plan 4d) |
 | 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names) |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
@@ -248,6 +249,7 @@ Asks a running driver to stop, at a point the mode names. Replaces `build-stop`.
 |---|---|---|
 | `session` | when the running session ends: before the next session or gate pass | a quick, safe stop: saving usage, a reboot or maintenance coming, a problem spotted |
 | `area` | once the current area is merged (or blocks), before the next area starts | a planned pause at an area boundary: reviewing an area, merging into the integration branch, adjusting the runbook |
+| `abort` | at once: the running session is ended now, then the driver stops; in a wait (the gate, a usage limit, a retry) or between sessions, at once too | a session clearly going wrong, or a usage limit close: only the task in progress is lost, since sessions push after every task |
 | `clear` | (withdraws a pending stop) | resuming, or changing your mind |
 | `status` | (changes nothing) | is a stop pending, of which kind, and what is running now |
 
@@ -260,13 +262,14 @@ effect.
 modes. Rust's `clap` supports nested subcommands directly. For these nested commands the build name
 comes last.
 
-**Why not `now`:** the quickest stop still waits for the running session to end, which can take
-hours. A mode called `now` would read as "kill it", and be the next surprise. Each mode is named
-after the point where the build stops.
+**Why not `now`:** `session`, the quickest stop that loses nothing, still waits for the running
+session to end, which can take hours. A mode called `now` would read as "kill it", and be the next
+surprise. Each mode is named after the point where the build stops, or after what it does: `abort`
+ends the running session, and says so.
 
 **How it works (Decided, 2026-11-23):** the stop file, `<state>/<build>/stop`, holds one word, the
-mode (`session` or `area`); it is the driver user's, so a session cannot write or remove it. `stop
-session|area` writes it (a second `stop` replaces the mode), `stop clear` removes it, `stop status`
+mode (`session`, `area` or `abort`); it is the driver user's, so a session cannot write or remove it. `stop
+session|area|abort` writes it (a second `stop` replaces the mode), `stop clear` removes it, `stop status`
 reads it. The driver reads it before every gate pass: after each session and after every wait. A
 stop file it cannot read stops the run for the owner (`config`). A `session` stop takes effect there.
 An `area` stop takes effect only before a new area starts, so the current area keeps getting
@@ -281,11 +284,26 @@ still pending when a block ends the run stays; the next `run` refuses it until `
 after the current area"; its owner expected an area boundary. The two modes answer different needs:
 "stop soon, safely" is operational, "pause between areas" is planning.
 
-**Note: a possible `abort` mode, for later.** `factoryctl stop abort <build>` would interrupt the
-running session at once (stop the `claude` process), and then stop the driver. Only the task in
-progress is lost, since sessions push after every task. For when a session is clearly going wrong,
-or a usage limit is close. Today's equivalent is Ctrl-C in the driver's terminal. Left out of the
-first version; the naming leaves room for it.
+**How `abort` works (Decided, plan 4d).** The driver reads the stop file between steps as for the
+other modes, and also **while a session runs**: it reads the session socket with a two-second
+timeout (`WATCH_EVERY`) and looks at the stop file at each one. Every wait of the driver and the
+gate is cut into slices of the same length and looks too. On `abort` it shuts its connection to
+the session service down both ways, which ends the session (the session service's side ends
+`claude` when the driver hangs up); no sudo rule, no new privilege, and the session still cannot
+reach the stop file. The session log ends with `factoryctl: the driver ended the session (abort)`;
+`session_ended` has `exit_code` `-1` and reason `aborted`. **No gate pass runs on the aborted
+session's work**, so nothing it left is merged on the way out; the next `run` gates the area as
+usual. The aborted session counts against the area's limit (it used one). The driver removes the
+stop file, writes `run_ended` with `stop_abort`, and exits 0. In a wait or between sessions there
+is nothing to end: it stops at once. With no driver running, `abort` stays pending and the next
+`run` refuses it until `stop clear`, as `area` does.
+
+**SIGTERM and SIGINT (Decided, plan 4d).** Ctrl-C in a `foreground` run's terminal, or `systemctl
+stop` of a background run, is caught (the handler only sets a flag): the driver ends the running
+session the same way, so no session runs without a driver, writes `session_ended` (`aborted`) and
+`run_ended` with `interrupted`, and exits 1. A signal is not a stop asked for through `stop`, so it
+leaves the stop file as it is. A signal before the driver's loop starts (during `run`'s checks)
+still ends `run` the default way.
 
 ## `factoryctl log show|follow <build>`
 
@@ -336,11 +354,11 @@ follow` stay the way to read it as text.
   |---|---|
   | `run_started` | `version` (factoryctl's), `from_area`, `areas` (the list still to build) |
   | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file), `folder_links` (the folder links the tamper check accepted, by repository path; omitted when none) |
-  | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, or never started), `reason`: `finished`, `usage_limit`, `failed`; `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
+  | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `failed`, `aborted` (the driver ended it: `stop abort` or a signal); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
   | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
   | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is newer than the tested version and the one accepted for the build, or its version cannot be read: checked before every session), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
-  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
+  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
   | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request) |
