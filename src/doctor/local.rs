@@ -583,7 +583,6 @@ fn reboot(sys: &Sys, r: &mut Report) {
     }
 }
 
-const GIT: &str = "/usr/bin/git";
 const APT_CONFIG: &str = "/usr/bin/apt-config";
 const AUTO_REBOOT_KEY: &str = "Unattended-Upgrade::Automatic-Reboot";
 
@@ -645,16 +644,90 @@ fn remote_matches(url: &str, alias: &str, repository: &str) -> bool {
     host.eq_ignore_ascii_case(alias) && path.eq_ignore_ascii_case(repository)
 }
 
+/// The most a checkout's git config may hold; more is refused, not read.
+const MAX_GIT_CONFIG: u64 = 1024 * 1024;
+
+/// The `remote.origin.url` of the git config at `config`, read as data: the file and its folder
+/// are looked at without being followed, it is a regular file read with `O_NOFOLLOW`, and it is
+/// parsed by the strict parser the fingerprint uses. Nothing is executed, and git is never run
+/// in a repository the build user controls. An error says why the url cannot be known.
+fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
+    use nix::fcntl::OFlag;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    for (p, what) in [(real.parent().unwrap_or(real), ".git"), (real, "config")] {
+        match lstat(p) {
+            Ok(Some(m)) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "{shown}: its {what} is a link, which is never followed. Replace it with the real {what}."
+                ));
+            }
+            Ok(Some(m)) if what == "config" && !m.is_file() => {
+                return Err(format!("{shown} is not a regular file."));
+            }
+            Ok(Some(m)) if what == ".git" && !m.is_dir() => {
+                return Err(format!("{shown}: its .git is not a folder."));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(format!("{shown} does not exist.")),
+            Err(e) => return Err(cannot(shown, &e)),
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
+        .open(real)
+        .map_err(|e| cannot(shown, &e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_GIT_CONFIG + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| cannot(shown, &e))?;
+    if bytes.len() as u64 > MAX_GIT_CONFIG {
+        return Err(format!("{shown} is over 1 MiB, so it is not read."));
+    }
+    let keys = crate::fingerprint::parse_git_config(&bytes)
+        .map_err(|e| format!("{shown} cannot be read as git config: {e}."))?;
+    // What the row cannot see past: another file read in, or a rewrite of any URL.
+    let opaque: Vec<&str> = keys
+        .iter()
+        .filter(|k| {
+            matches!(k.section.as_str(), "include" | "includeif")
+                || (k.section == "url" && matches!(k.key.as_str(), "insteadof" | "pushinsteadof"))
+        })
+        .map(|k| k.shown.as_str())
+        .collect();
+    if !opaque.is_empty() {
+        return Err(format!(
+            "{shown} holds {}, which the row cannot see past. Remove it from the checkout's config.",
+            opaque.join(", ")
+        ));
+    }
+    let mut urls = keys
+        .iter()
+        .filter(|k| k.section == "remote" && k.sub.as_deref() == Some("origin") && k.key == "url");
+    let (Some(url), None) = (urls.next(), urls.next()) else {
+        let n = keys
+            .iter()
+            .filter(|k| {
+                k.section == "remote" && k.sub.as_deref() == Some("origin") && k.key == "url"
+            })
+            .count();
+        return Err(if n == 0 {
+            format!("{shown} has no remote.origin.url.")
+        } else {
+            format!("{shown} has {n} values of remote.origin.url, so the url is not the one.")
+        });
+    };
+    Ok(String::from_utf8_lossy(&url.value).into_owned())
+}
+
 /// The `origin` of the checkout and of each content repository is the repository over the host
-/// alias `[home] deploy_keys` gives it: a session pushes through that alias's key. Read with
-/// `git remote get-url origin`, which never fetches or connects.
+/// alias `[home] deploy_keys` gives it: a session pushes through that alias's key. Read from
+/// the repository's `.git/config` as data, never with git (see [`origin_url`]).
 fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     const NAME: &str = "remote";
     let repos = std::iter::once((&cfg.repository, &cfg.checkout))
         .chain(cfg.content_repositories.iter().map(|(n, p)| (n, p)));
-    if let Err(why) = super::probe::verified(sys, GIT) {
-        return r.fail(NAME, &super::probe::not_run(GIT, &why));
-    }
     for (repo, path) in repos {
         let Some((_, alias)) = cfg.home.deploy_keys.iter().find(|(n, _)| n == repo) else {
             r.fail(
@@ -664,31 +737,11 @@ fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             continue;
         };
         let expected = format!("git@{alias}:{repo}.git");
-        let shown = path.display().to_string();
-        // The checkout belongs to the build user: the driver reads its config on purpose.
-        let safe = format!("safe.directory={shown}");
-        let ran = sys.runner.run(&[
-            GIT, "-c", &safe, "-C", &shown, "remote", "get-url", "origin",
-        ]);
-        let url = match ran {
-            Ok(ran) if ran.code == Some(0) => {
-                ran.stdout.lines().next().unwrap_or("").trim().to_string()
-            }
-            Ok(ran) => {
-                let why = ran.stderr.lines().next().unwrap_or("").trim();
-                r.fail(
-                    NAME,
-                    &format!(
-                        "{shown} has no readable remote origin ({why}). Set it: git -C {shown} remote set-url origin {expected}"
-                    ),
-                );
-                continue;
-            }
+        let shown = path.join(".git/config").display().to_string();
+        let url = match origin_url(&sys.at(&shown), &shown) {
+            Ok(u) => u,
             Err(e) => {
-                r.fail(
-                    NAME,
-                    &format!("{e}, so the remote of {shown} cannot be read."),
-                );
+                r.fail(NAME, &format!("{e} Expected remote.origin.url {expected}."));
                 continue;
             }
         };
@@ -698,8 +751,8 @@ fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             r.fail(
                 NAME,
                 &format!(
-                    "the remote origin of {shown} is {url}, not {expected}. Set it: git -C \
-                     {shown} remote set-url origin {expected}"
+                    "remote.origin.url in {shown} is {url}, not {expected}. Set it: git -C {} remote set-url origin {expected}",
+                    path.display()
                 ),
             );
         }

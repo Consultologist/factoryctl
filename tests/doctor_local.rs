@@ -37,8 +37,15 @@ const CHECKOUTS: [(&str, &str, &str); 4] = [
     ),
 ];
 
-fn get_url(checkout: &str) -> String {
-    format!("/usr/bin/git -c safe.directory={checkout} -C {checkout} remote get-url origin")
+/// A checkout's `.git/config` with `url` as its origin.
+fn git_config(url: &str) -> String {
+    format!(
+        "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+    )
+}
+
+fn config_path(checkout: &str) -> String {
+    format!("{checkout}/.git/config")
 }
 
 struct World {
@@ -58,7 +65,7 @@ impl World {
         let cfg_dir = tempfile::tempdir().unwrap();
         let cfg = common::fixture_build_declared(cfg_dir.path());
         let paths = StatePaths::for_build(&cfg);
-        let mut w = World {
+        let w = World {
             _cfg_dir: cfg_dir,
             root: tempfile::tempdir().unwrap(),
             cfg,
@@ -69,10 +76,11 @@ impl World {
         };
         w.file("/var/lib/systemd/linger/driver", "");
         fs::set_permissions(w.root.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        w.tool("/usr/bin/git");
         for (checkout, alias, repo) in CHECKOUTS {
-            w.runner
-                .answer(&get_url(checkout), 0, &format!("git@{alias}:{repo}.git\n"));
+            w.file(
+                &config_path(checkout),
+                &git_config(&format!("git@{alias}:{repo}.git")),
+            );
         }
         w.dir("/run/user/1001", 0o700);
         w.file("/proc/1/status", "Name: init\n");
@@ -388,6 +396,7 @@ fn checkout_through_link_fails() {
     let above = checkout.parent().unwrap().to_path_buf();
     fs::create_dir_all(w.at(&above.parent().unwrap().to_string_lossy())).unwrap();
     fs::create_dir_all(w.at("/elsewhere")).unwrap();
+    fs::remove_dir_all(w.at(&above.to_string_lossy())).unwrap();
     symlink("/elsewhere", w.at(&above.to_string_lossy())).unwrap();
     let (out, failed) = w.rows();
     assert!(failed);
@@ -693,8 +702,8 @@ fn remote_table() {
     ];
     let mut failures = Vec::new();
     for (name, url, passes, want) in rows {
-        let mut w = World::new();
-        w.runner.answer(&get_url(blazor), 0, &format!("{url}\n"));
+        let w = World::new();
+        w.file(&config_path(blazor), &git_config(url));
         let (out, failed) = w.rows();
         let bad = out
             .lines()
@@ -710,11 +719,10 @@ fn remote_table() {
 
 #[test]
 fn remote_of_a_content_repository_is_checked_too() {
-    let mut w = World::new();
-    w.runner.answer(
-        &get_url(CHECKOUTS[2].0),
-        0,
-        "git@blazor:Consultologist/consultologist-agents.git\n",
+    let w = World::new();
+    w.file(
+        &config_path(CHECKOUTS[2].0),
+        &git_config("git@blazor:Consultologist/consultologist-agents.git"),
     );
     let (out, failed) = w.rows();
     assert!(failed);
@@ -728,30 +736,117 @@ fn remote_of_a_content_repository_is_checked_too() {
     );
 }
 
+/// What the row cannot know from the file is a failure, naming the key.
 #[test]
-fn remote_unreadable_or_git_missing_fails() {
-    let mut w = World::new();
-    w.runner.error(&get_url(CHECKOUTS[0].0), "timed out");
-    let (out, failed) = w.rows();
-    assert!(failed);
-    assert_fail(&out, "remote", &["timed out"]);
-    let w = World::new();
-    fs::remove_file(w.at("/usr/bin/git")).unwrap();
-    let (out, failed) = w.rows();
-    assert!(failed);
-    assert_fail(&out, "remote", &["/usr/bin/git was not run"]);
+fn remote_config_failures_table() {
+    const GOOD: &str = "git@blazor:Consultologist/Consultologist-Blazor.git";
+    let origin = format!("[remote \"origin\"]\n\turl = {GOOD}\n");
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "an include",
+            format!("[include]\n\tpath = /tmp/x\n{origin}"),
+            "include.path",
+        ),
+        (
+            "an includeIf",
+            format!("[includeIf \"gitdir:/\"]\n\tpath = /tmp/x\n{origin}"),
+            "includeif.gitdir:/.path",
+        ),
+        (
+            "an insteadOf",
+            format!("{origin}[url \"https://h/\"]\n\tinsteadOf = git@blazor:\n"),
+            "url.https://h/.insteadof",
+        ),
+        (
+            "a pushInsteadOf",
+            format!("{origin}[url \"https://h/\"]\n\tpushInsteadOf = git@blazor:\n"),
+            "url.https://h/.pushinsteadof",
+        ),
+        (
+            "no origin url",
+            "[core]\n\tbare = false\n".to_string(),
+            "no remote.origin.url",
+        ),
+        (
+            "another remote only",
+            "[remote \"up\"]\n\turl = git@blazor:Consultologist/Consultologist-Blazor.git\n"
+                .to_string(),
+            "no remote.origin.url",
+        ),
+        (
+            "two urls",
+            format!("{origin}\turl = {GOOD}\n"),
+            "2 values of remote.origin.url",
+        ),
+        (
+            "unparseable",
+            "this is not git config\n".to_string(),
+            "cannot be read as git config",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, text, want) in rows {
+        let w = World::new();
+        w.file(&config_path(CHECKOUTS[0].0), &text);
+        let (out, failed) = w.rows();
+        let ok = out
+            .lines()
+            .any(|l| l.starts_with("✗ remote") && l.contains(want) && l.contains(GOOD));
+        if !failed || !ok {
+            failures.push(format!("{name}: {out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
-fn remote_never_fetches_or_connects() {
+fn remote_missing_config_or_links_fail() {
+    // No config at all.
     let w = World::new();
-    let _ = w.rows();
-    for call in w.runner.calls() {
-        assert!(
-            call.ends_with("remote get-url origin") || call.starts_with("/usr/bin/apt-config"),
-            "{call}"
-        );
-    }
+    fs::remove_file(w.at(&config_path(CHECKOUTS[0].0))).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &["does not exist"]);
+    // The config a link.
+    let w = World::new();
+    let at = w.at(&config_path(CHECKOUTS[0].0));
+    fs::remove_file(&at).unwrap();
+    fs::write(w.at("/elsewhere"), git_config("git@blazor:x/y.git")).unwrap_or(());
+    symlink(w.at("/elsewhere"), &at).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &["config is a link"]);
+    // The config a folder.
+    let w = World::new();
+    let at = w.at(&config_path(CHECKOUTS[0].0));
+    fs::remove_file(&at).unwrap();
+    fs::create_dir(&at).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &["not a regular file"]);
+    // The .git a link.
+    let w = World::new();
+    let dot_git = w.at(&format!("{}/.git", CHECKOUTS[0].0));
+    let real = w.at("/elsewhere-git");
+    fs::rename(&dot_git, &real).unwrap();
+    symlink(&real, &dot_git).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &[".git is a link"]);
+}
+
+/// The row reads files: no process is spawned for it, git included.
+#[test]
+fn remote_spawns_no_process() {
+    let w = World::new();
+    let (_, failed) = w.rows();
+    assert!(!failed);
+    assert!(
+        w.runner.calls().iter().all(|c| !c.contains("git")),
+        "{:?}",
+        w.runner.calls()
+    );
+    assert!(w.runner.calls().is_empty(), "{:?}", w.runner.calls());
 }
 
 const REBOOT_WARNING: &str = "unattended-upgrades reboots the server by itself, which ends a running build: set Unattended-Upgrade::Automatic-Reboot \"false\"";
