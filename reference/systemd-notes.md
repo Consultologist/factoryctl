@@ -464,11 +464,12 @@ added packages.
 Observed in the container of `tests/container/run.sh` (Ubuntu 26.04.1 LTS, systemd 259
 (259.9-0ubuntu0.1), the binary built from the tree at `a924c1f` plus Task 7's change), no
 network, the stub `claude` (no Node in the image). `tests/container/run.sh` **228 passed, 0
-failed**.
+failed**; after the fix round (the whole group's grace, the fail-safe watch, and X5's Node row
+now a `SKIP` rather than a pass) **227 passed, 0 failed, 1 skipped**, with the same timings.
 
 | Test | Result |
 |---|---|
-| The service's side of a hang-up (ruling R4): `factoryctl session` looks at fd 0 (the connection) every second while `claude` runs, with `epoll` (`EPOLLIN`, `EPOLLRDHUP`, `EPOLLHUP`: nix's `poll` cannot report `POLLRDHUP`); a hang-up sends `SIGTERM` to `claude`'s group, `SIGKILL` once `claude` has exited or after 10 s | built; unit tests on a socket pair (close, `shutdown` both ways, data then close, a child that ignores `SIGTERM`: killed after 10 s; data alone is no hang-up and stays unread) |
+| The service's side of a hang-up (ruling R4): `factoryctl session` looks at fd 0 (the connection) every second while `claude` runs, with `epoll` (`EPOLLIN`, `EPOLLRDHUP`, `EPOLLHUP`: nix's `poll` cannot report `POLLRDHUP`); a hang-up sends `SIGTERM` to `claude`'s group; the whole group then has 10 s (the leader is reaped when it exits, then `killpg(group, 0)` is asked until `ESRCH`: Linux does not reuse a pid number while it is some process's group id), and `SIGKILL` goes to the group only if members remain; a socket that cannot be watched (no `epoll` set, or `epoll_wait` failing other than `EINTR`) is ended the same way, with a line on standard error | built (first with `SIGKILL` as soon as `claude` exited, corrected in the Task 7 fix round to give the whole group the grace); unit tests on a socket pair (close, `shutdown` both ways, data then close, a child that ignores `SIGTERM`: killed after 10 s; a member that takes 2 s to finish on `SIGTERM` finishes by itself; data alone is no hang-up and stays unread) and through a test watch (setup failing, the watch failing mid-session) |
 | A client that shuts its writing down after its request (`socat` at its input's end) | a hang-up: the long session ended `exit 143` (`SIGTERM`) 0.4 s after; no process of `builder` left. The test's client now keeps its end open (`socat … -,ignoreeof`), as the driver does |
 | `stop abort m39` during a long session (the stub's actions `sleep 300`) | no session unit 1.1 s after the command (1.2 s in an earlier run) (the driver looks at the stop file every 2 s, the service at the socket every 1 s); no process of `builder`; `run_ended stop_abort`, exit 0; `session_ended -1 aborted`; the session log ends with the driver's note; no write to GitHub's stand-in |
 | `kill -9` of the driver | no session unit 0.2 s after (the kernel closes the driver's end); no process of `builder`, no driver left |

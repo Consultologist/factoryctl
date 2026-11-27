@@ -24,6 +24,7 @@ CREDS=/etc/factoryctl/credentials/m39
 WORK=$(mktemp -d)
 FAILS=0
 PASSES=0
+SKIPS=0
 
 REAL_TOKEN=${FACTORYCTL_REAL_TOKEN:-}
 REAL_CLAUDE=
@@ -54,6 +55,8 @@ trap cleanup EXIT
 say() { printf '%s\n' "$*"; }
 pass() { PASSES=$((PASSES + 1)); say "PASS  $*"; }
 fail() { FAILS=$((FAILS + 1)); say "FAIL  $*"; }
+# skip <row>: a row that cannot be checked here; neither a pass nor a failure
+skip() { SKIPS=$((SKIPS + 1)); say "SKIP  $*"; }
 check() { # check <row> <condition…>: PASS when the condition holds
     local row=$1
     shift
@@ -1413,7 +1416,11 @@ say "   its /dev/shm: $(act x4a shm-mount); /dev/mqueue: $(act x4a mqueue-ls); n
 check "X5. claude --version and /bin/sh run under the unit" \
     [ "$(act x4a claude-version) / $(act x4a sh)" = "2.1.330 (Claude Code) / ok" ]
 check "X5. /dev/urandom, /dev/zero and /dev/null work under PrivateDevices=yes" [ "$(act x4a devices)" = "8 8 null-ok" ]
-check "X5. node --version: not run, the image has no Node (to verify on the server)" [ "$(act x4a node)" = absent ]
+if [ "$(act x4a node)" = absent ]; then
+    skip "X5. node --version under the unit: the image has no Node (to verify on the server)"
+else
+    check "X5. node --version runs under the unit" sh -c 'case "$1" in v[0-9]*) ;; *) exit 1 ;; esac' _ "$(act x4a node)"
+fi
 check "X5. both sessions ready; the first ended exit 0" \
     [ "$(first x4a) $(last x4a) $(first x4b)" = "factoryctl: ready factoryctl: exit 0 factoryctl: ready" ]
 x6=$(in_c cat /run/x6-rootmounts | tr '\n' ' ')
@@ -1729,5 +1736,5 @@ if [ -n "$REAL_TOKEN" ]; then
     check "13. no process of builder after" no_builder_processes
 fi
 
-say "== $PASSES passed, $FAILS failed"
+say "== $PASSES passed, $FAILS failed, $SKIPS skipped"
 [ "$FAILS" = 0 ]

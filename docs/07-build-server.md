@@ -208,9 +208,14 @@ EXIT_STATUS=0 SERVICE_RESULT=success`; after a refusal by the root step only
 **The driver's hang-up ends the session** (**Decided**, plan 4d, D3, the owner's ruling R4).
 While `claude` runs, `factoryctl session` looks at its standard input, the connection to the
 driver, every second. A hang-up (`POLLHUP`, `POLLRDHUP`, or readable with a peeked read of 0
-bytes) sends `SIGTERM` to `claude`'s process group, which `claude` leads, and `SIGKILL` once
-`claude` has exited or 10 seconds have passed; `KillMode=control-group` takes anything that left
-the group. Bytes from the driver are no hang-up and are never read. The driver hangs up on `stop
+bytes) sends `SIGTERM` to `claude`'s process group, which `claude` leads; the whole group, not
+`claude` alone, then has 10 seconds to go (a `git` finishing its cleanup is not cut short), and
+`SIGKILL` goes to the group only if members remain then; `KillMode=control-group` takes anything
+that left the group. Bytes from the driver are no hang-up and are never read. **Fail safe:** a
+socket the service cannot watch (the `epoll` set cannot be made, or waiting on it fails with
+anything but `EINTR`) ends the session the same way, with a line on standard error (the socket)
+saying so. Only a standard input that is not a socket is not watched, which happens in tests
+alone (the unit always gives a socket). The driver hangs up on `stop
 abort`, on `SIGTERM` or `SIGINT`, and when it dies, `kill -9` included, since the kernel closes
 its end. It keeps its end open otherwise: a client that shuts its writing down after the request
 has hung up. **Observed** on 2026-11-27 (Ubuntu 26.04.1, systemd 259.9): after `stop abort`,

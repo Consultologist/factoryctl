@@ -19,10 +19,11 @@ It needs Docker and the Rust toolchain. It builds the release binary, renders th
 throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
-Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, the item it
+Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's `setup` rows, S1 to S5, A1 to A4, or plan 4d's, X0 to X6), and every connection prints the raw
 lines it received (indented, after `|`).
-It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
+A `SKIP` row is one that cannot be checked in this container (X5's Node); it is neither a pass
+nor a failure, and the summary line counts it apart. It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
 a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
 of 100,000 entries.
 
@@ -198,7 +199,7 @@ IPC and `/dev/shm` (D8).
   `mq-probe.rs` (built with the render program, installed root's at `/usr/local/bin/mq-probe`)
   makes one or opens one.
 - **X5** under the unit: the stub's `claude --version`, `/bin/sh`, and `/dev/urandom`,
-  `/dev/zero` and `/dev/null`. The image has no Node, so `node --version` is not run (to verify
-  on the server, with real Claude Code).
+  `/dev/zero` and `/dev/null`. `node --version` is checked when the image has Node; it has none, so the row prints
+  `SKIP` (to verify on the server, with real Claude Code).
 - **X6** a drop-in's `ExecStartPre=+`, after the root step, records the mounts it sees: the tmpfs
   home and `~/Projects`, and row 9's comparison of the template and `.git` content still holds.

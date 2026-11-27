@@ -11,6 +11,7 @@ use factoryctl::service::wrapper::{
     WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request,
     run_watched, wrapper,
 };
+use factoryctl::service::wrapper::{Look, UNWATCHABLE, Watch, run_watched_by};
 use runner::*;
 use std::ffi::OsStr;
 use std::fs;
@@ -2116,4 +2117,106 @@ fn a_pipe_is_not_watched() {
     use std::os::fd::AsFd;
     let got = run_watched(tmp.path(), &argv, &ChildEnv::default(), reader.as_fd());
     assert_eq!(got.unwrap(), 4);
+}
+
+/// After the hang-up's SIGTERM the whole group has the grace, not the leader alone: a member
+/// that takes two seconds to finish on SIGTERM finishes by itself (it writes its marker), and the
+/// call returns once it has.
+#[test]
+fn hangup_gives_the_whole_group_the_grace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(
+        tmp.path(),
+        "echo $$ > pid; sh -c 'trap \"sleep 2; echo done > marker; exit 0\" TERM; echo $$ > member; while :; do sleep 0.1; done' & wait",
+        ours,
+    );
+    let pgid = pid_of(tmp.path());
+    for _ in 0..500 {
+        if tmp.path().join("member").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    drop(peer);
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("returned within 8 s");
+    let took = start.elapsed();
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("marker")).unwrap_or_default(),
+        "done\n",
+        "the member was killed before it finished"
+    );
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+    assert!(group_gone(pgid));
+}
+
+/// A watch that says nothing `quiet` times, then fails.
+struct Failing {
+    quiet: usize,
+}
+
+impl Watch for Failing {
+    fn look(&mut self) -> Look {
+        if self.quiet == 0 {
+            return Look::Failed("a test's failure".to_string());
+        }
+        self.quiet -= 1;
+        std::thread::sleep(Duration::from_millis(100));
+        Look::Quiet
+    }
+}
+
+/// The session ends, as for a hang-up, with a line on standard error.
+fn ends_unwatched(watch: Result<Option<Failing>, String>, why: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let argv = s(&["/bin/sh", "-c", LONG]);
+    let mut err = Vec::new();
+    let start = Instant::now();
+    // The watch is made once the child runs: here, once it has written its pid.
+    let dir = tmp.path().to_path_buf();
+    let got = run_watched_by(
+        tmp.path(),
+        &argv,
+        &ChildEnv::default(),
+        move || {
+            pid_of(&dir);
+            watch
+        },
+        &mut err,
+    );
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(
+        err,
+        format!("{UNWATCHABLE} ({why}); the session is ended\n")
+    );
+    assert!(group_gone(pid_of(tmp.path())));
+}
+
+/// A socket the watch cannot be set up on: the session is ended at once.
+#[test]
+fn a_socket_that_cannot_be_watched_ends_the_session() {
+    ends_unwatched(
+        Err("epoll: a test's failure".to_string()),
+        "epoll: a test's failure",
+    );
+}
+
+/// The watch failing while the session runs: the session is ended.
+#[test]
+fn a_watch_that_fails_ends_the_session() {
+    ends_unwatched(Ok(Some(Failing { quiet: 3 })), "a test's failure");
 }
