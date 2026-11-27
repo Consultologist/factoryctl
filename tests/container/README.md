@@ -23,6 +23,12 @@ Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S5, A1 to A4, or plan 4d's, X0 to X6), and every connection prints the raw
 lines it received (indented, after `|`).
+
+**Last run: 2026-11-27, 231 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04.1 with systemd
+259.9.** Plan 4d added the account rows (A1 to A4: `init accounts`, the shared-group refusal) and
+the X rows (X0 to X6: the session service's side of `stop abort`, and each session's own IPC and
+`/dev/shm`).
+
 A `SKIP` row is one that cannot be checked in this container (X5's Node); it is neither a pass
 nor a failure, and the summary line counts it apart. It exits 1 if any row fails, and removes its
 container either way. A run takes a few minutes: half a minute of it the request-deadline row, and
@@ -133,8 +139,8 @@ testing what they did; everything of `m40` is removed at the end of the section.
 - **I2** every `init` subcommand as the driver user: exit 1, `run it with sudo`, nothing written.
 - **I4** `run foreground m40` (as the driver user) does not complain about the config (check 1).
   The row looks for the absence of check 1's messages, and for a `factoryctl: ` line of the run's
-  own (a later refusal), so a run that never started cannot pass: the run then stops at the run lock (the
-  driver is not lingering here) or at GitHub (no network).
+  own (a later refusal), so a run that never started cannot pass: the run then stops at the run
+  lock (the driver is not lingering here) or at GitHub (no network).
 - **I5** `init units`, then `daemon-reload`: `doctor m40`'s `units` row is `✓`.
 - **I6** `init credentials`: the folders root `0700`, the output lists every missing file; with
   `m39`'s files copied in, it lists them present and `doctor m40`'s `credential files` row is `✓`.
@@ -150,14 +156,15 @@ the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
 
 After the `init` rows, the commands `setup` prints are run for a fresh build `m41` with new users:
 the build user `b4c` and the driver user `d4c` (both made by `init accounts m41`, plan 4d, after
-`m41`'s config is installed). The commands are cut out of `setup`'s own output by step title (the lines
-indented six spaces), `<builder>` and `<driver>` filled in, and run as root through `bash -e`.
+`m41`'s config is installed). The commands are cut out of `setup`'s own output by step title (the
+lines indented six spaces), `<builder>` and `<driver>` filled in, and run as root through `bash -e`.
 `m41` is `m39`'s config with the two users replaced, installed by `init config file`. The image
 gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 
 - **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then,
-  filled, the credentials step's first line (`init credentials`), the checkouts step's `setfacl` lines (the checkouts' folders are made by hand first), the units
-  step (the socket enabled) and the managed settings step.
+  filled, the credentials step's first line (`init credentials`), the checkouts step's `setfacl`
+  lines (the checkouts' folders are made by hand first), the units step (the socket enabled) and
+  the managed settings step.
 - **S2** `doctor m41` as root prints `✓` for `git
   system config`, `units`, `socket`, `managed settings` and `runtime folder`.
   Ruling: the driver half cannot see the credentials folder here (`/etc/factoryctl/credentials` is
@@ -165,8 +172,8 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
   `m39`; the root half checks the folder in its `credential files` row, which is `✓` once `m39`'s
   files are copied in (as in I6), so that row stands for it.
 - **A1** `init accounts m41` (no terminal, nothing existing to change) exits 0 and makes `b4c` and
-  `d4c`; `d4c` is in `factoryctl-drivers`, `b4c` is not, neither is in `users` and they share no group
-  (the accounts are made with `useradd`: reference/debian-notes.md).
+  `d4c`; `d4c` is in `factoryctl-drivers`, `b4c` is not, neither is in `users` and they share no
+  group (the accounts are made with `useradd`: reference/debian-notes.md).
 - **A2** a second run exits 0 and says `nothing to change`.
 - **A3** `doctor m41` prints `✓` for `users`, `passwords`, `groups`, `lingering` and `cron and at`.
 - **A4** with `b4c` and `d4c` both in a group `shared4c`, `init accounts m41` exits 1 naming it.
@@ -204,7 +211,7 @@ IPC and `/dev/shm` (D8).
   `mq-probe.rs` (built with the render program, installed root's at `/usr/local/bin/mq-probe`)
   makes one or opens one.
 - **X5** under the unit: the stub's `claude --version`, `/bin/sh`, and `/dev/urandom`,
-  `/dev/zero` and `/dev/null`. `node --version` is checked when the image has Node; it has none, so the row prints
-  `SKIP` (to verify on the server, with real Claude Code).
+  `/dev/zero` and `/dev/null`. `node --version` is checked when the image has Node; it has none,
+  so the row prints `SKIP` (to verify on the server, with real Claude Code).
 - **X6** a drop-in's `ExecStartPre=+`, after the root step, records the mounts it sees: the tmpfs
   home and `~/Projects`, and row 9's comparison of the template and `.git` content still holds.

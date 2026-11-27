@@ -387,6 +387,9 @@ The integration branch, the area branches and the three derived labels take thei
 - `ntfy_topic` and `ntfy_server` are set exactly when `method = "ntfy"`.
 - `silent_hours` at least 1, required with `ntfy`, refused with `none`.
 - `checkout` and `worktrees` not inside one another, either way, nor equal.
+- `checkout` and `worktrees` are real paths: no component is a link. A link there makes the
+  tamper check refuse every session after the first worktree is made; `doctor`'s `checkout paths`
+  row reports it.
 - `[home]` as above: each bind and read-only target directly in the home, not a dot folder, none
   nesting; `checkout`, `worktrees` and the content repositories inside a bind.
 - Each `[guard] plugins` entry is `<plugin>@<marketplace>`, both parts non-empty, letters, digits

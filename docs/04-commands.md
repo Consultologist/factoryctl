@@ -75,10 +75,12 @@ built, and installed by the `.deb` ([08](08-distribution.md)).
 | `factoryctl rulings <build> [<area>]` | driver user; needs only `gh` | no |
 | `factoryctl stop session <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop area <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
+| `factoryctl stop abort <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop clear <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop status <build>` | driver user | no |
 | `factoryctl stage config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the staged copy of the template, in the driver's state |
 | `factoryctl accept config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; with a staged copy, at a terminal | the template (a staged copy, installed by the root step) and the baseline, at the next session |
+| `factoryctl accept claude-version <build>` | root (`sudo`); asks `[y/N]` at a terminal, refuses without one | the accepted-version record for the build |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
 | `factoryctl list [--json]` | anyone | no |
 | `factoryctl init config ask <build>` | root (`sudo`); needs a terminal | `/etc/factoryctl/builds/<build>.toml` |
@@ -309,6 +311,10 @@ session the same way, so no session runs without a driver, writes `session_ended
 `run_ended` with `interrupted`, and exits 1. A signal is not a stop asked for through `stop`, so it
 leaves the stop file as it is. A signal before the driver's loop starts (during `run`'s checks)
 still ends `run` the default way.
+
+Ctrl-C's SIGINT goes to the terminal's whole foreground process group, so it also reaches a `gh`
+child of the driver. A call cut off mid-way (a merge, for example) is detected and repaired by the
+next `run`, which reads the state from GitHub and never trusts its own record (*to verify*).
 
 ## `factoryctl log show|follow <build>`
 

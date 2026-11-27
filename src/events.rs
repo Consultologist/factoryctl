@@ -106,8 +106,8 @@ impl OwnerReason {
                 "Look at the area's issue and pull request, then run the build again."
             }
             OwnerReason::ConfigChanged => {
-                "Look at the build user's configuration, then run `factoryctl accept config <build>` if \
-                 the change is wanted."
+                "Look at the build user's configuration, then run \
+                 `factoryctl accept config <build>` if the change is wanted."
             }
             OwnerReason::Tamper => {
                 "Restore the checkout's protected files from GitHub and find out what changed \

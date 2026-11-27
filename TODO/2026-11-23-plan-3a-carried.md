@@ -46,9 +46,10 @@ plan 4. Plan 3b's items are done; what plan 3b leaves is in
 
 ## Later
 
-- [ ] **`run_ended` on SIGTERM and SIGINT** (`interrupted`): a driver stopped by a signal writes no
+- [x] **`run_ended` on SIGTERM and SIGINT** (`interrupted`): a driver stopped by a signal writes no
       last event today; the next `run` resumes from what was pushed.
-- [ ] **The deferred minors of the plan 3a ledger** (tests polish), still open:
+      Done (plan 4d: Task 6). `run_ended` has `interrupted`; the session is ended the same way as for `stop abort`.
+- [x] **The deferred minors of the plan 3a ledger** (tests polish), still open:
       - a multi-page label list test; a `200` ref answer without `object.sha`;
       - `sessions.toml`'s written form (`[areas."07"]`) tested; a comment on `last_session_start`'s
         `None`; a doc on `is_held`'s probe; the lock folder's mode tested; an `fsync` of the parent
@@ -66,3 +67,4 @@ plan 4. Plan 3b's items are done; what plan 3b leaves is in
         log dropped at a switch; `session_logs` and `last_session_start` share their parsing;
       - `real_env`'s `var_os` tested through the process environment; the echo to a closed pipe
         tested.
+      Closed in plan 4d, by the design's lists (D9). Done: the multi-page label list and the `200` ref answer without `object.sha` (Task 11); an `fsync` of the parent folder after a rename (Task 9); `uid_of`'s wording and one "Cannot read" message (Task 10); `status`'s compare error marks only the compare, and `watch` following a replaced log and keeping an unterminated last line (Task 9). Dropped (plan 4d): polish with no user-visible effect: `sessions.toml`'s written form, the comments on `last_session_start` and `is_held`, the lock folder's mode test, `rfc3339`'s fallback above year 9999, `SystemMeta` against a temporary file, reading the config through one handle (it is root-owned), the `NO_COLOR` glue, `-V` with a subcommand, the version tests, ", N behind", the control-character short SHA, `session_logs` and `last_session_start` sharing parsing, `real_env` and the closed-pipe echo. Kept: the silence watch's periodic path tested (not in the design's lists; see the 4d note).
