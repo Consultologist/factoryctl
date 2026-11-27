@@ -1498,6 +1498,8 @@ fn unit_file_contents() {
         "Restart=no",
         "WantedBy=default.target",
         "Type=simple",
+        // SIGTERM to the driver alone: a `gh` it is running finishes before the rest is killed
+        "KillMode=mixed",
     ] {
         assert!(lines.contains(&want), "missing line {want:?} in {text}");
     }

@@ -6,6 +6,10 @@ Type=simple
 Environment=FACTORYCTL_MODE=background
 ExecStart=/usr/bin/factoryctl run foreground %i
 Restart=no
+# systemctl stop: SIGTERM to the driver alone, which lets a running gh finish (at most 15 s),
+# ends the session and exits; only then is what is left of the unit killed (SIGKILL), or at
+# TimeoutStopSec. The default, control-group, would send SIGTERM to a gh mid-merge too.
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

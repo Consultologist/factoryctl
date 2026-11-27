@@ -483,3 +483,15 @@ now a `SKIP` rather than a pass) **227 passed, 0 failed, 1 skipped**, with the s
 
 A probe detail: nix 0.30's `mq_open` with no attributes calls `mq_open(3)` with no mode either,
 so `O_CREAT` reads garbage and fails `EINVAL`; the test's `mq-probe.rs` passes an attribute set.
+
+## Tested 2026-11-27: `KillMode=mixed` for the driver's unit (plan 4d, final review)
+
+The driver's unit (`packaging/systemd/factoryctl-driver@.service`) has `KillMode=mixed`, so that
+`systemctl stop` of a background run gives `SIGTERM` to the driver alone and a `gh` it is
+running (in its own process group, at most 15 s) can finish.
+
+| Fact | Result | Source |
+|---|---|---|
+| `KillMode=mixed`: `SIGTERM` goes to the main process; `SIGKILL` then goes to every remaining process of the unit's control group, once the main process has exited or `TimeoutStopSec=` has passed. `control-group` (the default) sends `SIGTERM` to every process of the group at once | confirmed | the systemd 257 man page `systemd.kill(5)` (`KillMode=`, laptop, 257.13-1~deb13u1); the container's image has no man pages |
+| The same, under systemd 259 (259.9-0ubuntu0.1), in the container of `tests/container/run.sh`: a service whose main process, on `SIGTERM`, waits for a child that runs 3 s more, then exits | `control-group`: both the main process and the child got `SIGTERM`. `mixed`: only the main process did; the child finished by itself, then the main process exited and the stop completed | observed 2026-11-27 |
+| What it means for the driver: it waits for a running `gh` (never longer than its 15 s bound), ends the session, writes `run_ended` (`interrupted`) and exits; the default `TimeoutStopSec=` (90 s, `DefaultTimeoutStopSec=` of the user manager) is the backstop | follows from the two rows above; the default timeout is from `systemd-system.conf(5)` 257 | *to verify* in the server's own user manager configuration |

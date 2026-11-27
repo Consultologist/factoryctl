@@ -314,9 +314,22 @@ session the same way, so no session runs without a driver, writes `session_ended
 leaves the stop file as it is. A signal before the driver's loop starts (during `run`'s checks)
 still ends `run` the default way.
 
-Ctrl-C's SIGINT goes to the terminal's whole foreground process group, so it also reaches a `gh`
-child of the driver. A call cut off mid-way (a merge, for example) is detected and repaired by the
-next `run`, which reads the state from GitHub and never trusts its own record (*to verify*).
+**A `gh` call is never cut off by the signal (Decided, plan 4d final review).** The driver runs
+each `gh` in its own process group, so Ctrl-C's SIGINT, which goes to the terminal's foreground
+process group, reaches the driver but not a `gh` it is running. The driver's unit has
+`KillMode=mixed`, so `systemctl stop` sends SIGTERM to the driver alone too; what is left of the
+unit is killed only once the driver has exited, or at the unit's stop timeout
+([systemd notes](../reference/systemd-notes.md)). Either way the driver lets the running call
+finish (a merge, for example; at most 15 s, below), then ends the run as above. Only a signal it
+cannot catch (`kill -9`) can leave a call cut off mid-way; the next `run` reads the state from
+GitHub, never its own record, and marks a merge it finds there.
+
+**Every `gh` call is bounded (Decided, plan 4d).** Each `gh` call of `run`, `status` and
+`rulings`, like each of `doctor`'s, has standard input `/dev/null`, its own process group and
+15 seconds; a call that takes longer is killed with its group and is an error, "gh did not finish
+in 15 s". A merge that times out is a failed merge call: the gate waits a poll and looks again,
+once ([03](03-build-model.md#one-area-start-to-finish)), and a merge that went through is then
+found merged and marked built.
 
 ## `factoryctl log show|follow <build>`
 
