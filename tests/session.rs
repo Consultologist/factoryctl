@@ -843,3 +843,67 @@ fn interrupted_session_is_aborted() {
         );
     }
 }
+
+/// A server that sends `ready`, then a line every 200 ms for as long as it can: no read ever
+/// times out, yet the watch is still looked at once `WATCH_EVERY` has passed. Its first call
+/// gives `Some(Abort)`, so the session returns `Interrupted(Abort)` within about three
+/// `WATCH_EVERY`, the watch is called once only, and the server sees the connection shut down
+/// both ways (its writes fail, its read gives the end).
+#[test]
+fn watch_ends_a_chatty_session() {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("session-m39.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut writer = stream;
+        writer.write_all(b"factoryctl: ready\n").unwrap();
+        // Bounded so a broken driver cannot keep the test running forever.
+        let until = Instant::now() + WATCH_EVERY * 10;
+        let mut write_failed = false;
+        while Instant::now() < until {
+            if writer.write_all(b"{\"type\":\"assistant\"}\n").is_err() {
+                write_failed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let mut rest = Vec::new();
+        let after = reader.read_to_end(&mut rest).unwrap_or(usize::MAX);
+        (request, write_failed, after)
+    });
+    let log = t.path().join("area-a1.jsonl");
+    let (tx, rx) = mpsc::channel();
+    let driver = thread::spawn(move || {
+        let calls = AtomicUsize::new(0);
+        let watch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(Interrupt::Abort)
+        };
+        let started = Instant::now();
+        let run = SocketStarter { path }.session("m39", "a1", &log, &watch);
+        let _ = tx.send((run, started.elapsed(), calls.load(Ordering::SeqCst)));
+    });
+    let (run, took, calls) = rx
+        .recv_timeout(WATCH_EVERY * 3)
+        .expect("the session did not end within three WATCH_EVERY");
+    driver.join().unwrap();
+    assert_eq!(
+        run.unwrap().reply,
+        SessionReply::Interrupted(Interrupt::Abort)
+    );
+    assert!(took >= WATCH_EVERY, "watched too early: {took:?}");
+    assert!(took < WATCH_EVERY * 3, "took {took:?}");
+    assert_eq!(calls, 1);
+    let (request, write_failed, after) = server.join().unwrap();
+    assert_eq!(request, "session m39 a1\n");
+    assert!(write_failed, "the server's writes still succeeded");
+    assert_eq!(after, 0, "the server saw the connection shut down");
+}

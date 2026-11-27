@@ -289,7 +289,9 @@ after the current area"; its owner expected an area boundary. The two modes answ
 
 **How `abort` works (Decided, plan 4d).** The driver reads the stop file between steps as for the
 other modes, and also **while a session runs**: it reads the session socket with a two-second
-timeout (`WATCH_EVERY`) and looks at the stop file at each one. Every wait of the driver and the
+timeout (`WATCH_EVERY`) and looks at the stop file at each one, and, when the session keeps
+writing so that no read times out, after a read once two seconds have passed since it last
+looked (final review of plan 4d). Every wait of the driver and the
 gate is cut into slices of the same length and looks too. On `abort` it shuts its connection to
 the session service down both ways, which ends the session: the session service sees the hang-up
 and ends `claude`'s process group ([07](07-build-server.md#the-session-service); observed in the

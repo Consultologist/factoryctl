@@ -22,7 +22,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where each build's session socket is.
 pub const SOCKET_DIR: &str = "/run/factoryctl";
@@ -420,7 +420,9 @@ fn may_be_control(bytes: &[u8]) -> bool {
 ///
 /// With a `watch`, a read that times out or is interrupted by a signal is not an error: the
 /// watch is called, and once it gives `Some` the reply ends as `Interrupted`, with a line noting
-/// it sent to `sink` (the caller then hangs up). Without one, a timeout is a read error.
+/// it sent to `sink` (the caller then hangs up). It is also called after a read that gave data,
+/// once [`WATCH_EVERY`] has passed since it was last called, so a session that never pauses is
+/// still watched. Without one, a timeout is a read error.
 fn read_reply<R: BufRead>(
     mut reader: R,
     sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
@@ -436,6 +438,9 @@ fn read_reply<R: BufRead>(
     let mut first: Option<First> = None;
     let mut read_error = None;
     let mut interrupted = None;
+    // When the watch was last looked at: a session that keeps writing never lets a read time
+    // out, so the watch is also looked at after a data read once WATCH_EVERY has passed.
+    let mut watched = Instant::now();
     loop {
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
@@ -448,6 +453,7 @@ fn read_reply<R: BufRead>(
                             | io::ErrorKind::TimedOut
                     ) =>
             {
+                watched = Instant::now();
                 match watch.and_then(|w| w()) {
                     Some(i) => {
                         interrupted = Some(i);
@@ -502,6 +508,13 @@ fn read_reply<R: BufRead>(
             streaming = false;
         }
         reader.consume(used);
+        if let Some(w) = watch.filter(|_| watched.elapsed() >= WATCH_EVERY) {
+            watched = Instant::now();
+            if let Some(i) = w() {
+                interrupted = Some(i);
+                break;
+            }
+        }
     }
     // What is left: a held complete line, or a partial last line (in `current` or streamed).
     // After a partial line or a read error there is no final control line.
