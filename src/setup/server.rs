@@ -36,9 +36,13 @@ pub fn steps(v: &Values) -> Vec<Step> {
             ),
             cmd(format!("sudo usermod -p '!*' {d}")),
             cmd(format!("sudo usermod -p '!*' {b}")),
+            text(
+                "Before the next line, give the admin a password (sudo passwd <admin>) and check the admin is in the sudo group (groups <admin>): on a fresh cloud image the admin's sudo may come only from this rule.",
+            ),
             cmd("sudo rm -f /etc/sudoers.d/90-cloud-init-users".to_string()),
             text("The admin keeps sudo, with a password. Check the sudoers files still parse."),
             cmd("sudo visudo -c".to_string()),
+            text("Then test sudo in a new login (sudo -k; sudo true) before closing this one."),
         ],
         check: Check::Rows(vec!["users", "passwords", "sudo", "cloud-init sudo rule"]),
     };
@@ -89,6 +93,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
             ),
             f04,
             f05,
+            text("Replace <admin> with your own login before running the next line."),
             f10,
             text(
                 "The key files are root-owned, so nothing running as the build user can add a key.",

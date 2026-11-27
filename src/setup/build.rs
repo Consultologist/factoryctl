@@ -88,6 +88,9 @@ fn credentials_step(v: &Values) -> Step {
             deploy_key_block(v, k, &mut lines);
         } else if id == "signing-key" {
             lines.push(text(&format!("{id}: {src}.")));
+            lines.push(text(
+                "Replace <name> <email> with the machine account's name and its verified email.",
+            ));
             lines.push(cmd("export GNUPGHOME=$(mktemp -d)".to_string()));
             lines.push(cmd(
                 "gpg --batch --passphrase '' --quick-generate-key '<name> <email>' ed25519 sign 1y"
@@ -98,7 +101,9 @@ fn credentials_step(v: &Values) -> Step {
                 cred_path(v, id)
             )));
             lines.push(cmd("gpg --armor --export".to_string()));
+            lines.push(cmd("gpgconf --kill gpg-agent".to_string()));
             lines.push(cmd("rm -r \"$GNUPGHOME\"".to_string()));
+            lines.push(cmd("unset GNUPGHOME".to_string()));
             lines.push(text(
                 "Add the public half to the GitHub account the commits are pushed as; note the key's expiry.",
             ));
@@ -182,6 +187,7 @@ fn checkouts_step(v: &Values) -> Step {
     let known_q = v.q(&known);
     let ssh_dir = v.q(&format!("{}/.ssh", v.home));
     let mut lines = vec![
+        text("As the admin, back in your own shell (exit the driver's shell first):"),
         text(
             "GitHub's host keys come from GitHub's API, never trusted on first use; make the .ssh folder first if it is missing.",
         ),
@@ -190,6 +196,7 @@ fn checkouts_step(v: &Values) -> Step {
         cmd(format!(
             "gh api meta --jq '.ssh_keys[] | \"github.com \" + .' | sudo -u {b} tee {known_q} >/dev/null"
         )),
+        cmd(format!("sudo -u {b} test -s {known_q}")),
         text(
             "Each checkout is cloned as the build user with its own deploy key, copied to a temporary file and removed.",
         ),
@@ -204,11 +211,11 @@ fn checkouts_step(v: &Values) -> Step {
         )));
         let ssh_cmd = if plain {
             format!(
-                "GIT_SSH_COMMAND=\"ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile={known}\""
+                "GIT_SSH_COMMAND=\"ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={known}\""
             )
         } else {
             format!(
-                "GIT_SSH_COMMAND='ssh -i '\"$key\"' -o IdentitiesOnly=yes -o UserKnownHostsFile='{}",
+                "GIT_SSH_COMMAND='ssh -i '\"$key\"' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='{}",
                 shell_quote(&known_q)
             )
         };
@@ -337,10 +344,12 @@ pub fn template(v: &Values) -> Step {
     lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
     lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
     lines.push(text(".claude/settings.json: with the model."));
-    lines.push(text(&format!(
-        "The plugins named by [guard] plugins, installed: {}.",
-        v.plugins.join(", ")
-    )));
+    if !v.plugins.is_empty() {
+        lines.push(text(&format!(
+            "The plugins named by [guard] plugins, installed: {}.",
+            v.plugins.join(", ")
+        )));
+    }
     lines.push(text(
         ".claude.json: with the checkout trusted (whether -p needs it is to verify).",
     ));
@@ -570,6 +579,95 @@ mod tests {
             &s,
             "git clone git@github.com:<owner>/<repo>.git <checkout>"
         ));
+    }
+
+    #[test]
+    fn clone_never_trusts_on_first_use() {
+        let s = step9(&fixture_values());
+        let cmds = commands(&s);
+        let clones: Vec<&&str> = cmds.iter().filter(|c| c.contains("git clone")).collect();
+        assert_eq!(clones.len(), 4);
+        for c in clones {
+            assert!(c.contains("-o StrictHostKeyChecking=yes"), "{c}");
+        }
+        let meta = cmds
+            .iter()
+            .position(|c| c.starts_with("gh api meta"))
+            .unwrap();
+        assert_eq!(
+            cmds[meta + 1],
+            "sudo -u builder test -s /home/builder/.ssh/known_hosts.setup"
+        );
+    }
+
+    #[test]
+    fn clone_ssh_command_round_trips_for_an_odd_home() {
+        let mut v = fixture_values();
+        v.home = "/home/a b'c".to_string();
+        let s = step9(&v);
+        let clone = commands(&s)
+            .into_iter()
+            .find(|c| c.contains("git clone"))
+            .unwrap()
+            .to_string();
+        let assign = clone
+            .strip_prefix("sudo -u builder env ")
+            .unwrap()
+            .split(" git clone ")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            !assign.contains("\"ssh"),
+            "must take the quoted branch: {assign}"
+        );
+        // What git does with GIT_SSH_COMMAND: a shell word list, here printed one per line.
+        let script = format!(
+            "key=/tmp/k; env {assign} sh -c 'eval \"set -- $GIT_SSH_COMMAND\"; printf \"%s\\n\" \"$@\"'"
+        );
+        let out = std::process::Command::new("/usr/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let got = String::from_utf8(out.stdout).unwrap();
+        let want = "ssh\n-i\n/tmp/k\n-o\nIdentitiesOnly=yes\n-o\nStrictHostKeyChecking=yes\n-o\nUserKnownHostsFile=/home/a b'c/.ssh/known_hosts.setup\n";
+        assert_eq!(got, want, "{script}");
+    }
+
+    #[test]
+    fn signing_key_block_ends_the_agent_and_the_variable() {
+        let s = step8(&fixture_values());
+        let cmds = commands(&s);
+        let kill = cmds
+            .iter()
+            .position(|c| *c == "gpgconf --kill gpg-agent")
+            .unwrap();
+        assert_eq!(cmds[kill + 1], "rm -r \"$GNUPGHOME\"");
+        assert_eq!(cmds[kill + 2], "unset GNUPGHOME");
+    }
+
+    #[test]
+    fn no_plugins_leaves_the_plugin_line_out() {
+        let mut v = fixture_values();
+        v.plugins.clear();
+        let s = template(&v);
+        assert!(!has(&s, "The plugins named by"));
+        assert!(!has(&s, "installed: ."));
+        assert!(has(&template(&fixture_values()), "The plugins named by"));
+    }
+
+    #[test]
+    fn step_9_opens_with_the_admin() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = step9(&v);
+            assert_eq!(
+                s.lines[0],
+                Line::Text(
+                    "As the admin, back in your own shell (exit the driver's shell first):"
+                        .to_string()
+                )
+            );
+        }
     }
 
     #[test]

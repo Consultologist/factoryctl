@@ -14,8 +14,17 @@ fn cmd(c: String) -> Line {
 fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     let limits = v.q(&format!("repos/{repo}/interaction-limits"));
     let perms = v.q(&format!("repos/{repo}/actions/permissions/workflow"));
-    let mut lines = vec![
-        text(&format!("As the owner, with gh logged in as {}:", v.owner)),
+    let mut lines = Vec::new();
+    if i == 0 {
+        lines.push(text(
+            "As the admin, back in your own shell (exit the driver's shell first):",
+        ));
+    }
+    lines.push(text(&format!(
+        "As the owner, with gh logged in as {}:",
+        v.owner
+    )));
+    lines.extend([
         cmd(format!(
             "gh api -X PUT {limits} -f limit=collaborators_only -f expiry=six_months"
         )),
@@ -43,7 +52,7 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             "- no workflow on {} granting checks: write or write-all.",
             v.base
         )),
-    ];
+    ]);
     if i == 0 {
         lines.push(text(
             "factoryctl run creates the integration branch and the labels when they are missing.",
@@ -53,7 +62,10 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
         lines.push(text(
             "This ends the owner's gh login that step 8 began, so no session or later step can use it:",
         ));
-        lines.push(cmd("gh auth logout".to_string()));
+        lines.push(cmd(format!(
+            "gh auth logout --hostname github.com --user {}",
+            v.q(&v.owner)
+        )));
     }
     Step {
         title: format!("GitHub: {repo}"),
@@ -79,7 +91,8 @@ fn notifications(v: &Values) -> Step {
             "Subscribe to the topic {topic} on {server} in the ntfy app on your phone, so the driver's notices reach you."
         )
     };
-    let none = "[notify] method is \"none\": no notifications are sent, by choice.".to_string();
+    let none_body = "no notifications are sent, by choice.";
+    let none = format!("[notify] method is \"none\": {none_body}");
     let lines = match &v.notify {
         Notice::Ntfy { server, topic } => vec![text(&ntfy(server, topic))],
         Notice::None => vec![text(&none)],
@@ -88,7 +101,7 @@ fn notifications(v: &Values) -> Step {
                 "If [notify] method is \"ntfy\": {}",
                 ntfy("<server>", "<topic>")
             )),
-            text(&format!("If [notify] method is \"none\": {none}")),
+            text(&format!("If [notify] method is \"none\": {none_body}")),
         ],
     };
     Step {
@@ -211,11 +224,41 @@ mod tests {
         let n = all
             .iter()
             .flat_map(|s| &s.lines)
-            .filter(|l| **l == Line::Command("gh auth logout".to_string()))
+            .filter(|l| {
+                **l == Line::Command(
+                    "gh auth logout --hostname github.com --user owner".to_string(),
+                )
+            })
             .count();
         assert_eq!(n, 1);
         assert!(has(&all[3], "gh auth logout"));
         assert!(has(&all[3], "that step 8 began"));
+    }
+
+    #[test]
+    fn first_github_step_opens_with_the_admin() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let all = steps(&v);
+            assert_eq!(
+                all[0].lines[0],
+                Line::Text(
+                    "As the admin, back in your own shell (exit the driver's shell first):"
+                        .to_string()
+                )
+            );
+        }
+        let all = steps(&fixture_values());
+        assert!(!has(&all[1], "As the admin"));
+    }
+
+    #[test]
+    fn placeholder_notify_says_none_once() {
+        let p = notifications(&Values::placeholders());
+        for l in &p.lines {
+            if let Line::Text(t) = l {
+                assert!(t.matches("[notify] method is").count() == 1, "{t}");
+            }
+        }
     }
 
     #[test]

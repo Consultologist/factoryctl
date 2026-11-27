@@ -524,6 +524,8 @@ mod tests {
             "gh ",
             "ssh-keygen ",
             "gpg ",
+            "gpgconf ",
+            "unset ",
             "export ",
             "d=",
             "key=",
@@ -533,14 +535,113 @@ mod tests {
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {
                 let mut named = false;
+                let mut last_as: Option<&str> = None;
                 for l in &step.lines {
                     match l {
-                        Line::Text(t) => named = t.starts_with("As "),
-                        Line::Command(c) => assert!(
-                            named || PREFIXES.iter().any(|p| c.starts_with(p)),
-                            "{}: {c}",
-                            step.title
+                        Line::Text(t) => {
+                            named = t.starts_with("As ");
+                            if named {
+                                last_as = Some(t);
+                            }
+                        }
+                        Line::Command(c) => {
+                            assert!(
+                                named || PREFIXES.iter().any(|p| c.starts_with(p)),
+                                "{}: {c}",
+                                step.title
+                            );
+                            if c.starts_with("gh auth logout") {
+                                let a = last_as.unwrap_or_else(|| {
+                                    panic!("{}: logout with no As line", step.title)
+                                });
+                                assert!(
+                                    !a.contains("machinectl"),
+                                    "{}: logout in the driver's shell",
+                                    step.title
+                                );
+                                assert!(
+                                    a.starts_with("As the owner") || a.starts_with("As the admin"),
+                                    "{}: {a}",
+                                    step.title
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_block_is_followed_by_the_admin_line() {
+        // Every step opening after a step that ends in the driver's shell says whose shell it is.
+        for v in [fixture_values(), Values::placeholders()] {
+            let all = steps(&v);
+            let in_driver = |s: &Step| {
+                let mut d = false;
+                for l in &s.lines {
+                    if let Line::Text(t) = l {
+                        if t.starts_with("As ") {
+                            d = t.contains("machinectl");
+                        }
+                    }
+                }
+                d
+            };
+            for w in all.windows(2) {
+                if in_driver(&w[0]) {
+                    let first_block_line = w[1].lines.iter().find_map(|l| match l {
+                        Line::Text(t) if t.starts_with("As ") => Some(t.as_str()),
+                        _ => None,
+                    });
+                    let first_cmd = w[1]
+                        .lines
+                        .iter()
+                        .position(|l| matches!(l, Line::Command(_)))
+                        .unwrap();
+                    let first_as = w[1]
+                        .lines
+                        .iter()
+                        .position(|l| matches!(l, Line::Text(t) if t.starts_with("As ")));
+                    assert!(
+                        first_as.is_some_and(|i| i < first_cmd),
+                        "{}: no As line before its first command",
+                        w[1].title
+                    );
+                    assert!(
+                        first_block_line.is_some_and(
+                            |a| a.starts_with("As the admin") || a.contains("machinectl")
                         ),
+                        "{}: {first_block_line:?}",
+                        w[1].title
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_left_in_a_command_is_told_to_be_replaced() {
+        let re = regex::Regex::new("<[A-Za-z][A-Za-z-]*>").unwrap();
+        let v = fixture_values();
+        for step in steps(&v) {
+            let mut last_text = String::new();
+            for l in &step.lines {
+                match l {
+                    Line::Text(t) => {
+                        last_text = t.clone();
+                    }
+                    Line::Command(c) => {
+                        let mut found: Vec<&str> = re.find_iter(c).map(|m| m.as_str()).collect();
+                        // `<(` and `<&` are not placeholders; the regex needs a name.
+                        found.dedup();
+                        for ph in found {
+                            assert!(
+                                last_text.contains("Replace") && last_text.contains(ph),
+                                "{}: {ph} in `{c}`, prose: {last_text}",
+                                step.title
+                            );
+                        }
                     }
                 }
             }
