@@ -408,10 +408,7 @@ fn a_temporary_file_that_was_there_is_left_and_named() {
 #[test]
 fn diff_shows_a_trailing_newline_change() {
     let marker = "\\ No newline at end of file";
-    assert_eq!(
-        diff("a\nb\n", "a\nb"),
-        format!("  a\n-b\n+b\n{marker}\n").replace("  a", " a")
-    );
+    assert_eq!(diff("a\nb\n", "a\nb"), format!(" a\n-b\n+b\n{marker}\n"));
     assert_eq!(diff("a\nb", "a\nb\n"), format!(" a\n-b\n{marker}\n+b\n"));
     // Both files lacking it: the marker follows the context line, once.
     assert_eq!(diff("a\nb", "c\nb"), format!("-a\n+c\n b\n{marker}\n"));
@@ -439,4 +436,25 @@ fn diff_over_the_cap_shows_both_files_whole() {
     // A whole file without a final newline still ends its section with one.
     let d = diff(&big, "x");
     assert!(d.contains("+++ new\nx\n"), "{}", &d[d.len() - 30..]);
+}
+
+/// A control character in a file is shown escaped on the whole-file path too, never raw, on
+/// either side (the terminal must not act on a file's escape sequences).
+#[test]
+fn control_characters_are_escaped_over_the_cap_too() {
+    let mut big: String = (0..2001).map(|i| format!("line {i}\n")).collect();
+    big.push_str("evil \u{1b}[2J \u{7} \r\n");
+    let small = "old \u{1b}[31m red\n";
+    for (old, new) in [(big.as_str(), small), (small, big.as_str())] {
+        let d = diff(old, new);
+        assert!(d.starts_with("--- old\n") && d.contains("+++ new\n"));
+        assert!(
+            !d.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "a raw control character is shown"
+        );
+        // Shown as the Control Pictures glyphs: escape, bell, carriage return.
+        for glyph in ['\u{241b}', '\u{2407}', '\u{240d}'] {
+            assert!(d.contains(glyph), "{glyph}: {d:.200}");
+        }
+    }
 }

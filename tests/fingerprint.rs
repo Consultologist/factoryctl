@@ -1740,6 +1740,16 @@ fn git_config_outside_the_allow_list_refused() {
             "[branch \"main\"]\n\tremote = upstream\n[remote \"origin\"]\n\turl = git@h:o/x\n",
             "branch.main.remote",
         ),
+        // A remote's name is case-sensitive: `Origin` is not the remote `origin`, whether that
+        // was written quoted or dotted (the dotted spelling is lower case, as git reads it).
+        (
+            "[branch \"main\"]\n\tremote = Origin\n[remote \"origin\"]\n\turl = git@h:o/x\n",
+            "branch.main.remote",
+        ),
+        (
+            "[branch \"main\"]\n\tremote = Origin\n[remote.Origin]\n\turl = git@h:o/x\n",
+            "branch.main.remote",
+        ),
     ];
     let mut failures = Vec::new();
     for (contents, what) in rows {
@@ -1756,6 +1766,21 @@ fn git_config_outside_the_allow_list_refused() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The dotted `[remote.Origin]` is the remote `origin` (git lower-cases it), so a branch's
+/// `remote = origin` names it, and a remote named so in the same file is accepted.
+#[test]
+fn git_dotted_remote_is_lower_case() {
+    let f = Fixture::new();
+    fs::write(
+        f.template().join(".gitconfig"),
+        "[remote.Origin]\n\turl = git@h:o/x\n[branch \"main\"]\n\tremote = origin\n",
+    )
+    .unwrap();
+    if let Err(errors) = collect(&f.sources()) {
+        panic!("refused: {}", joined(&errors));
+    }
 }
 
 #[test]

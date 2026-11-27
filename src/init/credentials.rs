@@ -336,3 +336,72 @@ pub fn init_credentials(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder of another owner than the one the install expects (the test user's own folder,
+    /// the expected owner being the next uid) is refused with the owner named; one of the
+    /// expected owner is not. (As a stranger's folder cannot be made without root, the expected
+    /// owner is the one that changes.)
+    #[test]
+    fn a_folder_of_another_owner_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = tmp.path().join("ssh");
+        fs::create_dir(&ssh).unwrap();
+        let me = nix::unistd::getuid().as_raw();
+        let ours = Target {
+            base: tmp.path(),
+            owner: me,
+        };
+        assert!(inspect(&ours, &ssh, 0).is_ok());
+        let theirs = Target {
+            base: tmp.path(),
+            owner: me + 1,
+        };
+        let e = inspect(&theirs, &ssh, 0).err().expect("refused");
+        assert!(
+            e.contains(&format!("is owned by uid {me}, not {}", me + 1)),
+            "{e}"
+        );
+        assert!(e.contains(&ssh.display().to_string()), "{e}");
+    }
+
+    /// A sibling build's folder holding a file that is not the expected owner's is named, and so
+    /// is one it holds in its `ssh/`.
+    #[test]
+    fn an_entry_of_another_owner_in_a_sibling_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir_all(other.join("ssh")).unwrap();
+        for d in [other.clone(), other.join("ssh")] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for f in ["gh-token", "ssh/key"] {
+            fs::write(other.join(f), "x").unwrap();
+            fs::set_permissions(other.join(f), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let me = nix::unistd::getuid().as_raw();
+        let t = Target {
+            base: tmp.path(),
+            owner: me,
+        };
+        let mut bad = Vec::new();
+        sibling(&t, &other, true, &mut bad).unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+        let t = Target {
+            base: tmp.path(),
+            owner: me + 1,
+        };
+        sibling(&t, &other, true, &mut bad).unwrap();
+        for f in ["other", "other/gh-token", "other/ssh", "other/ssh/key"] {
+            let p = tmp.path().join(f).display().to_string();
+            assert!(
+                bad.iter()
+                    .any(|b| b.starts_with(&p) && b.contains("is owned by uid")),
+                "{f}: {bad:?}"
+            );
+        }
+    }
+}

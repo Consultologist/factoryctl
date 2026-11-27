@@ -242,6 +242,51 @@ mod tests {
         assert!(c.contains("/etc/ssh/authorized_keys/driver"));
     }
 
+    /// The sshd files are the lines of docs/07's block (the design this step prints), as the
+    /// `printf | sudo tee` form that writes each file from the admin's shell.
+    #[test]
+    fn ssh_files_are_docs_lines_in_the_printf_tee_form() {
+        let doc = include_str!("../../docs/07-build-server.md");
+        let start = doc.find("# 04-builder-local.conf").unwrap();
+        let block = &doc[start..start + doc[start..].find("```").unwrap()];
+        let all = steps(&fixture_values());
+        let c = commands(&all[2]);
+        let mut seen = 0;
+        for line in block
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let line = line
+                .replace("<builder>", "builder")
+                .replace("<driver>", "driver");
+            let quoted = shell_quote(&line);
+            assert!(
+                c.iter().any(|x| x.contains(&format!(" {quoted} "))),
+                "docs line {line:?} is not in step SSH"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 7 + 3 + 1, "the block has changed shape");
+        for (file, first) in [
+            ("04-builder-local.conf", "Match User builder,driver"),
+            ("05-mfa.conf", "UsePAM yes"),
+            ("10-allow-users.conf", "AllowUsers <admin>"),
+        ] {
+            let line = c
+                .iter()
+                .find(|x| {
+                    x.ends_with(&format!(
+                        "| sudo tee /etc/ssh/sshd_config.d/{file} >/dev/null"
+                    ))
+                })
+                .unwrap_or_else(|| panic!("no command writes {file}"));
+            assert!(
+                line.starts_with(&format!("printf '%s\\n' '{first}")),
+                "{line}"
+            );
+        }
+    }
+
     #[test]
     fn caches_none_when_empty() {
         assert!(caches(&fixture_values()).is_none());

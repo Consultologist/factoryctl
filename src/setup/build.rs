@@ -504,6 +504,12 @@ mod tests {
             assert!(cmds.contains(&format!("sudo setfacl -R -m u:driver:rX {c}").as_str()));
             assert!(cmds.contains(&format!("sudo setfacl -R -d -m u:driver:rX {c}").as_str()));
         }
+        // The fixture has five checkouts (the build's, its worktrees, three content
+        // repositories): five recursive lines and five default lines, none more, none fewer.
+        assert_eq!(v.checkouts.len(), 5, "{:?}", v.checkouts);
+        let with = |p: &str| cmds.iter().filter(|c| c.starts_with(p)).count();
+        assert_eq!(with("sudo setfacl -R -m "), 5, "{cmds:?}");
+        assert_eq!(with("sudo setfacl -R -d -m "), 5, "{cmds:?}");
         let once = |l: &str| cmds.iter().filter(|c| **c == l).count();
         assert_eq!(once("sudo setfacl -m u:driver:x /home/builder"), 1);
         assert_eq!(once("sudo setfacl -m u:driver:x /home/builder/Projects"), 1);

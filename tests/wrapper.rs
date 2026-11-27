@@ -922,6 +922,33 @@ fn real_capture_drain_grace() {
     );
 }
 
+/// The same child under a 3 s timeout: it ends 2.2 s before its deadline, so the late line is
+/// drained whatever the machine's load. (The test above is the one that needs the fixed grace:
+/// its child must end within `DRAIN_GRACE` of the deadline, so its margin cannot be larger.)
+#[test]
+fn real_capture_drains_a_late_holder_with_a_wide_margin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let got = SystemRunner
+        .capture(
+            tmp.path(),
+            &s(&[
+                "/bin/sh",
+                "-c",
+                "sleep 0.8; (sleep 0.3; echo late) & echo early",
+            ]),
+            &ChildEnv::default(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        Captured::Exited {
+            code: 0,
+            output: b"early\nlate\n".to_vec()
+        }
+    );
+}
+
 // ---- the wrapper ----
 
 struct Wrapped {

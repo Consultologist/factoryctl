@@ -396,9 +396,32 @@ fn help_names_every_command() {
     }
 }
 
-/// Each command's help says who may run it: root, the driver user or anyone.
+/// The exact words that end each command's first help line, saying who may run it.
+fn who_may_run(name: &str) -> Option<&'static str> {
+    const DRIVER: &str = "(run as the driver user)";
+    Some(match name {
+        "run background" | "run foreground" | "log show" | "log follow" | "watch text"
+        | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
+        | "stop abort" | "stage config" | "grant sessions" => DRIVER,
+        "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
+        "accept claude-version" | "init units" | "init credentials" | "init settings" => {
+            "(run as root)"
+        }
+        "init config ask" | "init config file" | "init accounts" => "run as root",
+        "status" => "run as the driver user (the GitHub part needs only gh)",
+        "rulings" => "run as the driver user (it needs only gh)",
+        "events" => "run as the driver user",
+        "doctor" => "run with sudo for the full check, or as the driver user for its part",
+        "list" | "version" | "info" | "setup" | "runbook" => "anyone may run it",
+        _ => return None,
+    })
+}
+
+/// Each command's help says who may run it, in the words of the table above, at the end of its
+/// first line. A command the table does not know fails, so a new one must be added to it.
 #[test]
 fn help_names_who_may_run_each_command() {
+    let mut checked = 0;
     for path in documented_commands() {
         if path[0] == "session" || path[0] == "guard" {
             continue;
@@ -406,13 +429,22 @@ fn help_names_who_may_run_each_command() {
         let name = path.join(" ");
         let (_, help) = help_of(&path);
         let first = help.lines().next().unwrap_or("");
-        assert!(
-            ["root", "driver user", "anyone"]
-                .iter()
-                .any(|who| first.contains(who)),
-            "`{name}` help names no one:\n{help}"
-        );
-        // A command with modes lists each, and each mode's own help names who runs it.
-        assert!(!first.is_empty(), "{name}");
+        match who_may_run(&name) {
+            Some(who) => {
+                assert!(
+                    first.ends_with(who),
+                    "`{name}` help should end its first line with {who:?}:\n{help}"
+                );
+                checked += 1;
+            }
+            // A command with modes is a heading: each mode's own help names who runs it.
+            None => assert!(
+                documented_commands()
+                    .iter()
+                    .any(|p| p.len() > path.len() && p[..path.len()] == path[..]),
+                "`{name}` has no who-may-run phrase in the table:\n{help}"
+            ),
+        }
     }
+    assert!(checked >= 28, "only {checked} commands were checked");
 }

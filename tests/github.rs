@@ -601,3 +601,32 @@ mod area_lookups {
         assert_eq!(merged_area_pr(&none, &cfg, "00").unwrap(), None);
     }
 }
+
+/// A repository with more than one page of labels: the wanted labels on the second page are
+/// found, so none is created again.
+#[test]
+fn label_list_over_two_pages() {
+    use factoryctl::github::writes::ensure_labels;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let repo = "repos/Consultologist/Consultologist-Blazor";
+    let page1: Vec<Value> = (0..100).map(|i| json!({"name": format!("l{i}")})).collect();
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{repo}/labels?per_page=100&page=1"),
+        Ok(Value::Array(page1)),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{repo}/labels?per_page=100&page=2"),
+        Ok(json!([
+            {"name": cfg.labels.area}, {"name": cfg.labels.parent},
+            {"name": cfg.labels.built}, {"name": cfg.labels.needs_decision}
+        ])),
+    );
+    let created = ensure_labels(&gh, &cfg).unwrap();
+    assert!(created.is_empty(), "{created:?}");
+    assert!(gh.calls().iter().all(|(m, _, _)| *m == Method::Get));
+    assert_eq!(gh.calls().len(), 2);
+}

@@ -775,3 +775,88 @@ fn forbidden_claude_args_asked_again() {
         assert_eq!(got, ["--model", "opus"], "{bad}");
     }
 }
+
+/// Hostile characters in a pair's value and in a check's text (a quote, a backslash-n, a command
+/// substitution, a `#`) are stored as typed: the written file quotes them, and nothing is
+/// expanded or injected. (A real newline cannot be typed: it ends the answer.)
+#[test]
+fn hostile_characters_are_stored_as_typed_and_quoted() {
+    let source = "/opt/a\"b$(touch /tmp/x)\\n#c";
+    let command = "echo \"hi\" $(touch /tmp/y) \\n # not a comment";
+    let fix = "run `rm -rf ~` \"now\" \\n";
+    let mut a = m39();
+    a.insert(
+        "home.read_only_binds".into(),
+        format!("/home/builder/tools = {source}\n\n"),
+    );
+    a.insert(
+        "doctor.checks".into(),
+        format!("a \"name\" $(x)\n{command}\n{fix}\n\n"),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap_or_else(|e| panic!("{e}\n{}", out));
+    let text = render("m39", &r);
+    let table: toml::Table = text.parse().unwrap();
+    assert_eq!(
+        table["home"]["read_only_binds"]["/home/builder/tools"].as_str(),
+        Some(source),
+        "{text}"
+    );
+    let check = &table["doctor"]["checks"][0];
+    assert_eq!(check["name"].as_str(), Some("a \"name\" $(x)"));
+    assert_eq!(check["command"].as_str(), Some(command));
+    assert_eq!(check["fix"].as_str(), Some(fix));
+    // The file holds each value inside one TOML string (a literal one here), so no quote ends
+    // it early and nothing after it is read as a key or a comment.
+    assert!(text.contains(&format!("command = '{command}'")), "{text}");
+    assert!(text.contains(&format!("'{source}'")), "{text}");
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
+}
+
+/// End of input at the `[y/N]` is a no: nothing is written, and it is not an error.
+#[test]
+fn end_of_input_at_the_confirmation_declines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = Target {
+        base: tmp.path(),
+        owner: nix::unistd::getuid().as_raw(),
+    };
+    let input = script("m39", &m39());
+    let mut cur = Cursor::new(input.into_bytes());
+    let mut out = Vec::new();
+    let r = config_ask(&t, "m39", &mut cur, &mut out).unwrap();
+    assert_eq!(r, Installed::Declined);
+    assert!(!tmp.path().join("etc").exists());
+    let out = String::from_utf8_lossy(&out);
+    assert!(!out.contains("Next:"), "{out}");
+}
+
+/// A credential id listed twice, or not an id at all, is refused as the list is answered.
+#[test]
+fn duplicate_and_bad_credential_ids_asked_again() {
+    let good = "claude-token\ngh-token\nsigning-key\nssh-blazor\nssh-package-format\nssh-agents\n\
+                ssh-provenance\n\n";
+    for (bad, want) in [
+        (
+            "claude-token\nclaude-token\ngh-token\nsigning-key\nssh-blazor\n\n",
+            "\"claude-token\" is listed twice",
+        ),
+        (
+            "claude-token\ngh-token\nsigning-key\nssh-config\n\n",
+            "ssh-config",
+        ),
+        ("claude-token\ngh-token\nsigning-key\nother\n\n", "other"),
+        ("claude-token\ngh-token\nsigning-key\nssh-\n\n", "ssh-"),
+    ] {
+        let mut a = m39();
+        a.insert("home.credentials".into(), format!("{bad}{good}"));
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        let r = r.unwrap_or_else(|e| panic!("{want}: {e}\n{out}"));
+        assert!(out.contains(want), "{want}: {out}");
+        assert_eq!(
+            r.get("home.credentials").unwrap().as_array().unwrap().len(),
+            7,
+            "{want}"
+        );
+    }
+}

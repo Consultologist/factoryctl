@@ -288,3 +288,40 @@ fn init_units_takes_a_loaded_config() {
     .unwrap();
     assert!(socket(&base).exists());
 }
+
+/// Two builds on one server: each run names its own socket in one `Next:` line, so two runs give
+/// two lines, and each build's units are its own.
+#[test]
+fn two_builds_give_two_next_lines() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    fs::write(base.join("etc/factoryctl/builds/m40.toml"), FIXTURE).unwrap();
+    let users = healthy_users();
+    let t = Target {
+        base: &base,
+        owner: uid(),
+    };
+    let mut all = String::new();
+    for build in ["m39", "m40"] {
+        let mut out = Vec::new();
+        init_units_installed(&t, &users, build, &mut Confirm::NoTerminal, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let next: Vec<&str> = out.lines().filter(|l| l.starts_with("Next:")).collect();
+        assert_eq!(next.len(), 1, "{build}: {out}");
+        assert!(
+            next[0].ends_with(&format!("enable --now factoryctl-session-{build}.socket")),
+            "{build}: {out}"
+        );
+        all.push_str(&out);
+    }
+    assert_eq!(all.lines().filter(|l| l.starts_with("Next:")).count(), 2);
+    for f in [
+        "factoryctl-session-m39.socket",
+        "factoryctl-session-m39@.service",
+        "factoryctl-session-m40.socket",
+        "factoryctl-session-m40@.service",
+    ] {
+        assert!(base.join("etc/systemd/system").join(f).is_file(), "{f}");
+    }
+}

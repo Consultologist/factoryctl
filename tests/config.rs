@@ -739,7 +739,17 @@ fn plugins_loaded() {
 
 #[test]
 fn plugin_bad_forms_refused() {
-    for bad in ["superpowers", "@m", "p@", "p@m@x", "p m@x", "p@m/x"] {
+    for bad in [
+        "superpowers",
+        "@m",
+        "@",
+        "p@",
+        "p@m@x",
+        "p m@x",
+        "p@m/x",
+        "é@m",
+        "p@é",
+    ] {
         let e = problem(&edit(PLUGINS_LINE, &format!("plugins = [\"{bad}\"]\n")));
         assert!(e.contains("guard.plugins") && e.contains(bad), "{bad}: {e}");
     }
@@ -775,18 +785,18 @@ fn credentials_need_both_tokens() {
 
 #[test]
 fn credentials_bad_ids_refused() {
-    for (list, bad) in [
-        ("\"ssh\"", "ssh"),
-        ("\"ssh-config\"", "ssh-config"),
-        ("\"other\"", "other"),
-        ("\"gh-token\"", "gh-token"),
+    for (list, bad, what) in [
+        ("\"ssh\"", "ssh", "is not a credential id"),
+        ("\"ssh-config\"", "ssh-config", "is not a credential id"),
+        ("\"other\"", "other", "is not a credential id"),
+        ("\"gh-token\"", "gh-token", "appears twice"),
     ] {
         let e = problem(&edit(
             CREDS_LINE,
             &format!("credentials = [\"claude-token\", \"gh-token\", {list}]\n"),
         ));
         assert!(
-            e.contains("home.credentials") && e.contains(bad),
+            e.contains("home.credentials") && e.contains(bad) && e.contains(what),
             "{list}: {e}"
         );
     }
@@ -885,6 +895,23 @@ fn deploy_keys_rules() {
         (
             edit("\"ssh-provenance\"]", "\"ssh-provenance\", \"ssh-spare\"]"),
             Some("\"ssh-spare\" is no home.deploy_keys alias"),
+        ),
+        // A credential for an alias no deploy key has: its case differs, it extends a real
+        // alias, or it stands first in the list.
+        (
+            edit("\"ssh-provenance\"]", "\"ssh-provenance\", \"ssh-Blazor\"]"),
+            Some("\"ssh-Blazor\" is no home.deploy_keys alias"),
+        ),
+        (
+            edit(
+                "\"ssh-provenance\"]",
+                "\"ssh-provenance\", \"ssh-agents2\"]",
+            ),
+            Some("\"ssh-agents2\" is no home.deploy_keys alias"),
+        ),
+        (
+            edit("\"claude-token\", ", "\"ssh-first\", \"claude-token\", "),
+            Some("\"ssh-first\" is no home.deploy_keys alias"),
         ),
     ];
     for (text, want) in cases {

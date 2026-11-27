@@ -411,6 +411,44 @@ fn a_linked_credential_is_reported_as_a_link() {
     );
 }
 
+/// An inotify watch on one file, to see whether anything opens or reads it. (A file's content or
+/// readability proves nothing as root; the kernel's own account of opens does.)
+struct OpenWatch(i32);
+
+impl OpenWatch {
+    fn on(path: &Path) -> OpenWatch {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: plain system calls on a descriptor this struct owns and a NUL-ended path.
+        unsafe {
+            let fd = nix::libc::inotify_init1(nix::libc::IN_NONBLOCK | nix::libc::IN_CLOEXEC);
+            assert!(fd >= 0, "inotify_init1 failed");
+            let mask = nix::libc::IN_OPEN | nix::libc::IN_ACCESS | nix::libc::IN_MODIFY;
+            assert!(
+                nix::libc::inotify_add_watch(fd, c.as_ptr(), mask) >= 0,
+                "inotify_add_watch failed"
+            );
+            OpenWatch(fd)
+        }
+    }
+    /// How many bytes of events are waiting.
+    fn pending(&self) -> isize {
+        let mut buf = [0u8; 4096];
+        // SAFETY: reads into a buffer of the length given, on the descriptor this struct owns.
+        let n = unsafe { nix::libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
+        n.max(0)
+    }
+}
+
+impl Drop for OpenWatch {
+    fn drop(&mut self) {
+        // SAFETY: closes the descriptor this struct owns, once.
+        unsafe {
+            nix::libc::close(self.0);
+        }
+    }
+}
+
 #[test]
 fn never_opens_a_credential() {
     let env = Env::new();
@@ -419,9 +457,17 @@ fn never_opens_a_credential() {
     let f = cred(&base).join("m39/gh-token");
     let content = "SECRET-CONTENT-MARKER";
     fs::write(&f, content).unwrap();
+    // Watched while readable (a watch needs it); then closed to everyone, as a credential is.
+    let watch = OpenWatch::on(&f);
     fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
     let (r, out) = run(&env, &base, &ALL);
     r.unwrap();
+    // The kernel saw no open, read or write of the credential during the run.
+    assert_eq!(watch.pending(), 0, "the credential was opened");
+    // The control: a real open is seen by the same watch, so the zero above means something.
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(fs::File::open(&f).unwrap());
+    assert!(watch.pending() > 0, "the watch sees no open at all");
     // The exact line: only the name, the word and the path; no size, no time, no content.
     let want = format!("  gh-token: present ({})", f.display());
     assert!(out.lines().any(|l| l == want), "{out}");
@@ -434,4 +480,73 @@ fn never_opens_a_credential() {
         "{out}"
     );
     assert!(!out.contains("bytes"), "{out}");
+}
+
+/// The `ssh/` folder as something it must not be: each is refused, and nothing is changed.
+#[test]
+fn a_bad_ssh_folder_is_refused() {
+    type Make = fn(&Path, &Path);
+    let rows: Vec<(&str, Make, &str)> = vec![
+        (
+            "a link",
+            |ssh, elsewhere| symlink(elsewhere, ssh).unwrap(),
+            "is a link",
+        ),
+        (
+            "a file where the folder should be",
+            |ssh, _| fs::write(ssh, "x").unwrap(),
+            "is not a folder",
+        ),
+        (
+            "a wrong mode",
+            |ssh, _| {
+                fs::create_dir(ssh).unwrap();
+                fs::set_permissions(ssh, fs::Permissions::from_mode(0o755)).unwrap();
+            },
+            "another mode or group",
+        ),
+    ];
+    for (name, make, want) in rows {
+        let env = Env::new();
+        let base = env.base();
+        run(&env, &base, &ALL).0.unwrap();
+        let ssh = cred(&base).join("m39/ssh");
+        fs::remove_dir(&ssh).unwrap();
+        let elsewhere = env.tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        make(&ssh, &elsewhere);
+        let (r, _) = run(&env, &base, &ALL);
+        let e = r.expect_err(name);
+        assert!(e.contains(want) && e.contains("m39/ssh"), "{name}: {e}");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_link_in_a_sibling_refuses() {
+    let (r, other, mine, env) = with_sibling(|o| {
+        fs::set_permissions(o, fs::Permissions::from_mode(0o710)).unwrap();
+        symlink("/etc/hostname", o.join("gh-token")).unwrap();
+    });
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&other.join("gh-token").display().to_string()) && e.contains("is a link"),
+        "{e}"
+    );
+    assert_eq!(mode(&mine), 0o700);
+    drop(env);
+}
+
+#[test]
+fn a_link_in_a_siblings_ssh_refuses() {
+    let (r, other, _, _env) = with_sibling(|o| {
+        fs::create_dir(o.join("ssh")).unwrap();
+        fs::set_permissions(o.join("ssh"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("/etc/hostname", o.join("ssh/key")).unwrap();
+    });
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&other.join("ssh/key").display().to_string()) && e.contains("is a link"),
+        "{e}"
+    );
 }

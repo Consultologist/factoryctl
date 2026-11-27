@@ -498,27 +498,58 @@ mod tests {
         assert_eq!(all_titles(), want);
     }
 
-    #[test]
-    fn rows_are_doctors_rows() {
-        let text = [
+    /// The names the driver half's rows are reported under: the first argument of every
+    /// `pass`, `fail` or `warn` call in the doctor's row modules and a row function's `NAME`
+    /// constant or `name` binding (not any string that happens to hold a name), and the lists the root half and `run`'s preflight export.
+    fn doctor_row_names() -> std::collections::BTreeSet<String> {
+        let calls = regex::Regex::new(
+            r#"\b(?:pass|fail|warn|write)\(\s*"([^"]+)"|\b(?:const NAME: &str|let name) = "([^"]+)""#,
+        )
+        .unwrap();
+        let mut names: std::collections::BTreeSet<String> = [
             include_str!("../doctor/local.rs"),
             include_str!("../doctor/service.rs"),
             include_str!("../doctor/github.rs"),
             include_str!("../doctor/remote.rs"),
         ]
-        .concat();
+        .iter()
+        .flat_map(|src| {
+            calls.captures_iter(src).filter_map(|c| {
+                c.get(1)
+                    .or_else(|| c.get(2))
+                    .map(|m| m.as_str().to_string())
+            })
+        })
+        .collect();
+        names.extend(crate::doctor::root::ROOT_ROWS.iter().map(|r| r.to_string()));
+        names.extend(
+            crate::driver::READ_ONLY_CHECKS
+                .iter()
+                .map(|r| r.to_string()),
+        );
+        names
+    }
+
+    #[test]
+    fn rows_are_doctors_rows() {
+        let known = doctor_row_names();
+        assert!(known.len() > 20, "too few row names found: {known:?}");
+        let mut named = 0;
+        let mut missing: Vec<String> = Vec::new();
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {
                 if let Check::Rows(rows) = &step.check {
                     for r in rows {
-                        let known = crate::doctor::root::ROOT_ROWS.contains(r)
-                            || crate::driver::READ_ONLY_CHECKS.contains(r)
-                            || text.contains(&format!("\"{r}\""));
-                        assert!(known, "{}: {r}", step.title);
+                        if !known.contains(*r) {
+                            missing.push(format!("{}: {r}", step.title));
+                        }
+                        named += 1;
                     }
                 }
             }
         }
+        assert!(missing.is_empty(), "not doctor rows: {missing:?}");
+        assert!(named > 20, "only {named} rows were checked");
     }
 
     fn blocks(steps: &[Step], placeholder: bool) -> Vec<(String, String)> {
@@ -583,9 +614,11 @@ mod tests {
             for step in steps(&v) {
                 let mut named = false;
                 let mut last_as: Option<&str> = None;
+                let mut last_text = "";
                 for l in &step.lines {
                     match l {
                         Line::Text(t) => {
+                            last_text = t;
                             named = t.starts_with("As ");
                             if named {
                                 last_as = Some(t);
@@ -597,6 +630,19 @@ mod tests {
                                 "{}: {c}",
                                 step.title
                             );
+                            // A `gh api` line runs with the owner's login: under an `As the
+                            // owner` line, or (the `gh api meta` line, run in the admin's
+                            // shell) right after a line saying gh must be logged in as the owner.
+                            if c.contains("gh api ") {
+                                let under_owner =
+                                    last_as.is_some_and(|a| a.starts_with("As the owner"));
+                                let says_owner = last_text.contains("logged in as the owner");
+                                assert!(
+                                    under_owner || says_owner,
+                                    "{}: a gh api line with no owner named: {c}",
+                                    step.title
+                                );
+                            }
                             if c.starts_with("gh auth logout") {
                                 let a = last_as.unwrap_or_else(|| {
                                     panic!("{}: logout with no As line", step.title)
@@ -644,21 +690,25 @@ mod tests {
                     let first_cmd = w[1]
                         .lines
                         .iter()
-                        .position(|l| matches!(l, Line::Command(_)))
-                        .unwrap();
+                        .position(|l| matches!(l, Line::Command(_)));
                     let first_as = w[1]
                         .lines
                         .iter()
                         .position(|l| matches!(l, Line::Text(t) if t.starts_with("As ")));
+                    // A step with a command names whose shell it is before the first one; a
+                    // step with none has nothing to run, so it needs no such line.
+                    if let Some(cmd) = first_cmd {
+                        assert!(
+                            first_as.is_some_and(|i| i < cmd),
+                            "{}: no As line before its first command",
+                            w[1].title
+                        );
+                    }
                     assert!(
-                        first_as.is_some_and(|i| i < first_cmd),
-                        "{}: no As line before its first command",
-                        w[1].title
-                    );
-                    assert!(
-                        first_block_line.is_some_and(|a| a.starts_with("As the admin")
-                            || a.starts_with("As the owner, in the admin's shell")
-                            || a.contains("machinectl")),
+                        first_cmd.is_none()
+                            || first_block_line.is_some_and(|a| a.starts_with("As the admin")
+                                || a.starts_with("As the owner, in the admin's shell")
+                                || a.contains("machinectl")),
                         "{}: {first_block_line:?}",
                         w[1].title
                     );

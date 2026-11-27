@@ -279,3 +279,39 @@ fn branch_with_slash_and_space_keeps_slash() {
     );
     assert!(!ensure_integration_branch(&gh, &cfg).unwrap());
 }
+
+/// A `200` answer for a branch that has no `object.sha` is an error naming the branch, not a
+/// panic and not a branch created from nothing.
+#[test]
+fn ref_answer_without_a_sha_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    for (name, answer) in [
+        ("no object", json!({})),
+        ("no sha", json!({"object": {}})),
+        ("a sha that is not text", json!({"object": {"sha": 7}})),
+        ("an answer that is not an object", json!([])),
+    ] {
+        // The integration branch's own lookup.
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &ref_path(&cfg.integration_branch),
+            Ok(answer.clone()),
+        );
+        let e = ensure_integration_branch(&gh, &cfg).unwrap_err();
+        assert!(e.message.contains(&cfg.integration_branch), "{name}: {e}");
+        assert!(posts(&gh).is_empty(), "{name}");
+        // The base branch's lookup, after a 404 for the integration branch.
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &ref_path(&cfg.integration_branch),
+            Err(fail(404)),
+        );
+        gh.on(Method::Get, &ref_path(&cfg.base_branch), Ok(answer));
+        let e = ensure_integration_branch(&gh, &cfg).unwrap_err();
+        assert!(e.message.contains(&cfg.base_branch), "{name}: {e}");
+        assert!(posts(&gh).is_empty(), "{name}");
+    }
+}
