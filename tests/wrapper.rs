@@ -8,7 +8,8 @@ mod runner;
 use factoryctl::service::home::{SYSTEM_TOOLS, place_credentials};
 use factoryctl::service::wrapper::{
     Captured, ChildEnv, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SYSTEM_PATH, SystemRunner,
-    WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request, wrapper,
+    WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request,
+    run_watched, wrapper,
 };
 use runner::*;
 use std::ffi::OsStr;
@@ -1941,4 +1942,178 @@ fn real_runner_env_and_stdin() {
             )
             .is_err()
     );
+}
+
+// ---- the driver's hang-up ends the session (plan 4d, D3, ruling R4) ----
+
+/// What [`run_watched`] gave, and how long it took, from a thread: the test can hang up on the
+/// socket meanwhile.
+fn watched(
+    cwd: &Path,
+    script: &str,
+    ours: std::os::unix::net::UnixStream,
+) -> std::sync::mpsc::Receiver<(io::Result<i32>, Duration)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cwd = cwd.to_path_buf();
+    let argv = s(&["/bin/sh", "-c", script]);
+    std::thread::spawn(move || {
+        use std::os::fd::AsFd;
+        let start = Instant::now();
+        let got = run_watched(&cwd, &argv, &ChildEnv::default(), ours.as_fd());
+        let _ = tx.send((got, start.elapsed()));
+    });
+    rx
+}
+
+/// The group leader's pid, once the child has written it (`echo $$ > pid`).
+fn pid_of(dir: &Path) -> i32 {
+    for _ in 0..500 {
+        if let Ok(t) = fs::read_to_string(dir.join("pid"))
+            && let Ok(p) = t.trim().parse()
+        {
+            return p;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the child never wrote its pid");
+}
+
+/// No process of the group is left (zombies reparented to init are given a moment to go).
+fn group_gone(pgid: i32) -> bool {
+    use nix::sys::signal::killpg;
+    use nix::unistd::Pid;
+    for _ in 0..200 {
+        if killpg(Pid::from_raw(pgid), None) == Err(nix::errno::Errno::ESRCH) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// The child leads its own process group, and a sleeper of its own is in it.
+const LONG: &str = "echo $$ > pid; sleep 60 & sleep 60";
+
+#[test]
+fn hangup_ends_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(tmp.path(), LONG, ours);
+    let pgid = pid_of(tmp.path());
+    assert_eq!(
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pgid)))
+            .unwrap()
+            .as_raw(),
+        pgid
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    drop(peer);
+    let (got, took) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("run_watched returned within 3 s");
+    assert_eq!(got.unwrap(), 128 + 15, "{took:?}");
+    assert!(group_gone(pgid), "a process of the group is left");
+}
+
+/// The driver's own way: `shutdown` both ways, its end still open.
+#[test]
+fn shutdown_ends_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(tmp.path(), LONG, ours);
+    let pgid = pid_of(tmp.path());
+    peer.shutdown(std::net::Shutdown::Both).unwrap();
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("returned within 3 s");
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert!(group_gone(pgid));
+    drop(peer);
+}
+
+/// A child that ignores SIGTERM is killed 10 s after the hang-up.
+#[test]
+fn hangup_kills_a_child_that_ignores_term() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(
+        tmp.path(),
+        "trap '' TERM; echo $$ > pid; sleep 60 & sleep 60",
+        ours,
+    );
+    let pgid = pid_of(tmp.path());
+    let start = Instant::now();
+    drop(peer);
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(14))
+        .expect("returned within 14 s");
+    let took = start.elapsed();
+    assert_eq!(got.unwrap(), 128 + 9);
+    assert!(
+        took >= Duration::from_secs(9) && took < Duration::from_secs(13),
+        "{took:?}"
+    );
+    assert!(group_gone(pgid));
+}
+
+/// Data from the driver is not a hang-up: the session runs on, and the bytes are only peeked.
+#[test]
+fn data_is_not_a_hangup() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut kept = ours.try_clone().unwrap();
+    peer.write_all(b"more\n").unwrap();
+    let rx = watched(tmp.path(), "sleep 2; exit 5", ours);
+    let (got, took) = rx.recv_timeout(Duration::from_secs(6)).expect("returned");
+    assert_eq!(got.unwrap(), 5);
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    kept.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut buf = [0u8; 16];
+    let n = kept.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"more\n");
+    drop(peer);
+}
+
+/// Bytes left unread do not hide a hang-up that follows them.
+#[test]
+fn data_then_hangup_ends_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.write_all(b"more\n").unwrap();
+    let rx = watched(tmp.path(), LONG, ours);
+    let pgid = pid_of(tmp.path());
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(peer);
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("returned within 4 s");
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert!(group_gone(pgid));
+}
+
+#[test]
+fn child_exit_returns_its_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (script, want) in [("exit 0", 0), ("exit 7", 7), ("kill -9 $$", 128 + 9)] {
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let rx = watched(tmp.path(), script, ours);
+        let (got, took) = rx.recv_timeout(Duration::from_secs(3)).expect("returned");
+        assert_eq!(got.unwrap(), want, "{script}");
+        assert!(took < Duration::from_millis(1500), "{script}: {took:?}");
+        drop(peer);
+    }
+}
+
+/// Not a socket (a pipe whose writer is gone, as a test's stdin may be): not watched, so its
+/// end is no hang-up, and the child runs to its own end.
+#[test]
+fn a_pipe_is_not_watched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (reader, writer) = io::pipe().unwrap();
+    drop(writer);
+    let argv = s(&["/bin/sh", "-c", "sleep 1; exit 4"]);
+    use std::os::fd::AsFd;
+    let got = run_watched(tmp.path(), &argv, &ChildEnv::default(), reader.as_fd());
+    assert_eq!(got.unwrap(), 4);
 }

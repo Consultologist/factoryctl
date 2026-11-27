@@ -155,6 +155,11 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
+# System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
+# /dev/shm (plan 4d, D8)
+PrivateIPC=yes
+RemoveIPC=yes
+PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
 TemporaryFileSystem=/home/<builder>:mode=0700,uid=<builder uid>,gid=<builder gid>
@@ -199,6 +204,30 @@ the client got no exit line); after a session that exited 0 it saw `EXIT_CODE=ex
 EXIT_STATUS=0 SERVICE_RESULT=success`; after a refusal by the root step only
 `SERVICE_RESULT=exit-code`, so the line is `exit -1`, and the first line's refusal decides
 (`reference/systemd-notes.md`).
+
+**The driver's hang-up ends the session** (**Decided**, plan 4d, D3, the owner's ruling R4).
+While `claude` runs, `factoryctl session` looks at its standard input, the connection to the
+driver, every second. A hang-up (`POLLHUP`, `POLLRDHUP`, or readable with a peeked read of 0
+bytes) sends `SIGTERM` to `claude`'s process group, which `claude` leads, and `SIGKILL` once
+`claude` has exited or 10 seconds have passed; `KillMode=control-group` takes anything that left
+the group. Bytes from the driver are no hang-up and are never read. The driver hangs up on `stop
+abort`, on `SIGTERM` or `SIGINT`, and when it dies, `kill -9` included, since the kernel closes
+its end. It keeps its end open otherwise: a client that shuts its writing down after the request
+has hung up. **Observed** on 2026-11-27 (Ubuntu 26.04.1, systemd 259.9): after `stop abort`,
+`kill -9` and `SIGTERM` of the driver, no session unit and no process of the build user was left
+within 1.2 seconds; the exit line's step ran after the driver had gone, without a panic
+(`reference/systemd-notes.md`).
+
+**Each session's own IPC and `/dev/shm`** (**Decided**, plan 4d, D8, question 30; the owner's
+ruling R7). `PrivateIPC=yes` gives the session its own System V and POSIX message queue
+namespace, `RemoveIPC=yes` removes the build user's IPC objects when it ends, and
+`PrivateDevices=yes` a private `/dev` with its own `/dev/shm` (a tmpfs). R7 was to try
+`PrivateDevices=yes` first and fall back to `TemporaryFileSystem=/dev/shm` if the session needed
+something it removes; the container showed nothing broken, so it is kept. **Observed** on
+2026-11-27: a file in `/dev/shm`, a POSIX message queue and a System V queue left by one session
+were not seen by the next nor by the host; the stub `claude --version`, `/bin/sh`,
+`/dev/urandom`, `/dev/zero` and `/dev/null` worked; the root step still saw the session's mounts.
+Real Claude Code and Node under `PrivateDevices=yes`: *to verify* on the server.
 
 **The root step** (`ExecStartPre=+`, **Decided**, question 22; the `+` prefix runs that command
 with full privileges, without `User=` or `Group=`, while the other lines still run as `User=`:

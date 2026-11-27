@@ -20,7 +20,7 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, the item it
-settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, or plan 4c's `setup` rows, S1 to S5, A1 to A4), and every connection prints the raw
+settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's `setup` rows, S1 to S5, A1 to A4, or plan 4d's, X0 to X6), and every connection prints the raw
 lines it received (indented, after `|`).
 It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
 a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
@@ -174,3 +174,31 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 - **S5** after the cleanup (the socket disabled, the units, config and credentials folder removed,
   `d4c` and `b4c` removed, the deny files and `/etc/gitconfig` restored): nothing of `m41` is left,
   and `doctor m39`'s `✓` lines equal those saved before the section.
+
+## The plan 4d rows (X0 to X6)
+
+After the `doctor` rows: the session service's side of `stop abort` (D3) and each session's own
+IPC and `/dev/shm` (D8).
+
+- **The client keeps its end open.** The service ends `claude` when the driver hangs up, and a
+  client that shuts its writing down after the request has hung up. So `connect` sends the
+  request with `socat … -,ignoreeof`, as the driver keeps its end, and ends 0.1 s after the
+  service closes. **X0** shows the other case: a client that half-closes after its request ends
+  a long session at once, `exit 143` (SIGTERM).
+- **X1 to X3** run `run foreground m39` as `driver`, set up as D7's row is (the stand-in `gh`,
+  lingering, `driver` in `builder`'s group), with a long session: the stub's actions touch
+  `~/Projects/.x-long` and `sleep 300`, nothing on the network. Once the marker is there, X1 runs
+  `stop abort m39`, X2 `kill -9` of the driver, X3 `kill -TERM`. Each row checks that no session
+  unit is left within 10 s and no process of `builder`, that nothing was written to GitHub's
+  stand-in, and (X1, X3) the run's exit code, `run_ended`, `session_ended` and the driver's note
+  at the end of the session log. The journal of the session units, from these rows, holds no
+  panic of the exit line's step (`ExecStopPost=+`, run after the driver had gone).
+- **X4** one session leaves a file in `/dev/shm`, a POSIX message queue and a System V queue; the
+  next sees none of them, nor does the host. Ubuntu has no command for a POSIX queue, so
+  `mq-probe.rs` (built with the render program, installed root's at `/usr/local/bin/mq-probe`)
+  makes one or opens one.
+- **X5** under the unit: the stub's `claude --version`, `/bin/sh`, and `/dev/urandom`,
+  `/dev/zero` and `/dev/null`. The image has no Node, so `node --version` is not run (to verify
+  on the server, with real Claude Code).
+- **X6** a drop-in's `ExecStartPre=+`, after the root step, records the mounts it sees: the tmpfs
+  home and `~/Projects`, and row 9's comparison of the template and `.git` content still holds.

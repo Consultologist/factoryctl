@@ -151,6 +151,7 @@ publish = false
 
 [dependencies]
 factoryctl = { path = "$REPO" }
+nix = { version = "0.30", features = ["mqueue", "fs"] }
 
 [workspace]
 EOF
@@ -190,6 +191,11 @@ CARGO_TARGET_DIR="$REPO/target/container-render" \
 CARGO_TARGET_DIR="$REPO/target/container-render" \
     cargo build --quiet --bin claude-stub --manifest-path "$RENDER/Cargo.toml"
 cp "$REPO/target/container-render/debug/claude-stub" "$CTX/claude-stub"
+# Row X4's POSIX message queue probe (mq-probe.rs), copied in once the container runs.
+cp "$HERE/mq-probe.rs" "$RENDER/src/bin/mq-probe.rs"
+CARGO_TARGET_DIR="$REPO/target/container-render" \
+    cargo build --quiet --bin mq-probe --manifest-path "$RENDER/Cargo.toml"
+cp "$REPO/target/container-render/debug/mq-probe" "$WORK/mq-probe"
 
 say "== building the image"
 docker build --quiet -t "$IMAGE" -f "$HERE/Dockerfile" "$CTX" >/dev/null
@@ -205,6 +211,8 @@ done
 say "versions: $(in_c sh -c '. /etc/os-release; echo "$PRETTY_NAME"'); $(in_c systemctl --version | head -1); $(in_c git --version); $(in_c gpg --version | head -1); $(in_c sh -c 'ssh -V 2>&1'); $(in_c gh --version | head -1); $(in_c factoryctl version)"
 say "image: $(docker image inspect --format '{{.Id}}' "$IMAGE"); base: $(docker image inspect --format '{{.Id}}' ubuntu:26.04)"
 say "system state: $state"
+docker cp "$WORK/mq-probe" "$NAME:/usr/local/bin/mq-probe"
+in_c sh -c 'chown root:root /usr/local/bin/mq-probe && chmod 0755 /usr/local/bin/mq-probe'
 ids=$(in_c sh -c 'echo "$(id -u builder):$(id -g builder)"')
 if [ "$ids" != "1001:1002" ]; then
     say "the build user is $ids, but the unit was rendered for 1001:1002"
@@ -369,7 +377,10 @@ connect() {
         # stdin stays open and empty; socat ends 0.1 s after the service closes the connection
         client="timeout 120 socat -t 0.1 - UNIX-CONNECT:$SOCK < <(sleep 60)"
     else
-        client="printf '%s\n' '$request' | timeout 300 socat -t 60 - UNIX-CONNECT:$SOCK"
+        # The request, then the client's end kept open (ignoreeof), as the driver keeps it: a
+        # client that shut its writing down at its input's end would be a hang-up, and the
+        # service would end the session (plan 4d, D3). socat ends 0.1 s after the service closes.
+        client="printf '%s\n' '$request' | timeout 300 socat -t 0.1 -,ignoreeof UNIX-CONNECT:$SOCK"
     fi
     # Timed inside the container, around the client alone (not docker exec's own start).
     docker exec -u "$user" "$NAME" bash -c \
@@ -1221,6 +1232,198 @@ check "D7. the driver's log holds config_accepted, after session_started" \
 check "D7. the request was spent and removed; GitHub's stand-in answered every call (no 404)" \
     sh -c "! docker exec '$NAME' test -e $STATE/accept-config && ! docker exec '$NAME' grep -q '^MISS' /tmp/fake-gh.log"
 check "D7. after the run: no process of builder" no_builder_processes
+
+# ---------------------------------------------------------------------------------------------
+# Plan 4d, Task 7: the driver's hang-up ends the session (D3's service side: the wrapper watches
+# its socket, fd 0, and ends claude's process group), and each session's own IPC and /dev/shm
+# (D8). X1 to X3 run `run foreground` as D7 does (the stand-in gh, lingering, driver in
+# builder's group) with a long session: the stub's actions sleep, no network needed.
+say "== plan 4d"
+X_SINCE=$(in_c date '+%Y-%m-%d %H:%M:%S')
+as_root 'loginctl enable-linger driver; usermod -aG builder driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
+set_actions <<'EOF'
+touch "$HOME/Projects/.x-long"
+sleep 300
+EOF
+# X0: a client that shuts its writing down after the request (socat at its input's end, without
+# ignoreeof) has hung up: the long session is ended at once, exit 143 (SIGTERM).
+docker exec -u driver "$NAME" bash -c \
+    "t0=\$(date +%s.%N); printf 'session m39 00\n' | timeout 120 socat -t 30 - UNIX-CONNECT:$SOCK; t1=\$(date +%s.%N); awk -v a=\$t0 -v b=\$t1 'BEGIN { printf \"took %.1f\n\", b - a }'" \
+    >"$WORK/x0.out" 2>&1 || true
+say "   x0: received:"
+sed 's/^/   | /' "$WORK/x0.out"
+check "X0. a client that half-closes after its request has hung up: the long session ends exit 143 within 10 s" \
+    sh -c 'grep -qx "factoryctl: exit 143" "$1" && awk "/^took/ { exit !(\$2 <= 10) }" "$1"' _ "$WORK/x0.out"
+sleep 2
+check "X0. after it: no process of builder" no_builder_processes
+
+session_units() { in_c systemctl list-units --all --no-legend --plain 'factoryctl-session-m39@*.service'; }
+# x_run <name> <what>: run foreground in the background as driver; once the long session is
+# sleeping, <what> (abort, kill9 or term); then the seconds until no session unit is left
+# (X_GONE, or "never" after 20 s), the run's exit code (X_RC, "none" when it never wrote one),
+# and its output, the driver's log and the session's log in $WORK/<name>-{run,log,session}.out.
+X_GONE=never
+X_RC=none
+X_LONG=no
+x_run() {
+    local name=$1 what=$2 t0 t1 n
+    as_root 'rm -f /tmp/fake-gh.log /tmp/x-run.out /tmp/x-run.rc /tmp/x-run.pid /home/builder/Projects/.x-long'
+    # A pending accept request, as in D7: run's preflight then does not ask the build user's
+    # doctor (ruling R1), which fails here (placeholder tokens); the session spends it.
+    as_driver 'factoryctl stop clear m39' >/dev/null
+    accept >/dev/null
+    docker exec -d -u driver -w /home/driver "$NAME" sh -c \
+        'PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin factoryctl run foreground m39 > /tmp/x-run.out 2>&1 & echo $! > /tmp/x-run.pid; wait $!; echo $? > /tmp/x-run.rc'
+    X_LONG=no
+    for _ in $(seq 1 600); do
+        if in_c test -e /home/builder/Projects/.x-long; then
+            X_LONG=yes
+            break
+        fi
+        sleep 0.1
+    done
+    sleep 1
+    say "   ${name}: the session's unit before: $(session_units | awk '{ print $1, $3, $4 }' | tr '\n' ' ')"
+    t0=$(in_c date +%s.%N)
+    case $what in
+    abort) as_driver 'factoryctl stop abort m39' >/dev/null ;;
+    kill9) in_c sh -c 'kill -KILL "$(cat /tmp/x-run.pid)"' || true ;;
+    term) in_c sh -c 'kill -TERM "$(cat /tmp/x-run.pid)"' || true ;;
+    esac
+    X_GONE=never
+    for _ in $(seq 1 200); do
+        if [ -z "$(session_units)" ]; then
+            t1=$(in_c date +%s.%N)
+            X_GONE=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }')
+            break
+        fi
+        sleep 0.1
+    done
+    X_RC=none
+    for _ in $(seq 1 300); do
+        if in_c test -e /tmp/x-run.rc; then
+            X_RC=$(in_c cat /tmp/x-run.rc)
+            break
+        fi
+        [ "$what" = kill9 ] && break
+        sleep 0.1
+    done
+    in_c cat /tmp/x-run.out >"$WORK/$name-run.out" 2>&1 || true
+    as_driver "cat $STATE/driver.log" >"$WORK/$name-log.out"
+    n=$(as_driver "grep '\"event\":\"session_started\"' $STATE/driver.log | tail -n1 | sed 's/.*\"log\":\"\\([^\"]*\\)\".*/\\1/'")
+    as_driver "cat '$n'" >"$WORK/$name-session.out" 2>&1 || true
+    say "   ${name}: no session unit $X_GONE s after; run foreground exit $X_RC:"
+    sed 's/^/   | /' "$WORK/$name-run.out"
+    say "   ${name}: the session's log ends:"
+    tail -n 3 "$WORK/$name-session.out" | sed 's/^/   | /'
+}
+# last_event <name> <event>: the driver's last line of that event in $WORK/<name>-log.out
+last_event() { grep "\"event\":\"$2\"" "$WORK/$1-log.out" | tail -n1 || true; }
+within10() { [ "$X_GONE" != never ] && awk -v s="$X_GONE" 'BEGIN { exit !(s <= 10) }'; }
+no_merge() { ! in_c grep -qi -e merge -e '^MISS' -e '^PUT' -e '^POST' -e '^PATCH' /tmp/fake-gh.log; }
+no_driver_run() {
+    local rc=0
+    in_c pgrep -u driver -f 'factoryctl run' >/dev/null || rc=$?
+    [ "$rc" = 1 ]
+}
+
+x_run x1 abort
+check "X1. the long session was running when the driver was stopped" [ "$X_LONG" = yes ]
+check "X1. stop abort ends the running session: no session unit within 10 s (${X_GONE} s)" within10
+check "X1. after the abort: no process of builder" no_builder_processes
+check "X1. run_ended stop_abort in the events, and run foreground exited 0" \
+    sh -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "\"reason\":\"stop_abort\""' _ "$X_RC" "$(last_event x1 run_ended)"
+check "X1. session_ended exit -1, aborted; the session's log ends with the driver's note (abort)" \
+    sh -c 'printf "%s" "$1" | grep -q "\"exit_code\":-1" && printf "%s" "$1" | grep -q "\"reason\":\"aborted\"" && [ "$(tail -n1 "$2")" = "factoryctl-driver: the driver ended the session (abort)" ]' \
+    _ "$(last_event x1 session_ended)" "$WORK/x1-session.out"
+check "X1. the area's PR not merged: no merge call (nor any write) to GitHub's stand-in" no_merge
+check "X1. the stop file was removed" as_driver "! test -e $STATE/stop"
+
+x_run x2 kill9
+check "X2. the long session was running when the driver was stopped" [ "$X_LONG" = yes ]
+check "X2. kill -9 of the driver ends the session: no session unit within 10 s (${X_GONE} s)" within10
+check "X2. after kill -9: no process of builder" no_builder_processes
+check "X2. and no driver left" no_driver_run
+check "X2. the area's PR not merged: no merge call to GitHub's stand-in" no_merge
+
+x_run x3 term
+check "X3. the long session was running when the driver was stopped" [ "$X_LONG" = yes ]
+check "X3. SIGTERM to the driver ends the session: no session unit within 10 s (${X_GONE} s)" within10
+check "X3. after SIGTERM: no process of builder" no_builder_processes
+check "X3. run_ended interrupted in the events, and run foreground exited 1" \
+    sh -c '[ "$1" = 1 ] && printf "%s" "$2" | grep -q "\"reason\":\"interrupted\""' _ "$X_RC" "$(last_event x3 run_ended)"
+check "X3. session_ended exit -1, aborted; the session's log ends with the driver's note (signal)" \
+    sh -c 'printf "%s" "$1" | grep -q "\"exit_code\":-1" && printf "%s" "$1" | grep -q "\"reason\":\"aborted\"" && [ "$(tail -n1 "$2")" = "factoryctl-driver: the driver ended the session (signal)" ]' \
+    _ "$(last_event x3 session_ended)" "$WORK/x3-session.out"
+check "X3. the area's PR not merged" no_merge
+as_root 'loginctl disable-linger driver; gpasswd -d driver builder >/dev/null'
+
+# The exit line after the driver had gone: ExecStopPost=+ ran and ended (the units went away,
+# above) without a panic.
+x_journal=$(in_c journalctl --no-pager -q --since "$X_SINCE" -u 'factoryctl-session-m39@*' 2>/dev/null || true)
+say "   the session units' journal, from the hang-ups:"
+printf '%s\n' "$x_journal" | grep -iE 'Deactivated|Failed|result|Killing|panic' | sed 's/^/   | /' || true
+check "X1-X3. the exit line's step (ExecStopPost=+) after a hang-up: no panic in the journal" \
+    sh -c '! printf "%s" "$1" | grep -qi panic' _ "$x_journal"
+
+# X4: what one session leaves in /dev/shm, a POSIX message queue and a System V queue are not
+# seen by the next (PrivateIPC=, RemoveIPC=, PrivateDevices=); each is first seen by the session
+# that made it. X5: the stub's claude --version, /bin/sh and the devices a program needs, under
+# the unit (node only if the image had it: it has not). X6: the root step's context still sees
+# the session's mounts (a drop-in's ExecStartPre=+ after the root step, as row 9's).
+printf '[Service]\nExecStartPre=+/bin/sh -c "{ findmnt -n -o FSTYPE --mountpoint /home/builder; findmnt -n -o TARGET --mountpoint /home/builder/Projects; } > /run/x6-rootmounts 2>&1"\n' |
+    docker exec -i "$NAME" sh -c "cat > $DROPINS/x6.conf && systemctl daemon-reload"
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+touch /dev/shm/x4-mark
+say "shm-own $(test -e /dev/shm/x4-mark && echo seen || echo not-seen)"
+say "mq-create $(/usr/local/bin/mq-probe create /x4q)"
+say "mq-own $(/usr/local/bin/mq-probe exists /x4q)"
+say "sysv-create $(ipcmk -Q 2>&1 | tr -d '\n')"
+say "sysv-own $(ipcs -q | grep -c '^0x')"
+say "dev $(ls /dev | tr '\n' ' ')"
+say "shm-mount $(findmnt -n -o FSTYPE --target /dev/shm)"
+say "mqueue-ls $(ls -A /dev/mqueue 2>&1 | tr '\n' ' ')"
+say "claude-version $(/usr/local/bin/claude --version 2>&1)"
+say "sh $(/bin/sh -c 'echo ok' 2>&1)"
+say "devices $(head -c 8 /dev/urandom | wc -c) $(head -c 8 /dev/zero | wc -c) $(echo x > /dev/null && echo null-ok)"
+if command -v node >/dev/null 2>&1; then say "node $(node --version 2>&1)"; else say "node absent"; fi
+sh /usr/local/libexec/view.sh "$HOME" > "$HOME/Projects/.session-view" 2>&1
+EOF
+session x4a
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+say "shm-next $(test -e /dev/shm/x4-mark && echo seen || echo not-seen)"
+say "mq-next $(/usr/local/bin/mq-probe exists /x4q)"
+say "sysv-next $(ipcs -q | grep -c '^0x')"
+EOF
+session x4b
+check "X4. the first session sees its own /dev/shm file, POSIX queue and System V queue" \
+    [ "$(act x4a shm-own) $(act x4a mq-create) $(act x4a mq-own) $(act x4a sysv-own)" = "seen created exists 1" ]
+check "X4. the next session sees none of them" \
+    [ "$(act x4b shm-next) $(act x4b mq-next) $(act x4b sysv-next)" = "not-seen absent 0" ]
+host_ipc() {
+    ! in_c test -e /dev/shm/x4-mark && [ "$(in_c mq-probe exists /x4q)" = absent ] &&
+        [ -z "$(in_c sh -c 'ipcs -q | grep -w builder || true')" ]
+}
+check "X4. nor does the host: no /dev/shm/x4-mark, no /x4q, no System V queue of builder" host_ipc
+say "   the session's /dev: $(act x4a dev)"
+say "   its /dev/shm: $(act x4a shm-mount); /dev/mqueue: $(act x4a mqueue-ls); node: $(act x4a node)"
+check "X5. claude --version and /bin/sh run under the unit" \
+    [ "$(act x4a claude-version) / $(act x4a sh)" = "2.1.330 (Claude Code) / ok" ]
+check "X5. /dev/urandom, /dev/zero and /dev/null work under PrivateDevices=yes" [ "$(act x4a devices)" = "8 8 null-ok" ]
+check "X5. node --version: not run, the image has no Node (to verify on the server)" [ "$(act x4a node)" = absent ]
+check "X5. both sessions ready; the first ended exit 0" \
+    [ "$(first x4a) $(last x4a) $(first x4b)" = "factoryctl: ready factoryctl: exit 0 factoryctl: ready" ]
+x6=$(in_c cat /run/x6-rootmounts | tr '\n' ' ')
+rootview=$(in_c cat /run/rootview)
+sessionview=$(as_builder 'cat ~/Projects/.session-view')
+say "   the root step's context saw: $x6"
+check "X6. the root step's context still sees the session's mounts (the tmpfs home and ~/Projects)" [ "$x6" = "tmpfs /home/builder/Projects " ]
+check "X6. and the same template and .git content as the session (row 9's comparison)" views_equal
+as_root "rm -f $DROPINS/x6.conf /run/x6-rootmounts; systemctl daemon-reload"
+set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a

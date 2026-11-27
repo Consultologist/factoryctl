@@ -23,14 +23,19 @@ use crate::service::home::{
     check_tool_owned_by, fill_home, home_is_private, place_credentials,
 };
 use crate::service::{MAX_CONTROL_LINE, build_from_env, control_line, escape_into};
+use nix::errno::Errno;
 use nix::fcntl::OFlag;
+use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::signal::{Signal, killpg};
+use nix::sys::socket::{MsgFlags, recv};
+use nix::sys::stat::{SFlag, fstat};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -373,9 +378,133 @@ fn code_of(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+/// How often [`run_watched`] looks at the socket while the child runs (ruling R4), in
+/// milliseconds.
+const HANGUP_POLL_MS: u16 = 1000;
+/// How often [`run_watched`] looks at the socket while the child runs (ruling R4).
+pub const HANGUP_POLL: Duration = Duration::from_millis(HANGUP_POLL_MS as u64);
+/// How long a child has after the hang-up's `SIGTERM` before its group is killed (ruling R4).
+pub const HANGUP_GRACE: Duration = Duration::from_secs(10);
+
+/// What one look at the socket found.
+enum Look {
+    /// Nothing, for [`HANGUP_POLL`].
+    Quiet,
+    /// Bytes from the driver: not a hang-up, left where they are.
+    Data,
+    /// The driver hung up: closed its end, shut it down, or the connection failed.
+    HungUp,
+    /// It cannot be watched (no longer a valid descriptor, or poll failed).
+    Unwatchable,
+}
+
+/// Waits up to [`HANGUP_POLL`] for the socket to say something. `epoll`, not `poll`: nix's `poll`
+/// cannot report `POLLRDHUP`, and `epoll`'s `EPOLLRDHUP` is the same event (the peer closed its
+/// end or shut its writing down).
+fn look(watch: &Epoll, socket: BorrowedFd<'_>) -> Look {
+    let mut ev = [EpollEvent::empty()];
+    match watch.wait(&mut ev, EpollTimeout::from(HANGUP_POLL_MS)) {
+        Ok(0) => return Look::Quiet,
+        Ok(_) => {}
+        Err(Errno::EINTR) => return Look::Quiet,
+        Err(_) => return Look::Unwatchable,
+    }
+    let got = ev[0].events();
+    if got.intersects(EpollFlags::EPOLLHUP | EpollFlags::EPOLLRDHUP | EpollFlags::EPOLLERR) {
+        return Look::HungUp;
+    }
+    if !got.contains(EpollFlags::EPOLLIN) {
+        return Look::Quiet;
+    }
+    // Peeked, never consumed: 0 bytes is the driver's end of file.
+    let mut byte = [0u8; 1];
+    match recv(
+        socket.as_raw_fd(),
+        &mut byte,
+        MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+    ) {
+        Ok(0) => Look::HungUp,
+        Ok(_) => Look::Data,
+        Err(Errno::EAGAIN | Errno::EINTR) => Look::Quiet,
+        Err(_) => Look::HungUp,
+    }
+}
+
+/// An `epoll` set watching `socket` for input and hang-ups; `None` when it is not a socket, or
+/// cannot be watched.
+fn watch_of(socket: BorrowedFd<'_>) -> Option<Epoll> {
+    if !is_socket(socket) {
+        return None;
+    }
+    let watch = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).ok()?;
+    let flags = EpollFlags::EPOLLIN | EpollFlags::EPOLLRDHUP | EpollFlags::EPOLLHUP;
+    watch.add(socket, EpollEvent::new(flags, 0)).ok()?;
+    Some(watch)
+}
+
+fn is_socket(fd: BorrowedFd<'_>) -> bool {
+    fstat(fd)
+        .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFSOCK)
+}
+
+/// Runs `argv` as [`Runner::run`] does, in a process group of its own, and watches `socket`
+/// (the connection to the driver) every [`HANGUP_POLL`] while it runs. When the driver hangs up
+/// (`POLLHUP`, `POLLRDHUP`, an error, or a peeked read of 0 bytes), the child's group gets
+/// `SIGTERM`, then `SIGKILL` once the child has exited or after [`HANGUP_GRACE`], whichever is
+/// first; the unit's `KillMode=control-group` takes anything that left the group. Bytes from the
+/// driver are no hang-up, and are never read. A descriptor that is not a socket is not watched
+/// (the child is simply waited for). The child's code, 128 + the signal when a signal ended it.
+pub fn run_watched(
+    cwd: &Path,
+    argv: &[String],
+    env: &ChildEnv,
+    socket: BorrowedFd<'_>,
+) -> io::Result<i32> {
+    let mut cmd = command(cwd, argv, env)?;
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let Some(watch) = watch_of(socket) else {
+        return Ok(code_of(child.wait()?));
+    };
+    let group = i32::try_from(child.id())
+        .map(Pid::from_raw)
+        .map_err(|_| io::Error::other("a process id out of range"))?;
+    let mut watching = true;
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(code_of(s));
+        }
+        if !watching {
+            return Ok(code_of(child.wait()?));
+        }
+        match look(&watch, socket) {
+            Look::Quiet => {}
+            Look::Data => std::thread::sleep(HANGUP_POLL),
+            Look::Unwatchable => watching = false,
+            Look::HungUp => break,
+        }
+    }
+    // The driver is gone. Every signal goes before the child is reaped, so the group is still
+    // the child's own (a zombie leader keeps its group id).
+    let _ = killpg(group, Signal::SIGTERM);
+    let start = Instant::now();
+    let exited = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    while start.elapsed() < HANGUP_GRACE {
+        match waitid(Id::Pid(group), exited) {
+            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+            Ok(_) | Err(_) => break,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = killpg(group, Signal::SIGKILL);
+    Ok(code_of(child.wait()?))
+}
+
 impl Runner for SystemRunner {
+    /// The session's `claude`: watched on the wrapper's stdin, the connection to the driver
+    /// ([`run_watched`]), so the driver's hang-up ends it.
     fn run(&self, cwd: &Path, argv: &[String], env: &ChildEnv) -> io::Result<i32> {
-        Ok(code_of(command(cwd, argv, env)?.status()?))
+        run_watched(cwd, argv, env, io::stdin().as_fd())
     }
 
     fn capture(

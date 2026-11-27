@@ -19,6 +19,11 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
+# System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
+# /dev/shm (plan 4d, D8)
+PrivateIPC=yes
+RemoveIPC=yes
+PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
 @HOME_SETTINGS@

@@ -288,8 +288,10 @@ after the current area"; its owner expected an area boundary. The two modes answ
 other modes, and also **while a session runs**: it reads the session socket with a two-second
 timeout (`WATCH_EVERY`) and looks at the stop file at each one. Every wait of the driver and the
 gate is cut into slices of the same length and looks too. On `abort` it shuts its connection to
-the session service down both ways, which ends the session (the session service's side, which ends
-`claude` when the driver hangs up, is built with it; *to verify in the container*); no sudo rule, no new privilege, and the session still cannot
+the session service down both ways, which ends the session: the session service sees the hang-up
+and ends `claude`'s process group ([07](07-build-server.md#the-session-service); observed in the
+container on 2026-11-27: after `stop abort`, a signal to the driver or `kill -9` of it, no session
+unit and no process of the build user was left within 1.2 seconds); no sudo rule, no new privilege, and the session still cannot
 reach the stop file. The session log ends with `factoryctl-driver: the driver ended the session (abort)`
 (`(signal)` for a signal);
 `session_ended` has `exit_code` `-1` and reason `aborted`. **No gate pass runs on the aborted
