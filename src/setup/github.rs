@@ -1,4 +1,4 @@
-//! Steps 14 to 17: GitHub per repository, notifications, the runbook's names, the full check.
+//! Steps 14 to 17: GitHub per repository, notifications, the runbook, the full check.
 
 use super::{Check, Line, Notice, Step, Values};
 
@@ -113,22 +113,16 @@ fn notifications(v: &Values) -> Step {
 
 fn runbook(v: &Values) -> Step {
     Step {
-        title: "The runbook's names".to_string(),
+        title: "The runbook".to_string(),
         lines: vec![
+            text("Print the skeleton into a file in the current folder:"),
+            cmd(format!("factoryctl runbook {} > runbook.md", v.build)),
             text(&format!(
-                "The runbook ([build] runbook, in the checkout) must use these names exactly: base {}, integration {}, area branches {}, issue titles starting {}, labels {}.",
-                v.base,
-                v.integration,
-                v.area_branch,
-                v.issue_title_prefix,
-                v.labels.join(", ")
-            )),
-            text(&format!(
-                "It follows only {}'s comments (docs/06, section 9). A skeleton is a later plan (docs/10, question 4).",
-                v.owner
+                "Complete runbook.md, then commit it at [build] runbook ({}) on {}.",
+                v.runbook, v.base
             )),
         ],
-        check: Check::Not("the gate checks the names on every merge, not doctor".to_string()),
+        check: Check::Not("the runbook is the owner's text".to_string()),
     }
 }
 
@@ -280,13 +274,18 @@ mod tests {
     }
 
     #[test]
-    fn runbook_names() {
+    fn runbook_step() {
         let v = fixture_values();
         let s = runbook(&v);
-        assert!(has(&s, &v.issue_title_prefix));
-        for l in &v.labels {
-            assert!(has(&s, l), "{l}");
-        }
+        assert_eq!(s.title, "The runbook");
+        assert!(s.lines.contains(&Line::Command(
+            "factoryctl runbook m39 > runbook.md".to_string()
+        )));
+        assert!(has(&s, &v.runbook));
+        assert!(has(&s, &v.base));
+        assert!(has(&s, "factoryctl runbook"));
+        let p = runbook(&Values::placeholders());
+        assert!(has(&p, "factoryctl runbook <build> > runbook.md"));
     }
 
     #[test]

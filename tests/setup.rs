@@ -66,7 +66,7 @@ fn setup_without_build_lists_all_titles() {
         "The template, and its first baseline",
         "GitHub: <owner>/<repo>",
         "Notifications",
-        "The runbook's names",
+        "The runbook",
         "The full check, then the first run",
     ];
     let mut lines = text.lines();

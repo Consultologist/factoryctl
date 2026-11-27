@@ -63,6 +63,7 @@ fn main() -> ExitCode {
             commands::info::run(&sys, build.as_deref(), json, &mut std::io::stdout())
         }
         Some(Command::Setup { build }) => return factoryctl::setup::setup_main(build),
+        Some(Command::Runbook { build }) => return factoryctl::runbook::runbook_main(build),
         Some(Command::Doctor { build, after_root }) => {
             return factoryctl::doctor::doctor_main(&build, after_root, choice);
         }

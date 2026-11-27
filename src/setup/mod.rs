@@ -54,6 +54,8 @@ pub struct Values {
     pub integration: String,
     /// `[areas] branch`, `{area}` as written.
     pub area_branch: String,
+    /// `[build] runbook`: the runbook's path in the checkout.
+    pub runbook: String,
     pub issue_title_prefix: String,
     /// area, parent, built, needs_decision.
     pub labels: [String; 4],
@@ -123,6 +125,7 @@ impl Values {
             base: s("<base>"),
             integration: s("<integration>"),
             area_branch: s("<area-branch>"),
+            runbook: s("<runbook>"),
             issue_title_prefix: s("<issue-title-prefix>"),
             labels: [
                 s("<area-label>"),
@@ -183,6 +186,7 @@ impl Values {
             base: cfg.base_branch.clone(),
             integration: cfg.integration_branch.clone(),
             area_branch: cfg.areas.branch.clone(),
+            runbook: cfg.runbook.clone(),
             issue_title_prefix: cfg.areas.issue_title_prefix.clone(),
             labels: [
                 cfg.labels.area.clone(),
@@ -436,7 +440,7 @@ mod tests {
             "GitHub: Consultologist/consultologist-package-format",
             "GitHub: Consultologist/consultologist-provenance",
             "Notifications",
-            "The runbook's names",
+            "The runbook",
             "The full check, then the first run",
         ];
         assert_eq!(all_titles(), want);

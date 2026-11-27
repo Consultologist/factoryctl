@@ -132,6 +132,11 @@ pub enum Command {
         /// The build; without it the steps print with placeholders
         build: Option<String>,
     },
+    /// Print a runbook skeleton for a build, to complete and commit; runs nothing
+    Runbook {
+        /// The build
+        build: String,
+    },
     /// Write factoryctl's own files: a build's config, session units, credential folders, and the
     /// guard's managed settings (root only)
     #[command(subcommand_required = true, arg_required_else_help = true)]

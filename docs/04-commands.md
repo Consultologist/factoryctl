@@ -89,6 +89,7 @@ built, and installed by the `.deb` ([08](08-distribution.md)).
 | `factoryctl init settings` | root (`sudo`) | the guard's entries in the managed settings, merged |
 | `factoryctl doctor <build>` | driver user; an admin with `sudo` for the full check (**Decided**, 2026-11-24) | no |
 | `factoryctl setup [<build>]` | anyone | no (prints) |
+| `factoryctl runbook <build>` | anyone | no (prints) |
 | `factoryctl version [--json]` | anyone | no |
 | `factoryctl info [<build>] [--json]` | anyone; a build's driver-only parts say when they cannot be read | no |
 | `factoryctl session` | systemd, as the build user, for each connection to the session socket (the driver connects) | a session's work |
@@ -888,9 +889,9 @@ sudo factoryctl doctor <build> checks them.`
 2026-11-26):** the template (`stage config`, empty when there is no template yet, then `accept
 config`, whose checks and first baseline plan 3c built); the admin's sudo, the driver
 user's read access; `/etc/gitconfig`; the tokens and keys;
-`daemon-reload` and enabling the socket; and the runbook's names (step 15). `setup` is built
-([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is not printed by it and
-stays Open ([10](10-open-questions.md), question 4), a later plan.
+`daemon-reload` and enabling the socket; and the runbook (step 15, which names `factoryctl runbook`). `setup` is built
+([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is printed by
+[`factoryctl runbook`](#factoryctl-runbook-build) (**Decided**, [10](10-open-questions.md), question 4).
 
 ## `factoryctl doctor <build>`
 
@@ -1042,6 +1043,25 @@ session token can write issues and pull requests (with R6's rows, on the build u
 automatic reboots are off (only a pending reboot is checked); that the checkout's remote matches
 the build's repository (`run`'s `checkout` row only reads the folder).
 
+## `factoryctl runbook <build>`
+
+**Decided** (D1, 2026-11-26). Prints a runbook skeleton for the build to standard output, and
+nothing else: `factoryctl runbook <build> > <file>`. It never writes a file. Anyone may run it; it
+reads the build's config (an unreadable or invalid config is exit 1, naming its path) and acts on
+nothing. The build is required: the names come from its config.
+
+Filled in from the config: the title, the areas' ids as headings, the base and integration
+branches, the area branch pattern, the issue title prefix (with `{area}` shown as `<area>`), the four
+labels, the owner (whose comments alone are followed), the worktrees folder and the content
+repositories. Left for the owner: each area's content and rules, marked
+`<what this area builds, and its rules>`. The sections are the ones the gate relies on
+([03](03-build-model.md#the-runbooks-contract)): the areas, the names, the session's steps, the pull
+request body, what to do when the spec does not settle something, the standing rules, and, when the
+build has content repositories, the other repositories. It ends with a line naming the runbook's
+path and telling the owner to replace every `<...>` before committing it. The output passes through
+the same control-character escaping as `setup`'s. The model is the M39 runbook
+(`reference/m39/BUILD-RUNBOOK.md`).
+
 ## `factoryctl setup [<build>]`
 
 **Decided:** prints the one-time setup steps and never performs them. Built in plan 4c
@@ -1063,7 +1083,7 @@ directory says `Create the accounts first: sudo factoryctl init accounts <build>
 
 | Form | Values | Use it |
 |---|---|---|
-| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, and the ones left in the filled form too: `<admin>` (step 4) and `<name> <email>` (step 7), each after a `Replace …` line | for writing the build's config (step 1): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
+| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, and the ones left in the filled form too: `<admin>` (step 4) and `<name> <email>` (step 7), each after a `Replace …` line | for writing the build's config (step 1): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
 | `factoryctl setup <build>` | the build's own values, from the config; one step 13 per repository | every step filled in, once step 1 has installed the config |
 
 **The layout (S4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
