@@ -357,3 +357,28 @@ fn declined_prints_no_next_step() {
     assert!(r.is_err());
     assert!(!out.contains("Next:"), "got {out:?}");
 }
+
+#[test]
+fn init_settings_refuses_drop_ins() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let d = base.join("etc/claude-code/managed-settings.d");
+    fs::create_dir_all(&d).unwrap();
+    for f in [base.join("etc/claude-code"), d.clone()] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(d.join("10-x.json"), "{}").unwrap();
+    fs::write(d.join(".hidden"), "").unwrap();
+    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(e.contains(".hidden, 10-x.json"), "got {e}");
+    assert!(e.contains("move them out") && e.contains("Nothing was written."));
+    assert!(out.is_empty(), "got {out:?}");
+    assert!(!base.join("etc/claude-code/managed-settings.json").exists());
+    // An empty folder passes.
+    fs::remove_file(d.join("10-x.json")).unwrap();
+    fs::remove_file(d.join(".hidden")).unwrap();
+    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    r.unwrap();
+}

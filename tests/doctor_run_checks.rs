@@ -142,6 +142,7 @@ struct World {
     config_path: PathBuf,
     lock_dir: PathBuf,
     files: common::FakeFiles,
+    drop_ins: PathBuf,
 }
 
 impl World {
@@ -156,6 +157,7 @@ impl World {
             config_path: tmp.path().join("etc").join("m39.toml"),
             lock_dir: tmp.path().join("run"),
             files: common::FakeFiles::default(),
+            drop_ins: tmp.path().join("managed-settings.d"),
             cfg,
             _tmp: tmp,
         }
@@ -182,6 +184,7 @@ impl World {
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
             files: &self.files,
+            drop_ins: &self.drop_ins,
         }
     }
 }
@@ -214,7 +217,7 @@ fn all_pass_gives_every_name() {
         .map(|n| format!("✓ {n}\n"))
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
-    assert_eq!(READ_ONLY_CHECKS.len(), 13);
+    assert_eq!(READ_ONLY_CHECKS.len(), 14);
 }
 
 #[test]

@@ -138,6 +138,8 @@ pub struct Preflight<'a> {
     pub lock_dir: &'a Path,
     /// How the `credentials` check looks at the credential files: `lstat` by name.
     pub files: &'a dyn Lstat,
+    /// Claude Code's managed-settings drop-in folder, `MANAGED_DROP_INS` in production.
+    pub drop_ins: &'a Path,
 }
 
 /// Why the checks refused the run.
@@ -242,6 +244,11 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
+        name: "settings drop-ins",
+        run: settings_drop_ins,
+        read_only: true,
+    },
+    Check {
         name: "credentials",
         run: credentials,
         read_only: true,
@@ -311,6 +318,7 @@ const CONFIG: &str = "config";
 pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
+    "settings drop-ins",
     "credentials",
     "checkout",
     "driver token",
@@ -560,6 +568,22 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
              instead of the subscription. Unset it (`unset {API_KEY}`) and remove it from the \
              driver user's profile and service environment."
         ));
+    }
+}
+
+/// The managed-settings drop-in folder is absent or empty (D2): Claude Code merges its files after
+/// the managed settings, so one could weaken them. A folder that cannot be listed fails too.
+fn settings_drop_ins(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    match crate::doctor::probe::drop_ins(p.drop_ins) {
+        Ok(names) if names.is_empty() => {}
+        Ok(names) => problems.push(crate::doctor::probe::drop_ins_message(
+            &p.drop_ins.display().to_string(),
+            &names,
+        )),
+        Err(e) => problems.push(format!(
+            "{e} Claude Code reads drop-ins there, so the folder must be absent or an empty \
+             folder."
+        )),
     }
 }
 

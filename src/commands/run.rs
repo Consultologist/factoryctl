@@ -196,6 +196,7 @@ pub(crate) fn with_real_preflight<T>(
         config_path: &config_path,
         lock_dir: &lock_dir,
         files: &crate::driver::SystemLstat,
+        drop_ins: std::path::Path::new(crate::doctor::probe::MANAGED_DROP_INS),
     };
     f(&p)
 }

@@ -3,7 +3,9 @@
 
 use super::install::{Confirm, Installed, Target, check_folders, install_file, read_installed};
 use crate::config;
-use crate::doctor::probe::{GUARD_COMMAND, MANAGED_SETTINGS};
+use crate::doctor::probe::{
+    GUARD_COMMAND, MANAGED_DROP_INS, MANAGED_SETTINGS, drop_ins, drop_ins_message,
+};
 use crate::guard::tools::MCP_READ_SERVERS;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -166,6 +168,23 @@ pub fn init_settings(
              config file|ask <build>).",
             configs_dir.display()
         ));
+    }
+    // D2: a drop-in could weaken what is written, so nothing is written while one exists.
+    let dir = t.base.join(MANAGED_DROP_INS.trim_start_matches('/'));
+    match drop_ins(&dir) {
+        Ok(found) if found.is_empty() => {}
+        Ok(found) => {
+            return Err(format!(
+                "{} Nothing was written.",
+                drop_ins_message(MANAGED_DROP_INS, &found)
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "{e} Claude Code reads drop-ins there, so the folder must be absent or empty; \
+                 nothing was written."
+            ));
+        }
     }
     let names: Vec<String> = builds.iter().map(|b| b.name.clone()).collect();
     let plugins: BTreeSet<String> = builds.into_iter().flat_map(|b| b.plugins).collect();

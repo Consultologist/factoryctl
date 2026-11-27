@@ -77,6 +77,7 @@ means the docs did not say; those are to test.
 | Fact | Result | Source |
 |---|---|---|
 | Managed settings on Linux: `/etc/claude-code/managed-settings.json` (and `managed-settings.d/*.json`) | confirmed | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
+| Drop-ins: Claude Code reads every `*.json` file in `managed-settings.d/` after `managed-settings.json`, in alphabetical order; a later file's single values replace earlier ones, blocks such as `env` merge key by key, and lists are added. A drop-in that is not a JSON object makes Claude Code refuse to start; a root-only file the OS denies is skipped, so sessions start without its policies. factoryctl therefore allows no entry in the folder (D2) | checked 2026-11-27 against code.claude.com/docs/en/managed-settings, no version stated (read by the planner; not re-fetched by the task 4 implementer) | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
 | Precedence: managed, then command line (`--settings`), then local, project, user; nothing overrides a managed key | confirmed | [settings](https://code.claude.com/docs/en/settings) |
 | A managed file that is not valid JSON stops Claude Code; an unreadable one is skipped | confirmed | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
 | `--setting-sources` takes `user`, `project`, `local` only; managed settings still load | implied, not stated: to test | [cli-reference](https://code.claude.com/docs/en/cli-reference) |

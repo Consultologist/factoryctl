@@ -240,6 +240,7 @@ struct World {
     probe: FakeProbe,
     tamper: FakeTamper,
     files: common::FakeFiles,
+    drop_ins: PathBuf,
 }
 
 impl World {
@@ -264,6 +265,7 @@ impl World {
             },
             tamper: FakeTamper(Ok(vec![])),
             files: common::FakeFiles::default(),
+            drop_ins: tmp.path().join("managed-settings.d"),
             _tmp: tmp,
         }
     }
@@ -284,6 +286,7 @@ impl World {
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
             files: &self.files,
+            drop_ins: &self.drop_ins,
         };
         preflight(&p, env, meta)
     }
@@ -568,6 +571,62 @@ fn api_key_refused() {
         // The doctor answer was used; script the next row's.
         w.starter.push_doctor(Ok((vec![], 0)));
     }
+}
+
+#[test]
+fn settings_drop_ins_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let ok = |w: &World| {
+        w.starter.push_doctor(Ok((vec![], 0)));
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ())
+    };
+    // Missing: passes (the first run's answer is the World's own).
+    w.starter.push_doctor(Ok((vec![], 0)));
+    ok(&w).unwrap();
+    // Empty: passes.
+    std::fs::create_dir(&w.drop_ins).unwrap();
+    ok(&w).unwrap();
+    // One file, and a hidden one: both named.
+    for (row, name) in [("file", "10-x.json"), ("hidden", ".hidden")] {
+        let f = w.drop_ins.join(name);
+        std::fs::write(&f, "{}").unwrap();
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("holds") && e.contains(name) && e.contains("move them out")),
+            "row {row}: {errs:#?}"
+        );
+        w.starter.push_doctor(Ok((vec![], 0)));
+        std::fs::remove_file(&f).unwrap();
+    }
+    // Unlistable (skipped as root, which lists anything).
+    if nix::unistd::getuid().as_raw() != 0 {
+        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter().any(|e| e.contains("cannot be listed")),
+            "{errs:#?}"
+        );
+        w.starter.push_doctor(Ok((vec![], 0)));
+        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // A file at the folder's path, then a link to an empty folder.
+    std::fs::remove_dir(&w.drop_ins).unwrap();
+    std::fs::write(&w.drop_ins, "").unwrap();
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter().any(|e| e.contains("is not a folder")),
+        "{errs:#?}"
+    );
+    w.starter.push_doctor(Ok((vec![], 0)));
+    std::fs::remove_file(&w.drop_ins).unwrap();
+    let empty = w.drop_ins.with_file_name("elsewhere");
+    std::fs::create_dir(&empty).unwrap();
+    std::os::unix::fs::symlink(&empty, &w.drop_ins).unwrap();
+    let (errs, _) = w.refused();
+    assert!(errs.iter().any(|e| e.contains("is a link")), "{errs:#?}");
 }
 
 #[test]

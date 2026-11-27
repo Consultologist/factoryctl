@@ -2,7 +2,7 @@
 
 use super::{Check, DeployKey, Line, Step, Values, shell_quote};
 use crate::config::CREDENTIALS_ROOT;
-use crate::doctor::probe::{MANAGED_SETTINGS, socket_unit};
+use crate::doctor::probe::{MANAGED_DROP_INS, MANAGED_SETTINGS, socket_unit};
 use crate::init::credentials::source;
 use crate::units::credential_file;
 use std::path::Path;
@@ -288,9 +288,12 @@ fn settings_step(_v: &Values) -> Step {
                 "It merges the guard's hook (timeout 30), auto-update off and every installed build's [guard] plugins into {MANAGED_SETTINGS}."
             )),
             text("It shows a diff and asks first."),
+            text(&format!(
+                "{MANAGED_DROP_INS} must be absent or empty: Claude Code merges its *.json files after the managed settings, so a drop-in could weaken them. init settings refuses while it holds any entry."
+            )),
             cmd("sudo factoryctl init settings".to_string()),
         ],
-        check: Check::Rows(vec!["managed settings"]),
+        check: Check::Rows(vec!["managed settings", "settings drop-ins"]),
     }
 }
 

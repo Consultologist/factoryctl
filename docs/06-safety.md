@@ -350,6 +350,10 @@ next session.
 settings file and `--settings` (*confirmed*). `disableAllHooks` in a lower file cannot switch off
 managed hooks (*confirmed*). The file must be readable by the build user (an unreadable file is
 skipped) and valid JSON (an invalid one stops Claude Code from starting): `doctor` checks both.
+**Decided (D2, plan 4d):** `/etc/claude-code/managed-settings.d/` must be absent or empty. Claude Code
+merges its `*.json` files after `managed-settings.json`, so a drop-in could weaken what factoryctl
+sets; `run`'s checks and `doctor` fail while it holds any entry (or cannot be listed), and `init
+settings` refuses to write.
 Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
 container with a managed settings file), and they still fired with `disableAllHooks: true` in the
 user's own settings.
