@@ -141,10 +141,7 @@ fn review_staged(
         }
         text
     };
-    let home = staging
-        .homes
-        .home(&cfg.build_user)
-        .ok_or_else(|| format!("the build user {} has no home folder", cfg.build_user))?;
+    let home = cfg.build_home.clone();
     // Opened and read exactly as the root step reads it, so the hash is the one it checks.
     let dir = open_staged(&path).map_err(refused)?;
     let above_worktrees = nearest_existing(&cfg.worktrees);

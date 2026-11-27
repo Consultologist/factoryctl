@@ -1076,6 +1076,11 @@ fn accounts_rules() {
             "different",
         ),
         (
+            "one home inside the other",
+            edit("home = \"/home/builder\"", "home = \"/home\""),
+            "one inside the other",
+        ),
+        (
             "home is /",
             edit("home = \"/home/driver\"", "home = \"/\""),
             "accounts.driver.home",
@@ -1215,6 +1220,14 @@ fn check_accounts_cases() {
     assert_eq!(
         check_accounts(&cfg, &other_home),
         Err("builder's home is /srv/builder, but the config declares /home/builder".to_string())
+    );
+    let no_driver = Fake(vec![("builder", "/home/builder")]);
+    assert_eq!(
+        check_accounts(&cfg, &no_driver),
+        Err(
+            "the driver account driver does not exist: run sudo factoryctl init accounts m39"
+                .to_string()
+        )
     );
     let other_driver = Fake(vec![("builder", "/home/builder"), ("driver", "/srv/d")]);
     assert!(

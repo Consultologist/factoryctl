@@ -32,14 +32,14 @@ impl HomeLookup for SystemHomes {
 /// The declared accounts against the system's: the build account and the driver account exist
 /// and each home is the declared one. `Err` names the first problem.
 pub fn check_accounts(cfg: &BuildConfig, homes: &dyn HomeLookup) -> Result<(), String> {
-    for (user, declared) in [
-        (&cfg.build_user, &cfg.build_home),
-        (&cfg.driver_user, &cfg.driver_home),
+    for (role, user, declared) in [
+        ("build", &cfg.build_user, &cfg.build_home),
+        ("driver", &cfg.driver_user, &cfg.driver_home),
     ] {
         match homes.home(user) {
             None => {
                 return Err(format!(
-                    "the build account {user} does not exist: run sudo factoryctl init accounts {}",
+                    "the {role} account {user} does not exist: run sudo factoryctl init accounts {}",
                     cfg.name
                 ));
             }

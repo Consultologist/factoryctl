@@ -358,6 +358,20 @@ fn accounts(raw: &Raw) -> Result<(), String> {
             b.home
         ));
     }
+    let (bh, dh) = (
+        std::path::Path::new(&b.home)
+            .components()
+            .collect::<std::path::PathBuf>(),
+        std::path::Path::new(&d.home)
+            .components()
+            .collect::<std::path::PathBuf>(),
+    );
+    if bh.starts_with(&dh) || dh.starts_with(&bh) {
+        return Err(format!(
+            "accounts.build.home \"{}\" and accounts.driver.home \"{}\" must not lie one inside the other",
+            b.home, d.home
+        ));
+    }
     Ok(())
 }
 

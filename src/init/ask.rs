@@ -23,6 +23,8 @@ pub enum Default {
     Suggested(String),
     /// `/home/<user>` for the user answered under this key: shown, taken only by Enter.
     HomeOf(&'static str),
+    /// `<home>/.local/state/factoryctl` for the driver home answered under this key.
+    StateIn(&'static str),
 }
 
 /// What the answers so far, and the system, allow a check to look at.
@@ -676,7 +678,7 @@ pub fn questions(build: &str) -> Vec<Question> {
         q(
             "paths.state",
             "The driver's state folder, absolute, in the driver user's home",
-            Default::HomeOf("accounts.driver.home"),
+            Default::StateIn("accounts.driver.home"),
             Kind::Text(check_path),
         ),
     ];
@@ -761,16 +763,17 @@ fn ask_one(
     let ctx = Ctx { answers };
     let default = match &question.default {
         Default::HomeOf(key) => match answers.str(key) {
-            Some(v) if question.key == "paths.state" => {
-                Default::Suggested(format!("{v}/.local/state/factoryctl"))
-            }
             Some(v) => Default::Suggested(format!("/home/{v}")),
+            None => Default::None,
+        },
+        Default::StateIn(key) => match answers.str(key) {
+            Some(v) => Default::Suggested(format!("{v}/.local/state/factoryctl")),
             None => Default::None,
         },
         other => other.clone(),
     };
     let suffix = match &default {
-        Default::None | Default::HomeOf(_) => String::new(),
+        Default::None | Default::HomeOf(_) | Default::StateIn(_) => String::new(),
         Default::Derived(d) | Default::Suggested(d) => format!(" [{d}]"),
     };
     let options = match question.kind {
@@ -870,7 +873,7 @@ fn ask_one(
             if line.is_empty() {
                 match &default {
                     Default::Derived(d) | Default::Suggested(d) => line = d.clone(),
-                    Default::None | Default::HomeOf(_) => {
+                    Default::None | Default::HomeOf(_) | Default::StateIn(_) => {
                         say(out, "An answer is needed.\n")?;
                         continue;
                     }
