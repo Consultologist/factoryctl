@@ -21,11 +21,11 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
-`setup` rows, S1 to S5, A1 to A4, or plan 4d's, X0 to X6), and every connection prints the raw
+`setup` rows, S1 to S5, A1 to A5, or plan 4d's, X0 to X6), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-11-27, 231 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04.1 with systemd
-259.9.** Plan 4d added the account rows (A1 to A4: `init accounts`, the shared-group refusal) and
+**Last run: 2026-11-27, 233 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04.1 with systemd
+259.9.** Plan 4d added the account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an existing `/etc/at.deny`) and
 the X rows (X0 to X6: the session service's side of `stop abort`, and each session's own IPC and
 `/dev/shm`).
 

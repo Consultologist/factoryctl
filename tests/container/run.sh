@@ -1618,7 +1618,7 @@ as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e 
 init_run setup-config root config file m41 /tmp/m41.toml
 config_rc=$INIT_RC
 
-# A1 to A4: init accounts m41 makes b4c and d4c from the installed config (no account existed when
+# A1 to A5: init accounts m41 makes b4c and d4c from the installed config (no account existed when
 # the config was installed above), then a second run changes nothing.
 # The deny files as found, to be put back as they were (init accounts adds b4c to both).
 as_root 'for f in cron.deny at.deny; do if [ -e /etc/$f ]; then cp -a /etc/$f /root/$f.before; else rm -f /root/$f.before; fi; done'
