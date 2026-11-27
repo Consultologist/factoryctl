@@ -200,6 +200,20 @@ The `.deb`'s install script does what the package owns: creates the `factoryctl-
 `/etc/factoryctl/` and its folders with their modes, and puts the unit templates in place. The
 lines of `setup` those replace are removed in plan 5, not 4d.
 
+**Manual pages (the owner, 2026-11-26: option A, in plan 5).** Generated from the `clap`
+definitions with the `clap_mangen` crate (a new build-time crate, the owner's choice), so they
+cannot drift from `--help`: `factoryctl.1` and one page per subcommand (`factoryctl-run.1`,
+`factoryctl-stop.1`, …). Hand-written sections add what `clap` does not know: the exit codes, the
+files (`/etc/factoryctl/…`, the state folder), `NO_COLOR`, and SEE ALSO pointing to the design
+docs. Whether `clap_mangen` renders its sections separately so extra ones can be added is *to
+verify* against its documentation. The `.deb` installs them gzipped in `/usr/share/man/man1/`
+(`lintian` warns of a program without one), and a CI test fails when a subcommand has no page. Not
+hand-written (option B): every command change would need a matching edit, and nothing would catch
+a page left behind.
+
+**In 4d, for the pages' sake** (*my call*): every subcommand's `--help` text is reviewed, with the
+message rewrite under D9, since the generated pages are only as good as those texts.
+
 ## D9. The carried items, sorted
 
 **Fix** = built in 4d. **Drop** = closed with the reason given, ticked in its note. **Kept** = stays
