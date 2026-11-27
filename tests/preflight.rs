@@ -65,6 +65,9 @@ impl ConfigMeta for FakeMeta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver" && self.driver_known).then_some(DRIVER_UID)
     }
+    fn home_of(&self, user: &str) -> Option<PathBuf> {
+        common::fixture_home_of(user)
+    }
     fn current_uid(&self) -> u32 {
         self.current
     }
@@ -455,7 +458,18 @@ fn unknown_driver_user() {
         ..FakeMeta::good()
     };
     let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
-    named(&errs, &["driver", "driver_user"]);
+    named(&errs, &["driver", "accounts.driver"]);
+}
+
+#[test]
+fn account_with_another_home_refused() {
+    let w = World::new();
+    common::set_fixture_home_root(std::path::Path::new("/elsewhere"));
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &FakeMeta::good());
+    named(
+        &errs,
+        &["builder's home is /elsewhere/home/builder", "declares"],
+    );
 }
 
 // ---- check 2: the lock ----

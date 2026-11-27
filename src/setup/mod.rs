@@ -7,7 +7,7 @@ pub mod github;
 pub mod server;
 pub mod shell;
 
-use crate::config::{self, BuildConfig, Notify, SystemHomes};
+use crate::config::{self, BuildConfig, Notify};
 use crate::guard::CONFIG_DIR;
 use crate::service::escape_controls;
 use crate::state::StatePaths;
@@ -285,7 +285,7 @@ pub fn setup_text_in(dir: &Path, build: Option<&str>) -> Result<String, String> 
     let values = match build {
         None => Values::placeholders(),
         Some(b) => {
-            let cfg = config::load_build(dir, b, &SystemHomes).map_err(|e| {
+            let cfg = config::load_build(dir, b).map_err(|e| {
                 format!(
                     "{e}. Run factoryctl setup without a build for the steps with placeholders."
                 )
@@ -320,19 +320,9 @@ pub fn setup_main(build: Option<String>) -> ExitCode {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::config::HomeLookup;
-    use std::path::PathBuf;
-
-    struct Homes;
-    impl HomeLookup for Homes {
-        fn home(&self, user: &str) -> Option<PathBuf> {
-            Some(PathBuf::from(format!("/home/{user}")))
-        }
-    }
-
     pub fn fixture_values() -> Values {
         let text = include_str!("../../tests/fixtures/m39.toml");
-        let cfg = config::parse_build("m39", text, Path::new("m39.toml"), &Homes).unwrap();
+        let cfg = config::parse_build("m39", text, Path::new("m39.toml")).unwrap();
         Values::from_config(&cfg)
     }
 }

@@ -36,7 +36,7 @@ pub fn evaluate(stdin: &[u8], config_dir: &Path, homes: &dyn HomeLookup) -> Deci
     if HookEvent::parse(stdin).is_ok_and(|e| e.tool_name == "__panic__") {
         panic!("panic-test: a panic asked for by the event");
     }
-    let builds = match load_all(config_dir, homes) {
+    let builds = match load_all(config_dir) {
         Ok(b) => b,
         Err(e) => return Decision::Refuse(format!("cannot load the build configs: {e}")),
     };

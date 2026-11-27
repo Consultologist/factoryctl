@@ -34,7 +34,7 @@ impl World {
     /// state folders.
     fn new() -> World {
         let cfg_dir = tempfile::tempdir().unwrap();
-        let cfg = common::fixture_build(cfg_dir.path());
+        let cfg = common::fixture_build_declared(cfg_dir.path());
         let paths = StatePaths::for_build(&cfg);
         let w = World {
             _cfg_dir: cfg_dir,
@@ -166,6 +166,19 @@ fn users_missing_fails() {
     let (out, failed) = w.rows();
     assert!(failed);
     assert_fail(&out, "users", &["driver", "does not exist"]);
+}
+
+#[test]
+fn users_row_fails_on_another_home() {
+    let mut w = World::new();
+    w.users.users[1].home = PathBuf::from("/srv/builder");
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "users",
+        &["builder's home is /srv/builder", "declares /home/builder"],
+    );
 }
 
 #[test]

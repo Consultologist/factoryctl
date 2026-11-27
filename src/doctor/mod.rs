@@ -130,24 +130,21 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
         );
         return ExitCode::from(1);
     }
-    let (cfg, paths) = match crate::config::load_build(
-        std::path::Path::new(crate::guard::CONFIG_DIR),
-        build,
-        &crate::config::SystemHomes,
-    ) {
-        Ok(cfg) => {
-            let paths = crate::state::StatePaths::for_build(&cfg);
-            (cfg, paths)
-        }
-        Err(e) => {
-            let red = Style::for_stderr(choice).red("factoryctl: error:");
-            eprintln!("{red} {e}");
-            if let Some(advice) = unloaded_config_advice(uid, build, &e) {
-                eprintln!("{red} {advice}");
+    let (cfg, paths) =
+        match crate::config::load_build(std::path::Path::new(crate::guard::CONFIG_DIR), build) {
+            Ok(cfg) => {
+                let paths = crate::state::StatePaths::for_build(&cfg);
+                (cfg, paths)
             }
-            return ExitCode::from(1);
-        }
-    };
+            Err(e) => {
+                let red = Style::for_stderr(choice).red("factoryctl: error:");
+                eprintln!("{red} {e}");
+                if let Some(advice) = unloaded_config_advice(uid, build, &e) {
+                    eprintln!("{red} {advice}");
+                }
+                return ExitCode::from(1);
+            }
+        };
     let driver = &cfg.driver_user;
     let driver_uid = SystemUsers.user(driver).map(|u| u.uid);
     let mut stdout = std::io::stdout();

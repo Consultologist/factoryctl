@@ -9,7 +9,7 @@ use super::probe::{
 use super::report::Report;
 use super::sys::Sys;
 use crate::commands::version::TESTED_CLAUDE_CODE;
-use crate::config::{BuildConfig, HomeLookup, load_all};
+use crate::config::{BuildConfig, load_all};
 use crate::guard::CONFIG_DIR;
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
 use crate::service::root_step::check_read_only_source;
@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const DRIVERS_GROUP: &str = "factoryctl-drivers";
 const GIT: &str = "/usr/bin/git";
@@ -94,9 +94,9 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     if let Some(installed) = &service_text {
         match sys.users.user(&cfg.build_user) {
             None => problems.push(format!(
-                "the build user {} does not exist, so {service_name} cannot be compared. Create \
-                 the account, or correct `build_user` in the build's config.",
-                cfg.build_user
+                "the build user {} does not exist, so {service_name} cannot be compared. Run sudo \
+                 factoryctl init accounts {}, or correct `accounts.build` in the build's config.",
+                cfg.build_user, cfg.name
             )),
             Some(b) => {
                 // The ids are the config's: the one statement of what a session loads.
@@ -471,20 +471,11 @@ fn managed_settings(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
 }
 
-/// The account database as the config loader's home lookup.
-struct UsersHomes<'a>(&'a dyn super::sys::Users);
-
-impl HomeLookup for UsersHomes<'_> {
-    fn home(&self, user: &str) -> Option<PathBuf> {
-        self.0.user(user).map(|u| u.home)
-    }
-}
-
 /// The union of every installed build's `[guard] plugins`; `Err` the sentence when any config
 /// cannot be loaded.
 fn builds_plugins(sys: &Sys) -> Result<BTreeSet<String>, String> {
     let dir = sys.at(CONFIG_DIR);
-    let builds = load_all(&dir, &UsersHomes(sys.users)).map_err(|e| e.to_string())?;
+    let builds = load_all(&dir).map_err(|e| e.to_string())?;
     Ok(builds.into_iter().flat_map(|b| b.plugins).collect())
 }
 

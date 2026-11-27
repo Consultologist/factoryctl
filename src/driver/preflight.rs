@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, HomeLookup, check_accounts};
 use crate::github::writes::{ensure_integration_branch, ensure_labels, token_login};
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
@@ -39,8 +39,20 @@ pub trait ConfigMeta {
     }
     /// The uid of a user by name; `None` when there is no such user (or it cannot be told).
     fn uid_of(&self, user: &str) -> Option<u32>;
+    /// A user's home by name; `None` when there is no such user. [`check_accounts`] compares it
+    /// with the home the config declares.
+    fn home_of(&self, user: &str) -> Option<std::path::PathBuf>;
     /// The uid this process runs as.
     fn current_uid(&self) -> u32;
+}
+
+/// A [`ConfigMeta`] as the home lookup of [`check_accounts`].
+struct MetaHomes<'a>(&'a dyn ConfigMeta);
+
+impl HomeLookup for MetaHomes<'_> {
+    fn home(&self, user: &str) -> Option<std::path::PathBuf> {
+        self.0.home_of(user)
+    }
 }
 
 /// The real metadata: `stat` (following links, as reading the config does), `lstat` for links
@@ -55,6 +67,12 @@ impl ConfigMeta for SystemMeta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         match nix::unistd::User::from_name(user) {
             Ok(Some(u)) => Some(u.uid.as_raw()),
+            _ => None,
+        }
+    }
+    fn home_of(&self, user: &str) -> Option<std::path::PathBuf> {
+        match nix::unistd::User::from_name(user) {
+            Ok(Some(u)) => Some(u.dir),
             _ => None,
         }
     }
@@ -443,9 +461,15 @@ fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
              as {user}."
         )),
         None => problems.push(format!(
-            "The driver user {user} (build.driver_user in {path}) is not a user on this system: \
-             create it, or correct the setting."
+            "The driver user {user} (accounts.driver in {path}) is not a user on this system: \
+             run sudo factoryctl init accounts {}, or correct the setting.",
+            p.cfg.name
         )),
+    }
+    if meta.uid_of(user).is_some()
+        && let Err(e) = check_accounts(p.cfg, &MetaHomes(meta))
+    {
+        problems.push(e);
     }
     problems
 }

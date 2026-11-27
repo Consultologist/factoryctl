@@ -15,7 +15,8 @@
 //! holds a token prints only its name when debugged.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_build,
+    template_dir_in,
 };
 use crate::service::home::{
     CLAUDE_TOKEN_ID, GH_TOKEN_ID, SIGNING_KEY_ID, SYSTEM_TOOLS, SessionEnv, Tools,
@@ -225,7 +226,7 @@ pub fn read_request_within(
 }
 
 /// The request names the service's own build (whose config is `cfg`), a configured area, and
-/// the process runs as that build's `build_user` (`uid` is ours, `build_uid` the build user's).
+/// the process runs as that build's `[accounts] build` user (`uid` is ours, `build_uid` the build user's).
 pub fn check_request(
     req: &Request,
     own_build: &str,
@@ -894,7 +895,8 @@ pub fn wrapper(
     let checked = (|| {
         let req = read_request_within(input, deadline)?;
         let build = build_from_env(env.build)?;
-        let cfg = load_build(env.config_dir, &build, env.homes).map_err(|e| e.to_string())?;
+        let cfg = load_build(env.config_dir, &build).map_err(|e| e.to_string())?;
+        check_accounts(&cfg, env.homes)?;
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;
         check_request(&req, &build, &cfg, env.uid, build_uid)?;
@@ -902,10 +904,7 @@ pub fn wrapper(
         for tool in t.all() {
             check_tool_owned_by(Path::new(tool), t.owner, Path::new(t.stop))?;
         }
-        let home = env
-            .homes
-            .home(&cfg.build_user)
-            .ok_or_else(|| format!("the build user {} has no home", cfg.build_user))?;
+        let home = cfg.build_home.clone();
         let credentials = env.credentials.map(Path::new).ok_or_else(|| {
             "CREDENTIALS_DIRECTORY is not set: the unit loads the credentials with \
              LoadCredential="

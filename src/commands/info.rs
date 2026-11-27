@@ -3,7 +3,7 @@
 //! `not readable as <user>`.
 
 use super::{current_user, not_readable};
-use crate::config::{HomeLookup, load_build};
+use crate::config::load_build;
 use crate::doctor::probe::{
     MANAGED_SETTINGS, MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, has_guard_hook, read_root_file,
     service_unit, socket_unit, tool_version, unit_enabled, verified,
@@ -15,19 +15,9 @@ use nix::fcntl::OFlag;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
 
 /// The compiler version recorded at build time.
 const RUST: &str = env!("FACTORYCTL_RUSTC");
-
-/// Homes from the accounts `sys` knows, so the config's `~` resolves as it does on the server.
-struct SysHomes<'a, 'b>(&'a Sys<'b>);
-
-impl HomeLookup for SysHomes<'_, '_> {
-    fn home(&self, user: &str) -> Option<PathBuf> {
-        self.0.users.user(user).map(|u| u.home)
-    }
-}
 
 /// What `probe` finds with the program at `path`, or why not: `unknown (not run: <reason>)`
 /// when the program did not pass `verified` (it is then never run, `info` may run as root),
@@ -124,7 +114,7 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
     });
     let mut name = None;
     if let Some(b) = build {
-        let cfg = load_build(&config_dir, b, &SysHomes(sys)).map_err(|e| e.to_string())?;
+        let cfg = load_build(&config_dir, b).map_err(|e| e.to_string())?;
         let state = crate::state::StatePaths::for_build(&cfg).dir;
         let socket = socket_unit(b);
         let enabled = match verified(sys, SYSTEMCTL) {

@@ -17,14 +17,57 @@ impl HomeLookup for TestHomes {
     }
 }
 
+thread_local! {
+    static HOME_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For a fake `ConfigMeta` whose test has no way to hand it the folder: the homes are those of
+/// `fixture_build(tmp)`. Set per test thread by [`fixture_build`].
+pub fn fixture_home_of(user: &str) -> Option<PathBuf> {
+    HOME_ROOT.with(|r| {
+        r.borrow()
+            .as_ref()
+            .and_then(|tmp| TestHomes(tmp.clone()).home(user))
+    })
+}
+
+/// Makes [`fixture_home_of`] answer as if the accounts lived under `tmp` (another folder than
+/// the build's): the account's home then differs from the declared one.
+pub fn set_fixture_home_root(tmp: &Path) {
+    HOME_ROOT.with(|r| *r.borrow_mut() = Some(tmp.to_path_buf()));
+}
+
 pub const FIXTURE: &str = include_str!("../fixtures/m39.toml");
+
+/// The fixture with its homes (`/home/builder`, `/home/driver`) moved under `tmp`, where
+/// [`TestHomes`] puts them: for tests that create the folders.
+pub fn fixture_text(tmp: &Path) -> String {
+    with_homes_under(FIXTURE, tmp)
+}
+
+/// `text` with every `/home/builder` and `/home/driver` moved under `tmp/home`.
+pub fn with_homes_under(text: &str, tmp: &Path) -> String {
+    let home = tmp.join("home");
+    text.replace("/home/builder", &home.join("builder").display().to_string())
+        .replace("/home/driver", &home.join("driver").display().to_string())
+}
 
 /// The M39 fixture, loaded with the homes under `tmp` (nothing is created).
 pub fn fixture_build(tmp: &Path) -> BuildConfig {
     let dir = tmp.join("etc");
     fs::create_dir_all(&dir).unwrap();
+    HOME_ROOT.with(|r| *r.borrow_mut() = Some(tmp.to_path_buf()));
+    fs::write(dir.join("m39.toml"), fixture_text(tmp)).unwrap();
+    load_build(&dir, "m39").unwrap()
+}
+
+/// The M39 fixture loaded as it is (`/home/builder`, `/home/driver`), for tests that touch no
+/// file of the build's and use [`healthy_users`], whose homes are those.
+pub fn fixture_build_declared(tmp: &Path) -> BuildConfig {
+    let dir = tmp.join("etc");
+    fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
-    load_build(&dir, "m39", &TestHomes(tmp.to_path_buf())).unwrap()
+    load_build(&dir, "m39").unwrap()
 }
 
 /// A scripted session's result, and the lines it writes to its log.

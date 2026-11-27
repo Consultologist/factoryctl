@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{FIXTURE, FakeUsers, TestHomes, healthy_users};
+use common::{FIXTURE, FakeUsers, healthy_users};
 use factoryctl::init::init_credentials_installed;
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::settings::init_settings;
@@ -31,9 +31,6 @@ impl Env {
         fs::create_dir_all(&b).unwrap();
         b
     }
-    fn homes(&self) -> TestHomes {
-        TestHomes(self.tmp.path().to_path_buf())
-    }
     fn builds(&self, base: &Path, mode: u32, text: Option<&str>) -> PathBuf {
         let d = base.join("etc/factoryctl/builds");
         fs::create_dir_all(&d).unwrap();
@@ -49,33 +46,24 @@ impl Env {
 }
 
 /// Each subcommand, run against `base`; the error it gave and whether anything was written.
-fn all_three(env: &Env, base: &Path) -> Vec<(&'static str, Result<(), String>)> {
+fn all_three(base: &Path) -> Vec<(&'static str, Result<(), String>)> {
     let t = Target { base, owner: uid() };
-    let homes = env.homes();
     let users: FakeUsers = healthy_users();
     let mut out = Vec::new();
     vec![
         (
             "units",
-            init_units_installed(
-                &t,
-                &homes,
-                &users,
-                "m39",
-                &mut Confirm::NoTerminal,
-                &mut out,
-            ),
+            init_units_installed(&t, &users, "m39", &mut Confirm::NoTerminal, &mut out),
         ),
         (
             "credentials",
-            init_credentials_installed(&t, &homes, "m39", &mut out),
+            init_credentials_installed(&t, "m39", &mut out),
         ),
         (
             "settings",
             init_settings(
                 &t,
                 &base.join("etc/factoryctl/builds"),
-                &homes,
                 &mut Confirm::NoTerminal,
                 &mut out,
             ),
@@ -98,7 +86,7 @@ fn group_writable_builds_folder_refused_by_all() {
     let env = Env::new();
     let base = env.base();
     env.builds(&base, 0o775, Some(FIXTURE));
-    for (name, r) in all_three(&env, &base) {
+    for (name, r) in all_three(&base) {
         let e = r.expect_err(name);
         assert!(e.contains("can be written by its group"), "{name}: {e:?}");
     }
@@ -117,7 +105,7 @@ fn linked_builds_folder_refused_by_all() {
         fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
     }
     symlink(&real, base.join("etc/factoryctl/builds")).unwrap();
-    for (name, r) in all_three(&env, &base) {
+    for (name, r) in all_three(&base) {
         let e = r.expect_err(name);
         assert!(e.contains("is a link"), "{name}: {e:?}");
     }
@@ -134,12 +122,11 @@ fn not_installed_is_told_from_invalid() {
         owner: uid(),
     };
     let mut out = Vec::new();
-    let e = init_credentials_installed(&t, &env.homes(), "m39", &mut out).unwrap_err();
+    let e = init_credentials_installed(&t, "m39", &mut out).unwrap_err();
     assert!(e.contains("not installed"), "{e:?}");
     assert!(e.contains("sudo factoryctl init config"), "{e:?}");
     let e = init_units_installed(
         &t,
-        &env.homes(),
         &healthy_users(),
         "m39",
         &mut Confirm::NoTerminal,
@@ -149,7 +136,7 @@ fn not_installed_is_told_from_invalid() {
     assert!(e.contains("not installed"), "{e:?}");
 
     fs::write(base.join("etc/factoryctl/builds/m39.toml"), "not = [toml").unwrap();
-    let e = init_credentials_installed(&t, &env.homes(), "m39", &mut out).unwrap_err();
+    let e = init_credentials_installed(&t, "m39", &mut out).unwrap_err();
     assert!(!e.contains("not installed"), "{e:?}");
     assert!(e.contains("is installed but invalid"), "{e:?}");
     assert!(e.contains("m39.toml"), "{e:?}");

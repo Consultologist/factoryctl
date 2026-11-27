@@ -45,7 +45,7 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     integration_differs(raw, integration_branch)?;
     required_checks_not_empty(raw)?;
     check_minutes_above_zero(raw)?;
-    users(raw)?;
+    accounts(raw)?;
     claude_args(raw)?;
     notify(raw)?;
     protected_patterns(raw)?;
@@ -274,17 +274,89 @@ fn check_minutes_above_zero(raw: &Raw) -> Result<(), String> {
     Ok(())
 }
 
-fn users(raw: &Raw) -> Result<(), String> {
-    let (b, d) = (&raw.build.build_user, &raw.build.driver_user);
-    if b == d {
+/// A user name as `adduser` takes it by default: a lower-case letter or `_` first, then lower-case
+/// letters, digits, `_` and `-`, at most 32 characters.
+pub fn valid_user_name(user: &str) -> bool {
+    let mut chars = user.chars();
+    user.len() <= 32
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
+
+/// The `[accounts]` rules: both roles and no other, valid user names that are not root, absolute
+/// homes that are not `/` or `/root`, and the two users and the two homes different.
+fn accounts(raw: &Raw) -> Result<(), String> {
+    for role in raw.accounts.keys() {
+        if role != "build" && role != "driver" {
+            return Err(format!(
+                "accounts.{role}: unknown role (this factoryctl has \"build\" and \"driver\")"
+            ));
+        }
+    }
+    for role in ["build", "driver"] {
+        let Some(a) = raw.accounts.get(role) else {
+            return Err(format!(
+                "accounts.{role} is missing: write {role} = {{ user = \"<user>\", home = \"/home/<user>\" }}"
+            ));
+        };
+        if a.user == "root" {
+            return Err(format!("accounts.{role}.user must not be root"));
+        }
+        if !valid_user_name(&a.user) {
+            return Err(format!(
+                "accounts.{role}.user: \"{}\" is not a valid user name (lower-case letters, digits, _ and -, starting with a letter or _, at most 32 characters)",
+                a.user
+            ));
+        }
+        if !a.home.starts_with('/') {
+            return Err(format!(
+                "accounts.{role}.home: \"{}\": write the absolute path of the home",
+                a.home
+            ));
+        }
+        let home = std::path::Path::new(&a.home);
+        let plain = home.components().all(|c| {
+            !matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        });
+        if !plain {
+            return Err(format!(
+                "accounts.{role}.home: \"{}\" must not hold . or .. parts",
+                a.home
+            ));
+        }
+        let cleaned: std::path::PathBuf = home.components().collect();
+        if cleaned == std::path::Path::new("/") || cleaned == std::path::Path::new("/root") {
+            return Err(format!(
+                "accounts.{role}.home must not be \"{}\"",
+                cleaned.display()
+            ));
+        }
+    }
+    let (b, d) = (&raw.accounts["build"], &raw.accounts["driver"]);
+    if b.user == d.user {
         return Err(format!(
-            "build_user and driver_user must be different accounts (both \"{b}\")"
+            "accounts.build.user and accounts.driver.user must be different accounts (both \"{}\")",
+            b.user
         ));
     }
-    for (key, user) in [("build_user", b), ("driver_user", d)] {
-        if user == "root" {
-            return Err(format!("{key} must not be root"));
-        }
+    let same = |a: &str, b: &str| {
+        std::path::Path::new(a)
+            .components()
+            .collect::<std::path::PathBuf>()
+            == std::path::Path::new(b)
+                .components()
+                .collect::<std::path::PathBuf>()
+    };
+    if same(&b.home, &d.home) {
+        return Err(format!(
+            "accounts.build.home and accounts.driver.home must be different (both \"{}\")",
+            b.home
+        ));
     }
     Ok(())
 }

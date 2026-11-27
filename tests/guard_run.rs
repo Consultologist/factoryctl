@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::TestHomes;
 use factoryctl::guard::evaluate;
 use factoryctl::guard::tools::Decision;
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ impl Tree {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         fs::create_dir_all(root.join("etc")).unwrap();
-        fs::write(root.join("etc/m39.toml"), FIXTURE).unwrap();
+        fs::write(root.join("etc/m39.toml"), common::fixture_text(&root)).unwrap();
         let home = root.join("home/builder");
         let checkout = home.join("Projects/Consultologist-Blazor");
         fs::create_dir_all(checkout.join(".git")).unwrap();

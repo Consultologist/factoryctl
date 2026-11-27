@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes, fixture_build};
+use common::{TestHomes, fixture_build};
 use factoryctl::service::MAX_CONTROL_LINE;
 #[path = "common/runner.rs"]
 mod runner;
@@ -960,7 +960,10 @@ fn wrap_full(
     }
     let dir = tmp.join("etc");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
+    // A test may leave its own config text in `config-override` first.
+    let text = fs::read_to_string(tmp.join("config-override"))
+        .unwrap_or_else(|_| common::fixture_text(tmp));
+    fs::write(dir.join("m39.toml"), text).unwrap();
     let homes = TestHomes(tmp.to_path_buf());
     let uid_of = |user: &str| (user == "builder").then_some(1001);
     let set = toolset(tmp);
@@ -989,6 +992,34 @@ fn wrap_full(
         out: String::from_utf8(out).unwrap(),
         argvs: fake.argvs(),
     }
+}
+
+/// The config declares a home other than the account's: refused before the home is filled, and
+/// nothing runs.
+#[test]
+fn wrapper_refuses_other_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let declared = tmp.path().join("srv/builder");
+    fs::write(
+        tmp.path().join("config-override"),
+        common::fixture_text(tmp.path()).replace(
+            &tmp.path().join("home/builder").display().to_string(),
+            &declared.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let fake = Fake::new(all_pass);
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 1, "{}", w.out);
+    assert!(w.out.starts_with("factoryctl: refused "), "{}", w.out);
+    assert!(
+        w.out.contains("builder's home is")
+            && w.out
+                .contains(&format!("the config declares {}", declared.display())),
+        "{}",
+        w.out
+    );
+    assert!(w.argvs.is_empty(), "{:?}", w.argvs);
 }
 
 /// A client that connects and never ends its request line is refused at the deadline, and

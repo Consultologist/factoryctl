@@ -3,14 +3,16 @@
 mod raw;
 mod validate;
 
-pub use validate::{check_deploy_key_entry, check_deploy_keys};
+pub use validate::{check_deploy_key_entry, check_deploy_keys, valid_user_name};
 
 use raw::{Raw, RawFolderLinks, RawMergeMethod, RawNotifyMethod, RawSubmodules};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Where a user's home directory is. Tests use a fake; production uses the system.
+/// Where a user's home directory is. Tests use a fake; production uses the system. The config
+/// loader reads no account: this is for the commands that check the declared accounts
+/// ([`check_accounts`]) and the guard.
 pub trait HomeLookup {
     fn home(&self, user: &str) -> Option<PathBuf>;
 }
@@ -25,6 +27,33 @@ impl HomeLookup for SystemHomes {
             _ => None,
         }
     }
+}
+
+/// The declared accounts against the system's: the build account and the driver account exist
+/// and each home is the declared one. `Err` names the first problem.
+pub fn check_accounts(cfg: &BuildConfig, homes: &dyn HomeLookup) -> Result<(), String> {
+    for (user, declared) in [
+        (&cfg.build_user, &cfg.build_home),
+        (&cfg.driver_user, &cfg.driver_home),
+    ] {
+        match homes.home(user) {
+            None => {
+                return Err(format!(
+                    "the build account {user} does not exist: run sudo factoryctl init accounts {}",
+                    cfg.name
+                ));
+            }
+            Some(actual) if clean(&actual) != clean(declared) => {
+                return Err(format!(
+                    "{user}'s home is {}, but the config declares {}",
+                    actual.display(),
+                    declared.display()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Where the root-owned template of a session's home lives: `<root>/<build>`.
@@ -69,8 +98,10 @@ pub struct BuildConfig {
     /// The Claude Code plugins the runbook uses, each `<plugin>@<marketplace>`.
     pub plugins: Vec<String>,
     pub home: Home,
-    /// The build user's home, which `~` in the build user's paths resolved with.
+    /// The build user's home, as `[accounts]` declares it (not looked up).
     pub build_home: PathBuf,
+    /// The driver user's home, as `[accounts]` declares it (not looked up).
+    pub driver_home: PathBuf,
     pub sessions: Sessions,
     pub content_repositories: Vec<(String, PathBuf)>,
     pub notify: Notify,
@@ -254,11 +285,7 @@ pub fn valid_plugin(s: &str) -> bool {
 }
 
 /// Read and validate `<dir>/<name>.toml`.
-pub fn load_build(
-    dir: &Path,
-    name: &str,
-    homes: &dyn HomeLookup,
-) -> Result<BuildConfig, ConfigError> {
+pub fn load_build(dir: &Path, name: &str) -> Result<BuildConfig, ConfigError> {
     if !valid_name(name) {
         return Err(ConfigError::BadName {
             name: name.to_string(),
@@ -269,32 +296,31 @@ pub fn load_build(
         path: path.clone(),
         source,
     })?;
-    parse_build(name, &text, &path, homes)
+    parse_build(name, &text, &path)
 }
 
 /// Validate a build's config text. `shown` is the path named in errors. [`load_build`] is the
 /// file read plus this, so the two cannot differ.
-pub fn parse_build(
-    name: &str,
-    text: &str,
-    shown: &Path,
-    homes: &dyn HomeLookup,
-) -> Result<BuildConfig, ConfigError> {
+pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, ConfigError> {
     if !valid_name(name) {
         return Err(ConfigError::BadName {
             name: name.to_string(),
         });
     }
     let path = shown.to_path_buf();
+    refuse_old_user_keys(text).map_err(|problem| ConfigError::Invalid {
+        path: path.clone(),
+        problem,
+    })?;
     let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.clone(),
         message: e.to_string(),
     })?;
-    build(raw, name, homes).map_err(|problem| ConfigError::Invalid { path, problem })
+    build(raw, name).map_err(|problem| ConfigError::Invalid { path, problem })
 }
 
 /// Every `*.toml` in `dir`, sorted by name. Any error fails the whole load.
-pub fn load_all(dir: &Path, homes: &dyn HomeLookup) -> Result<Vec<BuildConfig>, ConfigError> {
+pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
     let read_err = |source| ConfigError::Read {
         path: dir.to_path_buf(),
         source,
@@ -329,13 +355,29 @@ pub fn load_all(dir: &Path, homes: &dyn HomeLookup) -> Result<Vec<BuildConfig>, 
         });
     }
     names.sort();
-    names
-        .iter()
-        .map(|name| load_build(dir, name, homes))
-        .collect()
+    names.iter().map(|name| load_build(dir, name)).collect()
 }
 
-fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, String> {
+/// `[build] build_user` and `driver_user` were replaced by `[accounts]`: say so, rather than
+/// "unknown field".
+fn refuse_old_user_keys(text: &str) -> Result<(), String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    let Some(build) = table.get("build").and_then(|b| b.as_table()) else {
+        return Ok(());
+    };
+    for key in ["build_user", "driver_user"] {
+        if build.contains_key(key) {
+            return Err(format!(
+                "build.{key} is no longer a setting: [accounts] replaces it, with build = {{ user = \"<user>\", home = \"/home/<user>\" }} and driver = {{ … }}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
     let sub = |s: &str| s.replace("{build}", name);
     let integration_branch = sub(raw
         .build
@@ -346,17 +388,9 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
 
     validate::all(&raw, &integration_branch, &area_branch)?;
 
-    let home_of = |user: &str| {
-        homes.home(user).ok_or_else(|| {
-            format!(
-                "no home directory for user \"{user}\". Create the accounts first: \
-                     factoryctl setup, steps 1 to 6."
-            )
-        })
-    };
-    let build_home = home_of(&raw.build.build_user)?;
-    let driver_home = home_of(&raw.build.driver_user)?;
-    let build_path = |key: &str, p: &str| resolve(key, p, &build_home);
+    let build_home = absolute_home(&raw.accounts["build"].home);
+    let driver_home = absolute_home(&raw.accounts["driver"].home);
+    let build_path = |key: &str, p: &str| absolute(key, p);
 
     let mut content_repositories = Vec::new();
     // BTreeMap iterates sorted by repository name.
@@ -397,8 +431,8 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         name: name.to_string(),
         title: raw.build.title.clone().unwrap_or_else(|| name.to_string()),
         repository: raw.build.repository.clone(),
-        build_user: raw.build.build_user.clone(),
-        driver_user: raw.build.driver_user.clone(),
+        build_user: raw.accounts["build"].user.clone(),
+        driver_user: raw.accounts["driver"].user.clone(),
         checkout,
         worktrees,
         base_branch: raw.build.base_branch.clone(),
@@ -440,6 +474,7 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
         plugins: raw.guard.plugins.clone(),
         home,
         build_home: build_home.clone(),
+        driver_home: driver_home.clone(),
         sessions: Sessions {
             max_sessions: raw.sessions.max_sessions,
             wait_minutes: raw.sessions.wait_minutes,
@@ -457,21 +492,34 @@ fn build(raw: Raw, name: &str, homes: &dyn HomeLookup) -> Result<BuildConfig, St
                 fix: c.fix.clone(),
             })
             .collect(),
-        state: resolve("paths.state", &raw.paths.state, &driver_home)?,
+        state: under_home(
+            "paths.state",
+            &absolute("paths.state", &raw.paths.state)?,
+            &driver_home,
+            "driver",
+        )?,
     })
 }
 
-/// Resolve `~/…` against `home`; an absolute path stays; anything else is invalid.
-fn resolve(key: &str, value: &str, home: &Path) -> Result<PathBuf, String> {
-    if let Some(rest) = value.strip_prefix("~/") {
-        Ok(home.join(rest))
-    } else if value.starts_with('/') {
+/// A path of the config: absolute, so it needs no account to resolve. `~` and relative values are
+/// refused, naming the key.
+fn absolute(key: &str, value: &str) -> Result<PathBuf, String> {
+    if value.starts_with('/') {
         Ok(PathBuf::from(value))
+    } else if value.starts_with('~') {
+        Err(format!(
+            "{key}: \"{value}\" starts with ~; write the absolute path (for example /home/<user>/...)"
+        ))
     } else {
         Err(format!(
-            "{key} must be an absolute path or start with ~/, got \"{value}\""
+            "{key}: \"{value}\" is not absolute; write the absolute path (starting with /)"
         ))
     }
+}
+
+/// A declared home, cleaned (validated already: absolute, no `.` or `..`).
+fn absolute_home(value: &str) -> PathBuf {
+    clean(Path::new(value))
 }
 
 /// Drop `.` and apply `..` lexically.
@@ -524,11 +572,11 @@ fn not_nested_all(paths: &[(String, PathBuf)]) -> Result<(), String> {
 }
 
 /// The folder `p` (already resolved) cleaned, and strictly inside `home`.
-fn under_home(key: &str, p: &Path, home: &Path) -> Result<PathBuf, String> {
+fn under_home(key: &str, p: &Path, home: &Path, who: &str) -> Result<PathBuf, String> {
     let cleaned = clean(p);
     if cleaned == clean(home) || !cleaned.starts_with(clean(home)) {
         return Err(format!(
-            "{key}: {} must be inside the build user's home {}",
+            "{key}: {} must be inside the {who} user's home {}",
             p.display(),
             home.display()
         ));
@@ -559,8 +607,8 @@ fn directly_in_home(p: &Path, home: &Path) -> bool {
 /// directly in the home, and not nested with an `earlier` bind. `resolve_home` and
 /// `init config ask` both call this, so the wizard asks again at the answer that breaks it.
 pub fn check_bind(value: &str, build_home: &Path, earlier: &[PathBuf]) -> Result<PathBuf, String> {
-    let p = resolve("home.binds", value, build_home)?;
-    let bind = under_home("home.binds", &p, build_home)?;
+    let p = absolute("home.binds", value)?;
+    let bind = under_home("home.binds", &p, build_home, "build")?;
     if in_a_dot_folder(&bind, build_home) {
         return Err(format!(
             "home.binds: {} is in or is a folder whose name starts with `.`, where \
@@ -600,12 +648,7 @@ pub fn check_read_only_bind(
     earlier: &[(PathBuf, PathBuf)],
 ) -> Result<(PathBuf, PathBuf), String> {
     let key = "home.read_only_binds";
-    if !target.starts_with("~/") {
-        return Err(format!(
-            "{key}: the target \"{target}\" must start with ~/ (a folder in the build user's home)"
-        ));
-    }
-    let t = under_home(key, &resolve(key, target, build_home)?, build_home)?;
+    let t = under_home(key, &absolute(key, target)?, build_home, "build")?;
     if in_a_dot_folder(&t, build_home) {
         return Err(format!(
             "{key}: the target {} is in or is a folder whose name starts with `.`, where \
@@ -622,11 +665,7 @@ pub fn check_read_only_bind(
             build_home.display()
         ));
     }
-    if !source.starts_with('/') {
-        return Err(format!(
-            "{key}: the source \"{source}\" of {target} must be an absolute path"
-        ));
-    }
+    absolute(key, source)?;
     let src = Path::new(source);
     if src.components().any(|c| {
         matches!(
@@ -663,15 +702,9 @@ pub fn check_read_only_bind(
     Ok((t, PathBuf::from(source)))
 }
 
-/// A path key (`build.checkout`, `build.worktrees`, a content repository) resolved against the
-/// build user's home and required to lie inside one of `binds`, the only folders that persist.
-pub fn check_path_in_a_bind(
-    key: &str,
-    value: &str,
-    build_home: &Path,
-    binds: &[PathBuf],
-) -> Result<PathBuf, String> {
-    let p = resolve(key, value, build_home)?;
+/// A path key (`build.checkout`, `build.worktrees`, a content repository), absolute, and required to lie inside one of `binds`, the only folders that persist.
+pub fn check_path_in_a_bind(key: &str, value: &str, binds: &[PathBuf]) -> Result<PathBuf, String> {
+    let p = absolute(key, value)?;
     inside_a_bind(binds, std::slice::from_ref(&(key.to_string(), p.clone())))?;
     Ok(p)
 }

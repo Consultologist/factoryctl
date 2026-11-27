@@ -8,7 +8,7 @@ pub mod settings;
 pub mod units;
 
 use crate::commands::{ColorChoice, Style};
-use crate::config::{self, HomeLookup};
+use crate::config;
 use install::{Confirm, Installed, Target, install_file, read_input, read_installed};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -27,7 +27,6 @@ pub enum InitCommand {
 /// as `<base>/etc/factoryctl/builds/<build>.toml`. Never reads a credential.
 pub fn config_file(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
     file: &Path,
     confirm: &mut Confirm,
@@ -41,17 +40,16 @@ pub fn config_file(
     }
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let text = read_input(file)?;
-    config::parse_build(build, &text, file, homes).map_err(|e| {
+    config::parse_build(build, &text, file).map_err(|e| {
         format!("{e}. Correct the file, then run this again; nothing was installed.")
     })?;
-    finish_config(t, homes, build, &rel, &text, confirm, out)
+    finish_config(t, build, &rel, &text, confirm, out)
 }
 
 /// The shared end of `init config …`: note an installed config that does not load, install the
 /// text, and name the next step (R4).
 fn finish_config(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
     rel: &Path,
     text: &str,
@@ -59,7 +57,7 @@ fn finish_config(
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
     let note = match read_installed(t, rel)? {
-        Some(old) => config::parse_build(build, &old, &t.base.join(rel), homes)
+        Some(old) => config::parse_build(build, &old, &t.base.join(rel))
             .err()
             .map(|e| {
                 format!("The installed config is not valid ({e}); it is shown below as it is.")
@@ -82,7 +80,6 @@ fn finish_config(
 /// loader `run` uses, then installed. `input` answers the questions and the `[y/N]` alike.
 pub fn config_ask(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -94,24 +91,23 @@ pub fn config_ask(
         .to_string());
     }
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
-    let answers = ask::ask(build, homes, input, out)?;
+    let answers = ask::ask(build, input, out)?;
     let text = ask::render(build, &answers);
-    config::parse_build(build, &text, &t.base.join(&rel), homes).map_err(|e| {
+    config::parse_build(build, &text, &t.base.join(&rel)).map_err(|e| {
         format!(
             "The answers do not make a valid config: {e}. Run this again; nothing was installed."
         )
     })?;
-    finish_config(t, homes, build, &rel, &text, &mut Confirm::Ask(input), out)
+    finish_config(t, build, &rel, &text, &mut Confirm::Ask(input), out)
 }
 
 /// `init credentials <build>`: load the installed config, then [`credentials::init_credentials`].
 pub fn init_credentials_installed(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let cfg = install::load_installed_build(t, homes, build)?;
+    let cfg = install::load_installed_build(t, build)?;
     credentials::init_credentials(t, &cfg, out)
 }
 
@@ -180,14 +176,7 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             } else {
                 Confirm::NoTerminal
             };
-            config_file(
-                &t,
-                &config::SystemHomes,
-                &build,
-                &file,
-                &mut confirm,
-                &mut std::io::stdout(),
-            )
+            config_file(&t, &build, &file, &mut confirm, &mut std::io::stdout())
         }
         InitCommand::ConfigAsk { build } => {
             if !is_terminal {
@@ -197,21 +186,10 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                         .into(),
                 );
             }
-            config_ask(
-                &t,
-                &config::SystemHomes,
-                &build,
-                &mut input,
-                &mut std::io::stdout(),
-            )
+            config_ask(&t, &build, &mut input, &mut std::io::stdout())
         }
         InitCommand::Credentials { build } => {
-            return match init_credentials_installed(
-                &t,
-                &config::SystemHomes,
-                &build,
-                &mut std::io::stdout(),
-            ) {
+            return match init_credentials_installed(&t, &build, &mut std::io::stdout()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             };
@@ -225,7 +203,6 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             return match settings::init_settings(
                 &t,
                 &t.base.join("etc/factoryctl/builds"),
-                &config::SystemHomes,
                 &mut confirm,
                 &mut std::io::stdout(),
             ) {
@@ -241,7 +218,6 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             };
             return match units::init_units_installed(
                 &t,
-                &config::SystemHomes,
                 &crate::doctor::sys::SystemUsers,
                 &build,
                 &mut confirm,

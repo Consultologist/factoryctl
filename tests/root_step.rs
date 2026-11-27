@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::TestHomes;
 use factoryctl::fingerprint::{
     Entry, Fingerprint, collect_tree, content_hash, normalised, sha256_hex,
 };
@@ -512,7 +512,7 @@ impl World {
         };
         let etc = w.tmp.path().join("etc");
         fs::create_dir_all(&etc).unwrap();
-        fs::write(etc.join("m39.toml"), FIXTURE).unwrap();
+        fs::write(etc.join("m39.toml"), common::fixture_text(w.tmp.path())).unwrap();
         let template = w.template();
         fs::create_dir_all(template.join(".claude/rules")).unwrap();
         fs::write(template.join(".claude.json"), "{}").unwrap();
@@ -942,7 +942,7 @@ fn instruction_file_above_a_missing_worktrees_folder_refused() {
     let etc = w.tmp.path().join("etc/m39.toml");
     let config = fs::read_to_string(&etc)
         .unwrap()
-        .replace("~/Projects/worktrees", "~/Projects/a/wt");
+        .replace("/Projects/worktrees", "/Projects/a/wt");
     fs::write(&etc, config).unwrap();
     let w = w.accepted();
     fs::create_dir_all(w.home().join("Projects/a")).unwrap();
@@ -1714,13 +1714,16 @@ fn accept_config_hash_matches_the_root_step() {
         fn uid_of(&self, user: &str) -> Option<u32> {
             (user == "driver").then(|| nix::unistd::geteuid().as_raw())
         }
+        fn home_of(&self, _user: &str) -> Option<std::path::PathBuf> {
+            None
+        }
         fn current_uid(&self) -> u32 {
             nix::unistd::geteuid().as_raw()
         }
     }
     let w = World::new().accepted();
     let homes = TestHomes(w.tmp.path().to_path_buf());
-    let cfg = factoryctl::config::load_build(&w.tmp.path().join("etc"), "m39", &homes).unwrap();
+    let cfg = factoryctl::config::load_build(&w.tmp.path().join("etc"), "m39").unwrap();
     let paths = factoryctl::state::StatePaths::for_build(&cfg);
     assert_eq!(paths.home_next(), w.staged());
     let lock_dir = w.tmp.path().join("run");
@@ -2166,10 +2169,11 @@ fn read_only_source_checked_at_every_session() {
     let source = w.tmp.path().join("opt/pw");
     fs::write(
         w.tmp.path().join("etc/m39.toml"),
-        FIXTURE.replace(
+        common::fixture_text(w.tmp.path()).replace(
             "read_only_binds = {}",
             &format!(
-                "read_only_binds = {{ \"~/ms-playwright\" = \"{}\" }}",
+                "read_only_binds = {{ \"{}\" = \"{}\" }}",
+                w.tmp.path().join("home/builder/ms-playwright").display(),
                 source.display()
             ),
         ),

@@ -2,9 +2,9 @@
 //! `doctor` renders them, installed through the one install path.
 
 use super::install::{Confirm, Installed, Target, install_file, load_installed_build};
-use crate::config::{BuildConfig, HomeLookup};
+use crate::config::{BuildConfig, check_accounts};
 use crate::doctor::probe::{UNIT_DIR, service_unit, socket_unit};
-use crate::doctor::sys::Users;
+use crate::doctor::sys::{Users, UsersHomes};
 use crate::units::{render_service, render_socket};
 use std::io::Write;
 use std::path::Path;
@@ -12,13 +12,12 @@ use std::path::Path;
 /// Load the installed config of `build` (`<base>/etc/factoryctl/builds`), then [`init_units`].
 pub fn init_units_installed(
     t: &Target,
-    homes: &dyn HomeLookup,
     users: &dyn Users,
     build: &str,
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let cfg = load_installed_build(t, homes, build)?;
+    let cfg = load_installed_build(t, build)?;
     init_units(t, build, &cfg, users, confirm, out)
 }
 
@@ -32,10 +31,11 @@ pub fn init_units(
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    check_accounts(cfg, &UsersHomes(users)).map_err(|e| format!("{e}; nothing was written."))?;
     let b = users.user(&cfg.build_user).ok_or_else(|| {
         format!(
-            "The build user {} does not exist, so the service cannot be rendered. Create the \
-             account, or correct `build_user` in the build's config; nothing was written.",
+            "The build account {} does not exist: run sudo factoryctl init accounts {build}; \
+             nothing was written.",
             cfg.build_user
         )
     })?;

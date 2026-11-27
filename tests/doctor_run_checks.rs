@@ -43,6 +43,9 @@ impl ConfigMeta for FakeMeta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver").then_some(DRIVER_UID)
     }
+    fn home_of(&self, user: &str) -> Option<PathBuf> {
+        common::fixture_home_of(user)
+    }
     fn current_uid(&self) -> u32 {
         self.current
     }

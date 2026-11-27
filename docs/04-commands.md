@@ -523,7 +523,7 @@ the build's session socket, with the connection as its standard input and output
     without a prompt, `ssh -T` through each deploy key, `[doctor] checks`). Nothing the driver
     merges or starts depends on it.
 - The build and area must be in the root-owned config, the build must be the service's own
-  (`FACTORYCTL_BUILD`), and the service's user must be that build's `build_user`; otherwise it
+  (`FACTORYCTL_BUILD`), and the service's user must be that build's `[accounts] build` user; otherwise it
   refuses.
 - **`factoryctl session --fingerprint`** is the service's root step (`ExecStartPre=+`, **Decided**,
   question 22), run before each connection's `factoryctl session`: it reads, as root, the template
@@ -556,7 +556,7 @@ argument runs as the build user, after the root step has sent the first line:
    separated by one space, no other whitespace or control byte. The rest of the input is never
    read.
 2. **The checks.** `FACTORYCTL_BUILD` is set; the build's config loads; the process runs as the
-   config's `build_user` (by uid); the request's build is the service's; the area is one of the
+   config's `[accounts] build` user (by uid); the request's build is the service's; the area is one of the
    config's `[areas] ids`. A failed read or check is one line, `factoryctl: refused <reason>`
    (advisory, since the root step's first line came before it), exit 1, and nothing runs.
    **The home (Decided, plan 3c build, 2026-11-24):** every tool (`claude`, `git`, `ssh`, `gh`,

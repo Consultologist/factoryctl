@@ -14,7 +14,7 @@ pub mod stop;
 pub mod version;
 pub mod watch;
 
-use crate::config::{BuildConfig, Notify, SystemHomes, load_build};
+use crate::config::{BuildConfig, Notify, load_build};
 use crate::driver::ConfigMeta;
 use crate::events::{Envelope, Event, EventLog, FORMAT, render_text, rfc3339};
 use crate::guard::CONFIG_DIR;
@@ -39,7 +39,7 @@ pub struct Env<'a> {
 
 /// Loads the build's config from `/etc/factoryctl/builds` and its state paths.
 pub fn load(build: &str) -> Result<(BuildConfig, StatePaths), String> {
-    let cfg = load_build(Path::new(CONFIG_DIR), build, &SystemHomes).map_err(|e| e.to_string())?;
+    let cfg = load_build(Path::new(CONFIG_DIR), build).map_err(|e| e.to_string())?;
     let paths = StatePaths::for_build(&cfg);
     Ok((cfg, paths))
 }

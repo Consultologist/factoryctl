@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::FIXTURE;
 use factoryctl::doctor::probe::managed_settings_problems;
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::settings::{init_settings, merge};
@@ -232,19 +232,16 @@ impl Env {
         }
         d
     }
-    fn homes(&self) -> TestHomes {
-        TestHomes(self.tmp.path().to_path_buf())
-    }
 }
 
 fn uid() -> u32 {
     nix::unistd::getuid().as_raw()
 }
 
-fn run(env: &Env, base: &Path, dir: &Path, confirm: &mut Confirm) -> (Result<(), String>, String) {
+fn run(_env: &Env, base: &Path, dir: &Path, confirm: &mut Confirm) -> (Result<(), String>, String) {
     let t = Target { base, owner: uid() };
     let mut out = Vec::new();
-    let r = init_settings(&t, dir, &env.homes(), confirm, &mut out);
+    let r = init_settings(&t, dir, confirm, &mut out);
     (r, String::from_utf8(out).unwrap())
 }
 
@@ -261,7 +258,7 @@ fn writes_and_second_run_unchanged_and_doctor_passes() {
     );
     let path = base.join("etc/claude-code/managed-settings.json");
     let v = parse(&fs::read_to_string(&path).unwrap());
-    let cfgs = factoryctl::config::load_all(&dir, &env.homes()).unwrap();
+    let cfgs = factoryctl::config::load_all(&dir).unwrap();
     let p: BTreeSet<String> = cfgs.into_iter().flat_map(|b| b.plugins).collect();
     assert_eq!(managed_settings_problems(&v, &p), Vec::<String>::new());
     let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);

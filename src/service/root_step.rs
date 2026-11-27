@@ -12,7 +12,8 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_build,
+    template_dir_in,
 };
 use crate::fingerprint::{
     self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
@@ -462,16 +463,14 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(b) => b,
         Err(e) => return Refuse(e),
     };
-    let cfg = match load_build(env.config_dir, &build, env.homes) {
+    let cfg = match load_build(env.config_dir, &build) {
         Ok(c) => c,
         Err(e) => return Refuse(e.to_string()),
     };
-    let Some(home) = env.homes.home(&cfg.build_user) else {
-        return Refuse(format!(
-            "the build user {} has no home folder",
-            cfg.build_user
-        ));
-    };
+    if let Err(e) = check_accounts(&cfg, env.homes) {
+        return Refuse(e);
+    }
+    let home = cfg.build_home.clone();
     let owner = env.baseline_owner;
     // A read-only bind's source is bound into every session: it must be root's, all the way up.
     let sources: Vec<String> = cfg

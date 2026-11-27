@@ -33,6 +33,9 @@ impl ConfigMeta for Meta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver").then_some(DRIVER_UID)
     }
+    fn home_of(&self, _user: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     fn current_uid(&self) -> u32 {
         self.current
     }

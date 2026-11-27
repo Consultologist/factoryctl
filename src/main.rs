@@ -221,7 +221,6 @@ fn main() -> ExitCode {
         }),
         Some(Command::List { json }) => list::run(
             std::path::Path::new(factoryctl::guard::CONFIG_DIR),
-            &factoryctl::config::SystemHomes,
             &|cfg| commands::lock_dir_for(cfg, &SystemMeta),
             &commands::current_user(),
             json,

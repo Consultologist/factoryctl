@@ -78,13 +78,15 @@ cat >"$CTX/m39.toml" <<'EOF'
 # /etc/factoryctl/builds/m39.toml (the container test)
 format = 1
 
+[accounts]
+build = { user = "builder", home = "/home/builder" }
+driver = { user = "driver", home = "/home/driver" }
+
 [build]
 title = "Container test"
 repository = "example/m39"
-build_user = "builder"
-driver_user = "driver"
-checkout = "~/Projects/m39"
-worktrees = "~/Projects/worktrees"
+checkout = "/home/builder/Projects/m39"
+worktrees = "/home/builder/Projects/worktrees"
 base_branch = "main"
 runbook = "docs/BUILD-RUNBOOK.md"
 
@@ -121,11 +123,11 @@ claude_args = []
 [home]
 credentials = ["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]
 deploy_keys = { "example/m39" = "github-m39", "example/Repo.x" = "github-Repo.x" }
-binds = ["~/Projects"]
-read_only_binds = { "~/ms-playwright" = "/opt/ms-playwright" }
+binds = ["/home/builder/Projects"]
+read_only_binds = { "/home/builder/ms-playwright" = "/opt/ms-playwright" }
 
 [content_repositories]
-"example/Repo.x" = "~/Projects/Repo.x"
+"example/Repo.x" = "/home/builder/Projects/Repo.x"
 
 [notify]
 method = "none"
@@ -134,7 +136,7 @@ method = "none"
 checks = []
 
 [paths]
-state = "~/.local/state/factoryctl"
+state = "/home/driver/.local/state/factoryctl"
 EOF
 
 say "== rendering the units with factoryctl::units, and compiling the stub claude"
@@ -166,7 +168,7 @@ impl HomeLookup for Homes {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let cfg = load_build(Path::new(&a[1]), "m39", &Homes).expect("the config");
+    let cfg = load_build(Path::new(&a[1]), "m39").expect("the config");
     let home = Homes.home(&cfg.build_user).expect("a home");
     let out = Path::new(&a[2]);
     // The credential ids, one LoadCredential= each: a dotted alias with capitals among them.
@@ -1354,7 +1356,7 @@ for title in "The accounts" "The groups and lingering" "No cron or at for the bu
 done
 
 # The config: m39's with the two users replaced, installed as `init config file` does.
-as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
+as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" -e "s#/home/builder#/home/b4c#g" -e "s#/home/driver#/home/d4c#g" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
 init_run setup-config root config file m41 /tmp/m41.toml
 config_rc=$INIT_RC
 as_root 'su b4c -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'

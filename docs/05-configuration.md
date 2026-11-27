@@ -58,7 +58,7 @@ unit sets `FACTORYCTL_MODE=background`; it names a mode, never a path, and is th
 
 | File | Convention | Where |
 |---|---|---|
-| Stop file, session counts, `driver.log`, session logs | XDG state (the spec puts logs and history under state) | `<state>/<build>/`; `init` suggests the XDG default, `~/.local/state/factoryctl` |
+| Stop file, session counts, `driver.log`, session logs | XDG state (the spec puts logs and history under state) | `<state>/<build>/`; `init` suggests the XDG default, `<driver home>/.local/state/factoryctl` |
 | The lock | XDG runtime | `/run/user/<driver uid>/factoryctl/<build>.lock`, built from the uid, not from `XDG_RUNTIME_DIR` |
 | A cache, if one is ever needed | XDG cache | `~/.cache/factoryctl/` (none today) |
 | Build configs | FHS, `/etc/<package>/` | `/etc/factoryctl/builds/` (not `/etc/xdg`, which is found through `XDG_CONFIG_DIRS`, an environment variable) |
@@ -92,16 +92,39 @@ present; for a list, an empty list is a valid answer.
 |---|---|---|
 | `format` | the config format | required, must be `1` (a v2 config is never misread) |
 
+### `[accounts]`
+
+**Decided (the owner, 2026-11-27; D12 of plan 4d).** The accounts the build uses, each with its
+home, declared in the config itself. The loader reads no account from the system, so the config
+can be installed before its accounts exist (`init accounts <build>` then creates them from it).
+A table of roles, so a second version can add roles by entries, not by new keys.
+
+| Key | Meaning | Default | M39 |
+|---|---|---|---|
+| `build` | `{ user = "<builder>", home = "/home/<builder>" }`: the account the sessions run as, and its home | required | `{ user = "builder", home = "/home/builder" }` |
+| `driver` | the same for the account the driver runs as (M39 had one user for both) | required | `{ user = "driver", home = "/home/driver" }` |
+
+Both entries are required and no other role is accepted. Each `user` is a valid user name (lower
+case letters, digits, `_` and `-`, starting with a letter or `_`, at most 32 characters) and not
+`root`; each `home` is an absolute path, not `/` or `/root`; the two users differ and the two homes
+differ. The commands that need the account look it up where they need it and refuse when it is
+missing or its home is not the declared one (`run`, `doctor`'s `users` row, `init units`, the
+session service and the root step):
+
+- `the build account <user> does not exist: run sudo factoryctl init accounts <build>`;
+- `<user>'s home is <actual>, but the config declares <declared>`.
+
+`build_user` and `driver_user` of `[build]` no longer exist: a config that holds one is refused,
+and the message says `[accounts]` replaces it.
+
 ### `[build]`
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `title` | a human name, used in notifications | the build name | `"Milestone 39: specVersion 31"` |
 | `repository` | `owner/name` on GitHub | required | `"Consultologist/Consultologist-Blazor"` |
-| `build_user` | the account the sessions run as | required | `"<builder>"` |
-| `driver_user` | the account the driver runs as | required | (M39 had one user for both) |
-| `checkout` | the main checkout on the server, the build user's | required | `"~/Projects/Consultologist-Blazor"` |
-| `worktrees` | where area worktrees go (the runbook tells sessions; the guard, the tamper check, `doctor` and `status` read it) | required | `"~/Projects/worktrees"` |
+| `checkout` | the main checkout on the server, the build user's (absolute) | required | `"/home/builder/Projects/Consultologist-Blazor"` |
+| `worktrees` | where area worktrees go (the runbook tells sessions; the guard, the tamper check, `doctor` and `status` read it) | required | `"/home/builder/Projects/worktrees"` |
 | `base_branch` | the branch the integration branch starts from, and which the owner merges into | required | `"main"` |
 | `integration_branch` | where areas merge | `"{build}-build"` | `"m39-build"` |
 | `runbook` | path in the repository | required | `"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"` |
@@ -191,9 +214,9 @@ means none.
 
 | Key | M39 |
 |---|---|
-| `"Consultologist/consultologist-package-format"` | `"~/Projects/consultologist-package-format"` |
-| `"Consultologist/consultologist-agents"` | `"~/Projects/consultologist-agents"` |
-| `"Consultologist/consultologist-provenance"` | `"~/Projects/consultologist-provenance"` |
+| `"Consultologist/consultologist-package-format"` | `"/home/builder/Projects/consultologist-package-format"` |
+| `"Consultologist/consultologist-agents"` | `"/home/builder/Projects/consultologist-agents"` |
+| `"Consultologist/consultologist-provenance"` | `"/home/builder/Projects/consultologist-provenance"` |
 
 ### `[home]`
 
@@ -203,13 +226,13 @@ everything else a session writes there vanishes when it ends
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
-| `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["~/Projects"]` |
+| `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["/home/builder/Projects"]` |
 | `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token`, `gh-token` and `signing-key` (all required) and at least one `ssh-<alias>` (one per content repository's deploy key); each valid, none twice. **Decided** (the owner, 2026-11-26): the config is the one statement of them; `init units` renders the service from it, and `doctor` checks the files against it | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
 | `deploy_keys` | `"<owner>/<repo>" = "<alias>"`: the deploy key of each repository of the build, and the host alias its git remote and the template's `.ssh/config` use. **Decided** (the owner, 2026-11-26): exactly one key per repository (the build's and each `[content_repositories]` one, compared exactly, case included); an alias serves one repository only, since GitHub accepts a deploy key on one repository only; the `ssh-<alias>` entries of `credentials` are exactly these aliases. `setup` fills in every key's commands from it, and `doctor`'s `deploy key <repo>` row connects through the alias named here | required | the four repositories, aliases `blazor`, `package-format`, `agents`, `provenance` |
-| `read_only_binds` | `"~/<target>" = "<source>"`: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
+| `read_only_binds` | `"<target>" = "<source>"`, the target absolute: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
 
 - **Each `binds` folder and each `read_only_binds` target must be a folder directly in the build
-  user's home** (`~/Projects`, not `~/Projects/x` or `~/.cache/x`), **not starting with `.`**.
+  user's home** (`/home/builder/Projects`, not `/home/builder/Projects/x` or `/home/builder/.cache/x`), **not starting with `.`**.
   systemd makes the folders on the way to a mount point in the session's empty home `root:root
   0755`, where the session could write nothing (seen in the container test, 2026-11-24), and
   configuration lives in dot folders, which must never persist.
@@ -256,14 +279,14 @@ environment, not the template's settings.
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
-| `state` | the driver's state folder, in the driver user's home | required | `"~/.local/state/factoryctl"` (M39: `~/m39-build-logs` and `~/m39-build.stop`) |
+| `state` | the driver's state folder, in the driver user's home | required, absolute, inside the driver user's home | `"/home/driver/.local/state/factoryctl"` (M39: `~/m39-build-logs` and `~/m39-build.stop`) |
 
 **Decided (2026-11-23): the state folder is this setting, not `XDG_STATE_HOME`.** Every command
 (`run`, `stop`, `log`, `watch`, `status`) and the driver's systemd service read the same answer
 from the root-owned config, whatever shell or service runs them. An environment variable is set
 per process, and services do not read `~/.profile` or `~/.bashrc`: a `stop` typed in a shell whose
 `XDG_STATE_HOME` differed from the service's would write a stop file the driver never sees. To stay
-in line with XDG, `init` suggests the XDG default, `~/.local/state/factoryctl`, and `doctor` warns
+in line with XDG, `init` suggests the XDG default under the driver's declared home (`/home/driver/.local/state/factoryctl`), and `doctor` warns
 when the driver user's `XDG_STATE_HOME` is set and the configured folder is not under it
 ([04](04-commands.md#factoryctl-doctor-build)).
 
@@ -273,13 +296,15 @@ when the driver user's `XDG_STATE_HOME` is set and the configured folder is not 
 # /etc/factoryctl/builds/m39.toml
 format = 1
 
+[accounts]
+build = { user = "builder", home = "/home/builder" }
+driver = { user = "driver", home = "/home/driver" }
+
 [build]
 title = "Milestone 39: specVersion 31"
 repository = "Consultologist/Consultologist-Blazor"
-build_user = "<builder>"
-driver_user = "<driver>"
-checkout = "~/Projects/Consultologist-Blazor"
-worktrees = "~/Projects/worktrees"
+checkout = "/home/builder/Projects/Consultologist-Blazor"
+worktrees = "/home/builder/Projects/worktrees"
 base_branch = "main"
 runbook = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
 
@@ -316,13 +341,13 @@ claude_args = []
 [home]
 credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor", "ssh-package-format", "ssh-agents", "ssh-provenance"]
 deploy_keys = { "Consultologist/Consultologist-Blazor" = "blazor", "Consultologist/consultologist-package-format" = "package-format", "Consultologist/consultologist-agents" = "agents", "Consultologist/consultologist-provenance" = "provenance" }
-binds = ["~/Projects"]
+binds = ["/home/builder/Projects"]
 read_only_binds = {}
 
 [content_repositories]
-"Consultologist/consultologist-package-format" = "~/Projects/consultologist-package-format"
-"Consultologist/consultologist-agents" = "~/Projects/consultologist-agents"
-"Consultologist/consultologist-provenance" = "~/Projects/consultologist-provenance"
+"Consultologist/consultologist-package-format" = "/home/builder/Projects/consultologist-package-format"
+"Consultologist/consultologist-agents" = "/home/builder/Projects/consultologist-agents"
+"Consultologist/consultologist-provenance" = "/home/builder/Projects/consultologist-provenance"
 
 [notify]
 method = "ntfy"
@@ -336,7 +361,7 @@ checks = [
 ]
 
 [paths]
-state = "~/.local/state/factoryctl"
+state = "/home/driver/.local/state/factoryctl"
 ```
 
 The integration branch, the area branches and the three derived labels take their defaults.
@@ -353,7 +378,8 @@ The integration branch, the area branches and the three derived labels take thei
 - Every pattern that should hold `{area}` does.
 - The integration branch is not the base branch.
 - `required_checks` is not empty: a gate that requires no check would merge on an empty list.
-- `build_user` and `driver_user` are different accounts, and neither is root.
+- `[accounts]` has `build` and `driver` and no other role; the users are valid names, different,
+  and neither is root; the homes are absolute, different, and neither is `/` or `/root`.
 - `claude_args` refuses anything that would override the safety flags (B8): `--settings`,
   `--setting-sources`, `--permission-mode`, `--dangerously-skip-permissions`,
   `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`
@@ -379,6 +405,10 @@ The integration branch, the area branches and the three derived labels take thei
   - `home.deploy_keys has no key for "<repo>": add "<repo>" = "<alias>", one deploy key per repository`;
   - `home.credentials: "ssh-<alias>" is no home.deploy_keys alias; add its repository there, or remove it`;
   - `home.credentials lacks "ssh-<alias>", the deploy key of "<repo>"`.
-- Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`,
-  the content repositories, `binds` and the read-only targets against the build user's; `state`
-  against the driver user's. Never root's.
+- Every path is absolute: `checkout`, `worktrees`, the content repositories, `binds`, the
+  read-only targets and sources, and `state`. A value starting `~` is refused (`<key>: "~/x"
+  starts with ~; write the absolute path`), and so is a relative one. The rules above that
+  used a home use the declared one: `binds` and the read-only targets directly in the build
+  account's home, `checkout`, `worktrees` and the content repositories inside a bind, `state`
+  inside the driver account's home. (Commands in `[doctor] checks` are shell commands run in a
+  session, not config paths: `~` stays valid there.)

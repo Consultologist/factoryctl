@@ -2,7 +2,7 @@
 //! every key factoryctl does not own, and install the result through the one install path.
 
 use super::install::{Confirm, Installed, Target, check_folders, install_file, read_installed};
-use crate::config::{self, HomeLookup};
+use crate::config;
 use crate::doctor::probe::{GUARD_COMMAND, MANAGED_SETTINGS};
 use crate::guard::tools::MCP_READ_SERVERS;
 use serde_json::{Map, Value, json};
@@ -141,7 +141,6 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
 pub fn init_settings(
     t: &Target,
     configs_dir: &Path,
-    homes: &dyn HomeLookup,
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
@@ -155,7 +154,7 @@ pub fn init_settings(
             configs_dir.display()
         ));
     }
-    let builds = config::load_all(configs_dir, homes).map_err(|e| {
+    let builds = config::load_all(configs_dir).map_err(|e| {
         format!(
             "Cannot load the installed configs: {e}. Correct them, or install a build's config \
              first (sudo factoryctl init config file|ask <build>); nothing was written."

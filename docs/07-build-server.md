@@ -225,7 +225,7 @@ baseline and prints what changed. It reads no network and runs nothing it reads.
 | the sandbox holds, and leaves the home writable | `/etc` and `/usr/local` not writable, `/home/<builder>` writable, `/var/lib/factoryctl/` not writable, a private `/tmp`. *Still to try with a real build*: .NET, Playwright, Claude Code and git under it (add `ReadWritePaths=` where they write) |
 | the root step runs as root, outside the sandbox (`PrivateTmp=`, `ProtectSystem=`; the mounts of plan 3c do apply to it, above), and only it | the `ExecStartPre=+` step ran as `root` (uid 0), read a `0600` file of `<builder>`'s, wrote the baseline under `/var/lib/factoryctl/`, and saw the real `/tmp`; the session itself ran as `<builder>` |
 | a refusing root step stops the session | the root step exited 3: its message reached the driver, the connection closed, and the session never started ("Control process exited, status=3") |
-| a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `build_user`, and the socket is enabled only after `init` (in factoryctl's own tests) |
+| a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `[accounts] build` user, and the socket is enabled only after `init` (in factoryctl's own tests) |
 
 **Tested again on 2026-11-24 with the session's home of plan 3c** (`tests/container/run.sh`, 109 of
 109 rows; `reference/systemd-notes.md`): nothing a session wrote outside `~/Projects` reached the
@@ -240,7 +240,7 @@ itself.
 ### Why the user is fixed per service
 
 **Decided (2026-11-23).** Each session service's user is a setting of the service: its unit's
-`User=`, written by `init` from the root-owned config's `build_user`. The driver's request never
+`User=`, written by `init` from the root-owned config's `[accounts] build` user. The driver's request never
 names a user: `session <build> <area>` sent to a build's socket always runs as that build's build
 user. A second user (a reviewer role in v2, [`TODO/v2/`](../TODO/v2/2026-11-23-v2-plan.md)) would get a
 socket and a service of its own, with its own `User=`; the driver chooses the role by which socket it

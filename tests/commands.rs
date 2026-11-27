@@ -57,6 +57,9 @@ impl ConfigMeta for Meta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver").then_some(DRIVER_UID)
     }
+    fn home_of(&self, _user: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     fn current_uid(&self) -> u32 {
         self.current
     }
@@ -906,7 +909,6 @@ fn unreadable_state_says_not_readable_as_the_user() {
     let mut list_out = Vec::new();
     list::run(
         &fx.cfg_dir(),
-        &common::TestHomes(fx.root()),
         &|_| Ok(fx.lock_dir.clone()),
         "tester",
         false,
@@ -960,7 +962,6 @@ fn list_out(fx: &Fx, json: bool) -> String {
     let mut out = Vec::new();
     list::run(
         &fx.cfg_dir(),
-        &common::TestHomes(fx.root()),
         &|_| Ok(fx.lock_dir.clone()),
         "tester",
         json,

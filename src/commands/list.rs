@@ -2,7 +2,7 @@
 //! exit and any pending stop. Read-only; what this user cannot read says so.
 
 use super::{Read, Style, not_readable};
-use crate::config::{BuildConfig, HomeLookup, load_all};
+use crate::config::{BuildConfig, load_all};
 use crate::state::{DriverStatus, Mode, RunLock, StatePaths, read_stop};
 use serde_json::{Map, Value, json};
 use std::io::Write;
@@ -106,14 +106,13 @@ impl Row {
 /// Lists the builds in `dir`. `lock_dir_of` gives each build's lock folder (its driver user's).
 pub fn run(
     dir: &Path,
-    homes: &dyn HomeLookup,
     lock_dir_of: &dyn Fn(&BuildConfig) -> Result<PathBuf, String>,
     user: &str,
     json: bool,
     style: Style,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let builds = load_all(dir, homes).map_err(|e| e.to_string())?;
+    let builds = load_all(dir).map_err(|e| e.to_string())?;
     let rows: Vec<Row> = builds
         .iter()
         .map(|c| row(c, lock_dir_of(c), user))

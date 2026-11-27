@@ -205,7 +205,7 @@ fn m39_with_extra(extra: &[&str]) -> Protected {
     let dir = tmp.path().join("etc");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), text).unwrap();
-    let cfg = load_build(&dir, "m39", &common::TestHomes(tmp.path().to_path_buf())).unwrap();
+    let cfg = load_build(&dir, "m39").unwrap();
     Protected::for_build(&cfg).unwrap()
 }
 

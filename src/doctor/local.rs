@@ -3,8 +3,8 @@
 //! Nothing is followed (`lstat` and `O_NOFOLLOW`); every path goes through `Sys::at`.
 
 use super::report::Report;
-use super::sys::{Sys, Users};
-use crate::config::BuildConfig;
+use super::sys::{Sys, Users, UsersHomes};
+use crate::config::{BuildConfig, check_accounts};
 use crate::state::StatePaths;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -67,8 +67,9 @@ fn accounts(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 r.fail(
                     "users",
                     &format!(
-                        "the {role} user {name} does not exist. Create the account, or correct \
-                         `{role}_user` in the build's config."
+                        "the {role} user {name} does not exist. Run sudo factoryctl \
+                         init accounts {}, or correct `accounts.{role}` in the build's config.",
+                        cfg.name
                     ),
                 );
             }
@@ -96,6 +97,10 @@ fn accounts(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 d.name, b.name
             ),
         );
+    }
+    if ok && let Err(e) = check_accounts(cfg, &UsersHomes(sys.users)) {
+        ok = false;
+        r.fail("users", &e);
     }
     if ok {
         r.pass("users", "");

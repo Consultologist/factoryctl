@@ -32,6 +32,16 @@ pub trait Users {
     fn groups_of(&self, user: &UserInfo) -> Vec<u32>;
 }
 
+/// The account database as a [`HomeLookup`](crate::config::HomeLookup), for
+/// [`check_accounts`](crate::config::check_accounts).
+pub struct UsersHomes<'a>(pub &'a dyn Users);
+
+impl crate::config::HomeLookup for UsersHomes<'_> {
+    fn home(&self, user: &str) -> Option<PathBuf> {
+        self.0.user(user).map(|u| u.home)
+    }
+}
+
 pub struct SystemUsers;
 
 impl Users for SystemUsers {

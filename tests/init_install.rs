@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::FIXTURE;
 use factoryctl::init::config_file;
 use factoryctl::init::install::{Confirm, Installed, Target, install_file, read_input};
 use std::fs;
@@ -35,9 +35,6 @@ impl Env {
         fs::write(&p, text).unwrap();
         p
     }
-    fn homes(&self) -> TestHomes {
-        TestHomes(self.tmp.path().to_path_buf())
-    }
 }
 
 const REL: &str = "etc/factoryctl/builds/m39.toml";
@@ -66,21 +63,13 @@ fn run_config(
 ) -> (Result<Installed, String>, String) {
     let file = env.input(text);
     let mut out = Vec::new();
-    let homes = env.homes();
     let t = env.target(base);
     let r = match answer {
         Some(a) => {
             let mut cur = Cursor::new(a.as_bytes().to_vec());
-            config_file(
-                &t,
-                &homes,
-                "m39",
-                &file,
-                &mut Confirm::Ask(&mut cur),
-                &mut out,
-            )
+            config_file(&t, "m39", &file, &mut Confirm::Ask(&mut cur), &mut out)
         }
-        None => config_file(&t, &homes, "m39", &file, &mut Confirm::NoTerminal, &mut out),
+        None => config_file(&t, "m39", &file, &mut Confirm::NoTerminal, &mut out),
     };
     (r, String::from_utf8(out).unwrap())
 }
