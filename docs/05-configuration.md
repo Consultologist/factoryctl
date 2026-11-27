@@ -106,8 +106,8 @@ A table of roles, so a second version can add roles by entries, not by new keys.
 
 Both entries are required and no other role is accepted. Each `user` is a valid user name (lower
 case letters, digits, `_` and `-`, starting with a letter or `_`, at most 32 characters) and not
-`root`; each `home` is an absolute path, not `/` or `/root`; the two users differ and the two homes
-differ. The commands that need the account look it up where they need it and refuse when it is
+`root`; each `home` is an absolute path, not `/` or `/root`; the two users differ, and the two homes
+differ and neither lies inside the other. The commands that need the account look it up where they need it and refuse when it is
 missing or its home is not the declared one (`run`, `doctor`'s `users` row, `init units`, the
 session service and the root step):
 
@@ -379,7 +379,8 @@ The integration branch, the area branches and the three derived labels take thei
 - The integration branch is not the base branch.
 - `required_checks` is not empty: a gate that requires no check would merge on an empty list.
 - `[accounts]` has `build` and `driver` and no other role; the users are valid names, different,
-  and neither is root; the homes are absolute, different, and neither is `/` or `/root`.
+  and neither is root; the homes are absolute, different, neither inside the other, and neither is
+  `/` or `/root`.
 - `claude_args` refuses anything that would override the safety flags (B8): `--settings`,
   `--setting-sources`, `--permission-mode`, `--dangerously-skip-permissions`,
   `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`
