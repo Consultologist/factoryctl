@@ -414,12 +414,24 @@ enum Op {
     Add,
 }
 
+/// The most lines either file may have for [`diff`] to compare them line by line.
+pub const DIFF_MAX_LINES: usize = 2000;
+
+/// git's marker for a last line with no newline.
+const NO_NEWLINE: &str = "\\ No newline at end of file";
+
 /// A line diff of `old` against `new`: lines prefixed ` `, `-`, `+`, three lines of context
-/// around each change, `@@` where unchanged lines are left out. Longest common subsequence on
-/// lines; the files are a few hundred lines, so quadratic is fine.
+/// around each change, `@@` where unchanged lines are left out, a removal before the addition
+/// that replaces it. A last line with no newline is followed by git's `\ No newline at end of
+/// file`, so a change of the trailing newline alone is visible. Above [`DIFF_MAX_LINES`] lines in
+/// either file nothing is compared: both files are printed whole under `--- old` and `+++ new`.
+/// Longest common subsequence on lines, quadratic, which the cap bounds.
 pub fn diff(old: &str, new: &str) -> String {
     let a: Vec<&str> = old.split_inclusive('\n').collect();
     let b: Vec<&str> = new.split_inclusive('\n').collect();
+    if a.len() > DIFF_MAX_LINES || b.len() > DIFF_MAX_LINES {
+        return whole_files(&a, &b);
+    }
     let (n, m) = (a.len(), b.len());
     let mut lcs = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -438,12 +450,12 @@ pub fn diff(old: &str, new: &str) -> String {
             ops.push((Op::Same, a[i]));
             i += 1;
             j += 1;
-        } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
-            ops.push((Op::Add, b[j]));
-            j += 1;
-        } else {
+        } else if i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1]) {
             ops.push((Op::Del, a[i]));
             i += 1;
+        } else {
+            ops.push((Op::Add, b[j]));
+            j += 1;
         }
     }
     const CONTEXT: usize = 3;
@@ -470,8 +482,31 @@ pub fn diff(old: &str, new: &str) -> String {
             Op::Del => '-',
             Op::Add => '+',
         });
-        out.push_str(&plain(line.trim_end_matches('\n')));
+        push_line(&mut out, line);
+    }
+    out
+}
+
+/// `line` as the diff shows it: control characters removed, a newline added, and the marker
+/// under it when the file's last line has none.
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(&plain(line.trim_end_matches('\n')));
+    out.push('\n');
+    if !line.ends_with('\n') {
+        out.push_str(NO_NEWLINE);
         out.push('\n');
+    }
+}
+
+/// Both files, whole, for a diff too large to compare.
+fn whole_files(old: &[&str], new: &[&str]) -> String {
+    let mut out = String::from("--- old\n");
+    for line in old {
+        push_line(&mut out, line);
+    }
+    out.push_str("+++ new\n");
+    for line in new {
+        push_line(&mut out, line);
     }
     out
 }
