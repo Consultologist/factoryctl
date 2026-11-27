@@ -1127,7 +1127,7 @@ signing key); a test pins that every such block has one.
 | 12 | The template, and its first baseline | `template`, `session service` |
 | 13 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels` |
 | 14 | Notifications | not checked: `doctor` cannot see a phone |
-| 15 | The runbook's names | not checked: the gate checks the names on every merge |
+| 15 | The runbook | not checked: the runbook is the owner's text |
 | 16 | The full check, then the first run | this is the check |
 
 **What the steps settle, decided with the owner (2026-11-26).**
