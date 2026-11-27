@@ -812,8 +812,9 @@ sudo factoryctl doctor <build> checks them.`
 2026-11-26):** the template (`stage config`, empty when there is no template yet, then `accept
 config`, whose checks and first baseline plan 3c built); the accounts, the groups, the driver
 user's read access and lingering; `/etc/gitconfig` and denying cron and `at`; the tokens and keys;
-`daemon-reload` and enabling the socket; and the runbook skeleton, which stays Open
-([10](10-open-questions.md), question 4).
+`daemon-reload` and enabling the socket; and the runbook's names (step 16). `setup` is built
+([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is not printed by it and
+stays Open ([10](10-open-questions.md), question 4), a later plan.
 
 ## `factoryctl doctor <build>`
 
@@ -986,7 +987,7 @@ directory says `Create the accounts first: factoryctl setup, steps 1 to 6.`, so 
 
 | Form | Values | Use it |
 |---|---|---|
-| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<owner-login>`, `<check>` | for steps 1 to 6: a build's config can be installed only once its accounts exist (the loader resolves `~` through them). Its first paragraph says so |
+| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, and the ones left in the filled form too: `<admin>` (step 3) and `<name> <email>` (step 8), each after a `Replace …` line | for steps 1 to 6: a build's config can be installed only once its accounts exist (the loader resolves `~` through them). Its first paragraph says so |
 | `factoryctl setup <build>` | the build's own values, from the config; one step 14 per repository | for the rest, after step 7 installs the config |
 
 **The layout (S4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
@@ -1004,7 +1005,13 @@ control-character escape (`service::escape_controls`).
 
 **Whose shell (S5).** The admin's commands carry `sudo` themselves. A block run as another user
 starts with a line: `As <driver> (machinectl shell <driver>@):`, or the same for `<builder>`. The
-REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner-login>:`.
+REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner-login>:`. A step
+that follows a block in the driver's shell and runs in the admin's opens with `As the admin, back in
+your own shell (exit the driver's shell first):` (steps 9 and 14), so a paste from top to bottom
+cannot run the owner's calls, or `gh auth logout`, as the driver user. A value the admin must
+choose and that no config holds is left as a placeholder in the filled form, with a `Replace … `
+prose line right before its block (`<admin>` in step 3's `AllowUsers`; `<name> <email>` in step 8's
+signing key); a test pins that every such block has one.
 
 **The steps, in order (Decided, decision 2: the 4b note's order).**
 
@@ -1021,7 +1028,7 @@ REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner
 | 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
 | 10 | The session units | `units`, `socket` |
 | 11 | The managed settings | `managed settings` |
-| 12 | Caches and toolchains, root-owned (left out when every source is filled and `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
+| 12 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
 | 13 | The template, and its first baseline | `template`, `session service` |
 | 14 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels` |
 | 15 | Notifications | not checked: `doctor` cannot see a phone |
@@ -1035,10 +1042,17 @@ REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner
 - **The deploy keys (decision 5)** come from `[home] deploy_keys` ([05](05-configuration.md#home)):
   the aliases, the `.ssh/config` and `insteadOf` lines of step 13, the key files of step 8 and the
   clones of step 9 are filled in from it.
+- **Step 1's lockout guard (Decided, final review):** before it removes the cloud-init sudo rule,
+  prose says to give the admin a password (`sudo passwd <admin>`) and check the admin's group
+  (`groups <admin>`); after `visudo -c`, to test `sudo -k; sudo true` in a new login. They are prose,
+  not commands, so the container test's unattended run of step 1 is unchanged.
 - **The first clone (decision 6, step 9)** uses a temporary copy of the repository's deploy key. The
   build user makes it with `mktemp` (`0600`), `sudo cat` fills it, and it is removed after the clone.
   No new exposure: every session already gets the same key, and a running session has its own
-  `/tmp`. GitHub's host keys come from `gh api meta`, never trusted on first use.
+  `/tmp`. GitHub's host keys come from `gh api meta`, never trusted on first use: the clone's
+  `GIT_SSH_COMMAND` carries `-o StrictHostKeyChecking=yes`, and `sudo -u <builder> test -s` on the
+  known-hosts file follows the `gh api meta` line, so an empty file (a failed `gh api meta`) stops
+  there instead of ending in a yes/no prompt.
 - **The runbook (decision 7, step 16)**: `setup` prints the names the runbook must use (the base,
   integration and area branches, the issue title prefix, the four labels, and the rule that only the
   owner's comments are followed). A skeleton printed by `setup` is a later plan
@@ -1055,7 +1069,9 @@ REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner
 - **R5, the owner's `gh` login (steps 8 and 9; **Decided**, the owner, 2026-11-26):** the owner's
   REST calls and `gh api meta` need `gh` logged in as the owner in the admin's shell on the server
   (`gh auth login`), and the login stays there during setup, from step 8 to the last GitHub step,
-  which ends with `gh auth logout`.
+  which ends with `gh auth logout --hostname github.com --user <owner-login>` (`--user` exists in
+  the installed gh, checked 2026-11-26 with `gh auth logout --help`; it ends only the owner's login,
+  so the driver's token, stored in the driver's own home, is never touched).
 - **R6, the container's S2 row** requires `credential files` (the root half) to pass: the driver half
   prints `!` for `credentials folder` by design when `/etc/factoryctl/credentials` is root `0700`.
 

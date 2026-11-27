@@ -431,7 +431,7 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 
 The M39 clone script (`clone-consultologist-repos.sh`) did the keys, aliases, rewriting and cloning
 for ten repositories, and printed the REST calls that register each key. `factoryctl setup <build>` prints the
-same steps (plan 4c, step 9 for the clones, step 8 for the keys, step 14 for registering them); the
+same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 14 for the repository settings); the
 script stays the reference for what M39 did.
 
 ## Signing

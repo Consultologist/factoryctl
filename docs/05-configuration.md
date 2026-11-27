@@ -367,6 +367,8 @@ The integration branch, the area branches and the three derived labels take thei
   and `._-` only.
 - `[home] credentials` holds `claude-token`, `gh-token`, `signing-key` and at least one
   `ssh-<alias>`, every id is a valid credential id, and none appears twice.
+- A config written before plan 4c does not load until it gains `[home] deploy_keys` (and the
+  matching `ssh-<alias>` entries in `[home] credentials`).
 - `[home] deploy_keys` names exactly the build's repositories, one key each (**Decided**, plan 4c
   build; `check_deploy_keys`). Each alias is a valid `ssh-<alias>` credential id (letters, digits
   and `._-`, not starting with `.`, not a name ssh reads in `~/.ssh`) and serves one repository;

@@ -27,7 +27,7 @@ issue there and this file is deleted. The earlier notes
       admin to put the checkout there, and says whether `-p` needs it is *to verify*.
 - [ ] **The 4c steps on a real server and a real repository:** the container test runs the commands
       it can and names the rest as not run (GitHub, real tokens, a shell as another user,
-      `tests/container/README.md`, 190 of 190 rows); the owner's first real run of the printed
+      `tests/container/README.md`; the run of 2026-11-26 passed 190 of 190 rows); the owner's first real run of the printed
       steps is the check.
 
 ## The 4b note's "Later" items
@@ -42,8 +42,8 @@ Still standing, unchanged ([the 4b note](2026-11-25-plan-4b-carried.md#later)):
 
 ## The deferred minors of the plan 4c ledger
 
-(`.superpowers/sdd/2026-11-26-4c-setup/progress.md`, the lines marked "minor (deferred)"; the final
-review may still fix some, which are ticked then.)
+(the lines marked "minor (deferred)" in the build's ledger; the final review fixed some, which are
+ticked.)
 
 - [ ] **Task 1:**
   - `check_deploy_key_set` in `src/init/ask.rs` repeats the "has no key for" text of
@@ -64,8 +64,8 @@ review may still fix some, which are ticked then.)
   - step 8's order: claude-token's paste line comes before its how-to, and the token how-to
     comes after gh-token's install;
   - no "As the admin" line ends the owner's heading before signing-key;
-  - `GNUPGHOME` is left exported and its `gpg-agent` running;
-  - empty plugins or deploy keys print "installed: .";
+  - [x] `GNUPGHOME` is left exported and its `gpg-agent` running (fixed: `gpgconf --kill gpg-agent`, `unset`);
+  - [x] empty plugins print "installed: ." (fixed; deploy keys are never empty);
   - `acl_for_each_checkout` does not assert five lines;
   - the task's report has a test-count slip.
 - [ ] **Task 5:**
@@ -73,7 +73,8 @@ review may still fix some, which are ticked then.)
     a rename;
   - `whose_shell_is_named`'s `As ` match and whitelisted prefixes would miss a missing "As the
     owner" before `gh api`;
-  - `gh auth logout` without `--hostname` may prompt when several hosts are logged in.
+  - [x] `gh auth logout` without `--hostname` may prompt when several hosts are logged in (fixed:
+    `--hostname github.com --user <owner-login>`).
 - [ ] **Task 6:**
   - the stdin-fed `bash -e` (folded into a fix as the way the lines run);
   - `/etc/cron.deny` is left as an empty file after cleanup (D8 had removed it);
