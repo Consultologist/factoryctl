@@ -22,3 +22,9 @@ Facts the account steps rely on. Checked 2026-11-27 in the test container (Ubunt
   the check `init accounts` runs after making the accounts.
 - `--gecos` is deprecated in adduser; `useradd` is not given a comment, so the question does not
   arise.
+
+## `Unattended-Upgrade::Automatic-Reboot` spellings (plan 4d, Task 9)
+
+`doctor`'s `automatic reboot` row warns on any value apt reads as true, case ignored: `yes`, `true`,
+`with`, `on`, `enable`, `1`. The list follows apt-pkg's `StringToBool` (from the source, not run on
+a server): *to verify* on the server with `apt-config dump` and each spelling.

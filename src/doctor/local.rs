@@ -6,6 +6,7 @@
 use super::report::Report;
 use super::sys::{Sys, Users, UsersHomes};
 use crate::config::{BuildConfig, DRIVERS_GROUP, check_accounts};
+use crate::fingerprint::without_userinfo;
 use crate::state::StatePaths;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -586,6 +587,15 @@ fn reboot(sys: &Sys, r: &mut Report) {
 const APT_CONFIG: &str = "/usr/bin/apt-config";
 const AUTO_REBOOT_KEY: &str = "Unattended-Upgrade::Automatic-Reboot";
 
+/// What apt reads as true (apt-pkg's `StringToBool`), case ignored: `yes`, `true`, `with`, `on`,
+/// `enable` and `1`. The list is *to verify* on the server (reference/debian-notes.md).
+fn apt_true(v: &str) -> bool {
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        "yes" | "true" | "with" | "on" | "enable" | "1"
+    )
+}
+
 /// A warning when unattended-upgrades reboots the server by itself, which would end a running
 /// build. Read through `apt-config dump`, so apt's own file order decides; `apt-config` missing,
 /// or the key absent or `"false"`, passes.
@@ -619,7 +629,7 @@ fn automatic_reboot(sys: &Sys, r: &mut Report) {
         .rev()
         .filter_map(|l| l.trim().strip_prefix(AUTO_REBOOT_KEY))
         .find(|rest| rest.starts_with(char::is_whitespace))
-        .is_some_and(|rest| rest.trim().trim_end_matches(';').trim_matches('"') == "true");
+        .is_some_and(|rest| apt_true(rest.trim().trim_end_matches(';').trim_matches('"')));
     if on {
         r.warn(
             NAME,
@@ -652,39 +662,26 @@ const MAX_GIT_CONFIG: u64 = 1024 * 1024;
 /// parsed by the strict parser the fingerprint uses. Nothing is executed, and git is never run
 /// in a repository the build user controls. An error says why the url cannot be known.
 fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
-    use nix::fcntl::OFlag;
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    for (p, what) in [(real.parent().unwrap_or(real), ".git"), (real, "config")] {
-        match lstat(p) {
-            Ok(Some(m)) if m.file_type().is_symlink() => {
-                return Err(format!(
-                    "{shown}: its {what} is a link, which is never followed. Replace it with the real {what}."
-                ));
-            }
-            Ok(Some(m)) if what == "config" && !m.is_file() => {
-                return Err(format!("{shown} is not a regular file."));
-            }
-            Ok(Some(m)) if what == ".git" && !m.is_dir() => {
-                return Err(format!("{shown}: its .git is not a folder."));
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(format!("{shown} does not exist.")),
-            Err(e) => return Err(cannot(shown, &e)),
+    use nix::errno::Errno;
+    let git_dir = real.parent().unwrap_or(real);
+    // `.git` opened as a folder without following a link, then `config` in it: what is read is
+    // what was opened, whatever the build user swaps meanwhile.
+    let dir = crate::fingerprint::open_source(git_dir).map_err(|e| match e {
+        Errno::ELOOP | Errno::ENOTDIR => format!(
+            "{shown}: its .git is a link or not a folder, and a link is never followed. Replace it with the real .git."
+        ),
+        Errno::ENOENT => format!("{shown} does not exist."),
+        e => format!("{shown} cannot be read: {e}."),
+    })?;
+    let bytes = crate::fingerprint::read_regular_in(&dir, "config", MAX_GIT_CONFIG).map_err(|e| {
+        if e.contains("ENOENT") || e.contains("No such file") {
+            format!("{shown} does not exist.")
+        } else if e.contains("ELOOP") || e.contains("symbolic links") {
+            format!("{shown}: its config is a link, which is never followed. Replace it with the real config.")
+        } else {
+            format!("{shown} is not a regular file, or cannot be read ({e}).")
         }
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
-        .open(real)
-        .map_err(|e| cannot(shown, &e))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_GIT_CONFIG + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| cannot(shown, &e))?;
-    if bytes.len() as u64 > MAX_GIT_CONFIG {
-        return Err(format!("{shown} is over 1 MiB, so it is not read."));
-    }
+    })?;
     let keys = crate::fingerprint::parse_git_config(&bytes)
         .map_err(|e| format!("{shown} cannot be read as git config: {e}."))?;
     // What the row cannot see past: another file read in, or a rewrite of any URL.
@@ -746,12 +743,13 @@ fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             }
         };
         if remote_matches(&url, alias, repo) {
-            r.pass(NAME, &format!("{repo}: {url}"));
+            r.pass(NAME, &format!("{repo}: {}", without_userinfo(&url)));
         } else {
             r.fail(
                 NAME,
                 &format!(
-                    "remote.origin.url in {shown} is {url}, not {expected}. Set it: git -C {} remote set-url origin {expected}",
+                    "remote.origin.url in {shown} is {}, not {expected}. Set it: git -C {} remote set-url origin {expected}",
+                    without_userinfo(&url),
                     path.display()
                 ),
             );

@@ -1198,6 +1198,23 @@ fn read_small_stat(dir: &OwnedFd, name: &str) -> Result<(Vec<u8>, FileStat), Str
     Ok((content, st))
 }
 
+/// The regular file `name` in `dir`, at most `max` bytes, opened without following a link or
+/// blocking on a fifo (what was opened is checked, not what a look found). `Err` says why not.
+pub(crate) fn read_regular_in(dir: &OwnedFd, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    let (file, st) = open_regular(dir, name)?;
+    if st.st_size as u64 > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    let mut content = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut content)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if content.len() as u64 > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    Ok(content)
+}
+
 /// What `name` in `dir` is, without following it.
 pub(crate) fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
     let st = match fstatat(
@@ -1659,7 +1676,7 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
 /// A subsection as an error may show it: a `scheme://` URL's user and password (before the last
 /// `@` of its host part) become `…`, so a refusal never prints a token. (`user@host:path` names
 /// a user, never a password: shown as it is.)
-fn without_userinfo(sub: &str) -> String {
+pub(crate) fn without_userinfo(sub: &str) -> String {
     let Some(start) = sub.find("://").map(|at| at + 3) else {
         return sub.to_string();
     };

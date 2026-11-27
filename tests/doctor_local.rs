@@ -694,6 +694,12 @@ fn remote_table() {
             "git@blazor:",
         ),
         (
+            "a token in the url",
+            "https://x-access-token:SECRET@github.com/o/r.git",
+            false,
+            "git@blazor:",
+        ),
+        (
             "a prefix of the alias",
             "git@blazor2:Consultologist/Consultologist-Blazor.git",
             false,
@@ -705,6 +711,9 @@ fn remote_table() {
         let w = World::new();
         w.file(&config_path(blazor), &git_config(url));
         let (out, failed) = w.rows();
+        if out.contains("SECRET") {
+            failures.push(format!("{name}: shows the token\n{out}"));
+        }
         let bad = out
             .lines()
             .any(|l| l.starts_with("✗ remote") && l.contains(want));
@@ -862,8 +871,43 @@ fn automatic_reboot_table() {
             true,
         ),
         (
-            "on, other letters",
+            "True",
             Some("Unattended-Upgrade::Automatic-Reboot \"True\";\n"),
+            true,
+        ),
+        (
+            "yes",
+            Some("Unattended-Upgrade::Automatic-Reboot \"yes\";\n"),
+            true,
+        ),
+        (
+            "with",
+            Some("Unattended-Upgrade::Automatic-Reboot \"With\";\n"),
+            true,
+        ),
+        (
+            "on",
+            Some("Unattended-Upgrade::Automatic-Reboot \"ON\";\n"),
+            true,
+        ),
+        (
+            "enable",
+            Some("Unattended-Upgrade::Automatic-Reboot \"enable\";\n"),
+            true,
+        ),
+        (
+            "one",
+            Some("Unattended-Upgrade::Automatic-Reboot \"1\";\n"),
+            true,
+        ),
+        (
+            "no",
+            Some("Unattended-Upgrade::Automatic-Reboot \"no\";\n"),
+            false,
+        ),
+        (
+            "zero",
+            Some("Unattended-Upgrade::Automatic-Reboot \"0\";\n"),
             false,
         ),
         (
