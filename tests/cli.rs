@@ -331,3 +331,88 @@ fn init_settings_takes_no_build() {
     let out = bin().args(["init", "settings", "m39"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// The command paths of docs/04's command table: `run background`, `init config file`, ...
+fn documented_commands() -> Vec<Vec<String>> {
+    let doc = include_str!("../docs/04-commands.md");
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    for line in doc.lines() {
+        let Some(rest) = line.strip_prefix("| `factoryctl ") else {
+            continue;
+        };
+        let Some((cmd, _)) = rest.split_once('`') else {
+            continue;
+        };
+        let words: Vec<String> = cmd
+            .split_whitespace()
+            .take_while(|w| !w.starts_with(['<', '[', '-']))
+            .map(str::to_string)
+            .collect();
+        if !words.is_empty() && !paths.contains(&words) {
+            paths.push(words);
+        }
+    }
+    paths
+}
+
+fn help_of(path: &[String]) -> (bool, String) {
+    let out = bin().args(path).arg("--help").output().unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// Every command of docs/04's table is named in the help, and each one's `--help` exits 0.
+/// `session` and `guard` are run by systemd and Claude Code, so their `--help` is refused on
+/// purpose (it must never answer for them): the tool's help names them instead.
+#[test]
+fn help_names_every_command() {
+    let commands = documented_commands();
+    assert!(commands.len() >= 30, "the table was not read: {commands:?}");
+    let (ok, top) = help_of(&[]);
+    assert!(ok);
+    for path in &commands {
+        let name = path.join(" ");
+        if path[0] == "session" || path[0] == "guard" {
+            assert!(top.contains(&format!("`factoryctl {name}`")), "{name}");
+            continue;
+        }
+        assert!(
+            top.lines()
+                .any(|l| l.trim_start().starts_with(&format!("{} ", path[0]))),
+            "`{name}` is not in factoryctl --help:\n{top}"
+        );
+        if path.len() > 1 {
+            let (ok, parent) = help_of(&path[..path.len() - 1]);
+            assert!(ok, "{name}");
+            assert!(
+                parent.lines().any(|l| l
+                    .trim_start()
+                    .starts_with(&format!("{} ", path[path.len() - 1]))),
+                "`{name}` is not in the help of its parent:\n{parent}"
+            );
+        }
+        let (ok, help) = help_of(path);
+        assert!(ok, "`factoryctl {name} --help` failed");
+        assert!(help.contains("Usage: factoryctl"), "{name}: {help}");
+    }
+}
+
+/// Each command's help says who may run it: root, the driver user or anyone.
+#[test]
+fn help_names_who_may_run_each_command() {
+    for path in documented_commands() {
+        if path[0] == "session" || path[0] == "guard" {
+            continue;
+        }
+        let name = path.join(" ");
+        let (_, help) = help_of(&path);
+        let first = help.lines().next().unwrap_or("");
+        assert!(
+            ["root", "driver user", "anyone"]
+                .iter()
+                .any(|who| first.contains(who)),
+            "`{name}` help names no one:\n{help}"
+        );
+        // A command with modes lists each, and each mode's own help names who runs it.
+        assert!(!first.is_empty(), "{name}");
+    }
+}
