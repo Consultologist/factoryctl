@@ -1325,15 +1325,15 @@ setup_step() { # setup_step <file> <title>: the command lines (exactly six space
         on && /^      [^ ]/ { sub(/^      /, ""); print }' "$1"
 }
 SETUP_FAILED=
-run_lines() { # run_lines <label>: stdin run as root through bash -e, <builder>/<driver> filled in; a failure is remembered
+run_lines() { # run_lines <label> <lines>: the lines run as root through bash -e -c, <builder>/<driver> filled in; a failure is remembered (called outside a pipe, so the variable survives)
     local label=$1 lines rc=0
-    lines=$(sed -e 's/<builder>/b4c/g' -e 's/<driver>/d4c/g')
+    lines=$(printf '%s\n' "$2" | sed -e 's/<builder>/b4c/g' -e 's/<driver>/d4c/g')
     if [ -z "$lines" ]; then
         SETUP_FAILED="$SETUP_FAILED [$label: no command lines]"
         say "   $label: no command lines found"
         return
     fi
-    printf '%s\n' "$lines" | docker exec -i -w / "$NAME" bash -e >"$WORK/setup-step.out" 2>&1 || rc=$?
+    docker exec -w / "$NAME" bash -e -c "$lines" </dev/null >"$WORK/setup-step.out" 2>&1 || rc=$?
     say "   $label (exit $rc):"
     sed 's/^/   | /' "$WORK/setup-step.out"
     [ "$rc" = 0 ] || SETUP_FAILED="$SETUP_FAILED [$label: exit $rc]"
@@ -1350,7 +1350,7 @@ SETUP_RC=0
 docker exec -u driver -w / "$NAME" factoryctl setup </dev/null >"$WORK/setup.out" 2>&1 || SETUP_RC=$?
 say "   setup (exit $SETUP_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup.out") steps"
 for title in "The accounts" "The groups and lingering" "No cron or at for the build user" "Git ignores bare repositories"; do
-    setup_step "$WORK/setup.out" "$title" | run_lines "step '$title'"
+    run_lines "step '$title'" "$(setup_step "$WORK/setup.out" "$title")"
 done
 
 # The config: m39's with the two users replaced, installed as `init config file` does.
@@ -1363,16 +1363,16 @@ as_root 'su b4c -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktre
 SETUP_M_RC=0
 docker exec -u driver -w / "$NAME" factoryctl setup m41 </dev/null >"$WORK/setup-m41.out" 2>&1 || SETUP_M_RC=$?
 say "   setup m41 (exit $SETUP_M_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup-m41.out") steps"
-setup_step "$WORK/setup-m41.out" "The credentials: tokens and keys" | head -n 1 | run_lines "step 'The credentials' (first line)"
-setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access" | grep '^sudo setfacl ' | run_lines "step 'The checkouts' (setfacl lines)"
-setup_step "$WORK/setup-m41.out" "The session units" | run_lines "step 'The session units'"
-setup_step "$WORK/setup-m41.out" "The managed settings" | run_lines "step 'The managed settings'"
+run_lines "step 'The credentials' (first line)" "$(setup_step "$WORK/setup-m41.out" "The credentials: tokens and keys" | head -n 1)"
+run_lines "step 'The checkouts' (setfacl lines)" "$(setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access" | grep '^sudo setfacl ' || true)"
+run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units")"
+run_lines "step 'The managed settings'" "$(setup_step "$WORK/setup-m41.out" "The managed settings")"
 
 # What step 8's other lines would place (tokens and keys, made elsewhere): m39's files, as in I6.
 as_root "cp -a $CREDS/. /etc/factoryctl/credentials/m41/"
 
 check "S1. setup and setup m41 exit 0, and every step run exits 0" \
-    sh -c "[ '$SETUP_RC' = 0 ] && [ '$SETUP_M_RC' = 0 ] && [ '$config_rc' = 0 ] && [ -z '$SETUP_FAILED' ]"
+    sh -c '[ "$1" = 0 ] && [ "$2" = 0 ] && [ "$3" = 0 ] && [ -z "$4" ]' _ "$SETUP_RC" "$SETUP_M_RC" "$config_rc" "$SETUP_FAILED"
 [ -z "$SETUP_FAILED" ] || say "   failed:$SETUP_FAILED"
 
 # S2: doctor m41's rows for what the steps made (root's doctor).
