@@ -1075,39 +1075,43 @@ read, no file is written, no network is used. It reads one thing, the build's co
 loader (`load_build`). There is no mode (one thing to do) and no `--json` (plan 4a, ruling R9); a
 usage error exits 2, from clap.
 
-**Who runs it, and what it reads (S1).** Anyone: it needs no privilege, since it only prints. With a
+**Who runs it, and what it reads (P1).** Anyone: it needs no privilege, since it only prints. With a
 build name it loads `/etc/factoryctl/builds/<build>.toml`. An unknown build, a bad name or a config
 that does not load is an error (exit 1) naming the config's path and adding `Run factoryctl setup
 without a build for the steps with placeholders.` The loader's error for a user with no home
 directory says `Create the accounts first: sudo factoryctl init accounts <build>.`, so `run`, `doctor`,
-`init` and `setup` all point the way (S12).
+`init` and `setup` all point the way (P12).
 
-**The two forms (S2).**
+**The two forms (P2).**
 
 | Form | Values | Use it |
 |---|---|---|
-| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, and the ones left in the filled form too: `<admin>` (step 4) and `<name> <email>` (step 7), each after a `Replace …` line | for writing the build's config (step 1): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
+| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, `<file>` (step 1's `init config file <build> <file>`), and the ones left in the filled form too: `<admin>` (step 4) and `<name> <email>` (step 7), each after a `Replace …` line | for writing the build's config (step 1): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
 | `factoryctl setup <build>` | the build's own values, from the config; one step 13 per repository | every step filled in, once step 1 has installed the config |
 
-**The layout (S4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
+**The layout (P4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
 here is run for you.` Each step is its title, `<n>. <title>` (counted from 1), prose indented 3
 spaces, command blocks indented 6 spaces (one command a line, a blank line around each block), and a
 last line: `Checked by: sudo factoryctl doctor <build>: <row>, <row>.` or `Not checked: <why>.` One
 blank line between steps. A command that needs an earlier line's shell variable (`$d`, `$key`)
 is in the same block as that line. Every row a step names is checked by a test against `doctor`'s
-sources (S9), and every printed command parses with `sh -n`.
+sources (P9), and every printed command parses with `sh -n`.
 
-**Quoting (S3).** A filled-in value in a command stays bare when it is not empty and every
+**Quoting (P3).** A filled-in value in a command stays bare when it is not empty and every
 character is in `[A-Za-z0-9_./:@%+=,-]`; otherwise it is single-quoted, each `'` becoming `'\''`.
 Placeholders are never quoted, prose names values unquoted, and the whole output passes through the
 control-character escape (`service::escape_controls`).
 
-**Whose shell (S5).** The admin's commands carry `sudo` themselves. A block run as another user
+**Whose shell (P5).** The admin's commands carry `sudo` themselves. A block run as another user
 starts with a line: `As <driver> (machinectl shell <driver>@):`, or the same for `<builder>`. The
-REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner-login>:`. A step
+REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner-login>:` (step 7's
+deploy-key blocks), and in each GitHub step, which runs in the admin's shell after the driver's,
+one line: `As the owner, in the admin's shell with gh logged in as <owner-login>:`. A step
 that follows a block in the driver's shell and runs in the admin's opens with `As the admin, back in
-your own shell (exit the driver's shell first):` (steps 8 and 13), so a paste from top to bottom
-cannot run the owner's calls, or `gh auth logout`, as the driver user. A value the admin must
+your own shell (exit the driver's shell first):` (step 8), so a paste from top to bottom
+cannot run the owner's calls, or `gh auth logout`, as the driver user. In step 7, the line `As the
+admin, back in your own shell:` ends an owner's block before the credential that follows it, and
+each token's how-to comes before its `Paste it, then press Ctrl-D.` line. A value the admin must
 choose and that no config holds is left as a placeholder in the filled form, with a `Replace … `
 prose line right before its block (`<admin>` in step 4's `AllowUsers`; `<name> <email>` in step 7's
 signing key); a test pins that every such block has one.

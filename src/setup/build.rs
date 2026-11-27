@@ -80,6 +80,8 @@ fn credentials_step(v: &Values) -> Step {
             v.owner
         )));
     }
+    // True after a deploy key's block, which is run as the owner: the next credential is not.
+    let mut in_owner_block = false;
     for id in &v.credentials {
         let src = source(id);
         let key = id
@@ -88,7 +90,14 @@ fn credentials_step(v: &Values) -> Step {
         if let Some(k) = key {
             lines.push(text(&format!("{id}: {src}.")));
             deploy_key_block(v, k, &mut lines);
-        } else if id == "signing-key" {
+            in_owner_block = true;
+            continue;
+        }
+        if in_owner_block {
+            lines.push(text("As the admin, back in your own shell:"));
+            in_owner_block = false;
+        }
+        if id == "signing-key" {
             lines.push(text(&format!("{id}: {src}.")));
             lines.push(text(
                 "Replace <name> <email> with the machine account's name and its verified email.",
@@ -110,12 +119,13 @@ fn credentials_step(v: &Values) -> Step {
                 "Add the public half to the GitHub account the commits are pushed as; note the key's expiry.",
             ));
         } else {
-            lines.push(text(&format!("{id}: {src}. Paste it, then press Ctrl-D.")));
+            lines.push(text(&format!("{id}: {src}.")));
             if id == "claude-token" {
                 lines.push(text(
-                    "Run claude setup-token as the build's machine account, on any machine, and paste the token.",
+                    "Run claude setup-token as the build's machine account, on any machine, and copy the token.",
                 ));
             }
+            lines.push(text("Paste it, then press Ctrl-D."));
             lines.push(cmd(format!("{INSTALL} /dev/stdin {}", cred_path(v, id))));
         }
     }
@@ -131,10 +141,9 @@ fn credentials_step(v: &Values) -> Step {
     lines.push(text(
         "Neither token may write Administration, Workflows, Secrets or Actions, or hold an organisation permission. The session token cannot merge. An organisation owner approves both.",
     ));
-    let d = v.q(&v.driver);
     lines.push(text(&format!(
-        "As {d} (machinectl shell {}):",
-        v.q(&format!("{}@", v.driver))
+        "As {d} (machinectl shell {d}@):",
+        d = v.driver
     )));
     lines.push(cmd("gh auth login --with-token".to_string()));
     lines.push(text(
@@ -197,7 +206,7 @@ fn checkouts_step(v: &Values) -> Step {
         text("gh api meta needs gh logged in as the owner, as in step 7."),
         cmd(format!("sudo -u {b} mkdir -p -m 0700 {ssh_dir}")),
         cmd(format!(
-            "gh api meta --jq '.ssh_keys[] | \"github.com \" + .' | sudo -u {b} tee {known_q} >/dev/null"
+            "{{ gh api meta --jq '.ssh_keys[] | \"github.com \" + .' || {{ echo \"gh api meta failed: log gh in as the owner first\" >&2; false; }}; }} | sudo -u {b} tee {known_q} >/dev/null"
         )),
         cmd(format!("sudo -u {b} test -s {known_q}")),
         text(
@@ -310,17 +319,13 @@ pub fn before_caches(v: &Values) -> Vec<Step> {
 /// Step 12: the template's staged copy, and its first baseline.
 pub fn template(v: &Values) -> Step {
     let n = v.q(&v.build);
-    let d = v.q(&v.driver);
     let mut lines = vec![
-        text(&format!(
-            "As {d} (machinectl shell {}):",
-            v.q(&format!("{}@", v.driver))
-        )),
+        text(&format!("As {d} (machinectl shell {d}@):", d = v.driver)),
         cmd(format!("factoryctl stage config {n}")),
         text("That stages an empty copy when there is no template yet."),
         text(&format!(
             "Fill the staged copy at {}, with no secret:",
-            v.q(&v.staged)
+            v.staged
         )),
     ];
     let mut rewrites = Vec::new();
@@ -585,6 +590,37 @@ mod tests {
         ));
     }
 
+    /// Each token's how-to comes before its paste line, and the admin's shell is named again after
+    /// a block run as the owner, before the next credential.
+    #[test]
+    fn credentials_order_and_the_admin_line() {
+        let mut v = fixture_values();
+        v.credentials = vec![
+            "ssh-alias".to_string(),
+            "signing-key".to_string(),
+            "claude-token".to_string(),
+        ];
+        v.deploy_keys[0].alias = "alias".to_string();
+        let lines = credentials_step(&v).lines;
+        let at = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| matches!(l, Line::Text(t) if t.starts_with(needle)))
+                .unwrap_or_else(|| panic!("{needle}"))
+        };
+        assert!(
+            at("As the owner, with gh logged in as") < at("As the admin, back in your own shell:")
+        );
+        assert!(at("As the admin, back in your own shell:") < at("signing-key:"));
+        assert!(at("claude-token:") < at("Run claude setup-token"));
+        assert!(at("Run claude setup-token") < at("Paste it, then press Ctrl-D."));
+        let admin_lines = lines
+            .iter()
+            .filter(|l| matches!(l, Line::Text(t) if t == "As the admin, back in your own shell:"))
+            .count();
+        assert_eq!(admin_lines, 1);
+    }
+
     #[test]
     fn clone_never_trusts_on_first_use() {
         let s = step9(&fixture_values());
@@ -596,8 +632,15 @@ mod tests {
         }
         let meta = cmds
             .iter()
-            .position(|c| c.starts_with("gh api meta"))
+            .position(|c| c.starts_with("{ gh api meta"))
             .unwrap();
+        assert!(
+            cmds[meta].contains(
+                "|| { echo \"gh api meta failed: log gh in as the owner first\" >&2; false; }"
+            ),
+            "{}",
+            cmds[meta]
+        );
         assert_eq!(
             cmds[meta + 1],
             "sudo -u builder test -s /home/builder/.ssh/known_hosts.setup"

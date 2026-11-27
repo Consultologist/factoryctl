@@ -307,14 +307,20 @@ pub fn setup_text(build: Option<&str>) -> Result<String, String> {
     setup_text_in(Path::new(CONFIG_DIR), build)
 }
 
+/// Writes `text` to `out`; a failed write is said on `err` (exit 1), never silent.
+fn print_text(text: &str, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    match out.write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(err, "Cannot write to standard output: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn setup_main(build: Option<String>) -> ExitCode {
     match setup_text(build.as_deref()) {
-        Ok(text) => {
-            if std::io::stdout().write_all(text.as_bytes()).is_err() {
-                return ExitCode::from(1);
-            }
-            ExitCode::SUCCESS
-        }
+        Ok(text) => print_text(&text, &mut std::io::stdout(), &mut std::io::stderr()),
         Err(e) => {
             eprintln!("factoryctl setup: {e}");
             ExitCode::from(1)
@@ -341,6 +347,52 @@ mod tests {
         let mut out = Vec::new();
         render(v, steps, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("No space left on device"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_to_standard_output_is_said_on_standard_error() {
+        let mut err = Vec::new();
+        let code = print_text("x", &mut Full, &mut err);
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "Cannot write to standard output: No space left on device\n"
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            print_text("x", &mut out, &mut Vec::new()),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn prose_names_values_unquoted() {
+        let mut v = fixture_values();
+        v.driver = "d r".to_string();
+        v.staged = "/home/d r/staged".to_string();
+        for step in steps(&v) {
+            for l in &step.lines {
+                if let Line::Text(t) = l {
+                    assert!(!t.contains("'d r"), "{}: {t}", step.title);
+                }
+            }
+        }
+        let text = rendered(&v, &steps(&v));
+        assert!(text.contains("As d r (machinectl shell d r@):"), "{text}");
+        assert!(
+            text.contains("Fill the staged copy at /home/d r/staged, with"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -516,6 +568,7 @@ mod tests {
             "echo ",
             "printf ",
             "gh ",
+            "{ gh api meta ",
             "ssh-keygen ",
             "gpg ",
             "gpgconf ",
@@ -603,9 +656,9 @@ mod tests {
                         w[1].title
                     );
                     assert!(
-                        first_block_line.is_some_and(
-                            |a| a.starts_with("As the admin") || a.contains("machinectl")
-                        ),
+                        first_block_line.is_some_and(|a| a.starts_with("As the admin")
+                            || a.starts_with("As the owner, in the admin's shell")
+                            || a.contains("machinectl")),
                         "{}: {first_block_line:?}",
                         w[1].title
                     );

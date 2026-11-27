@@ -14,16 +14,10 @@ fn cmd(c: String) -> Line {
 fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     let limits = v.q(&format!("repos/{repo}/interaction-limits"));
     let perms = v.q(&format!("repos/{repo}/actions/permissions/workflow"));
-    let mut lines = Vec::new();
-    if i == 0 {
-        lines.push(text(
-            "As the admin, back in your own shell (exit the driver's shell first):",
-        ));
-    }
-    lines.push(text(&format!(
-        "As the owner, with gh logged in as {}:",
+    let mut lines = vec![text(&format!(
+        "As the owner, in the admin's shell with gh logged in as {}:",
         v.owner
-    )));
+    ))];
     lines.extend([
         cmd(format!(
             "gh api -X PUT {limits} -f limit=collaborators_only -f expiry=six_months"
@@ -132,11 +126,7 @@ fn full_check(v: &Values) -> Step {
         title: "The full check, then the first run".to_string(),
         lines: vec![
             cmd(format!("sudo factoryctl doctor {n}")),
-            text(&format!(
-                "As {} (machinectl shell {}):",
-                v.q(&v.driver),
-                v.q(&format!("{}@", v.driver))
-            )),
+            text(&format!("As {d} (machinectl shell {d}@):", d = v.driver)),
             cmd(format!("factoryctl run background {n}")),
             text(
                 "Every row passes but session service, which waits for the first session to apply step 12's accept; run doctor again after the first session.",
@@ -230,19 +220,27 @@ mod tests {
     }
 
     #[test]
-    fn first_github_step_opens_with_the_admin() {
-        for v in [fixture_values(), Values::placeholders()] {
-            let all = steps(&v);
+    fn each_github_step_opens_with_one_owner_line_in_the_admins_shell() {
+        let all = steps(&fixture_values());
+        for step in &all[..2] {
             assert_eq!(
-                all[0].lines[0],
+                step.lines[0],
                 Line::Text(
-                    "As the admin, back in your own shell (exit the driver's shell first):"
-                        .to_string()
+                    "As the owner, in the admin's shell with gh logged in as owner:".to_string()
                 )
             );
+            let as_lines = step
+                .lines
+                .iter()
+                .filter(|l| matches!(l, Line::Text(t) if t.starts_with("As ")))
+                .count();
+            assert_eq!(as_lines, 1);
         }
-        let all = steps(&fixture_values());
-        assert!(!has(&all[1], "As the admin"));
+        let p = steps(&Values::placeholders());
+        assert!(has(
+            &p[0],
+            "As the owner, in the admin's shell with gh logged in as <owner-login>:"
+        ));
     }
 
     #[test]
