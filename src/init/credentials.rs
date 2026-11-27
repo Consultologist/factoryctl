@@ -87,6 +87,52 @@ fn set_mode_and_group(t: &Target, path: &Path, gid: u32) -> Result<(), String> {
     })
 }
 
+/// Another build's folder `dir` (or its `ssh/`, when `top`): root's, no group or other bit beyond
+/// group search (`0700` or `0710`), and every entry by the same rules as the build's own: a link,
+/// another owner, a group or other bit, or an unexpected folder is named.
+fn sibling(t: &Target, dir: &Path, top: bool, bad: &mut Vec<String>) -> Result<(), String> {
+    let shown = dir.display();
+    let m = fs::symlink_metadata(dir).map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    if m.uid() != t.owner {
+        bad.push(format!(
+            "{shown} is owned by uid {}: `sudo chown root:root {shown}`",
+            m.uid()
+        ));
+    }
+    if m.mode() & 0o067 != 0 {
+        bad.push(format!(
+            "{shown} has mode {:04o}, which would let the driver user or others in: `sudo chmod \
+             700 {shown}`",
+            m.mode() & 0o7777
+        ));
+    }
+    for entry in fs::read_dir(dir).map_err(|e| format!("Cannot list {shown}: {e}."))? {
+        let p = entry
+            .map_err(|e| format!("Cannot list {shown}: {e}."))?
+            .path();
+        let es = p.display();
+        let em = fs::symlink_metadata(&p).map_err(|e| format!("Cannot read {es}: {e}."))?;
+        if em.file_type().is_symlink() {
+            bad.push(format!("{es} is a link: `sudo rm {es}`"));
+        } else if em.is_dir() && top && p.file_name().is_some_and(|n| n == "ssh") {
+            sibling(t, &p, false, bad)?;
+        } else if !em.is_file() {
+            bad.push(format!("{es} is not a regular file: move it away"));
+        } else if em.uid() != t.owner {
+            bad.push(format!(
+                "{es} is owned by uid {}: `sudo chown root:root {es}`",
+                em.uid()
+            ));
+        } else if em.mode() & 0o077 != 0 {
+            bad.push(format!(
+                "{es} has mode {:04o}: `sudo chmod 600 {es}`",
+                em.mode() & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Before a folder is opened to the drivers' group, every entry in the existing ones (this runs as
 /// root, which may list): a link, an entry of another owner, or a file with a group or other bit
 /// would become reachable by the driver user. Each is named; the folders this command handles are the
@@ -109,15 +155,11 @@ fn check_entries(t: &Target, folders: &[PathBuf]) -> Result<(), String> {
             };
             if m.file_type().is_symlink() {
                 bad.push(format!("{shown} is a link: `sudo rm {shown}`"));
-            } else if m.is_dir() && (folders.contains(&p) || f == &folders[0]) {
-                // a folder this command handles (looked at in its turn), or another build's
-                // folder in the parent (its owner is checked below)
-                if m.uid() != t.owner {
-                    bad.push(format!(
-                        "{shown} is owned by uid {}: `sudo chown root:root {shown}`",
-                        m.uid()
-                    ));
-                }
+            } else if m.is_dir() && folders.contains(&p) {
+                // a folder this command handles: looked at in its turn
+            } else if m.is_dir() && f == &folders[0] {
+                // another build's folder in the parent: it becomes reachable too
+                sibling(t, &p, true, &mut bad)?;
             } else if !m.is_file() {
                 bad.push(format!("{shown} is not a regular file: move it away"));
             } else if m.uid() != t.owner {

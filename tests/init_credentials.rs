@@ -263,12 +263,15 @@ fn link_entry_in_an_old_folder_stops_before_any_change() {
     assert_eq!(mode(&cred(&base).join("m39")), 0o700);
 }
 
-#[test]
-fn another_builds_folder_in_the_parent_is_no_obstacle() {
+/// Runs at a terminal with `y` over old folders, with a sibling build folder made by `make`.
+fn with_sibling(make: impl FnOnce(&Path)) -> (Result<(), String>, PathBuf, PathBuf, Env) {
     let env = Env::new();
     let base = env.base();
     old_folders(&base);
-    fs::create_dir(cred(&base).join("other")).unwrap();
+    let other = cred(&base).join("other");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+    make(&other);
     let mut input: &[u8] = b"y\n";
     let (r, _) = run_with(
         &env,
@@ -277,8 +280,60 @@ fn another_builds_folder_in_the_parent_is_no_obstacle() {
         &users_with_group(),
         &mut Confirm::Ask(&mut input),
     );
+    let mine = cred(&base).join("m39");
+    (r, other, mine, env)
+}
+
+#[test]
+fn clean_sibling_0700_passes() {
+    let (r, _, mine, _env) = with_sibling(|o| {
+        fs::write(o.join("gh-token"), "x").unwrap();
+        fs::set_permissions(o.join("gh-token"), fs::Permissions::from_mode(0o600)).unwrap();
+    });
     r.unwrap();
-    assert_eq!(mode(&cred(&base).join("m39")), 0o710);
+    assert_eq!(mode(&mine), 0o710);
+}
+
+#[test]
+fn sibling_0755_refuses_and_changes_nothing() {
+    let (r, other, mine, _env) = with_sibling(|o| {
+        fs::set_permissions(o, fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&other.display().to_string()) && e.contains("sudo chmod 700"),
+        "{e}"
+    );
+    assert_eq!(mode(&mine), 0o700);
+}
+
+#[test]
+fn loose_file_in_a_0710_sibling_refuses() {
+    let (r, other, mine, _env) = with_sibling(|o| {
+        fs::set_permissions(o, fs::Permissions::from_mode(0o710)).unwrap();
+        fs::write(o.join("gh-token"), "x").unwrap();
+        fs::set_permissions(o.join("gh-token"), fs::Permissions::from_mode(0o644)).unwrap();
+    });
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&other.join("gh-token").display().to_string()) && e.contains("sudo chmod 600"),
+        "{e}"
+    );
+    assert_eq!(mode(&mine), 0o700);
+}
+
+#[test]
+fn loose_file_in_a_siblings_ssh_refuses() {
+    let (r, other, _, _env) = with_sibling(|o| {
+        fs::create_dir(o.join("ssh")).unwrap();
+        fs::set_permissions(o.join("ssh"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(o.join("ssh/key"), "x").unwrap();
+        fs::set_permissions(o.join("ssh/key"), fs::Permissions::from_mode(0o640)).unwrap();
+    });
+    assert!(
+        r.unwrap_err()
+            .contains(&other.join("ssh/key").display().to_string())
+    );
 }
 
 #[test]
