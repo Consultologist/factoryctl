@@ -97,6 +97,14 @@ fn main() -> ExitCode {
             );
         }
         Some(Command::Init {
+            cmd: InitCommand::Accounts(a),
+        }) => {
+            return factoryctl::init::init_main(
+                factoryctl::init::InitCommand::Accounts { build: a.build },
+                choice,
+            );
+        }
+        Some(Command::Init {
             cmd: InitCommand::Credentials(a),
         }) => {
             return factoryctl::init::init_main(

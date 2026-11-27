@@ -26,7 +26,7 @@ fn cred_path(v: &Values, id: &str) -> String {
 
 const INSTALL: &str = "sudo install -m 0600 -o root -g root";
 
-fn config_step(v: &Values) -> Step {
+pub fn config_step(v: &Values) -> Step {
     let n = v.q(&v.build);
     Step {
         title: "The build's config".to_string(),
@@ -74,7 +74,7 @@ fn credentials_step(v: &Values) -> Step {
         .any(|k| v.credentials.contains(&format!("ssh-{}", k.alias)))
     {
         lines.push(text(&format!(
-            "The gh api blocks below, and step 9's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); step 14 ends that login.",
+            "The gh api blocks below, and step 8's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); step 13 ends that login.",
             v.owner
         )));
     }
@@ -191,7 +191,7 @@ fn checkouts_step(v: &Values) -> Step {
         text(
             "GitHub's host keys come from GitHub's API, never trusted on first use; make the .ssh folder first if it is missing.",
         ),
-        text("gh api meta needs gh logged in as the owner, as in step 8."),
+        text("gh api meta needs gh logged in as the owner, as in step 7."),
         cmd(format!("sudo -u {b} mkdir -p -m 0700 {ssh_dir}")),
         cmd(format!(
             "gh api meta --jq '.ssh_keys[] | \"github.com \" + .' | sudo -u {b} tee {known_q} >/dev/null"
@@ -291,10 +291,9 @@ fn settings_step(_v: &Values) -> Step {
     }
 }
 
-/// Steps 7 to 11, before the caches (step 12).
+/// The credentials to the managed settings, before the caches.
 pub fn before_caches(v: &Values) -> Vec<Step> {
     vec![
-        config_step(v),
         credentials_step(v),
         checkouts_step(v),
         units_step(v),
@@ -302,7 +301,7 @@ pub fn before_caches(v: &Values) -> Vec<Step> {
     ]
 }
 
-/// Step 13: the template's staged copy, and its first baseline.
+/// Step 12: the template's staged copy, and its first baseline.
 pub fn template(v: &Values) -> Step {
     let n = v.q(&v.build);
     let d = v.q(&v.driver);
@@ -341,7 +340,7 @@ pub fn template(v: &Values) -> Step {
         })
         .collect();
     lines.push(text(&format!(".ssh/config: {}.", hosts.join("; "))));
-    lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
+    lines.push(text(".ssh/known_hosts: from gh api meta, as in step 8."));
     lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
     lines.push(text(".claude/settings.json: with the model."));
     if !v.plugins.is_empty() {
@@ -400,7 +399,6 @@ mod tests {
         assert_eq!(
             t,
             [
-                "The build's config",
                 "The credentials: tokens and keys",
                 "The checkouts, and the driver user's read access",
                 "The session units",
@@ -411,11 +409,11 @@ mod tests {
     }
 
     fn step8(v: &Values) -> Step {
-        before_caches(v).remove(1)
+        before_caches(v).remove(0)
     }
 
     fn step9(v: &Values) -> Step {
-        before_caches(v).remove(2)
+        before_caches(v).remove(1)
     }
 
     #[test]
@@ -475,7 +473,7 @@ mod tests {
 
     #[test]
     fn units_lines() {
-        let s = before_caches(&fixture_values()).remove(3);
+        let s = before_caches(&fixture_values()).remove(2);
         assert_eq!(
             commands(&s),
             [
@@ -520,7 +518,7 @@ mod tests {
         let v = fixture_values();
         assert!(has(
             &step8(&v),
-            "with gh logged in as owner first (gh auth login); step 14"
+            "with gh logged in as owner first (gh auth login); step 13"
         ));
         assert!(has(&step9(&v), "gh api meta needs gh logged in"));
     }

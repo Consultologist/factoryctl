@@ -157,6 +157,8 @@ pub enum InitCommand {
     },
     /// Install a build's session socket and service
     Units(BuildArg),
+    /// Make the accounts the build's config declares, and set them up
+    Accounts(BuildArg),
     /// Make a build's credentials folders (never writes a token)
     Credentials(BuildArg),
     /// Write the guard's entries into Claude Code's managed settings

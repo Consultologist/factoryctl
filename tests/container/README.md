@@ -20,7 +20,7 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, the item it
-settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, or plan 4c's `setup` rows, S1 to S5), and every connection prints the raw
+settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, or plan 4c's `setup` rows, S1 to S5, A1 to A4), and every connection prints the raw
 lines it received (indented, after `|`).
 It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
 a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
@@ -146,26 +146,30 @@ the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
 ## The `setup` rows (plan 4c, S1 to S5)
 
 After the `init` rows, the commands `setup` prints are run for a fresh build `m41` with new users:
-the build user `b4c` (made with `useradd -m`, as an existing one would be) and the driver user
-`d4c` (made by step 1). The commands are cut out of `setup`'s own output by step title (the lines
+the build user `b4c` and the driver user `d4c` (both made by `init accounts m41`, plan 4d, after
+`m41`'s config is installed). The commands are cut out of `setup`'s own output by step title (the lines
 indented six spaces), `<builder>` and `<driver>` filled in, and run as root through `bash -e`.
 `m41` is `m39`'s config with the two users replaced, installed by `init config file`. The image
 gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 
-- **S1** `setup` and `setup m41` exit 0, and every step run exits 0: placeholder steps 1, 2, 4
-  and 5; then, filled, step 8's first line (`init credentials`), step 9's `setfacl` lines (the
-  checkouts' folders are made by hand first), steps 10 (the units, the socket enabled) and 11
-  (the managed settings).
-- **S2** `doctor m41` as root prints `✓` for `users`, `passwords`, `groups`, `cron and at`, `git
-  system config`, `units`, `socket`, `managed settings`, `lingering` and `runtime folder`.
+- **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then, filled, the credentials step's first line (`init credentials`),
+  the checkouts step's `setfacl` lines (the checkouts' folders are made by hand first), the units
+  step (the socket enabled) and the managed settings step.
+- **S2** `doctor m41` as root prints `✓` for `git
+  system config`, `units`, `socket`, `managed settings` and `runtime folder`.
   Ruling: the driver half cannot see the credentials folder here (`/etc/factoryctl/credentials` is
   root `0700` above it), so its `credentials folder` row is `!` and names the root half, as for
   `m39`; the root half checks the folder in its `credential files` row, which is `✓` once `m39`'s
   files are copied in (as in I6), so that row stands for it.
+- **A1** `init accounts m41` (no terminal, nothing existing to change) exits 0 and makes `b4c` and
+  `d4c`; `d4c` is in `factoryctl-drivers`, `b4c` is not.
+- **A2** a second run exits 0 and says `nothing to change`.
+- **A3** `doctor m41` prints `✓` for `users`, `passwords`, `groups`, `lingering` and `cron and at`.
+- **A4** with `b4c` and `d4c` both in a group `shared4c`, `init accounts m41` exits 1 naming it.
 - **S3** `getfacl -p` on each checkout holds `user:d4c:r-x` and `default:user:d4c:r-x`; the home
   holds `user:d4c:--x`.
-- **S4** the output names the steps not run: 3 (SSH), 6 (Claude Code), 7 (the config came from a
-  file), 8 except its first line, 9 except the ACL (the clone needs GitHub), 12 to 17.
+- **S4** the output names the steps not run: the admin's sudo, SSH, Claude Code, the credentials
+  except the first line, the checkouts except the ACL (the clone needs GitHub), and the later steps.
 - **S5** after the cleanup (the socket disabled, the units, config and credentials folder removed,
   `d4c` and `b4c` removed, the deny files and `/etc/gitconfig` restored): nothing of `m41` is left,
   and `doctor m39`'s `✓` lines equal those saved before the section.

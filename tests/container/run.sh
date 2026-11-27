@@ -1318,8 +1318,8 @@ as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4c, Task 6: the steps `setup` prints, run for a fresh build m41 with new users (S rows).
-# The commands are cut out of setup's own output, not copied by hand. The build user b4c is made
-# as an existing one would be; the driver user d4c is made by step 1.
+# The commands are cut out of setup's own output, not copied by hand. The build user b4c
+# and the driver user d4c are made by `init accounts m41` (plan 4d, D11), after m41's config is installed.
 say "== setup (plan 4c)"
 setup_step() { # setup_step <file> <title>: the command lines (exactly six spaces) of one step, indent removed
     awk -v want="$2" '
@@ -1345,13 +1345,12 @@ M39_OK_BEFORE=$(doctor_ok_lines)
 had_claude_code=no; in_c test -e /etc/claude-code && had_claude_code=yes
 as_root 'cp /etc/gitconfig /root/gitconfig.before 2>/dev/null || rm -f /root/gitconfig.before'
 GITCONFIG_BEFORE=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')
-as_root 'useradd -m -s /bin/bash b4c'
 
-# The placeholder form: steps 1, 2, 4 and 5.
+# The placeholder form: the git step (the accounts are made by init accounts below).
 SETUP_RC=0
 docker exec -u driver -w / "$NAME" factoryctl setup </dev/null >"$WORK/setup.out" 2>&1 || SETUP_RC=$?
 say "   setup (exit $SETUP_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup.out") steps"
-for title in "The accounts" "The groups and lingering" "No cron or at for the build user" "Git ignores bare repositories"; do
+for title in "Git ignores bare repositories"; do
     run_lines "step '$title'" "$(setup_step "$WORK/setup.out" "$title")"
 done
 
@@ -1359,6 +1358,23 @@ done
 as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" -e "s#/home/builder#/home/b4c#g" -e "s#/home/driver#/home/d4c#g" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
 init_run setup-config root config file m41 /tmp/m41.toml
 config_rc=$INIT_RC
+
+# A1 to A4: init accounts m41 makes b4c and d4c from the installed config (no account existed when
+# the config was installed above), then a second run changes nothing.
+init_run accounts-m41 root accounts m41
+a1_rc=$INIT_RC
+a1_state=$(in_c sh -c 'getent passwd b4c d4c | wc -l; id -nG d4c; echo ---; id -nG b4c')
+a1_ok() { [ "$a1_rc" = 0 ] && printf '%s\n' "$a1_state" | head -n 1 | grep -qx 2 \
+    && printf '%s\n' "$a1_state" | sed -n '2p' | tr ' ' '\n' | grep -qx factoryctl-drivers \
+    && ! printf '%s\n' "$a1_state" | sed -n '4p' | tr ' ' '\n' | grep -qx factoryctl-drivers; }
+check "A1. init accounts m41 makes b4c and d4c; d4c is in factoryctl-drivers, b4c is not" a1_ok
+init_run accounts-m41-again root accounts m41
+check "A2. a second run changes nothing" sh -c '[ "$1" = 0 ] && grep -q "nothing to change" "$2"' _ "$INIT_RC" "$WORK/accounts-m41-again.out"
+as_root 'groupadd shared4c && usermod -aG shared4c b4c && usermod -aG shared4c d4c'
+init_run accounts-m41-shared root accounts m41
+shared_rc=$INIT_RC
+as_root 'groupdel shared4c'
+check "A4. b4c in a shared group stops init accounts, naming the group" sh -c '[ "$1" = 1 ] && grep -q shared4c "$2"' _ "$shared_rc" "$WORK/accounts-m41-shared.out"
 as_root 'su b4c -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
 
 # The filled form: steps 10 and 11 whole, step 8's first line, step 9's setfacl lines.
@@ -1380,7 +1396,10 @@ check "S1. setup and setup m41 exit 0, and every step run exits 0" \
 # S2: doctor m41's rows for what the steps made (root's doctor).
 as_root 'factoryctl doctor m41 2>&1' >"$WORK/doctor-m41.out" || true
 sed 's/^/   | /' "$WORK/doctor-m41.out"
-for row in users passwords groups 'cron and at' 'git system config' units socket 'managed settings' lingering 'runtime folder'; do
+for row in users passwords groups lingering 'cron and at'; do
+    check "A3. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
+done
+for row in 'git system config' units socket 'managed settings' 'runtime folder'; do
     check "S2. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
 done
 # Ruling: the driver half cannot see the credentials folder in the container (/etc/factoryctl/credentials
@@ -1403,15 +1422,15 @@ acl_ok() {
 check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; the home user:d4c:--x" acl_ok
 
 # S4: what was not run, so the record shows what was not tested.
-say "   not run here (S4): step 3 (SSH), 6 (Claude Code), 7 (the config came from a file),"
-say "     8 except its first line (tokens, keys, gh login), 9 except the ACL (the clone, needs GitHub),"
-say "     12 to 17 (caches, template, GitHub settings, notifications, the runbook, the first run)"
+say "   not run here (S4): the admin's sudo, SSH, Claude Code (the config came from a file),"
+say "     the credentials except the first line (tokens, keys, gh login), the checkouts except the ACL (the clone, needs GitHub),"
+say "     the caches, template, GitHub settings, notifications, the runbook, the first run"
 check "S4. the output names the steps not run" true
 
 # The cleanup.
 as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/systemd/system/factoryctl-session-m41.socket "/etc/systemd/system/factoryctl-session-m41@.service"; systemctl daemon-reload
     rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /tmp/m41.toml
-    loginctl disable-linger d4c; userdel -r d4c 2>/dev/null; userdel -r b4c 2>/dev/null
+    loginctl disable-linger d4c; gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c 2>/dev/null; userdel -r b4c 2>/dev/null
     sed -i "/^b4c\$/d" /etc/cron.deny /etc/at.deny
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
     rm -f /root/gitconfig.before'

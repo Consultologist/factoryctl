@@ -84,7 +84,7 @@ pub struct Step {
     pub check: Check,
 }
 
-const PLACEHOLDER_NOTE: &str = "These are placeholders. Steps 1 to 6 come before a build's config can be installed: follow them here, install the config (step 7), then run factoryctl setup <build> for the rest, filled in.";
+const PLACEHOLDER_NOTE: &str = "These are placeholders, for writing the build's config (step 1). Install it, then run factoryctl setup <build>: every step is then filled in from it.";
 
 fn path_text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -215,7 +215,8 @@ impl Values {
 
 /// The steps, in order.
 pub fn steps(v: &Values) -> Vec<Step> {
-    let mut all = server::steps(v);
+    let mut all = vec![build::config_step(v)];
+    all.extend(server::steps(v));
     all.extend(build::before_caches(v));
     all.extend(server::caches(v));
     all.push(build::template(v));
@@ -379,7 +380,7 @@ mod tests {
             "factoryctl setup <build>: the one-time steps, in order. Nothing here is run for you.\n\n{PLACEHOLDER_NOTE}\n"
         );
         assert_eq!(text, want);
-        assert!(text.contains("Steps 1 to 6 come before a build's config can be installed"));
+        assert!(text.contains("for writing the build's config (step 1)"));
     }
 
     #[test]
@@ -419,13 +420,12 @@ mod tests {
     #[test]
     fn all_titles_in_order() {
         let want = [
+            "The build's config",
             "The accounts",
-            "The groups and lingering",
+            "The admin's sudo",
             "SSH",
-            "No cron or at for the build user",
             "Git ignores bare repositories",
             "Claude Code, root-owned",
-            "The build's config",
             "The credentials: tokens and keys",
             "The checkouts, and the driver user's read access",
             "The session units",

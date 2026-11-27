@@ -58,6 +58,8 @@ pub fn check_accounts(cfg: &BuildConfig, homes: &dyn HomeLookup) -> Result<(), S
 
 /// Where the root-owned template of a session's home lives: `<root>/<build>`.
 pub const TEMPLATES_ROOT: &str = "/etc/factoryctl/templates";
+/// The group whose members may start sessions through a build's socket.
+pub const DRIVERS_GROUP: &str = "factoryctl-drivers";
 /// Where the root-only credentials live: `<root>/<build>`.
 pub const CREDENTIALS_ROOT: &str = "/etc/factoryctl/credentials";
 

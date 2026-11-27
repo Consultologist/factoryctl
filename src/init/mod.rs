@@ -1,6 +1,7 @@
 //! `factoryctl init …`: the subcommands that write a build's files. Root only (R1); every file
 //! goes through [`install`].
 
+pub mod accounts;
 pub mod ask;
 pub mod credentials;
 pub mod install;
@@ -19,6 +20,7 @@ pub enum InitCommand {
     ConfigFile { build: String, file: PathBuf },
     ConfigAsk { build: String },
     Units { build: String },
+    Accounts { build: String },
     Credentials { build: String },
     Settings,
 }
@@ -111,11 +113,28 @@ pub fn init_credentials_installed(
     credentials::init_credentials(t, &cfg, out)
 }
 
+/// `init accounts <build>`: load the installed config (no account is read), then
+/// [`accounts::init_accounts`] on the real system.
+pub fn init_accounts_installed(
+    t: &Target,
+    build: &str,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let cfg = install::load_installed_build(t, build)?;
+    accounts::init_accounts(&accounts::SystemAccounts, &cfg, confirm, out)
+}
+
 /// What the subcommand writes, named in the refusal for anyone but root (R1).
 fn writes(cmd: &InitCommand) -> String {
     match cmd {
         InitCommand::ConfigFile { build, .. } | InitCommand::ConfigAsk { build } => {
             format!("/etc/factoryctl/builds/{build}.toml")
+        }
+        InitCommand::Accounts { .. } => {
+            "the accounts, the factoryctl-drivers group, lingering and /etc/cron.deny and \
+             /etc/at.deny"
+                .to_string()
         }
         InitCommand::Credentials { build } => {
             format!("{}/{build}", crate::config::CREDENTIALS_ROOT)
@@ -147,6 +166,7 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         InitCommand::ConfigFile { build, .. }
         | InitCommand::ConfigAsk { build }
         | InitCommand::Units { build }
+        | InitCommand::Accounts { build }
         | InitCommand::Credentials { build } => Some(build.clone()),
         InitCommand::Settings => None,
     };
@@ -190,6 +210,17 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         }
         InitCommand::Credentials { build } => {
             return match init_credentials_installed(&t, &build, &mut std::io::stdout()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            };
+        }
+        InitCommand::Accounts { build } => {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
+            return match init_accounts_installed(&t, &build, &mut confirm, &mut std::io::stdout()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             };
