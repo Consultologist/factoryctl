@@ -968,6 +968,13 @@ See [07](07-build-server.md).
 - **The content repositories' integration branches.** Sessions push them directly, ungated (M39's
   choice). They are merged into those repositories' `main` only by the owner, at release. Layer 8
   keeps their secrets out of reach.
+- **Which hosts or package sources a session reaches.** Within a session nothing limits them. A
+  planted package source dies with the session's home (layer 5's fresh home), but until the session
+  ends it can be used. `IPAddressAllow=` does not answer this: it takes IP addresses, prefixes and
+  the names `any`, `localhost`, `link-local` and `multicast`, no host names, and does nothing where
+  the kernel lacks eBPF cgroup support (`systemd.resource-control(5)` of systemd 257, checked
+  2026-11-26). Decided not v1 (question 29, [10](10-open-questions.md)); an allow-listing proxy is
+  in `TODO/v2/network-limits.md`.
 - **Usage limits.** A session that hits one ends; factoryctl waits and retries, and stops after
   `max_sessions`.
 
