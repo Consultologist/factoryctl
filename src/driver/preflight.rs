@@ -687,10 +687,14 @@ fn credentials(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &
                 continue;
             }
             Err(e) => {
+                let du = &p.cfg.driver_user;
                 let msg = format!(
                     "the credential {id} ({shown}) cannot be read ({e}): the driver user must \
                      reach it by name through folders of mode 0710, group {DRIVERS_GROUP}. Run: \
-                     {fix_folders}"
+                     {fix_folders}. If they are so already, {du} may have been added to \
+                     {DRIVERS_GROUP} while its processes ran, which are not in it until they \
+                     start again: log {du} out of every session and in again, or run: sudo \
+                     systemctl restart user@$(id -u {du}).service"
                 );
                 if !said.contains(&msg) {
                     said.push(msg.clone());

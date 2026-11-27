@@ -1624,8 +1624,22 @@ config_rc=$INIT_RC
 as_root 'for f in cron.deny at.deny; do if [ -e /etc/$f ]; then cp -a /etc/$f /root/$f.before; else rm -f /root/$f.before; fi; done'
 deny_state() { in_c sh -c 'for f in cron.deny at.deny; do if [ -e /etc/$f ]; then echo "$f $(stat -c "%U:%G %a" /etc/$f) $(sha256sum < /etc/$f | cut -c1-64)"; else echo "$f absent"; fi; done'; }
 DENY_BEFORE=$(deny_state)
-init_run accounts-m41 root accounts m41
+# Ubuntu ships /etc/at.deny: adding b4c to it asks (ruling R1), even for an account just made.
+# Without a terminal it refuses naming it, and makes nothing; at a terminal, one `y`.
+init_run accounts-m41-no-tty root accounts m41
+a5_rc=$INIT_RC
+a5_users=$(in_c sh -c 'getent passwd b4c d4c | wc -l')
+check "A5. without a terminal, init accounts m41 refuses naming the line for /etc/at.deny, and makes no account" \
+    sh -c '[ "$1" = 1 ] && [ "$2" = 0 ] && grep -qF "deny b4c in /etc/at.deny" "$3" && grep -qF "run it at a terminal" "$3"' \
+    _ "$a5_rc" "$a5_users" "$WORK/accounts-m41-no-tty.out"
+INIT_RC=0
+docker exec -i "$NAME" script -qec 'factoryctl init accounts m41' /dev/null <<<"y" \
+    >"$WORK/accounts-m41.out" 2>&1 || INIT_RC=$?
+say "   accounts-m41: init accounts m41 (at a terminal, answered y, exit $INIT_RC):"
+tr -d '\r' <"$WORK/accounts-m41.out" | sed 's/^/   | /'
 a1_rc=$INIT_RC
+check "A5. at a terminal it asks once, naming the line for /etc/at.deny" \
+    sh -c '[ "$(grep -o "\[y/N\]" "$1" | wc -l)" = 1 ] && grep -qF "deny b4c in /etc/at.deny" "$1"' _ "$WORK/accounts-m41.out"
 a1_state=$(in_c sh -c 'getent passwd b4c d4c | wc -l; id -nG d4c; echo ---; id -nG b4c')
 a1_shared=$(printf '%s\n' "$a1_state" | sed -n '2p' | tr ' ' '\n' | grep -vx factoryctl-drivers | grep -Fxf <(printf '%s\n' "$a1_state" | sed -n '4p' | tr ' ' '\n') || true)
 a1_ok() { [ "$a1_rc" = 0 ] && printf '%s\n' "$a1_state" | head -n 1 | grep -qx 2 \

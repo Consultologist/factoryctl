@@ -5,7 +5,8 @@
 //! sudo, SSH, a group membership it would have to remove, or anything GitHub holds.
 //!
 //! R1: making what is missing, and setting up what it just made, asks nothing. Changing an
-//! account that already exists asks once, at a terminal.
+//! account that already exists, or adding a line to a deny file that exists (even for a build
+//! account just made), asks once, at a terminal, before any change.
 
 use super::install::Confirm;
 use crate::config::{BuildConfig, DRIVERS_GROUP};
@@ -180,7 +181,8 @@ pub fn init_accounts(
         }
         match sys.denied(Path::new(file), bu)? {
             Some(true) => {}
-            Some(false) => push(Change::Deny { file }, builder.is_some()),
+            // R1: a deny file that exists is the admin's; adding to it asks, whoever it is for.
+            Some(false) => push(Change::Deny { file }, true),
             None if make => push(Change::Deny { file }, false),
             None => {}
         }
@@ -221,13 +223,13 @@ pub fn init_accounts(
         match confirm {
             Confirm::NoTerminal => {
                 return Err(format!(
-                    "this would change accounts that already exist ({}), and there is no \
-                     terminal to ask at: run it at a terminal. Nothing was changed.",
+                    "this would change what already exists ({}), and there is no terminal to \
+                     ask at: run it at a terminal. Nothing was changed.",
                     asked.join("; ")
                 ));
             }
             Confirm::Ask(input) => {
-                writeln!(out, "These change accounts that already exist:").map_err(werr)?;
+                writeln!(out, "These change what already exists:").map_err(werr)?;
                 for a in &asked {
                     writeln!(out, "  - {a}").map_err(werr)?;
                 }
@@ -306,6 +308,17 @@ pub fn init_accounts(
             check_pair(cfg, &b2, &d2)
                 .map_err(|e| fail(&done, format!("After making the accounts: {e}.")))?;
         }
+    }
+    // A driver user that already existed is in the group only in what it starts from now on:
+    // a lingering user manager keeps the groups it started with (reference/debian-notes.md).
+    if driver.is_some() && plan.iter().any(|p| p.change == Change::Join) {
+        writeln!(
+            out,
+            "Note: {du}'s running processes, its user manager included, are not in \
+             {DRIVERS_GROUP} until they start again. Before {du} runs a build, log {du} out of \
+             every session and in again, or run: sudo systemctl restart user@$(id -u {du}).service"
+        )
+        .map_err(werr)?;
     }
     writeln!(
         out,

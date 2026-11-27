@@ -1313,3 +1313,28 @@ fn claude_version_row() {
         "{errs:#?}"
     );
 }
+
+/// A credential that cannot be reached by name (EACCES) also names the other cause: a driver
+/// user added to the group while its user manager ran is not in it until that restarts.
+#[test]
+fn credentials_closed_names_a_group_not_yet_held() {
+    let w = World::new();
+    w.files.set(
+        &cred_path(&w, "gh-token"),
+        Err(std::io::ErrorKind::PermissionDenied),
+    );
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    let wants = [
+        "gh-token",
+        "sudo factoryctl init credentials m39",
+        "factoryctl-drivers",
+        "added to factoryctl-drivers while its processes ran",
+        "log driver out of every session and in again",
+        "sudo systemctl restart user@$(id -u driver).service",
+    ];
+    assert!(
+        errs.iter().any(|e| wants.iter().all(|x| e.contains(x))),
+        "{errs:#?}"
+    );
+}

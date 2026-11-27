@@ -376,3 +376,57 @@ fn refuses_without_root() {
     assert!(err.contains("sudo"), "{err}");
     assert!(err.contains("the accounts"), "{err}");
 }
+
+/// R1: a line added to a deny file that exists asks, even for a build account just made. The one
+/// question comes before any change: `n` makes nothing, not even the accounts.
+#[test]
+fn fresh_server_with_an_existing_deny_file_asks_once() {
+    for file in ["/etc/cron.deny", "/etc/at.deny"] {
+        let f = Fake::default();
+        deny_file(&f, file, false);
+        let (r, out) = run(&f, Some("y\n"));
+        r.unwrap();
+        assert_eq!(out.matches("[y/N]").count(), 1, "{file}: {out}");
+        assert!(out.contains(&format!("deny builder in {file}")), "{out}");
+        let calls = f.calls();
+        assert_eq!(
+            calls.first().map(String::as_str),
+            Some("add_group factoryctl-drivers")
+        );
+        assert!(calls.contains(&format!("deny {file} builder")), "{calls:?}");
+
+        let f = Fake::default();
+        deny_file(&f, file, false);
+        let (r, _) = run(&f, Some("n\n"));
+        assert_eq!(r.unwrap_err(), "nothing was changed");
+        assert!(f.calls().is_empty(), "{file}: {:?}", f.calls());
+
+        let f = Fake::default();
+        deny_file(&f, file, false);
+        let (r, _) = run(&f, None);
+        let e = r.unwrap_err();
+        assert!(e.contains(&format!("deny builder in {file}")), "{e}");
+        assert!(e.contains("run it at a terminal"), "{e}");
+        assert!(f.calls().is_empty(), "{file}: {:?}", f.calls());
+    }
+}
+
+/// A driver user that already existed gets the group only in what it starts afterwards: the
+/// step to take is printed. A driver just made gets no such note.
+#[test]
+fn join_of_an_existing_driver_says_to_restart_its_user_manager() {
+    let f = driver_unlocked();
+    let (r, out) = run(&f, Some("y\n"));
+    r.unwrap();
+    for want in [
+        "driver's running processes, its user manager included, are not in factoryctl-drivers",
+        "log driver out of every session and in again",
+        "sudo systemctl restart user@$(id -u driver).service",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let f = Fake::default();
+    let (r, out) = run(&f, None);
+    r.unwrap();
+    assert!(!out.contains("user manager"), "{out}");
+}

@@ -28,3 +28,20 @@ Facts the account steps rely on. Checked 2026-11-27 in the test container (Ubunt
 `doctor`'s `automatic reboot` row warns on any value apt reads as true, case ignored: `yes`, `true`,
 `with`, `on`, `enable`, `1`. The list follows apt-pkg's `StringToBool` (from the source, not run on
 a server): *to verify* on the server with `apt-config dump` and each spelling.
+
+## A group added to a user whose processes run (plan 4d, final review)
+
+`init accounts` adds an existing driver user to `factoryctl-drivers` with `usermod -aG`, which
+edits `/etc/group` only. A process's supplementary groups are set when it starts (`initgroups`
+at login, or by systemd when it starts `user@<uid>.service`), so the driver user's processes that
+already run, its user manager among them (kept running by lingering), are not in the group until
+they start again; `doctor`, which reads `/etc/group`, passes all the same, and `run` then fails
+with `EACCES` on the credentials folders and the session socket. `init accounts` prints the step
+after such a change, and `run`'s `EACCES` message on a credential names it: log the driver user
+out of every session and in again, or `sudo systemctl restart user@$(id -u <driver>).service`.
+
+*To verify* on the server (Ubuntu 26.04): that a lingering user manager keeps its groups after
+`usermod -aG` (read `Groups:` in `/proc/<its pid>/status`), and that the restart gives it the
+group. Not checked in the container of `tests/container/run.sh`: tried on 2026-11-27, its
+`user@<uid>.service` does not start there (the control process fails), so there was no manager to
+read.

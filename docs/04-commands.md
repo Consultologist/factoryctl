@@ -850,14 +850,20 @@ parse, both texts are still shown, the old one is said to be invalid, and the qu
 ask|file`, then `init accounts`, then the rest; the loader reads no account, so the config installs
 before its accounts exist). Making what is missing (the group, an account) and setting up an account
 it just made asks nothing; changing an account that already exists (an unlocked password, a missing
-group membership, lingering, the deny files) is listed and asked once, `[y/N]`, at a terminal. Without
+group membership, lingering) and adding a line to a deny file that exists (even for a build account
+just made; making `/etc/cron.deny` when it is missing asks nothing) is listed and asked once,
+`[y/N]`, at a terminal, before any change (ruling R1; final review of plan 4d). Without
 a terminal it refuses naming each change and saying to run it at a terminal; a "no" ends with `nothing
 was changed`. It never touches the admin, sudo, SSH or the cloud-init rule, never removes a user from
 a group, and never moves a home. It stops, changing nothing, when an account exists with another home
 than the config declares (naming both), or when the build user shares a group with the driver user
 (naming the group; the admin removes one of them from it). With nothing to change it says `The
 accounts are as the config declares: nothing to change.` Otherwise it ends naming what it did and did
-not change.
+not change. After adding a driver user that already existed to the group it says that the user's
+running processes, its user manager included, are not in the group until they start again: log
+the driver user out of every session and in again, or `sudo systemctl restart user@$(id -u
+<driver>).service` (*to verify*, [debian notes](../reference/debian-notes.md)); `run`'s message
+when a credential cannot be reached names the same cause.
 
 After making the accounts it reads both again and repeats the home and shared-group checks: a shared
 group then is an error naming it and what was already done. Each step is printed as it succeeds
