@@ -698,7 +698,7 @@ usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 | `init config file <build> <file>` | the same, from a finished config (for scripting) |
 | `init accounts <build>` | the `factoryctl-drivers` group when missing, each account the config's `[accounts]` declares when missing (`useradd --create-home --home-dir <home> --shell /bin/bash --user-group`, not `adduser`, which adds a user to the group `users`: [reference/debian-notes.md](../reference/debian-notes.md)), both passwords locked, the driver user in the group, lingering on for the driver user and off for the build user, the build user in `/etc/cron.deny` (made when missing) and in `/etc/at.deny` (only when it exists: with neither `at` file only root may use `at`, and a new file would open it) |
 | `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` |
-| `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0700`. Never a token: it prints which files to put there |
+| `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0710`, group `factoryctl-drivers` (D10; needs the group, made by `init accounts`). An existing folder with another mode or group is changed only after one `[y/N]` naming them, and refused without a terminal. Never a token: it prints which files to put there |
 | `init settings` | the guard's entries in `/etc/claude-code/managed-settings.json` (no build: one file for the server) |
 
 **Root only (Decided (plan 4b build, 2026-11-26), ruling R1).** Every subcommand runs as uid 0.
@@ -942,12 +942,12 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | service | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from `[home] credentials`, whose rule (the three required ids and at least one `ssh-<alias>`) the config's own validation holds (the first differing line is shown; `init units` writes them) |
 | | `socket` | `/run/factoryctl/session-<build>.sock` is a socket, mode `0660`, group `factoryctl-drivers`; the socket unit is enabled |
 | | `template` | the template exists, root's up to `/`, not writable by group or others |
-| | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0700`; when a folder above it is closed to the driver user (the parent at `0700`), a warning that the root half checks it |
+| | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0710`, group `factoryctl-drivers` (D10); when a folder above it is closed to the driver user (an older parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
 | | `claude version` | at least 2.1.295 (the hook's `onFailure`); a warning when newer than the version factoryctl was tested with |
 | | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each plugin of the union of every installed build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25; `init settings` writes it) |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
-| run | `config`, `api key`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
+| run | `config`, `api key`, `credentials`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `credentials` (D10) needs each credential the config implies present as a regular file of root's with no group or other bit, by `lstat` of its name; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
 | | `secrets` | no repository-level secrets in the repository or any content repository |
 | | `environments` | each environment with secrets limits its deployment branches to the build's `base_branch` (ruling R7) |
@@ -966,16 +966,16 @@ The root half, before it:
 | `sudo` | neither may use sudo (`sudo -n -l -U <user>`; the wording of sudo 1.9.17p2 and sudo-rs 0.2.13 both read, [systemd notes](../reference/systemd-notes.md)) |
 | `cloud-init sudo rule` | warning when `/etc/sudoers.d/90-cloud-init-users` exists |
 | `ssh` | warnings: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names the two users only at `127.0.0.1` or `localhost`; their keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
-| `credential files` | the build's credentials folder is a root folder `0700`, not a link, and its parent root's, not a link, mode exactly `0700` (**Decided**, the owner, 2026-11-25; `init credentials` makes it so); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file the config's `[home] credentials` does not list (the ids come from the config, never from the installed unit) |
+| `credential files` | the build's credentials folder is a root folder `0710`, group `factoryctl-drivers`, not a link, and its parent and `ssh/` the same (**Decided**, D10, the owner, 2026-11-26; `init credentials` makes it so); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file the config's `[home] credentials` does not list (the ids come from the config, never from the installed unit) |
 | `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
 | `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (a `pub` or `sec` record); a warning within 30 days |
 | `cron and at` | the build user can use neither (Debian's rules: with no `cron.allow`, cron allows all but `cron.deny`; with neither `at` file, only root) |
 | `real home` | warning when the build user's real home holds `.claude.json`, `.gitconfig`, `.claude/`, `.config/git/`, `.config/gh/` or `.ssh/config` differing from the template, compared by content, modes normalised, read without following a link (ruling R3: an interactive login sees them, no session does) |
 
-The credentials folder stays root `0700` (Decided, the owner, 2026-11-24): the root half checks
-the files; the driver half checks only the folder's own owner and mode. A `0710
-root:factoryctl-drivers` folder, so the driver half could check the files too, is noted as an
-option (`TODO/2026-11-24-plan-3c-carried.md`).
+The credentials folders are root `0710`, group `factoryctl-drivers` (**Decided**, D10, the owner,
+2026-11-26, replacing `0700`): the root half checks the files' contents; the driver user checks
+each file by name (`lstat` only, never opened, never listed): `run`'s `credentials` check, shown
+by `doctor`'s run section.
 
 **Not in plan 4a** (carried in `TODO/2026-11-24-plan-4a-carried.md`; `enabledPlugins` was
 carried to plan 4b and is built, above): the session token's "cannot read interaction limits or
@@ -1045,7 +1045,7 @@ signing key); a test pins that every such block has one.
 | 4 | SSH | `ssh` |
 | 5 | Git ignores bare repositories | `git system config` |
 | 6 | Claude Code, root-owned | `tools`, `claude version` |
-| 7 | The credentials: tokens and keys | `credentials folder`, `credential files`, `claude token age`, `signing key`, `driver token`, `token owner` |
+| 7 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
 | 8 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
 | 9 | The session units | `units`, `socket` |
 | 10 | The managed settings | `managed settings` |
@@ -1094,7 +1094,7 @@ signing key); a test pins that every such block has one.
   the installed gh, checked 2026-11-26 with `gh auth logout --help`; it ends only the owner's login,
   so the driver's token, stored in the driver's own home, is never touched).
 - **R6, the container's S2 row** requires `credential files` (the root half) to pass: the driver half
-  prints `!` for `credentials folder` by design when `/etc/factoryctl/credentials` is root `0700`.
+  prints `!` for `credentials folder` by design when `/etc/factoryctl/credentials` is an older root `0700` (since D10 the folders are `0710 root:factoryctl-drivers`).
 
 ## `factoryctl version [--json]`
 

@@ -6,7 +6,7 @@
 use super::probe::{self, MAX_SYSTEM_FILE, file_meta_ok, read_root_file};
 use super::report::Report;
 use super::sys::Sys;
-use crate::config::{BuildConfig, valid_credential_id};
+use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP, valid_credential_id};
 use crate::fingerprint::{
     MAX_FILE, collect_tree_in, content_hash, normalised, open_canonical_dir, open_dir, sha256_hex,
 };
@@ -406,9 +406,45 @@ fn credential_problem(sys: &Sys, shown: &str, m: Option<&fs::Metadata>) -> Optio
     None
 }
 
+/// A credentials folder's mode and group (D10): exactly `0710` (`CREDENTIALS_MODE`), group
+/// `factoryctl-drivers`, so the driver user opens a file by name and never lists the folder.
+fn mode_group_problem(
+    sys: &Sys,
+    build: &str,
+    shown: &str,
+    m: &fs::Metadata,
+    why: &str,
+) -> Option<String> {
+    if m.mode() & 0o7777 != CREDENTIALS_MODE {
+        return Some(format!(
+            "{shown} has mode {:04o}; it must be 0710 ({why}). Run: sudo factoryctl init \
+             credentials {build}, or sudo chmod 710 {shown}",
+            m.mode() & 0o7777
+        ));
+    }
+    match sys.users.group_gid(DRIVERS_GROUP) {
+        None => Some(format!(
+            "the group {DRIVERS_GROUP} does not exist, so {shown}'s group cannot be checked. Run: \
+             sudo factoryctl init accounts {build}"
+        )),
+        Some(gid) if gid != m.gid() => {
+            let g = sys
+                .users
+                .group_name(m.gid())
+                .unwrap_or_else(|| m.gid().to_string());
+            Some(format!(
+                "{shown} has the group {g}; it must be {DRIVERS_GROUP}, so the driver user can \
+                 open a credential by name. Run: sudo chgrp {DRIVERS_GROUP} {shown}"
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
 /// What is wrong with the build's credentials folder `shown` itself: it must be a folder, not a
-/// link, root's, mode exactly 0700. `Some` means its files are not checked through it.
-fn credentials_dir_problem(sys: &Sys, shown: &str) -> Option<String> {
+/// link, root's, mode exactly 0710, group `factoryctl-drivers` (D10). `Some` means its files are
+/// not checked through it.
+fn credentials_dir_problem(sys: &Sys, build: &str, shown: &str) -> Option<String> {
     match lstat(&sys.at(shown)) {
         Err(e) => Some(cannot(shown, &e)),
         Ok(None) => Some(format!(
@@ -417,50 +453,48 @@ fn credentials_dir_problem(sys: &Sys, shown: &str) -> Option<String> {
         )),
         Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
             "{shown} is a link, which is never followed; no credential file was checked through \
-             it. Replace it with a root-owned folder (mode 0700)."
+             it. Replace it with a root-owned folder (mode 0710, group {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if !m.is_dir() => Some(format!(
-            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+             {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
             "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
             m.uid()
         )),
-        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-            "{shown} has mode {:04o}; it must be 0700, so only root reads the credentials. Run: \
-             sudo chmod 700 {shown}",
-            m.mode() & 0o7777
-        )),
-        Ok(Some(_)) => None,
+        Ok(Some(m)) => mode_group_problem(sys, build, shown, &m, "so only root lists it"),
     }
 }
 
 /// What is wrong with the folder `shown` holding the builds' credentials folders: not a link,
-/// root's, mode exactly 0700 (a folder others can list or write lets whoever can put another
-/// folder in the build's place, or learn its name).
-fn credentials_parent_problem(sys: &Sys, shown: &str) -> Option<String> {
+/// root's, mode exactly 0710, group `factoryctl-drivers` (a folder others can list or write lets
+/// whoever can put another folder in the build's place, or learn its name).
+fn credentials_parent_problem(sys: &Sys, build: &str, shown: &str) -> Option<String> {
     match lstat(&sys.at(shown)) {
         Err(e) => Some(cannot(shown, &e)),
         // The build's folder is then named missing.
         Ok(None) => None,
         Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
             "{shown} is a link, which is never followed. Replace it with a root-owned folder \
-             (mode 0700)."
+             (mode 0710, group {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if !m.is_dir() => Some(format!(
-            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+             {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
             "{shown} is owned by user id {}, not root, so its owner could replace the build's \
              credentials. Run: sudo chown root:root {shown}",
             m.uid()
         )),
-        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-            "{shown} has mode {:04o}; it must be 0700, so only root can list or replace the \
-             builds' credentials. Run: sudo chmod 0700 {shown}",
-            m.mode() & 0o7777
-        )),
-        Ok(Some(_)) => None,
+        Ok(Some(m)) => mode_group_problem(
+            sys,
+            build,
+            shown,
+            &m,
+            "so only root can list or replace the builds' credentials",
+        ),
     }
 }
 
@@ -470,9 +504,9 @@ fn credential_clean(sys: &Sys, cfg: &BuildConfig, file: &str) -> bool {
     let dir = cfg.credentials_dir();
     let parent_ok = dir
         .parent()
-        .is_none_or(|p| credentials_parent_problem(sys, &p.to_string_lossy()).is_none());
+        .is_none_or(|p| credentials_parent_problem(sys, &cfg.name, &p.to_string_lossy()).is_none());
     let dir_text = dir.to_string_lossy().into_owned();
-    if !parent_ok || credentials_dir_problem(sys, &dir_text).is_some() {
+    if !parent_ok || credentials_dir_problem(sys, &cfg.name, &dir_text).is_some() {
         return false;
     }
     let shown = format!("{dir_text}/{file}");
@@ -502,7 +536,7 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let mut problems: Vec<String> = cfg
         .credentials_dir()
         .parent()
-        .and_then(|parent| credentials_parent_problem(sys, &parent.to_string_lossy()))
+        .and_then(|parent| credentials_parent_problem(sys, &cfg.name, &parent.to_string_lossy()))
         .into_iter()
         .collect();
     let fail_all = |r: &mut Report, problems: Vec<String>| {
@@ -510,7 +544,7 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             r.fail(NAME, &p);
         }
     };
-    if let Some(p) = credentials_dir_problem(sys, &dir) {
+    if let Some(p) = credentials_dir_problem(sys, &cfg.name, &dir) {
         problems.push(p);
         return fail_all(r, problems);
     }
@@ -545,35 +579,35 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             Ok(None) => None, // each key under it is already named missing
             Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
                 "{shown} is a link, which is never followed. Replace it with a root-owned \
-                 folder (mode 0700)."
+                 folder (mode 0710, group {DRIVERS_GROUP})."
             )),
             Ok(Some(m)) if !m.is_dir() => Some(format!(
-                "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+                "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+                 {DRIVERS_GROUP})."
             )),
             Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
                 "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
                 m.uid()
             )),
-            Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-                "{shown} has mode {:04o}; it must be 0700. Run: sudo chmod 700 {shown}",
-                m.mode() & 0o7777
-            )),
-            Ok(Some(_)) => {
-                match names_in(&real, &shown) {
-                    Ok(names) => extra.extend(
-                        names
-                            .into_iter()
-                            .map(|n| format!("ssh/{n}"))
-                            .filter(|n| !files.contains(n)),
-                    ),
-                    Err(e) => problems.push(e),
+            Ok(Some(m)) => {
+                let bad = mode_group_problem(sys, &cfg.name, &shown, &m, "so only root lists it");
+                if bad.is_none() {
+                    match names_in(&real, &shown) {
+                        Ok(names) => extra.extend(
+                            names
+                                .into_iter()
+                                .map(|n| format!("ssh/{n}"))
+                                .filter(|n| !files.contains(n)),
+                        ),
+                        Err(e) => problems.push(e),
+                    }
                 }
-                None
+                bad
             }
         };
         problems.extend(ok);
     }
-    // The folder was checked above: a folder of root's, mode 0700, not a link.
+    // The folder was checked above: a folder of root's, mode 0710, not a link.
     match names_in(&sys.at(&dir), &dir) {
         Ok(names) => extra.extend(
             names

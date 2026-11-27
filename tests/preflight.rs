@@ -239,6 +239,7 @@ struct World {
     starter: FakeStarter,
     probe: FakeProbe,
     tamper: FakeTamper,
+    files: common::FakeFiles,
 }
 
 impl World {
@@ -262,6 +263,7 @@ impl World {
                 calls: Cell::new(0),
             },
             tamper: FakeTamper(Ok(vec![])),
+            files: common::FakeFiles::default(),
             _tmp: tmp,
         }
     }
@@ -281,6 +283,7 @@ impl World {
             paths: &self.paths,
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
+            files: &self.files,
         };
         preflight(&p, env, meta)
     }
@@ -1011,4 +1014,97 @@ fn unreadable_request_is_a_problem() {
     named(&refusal.problems, &[&shown]);
     assert!(!refusal.transient, "an unreadable request is not transient");
     assert_no_writes(&gh);
+}
+
+// ---- the credentials check (D10) ----
+
+fn cred_path(w: &World, file: &str) -> PathBuf {
+    w.cfg.credentials_dir().join(file)
+}
+
+fn facts(kind: factoryctl::driver::FileKind, uid: u32, mode: u32) -> factoryctl::driver::FileFacts {
+    factoryctl::driver::FileFacts { kind, uid, mode }
+}
+
+#[test]
+fn credentials_healthy_by_name_only() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+    // Only the files' own paths are asked for, one `lstat` each: never a folder.
+    let want: Vec<PathBuf> = w
+        .cfg
+        .home
+        .credentials
+        .iter()
+        .map(|id| cred_path(&w, &factoryctl::units::credential_file(id)))
+        .collect();
+    assert_eq!(*w.files.asked.borrow(), want);
+}
+
+#[test]
+fn credentials_row_table() {
+    use factoryctl::driver::FileKind::{File, Link, Other};
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let fix = "sudo factoryctl init credentials m39";
+    let rows: Vec<(&str, Result<_, std::io::ErrorKind>, Vec<&str>)> = vec![
+        (
+            "missing",
+            Err(NotFound),
+            vec![
+                "is missing",
+                "sudo install -m 0600 -o root -g root /dev/stdin",
+            ],
+        ),
+        (
+            "link",
+            Ok(facts(Link, 0, 0o777)),
+            vec!["is a link", "sudo rm"],
+        ),
+        (
+            "folder",
+            Ok(facts(Other, 0, 0o700)),
+            vec!["not a regular file"],
+        ),
+        (
+            "0640",
+            Ok(facts(File, 0, 0o640)),
+            vec!["mode 0640", "chmod 600"],
+        ),
+        (
+            "0604",
+            Ok(facts(File, 0, 0o604)),
+            vec!["mode 0604", "chmod 600"],
+        ),
+        (
+            "not root",
+            Ok(facts(File, 1000, 0o600)),
+            vec!["owned by user id 1000", "chown root:root"],
+        ),
+        ("closed", Err(PermissionDenied), vec!["cannot be read", fix]),
+    ];
+    for (row, answer, words) in rows {
+        let w = World::new();
+        let file = cred_path(&w, "gh-token");
+        w.files.set(&file, answer);
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+        let mut all = vec!["gh-token"];
+        all.extend(words);
+        assert!(
+            errs.iter().any(|e| all.iter().all(|x| e.contains(x))),
+            "row {row}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
+fn credentials_0400_passes() {
+    let w = World::new();
+    w.files.set(
+        &cred_path(&w, "gh-token"),
+        Ok(facts(factoryctl::driver::FileKind::File, 0, 0o400)),
+    );
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
 }

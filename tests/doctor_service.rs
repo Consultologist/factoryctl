@@ -121,7 +121,7 @@ impl World {
             "[user]\n",
             0o644,
         );
-        w.dir("/etc/factoryctl/credentials/m39", 0o700);
+        w.dir("/etc/factoryctl/credentials/m39", 0o710);
         for t in TOOLS.iter().chain(&[SYSTEMCTL]) {
             w.file(t, "\x7fELF\x02\x01\x01\0", 0o755);
         }
@@ -404,7 +404,46 @@ fn credentials_folder_0755_fails() {
     assert_fail(
         &out,
         "credentials folder",
-        &["0755", "sudo chmod 700 /etc/factoryctl/credentials/m39"],
+        &[
+            "0755",
+            "must be 0710",
+            "sudo factoryctl init credentials m39",
+        ],
+    );
+}
+
+/// D10: the old 0700 is a failure now, and so is a folder in another group.
+#[test]
+fn credentials_folder_0700_fails() {
+    let w = World::new();
+    w.chmod("/etc/factoryctl/credentials/m39", 0o700);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "credentials folder",
+        &[
+            "0700",
+            "must be 0710",
+            "sudo factoryctl init credentials m39",
+        ],
+    );
+}
+
+#[test]
+fn credentials_folder_wrong_group_fails() {
+    let mut w = World::new();
+    let me = nix::unistd::getgid().as_raw();
+    w.users.groups.retain(|g| g.0 != "factoryctl-drivers");
+    w.users
+        .groups
+        .push(("factoryctl-drivers".into(), me + 1, vec!["driver".into()]));
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "credentials folder",
+        &["has the group", "must be factoryctl-drivers"],
     );
 }
 

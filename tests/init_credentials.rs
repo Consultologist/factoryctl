@@ -1,10 +1,10 @@
 mod common;
 
-use common::fixture_build;
+use common::{FakeUsers, fixture_build};
 use factoryctl::init::credentials::init_credentials;
-use factoryctl::init::install::Target;
+use factoryctl::init::install::{Confirm, Target};
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 fn uid() -> u32 {
@@ -32,12 +32,50 @@ fn mode(p: &Path) -> u32 {
     fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
 }
 
+fn gid_of(p: &Path) -> u32 {
+    fs::symlink_metadata(p).unwrap().gid()
+}
+
+/// A group the test user is in, other than its primary one when there is such a group: the
+/// folders must come out with it, so a folder left in the primary group is seen.
+fn drivers_gid() -> u32 {
+    let primary = nix::unistd::getgid();
+    nix::unistd::getgroups()
+        .ok()
+        .and_then(|g| g.into_iter().find(|g| *g != primary))
+        .unwrap_or(primary)
+        .as_raw()
+}
+
+fn users_with_group() -> FakeUsers {
+    FakeUsers {
+        users: vec![],
+        groups: vec![("factoryctl-drivers".into(), drivers_gid(), vec![])],
+    }
+}
+
 fn run(env: &Env, base: &Path, ids: &[&str]) -> (Result<(), String>, String) {
+    run_with(
+        env,
+        base,
+        ids,
+        &users_with_group(),
+        &mut Confirm::NoTerminal,
+    )
+}
+
+fn run_with(
+    env: &Env,
+    base: &Path,
+    ids: &[&str],
+    users: &FakeUsers,
+    confirm: &mut Confirm,
+) -> (Result<(), String>, String) {
     let mut cfg = fixture_build(env.tmp.path());
     cfg.home.credentials = ids.iter().map(|s| s.to_string()).collect();
     let t = Target { base, owner: uid() };
     let mut out = Vec::new();
-    let r = init_credentials(&t, &cfg, &mut out);
+    let r = init_credentials(&t, &cfg, users, confirm, &mut out);
     (r, String::from_utf8(out).unwrap())
 }
 
@@ -56,14 +94,20 @@ fn cred(base: &Path) -> PathBuf {
 }
 
 #[test]
-fn folders_made_0700() {
+fn new_folders_are_0710_drivers() {
     let env = Env::new();
     let base = env.base();
     let (r, _) = run(&env, &base, &ALL);
     r.unwrap();
-    assert_eq!(mode(&cred(&base)), 0o700);
-    assert_eq!(mode(&cred(&base).join("m39")), 0o700);
-    assert_eq!(mode(&cred(&base).join("m39/ssh")), 0o700);
+    for f in [
+        cred(&base),
+        cred(&base).join("m39"),
+        cred(&base).join("m39/ssh"),
+    ] {
+        assert_eq!(mode(&f), 0o710, "{}", f.display());
+        assert_eq!(gid_of(&f), drivers_gid(), "{}", f.display());
+        assert_eq!(fs::symlink_metadata(&f).unwrap().uid(), uid());
+    }
 }
 
 #[test]
@@ -84,25 +128,106 @@ fn existing_right_folders_unchanged() {
     let (r, out) = run(&env, &base, &ALL);
     r.unwrap();
     assert!(out.contains("unchanged"), "{out}");
+    assert_eq!(mode(&cred(&base).join("m39")), 0o710);
+}
+
+/// Folders as an older build left them: root's, `0700`, the primary group.
+fn old_folders(base: &Path) {
+    for d in [
+        base.join("etc"),
+        base.join("etc/factoryctl"),
+        cred(base),
+        cred(base).join("m39"),
+        cred(base).join("m39/ssh"),
+    ] {
+        fs::create_dir_all(&d).unwrap();
+    }
+    for d in [
+        cred(base),
+        cred(base).join("m39"),
+        cred(base).join("m39/ssh"),
+    ] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for d in [base.join("etc"), base.join("etc/factoryctl")] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn existing_0700_asks_once_and_y_changes_them() {
+    let env = Env::new();
+    let base = env.base();
+    old_folders(&base);
+    let mut input: &[u8] = b"y\n";
+    let (r, out) = run_with(
+        &env,
+        &base,
+        &ALL,
+        &users_with_group(),
+        &mut Confirm::Ask(&mut input),
+    );
+    r.unwrap();
+    assert_eq!(out.matches("[y/N]").count(), 1, "{out}");
+    for f in [
+        cred(&base),
+        cred(&base).join("m39"),
+        cred(&base).join("m39/ssh"),
+    ] {
+        assert!(out.contains(&format!("  - {}\n", f.display())), "{out}");
+        assert_eq!(mode(&f), 0o710);
+        assert_eq!(gid_of(&f), drivers_gid());
+    }
+}
+
+#[test]
+fn existing_0700_n_leaves_them_and_errors() {
+    let env = Env::new();
+    let base = env.base();
+    old_folders(&base);
+    let mut input: &[u8] = b"n\n";
+    let (r, _) = run_with(
+        &env,
+        &base,
+        &ALL,
+        &users_with_group(),
+        &mut Confirm::Ask(&mut input),
+    );
+    assert!(r.unwrap_err().contains("nothing was changed"));
+    assert_eq!(mode(&cred(&base).join("m39")), 0o700);
+    assert_eq!(mode(&cred(&base)), 0o700);
+}
+
+#[test]
+fn existing_0700_without_a_terminal_is_refused_naming_the_folders() {
+    let env = Env::new();
+    let base = env.base();
+    old_folders(&base);
+    let (r, _) = run(&env, &base, &ALL);
+    let e = r.unwrap_err();
+    for f in [
+        cred(&base),
+        cred(&base).join("m39"),
+        cred(&base).join("m39/ssh"),
+    ] {
+        assert!(e.contains(&f.display().to_string()), "{e}");
+    }
+    assert!(e.contains("terminal"), "{e}");
     assert_eq!(mode(&cred(&base).join("m39")), 0o700);
 }
 
 #[test]
-fn existing_0755_refused_not_changed() {
+fn missing_group_refused() {
     let env = Env::new();
     let base = env.base();
-    fs::create_dir_all(cred(&base)).unwrap();
-    for d in [base.join("etc"), base.join("etc/factoryctl"), cred(&base)] {
-        fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let (r, _) = run(&env, &base, &ALL);
+    let none = FakeUsers {
+        users: vec![],
+        groups: vec![],
+    };
+    let (r, _) = run_with(&env, &base, &ALL, &none, &mut Confirm::NoTerminal);
     let e = r.unwrap_err();
-    assert!(
-        e.contains("sudo chmod 0700") && e.contains("etc/factoryctl/credentials"),
-        "{e}"
-    );
-    assert_eq!(mode(&cred(&base)), 0o755);
-    assert!(!cred(&base).join("m39").exists());
+    assert!(e.contains("sudo factoryctl init accounts m39 first"), "{e}");
+    assert!(!cred(&base).exists());
 }
 
 #[test]

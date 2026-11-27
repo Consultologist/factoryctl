@@ -4,7 +4,7 @@
 
 use super::report::Report;
 use super::sys::{Sys, Users, UsersHomes};
-use crate::config::{BuildConfig, check_accounts};
+use crate::config::{BuildConfig, DRIVERS_GROUP, check_accounts};
 use crate::state::StatePaths;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 
 /// The share of a file system in use above which `disk` warns.
 const DISK_WARN_PERCENT: u64 = 85;
-const DRIVERS_GROUP: &str = "factoryctl-drivers";
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, paths: &StatePaths, r: &mut Report) {
     accounts(sys, cfg, r);

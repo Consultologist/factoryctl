@@ -278,3 +278,48 @@ impl factoryctl::doctor::sys::Runner for ScriptedRunner {
             .unwrap_or_else(|| Err(format!("ScriptedRunner: nothing scripted for {line}")))
     }
 }
+
+/// The credential files as `run`'s `credentials` check sees them: a table of what `lstat` says,
+/// every path not in it a healthy credential (a regular file of root's, `0600`). It can only
+/// `lstat`, so a check that opened a file or listed a folder would not compile against it; the
+/// paths asked for are recorded.
+#[derive(Default)]
+pub struct FakeFiles {
+    table: std::cell::RefCell<
+        Vec<(
+            std::path::PathBuf,
+            Result<factoryctl::driver::FileFacts, std::io::ErrorKind>,
+        )>,
+    >,
+    pub asked: std::cell::RefCell<Vec<std::path::PathBuf>>,
+}
+
+impl FakeFiles {
+    pub fn set(
+        &self,
+        path: &Path,
+        answer: Result<factoryctl::driver::FileFacts, std::io::ErrorKind>,
+    ) {
+        let mut t = self.table.borrow_mut();
+        t.retain(|(p, _)| p != path);
+        t.push((path.to_path_buf(), answer));
+    }
+    pub fn healthy() -> factoryctl::driver::FileFacts {
+        factoryctl::driver::FileFacts {
+            kind: factoryctl::driver::FileKind::File,
+            uid: 0,
+            mode: 0o600,
+        }
+    }
+}
+
+impl factoryctl::driver::Lstat for FakeFiles {
+    fn lstat(&self, path: &Path) -> std::io::Result<factoryctl::driver::FileFacts> {
+        self.asked.borrow_mut().push(path.to_path_buf());
+        match self.table.borrow().iter().find(|(p, _)| p == path) {
+            Some((_, Ok(f))) => Ok(*f),
+            Some((_, Err(k))) => Err(std::io::Error::from(*k)),
+            None => Ok(FakeFiles::healthy()),
+        }
+    }
+}

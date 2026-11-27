@@ -10,8 +10,8 @@ mod probe;
 
 pub use area::{Next, area_pass};
 pub use preflight::{
-    ConfigMeta, Named, Preflight, READ_ONLY_CHECKS, Refusal, SystemMeta, preflight,
-    read_only_checks,
+    ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
+    SystemLstat, SystemMeta, preflight, read_only_checks,
 };
 pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
 

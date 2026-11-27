@@ -219,9 +219,9 @@ umask 022
 C=/etc/factoryctl/credentials/m39
 T=/etc/factoryctl/templates/m39
 
-# The credentials: root 0700, files 0600. Placeholder tokens; the deploy keys and the signing key
+# The credentials: folders root:factoryctl-drivers 0710 (D10), files 0600. Placeholder tokens; the deploy keys and the signing key
 # made here, in the throwaway container, never anywhere else.
-install -d -m 0700 /etc/factoryctl/credentials "$C" "$C/ssh"
+install -d -m 0710 -g factoryctl-drivers /etc/factoryctl/credentials "$C" "$C/ssh"
 umask 077
 printf 'placeholder-claude-token\n' > "$C/claude-token"
 printf 'placeholder-gh-token\n' > "$C/gh-token"
@@ -1005,8 +1005,8 @@ check "D3. the root rows: ✓ passwords: driver, builder locked" grep -qxF "✓ 
 check "D3. the root rows: the sudo line (sudo-rs, the default alternative): ✓ sudo: driver, builder cannot use sudo" \
     grep -qxF "✓ sudo: driver, builder cannot use sudo" "$WORK/doctor-root.out"
 check "D3. the root rows: ✓ credential files" grep -q '^✓ credential files: claude-token, gh-token, signing-key, ssh/github-m39, ssh/github-Repo.x$' "$WORK/doctor-root.out"
-check "D3. the driver half behind /etc/factoryctl/credentials (root 0700): a warning naming the root half, not a ✗" \
-    sh -c "grep -qxF '! credentials folder: /etc/factoryctl/credentials/m39 cannot be seen as driver (a folder above it is closed to it); the root half checks it: sudo factoryctl doctor m39' '$WORK/doctor-root.out' && ! grep -q '^✗ credentials folder' '$WORK/doctor-root.out'"
+check "D3/D10. the driver half through /etc/factoryctl/credentials (0710 root:factoryctl-drivers): ✓ credentials folder, and run's ✓ credentials (each file by name)" \
+    sh -c "grep -qE '^✓ credentials folder' '$WORK/doctor-root.out' && grep -qE '^✓ credentials( |\$)' '$WORK/doctor-root.out'"
 # The sudo wording of both implementations Ubuntu 26.04 has, each with the build user in the
 # sudo group and out of it.
 for alt in /usr/lib/cargo/bin/sudo /usr/bin/sudo.ws; do
@@ -1107,10 +1107,27 @@ check "D9. a credential file with mode 0644 fails the root half, naming it and t
 check "D9. restored to 0600: ✓ credential files" glob "$cred_back" '✓ credential files: *'
 as_root "chmod 0755 $CREDS"
 dir_line=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* credential files' || true)
+as_root "chmod 0710 $CREDS"
+say "   the credentials folder at 0755: $dir_line"
+check "D9. the credentials folder itself at 0755: the root half fails naming it and 0710" \
+    glob "$dir_line" "✗ credential files: $CREDS has mode 0755; it must be 0710*"
+
+# D10: a credential file at 0640 (group-readable by the drivers' group): run's credentials check, in
+# doctor's run section as the driver user, fails it by name; restored, it passes.
+as_root "chmod 0640 $CREDS/claude-token"
+d10_line=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* credentials(:|$)' || true)
+as_root "chmod 0600 $CREDS/claude-token"
+d10_back=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* credentials(:|$)' || true)
+say "   claude-token at 0640: $d10_line"
+check "D10. a credential file at 0640: the driver half's credentials row fails it, naming the file and mode" \
+    glob "$d10_line" "✗ credentials: the credential claude-token ($CREDS/claude-token) has mode 0640*chmod 600*"
+check "D10. restored to 0600: ✓ credentials" glob "$d10_back" '✓ credentials*'
+# An old 0700 folder: the driver half fails it naming init credentials.
 as_root "chmod 0700 $CREDS"
-say "   the credentials folder at 0755 (its parent root 0700): $dir_line"
-check "D9. the credentials folder itself at 0755: the root half fails naming it (the driver half cannot see it)" \
-    glob "$dir_line" "✗ credential files: $CREDS has mode 0755; it must be 0700*sudo chmod 700 $CREDS"
+d10_old=$(as_root 'factoryctl doctor m39' 2>&1 | grep -E '^[^ ]* credentials folder' || true)
+as_root "chmod 0710 $CREDS"
+check "D10. the folder at the old 0700: the driver half's credentials folder row fails it" \
+    glob "$d10_old" "✗ credentials folder: $CREDS has mode 0700; it must be 0710*sudo factoryctl init credentials m39"
 
 # D6: an accept request pending (accept config, no staged copy): doctor does not connect.
 request=$(accept)
@@ -1269,13 +1286,13 @@ check "I5. init units: exit 0, both units written, and doctor m40's units row ha
     sh -c "[ '$INIT_RC' = 0 ] && docker exec '$NAME' test -f /etc/systemd/system/factoryctl-session-m40.socket && docker exec '$NAME' test -f '/etc/systemd/system/factoryctl-session-m40@.service'" 
 check "I5. doctor m40: ✓ units" starts_with "$units_row" "✓ units"
 
-# I6: init credentials makes the folders root 0700, lists what is missing; with the files placed
+# I6: init credentials makes the folders root:factoryctl-drivers 0710, lists what is missing; with the files placed
 # the root half's credential files row passes.
 init_run init-creds root credentials m40
 cred_modes=$(in_c stat -c '%n %U:%G %a' /etc/factoryctl/credentials /etc/factoryctl/credentials/m40 /etc/factoryctl/credentials/m40/ssh | tr '\n' ';')
 say "   folders: $cred_modes"
-check "I6. init credentials: exit 0, the folders root:root 0700" \
-    [ "$INIT_RC $cred_modes" = "0 /etc/factoryctl/credentials root:root 700;/etc/factoryctl/credentials/m40 root:root 700;/etc/factoryctl/credentials/m40/ssh root:root 700;" ]
+check "I6. init credentials: exit 0, the folders root:factoryctl-drivers 0710" \
+    [ "$INIT_RC $cred_modes" = "0 /etc/factoryctl/credentials root:factoryctl-drivers 710;/etc/factoryctl/credentials/m40 root:factoryctl-drivers 710;/etc/factoryctl/credentials/m40/ssh root:factoryctl-drivers 710;" ]
 missing_ok() {
     local id
     for id in claude-token gh-token signing-key ssh-github-m39 ssh-github-Repo.x; do
@@ -1291,6 +1308,19 @@ creds_placed_ok() {
     [ "$INIT_RC" = 0 ] && ! grep -q missing "$WORK/init-creds-again.out" && starts_with "$cred_row" "✓ credential files"
 }
 check "I6. with the files placed: init credentials lists them present, and doctor m40: ✓ credential files" creds_placed_ok
+
+# D10: a folder an older build left at 0700 is changed only after asking: refused without a terminal
+# (named, unchanged), changed at one.
+as_root 'chmod 0700 /etc/factoryctl/credentials/m40'
+init_run init-creds-old root credentials m40
+old_mode=$(in_c stat -c '%a' /etc/factoryctl/credentials/m40)
+check "I6/D10. init credentials, a 0700 folder, no terminal: exit 1, names the folder, unchanged" \
+    sh -c "[ '$INIT_RC' = 1 ] && grep -q '/etc/factoryctl/credentials/m40' '$WORK/init-creds-old.out' && [ '$old_mode' = 700 ]"
+docker exec -i -w / "$NAME" script -qec 'factoryctl init credentials m40' /dev/null <<<"y" >"$WORK/init-creds-old-tty.out" 2>&1 || true
+say "   init credentials at a terminal, y:"
+sed 's/^/   | /' "$WORK/init-creds-old-tty.out"
+check "I6/D10. at a terminal, y: the folder is root:factoryctl-drivers 0710" \
+    [ "$(in_c stat -c '%U:%G %a' /etc/factoryctl/credentials/m40)" = "root:factoryctl-drivers 710" ]
 
 # I7: init settings keeps an owner's key and sets the guard's entries and the builds' plugins.
 # The container has no managed settings of its own; this one is made by hand, with an owner key
@@ -1404,11 +1434,10 @@ done
 for row in 'git system config' units socket 'managed settings' 'runtime folder'; do
     check "S2. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
 done
-# Ruling: the driver half cannot see the credentials folder in the container (/etc/factoryctl/credentials
-# is root 0700 above it), so its 'credentials folder' row is '!' and names the root half; the root
-# half's check of the folder is its 'credential files' row, which passes once the files are placed.
-check "S2. doctor m41: ✓ credential files (the root half's check of the credentials folder; the driver half's 'credentials folder' row is '!', as for m39)" \
-    grep -qE '^✓ credential files' "$WORK/doctor-m41.out"
+# D10: the folders are 0710 root:factoryctl-drivers, so the driver half sees the folder and the
+# files by name; the root half's 'credential files' row passes once the files are placed.
+check "S2. doctor m41: ✓ credential files (the root half), ✓ credentials folder and ✓ credentials (the driver half, D10)" \
+    sh -c "grep -qE '^✓ credential files' '$WORK/doctor-m41.out' && grep -qE '^✓ credentials folder' '$WORK/doctor-m41.out' && grep -qE '^✓ credentials( |\$)' '$WORK/doctor-m41.out'"
 
 
 # S3: the driver user's read access: the ACL lines.

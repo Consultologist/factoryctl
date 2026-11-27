@@ -15,11 +15,8 @@ use super::report::Report;
 use super::root::root_rows;
 use super::sys::{GroupEnd, Sys, UserInfo, Users, wait_group};
 use crate::commands::Style;
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, DRIVERS_GROUP};
 use crate::service::escape_controls;
-
-/// The group whose members may reach the session socket; the driver user must be in it.
-const DRIVERS_GROUP: &str = "factoryctl-drivers";
 
 /// The exit code of a child that could still become root after the drop: it never execs.
 const STILL_ROOT: i32 = 126;

@@ -195,6 +195,7 @@ pub(crate) fn with_real_preflight<T>(
         paths,
         config_path: &config_path,
         lock_dir: &lock_dir,
+        files: &crate::driver::SystemLstat,
     };
     f(&p)
 }

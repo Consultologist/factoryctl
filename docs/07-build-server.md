@@ -283,7 +283,7 @@ fresh build:
 | Path | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
-| `/etc/factoryctl/credentials/<build>/` | root `0700`, files `0600` | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
+| `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers` `0710` (the driver user opens a file by its name, never lists the folder; **Decided**, D10, the owner, 2026-11-26), files `0600` root | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
 | `/usr/local/bin/claude` | root, not writable by group or others, its folders too | Claude Code, root-owned outside the home, auto-update off; how its native single binary is installed so is *to verify* ([10](10-open-questions.md#still-to-test)) |
 | toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions | found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 

@@ -60,6 +60,10 @@ pub fn check_accounts(cfg: &BuildConfig, homes: &dyn HomeLookup) -> Result<(), S
 pub const TEMPLATES_ROOT: &str = "/etc/factoryctl/templates";
 /// The group whose members may start sessions through a build's socket.
 pub const DRIVERS_GROUP: &str = "factoryctl-drivers";
+/// The mode of the credentials folders (`<root>`, `<root>/<build>`, `<root>/<build>/ssh`): root's,
+/// group `factoryctl-drivers`. The driver user opens a file by its name, never lists a folder
+/// (D10, 2026-11-26). The files stay `0600` root's.
+pub const CREDENTIALS_MODE: u32 = 0o710;
 /// Where the root-only credentials live: `<root>/<build>`.
 pub const CREDENTIALS_ROOT: &str = "/etc/factoryctl/credentials";
 

@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::config::{BuildConfig, HomeLookup, check_accounts};
+use crate::config::{BuildConfig, DRIVERS_GROUP, HomeLookup, check_accounts};
 use crate::github::writes::{ensure_integration_branch, ensure_labels, token_login};
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
@@ -25,6 +25,49 @@ use super::{ProcessProbe, Tamper};
 
 /// The variable that would move sessions' billing to the API (docs/04 check 3).
 const API_KEY: &str = "ANTHROPIC_API_KEY";
+
+/// What `lstat` says of a path, for the `credentials` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts {
+    pub kind: FileKind,
+    pub uid: u32,
+    /// The permission bits (`st_mode & 0o7777`).
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Link,
+    Other,
+}
+
+/// `lstat` and nothing else: the `credentials` check can name a file and never open one or list
+/// a folder, because this is all it is given.
+pub trait Lstat {
+    fn lstat(&self, path: &Path) -> io::Result<FileFacts>;
+}
+
+pub struct SystemLstat;
+
+impl Lstat for SystemLstat {
+    fn lstat(&self, path: &Path) -> io::Result<FileFacts> {
+        let m = std::fs::symlink_metadata(path)?;
+        let t = m.file_type();
+        let kind = if t.is_symlink() {
+            FileKind::Link
+        } else if t.is_file() {
+            FileKind::File
+        } else {
+            FileKind::Other
+        };
+        Ok(FileFacts {
+            kind,
+            uid: m.uid(),
+            mode: m.mode() & 0o7777,
+        })
+    }
+}
 
 /// What preflight needs to know about the config file and the users.
 pub trait ConfigMeta {
@@ -93,6 +136,8 @@ pub struct Preflight<'a> {
     pub config_path: &'a Path,
     /// Where the lock is taken: `/run/user/<uid>/factoryctl` in production.
     pub lock_dir: &'a Path,
+    /// How the `credentials` check looks at the credential files: `lstat` by name.
+    pub files: &'a dyn Lstat,
 }
 
 /// Why the checks refused the run.
@@ -197,6 +242,11 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
+        name: "credentials",
+        run: credentials,
+        read_only: true,
+    },
+    Check {
         name: "checkout",
         run: checkout,
         read_only: true,
@@ -261,6 +311,7 @@ const CONFIG: &str = "config";
 pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
+    "credentials",
     "checkout",
     "driver token",
     "stop file",
@@ -509,6 +560,85 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
              instead of the subscription. Unset it (`unset {API_KEY}`) and remove it from the \
              driver user's profile and service environment."
         ));
+    }
+}
+
+/// Each credential the config implies is there, by name (D10): a regular file of root's with no
+/// group or other permission bit. Only `lstat` is used, so the driver user, who may open a file of
+/// the folder by name but never list it, learns what is wrong without reading a credential.
+fn credentials(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let build = &p.cfg.name;
+    let dir = p.cfg.credentials_dir();
+    let fix_folders = format!("sudo factoryctl init credentials {build}");
+    let mut said: Vec<String> = Vec::new();
+    for id in &p.cfg.home.credentials {
+        let file = crate::units::credential_file(id);
+        let path = dir.join(&file);
+        let shown = path.display();
+        let found = match p.files.lstat(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let folder_gone = matches!(
+                    p.files.lstat(&dir),
+                    Err(ref e) if e.kind() == io::ErrorKind::NotFound
+                );
+                let msg = if folder_gone {
+                    format!(
+                        "the credentials folder {} does not exist, so {id} cannot be loaded. \
+                         Run: {fix_folders}",
+                        dir.display()
+                    )
+                } else {
+                    format!(
+                        "the credential {id} is missing ({shown}). Put {} there, from the \
+                         machine that holds it: sudo install -m 0600 -o root -g root \
+                         /dev/stdin {shown}",
+                        crate::init::credentials::source(id)
+                    )
+                };
+                if !said.contains(&msg) {
+                    said.push(msg.clone());
+                    problems.push(msg);
+                }
+                continue;
+            }
+            Err(e) => {
+                let msg = format!(
+                    "the credential {id} ({shown}) cannot be read ({e}): the driver user must \
+                     reach it by name through folders of mode 0710, group {DRIVERS_GROUP}. Run: \
+                     {fix_folders}"
+                );
+                if !said.contains(&msg) {
+                    said.push(msg.clone());
+                    problems.push(msg);
+                }
+                continue;
+            }
+        };
+        if found.kind == FileKind::Link {
+            problems.push(format!(
+                "the credential {id} ({shown}) is a link, which is never followed. Replace it \
+                 with a regular file: sudo rm {shown}, then sudo install -m 0600 -o root -g root \
+                 /dev/stdin {shown}"
+            ));
+        } else if found.kind != FileKind::File {
+            problems.push(format!(
+                "the credential {id} ({shown}) is not a regular file. Remove it, then run: sudo \
+                 factoryctl init credentials {build}"
+            ));
+        } else if found.uid != 0 {
+            problems.push(format!(
+                "the credential {id} ({shown}) is owned by user id {}, not root. Run: sudo chown \
+                 root:root {shown}",
+                found.uid
+            ));
+        } else if found.mode & 0o077 != 0 {
+            problems.push(format!(
+                "the credential {id} ({shown}) has mode {:04o}; the driver user could read it. \
+                 Run: sudo chmod 600 {shown}",
+                found.mode
+            ));
+        }
     }
 }
 

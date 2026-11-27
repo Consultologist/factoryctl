@@ -915,6 +915,15 @@ code. The gate would refuse the PR later, but the workflow has already run. So:
 - `doctor` checks there are no repository-level secrets in those repositories: listing them needs
   Secrets: read, which the driver token has, read-only, names only (**Decided**, question 21).
 
+**The credentials folders: `0710 root:factoryctl-drivers` (Decided, D10, the owner, 2026-11-26).**
+The driver user can open a file by the name the config implies, never list a folder, so `run` and
+`doctor` can tell a missing or loose credential before a long run starts. The files stay `0600`
+root's. The cost: the driver user learns each file's existence, size and times (it already holds
+the merge token). A file an admin left group-readable would be readable by the driver user;
+`run`'s `credentials` check and `doctor` fail on it (no group or other bit allowed), and the root
+half fails a folder with any other mode or group. The build user is never in the group
+(`doctor` checks it).
+
 ### 9. Comments from strangers
 
 **Decided (A8):** the repository is public (branch rulesets need it on the Free plan), so anyone with

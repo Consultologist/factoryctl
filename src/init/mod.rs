@@ -107,10 +107,12 @@ pub fn config_ask(
 pub fn init_credentials_installed(
     t: &Target,
     build: &str,
+    users: &dyn crate::doctor::sys::Users,
+    confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let cfg = install::load_installed_build(t, build)?;
-    credentials::init_credentials(t, &cfg, out)
+    credentials::init_credentials(t, &cfg, users, confirm, out)
 }
 
 /// `init accounts <build>`: load the installed config (no account is read), then
@@ -209,7 +211,18 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             config_ask(&t, &build, &mut input, &mut std::io::stdout())
         }
         InitCommand::Credentials { build } => {
-            return match init_credentials_installed(&t, &build, &mut std::io::stdout()) {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
+            return match init_credentials_installed(
+                &t,
+                &build,
+                &crate::doctor::sys::SystemUsers,
+                &mut confirm,
+                &mut std::io::stdout(),
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             };

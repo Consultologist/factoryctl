@@ -57,7 +57,7 @@ fn all_three(base: &Path) -> Vec<(&'static str, Result<(), String>)> {
         ),
         (
             "credentials",
-            init_credentials_installed(&t, "m39", &mut out),
+            init_credentials_installed(&t, "m39", &users, &mut Confirm::NoTerminal, &mut out),
         ),
         (
             "settings",
@@ -122,7 +122,9 @@ fn not_installed_is_told_from_invalid() {
         owner: uid(),
     };
     let mut out = Vec::new();
-    let e = init_credentials_installed(&t, "m39", &mut out).unwrap_err();
+    let users = healthy_users();
+    let e = init_credentials_installed(&t, "m39", &users, &mut Confirm::NoTerminal, &mut out)
+        .unwrap_err();
     assert!(e.contains("not installed"), "{e:?}");
     assert!(e.contains("sudo factoryctl init config"), "{e:?}");
     let e = init_units_installed(
@@ -136,7 +138,8 @@ fn not_installed_is_told_from_invalid() {
     assert!(e.contains("not installed"), "{e:?}");
 
     fs::write(base.join("etc/factoryctl/builds/m39.toml"), "not = [toml").unwrap();
-    let e = init_credentials_installed(&t, "m39", &mut out).unwrap_err();
+    let e = init_credentials_installed(&t, "m39", &users, &mut Confirm::NoTerminal, &mut out)
+        .unwrap_err();
     assert!(!e.contains("not installed"), "{e:?}");
     assert!(e.contains("is installed but invalid"), "{e:?}");
     assert!(e.contains("m39.toml"), "{e:?}");

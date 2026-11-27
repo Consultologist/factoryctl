@@ -9,7 +9,7 @@ use super::probe::{
 use super::report::Report;
 use super::sys::Sys;
 use crate::commands::version::TESTED_CLAUDE_CODE;
-use crate::config::{BuildConfig, load_all};
+use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP, load_all};
 use crate::guard::CONFIG_DIR;
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
 use crate::service::root_step::check_read_only_source;
@@ -20,7 +20,6 @@ use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
-const DRIVERS_GROUP: &str = "factoryctl-drivers";
 const GIT: &str = "/usr/bin/git";
 const GITCONFIG: &str = "/etc/gitconfig";
 const REINSTALL: &str = "the installed unit differs from what factoryctl renders for this config: reinstall it \
@@ -241,7 +240,7 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let shown = cfg.credentials_dir().to_string_lossy().into_owned();
     let problem = match lstat(&sys.at(&shown)) {
         // A folder above it closed to the driver user (`/etc/factoryctl/credentials` root
-        // `0700`, as the container test makes it): say only what was not seen, never tell the
+        // `0700`, as an older install left it): say only what was not seen, never tell the
         // owner to open it. The root half's `credential files` row checks the folder, its
         // parent and its files.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -257,25 +256,43 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         }
         Err(e) => Some(cannot(&shown, &e)),
         Ok(None) => Some(format!(
-            "{shown} does not exist. Make it: sudo install -d -m 700 -o root -g root {shown}"
+            "{shown} does not exist. Make it: sudo factoryctl init credentials {}",
+            cfg.name
         )),
         Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
             "{shown} is a link, which is never followed. Replace it with a root-owned folder \
-             (mode 0700)."
+             (mode 0710, group {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if !m.is_dir() => Some(format!(
-            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+             {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
             "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
             m.uid()
         )),
-        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-            "{shown} has mode {:04o}; it must be 0700, so only root reads the credentials. Run: \
-             sudo chmod 700 {shown}",
-            m.mode() & 0o7777
+        Ok(Some(m)) if m.mode() & 0o7777 != CREDENTIALS_MODE => Some(format!(
+            "{shown} has mode {:04o}; it must be 0710, so the driver user opens a credential by \
+             name and never lists the folder. Run: sudo factoryctl init credentials {}",
+            m.mode() & 0o7777,
+            cfg.name
         )),
-        Ok(Some(_)) => None,
+        Ok(Some(m)) => match sys.users.group_gid(DRIVERS_GROUP) {
+            None => Some(format!(
+                "the group {DRIVERS_GROUP} does not exist, so {shown}'s group cannot be checked. \
+                 Run: sudo factoryctl init accounts {}",
+                cfg.name
+            )),
+            Some(gid) if gid != m.gid() => Some(format!(
+                "{shown} has the group {}; it must be {DRIVERS_GROUP}, so the driver user can \
+                 open a credential by name. Run: sudo factoryctl init credentials {}",
+                sys.users
+                    .group_name(m.gid())
+                    .unwrap_or_else(|| m.gid().to_string()),
+                cfg.name
+            )),
+            Some(_) => None,
+        },
     };
     match problem {
         None => r.pass("credentials folder", ""),

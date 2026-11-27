@@ -65,6 +65,18 @@ struct World {
     now: OffsetDateTime,
 }
 
+/// The files a test makes have the test's group: let that be `factoryctl-drivers`.
+fn drivers_group_is_mine(mut users: FakeUsers) -> FakeUsers {
+    let my_gid = nix::unistd::getgid().as_raw();
+    users
+        .groups
+        .retain(|g| g.0 != "factoryctl-drivers" && g.1 != my_gid);
+    users
+        .groups
+        .push(("factoryctl-drivers".into(), my_gid, vec!["driver".into()]));
+    users
+}
+
 fn sshd_t() -> &'static str {
     "port 22\nauthenticationmethods publickey,keyboard-interactive\nallowusers driver@127.0.0.1\nallowusers builder@localhost\n"
 }
@@ -90,7 +102,7 @@ impl World {
             _cfg_dir: cfg_dir,
             root,
             cfg,
-            users: healthy_users(),
+            users: drivers_group_is_mine(healthy_users()),
             runner: RootRunner {
                 inner: ScriptedRunner::new(),
                 gpg: None,
@@ -126,8 +138,8 @@ impl World {
             "ssh-ed25519 AAAA\n",
             0o644,
         );
-        w.dir(CREDS, 0o700);
-        w.chmod(PARENT, 0o700);
+        w.dir(CREDS, 0o710);
+        w.chmod(PARENT, 0o710);
         w.file(&format!("{CREDS}/claude-token"), TOKEN, 0o600);
         w.file(&format!("{CREDS}/gh-token"), "ghp_SECRET", 0o600);
         w.file(
@@ -135,7 +147,7 @@ impl World {
             "-----BEGIN PGP PRIVATE KEY BLOCK-----\nSECRET\n",
             0o600,
         );
-        w.dir(&format!("{CREDS}/ssh"), 0o700);
+        w.dir(&format!("{CREDS}/ssh"), 0o710);
         for alias in ["blazor", "package-format", "agents", "provenance"] {
             w.file(&format!("{CREDS}/ssh/{alias}"), "SECRET key", 0o600);
         }
@@ -594,8 +606,8 @@ fn credentials_dir_0755_fails() {
     let lines = lines_of(&out, "credential files");
     assert_eq!(lines.len(), 1, "{out}");
     assert!(
-        lines[0].contains(&format!("{CREDS} has mode 0755; it must be 0700"))
-            && lines[0].contains(&format!("sudo chmod 700 {CREDS}")),
+        lines[0].contains(&format!("{CREDS} has mode 0755; it must be 0710"))
+            && lines[0].contains("sudo factoryctl init credentials m39"),
         "{out}"
     );
 }
@@ -622,7 +634,7 @@ fn credentials_parent_builder_owned_fails() {
     // A parent of another user's, mode 0700: the driver half sees only Permission denied, so
     // this row must name it.
     let w = World::new();
-    w.chmod(PARENT, 0o700);
+    w.chmod(PARENT, 0o710);
     let other = nix::unistd::getuid().as_raw() + 1;
     let (out, failed) = w.rows_owned_by(other);
     assert!(failed);
@@ -647,8 +659,8 @@ fn credentials_parent_group_writable_fails() {
     let lines = lines_of(&out, "credential files");
     assert_eq!(lines.len(), 1, "{out}");
     assert!(
-        lines[0].contains(&format!("{PARENT} has mode 0775; it must be 0700"))
-            && lines[0].contains(&format!("sudo chmod 0700 {PARENT}")),
+        lines[0].contains(&format!("{PARENT} has mode 0775; it must be 0710"))
+            && lines[0].contains(&format!("sudo chmod 710 {PARENT}")),
         "{out}"
     );
 }
@@ -663,20 +675,63 @@ fn credentials_parent_0755_fails() {
     assert_eq!(lines.len(), 1, "{out}");
     assert!(
         lines[0].starts_with("✗ credential files: ")
-            && lines[0].contains(&format!("{PARENT} has mode 0755; it must be 0700"))
-            && lines[0].contains(&format!("sudo chmod 0700 {PARENT}")),
+            && lines[0].contains(&format!("{PARENT} has mode 0755; it must be 0710"))
+            && lines[0].contains(&format!("sudo chmod 710 {PARENT}")),
         "{out}"
     );
 }
 
 #[test]
-fn credentials_parent_0700_passes() {
+fn credentials_parent_0710_passes() {
     let w = World::new();
-    w.chmod(PARENT, 0o700);
+    w.chmod(PARENT, 0o710);
     let (out, _) = w.rows();
     let lines = lines_of(&out, "credential files");
     assert_eq!(lines.len(), 1, "{out}");
     assert!(lines[0].starts_with("✓ credential files: "), "{out}");
+}
+
+/// D10: an old 0700 folder (or any mode but 0710) fails, naming the new mode and group.
+#[test]
+fn credentials_folders_0700_fail_naming_the_new_mode() {
+    for p in [PARENT, CREDS, &format!("{CREDS}/ssh")] {
+        let w = World::new();
+        w.chmod(p, 0o700);
+        let (out, failed) = w.rows();
+        assert!(failed, "{out}");
+        let lines = lines_of(&out, "credential files");
+        assert!(
+            lines.iter().any(|l| l.starts_with("✗")
+                && l.contains(&format!("{p} has mode 0700; it must be 0710"))
+                && l.contains("sudo factoryctl init credentials m39")),
+            "{out}"
+        );
+    }
+}
+
+/// D10: the group must be factoryctl-drivers, whichever folder.
+#[test]
+fn credentials_folders_wrong_group_fail() {
+    // Every folder has the test's group here, so the first problem named is the parent's, then
+    // the build folder's (ssh/ is not reached through a folder that failed).
+    for p in [PARENT, CREDS] {
+        let mut w = World::new();
+        // The files have the test's group; make factoryctl-drivers another gid.
+        let me = nix::unistd::getgid().as_raw();
+        w.users.groups.retain(|g| g.0 != "factoryctl-drivers");
+        w.users
+            .groups
+            .push(("factoryctl-drivers".into(), me + 1, vec!["driver".into()]));
+        let (out, failed) = w.rows();
+        assert!(failed, "{p}: {out}");
+        let lines = lines_of(&out, "credential files");
+        assert!(
+            lines.iter().any(|l| l.starts_with("✗")
+                && l.contains(&format!("{p} has the group"))
+                && l.contains("it must be factoryctl-drivers")),
+            "{p}: {out}"
+        );
+    }
 }
 
 #[test]

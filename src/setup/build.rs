@@ -66,7 +66,9 @@ fn deploy_key_block(v: &Values, k: &DeployKey, lines: &mut Vec<Line>) {
 fn credentials_step(v: &Values) -> Step {
     let n = v.q(&v.build);
     let mut lines = vec![
-        text("This makes the folders and lists each credential the config names that is missing."),
+        text(
+            "This makes the folders (root's, mode 0710, group factoryctl-drivers: the driver user opens a file by its name and never lists the folder; an old 0700 folder is changed after it asks) and lists each credential the config names that is missing. Each file is root's, mode 0600.",
+        ),
         cmd(format!("sudo factoryctl init credentials {n}")),
     ];
     if v.deploy_keys
@@ -144,6 +146,7 @@ fn credentials_step(v: &Values) -> Step {
         check: Check::Rows(vec![
             "credentials folder",
             "credential files",
+            "credentials",
             "claude token age",
             "signing key",
             "driver token",

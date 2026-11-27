@@ -1,20 +1,28 @@
-//! `init credentials <build>`: the build's empty credentials folders (root's, exactly `0700`) and
+//! `init credentials <build>`: the build's empty credentials folders (root's, exactly `0710`, group
+//! `factoryctl-drivers`: the driver user opens a file by name, never lists the folder) and
 //! a list of which credential files are present. A credential is only ever looked at with
 //! `lstat`: never opened, never sized, never shown (R9).
 
-use super::install::{Target, check_folders};
-use crate::config::BuildConfig;
+use super::install::{Confirm, Target, check_folders};
+use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP};
+use crate::doctor::sys::Users;
 use crate::units::credential_file;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
-const MODE: u32 = 0o700;
+/// What one folder needs.
+enum Folder {
+    Missing,
+    Right,
+    /// Exists, as a folder of the owner's, with another mode or group.
+    Change,
+}
 
-/// One folder. An existing one must be a folder (not a link) of `t.owner`, exactly `0700`, and is
-/// never changed; a missing one is made `0700` at creation. `Ok(true)` when it was made.
-fn credentials_folder(t: &Target, path: &Path) -> Result<bool, String> {
+/// Looks at one folder: an existing one must be a folder (not a link) of `t.owner`. Its mode and
+/// group (`0710`, `gid`) are compared, never changed here.
+fn inspect(t: &Target, path: &Path, gid: u32) -> Result<Folder, String> {
     let shown = path.display();
     match fs::symlink_metadata(path) {
         Ok(m) => {
@@ -38,29 +46,27 @@ fn credentials_folder(t: &Target, path: &Path) -> Result<bool, String> {
                     t.owner
                 ));
             }
-            let mode = m.mode() & 0o7777;
-            if mode != MODE {
-                return Err(format!(
-                    "{shown} has mode {mode:04o}, not 0700: it holds credentials, and init never \
-                     changes an existing folder. `sudo chmod 0700 {shown}`."
-                ));
+            if m.mode() & 0o7777 == CREDENTIALS_MODE && m.gid() == gid {
+                Ok(Folder::Right)
+            } else {
+                Ok(Folder::Change)
             }
-            Ok(false)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(MODE).create(path).map_err(|e| {
-                format!("Cannot make the folder {shown}: {e}. Check the folder above it.")
-            })?;
-            // Exactly 0700, whatever the umask took away.
-            fs::set_permissions(path, fs::Permissions::from_mode(MODE)).map_err(|e| {
-                format!("Cannot set the mode of {shown}: {e}. `sudo chmod 0700 {shown}`.")
-            })?;
-            Ok(true)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Folder::Missing),
         Err(e) => Err(format!(
             "Cannot read {shown}: {e}. Check it and the folders above it."
         )),
     }
+}
+
+/// Sets exactly `0710` and the group, whatever the umask took away.
+fn set_mode_and_group(path: &Path, gid: u32) -> Result<(), String> {
+    let shown = path.display();
+    nix::unistd::chown(path, None, Some(nix::unistd::Gid::from_raw(gid))).map_err(|e| {
+        format!("Cannot set the group of {shown}: {e}. `sudo chgrp {DRIVERS_GROUP} {shown}`.")
+    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(CREDENTIALS_MODE))
+        .map_err(|e| format!("Cannot set the mode of {shown}: {e}. `sudo chmod 0710 {shown}`."))
 }
 
 /// Where a credential comes from, for the line of a missing one.
@@ -80,9 +86,23 @@ pub(crate) fn source(id: &str) -> String {
     }
 }
 
-/// Make (or check) the build's credentials folders, then list every credential the config names.
-pub fn init_credentials(t: &Target, cfg: &BuildConfig, out: &mut dyn Write) -> Result<(), String> {
+/// Make the build's credentials folders (D10: root's, `0710`, group `factoryctl-drivers`), then
+/// list every credential the config names. A folder that exists with another mode or group is
+/// changed only after one `[y/N]` naming them; without a terminal that is refused.
+pub fn init_credentials(
+    t: &Target,
+    cfg: &BuildConfig,
+    users: &dyn Users,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+) -> Result<(), String> {
     let werr = |e: std::io::Error| format!("Cannot write to the terminal: {e}.");
+    let Some(gid) = users.group_gid(DRIVERS_GROUP) else {
+        return Err(format!(
+            "the group {DRIVERS_GROUP} does not exist: run sudo factoryctl init accounts {} first.",
+            cfg.name
+        ));
+    };
     let dir = cfg.credentials_dir();
     let rel = dir.strip_prefix("/").unwrap_or(&dir).to_path_buf();
     let build_dir = t.base.join(&rel);
@@ -101,15 +121,70 @@ pub fn init_credentials(t: &Target, cfg: &BuildConfig, out: &mut dyn Write) -> R
     if ssh {
         folders.push(build_dir.join("ssh"));
     }
+    let mut states = Vec::new();
     for f in &folders {
-        let made = credentials_folder(t, f)?;
-        writeln!(
-            out,
-            "{}: {}",
-            f.display(),
-            if made { "made" } else { "unchanged" }
-        )
-        .map_err(werr)?;
+        states.push(inspect(t, f, gid)?);
+    }
+    let changing: Vec<String> = folders
+        .iter()
+        .zip(&states)
+        .filter(|(_, s)| matches!(s, Folder::Change))
+        .map(|(f, _)| f.display().to_string())
+        .collect();
+    if !changing.is_empty() {
+        match confirm {
+            Confirm::NoTerminal => {
+                return Err(format!(
+                    "these folders exist with another mode or group, and changing them needs a \
+                     terminal to ask at ({}): run this at a terminal. Nothing was changed.",
+                    changing.join(", ")
+                ));
+            }
+            Confirm::Ask(input) => {
+                writeln!(
+                    out,
+                    "These folders exist; they would become root's, mode 0710, group \
+                     {DRIVERS_GROUP}:"
+                )
+                .map_err(werr)?;
+                for c in &changing {
+                    writeln!(out, "  - {c}").map_err(werr)?;
+                }
+                write!(out, "Change them? [y/N] ").map_err(werr)?;
+                out.flush().map_err(werr)?;
+                let mut line = String::new();
+                let n = input
+                    .read_line(&mut line)
+                    .map_err(|e| format!("Cannot read the answer: {e}."))?;
+                if n == 0 {
+                    writeln!(out).map_err(werr)?;
+                }
+                if !(n > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")) {
+                    return Err("nothing was changed".to_string());
+                }
+            }
+        }
+    }
+    for (f, state) in folders.iter().zip(&states) {
+        let shown = f.display();
+        let what = match state {
+            Folder::Right => "unchanged",
+            Folder::Change => {
+                set_mode_and_group(f, gid)?;
+                "changed to 0710"
+            }
+            Folder::Missing => {
+                fs::DirBuilder::new()
+                    .mode(CREDENTIALS_MODE)
+                    .create(f)
+                    .map_err(|e| {
+                        format!("Cannot make the folder {shown}: {e}. Check the folder above it.")
+                    })?;
+                set_mode_and_group(f, gid)?;
+                "made"
+            }
+        };
+        writeln!(out, "{shown}: {what}").map_err(werr)?;
     }
     writeln!(out, "Credentials (a file is only looked at, never opened):").map_err(werr)?;
     for id in &cfg.home.credentials {
