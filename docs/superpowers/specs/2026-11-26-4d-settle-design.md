@@ -1,6 +1,6 @@
 # Plan 4d: settling the deferred work — design
 
-Status: **draft for the owner's approval** (2026-11-26). Decisions D1 to D8 and D10 are the owner's
+Status: **draft for the owner's approval** (2026-11-26). Decisions D1 to D8, D10 and D11 are the owner's
 (2026-11-26); D9's sorting is a proposal for the owner to approve line by line; the lines marked
 *my call* are the controller's, for the owner to check.
 
@@ -161,6 +161,44 @@ the merge token.
   a file an admin left group-readable would be readable by the driver user, which `doctor` and
   `run` now fail.
 - docs/05 and docs/07 change their decided `0700`; `setup` step 8's text follows.
+
+### D11. `sudo factoryctl init accounts <build>` — the mechanical account steps, performed
+
+The owner, 2026-11-26: `setup` stays print-only, and the account steps that are mechanical, safe
+to repeat and carry no lockout risk become an `init` command, which `setup` prints in their place.
+Like the other `init` commands: root only, it reads the build's config, prints what it will change,
+asks once `[y/N]` at a terminal before changing anything that exists, and ends by naming what it
+did and did not change.
+
+- **It does:**
+  - creates the driver user and the build user when they do not exist (`adduser
+    --disabled-password`);
+  - locks both accounts' passwords;
+  - adds the driver user to `factoryctl-drivers`;
+  - turns lingering on for the driver user and off for the build user;
+  - denies cron and `at` to the build user (setup step 4).
+- **It never:**
+  - touches the admin's account, sudo, the sudoers files or the cloud-init rule (setup step 1's
+    sudo part stays printed: a mistake there locks the admin out);
+  - removes a user from a group: if the build user shares a group with the driver user it stops,
+    naming the group, and leaves the fix to the admin (*my call*: removing a membership could
+    break something the admin set up);
+  - touches SSH, `/etc/gitconfig`, the checkouts, the credentials or GitHub.
+- **The checkouts' access** (setup step 9's ACL and worktrees folder) stays printed: it follows the
+  first clone, and it is the one grant of access between the two users, worth reading line by
+  line (*my call*).
+- A second run with nothing to change changes nothing and says so.
+- `setup` steps 1, 2 and 4 print `sudo factoryctl init accounts <build>` in place of the lines it
+  performs, each still naming the `doctor` rows that check it.
+- Container rows: on a fresh build (new users), `init accounts` then `doctor`'s users, passwords,
+  groups, lingering and `cron and at` rows pass; a second run changes nothing; a shared group
+  stops it; a non-terminal run with something to change refuses.
+
+### For plan 5 (recorded here, built there)
+
+The `.deb`'s install script does what the package owns: creates the `factoryctl-drivers` group,
+`/etc/factoryctl/` and its folders with their modes, and puts the unit templates in place. The
+lines of `setup` those replace are removed in plan 5, not 4d.
 
 ## D9. The carried items, sorted
 
