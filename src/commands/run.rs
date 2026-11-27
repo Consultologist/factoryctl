@@ -7,6 +7,7 @@
 
 use super::{notifier_for, plain};
 use crate::config::{BuildConfig, Notify};
+use crate::doctor::sys::BoundedGh;
 use crate::driver::{
     ConfigMeta, Driver, Preflight, ProcProbe, RealTamper, Refusal, RunEnd, SystemMeta, preflight,
     record_setup_failure, run_driver,
@@ -15,7 +16,6 @@ use crate::driver::{
 use crate::events::{EventLog, rfc3339};
 use crate::gate::run::{Clock, SystemClock, WatchedClock};
 use crate::github::Gh;
-use crate::github::cli::GhCli;
 use crate::guard::CONFIG_DIR;
 use crate::notify::{Notifier, Ntfy, SilenceWatch};
 use crate::protected::Protected;
@@ -208,7 +208,7 @@ pub(crate) fn with_real_preflight<T>(
 fn real_preflight(
     cfg: &BuildConfig,
     paths: &StatePaths,
-    gh: &GhCli,
+    gh: &dyn Gh,
     protected: &Protected,
 ) -> Result<RunLock, Refusal> {
     with_real_preflight(cfg, paths, gh, protected, |p| {
@@ -224,7 +224,7 @@ fn print_problems(err: &mut dyn std::io::Write, problems: &[String]) {
 
 type Loader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), String>;
 type Checker<'a> =
-    &'a dyn Fn(&BuildConfig, &StatePaths, &GhCli, &Protected) -> Result<RunLock, Refusal>;
+    &'a dyn Fn(&BuildConfig, &StatePaths, &dyn Gh, &Protected) -> Result<RunLock, Refusal>;
 
 /// What the checks before the loop are run with.
 pub struct Setup<'a> {
@@ -399,7 +399,7 @@ fn foreground_inner(
         Ok(p) => p,
         Err(e) => return early(err, e.to_string()),
     };
-    let gh = GhCli;
+    let gh = BoundedGh::new();
     let lock = match checked(
         &setup,
         &mut || (w.check)(&cfg, &paths, &gh, &protected),
@@ -546,7 +546,7 @@ pub fn background_with(
             return 5;
         }
     };
-    let gh = GhCli;
+    let gh = BoundedGh::new();
     let notifier = (w.notifier)(&cfg);
     let setup = Setup {
         cfg: &cfg,

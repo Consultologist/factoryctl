@@ -9,9 +9,9 @@ use factoryctl::commands::{
     self, Env, Style, accept, grant, list, log, rulings, run, stage, status, stop, stop::StopCmd,
     watch,
 };
+use factoryctl::doctor::sys::BoundedGh;
 use factoryctl::driver::SystemMeta;
 use factoryctl::gate::run::SystemClock;
-use factoryctl::github::cli::GhCli;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
@@ -252,7 +252,7 @@ fn main() -> ExitCode {
         Some(Command::Status { build, json }) => with_env(&build, |env| {
             status::run(
                 env,
-                &GhCli,
+                &BoundedGh::new(),
                 &commands::current_user(),
                 json,
                 stdout,
@@ -276,7 +276,7 @@ fn main() -> ExitCode {
                 rulings::run(
                     &cfg,
                     &paths,
-                    &GhCli,
+                    &BoundedGh::new(),
                     running,
                     &commands::current_user(),
                     area.as_deref(),

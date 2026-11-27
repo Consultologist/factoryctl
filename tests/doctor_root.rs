@@ -1241,3 +1241,119 @@ fn credentials_dir_missing_names_init_credentials() {
         "{out}"
     );
 }
+
+// `gpg --with-colons --show-keys` of a secret key export (gpg 2.4.7, recorded): a primary that
+// certifies (`cSC`, no signing of its own) and signing subkeys (`ssb` ... `s`). Times are the
+// test's, in the fields where gpg writes them.
+fn primary(validity: &str, expiry: &str) -> String {
+    format!(
+        "sec:{validity}:255:22:26CDC170D33D05A0:1795812828:{expiry}::u:::cSC:::::ed25519:::0:\nfpr:::::::::B373E652A4B4E2AE91FF642A26CDC170D33D05A0:\nuid:u::::1795812828::531F78EF29C64193253D34BEFB1E2049F5A4A492::Test <t@example.invalid>::::::::::0:\n"
+    )
+}
+
+fn subkey(validity: &str, expiry: &str) -> String {
+    format!(
+        "ssb:{validity}:255:22:AAC38EAE07020433:1795812828:{expiry}:::::s:::::ed25519::\nfpr:::::::::07DAF69FA93B2E163AE7A755AAC38EAE07020433:\n"
+    )
+}
+
+#[test]
+fn signing_subkeys_table() {
+    let ts = |w: &World, days: i64| (w.now + Duration::days(days)).unix_timestamp().to_string();
+    // (name, listing, mark, text the row holds)
+    type Row = (
+        &'static str,
+        Box<dyn Fn(&World) -> String>,
+        &'static str,
+        &'static str,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "a revoked primary",
+            Box::new(|_| primary("r", "") + &subkey("u", "")),
+            "✗",
+            "revoked",
+        ),
+        (
+            "a revoked primary by a rev record",
+            Box::new(|_| primary("u", "") + "rev:::::::::::::::\n" + &subkey("u", "")),
+            "✗",
+            "revoked",
+        ),
+        (
+            "the only signing subkey revoked",
+            Box::new(|_| primary("u", "") + &subkey("r", "")),
+            "✗",
+            "revoked or expired",
+        ),
+        (
+            "the only signing subkey revoked by a rev record",
+            Box::new(|_| primary("u", "") + &subkey("u", "") + "rev:::::::::::::::\n"),
+            "✗",
+            "revoked or expired",
+        ),
+        (
+            "the only signing subkey expired",
+            Box::new(move |w| primary("u", "") + &subkey("e", &ts(w, -3))),
+            "✗",
+            "expired on",
+        ),
+        (
+            "an expired subkey and a valid one",
+            Box::new(move |w| {
+                primary("u", "") + &subkey("e", &ts(w, -3)) + &subkey("u", &ts(w, 400))
+            }),
+            "✓",
+            "expires ",
+        ),
+        (
+            "a revoked subkey and a valid one with no expiry",
+            Box::new(|_| primary("u", "") + &subkey("r", "") + &subkey("u", "")),
+            "✓",
+            "no expiry",
+        ),
+        (
+            "the primary expires before the subkey",
+            Box::new(move |w| primary("u", &ts(w, 10)) + &subkey("u", &ts(w, 400))),
+            "!",
+            "expires on",
+        ),
+        (
+            "the subkey expires before the primary",
+            Box::new(move |w| primary("u", &ts(w, 500)) + &subkey("u", &ts(w, 10))),
+            "!",
+            "in 9 days",
+        ),
+        (
+            "an expired primary",
+            Box::new(move |w| primary("e", &ts(w, -1)) + &subkey("u", &ts(w, 400))),
+            "✗",
+            "expired on",
+        ),
+        (
+            "no key that can sign",
+            Box::new(|_| primary("u", "")),
+            "✗",
+            "no key that can sign",
+        ),
+        (
+            "a subkey that cannot sign",
+            Box::new(|_| {
+                primary("u", "") + "ssb:u:255:18:1111111111111111:1795812828::::::e:::::cv25519::\n"
+            }),
+            "✗",
+            "no key that can sign",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, listing, mark, want) in rows {
+        let mut w = World::new();
+        w.runner.gpg = Some(ok(&listing(&w)));
+        let lines = w.row("signing key");
+        let line = lines.first().cloned().unwrap_or_default();
+        if !line.starts_with(&format!("{mark} signing key: ")) || !line.contains(want) {
+            failures.push(format!("{name}: {line}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

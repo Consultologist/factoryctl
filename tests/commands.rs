@@ -2070,7 +2070,7 @@ type TestLoader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), Stri
 type TestChecker<'a> = &'a dyn Fn(
     &BuildConfig,
     &StatePaths,
-    &factoryctl::github::cli::GhCli,
+    &dyn factoryctl::github::Gh,
     &Protected,
 ) -> Result<RunLock, Refusal>;
 
@@ -2110,18 +2110,17 @@ fn foreground_case(
             Ok((fx.cfg.clone(), fx.paths.clone()))
         }
     };
-    let check =
-        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
-            if check_fails {
-                Err(Refusal {
-                    problems: vec!["a check failed".to_string()],
-                    lock: None,
-                    transient: false,
-                })
-            } else {
-                panic!("the check is meant to fail")
-            }
-        };
+    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+        if check_fails {
+            Err(Refusal {
+                problems: vec!["a check failed".to_string()],
+                lock: None,
+                transient: false,
+            })
+        } else {
+            panic!("the check is meant to fail")
+        }
+    };
     let code = run::foreground_with(
         "m39",
         from,
@@ -2156,14 +2155,13 @@ fn background_run_disables_its_service_on_every_early_exit() {
 
 fn background_case(fx: &Fx, from: Option<&str>, enable: Result<(), String>) -> (u8, bool, bool) {
     let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-    let check =
-        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
-            RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| Refusal {
-                problems: vec![e.to_string()],
-                lock: None,
-                transient: false,
-            })
-        };
+    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+        RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| Refusal {
+            problems: vec![e.to_string()],
+            lock: None,
+            transient: false,
+        })
+    };
     let seen = std::cell::Cell::new(false);
     let enable = || {
         seen.set(run::from_file(&fx.paths).exists());
@@ -2416,14 +2414,13 @@ fn failure_before_the_lock_writes_nothing() {
 fn foreground_with_records_a_failure_after_the_lock() {
     let fx = Fx::new();
     let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-    let check =
-        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
-            Err(Refusal {
-                problems: vec!["A stop is pending".to_string()],
-                lock: Some(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap()),
-                transient: false,
-            })
-        };
+    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+        Err(Refusal {
+            problems: vec!["A stop is pending".to_string()],
+            lock: Some(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap()),
+            transient: false,
+        })
+    };
     let code = run::foreground_with(
         "m39",
         None,
@@ -2472,7 +2469,7 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
         };
         let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
         let check =
-            |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
+            |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
                 Ok(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap())
             };
         let w = run::Wiring {

@@ -994,6 +994,8 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `system folders` | `/usr`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/local` and its `bin`, `lib` and `sbin`, `/opt` and every folder directly in it: root's, not writable by group or others; a link is accepted when it is root's and points within `/usr` (in `/opt`, within `/opt` or `/usr`) (ruling R4: the tamper check accepts links to files there; a whole walk of `/usr` is over 100,000 entries, so a writable folder deeper down is not seen) |
 | | `disk` | warning above 85 % used on the state's or the checkout's file system |
 | | `reboot` | warning when a reboot is pending |
+| | `automatic reboot` | warning when `apt-config dump` prints `Unattended-Upgrade::Automatic-Reboot "true";` (unattended-upgrades reboots the server by itself, which ends a running build); `"false"`, the key absent, or `apt-config` missing passes (ruling R8) |
+| | `remote` | `git -C <checkout> remote get-url origin`, for the checkout and each content repository, is `git@<alias>:<owner>/<repo>.git` (or without `.git`), the alias and the repository compared with case ignored, `<alias>` the one `[home] deploy_keys` gives that repository; another host or alias, or `https://`, fails naming the expected URL. Never fetches or connects (ruling R8). git is given `safe.directory` for the checkout, which the build user owns |
 | service | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from `[home] credentials`, whose rule (the three required ids and at least one `ssh-<alias>`) the config's own validation holds (the first differing line is shown; `init units` writes them) |
 | | `socket` | `/run/factoryctl/session-<build>.sock` is a socket, mode `0660`, group `factoryctl-drivers`; the socket unit is enabled |
 | | `template` | the template exists, root's up to `/`, not writable by group or others |
@@ -1023,7 +1025,7 @@ The root half, before it:
 | `ssh` | warnings: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names the two users only at `127.0.0.1` or `localhost`; their keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
 | `credential files` | the build's credentials folder is a root folder `0710`, group `factoryctl-drivers`, not a link, and its parent and `ssh/` the same (**Decided**, D10, the owner, 2026-11-26; `init credentials` makes it so); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file the config's `[home] credentials` does not list (the ids come from the config, never from the installed unit) |
 | `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
-| `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (a `pub` or `sec` record); a warning within 30 days |
+| `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (every `pub`, `sec`, `sub`, `ssb` and `rev` record): a revoked key fails; an expired signing key fails when no other signing subkey is usable; the date shown is the usable signing key's, the earlier of its own expiry and the primary's; a warning within 30 days |
 | `cron and at` | the build user can use neither (Debian's rules: with no `cron.allow`, cron allows all but `cron.deny`; with neither `at` file, only root) |
 | `real home` | warning when the build user's real home holds `.claude.json`, `.gitconfig`, `.claude/`, `.config/git/`, `.config/gh/` or `.ssh/config` differing from the template, compared by content, modes normalised, read without following a link (ruling R3: an interactive login sees them, no session does) |
 
@@ -1040,8 +1042,7 @@ cannot report its own permissions, *confirmed*: a setup step, plan 4c, and only 
 by the owner, 2026-11-25); `gh`'s `git_protocol ssh`; that the build user cannot open the driver
 user's multiplexer sockets ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)); that the
 session token can write issues and pull requests (with R6's rows, on the build user's side); that
-automatic reboots are off (only a pending reboot is checked); that the checkout's remote matches
-the build's repository (`run`'s `checkout` row only reads the folder).
+`run`'s `checkout` row only reads the folder (the `automatic reboot` and `remote` rows are `doctor`'s).
 
 ## `factoryctl runbook <build>`
 

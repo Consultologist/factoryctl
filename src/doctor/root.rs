@@ -792,14 +792,25 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             ),
         );
     }
-    // The primary key's record: `pub` for a public key, `sec` for the secret key export a
-    // session imports (gpg 2.4.7 on the laptop and 2.4.8 in the container list it as `sec`).
-    let Some(fields) = ran
-        .stdout
-        .lines()
-        .map(|l| l.split(':').collect::<Vec<_>>())
-        .find(|f| matches!(f.first(), Some(&"pub" | &"sec")))
-    else {
+    // Every key of the listing: the primary (`pub`, or `sec` for the secret key export a session
+    // imports) and its subkeys (`sub`, or `ssb`), each with its validity, expiry and what it can
+    // do (gpg 2.4.7 on the laptop and 2.4.8 in the container). A `rev` record revokes the key
+    // before it.
+    let mut keys: Vec<GpgKey> = Vec::new();
+    for l in ran.stdout.lines() {
+        let f: Vec<&str> = l.split(':').collect();
+        match f.first().copied() {
+            Some("pub" | "sec") => keys.push(GpgKey::from_fields(&f)),
+            Some("sub" | "ssb") if !keys.is_empty() => keys.push(GpgKey::from_fields(&f)),
+            Some("rev") => {
+                if let Some(k) = keys.last_mut() {
+                    k.revoked = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(primary) = keys.first() else {
         return r.fail(
             NAME,
             &format!(
@@ -808,34 +819,107 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             ),
         );
     };
-    let expiry = fields.get(6).copied().unwrap_or("").trim();
-    if expiry.is_empty() {
-        return r.pass(NAME, "no expiry");
+    let renew = format!(
+        "Make a new signing key (or a new signing subkey), and write its export to {shown}."
+    );
+    if primary.revoked {
+        return r.fail(
+            NAME,
+            &format!("the signing key is revoked, so sessions cannot sign. {renew}"),
+        );
     }
-    let when = match expiry
-        .parse::<i64>()
-        .ok()
-        .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
-    {
-        Some(t) => t,
-        None => {
-            return r.fail(
-                NAME,
-                &format!("gpg gives {shown}'s expiry as {expiry}, which is not a time. Check the key: gpg --show-keys {shown}"),
-            );
-        }
-    };
-    let date = when.date();
     let extend = format!(
         "Extend it (gpg --quick-set-expire <fingerprint> <time>) and write the new export to \
          {shown}."
     );
-    if when <= sys.now {
-        r.fail(
+    let time_of = |k: &GpgKey| -> Result<Option<time::OffsetDateTime>, String> {
+        match k.expiry.as_str() {
+            "" => Ok(None),
+            e => e
+                .parse::<i64>()
+                .ok()
+                .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
+                .map(Some)
+                .ok_or_else(|| e.to_string()),
+        }
+    };
+    let not_a_time = |e: String| {
+        format!(
+            "gpg gives {shown}'s expiry as {e}, which is not a time. Check the key: gpg --show-keys {shown}"
+        )
+    };
+    let primary_expiry = match time_of(primary) {
+        Ok(t) => t,
+        Err(e) => return r.fail(NAME, &not_a_time(e)),
+    };
+    let ended = |t: Option<time::OffsetDateTime>, k: &GpgKey| {
+        k.validity == 'e' || t.is_some_and(|t| t <= sys.now)
+    };
+    if ended(primary_expiry, primary) {
+        let date = primary_expiry.map_or("an earlier day".to_string(), |t| t.date().to_string());
+        return r.fail(
             NAME,
             &format!("the signing key expired on {date}, so sessions cannot sign. {extend}"),
         );
-    } else if (when - sys.now).whole_days() < KEY_WARN_DAYS {
+    }
+    // The keys that can sign (a primary with `s` among its own capabilities, or a subkey).
+    let signers: Vec<&GpgKey> = keys.iter().filter(|k| k.can_sign).collect();
+    if signers.is_empty() {
+        return r.fail(
+            NAME,
+            &format!("{shown} holds no key that can sign, so sessions cannot sign. {renew}"),
+        );
+    }
+    // Of those, the usable ones: not revoked, not ended. Each lasts until the earlier of its
+    // own expiry and the primary's; the one that lasts longest is the one shown (no expiry is
+    // the longest), since gpg signs with any usable one.
+    let mut best: Option<Option<time::OffsetDateTime>> = None;
+    let mut last_ended: Option<time::OffsetDateTime> = None;
+    for k in signers {
+        let own = match time_of(k) {
+            Ok(t) => t,
+            Err(e) => return r.fail(NAME, &not_a_time(e)),
+        };
+        if k.revoked || k.validity == 'r' || matches!(k.validity, 'i' | 'd') {
+            continue;
+        }
+        if ended(own, k) {
+            last_ended = last_ended.max(own);
+            continue;
+        }
+        let until = match (own, primary_expiry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        best = Some(match best {
+            None => until,
+            Some(None) => None,
+            Some(Some(cur)) => until.map(|u| u.max(cur)),
+        });
+    }
+    let Some(until) = best else {
+        return match last_ended {
+            Some(t) => r.fail(
+                NAME,
+                &format!(
+                    "the signing key expired on {}, so sessions cannot sign. {extend}",
+                    t.date()
+                ),
+            ),
+            None => r.fail(
+                NAME,
+                &format!(
+                    "every key in {shown} that can sign is revoked or expired, so sessions \
+                     cannot sign. {renew}"
+                ),
+            ),
+        };
+    };
+    let Some(when) = until else {
+        return r.pass(NAME, "no expiry");
+    };
+    let date = when.date();
+    if (when - sys.now).whole_days() < KEY_WARN_DAYS {
         r.warn(
             NAME,
             &format!(
@@ -845,6 +929,31 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         );
     } else {
         r.pass(NAME, &format!("expires {date}"));
+    }
+}
+
+/// One key of `gpg --with-colons --show-keys`: a record of type `pub`, `sec`, `sub` or `ssb`.
+struct GpgKey {
+    /// Field 2: `r` revoked, `e` expired, `i` invalid, `d` disabled, and others.
+    validity: char,
+    /// Field 7: the expiry as seconds since 1970, or empty for none.
+    expiry: String,
+    /// Whether its own capabilities (field 12, lower case) include signing; a primary's upper
+    /// case letters are those of the whole key and say nothing about this one.
+    can_sign: bool,
+    /// A `rev` record followed it, or its validity is `r`.
+    revoked: bool,
+}
+
+impl GpgKey {
+    fn from_fields(f: &[&str]) -> GpgKey {
+        let validity = f.get(1).and_then(|v| v.chars().next()).unwrap_or('-');
+        GpgKey {
+            validity,
+            expiry: f.get(6).copied().unwrap_or("").trim().to_string(),
+            can_sign: f.get(11).is_some_and(|c| c.contains('s')),
+            revoked: validity == 'r',
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! The driver half's local rows: accounts, groups, lingering, the runtime folder, the process
-//! list, the state folder, the checkout paths, area ids, system folders, disk and reboot.
+//! list, the state folder, the checkout paths, area ids, system folders, disk, reboot, automatic
+//! reboot and the checkouts' remotes.
 //! Nothing is followed (`lstat` and `O_NOFOLLOW`); every path goes through `Sys::at`.
 
 use super::report::Report;
@@ -24,6 +25,8 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, paths: &StatePaths, r: &mut Rep
     system_folders(sys, r);
     disk(cfg, r);
     reboot(sys, r);
+    automatic_reboot(sys, r);
+    remotes(sys, cfg, r);
 }
 
 /// `lstat`: `Ok(None)` only when the path does not exist; any other error is an error.
@@ -577,5 +580,128 @@ fn reboot(sys: &Sys, r: &mut Report) {
         ),
         Ok(None) => r.pass("reboot", ""),
         Err(e) => r.warn("reboot", &cannot("/var/run/reboot-required", &e)),
+    }
+}
+
+const GIT: &str = "/usr/bin/git";
+const APT_CONFIG: &str = "/usr/bin/apt-config";
+const AUTO_REBOOT_KEY: &str = "Unattended-Upgrade::Automatic-Reboot";
+
+/// A warning when unattended-upgrades reboots the server by itself, which would end a running
+/// build. Read through `apt-config dump`, so apt's own file order decides; `apt-config` missing,
+/// or the key absent or `"false"`, passes.
+fn automatic_reboot(sys: &Sys, r: &mut Report) {
+    const NAME: &str = "automatic reboot";
+    match lstat(&sys.at(APT_CONFIG)) {
+        Ok(None) => return r.pass(NAME, ""),
+        Err(e) => return r.warn(NAME, &cannot(APT_CONFIG, &e)),
+        Ok(Some(_)) => {}
+    }
+    if let Err(why) = super::probe::verified(sys, APT_CONFIG) {
+        return r.warn(NAME, &super::probe::not_run(APT_CONFIG, &why));
+    }
+    let ran = match sys.runner.run(&[APT_CONFIG, "dump"]) {
+        Ok(ran) => ran,
+        Err(e) => return r.warn(NAME, &format!("{e}, so the setting was not read.")),
+    };
+    if ran.code != Some(0) {
+        return r.warn(
+            NAME,
+            &format!(
+                "{APT_CONFIG} dump {}, so the setting was not read.",
+                ran.code
+                    .map_or("was killed".to_string(), |c| format!("exited {c}"))
+            ),
+        );
+    }
+    let on = ran
+        .stdout
+        .lines()
+        .rev()
+        .filter_map(|l| l.trim().strip_prefix(AUTO_REBOOT_KEY))
+        .find(|rest| rest.starts_with(char::is_whitespace))
+        .is_some_and(|rest| rest.trim().trim_end_matches(';').trim_matches('"') == "true");
+    if on {
+        r.warn(
+            NAME,
+            "unattended-upgrades reboots the server by itself, which ends a running build: set \
+             Unattended-Upgrade::Automatic-Reboot \"false\"",
+        );
+    } else {
+        r.pass(NAME, "");
+    }
+}
+
+/// Whether `url` is `git@<alias>:<repository>` or the same with `.git`, the alias and the
+/// repository compared with case ignored.
+fn remote_matches(url: &str, alias: &str, repository: &str) -> bool {
+    let Some(rest) = url.strip_prefix("git@") else {
+        return false;
+    };
+    let Some((host, path)) = rest.split_once(':') else {
+        return false;
+    };
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    host.eq_ignore_ascii_case(alias) && path.eq_ignore_ascii_case(repository)
+}
+
+/// The `origin` of the checkout and of each content repository is the repository over the host
+/// alias `[home] deploy_keys` gives it: a session pushes through that alias's key. Read with
+/// `git remote get-url origin`, which never fetches or connects.
+fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "remote";
+    let repos = std::iter::once((&cfg.repository, &cfg.checkout))
+        .chain(cfg.content_repositories.iter().map(|(n, p)| (n, p)));
+    if let Err(why) = super::probe::verified(sys, GIT) {
+        return r.fail(NAME, &super::probe::not_run(GIT, &why));
+    }
+    for (repo, path) in repos {
+        let Some((_, alias)) = cfg.home.deploy_keys.iter().find(|(n, _)| n == repo) else {
+            r.fail(
+                NAME,
+                &format!("{repo} has no entry in [home] deploy_keys. Add its host alias."),
+            );
+            continue;
+        };
+        let expected = format!("git@{alias}:{repo}.git");
+        let shown = path.display().to_string();
+        // The checkout belongs to the build user: the driver reads its config on purpose.
+        let safe = format!("safe.directory={shown}");
+        let ran = sys.runner.run(&[
+            GIT, "-c", &safe, "-C", &shown, "remote", "get-url", "origin",
+        ]);
+        let url = match ran {
+            Ok(ran) if ran.code == Some(0) => {
+                ran.stdout.lines().next().unwrap_or("").trim().to_string()
+            }
+            Ok(ran) => {
+                let why = ran.stderr.lines().next().unwrap_or("").trim();
+                r.fail(
+                    NAME,
+                    &format!(
+                        "{shown} has no readable remote origin ({why}). Set it: git -C {shown} remote set-url origin {expected}"
+                    ),
+                );
+                continue;
+            }
+            Err(e) => {
+                r.fail(
+                    NAME,
+                    &format!("{e}, so the remote of {shown} cannot be read."),
+                );
+                continue;
+            }
+        };
+        if remote_matches(&url, alias, repo) {
+            r.pass(NAME, &format!("{repo}: {url}"));
+        } else {
+            r.fail(
+                NAME,
+                &format!(
+                    "the remote origin of {shown} is {url}, not {expected}. Set it: git -C \
+                     {shown} remote set-url origin {expected}"
+                ),
+            );
+        }
     }
 }
