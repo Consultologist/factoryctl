@@ -349,3 +349,57 @@ fn read_input_refuses_fifo_link_and_big() {
     assert_eq!(read_input(&real).unwrap(), "x");
     assert!(read_input(&dir.join("missing")).is_err());
 }
+
+/// A folder swapped for a link after `mkdir` is refused, and the mode is never set through it.
+#[test]
+fn folder_swapped_for_a_link_after_mkdir_is_refused() {
+    let env = Env::new();
+    let elsewhere = env.tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = env.tmp.path().join("made");
+    let swap = || {
+        fs::remove_dir(&path).unwrap();
+        symlink(&elsewhere, &path).unwrap();
+    };
+    let r = factoryctl::init::install::make_folder_with(&path, 0o700, uid(), &swap);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(
+        fs::metadata(&elsewhere).unwrap().mode() & 0o7777,
+        0o755,
+        "the mode was set through the link"
+    );
+}
+
+/// A folder made and then handed to another owner is refused too.
+#[test]
+fn folder_of_another_owner_after_mkdir_is_refused() {
+    let env = Env::new();
+    let path = env.tmp.path().join("made");
+    let r = factoryctl::init::install::make_folder_with(&path, 0o700, uid() + 1, &|| {});
+    assert!(r.unwrap_err().contains("owned by uid"));
+}
+
+/// The temporary file is removed only when this run made it: one that was already there is left
+/// in place, and the error names it.
+#[test]
+fn a_temporary_file_that_was_there_is_left_and_named() {
+    let env = Env::new();
+    let base = env.base();
+    make_folders(&base);
+    let tmp = builds(&base).join(format!(".m39.toml.tmp.{}", std::process::id()));
+    fs::write(&tmp, "someone else's").unwrap();
+    let t = env.target(&base);
+    let mut out = Vec::new();
+    let r = install_file(
+        &t,
+        Path::new(REL),
+        FIXTURE,
+        None,
+        &mut Confirm::NoTerminal,
+        &mut out,
+    );
+    let e = r.unwrap_err();
+    assert!(e.contains(&tmp.display().to_string()), "{e}");
+    assert_eq!(fs::read_to_string(&tmp).unwrap(), "someone else's");
+}

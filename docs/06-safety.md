@@ -774,7 +774,7 @@ runs ([04](04-commands.md#factoryctl-session)):
   credential is ever printed: errors name its id, never its content. **Only the known kinds**
   (**Decided**, plan 3c build, 2026-11-24): `claude-token`, `gh-token`, `signing-key` and `ssh-<host alias>`, the alias a plain
   name (`[A-Za-z0-9._-]`, not starting with `.`) and **not a file ssh reads in `~/.ssh` by name**
-  (`config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`,
+  (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`, `config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`,
   `environment`); one rule for the unit and the wrapper.
 
 **A session can read its tokens and keys.** gh runs as a child of `claude`'s Bash tool and inherits

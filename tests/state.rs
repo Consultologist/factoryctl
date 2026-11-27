@@ -404,3 +404,21 @@ fn home_next_path() {
     let p = paths(t.path());
     assert_eq!(p.home_next(), p.dir.join("home-next"));
 }
+
+/// The folder is synced after the rename: in a folder that can be written and searched but not
+/// opened for reading (mode 0300) the file is written, and the missing sync is an error.
+#[test]
+fn atomic_write_syncs_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return; // root opens any folder
+    }
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("d");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let r = write_atomic(&dir.join("x"), b"one");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(r.is_err(), "the folder was not synced");
+    assert_eq!(fs::read(dir.join("x")).unwrap(), b"one");
+}

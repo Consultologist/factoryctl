@@ -58,7 +58,7 @@ pub(crate) fn check_folders(t: &Target, folders: &Path, make: Option<u32>) -> Re
                 let Some(mode) = make else {
                     return Ok(false);
                 };
-                make_folder(&path, mode)?;
+                make_folder(&path, mode, t.owner)?;
                 fs::symlink_metadata(&path).map_err(|e| {
                     format!("Cannot read {shown} after making it: {e}. Check the folder above it.")
                 })?
@@ -100,16 +100,49 @@ pub(crate) fn check_folders(t: &Target, folders: &Path, make: Option<u32>) -> Re
     Ok(true)
 }
 
-fn make_folder(path: &Path, mode: u32) -> Result<(), String> {
+fn make_folder(path: &Path, mode: u32, owner: u32) -> Result<(), String> {
+    make_folder_with(path, mode, owner, &|| {})
+}
+
+/// Makes the folder `path` with `mode`, then sets the mode exactly (whatever the umask took
+/// away) on a descriptor opened as a folder without following a link, after checking it is
+/// `owner`'s: a path swapped for a link after the `mkdir` is refused, never written through.
+/// `after_mkdir` runs between the two: a test's swap.
+pub fn make_folder_with(
+    path: &Path,
+    mode: u32,
+    owner: u32,
+    after_mkdir: &dyn Fn(),
+) -> Result<(), String> {
     let shown = path.display();
-    // The mode is given at creation, so the folder is never briefly the umask's; then it is set
-    // exactly, whatever the umask took away.
+    // The mode is given at creation, so the folder is never briefly the umask's.
     fs::DirBuilder::new().mode(mode).create(path).map_err(|e| {
         format!(
             "Cannot make the folder {shown}: {e}. Check the folder above it, then run this again."
         )
     })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+    after_mkdir();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "Cannot open the folder {shown} just made (a link or not a folder is refused): {e}. \
+                 Remove it (`sudo rm -r {shown}`), then run this again."
+            )
+        })?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("Cannot read {shown}: {e}. Check it and the folders above it."))?;
+    if !m.is_dir() || m.uid() != owner {
+        return Err(format!(
+            "{shown} is owned by uid {}, not {owner}, right after it was made: someone else is \
+             at work in that folder. Check it and run this again.",
+            m.uid()
+        ));
+    }
+    f.set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| {
         format!("Cannot set the mode of {shown} to {mode:04o}: {e}. Set it by hand (`sudo chmod {mode:04o} {shown}`).")
     })
 }
@@ -306,14 +339,23 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     tmp_name.push(name);
     tmp_name.push(format!(".tmp.{}", std::process::id()));
     let tmp: PathBuf = folder.join(tmp_name);
+    // The temporary file is removed only when this run made it: `create_new` failing means the
+    // name was taken by something else, which is left alone.
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| {
+            format!(
+                "Cannot make the temporary file {}: {e}. If it is left over from an earlier \
+                 run, remove it (`sudo rm {}`), then run this again.",
+                tmp.display(),
+                tmp.display()
+            )
+        })?;
     let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|e| format!("Cannot make a temporary file {}: {e}.", tmp.display()))?;
         f.write_all(text.as_bytes())
             .map_err(|e| format!("Cannot write {}: {e}.", tmp.display()))?;
         f.set_permissions(fs::Permissions::from_mode(0o644))
