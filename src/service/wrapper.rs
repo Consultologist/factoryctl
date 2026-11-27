@@ -29,6 +29,7 @@ use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTime
 use nix::sys::signal::{Signal, killpg};
 use nix::sys::socket::{MsgFlags, recv};
 use nix::sys::stat::{SFlag, fstat};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -529,35 +530,66 @@ pub fn run_watched_by<'w, W: Watch + 'w>(
     Ok(code_of(end_group(&mut child, group)?))
 }
 
+/// The process group in a `/proc/<pid>/stat` line: field 5, counted after the last `)`, since
+/// the command name (field 2, in parentheses) may itself hold `)` and spaces.
+pub fn pgrp_of_stat(line: &str) -> Option<i32> {
+    let rest = line.get(line.rfind(')')? + 1..)?;
+    // Fields 3 (state), 4 (ppid), 5 (pgrp).
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Whether a process other than `leader` is in `group`, read from `/proc`. An entry that cannot
+/// be read has raced (it is gone). When `/proc` itself cannot be read, the answer is yes, so the
+/// group waits out the whole grace and is then killed.
+fn others_in_group(group: Pid, leader: Pid) -> bool {
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return true;
+    };
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid == leader.as_raw() {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        if pgrp_of_stat(&stat) == Some(group.as_raw()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Ends `child`'s process group (ruling R4): `SIGTERM` to the group, then the whole group has
 /// [`HANGUP_GRACE`] from it to go, the leader and every other member; `SIGKILL` to the group only
-/// if members remain then. The leader is reaped as soon as it exits; Linux does not hand out a
-/// pid number while it is still some process's group id, so the group's number names this group
-/// alone while it has members, and `killpg(group, 0)` failing with `ESRCH` means it is empty.
-/// The leader's exit status.
+/// if members remain then. The leader is reaped only after the last signal: its exit is seen with
+/// `waitid(WNOWAIT)`, which leaves it a zombie, and a zombie keeps its pid, and so the group's
+/// number, from being handed out again, so every `killpg` reaches this group alone. A zombie
+/// leader still counts for `killpg(group, 0)`, so the group is empty when `/proc` shows no
+/// process but the leader with that group id. The leader's exit status.
 fn end_group(child: &mut Child, group: Pid) -> io::Result<ExitStatus> {
     let _ = killpg(group, Signal::SIGTERM);
     let start = Instant::now();
-    let mut status = None;
+    let exited = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
     while start.elapsed() < HANGUP_GRACE {
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(s) => status = s,
-                Err(_) => break,
-            }
-        }
-        if let Some(s) = status
-            && killpg(group, None) == Err(Errno::ESRCH)
-        {
-            return Ok(s);
+        let leader_gone = match waitid(Id::Pid(group), exited) {
+            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => false,
+            Ok(_) => true,
+            Err(_) => break,
+        };
+        if leader_gone && !others_in_group(group, group) {
+            return child.wait();
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = killpg(group, Signal::SIGKILL);
-    match status {
-        Some(s) => Ok(s),
-        None => child.wait(),
-    }
+    child.wait()
 }
 
 impl Runner for SystemRunner {

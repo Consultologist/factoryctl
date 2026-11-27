@@ -11,7 +11,7 @@ use factoryctl::service::wrapper::{
     WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request,
     run_watched, wrapper,
 };
-use factoryctl::service::wrapper::{Look, UNWATCHABLE, Watch, run_watched_by};
+use factoryctl::service::wrapper::{Look, UNWATCHABLE, Watch, pgrp_of_stat, run_watched_by};
 use runner::*;
 use std::ffi::OsStr;
 use std::fs;
@@ -2219,4 +2219,21 @@ fn a_socket_that_cannot_be_watched_ends_the_session() {
 #[test]
 fn a_watch_that_fails_ends_the_session() {
     ends_unwatched(Ok(Some(Failing { quiet: 3 })), "a test's failure");
+}
+
+/// The group is field 5, after the last `)`: a command name may hold `)` and spaces.
+#[test]
+fn pgrp_of_a_stat_line() {
+    assert_eq!(
+        pgrp_of_stat("4242 (sleep) S 1 4240 4240 0 -1 4194560"),
+        Some(4240)
+    );
+    assert_eq!(
+        pgrp_of_stat("4242 (a) b ) 7 9) R 17 31337 4240 0 -1"),
+        Some(31337)
+    );
+    assert_eq!(pgrp_of_stat("4242 (x) Z 1"), None);
+    assert_eq!(pgrp_of_stat("4242 (x) S 1 notanumber 0"), None);
+    assert_eq!(pgrp_of_stat("no parenthesis"), None);
+    assert_eq!(pgrp_of_stat(""), None);
 }
