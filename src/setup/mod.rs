@@ -580,10 +580,10 @@ mod tests {
             let in_driver = |s: &Step| {
                 let mut d = false;
                 for l in &s.lines {
-                    if let Line::Text(t) = l {
-                        if t.starts_with("As ") {
-                            d = t.contains("machinectl");
-                        }
+                    if let Line::Text(t) = l
+                        && t.starts_with("As ")
+                    {
+                        d = t.contains("machinectl");
                     }
                 }
                 d
