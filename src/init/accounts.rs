@@ -91,13 +91,11 @@ fn check_pair(
     if let (Some(b), Some(d)) = (builder, driver)
         && let Some(g) = b.groups.iter().find(|g| d.groups.contains(g))
     {
-        {
-            return Err(format!(
-                "{bu} and {du} share the group {g}: the build user must share no group with the \
-                 driver user. The admin must remove one of them from it (sudo gpasswd -d <user> \
-                 {g}), then run this again"
-            ));
-        }
+        return Err(format!(
+            "{bu} and {du} share the group {g}: the build user must share no group with the \
+             driver user. The admin must remove one of them from it (sudo gpasswd -d <user> \
+             {g}), then run this again"
+        ));
     }
     if let Some(b) = builder
         && b.groups.iter().any(|g| g == DRIVERS_GROUP)

@@ -1730,7 +1730,6 @@ fn accept_config_hash_matches_the_root_step() {
         }
     }
     let w = World::new().accepted();
-    let homes = TestHomes(w.tmp.path().to_path_buf());
     let cfg = factoryctl::config::load_build(&w.tmp.path().join("etc"), "m39").unwrap();
     let paths = factoryctl::state::StatePaths::for_build(&cfg);
     assert_eq!(paths.home_next(), w.staged());
@@ -1755,7 +1754,6 @@ fn accept_config_hash_matches_the_root_step() {
     .unwrap();
     let staging = Staging {
         template: &template,
-        homes: &homes,
         above_stop: w.tmp.path(),
         staged_owner: nix::unistd::geteuid().as_raw(),
     };

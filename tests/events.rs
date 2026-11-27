@@ -322,3 +322,23 @@ fn other_format_skipped() {
     let (events, skipped) = read_events(&f).unwrap();
     assert_eq!((events.len(), skipped), (0, 1));
 }
+
+/// The advice for a changed config and for a new Claude Code names the command in full, with the
+/// build argument it needs.
+#[test]
+fn advice_names_the_full_commands() {
+    assert!(
+        OwnerReason::ConfigChanged
+            .advice()
+            .contains("`factoryctl accept config <build>`"),
+        "{}",
+        OwnerReason::ConfigChanged.advice()
+    );
+    assert!(
+        OwnerReason::ClaudeVersion
+            .advice()
+            .contains("`sudo factoryctl accept claude-version <build>`"),
+        "{}",
+        OwnerReason::ClaudeVersion.advice()
+    );
+}

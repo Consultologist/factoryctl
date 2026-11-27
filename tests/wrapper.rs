@@ -11,7 +11,9 @@ use factoryctl::service::wrapper::{
     WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request,
     run_watched, wrapper,
 };
-use factoryctl::service::wrapper::{Look, UNWATCHABLE, Watch, pgrp_of_stat, run_watched_by};
+use factoryctl::service::wrapper::{
+    Look, UNWATCHABLE, Watch, live_pgrp_of_stat, pgrp_of_stat, run_watched_by,
+};
 use runner::*;
 use std::ffi::OsStr;
 use std::fs;
@@ -1367,7 +1369,7 @@ fn exit_line_table() {
     ];
     let mut failures = Vec::new();
     for (name, code, status, want) in rows {
-        let got = exit_line(*code, *status, Some("success"));
+        let got = exit_line(*code, *status);
         if got != *want {
             failures.push(format!("{name}: got {got:?}, want {want:?}"));
         }
@@ -2265,4 +2267,25 @@ fn pgrp_of_a_stat_line() {
     assert_eq!(pgrp_of_stat("4242 (x) S 1 notanumber 0"), None);
     assert_eq!(pgrp_of_stat("no parenthesis"), None);
     assert_eq!(pgrp_of_stat(""), None);
+}
+
+/// A zombie (`Z`) or dead (`X`, `x`) member cannot be signalled, so it does not keep the group
+/// waiting; a live one (`S`, `R`, `D`, `T`) does.
+#[test]
+fn only_live_members_count_for_the_group() {
+    for (state, counts) in [
+        ("S", true),
+        ("R", true),
+        ("D", true),
+        ("T", true),
+        ("Z", false),
+        ("X", false),
+        ("x", false),
+    ] {
+        let line = format!("4242 (a) b ) 7 9) {state} 17 31337 4240 0 -1");
+        let want = counts.then_some(31337);
+        assert_eq!(live_pgrp_of_stat(&line), want, "state {state}");
+    }
+    assert_eq!(live_pgrp_of_stat("4242 (x) S 1"), None);
+    assert_eq!(live_pgrp_of_stat("no parenthesis"), None);
 }

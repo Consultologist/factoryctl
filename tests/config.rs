@@ -892,13 +892,6 @@ fn deploy_keys_rules() {
         match want {
             None => {
                 let c = got.unwrap();
-                let alias_of = |r: &str| {
-                    c.home
-                        .deploy_keys
-                        .iter()
-                        .find(|(x, _)| x == r)
-                        .map(|(_, a)| a.clone())
-                };
                 assert_eq!(
                     c.home.deploy_keys,
                     [
@@ -911,10 +904,6 @@ fn deploy_keys_rules() {
                         ("Consultologist/consultologist-provenance", "provenance"),
                     ]
                     .map(|(r, a)| (r.to_string(), a.to_string()))
-                );
-                assert_eq!(
-                    alias_of("Consultologist/consultologist-agents").unwrap(),
-                    "agents"
                 );
             }
             Some(m) => {

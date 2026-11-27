@@ -715,10 +715,10 @@ fn read_only_target_overlapping_a_bind_asked_again() {
 
 #[test]
 fn final_parse_failure_installs_nothing() {
-    // The integration branch equal to the base branch is a cross-field rule the wizard does
-    // not mirror, so it reaches the final parse.
+    // A protected pattern that is not relative is a rule the wizard does not mirror, so it
+    // reaches the final parse.
     let mut a = m39();
-    a.insert("build.integration_branch".into(), "main".into());
+    a.insert("protected.extra".into(), "/abs\n\n".into());
     let tmp = tempfile::tempdir().unwrap();
     let t = Target {
         base: tmp.path(),
@@ -731,4 +731,47 @@ fn final_parse_failure_installs_nothing() {
     let e = config_ask(&t, "m39", &mut cur, &mut out).unwrap_err();
     assert!(e.contains("nothing was installed"), "{e}");
     assert!(!tmp.path().join("etc").exists());
+}
+
+/// The integration branch is checked against the base branch as it is answered, and asked again.
+#[test]
+fn integration_branch_equal_to_the_base_asked_again() {
+    let mut a = m39();
+    a.insert("build.integration_branch".into(), "main\nm39-build".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(out.contains("must not be the base branch"), "{out}");
+    assert_eq!(
+        r.unwrap()
+            .get("build.integration_branch")
+            .and_then(|v| v.as_str()),
+        Some("m39-build")
+    );
+}
+
+/// A `claude_args` item that could override a safety flag is refused as the list is answered, the
+/// whole list asked again.
+#[test]
+fn forbidden_claude_args_asked_again() {
+    for bad in ["--settings=x.json", "--permission-mode", "-p"] {
+        let mut a = m39();
+        a.insert(
+            "sessions.claude_args".into(),
+            format!("--model\n{bad}\n\n--model\nopus\n\n"),
+        );
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        assert!(
+            out.contains(&format!("must not contain \"{bad}\"")),
+            "{bad}: {out}"
+        );
+        let r = r.unwrap();
+        let got: Vec<&str> = r
+            .get("sessions.claude_args")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(got, ["--model", "opus"], "{bad}");
+    }
 }

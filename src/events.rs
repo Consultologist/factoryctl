@@ -106,8 +106,8 @@ impl OwnerReason {
                 "Look at the area's issue and pull request, then run the build again."
             }
             OwnerReason::ConfigChanged => {
-                "Look at the build user's configuration, then run `factoryctl accept config` if the \
-                 change is wanted."
+                "Look at the build user's configuration, then run `factoryctl accept config <build>` if \
+                 the change is wanted."
             }
             OwnerReason::Tamper => {
                 "Restore the checkout's protected files from GitHub and find out what changed \
@@ -123,8 +123,8 @@ impl OwnerReason {
                  build again."
             }
             OwnerReason::ClaudeVersion => {
-                "Test the installed Claude Code, then run `factoryctl accept claude-version` or \
-                 install the tested version."
+                "Test the installed Claude Code, then run `sudo factoryctl accept claude-version \
+                 <build>` or install the tested version."
             }
             OwnerReason::Unknown(_) => "",
         }

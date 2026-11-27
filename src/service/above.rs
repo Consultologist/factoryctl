@@ -36,7 +36,8 @@ const NAMES: [&str; 4] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude"
 /// `binds` that cannot be looked at for lack of permission (`EACCES`: the build user's home is
 /// closed to the driver user, as the container's `useradd` made it on Ubuntu 26.04) is not an
 /// error: it is added to `skipped`, once, and not searched. The root step passes `None`: as root
-/// it reads them all, and every such error stays an error. The template's levels are checked either way.
+/// it reads them all, and every such error stays an error. The template's levels are checked
+/// either way.
 #[allow(clippy::too_many_arguments)]
 pub fn instruction_files_above(
     checkout: &Path,

@@ -34,12 +34,6 @@ pub fn config_file(
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
-    if !config::valid_name(build) {
-        return Err(config::ConfigError::BadName {
-            name: build.to_string(),
-        }
-        .to_string());
-    }
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let text = read_input(file)?;
     config::parse_build(build, &text, file).map_err(|e| {
@@ -86,12 +80,6 @@ pub fn config_ask(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
-    if !config::valid_name(build) {
-        return Err(config::ConfigError::BadName {
-            name: build.to_string(),
-        }
-        .to_string());
-    }
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let answers = ask::ask(build, input, out)?;
     let text = ask::render(build, &answers);

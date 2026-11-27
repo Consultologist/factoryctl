@@ -2,7 +2,6 @@
 
 mod common;
 
-use common::TestHomes;
 use factoryctl::commands::accept::{self, Confirm, Staging};
 use factoryctl::commands::{Env, stage};
 use factoryctl::config::BuildConfig;
@@ -114,11 +113,9 @@ impl Fx {
     }
     /// `accept config` with the staged copy's entries expected to be `owner`'s.
     fn accept_owned(&self, confirm: Confirm, owner: u32) -> (Result<(), String>, String, String) {
-        let homes = TestHomes(self.tmp.path().to_path_buf());
         let template = self.template();
         let staging = Staging {
             template: &template,
-            homes: &homes,
             above_stop: self.tmp.path(),
             staged_owner: owner,
         };

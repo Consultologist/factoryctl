@@ -32,6 +32,11 @@ pub struct Ctx<'a> {
     pub answers: &'a Answers,
 }
 
+/// The check of one `key = value` pair, given the pairs answered before it.
+pub type PairCheck = fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>;
+/// The check of a whole set of pairs.
+pub type WholeCheck = fn(&toml::Table, &Ctx) -> Result<(), String>;
+
 pub enum Kind {
     /// One line of text, checked.
     Text(fn(&str, &Ctx) -> Result<(), String>),
@@ -45,12 +50,9 @@ pub enum Kind {
     /// One of these words.
     Choice(&'static [&'static str]),
     /// `key = value` lines, an empty line ending them; each pair checked.
-    Pairs(fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>),
+    Pairs(PairCheck),
     /// Like `Pairs`, and the whole set checked too when the lines end (a refused set is asked on).
-    PairsWhole(
-        fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>,
-        fn(&toml::Table, &Ctx) -> Result<(), String>,
-    ),
+    PairsWhole(PairCheck, WholeCheck),
     /// Repeated name, command and fix, an empty name ending them.
     Checks,
     /// Not asked: a value only one choice exists for.
@@ -218,6 +220,19 @@ fn check_branch(s: &str, _: &Ctx) -> Result<(), String> {
     }
 }
 
+fn check_integration_branch(s: &str, c: &Ctx) -> Result<(), String> {
+    check_branch(s, c)?;
+    match c.answers.str("build.base_branch") {
+        Some(base) => config::check_integration_differs(base, s),
+        None => Ok(()),
+    }
+}
+
+fn check_claude_args(items: &[String], c: &Ctx) -> Result<(), String> {
+    check_nonempty_items(items, c)?;
+    items.iter().try_for_each(|a| config::check_claude_arg(a))
+}
+
 fn check_area_pattern(s: &str, _: &Ctx) -> Result<(), String> {
     if s.contains("{area}") {
         Ok(())
@@ -327,15 +342,13 @@ fn check_deploy_key_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Re
 
 fn check_deploy_key_set(all: &toml::Table, c: &Ctx) -> Result<(), String> {
     let (repositories, _) = answered_deploy_keys(c);
-    for repo in &repositories {
-        if !all.contains_key(repo) {
-            return Err(format!(
-                "home.deploy_keys has no key for \"{repo}\": add \"{repo}\" = \"<alias>\", \
-                 one deploy key per repository"
-            ));
-        }
-    }
-    Ok(())
+    let keys: Vec<(String, String)> = all
+        .iter()
+        .filter_map(|(r, a)| Some((r.clone(), a.as_str()?.to_string())))
+        .collect();
+    // Every answered pair passed `check_deploy_key_entry`, so only a missing repository can
+    // fail here, with the loader's own text.
+    config::check_deploy_keys_cover(&repositories, &keys)
 }
 
 /// The build account's home as answered, and what `home.binds` and the read-only targets were
@@ -499,7 +512,7 @@ pub fn questions(build: &str) -> Vec<Question> {
             "build.integration_branch",
             "The integration branch, where areas merge",
             d(format!("{build}-build")),
-            Kind::Text(check_branch),
+            Kind::Text(check_integration_branch),
         ),
         q(
             "build.runbook",
@@ -643,7 +656,7 @@ pub fn questions(build: &str) -> Vec<Question> {
             "sessions.claude_args",
             "Extra arguments for claude -p",
             Default::None,
-            Kind::List(check_nonempty_items),
+            Kind::List(check_claude_args),
         ),
         q(
             "notify.method",
@@ -780,41 +793,11 @@ fn ask_one(
         Kind::Choice(c) => format!(" ({})", c.join(" or ")),
         _ => String::new(),
     };
+    let prompt = format!("{}{options}{suffix}: ", question.prompt);
     match &question.kind {
-        Kind::Pairs(_) | Kind::PairsWhole(..) => {
-            let (check, whole) = match &question.kind {
-                Kind::Pairs(c) => (*c, None),
-                Kind::PairsWhole(c, w) => (*c, Some(*w)),
-                _ => unreachable!(),
-            };
-            say(out, &format!("{}:\n", question.prompt))?;
-            let mut map = toml::Table::new();
-            loop {
-                let line = read_line(input, out)?;
-                if line.is_empty() {
-                    if let Some(w) = whole
-                        && let Err(e) = w(&map, &ctx)
-                    {
-                        say(out, &format!("{e}\n"))?;
-                        continue;
-                    }
-                    return Ok(toml::Value::Table(map));
-                }
-                let Some((k, v)) = line.split_once('=') else {
-                    say(out, "Write it as `key = value`, or an empty line to end.\n")?;
-                    continue;
-                };
-                let (k, v) = (k.trim(), v.trim());
-                if let Err(e) = check(k, v, &ctx, &map) {
-                    say(out, &format!("{e}\n"))?;
-                    continue;
-                }
-                if map.contains_key(k) {
-                    say(out, &format!("\"{k}\" is already given.\n"))?;
-                    continue;
-                }
-                map.insert(k.to_string(), toml::Value::String(v.to_string()));
-            }
+        Kind::Pairs(check) => ask_pairs(question, *check, None, &ctx, input, out),
+        Kind::PairsWhole(check, whole) => {
+            ask_pairs(question, *check, Some(*whole), &ctx, input, out)
         }
         Kind::Checks => {
             say(out, &format!("{}:\n", question.prompt))?;
@@ -867,44 +850,94 @@ fn ask_one(
             }
         },
         Kind::Fixed(v) => Ok(toml::Value::String((*v).to_string())),
-        kind => loop {
-            say(out, &format!("{}{options}{suffix}: ", question.prompt))?;
-            let mut line = read_line(input, out)?;
-            if line.is_empty() {
-                match &default {
-                    Default::Derived(d) | Default::Suggested(d) => line = d.clone(),
-                    Default::None | Default::HomeOf(_) | Default::StateIn(_) => {
-                        say(out, "An answer is needed.\n")?;
-                        continue;
-                    }
+        Kind::Text(check) => ask_scalar(&prompt, &default, input, out, &|line| {
+            check(line, &ctx).map(|()| toml::Value::String(line.to_string()))
+        }),
+        Kind::Choice(c) => ask_scalar(&prompt, &default, input, out, &|line| {
+            if c.contains(&line) {
+                Ok(toml::Value::String(line.to_string()))
+            } else {
+                Err(format!("Answer {}.", c.join(" or ")))
+            }
+        }),
+        Kind::Number(min) => ask_scalar(&prompt, &default, input, out, &|line| match line
+            .parse::<u32>()
+        {
+            Ok(n) if n >= *min => Ok(toml::Value::Integer(i64::from(n))),
+            Ok(_) => Err(format!("The number must be at least {min}.")),
+            Err(_) => Err(format!("\"{line}\" is not a whole number.")),
+        }),
+        Kind::Ids => ask_scalar(&prompt, &default, input, out, &|line| {
+            expand_ids(line).map(strings)
+        }),
+    }
+}
+
+/// A question with a pair per line (`key = value`), each pair checked as it is given, and, when
+/// `whole` is set, the set checked at the empty line.
+fn ask_pairs(
+    question: &Question,
+    check: PairCheck,
+    whole: Option<WholeCheck>,
+    ctx: &Ctx,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<toml::Value, String> {
+    say(out, &format!("{}:\n", question.prompt))?;
+    let mut map = toml::Table::new();
+    loop {
+        let line = read_line(input, out)?;
+        if line.is_empty() {
+            if let Some(w) = whole
+                && let Err(e) = w(&map, ctx)
+            {
+                say(out, &format!("{e}\n"))?;
+                continue;
+            }
+            return Ok(toml::Value::Table(map));
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            say(out, "Write it as `key = value`, or an empty line to end.\n")?;
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if let Err(e) = check(k, v, ctx, &map) {
+            say(out, &format!("{e}\n"))?;
+            continue;
+        }
+        if map.contains_key(k) {
+            say(out, &format!("\"{k}\" is already given.\n"))?;
+            continue;
+        }
+        map.insert(k.to_string(), toml::Value::String(v.to_string()));
+    }
+}
+
+/// A one-line question: the prompt, an empty line taking the default, `parse` turning the line
+/// into the value or the reason it is refused (then the question is asked again).
+fn ask_scalar(
+    prompt: &str,
+    default: &Default,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    parse: &dyn Fn(&str) -> Result<toml::Value, String>,
+) -> Result<toml::Value, String> {
+    loop {
+        say(out, prompt)?;
+        let mut line = read_line(input, out)?;
+        if line.is_empty() {
+            match default {
+                Default::Derived(d) | Default::Suggested(d) => line = d.clone(),
+                Default::None | Default::HomeOf(_) | Default::StateIn(_) => {
+                    say(out, "An answer is needed.\n")?;
+                    continue;
                 }
             }
-            let parsed: Result<toml::Value, String> = match kind {
-                Kind::Text(check) => check(&line, &ctx).map(|_| toml::Value::String(line.clone())),
-                Kind::Choice(c) => {
-                    if c.contains(&line.as_str()) {
-                        Ok(toml::Value::String(line.clone()))
-                    } else {
-                        Err(format!("Answer {}.", c.join(" or ")))
-                    }
-                }
-                Kind::Number(min) => match line.parse::<u32>() {
-                    Ok(n) if n >= *min => Ok(toml::Value::Integer(i64::from(n))),
-                    Ok(_) => Err(format!("The number must be at least {min}.")),
-                    Err(_) => Err(format!("\"{line}\" is not a whole number.")),
-                },
-                Kind::Ids => expand_ids(&line).map(strings),
-                Kind::List(_)
-                | Kind::Pairs(_)
-                | Kind::PairsWhole(..)
-                | Kind::Checks
-                | Kind::Fixed(_) => unreachable!(),
-            };
-            match parsed {
-                Ok(v) => return Ok(v),
-                Err(e) => say(out, &format!("{e}\n"))?,
-            }
-        },
+        }
+        match parse(&line) {
+            Ok(v) => return Ok(v),
+            Err(e) => say(out, &format!("{e}\n"))?,
+        }
     }
 }
 

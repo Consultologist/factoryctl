@@ -185,6 +185,22 @@ pub fn check_deploy_key_entry(
     Ok(())
 }
 
+/// Every repository has a deploy key entry (the wizard asks this when the list ends).
+pub fn check_deploy_keys_cover(
+    repositories: &[String],
+    keys: &[(String, String)],
+) -> Result<(), String> {
+    for repo in repositories {
+        if !keys.iter().any(|(r, _)| r == repo) {
+            return Err(format!(
+                "home.deploy_keys has no key for \"{repo}\": add \"{repo}\" = \"<alias>\", \
+                 one deploy key per repository"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One deploy key per repository: the entries are exactly the build's repositories (compared
 /// exactly, case included), each alias is a valid `ssh-<alias>` credential id and serves one
 /// repository, and `credentials` holds exactly the `ssh-<alias>` ids of the aliases.
@@ -196,14 +212,7 @@ pub fn check_deploy_keys(
     for (i, (repo, alias)) in keys.iter().enumerate() {
         check_deploy_key_entry(repositories, &keys[..i], repo, alias)?;
     }
-    for repo in repositories {
-        if !keys.iter().any(|(r, _)| r == repo) {
-            return Err(format!(
-                "home.deploy_keys has no key for \"{repo}\": add \"{repo}\" = \"<alias>\", \
-                 one deploy key per repository"
-            ));
-        }
-    }
+    check_deploy_keys_cover(repositories, keys)?;
     for id in credentials {
         if let Some(x) = id.strip_prefix("ssh-")
             && !keys.iter().any(|(_, a)| a == x)
@@ -246,7 +255,15 @@ fn area_placeholders(raw: &Raw, area_branch: &str) -> Result<(), String> {
 }
 
 fn integration_differs(raw: &Raw, integration_branch: &str) -> Result<(), String> {
-    if integration_branch == raw.build.base_branch {
+    check_integration_differs(&raw.build.base_branch, integration_branch)
+}
+
+/// The integration branch is not the base branch (the wizard asks this as the answer is given).
+pub fn check_integration_differs(
+    base_branch: &str,
+    integration_branch: &str,
+) -> Result<(), String> {
+    if integration_branch == base_branch {
         return Err(format!(
             "the integration branch must not be the base branch (\"{integration_branch}\")"
         ));
@@ -376,13 +393,20 @@ fn accounts(raw: &Raw) -> Result<(), String> {
 }
 
 fn claude_args(raw: &Raw) -> Result<(), String> {
-    for arg in &raw.sessions.claude_args {
-        let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
-        if FORBIDDEN_ARGS.contains(&name) {
-            return Err(format!(
-                "sessions.claude_args must not contain \"{arg}\": it could override a safety flag"
-            ));
-        }
+    raw.sessions
+        .claude_args
+        .iter()
+        .try_for_each(|a| check_claude_arg(a))
+}
+
+/// One `sessions.claude_args` item: not a flag that could override a safety flag (the wizard
+/// asks this as the list is answered).
+pub fn check_claude_arg(arg: &str) -> Result<(), String> {
+    let name = arg.split_once('=').map_or(arg, |(n, _)| n);
+    if FORBIDDEN_ARGS.contains(&name) {
+        return Err(format!(
+            "sessions.claude_args must not contain \"{arg}\": it could override a safety flag"
+        ));
     }
     Ok(())
 }

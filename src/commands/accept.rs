@@ -1,7 +1,6 @@
 //! `factoryctl accept config <build>`.
 
 use super::{Env, plain};
-use crate::config::HomeLookup;
 use crate::events::Event;
 use crate::fingerprint::{Entry, Fingerprint, collect_tree, content_hash, normalised, shown};
 use crate::service::root_step::{
@@ -23,8 +22,6 @@ pub enum Confirm<'a> {
 pub struct Staging<'a> {
     /// The build's template (`/etc/factoryctl/templates/<build>` in production).
     pub template: &'a Path,
-    /// The build user's home, for the check of instruction files above the checkout.
-    pub homes: &'a dyn HomeLookup,
     /// Where that check stops (`/` in production).
     pub above_stop: &'a Path,
     /// Who must own every entry of the staged copy: the driver user running this (its
@@ -146,8 +143,9 @@ fn review_staged(
     let dir = open_staged(&path).map_err(refused)?;
     let above_worktrees = nearest_existing(&cfg.worktrees);
     // Run as the driver user, who may not read the build user's home (`0750`, as the container's
-    // `useradd` made it on Ubuntu 26.04): a persistent folder it cannot read is skipped and named; the root step, as
-    // root, checks it at the install. The template's levels are checked here either way.
+    // `useradd` made it on Ubuntu 26.04): a persistent folder it cannot read is skipped and
+    // named; the root step, as root, checks it at the install. The template's levels are checked
+    // here either way.
     let mut skipped = Vec::new();
     let above = instruction_files_with(
         cfg,

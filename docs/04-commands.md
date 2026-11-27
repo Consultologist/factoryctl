@@ -797,7 +797,7 @@ parse, both texts are still shown, the old one is said to be invalid, and the qu
   build user's files are not trusted by root. Its only suggestions are the defaults that follow
   from the build's name ([05](05-configuration.md), the Default column) and the `state`
   suggestion `<driver home>/.local/state/factoryctl`, each shown in brackets and taken with Enter. Every
-  other setting must be typed. It checks while asking each account's name and home (valid, absolute, different from the other's), not that the account exists.
+  other setting must be typed. It checks while asking each account's name and home (valid, absolute, different from the other's, and not one inside the other), not that the account exists.
 - A list is answered one item per line, an empty line ending it (an empty first line is an empty
   list), so an item may hold a comma (`test (ubuntu-latest, 1.99)`, `{a,b}`). The area ids keep
   their range (`00-13`) or comma form. A pair table (`[home] read_only_binds`,

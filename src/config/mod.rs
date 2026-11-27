@@ -3,7 +3,10 @@
 mod raw;
 mod validate;
 
-pub use validate::{check_deploy_key_entry, check_deploy_keys, valid_user_name};
+pub use validate::{
+    check_claude_arg, check_deploy_key_entry, check_deploy_keys, check_deploy_keys_cover,
+    check_integration_differs, valid_user_name,
+};
 
 use raw::{Raw, RawFolderLinks, RawMergeMethod, RawNotifyMethod, RawSubmodules};
 use std::fs;

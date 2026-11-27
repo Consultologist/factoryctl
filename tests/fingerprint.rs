@@ -2321,6 +2321,16 @@ fn git_config_error_hides_userinfo() {
             format!("[remote \"https://u:{TOKEN}/a@b/c@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
             "remote.https://…@h/x has no url",
         ),
+        (
+            "an scp-like remote with a password",
+            format!("[remote \"u:{TOKEN}@h:o/r\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.…@h:o/r has no url",
+        ),
+        (
+            "an scp-like remote, a user only (shown as it is)",
+            "[remote \"git@h:o/r\"]\n\tfetch = +refs/heads/*:refs/x/*\n".to_string(),
+            "remote.git@h:o/r has no url",
+        ),
     ];
     let mut failures = Vec::new();
     for (name, contents, want) in rows {

@@ -1674,11 +1674,15 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
 }
 
 /// A subsection as an error may show it: a `scheme://` URL's user and password (before the last
-/// `@` of its host part) become `…`, so a refusal never prints a token. (`user@host:path` names
-/// a user, never a password: shown as it is.)
+/// `@` of its host part) become `…`, so a refusal never prints a token. The scp-like form has the
+/// same rule: `user:SECRET@host:path` loses everything before its last `@`, while `user@host:path`
+/// (no `:` before the `@`) names a user, never a password, and is shown as it is.
 pub(crate) fn without_userinfo(sub: &str) -> String {
     let Some(start) = sub.find("://").map(|at| at + 3) else {
-        return sub.to_string();
+        return match sub.rfind('@') {
+            Some(at) if sub[..at].contains(':') => format!("…{}", &sub[at..]),
+            _ => sub.to_string(),
+        };
     };
     // The host starts after the last `@`: a password may hold a `/`, a `:` or an `@` itself, and
     // none of it is shown. (A path with an `@` hides more than it must; only a name is shown.)

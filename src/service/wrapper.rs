@@ -538,7 +538,18 @@ pub fn pgrp_of_stat(line: &str) -> Option<i32> {
     rest.split_whitespace().nth(2)?.parse().ok()
 }
 
-/// Whether a process other than `leader` is in `group`, read from `/proc`. An entry that cannot
+/// Like [`pgrp_of_stat`], but only for a member that can still be signalled: a zombie (`Z`) or a
+/// dead one (`X`, `x`) gives `None`, since it holds no process to end and counting it would only
+/// delay the end of the group.
+pub fn live_pgrp_of_stat(line: &str) -> Option<i32> {
+    let rest = line.get(line.rfind(')')? + 1..)?;
+    if matches!(rest.split_whitespace().next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    pgrp_of_stat(line)
+}
+
+/// Whether a live process other than `leader` is in `group`, read from `/proc`. An entry that cannot
 /// be read has raced (it is gone). When `/proc` itself cannot be read, the answer is yes, so the
 /// group waits out the whole grace and is then killed.
 fn others_in_group(group: Pid, leader: Pid) -> bool {
@@ -559,7 +570,7 @@ fn others_in_group(group: Pid, leader: Pid) -> bool {
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        if pgrp_of_stat(&stat) == Some(group.as_raw()) {
+        if live_pgrp_of_stat(&stat) == Some(group.as_raw()) {
             return true;
         }
     }

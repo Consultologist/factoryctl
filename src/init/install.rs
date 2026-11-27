@@ -171,12 +171,6 @@ pub fn read_installed(t: &Target, rel: &Path) -> Result<Option<String>, String> 
 /// and then the config's own validation. "Not installed" and "installed but invalid" are told
 /// apart.
 pub fn load_installed_build(t: &Target, build: &str) -> Result<crate::config::BuildConfig, String> {
-    if !crate::config::valid_name(build) {
-        return Err(crate::config::ConfigError::BadName {
-            name: build.to_string(),
-        }
-        .to_string());
-    }
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let shown = t.base.join(&rel);
     let Some(text) = read_installed(t, &rel)? else {

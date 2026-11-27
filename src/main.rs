@@ -172,7 +172,6 @@ fn main() -> ExitCode {
             let template = env.cfg.template_dir();
             let staging = accept::Staging {
                 template: &template,
-                homes: &factoryctl::config::SystemHomes,
                 above_stop: std::path::Path::new("/"),
                 staged_owner: nix::unistd::geteuid().as_raw(),
             };
