@@ -9,8 +9,8 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-26): plans 1, 2, 3a, 3b, 3c, 4a (`doctor`, `info`) and 4b (`init`) built and
-merged; plan 4c (`setup`) next, not written yet.** The
+**Status (2026-11-26): plans 1, 2, 3a, 3b, 3c, 4a (`doctor`, `info`), 4b (`init`) and 4c
+(`setup`) built and merged; plan 5 (the `.deb` and the apt repository) next, not written yet.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -25,13 +25,12 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 3c | the session's home: closing the persistence gap (a fresh home per session from a root-owned template, `stage config` and `accept config`, the persistent `[home] binds`, credentials through `LoadCredential=`, tools by root-owned absolute paths, `PATH` system-only). Tested in a container with systemd | built (subagent-driven), reviewed, merged (#23) (design: `docs/superpowers/specs/2026-11-24-3c-session-home-design.md`; plan: `docs/superpowers/plans/2026-11-24-3c-session-home.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 118 of 118 rows) |
 | 4a | `doctor` (one command: fully as root through `sudo`, its driver half as the driver user, refused for anyone else; never connects while an accept request is pending, nor does `run`'s check 5) and `info`. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#25) (plan: `docs/superpowers/plans/2026-11-24-4a-doctor-and-info.md`; tested in an Ubuntu 26.04 container on 2026-11-24, 161 of 161 rows) |
 | 4b | `init config ask\|file`, `init units`, `init credentials`, `init settings` (root only; never replaces a file without asking; the config gains `[guard] plugins` and `[home] credentials`; `doctor`'s `managed settings` row checks `enabledPlugins`). Tested in a container with systemd | built (subagent-driven), reviewed, merged (#27) (plan: `docs/superpowers/plans/2026-11-25-4b-init.md`; tested in an Ubuntu 26.04 container on 2026-11-26, 174 of 174 rows) |
-| 4c | `setup` | not written |
+| 4c | `setup` (**prints** the server's setup steps for the admin to run, never acts; values filled from the build's config or left as placeholders; each step names the `doctor` row that checks it); the config gains `[home] deploy_keys`, and `doctor`'s `deploy key <repo>` row uses its alias. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#29) (plan: `docs/superpowers/plans/2026-11-26-4c-setup.md`; tested in an Ubuntu 26.04 container on 2026-11-26, 190 of 190 rows) |
 | 5 | the `.deb` and the apt repository | not written |
 
-What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 4c
-from `TODO/2026-11-25-plan-4b-carried.md` and `TODO/2026-11-24-plan-4a-carried.md`, with the
-items marked 4c in `TODO/2026-11-24-plan-3c-carried.md`, `TODO/2026-11-24-plan-3b-carried.md`,
-`TODO/2026-11-23-plan-2-carried.md` and `TODO/2026-11-23-plan-1-carried.md`. The design's checks
+What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`; start plan 5
+from `docs/08-distribution.md` and `TODO/2026-11-26-plan-4c-carried.md`, which also carries the
+items still open from the earlier notes (the runbook skeleton, the 4b note's "Later"). The design's checks
 still to run are in `docs/10-open-questions.md`; the ones left need the server, the adapter, or
 GitHub Enterprise.
 
@@ -42,7 +41,7 @@ GitHub Enterprise.
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
 | `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next (`*-plan-<n>-carried.md`) |
 | `docs/superpowers/plans/` | the implementation plans, one per plan number, each approved by the owner before it was built |
-| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`, `state`, `events`, `notify`, `commands`, `fingerprint`, `service` (the session service: the root step, the wrapper, the exit line), `units`, `doctor` (the rows, the root half, the driver half under root, the probes `info` shares), `init` (the install path, the wizard, the units, the credentials folders, the managed settings); every gate, guard and tamper rule has a table test |
+| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`, `state`, `events`, `notify`, `commands`, `fingerprint`, `service` (the session service: the root step, the wrapper, the exit line), `units`, `doctor` (the rows, the root half, the driver half under root, the probes `info` shares), `init` (the install path, the wizard, the units, the credentials folders, the managed settings), `setup` (the printed steps and their shell quoting); every gate, guard and tamper rule has a table test |
 | `TODO/v2/` | ideas for a second version (role users, a review stage, other shapes of work). **Not for v1:** v1 is the M39 shape |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
