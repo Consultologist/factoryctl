@@ -9,8 +9,8 @@ use crate::doctor::sys::Users;
 use crate::units::credential_file;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 /// What one folder needs.
 enum Folder {
@@ -59,14 +59,89 @@ fn inspect(t: &Target, path: &Path, gid: u32) -> Result<Folder, String> {
     }
 }
 
-/// Sets exactly `0710` and the group, whatever the umask took away.
-fn set_mode_and_group(path: &Path, gid: u32) -> Result<(), String> {
+/// Sets exactly `0710` and the group on one descriptor opened as a folder without following a
+/// link (`O_DIRECTORY | O_NOFOLLOW`) and checked to be the owner's: the mode first, then the
+/// group, so a path swapped for a link after the look is never followed.
+fn set_mode_and_group(t: &Target, path: &Path, gid: u32) -> Result<(), String> {
     let shown = path.display();
-    nix::unistd::chown(path, None, Some(nix::unistd::Gid::from_raw(gid))).map_err(|e| {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            format!("Cannot open the folder {shown} (a link or not a folder is refused): {e}.")
+        })?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    if !m.is_dir() || m.uid() != t.owner {
+        return Err(format!(
+            "{shown} is not a folder of uid {}: it holds credentials, nothing was changed.",
+            t.owner
+        ));
+    }
+    f.set_permissions(fs::Permissions::from_mode(CREDENTIALS_MODE))
+        .map_err(|e| format!("Cannot set the mode of {shown}: {e}. `sudo chmod 0710 {shown}`."))?;
+    std::os::unix::fs::fchown(&f, None, Some(gid)).map_err(|e| {
         format!("Cannot set the group of {shown}: {e}. `sudo chgrp {DRIVERS_GROUP} {shown}`.")
-    })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(CREDENTIALS_MODE))
-        .map_err(|e| format!("Cannot set the mode of {shown}: {e}. `sudo chmod 0710 {shown}`."))
+    })
+}
+
+/// Before a folder is opened to the drivers' group, every entry in the existing ones (this runs as
+/// root, which may list): a link, an entry of another owner, or a file with a group or other bit
+/// would become reachable by the driver user. Each is named; the folders this command handles are the
+/// only folders allowed among the entries.
+fn check_entries(t: &Target, folders: &[PathBuf]) -> Result<(), String> {
+    let mut bad = Vec::new();
+    for f in folders {
+        let rd = match fs::read_dir(f) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Cannot list {}: {e}.", f.display())),
+        };
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("Cannot list {}: {e}.", f.display()))?;
+            let p = entry.path();
+            let shown = p.display();
+            let m = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) => return Err(format!("Cannot read {shown}: {e}.")),
+            };
+            if m.file_type().is_symlink() {
+                bad.push(format!("{shown} is a link: `sudo rm {shown}`"));
+            } else if m.is_dir() && (folders.contains(&p) || f == &folders[0]) {
+                // a folder this command handles (looked at in its turn), or another build's
+                // folder in the parent (its owner is checked below)
+                if m.uid() != t.owner {
+                    bad.push(format!(
+                        "{shown} is owned by uid {}: `sudo chown root:root {shown}`",
+                        m.uid()
+                    ));
+                }
+            } else if !m.is_file() {
+                bad.push(format!("{shown} is not a regular file: move it away"));
+            } else if m.uid() != t.owner {
+                bad.push(format!(
+                    "{shown} is owned by uid {}: `sudo chown root:root {shown}`",
+                    m.uid()
+                ));
+            } else if m.mode() & 0o077 != 0 {
+                bad.push(format!(
+                    "{shown} has mode {:04o}: `sudo chmod 600 {shown}`",
+                    m.mode() & 0o7777
+                ));
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "an entry in the credentials folders would become reachable by the driver user; fix \
+             each, then run this again. Nothing was changed:\n  - {}",
+            bad.join("\n  - ")
+        ))
+    }
 }
 
 /// Where a credential comes from, for the line of a missing one.
@@ -125,6 +200,9 @@ pub fn init_credentials(
     for f in &folders {
         states.push(inspect(t, f, gid)?);
     }
+    if states.iter().any(|s| matches!(s, Folder::Change)) {
+        check_entries(t, &folders)?;
+    }
     let changing: Vec<String> = folders
         .iter()
         .zip(&states)
@@ -170,7 +248,7 @@ pub fn init_credentials(
         let what = match state {
             Folder::Right => "unchanged",
             Folder::Change => {
-                set_mode_and_group(f, gid)?;
+                set_mode_and_group(t, f, gid)?;
                 "changed to 0710"
             }
             Folder::Missing => {
@@ -180,7 +258,7 @@ pub fn init_credentials(
                     .map_err(|e| {
                         format!("Cannot make the folder {shown}: {e}. Check the folder above it.")
                     })?;
-                set_mode_and_group(f, gid)?;
+                set_mode_and_group(t, f, gid)?;
                 "made"
             }
         };

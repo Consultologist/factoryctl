@@ -1223,3 +1223,21 @@ fn unverified_programs_are_not_run() {
         );
     }
 }
+
+/// A missing build folder: the fix is `init credentials`, never the old 0700 `install -d`.
+#[test]
+fn credentials_dir_missing_names_init_credentials() {
+    let w = World::new();
+    fs::remove_dir_all(w.at(CREDS)).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    let lines = lines_of(&out, "credential files");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(&format!("{CREDS} does not exist"))
+                && l.contains("sudo factoryctl init credentials m39")
+                && !l.contains("install -d")),
+        "{out}"
+    );
+}

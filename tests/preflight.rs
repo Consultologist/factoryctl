@@ -1099,12 +1099,53 @@ fn credentials_row_table() {
 }
 
 #[test]
-fn credentials_0400_passes() {
+fn credentials_0400_fails_like_the_root_half() {
     let w = World::new();
     w.files.set(
         &cred_path(&w, "gh-token"),
         Ok(facts(factoryctl::driver::FileKind::File, 0, 0o400)),
     );
     let gh = good_gh(&w.cfg, &GhOpts::default());
-    w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("gh-token") && e.contains("mode 0400") && e.contains("0600")),
+        "{errs:#?}"
+    );
+}
+
+#[test]
+fn credentials_missing_folder_names_init_credentials() {
+    use std::io::ErrorKind::NotFound;
+    // The build folder gone, then only ssh/ gone: the fix is the folders' command, never the
+    // per-file install (which does not make a folder).
+    for (row, folder, file) in [
+        ("build folder", "", "gh-token"),
+        ("ssh folder", "ssh", "ssh/blazor"),
+    ] {
+        let w = World::new();
+        let parent = if folder.is_empty() {
+            w.cfg.credentials_dir()
+        } else {
+            w.cfg.credentials_dir().join(folder)
+        };
+        w.files.set(&parent, Err(NotFound));
+        w.files.set(&cred_path(&w, file), Err(NotFound));
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+        let hit: Vec<_> = errs
+            .iter()
+            .filter(|e| e.contains(&parent.display().to_string()))
+            .collect();
+        assert!(
+            hit.iter()
+                .any(|e| e.contains("sudo factoryctl init credentials m39")),
+            "row {row}: {errs:#?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("install -m 0600")
+                && e.contains(&cred_path(&w, file).display().to_string())),
+            "row {row}: {errs:#?}"
+        );
+    }
 }

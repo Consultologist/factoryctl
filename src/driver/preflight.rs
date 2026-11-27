@@ -578,15 +578,18 @@ fn credentials(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &
         let found = match p.files.lstat(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let folder_gone = matches!(
-                    p.files.lstat(&dir),
-                    Err(ref e) if e.kind() == io::ErrorKind::NotFound
-                );
+                // A file's folder missing (the build folder, or `ssh/`): `install` does not make it.
+                let folder_gone = path.parent().is_some_and(|parent| {
+                    matches!(
+                        p.files.lstat(parent),
+                        Err(ref e) if e.kind() == io::ErrorKind::NotFound
+                    )
+                });
                 let msg = if folder_gone {
                     format!(
                         "the credentials folder {} does not exist, so {id} cannot be loaded. \
                          Run: {fix_folders}",
-                        dir.display()
+                        path.parent().unwrap_or(&dir).display()
                     )
                 } else {
                     format!(
@@ -632,10 +635,10 @@ fn credentials(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &
                  root:root {shown}",
                 found.uid
             ));
-        } else if found.mode & 0o077 != 0 {
+        } else if found.mode != 0o600 {
             problems.push(format!(
-                "the credential {id} ({shown}) has mode {:04o}; the driver user could read it. \
-                 Run: sudo chmod 600 {shown}",
+                "the credential {id} ({shown}) has mode {:04o}; it must be 0600 (a group or other bit lets the \
+                 driver user read it). Run: sudo chmod 600 {shown}",
                 found.mode
             ));
         }

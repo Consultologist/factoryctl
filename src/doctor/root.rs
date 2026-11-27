@@ -449,7 +449,7 @@ fn credentials_dir_problem(sys: &Sys, build: &str, shown: &str) -> Option<String
         Err(e) => Some(cannot(shown, &e)),
         Ok(None) => Some(format!(
             "{shown} does not exist, so a session cannot load its credentials. Make it: sudo \
-             install -d -m 700 -o root -g root {shown}"
+             factoryctl init credentials {build}"
         )),
         Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
             "{shown} is a link, which is never followed; no credential file was checked through \

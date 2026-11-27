@@ -217,6 +217,71 @@ fn existing_0700_without_a_terminal_is_refused_naming_the_folders() {
 }
 
 #[test]
+fn loose_entry_in_an_old_folder_stops_before_any_change() {
+    let env = Env::new();
+    let base = env.base();
+    old_folders(&base);
+    let loose = cred(&base).join("m39/gh-token");
+    fs::write(&loose, "x").unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+    let ok = cred(&base).join("m39/ssh/blazor");
+    fs::write(&ok, "x").unwrap();
+    fs::set_permissions(&ok, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut input: &[u8] = b"y\n";
+    let (r, out) = run_with(
+        &env,
+        &base,
+        &ALL,
+        &users_with_group(),
+        &mut Confirm::Ask(&mut input),
+    );
+    let e = r.unwrap_err();
+    assert!(
+        e.contains(&loose.display().to_string())
+            && e.contains("sudo chmod 600")
+            && !e.contains("ssh/blazor"),
+        "{e}"
+    );
+    assert!(!out.contains("[y/N]"), "{out}");
+    for f in [
+        cred(&base),
+        cred(&base).join("m39"),
+        cred(&base).join("m39/ssh"),
+    ] {
+        assert_eq!(mode(&f), 0o700, "{}", f.display());
+    }
+}
+
+#[test]
+fn link_entry_in_an_old_folder_stops_before_any_change() {
+    let env = Env::new();
+    let base = env.base();
+    old_folders(&base);
+    symlink(env.tmp.path(), cred(&base).join("m39/claude-token")).unwrap();
+    let (r, _) = run(&env, &base, &ALL);
+    assert!(r.unwrap_err().contains("is a link"));
+    assert_eq!(mode(&cred(&base).join("m39")), 0o700);
+}
+
+#[test]
+fn another_builds_folder_in_the_parent_is_no_obstacle() {
+    let env = Env::new();
+    let base = env.base();
+    old_folders(&base);
+    fs::create_dir(cred(&base).join("other")).unwrap();
+    let mut input: &[u8] = b"y\n";
+    let (r, _) = run_with(
+        &env,
+        &base,
+        &ALL,
+        &users_with_group(),
+        &mut Confirm::Ask(&mut input),
+    );
+    r.unwrap();
+    assert_eq!(mode(&cred(&base).join("m39")), 0o710);
+}
+
+#[test]
 fn missing_group_refused() {
     let env = Env::new();
     let base = env.base();

@@ -920,7 +920,7 @@ The driver user can open a file by the name the config implies, never list a fol
 `doctor` can tell a missing or loose credential before a long run starts. The files stay `0600`
 root's. The cost: the driver user learns each file's existence, size and times (it already holds
 the merge token). A file an admin left group-readable would be readable by the driver user;
-`run`'s `credentials` check and `doctor` fail on it (no group or other bit allowed), and the root
+`run`'s `credentials` check and `doctor` fail on it (mode exactly 0600), and the root
 half fails a folder with any other mode or group. The build user is never in the group
 (`doctor` checks it).
 
