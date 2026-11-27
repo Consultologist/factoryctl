@@ -1,0 +1,650 @@
+//! `factoryctl setup [<build>]`: prints the one-time server setup steps, with a build's values
+//! filled in or as placeholders. It runs nothing, opens no file but the build's config, and
+//! prints no secret.
+
+pub mod build;
+pub mod github;
+pub mod server;
+pub mod shell;
+
+use crate::config::{self, BuildConfig, Notify, SystemHomes};
+use crate::guard::CONFIG_DIR;
+use crate::service::escape_controls;
+use crate::state::StatePaths;
+use std::io::Write;
+use std::path::Path;
+use std::process::ExitCode;
+
+pub use shell::shell_quote;
+
+/// Where a build's notices go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    Ntfy { server: String, topic: String },
+    None,
+    Placeholder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployKey {
+    pub repository: String,
+    pub alias: String,
+    pub checkout: String,
+}
+
+/// Every value a step prints, from a build's config or as placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Values {
+    /// False: placeholders, printed as they are and never quoted.
+    pub filled: bool,
+    pub build: String,
+    pub builder: String,
+    pub driver: String,
+    pub home: String,
+    /// `[build] repository`, then the content repositories.
+    pub repositories: Vec<String>,
+    /// The same order; `checkout` is the repository's checkout.
+    pub deploy_keys: Vec<DeployKey>,
+    /// The checkout, the worktrees, then each content checkout.
+    pub checkouts: Vec<String>,
+    pub staged: String,
+    pub credentials: Vec<String>,
+    pub read_only_sources: Vec<String>,
+    pub base: String,
+    pub integration: String,
+    /// `[areas] branch`, `{area}` as written.
+    pub area_branch: String,
+    pub issue_title_prefix: String,
+    /// area, parent, built, needs_decision.
+    pub labels: [String; 4],
+    pub required_checks: Vec<String>,
+    pub owner: String,
+    pub plugins: Vec<String>,
+    pub notify: Notice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    Text(String),
+    Command(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    /// `doctor` rows that check the step.
+    Rows(Vec<&'static str>),
+    /// Why nothing checks it.
+    Not(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub title: String,
+    pub lines: Vec<Line>,
+    pub check: Check,
+}
+
+const PLACEHOLDER_NOTE: &str = "These are placeholders. Steps 1 to 6 come before a build's config can be installed: follow them here, install the config (step 7), then run factoryctl setup <build> for the rest, filled in.";
+
+fn path_text(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn s(x: &str) -> String {
+    x.to_string()
+}
+
+impl Values {
+    pub fn placeholders() -> Values {
+        Values {
+            filled: false,
+            build: s("<build>"),
+            builder: s("<builder>"),
+            driver: s("<driver>"),
+            home: s("<home>"),
+            repositories: vec![s("<owner>/<repo>")],
+            deploy_keys: vec![DeployKey {
+                repository: s("<owner>/<repo>"),
+                alias: s("<host-alias>"),
+                checkout: s("<checkout>"),
+            }],
+            checkouts: vec![s("<checkout>"), s("<worktrees>")],
+            staged: s("<staged>"),
+            credentials: [
+                "claude-token",
+                "gh-token",
+                "signing-key",
+                "ssh-<host-alias>",
+            ]
+            .iter()
+            .map(|c| s(c))
+            .collect(),
+            read_only_sources: vec![s("<source>")],
+            base: s("<base>"),
+            integration: s("<integration>"),
+            area_branch: s("<area-branch>"),
+            issue_title_prefix: s("<issue-title-prefix>"),
+            labels: [
+                s("<area-label>"),
+                s("<parent-label>"),
+                s("<built-label>"),
+                s("<needs-decision-label>"),
+            ],
+            required_checks: vec![s("<check>")],
+            owner: s("<owner-login>"),
+            plugins: vec![s("<plugin>@<marketplace>")],
+            notify: Notice::Placeholder,
+        }
+    }
+
+    pub fn from_config(cfg: &BuildConfig) -> Values {
+        let mut repositories = vec![cfg.repository.clone()];
+        repositories.extend(cfg.content_repositories.iter().map(|(r, _)| r.clone()));
+        let checkout_of = |repo: &str| -> String {
+            if repo == cfg.repository {
+                path_text(&cfg.checkout)
+            } else {
+                cfg.content_repositories
+                    .iter()
+                    .find(|(r, _)| r == repo)
+                    .map(|(_, p)| path_text(p))
+                    .unwrap_or_default()
+            }
+        };
+        let deploy_keys = cfg
+            .home
+            .deploy_keys
+            .iter()
+            .map(|(repository, alias)| DeployKey {
+                repository: repository.clone(),
+                alias: alias.clone(),
+                checkout: checkout_of(repository),
+            })
+            .collect();
+        let mut checkouts = vec![path_text(&cfg.checkout), path_text(&cfg.worktrees)];
+        checkouts.extend(cfg.content_repositories.iter().map(|(_, p)| path_text(p)));
+        Values {
+            filled: true,
+            build: cfg.name.clone(),
+            builder: cfg.build_user.clone(),
+            driver: cfg.driver_user.clone(),
+            home: path_text(&cfg.build_home),
+            repositories,
+            deploy_keys,
+            checkouts,
+            staged: path_text(&StatePaths::for_build(cfg).home_next()),
+            credentials: cfg.home.credentials.clone(),
+            read_only_sources: cfg
+                .home
+                .read_only_binds
+                .iter()
+                .map(|(_, source)| path_text(source))
+                .collect(),
+            base: cfg.base_branch.clone(),
+            integration: cfg.integration_branch.clone(),
+            area_branch: cfg.areas.branch.clone(),
+            issue_title_prefix: cfg.areas.issue_title_prefix.clone(),
+            labels: [
+                cfg.labels.area.clone(),
+                cfg.labels.parent.clone(),
+                cfg.labels.built.clone(),
+                cfg.labels.needs_decision.clone(),
+            ],
+            required_checks: cfg.gate.required_checks.clone(),
+            owner: cfg.gate.owner.clone(),
+            plugins: cfg.plugins.clone(),
+            notify: match &cfg.notify {
+                Notify::None => Notice::None,
+                Notify::Ntfy { topic, server, .. } => Notice::Ntfy {
+                    server: server.clone(),
+                    topic: topic.clone(),
+                },
+            },
+        }
+    }
+
+    /// `x` as a word of a command: quoted when filled in, as it is for a placeholder.
+    pub fn q(&self, x: &str) -> String {
+        if self.filled {
+            shell_quote(x)
+        } else {
+            x.to_string()
+        }
+    }
+}
+
+/// The steps, in order.
+pub fn steps(v: &Values) -> Vec<Step> {
+    let mut all = server::steps(v);
+    all.extend(build::before_caches(v));
+    all.extend(server::caches(v));
+    all.push(build::template(v));
+    all.extend(github::steps(v));
+    all
+}
+
+/// Writes the heading, the placeholder note when `v` holds placeholders, then each step, with
+/// every control character escaped.
+pub fn render(v: &Values, steps: &[Step], out: &mut dyn Write) -> std::io::Result<()> {
+    let mut text = String::new();
+    text.push_str(&format!(
+        "factoryctl setup {}: the one-time steps, in order. Nothing here is run for you.\n",
+        v.build
+    ));
+    if !v.filled {
+        text.push('\n');
+        text.push_str(PLACEHOLDER_NOTE);
+        text.push('\n');
+    }
+    for (i, step) in steps.iter().enumerate() {
+        text.push('\n');
+        text.push_str(&format!("{}. {}\n", i + 1, step.title));
+        let mut in_block = false;
+        for line in &step.lines {
+            match line {
+                Line::Text(t) => {
+                    if in_block {
+                        text.push('\n');
+                        in_block = false;
+                    }
+                    text.push_str(&format!("   {t}\n"));
+                }
+                Line::Command(c) => {
+                    if !in_block {
+                        text.push('\n');
+                        in_block = true;
+                    }
+                    text.push_str(&format!("      {c}\n"));
+                }
+            }
+        }
+        if in_block {
+            text.push('\n');
+        }
+        match &step.check {
+            Check::Rows(rows) => text.push_str(&format!(
+                "   Checked by: sudo factoryctl doctor {}: {}.\n",
+                v.build,
+                rows.join(", ")
+            )),
+            Check::Not(why) => text.push_str(&format!("   Not checked: {why}.\n")),
+        }
+    }
+    let escaped: String = text
+        .split_inclusive('\n')
+        .map(|l| match l.strip_suffix('\n') {
+            Some(body) => format!("{}\n", escape_controls(body)),
+            None => escape_controls(l),
+        })
+        .collect();
+    out.write_all(escaped.as_bytes())
+}
+
+/// The text of `setup`, reading the config of `build` from `dir`.
+pub fn setup_text_in(dir: &Path, build: Option<&str>) -> Result<String, String> {
+    let values = match build {
+        None => Values::placeholders(),
+        Some(b) => {
+            let cfg = config::load_build(dir, b, &SystemHomes).map_err(|e| {
+                format!(
+                    "{e}. Run factoryctl setup without a build for the steps with placeholders."
+                )
+            })?;
+            Values::from_config(&cfg)
+        }
+    };
+    let mut out = Vec::new();
+    render(&values, &steps(&values), &mut out).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub fn setup_text(build: Option<&str>) -> Result<String, String> {
+    setup_text_in(Path::new(CONFIG_DIR), build)
+}
+
+pub fn setup_main(build: Option<String>) -> ExitCode {
+    match setup_text(build.as_deref()) {
+        Ok(text) => {
+            if std::io::stdout().write_all(text.as_bytes()).is_err() {
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("factoryctl setup: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::config::HomeLookup;
+    use std::path::PathBuf;
+
+    struct Homes;
+    impl HomeLookup for Homes {
+        fn home(&self, user: &str) -> Option<PathBuf> {
+            Some(PathBuf::from(format!("/home/{user}")))
+        }
+    }
+
+    pub fn fixture_values() -> Values {
+        let text = include_str!("../../tests/fixtures/m39.toml");
+        let cfg = config::parse_build("m39", text, Path::new("m39.toml"), &Homes).unwrap();
+        Values::from_config(&cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::fixture_values;
+    use super::*;
+
+    fn rendered(v: &Values, steps: &[Step]) -> String {
+        let mut out = Vec::new();
+        render(v, steps, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn placeholders_hold_no_fixture_value() {
+        let v = Values::placeholders();
+        let text = rendered(&v, &steps(&v));
+        for word in [
+            "Consultologist",
+            "m39",
+            "test-topic",
+            "/home/builder",
+            "u:driver",
+            "ntfy.sh",
+        ] {
+            assert!(!text.contains(word), "{word}");
+        }
+        assert!(text.contains("<builder>"));
+    }
+
+    #[test]
+    fn render_layout() {
+        let v = fixture_values();
+        let step = Step {
+            title: s("The accounts"),
+            lines: vec![
+                Line::Text(s("t")),
+                Line::Command(s("sudo x")),
+                Line::Command(s("sudo y")),
+            ],
+            check: Check::Rows(vec!["users"]),
+        };
+        let want = "factoryctl setup m39: the one-time steps, in order. Nothing here is run for you.\n\n1. The accounts\n   t\n\n      sudo x\n      sudo y\n\n   Checked by: sudo factoryctl doctor m39: users.\n";
+        assert_eq!(rendered(&v, &[step]), want);
+    }
+
+    #[test]
+    fn render_placeholder_note() {
+        let v = Values::placeholders();
+        let text = rendered(&v, &[]);
+        let want = format!(
+            "factoryctl setup <build>: the one-time steps, in order. Nothing here is run for you.\n\n{PLACEHOLDER_NOTE}\n"
+        );
+        assert_eq!(text, want);
+        assert!(text.contains("Steps 1 to 6 come before a build's config can be installed"));
+    }
+
+    #[test]
+    fn render_escapes_controls() {
+        let v = fixture_values();
+        let step = Step {
+            title: s("T"),
+            lines: vec![Line::Command(s("ls '\u{1b}[2J'"))],
+            check: Check::Not(s("x")),
+        };
+        let text = rendered(&v, &[step]);
+        assert!(!text.contains('\u{1b}'));
+        assert!(text.contains(&escape_controls("\u{1b}")));
+    }
+
+    #[test]
+    fn from_dir_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m39.toml");
+        std::fs::write(&path, "x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return;
+        }
+        let err = setup_text_in(dir.path(), Some("m39")).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    fn all_titles() -> Vec<String> {
+        steps(&fixture_values())
+            .into_iter()
+            .map(|s| s.title)
+            .collect()
+    }
+
+    #[test]
+    fn all_titles_in_order() {
+        let want = [
+            "The accounts",
+            "The groups and lingering",
+            "SSH",
+            "No cron or at for the build user",
+            "Git ignores bare repositories",
+            "Claude Code, root-owned",
+            "The build's config",
+            "The credentials: tokens and keys",
+            "The checkouts, and the driver user's read access",
+            "The session units",
+            "The managed settings",
+            "The template, and its first baseline",
+            "GitHub: Consultologist/Consultologist-Blazor",
+            "GitHub: Consultologist/consultologist-agents",
+            "GitHub: Consultologist/consultologist-package-format",
+            "GitHub: Consultologist/consultologist-provenance",
+            "Notifications",
+            "The runbook's names",
+            "The full check, then the first run",
+        ];
+        assert_eq!(all_titles(), want);
+    }
+
+    #[test]
+    fn rows_are_doctors_rows() {
+        let text = [
+            include_str!("../doctor/local.rs"),
+            include_str!("../doctor/service.rs"),
+            include_str!("../doctor/github.rs"),
+            include_str!("../doctor/remote.rs"),
+        ]
+        .concat();
+        for v in [fixture_values(), Values::placeholders()] {
+            for step in steps(&v) {
+                if let Check::Rows(rows) = &step.check {
+                    for r in rows {
+                        let known = crate::doctor::root::ROOT_ROWS.contains(r)
+                            || crate::driver::READ_ONLY_CHECKS.contains(r)
+                            || text.contains(&format!("\"{r}\""));
+                        assert!(known, "{}: {r}", step.title);
+                    }
+                }
+            }
+        }
+    }
+
+    fn blocks(steps: &[Step], placeholder: bool) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for step in steps {
+            let mut cur: Vec<String> = Vec::new();
+            let mut flush = |cur: &mut Vec<String>| {
+                if !cur.is_empty() {
+                    out.push((step.title.clone(), cur.join("\n")));
+                    cur.clear();
+                }
+            };
+            for l in &step.lines {
+                match l {
+                    Line::Command(c) => cur.push(c.clone()),
+                    Line::Text(_) => flush(&mut cur),
+                }
+            }
+            flush(&mut cur);
+        }
+        if placeholder {
+            let re = regex::Regex::new("<[^>]*>").unwrap();
+            for (_, b) in &mut out {
+                *b = re.replace_all(b, "x").into_owned();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_block_parses() {
+        for (v, ph) in [(fixture_values(), false), (Values::placeholders(), true)] {
+            for (title, block) in blocks(&steps(&v), ph) {
+                let st = std::process::Command::new("/usr/bin/sh")
+                    .args(["-n", "-c", &block])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "{title}:\n{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn whose_shell_is_named() {
+        const PREFIXES: &[&str] = &[
+            "sudo ",
+            "echo ",
+            "printf ",
+            "gh ",
+            "ssh-keygen ",
+            "gpg ",
+            "gpgconf ",
+            "unset ",
+            "export ",
+            "d=",
+            "key=",
+            "rm ",
+            "factoryctl ",
+        ];
+        for v in [fixture_values(), Values::placeholders()] {
+            for step in steps(&v) {
+                let mut named = false;
+                let mut last_as: Option<&str> = None;
+                for l in &step.lines {
+                    match l {
+                        Line::Text(t) => {
+                            named = t.starts_with("As ");
+                            if named {
+                                last_as = Some(t);
+                            }
+                        }
+                        Line::Command(c) => {
+                            assert!(
+                                named || PREFIXES.iter().any(|p| c.starts_with(p)),
+                                "{}: {c}",
+                                step.title
+                            );
+                            if c.starts_with("gh auth logout") {
+                                let a = last_as.unwrap_or_else(|| {
+                                    panic!("{}: logout with no As line", step.title)
+                                });
+                                assert!(
+                                    !a.contains("machinectl"),
+                                    "{}: logout in the driver's shell",
+                                    step.title
+                                );
+                                assert!(
+                                    a.starts_with("As the owner") || a.starts_with("As the admin"),
+                                    "{}: {a}",
+                                    step.title
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_block_is_followed_by_the_admin_line() {
+        // Every step opening after a step that ends in the driver's shell says whose shell it is.
+        for v in [fixture_values(), Values::placeholders()] {
+            let all = steps(&v);
+            let in_driver = |s: &Step| {
+                let mut d = false;
+                for l in &s.lines {
+                    if let Line::Text(t) = l
+                        && t.starts_with("As ")
+                    {
+                        d = t.contains("machinectl");
+                    }
+                }
+                d
+            };
+            for w in all.windows(2) {
+                if in_driver(&w[0]) {
+                    let first_block_line = w[1].lines.iter().find_map(|l| match l {
+                        Line::Text(t) if t.starts_with("As ") => Some(t.as_str()),
+                        _ => None,
+                    });
+                    let first_cmd = w[1]
+                        .lines
+                        .iter()
+                        .position(|l| matches!(l, Line::Command(_)))
+                        .unwrap();
+                    let first_as = w[1]
+                        .lines
+                        .iter()
+                        .position(|l| matches!(l, Line::Text(t) if t.starts_with("As ")));
+                    assert!(
+                        first_as.is_some_and(|i| i < first_cmd),
+                        "{}: no As line before its first command",
+                        w[1].title
+                    );
+                    assert!(
+                        first_block_line.is_some_and(
+                            |a| a.starts_with("As the admin") || a.contains("machinectl")
+                        ),
+                        "{}: {first_block_line:?}",
+                        w[1].title
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_left_in_a_command_is_told_to_be_replaced() {
+        let re = regex::Regex::new("<[A-Za-z][A-Za-z-]*>").unwrap();
+        let v = fixture_values();
+        for step in steps(&v) {
+            let mut last_text = String::new();
+            for l in &step.lines {
+                match l {
+                    Line::Text(t) => {
+                        last_text = t.clone();
+                    }
+                    Line::Command(c) => {
+                        let mut found: Vec<&str> = re.find_iter(c).map(|m| m.as_str()).collect();
+                        // `<(` and `<&` are not placeholders; the regex needs a name.
+                        found.dedup();
+                        for ph in found {
+                            assert!(
+                                last_text.contains("Replace") && last_text.contains(ph),
+                                "{}: {ph} in `{c}`, prose: {last_text}",
+                                step.title
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

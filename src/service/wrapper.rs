@@ -710,15 +710,10 @@ fn signing(r: &dyn Runner, git: &str, b: &mut Budget) -> Option<Found> {
     found
 }
 
-/// The repository part of `<owner>/<repo>`.
-fn repo_name(full: &str) -> &str {
-    full.rsplit('/').next().unwrap_or(full)
-}
-
 /// The build user's side of `doctor`, in the same fresh home as a session (the wrapper filled
 /// it and placed the credentials first): Claude Code's login with the long-lived token, `gh`'s
 /// with `GH_TOKEN`, signing with the imported key, each repository's deploy key (`ssh -T`
-/// through its host alias `github-<repo>`, from the template's `.ssh/config`), and the build's
+/// through its configured host alias, from the template's `.ssh/config`), and the build's
 /// `[doctor] checks`. Each tool is run from `tools`, with `PATH` the system's ([`SYSTEM_PATH`]);
 /// a token goes only to the check that needs it. One line per check, `✓ <name>` or `✗ <name>:
 /// <fix>`, written as each ends; 0 when every check passed, 1 otherwise. Every check is
@@ -821,11 +816,8 @@ pub fn doctor(
         ),
     );
 
-    let repos =
-        std::iter::once(&cfg.repository).chain(cfg.content_repositories.iter().map(|(r, _)| r));
-    for full in repos {
-        let name = repo_name(full);
-        let alias = format!("git@github-{name}");
+    for (full, alias) in &cfg.home.deploy_keys {
+        let host = format!("git@{alias}");
         let argv = words(&[
             tools.ssh,
             "-T",
@@ -833,7 +825,7 @@ pub fn doctor(
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
-            &alias,
+            &host,
         ]);
         let got = b.capture(r, root, &argv, &ChildEnv::system(), SSH_TIMEOUT);
         // GitHub greets a working key and exits 1: it gives no shell.
@@ -846,8 +838,8 @@ pub fn doctor(
             &format!("deploy key {full}"),
             judge(got, &greeted),
             &format!(
-                "check {full}'s deploy key ({creds}/ssh/github-{name}) and the host alias \
-                 github-{name} in the template's .ssh/config (docs/07, Git over SSH)"
+                "check {full}'s deploy key ({creds}/ssh/{alias}) and the host alias {alias} \
+                 in the template's .ssh/config (docs/07, Git over SSH)"
             ),
         );
     }

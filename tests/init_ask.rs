@@ -49,7 +49,14 @@ fn m39() -> BTreeMap<String, String> {
         ("sessions.claude_args", "\n"),
         (
             "home.credentials",
-            "claude-token\ngh-token\nsigning-key\nssh-blazor\n\n",
+            "claude-token\ngh-token\nsigning-key\nssh-blazor\nssh-package-format\nssh-agents\nssh-provenance\n\n",
+        ),
+        (
+            "home.deploy_keys",
+            "Consultologist/Consultologist-Blazor = blazor\n\
+             Consultologist/consultologist-package-format = package-format\n\
+             Consultologist/consultologist-agents = agents\n\
+             Consultologist/consultologist-provenance = provenance\n\n",
         ),
         ("home.binds", "~/Projects\n\n"),
         ("home.read_only_binds", "\n"),
@@ -242,10 +249,94 @@ fn derived_defaults_taken_with_enter() {
     assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
 }
 
+/// The M39 deploy keys, with the build's own repository named `repo` instead.
+fn keys_for(repo: &str) -> String {
+    format!(
+        "{repo} = blazor\n\
+         Consultologist/consultologist-package-format = package-format\n\
+         Consultologist/consultologist-agents = agents\n\
+         Consultologist/consultologist-provenance = provenance\n\n"
+    )
+}
+
+#[test]
+fn deploy_keys_asked() {
+    let qs: Vec<&str> = questions("m39").iter().map(|q| q.key).collect();
+    let at = |k: &str| qs.iter().position(|x| *x == k).unwrap();
+    assert!(at("content_repositories") < at("home.deploy_keys"));
+    assert!(at("home.deploy_keys") < at("home.credentials"));
+    let (a, out) = run_ask("m39", &script("m39", &m39()));
+    let text = render("m39", &a.unwrap());
+    assert!(text.contains("deploy_keys = {"), "{text}");
+    let cfg = parse_build("m39", &text, Path::new("x"), &homes()).unwrap();
+    assert_eq!(cfg.home.deploy_keys.len(), 4, "{out}");
+}
+
+#[test]
+fn deploy_keys_refused_when_given() {
+    let mut a = m39();
+    a.insert(
+        "home.deploy_keys".into(),
+        "o/unknown = x\nConsultologist/Consultologist-Blazor = .hidden\n".to_string()
+            + &keys_for("Consultologist/Consultologist-Blazor"),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap();
+    assert_eq!(
+        r.get("home.deploy_keys")
+            .unwrap()
+            .as_table()
+            .unwrap()
+            .get("Consultologist/Consultologist-Blazor")
+            .and_then(|v| v.as_str()),
+        Some("blazor")
+    );
+    assert!(
+        out.contains("\"o/unknown\" is not the build's repository"),
+        "{out}"
+    );
+    assert!(out.contains("is not a host alias"), "{out}");
+}
+
+#[test]
+fn deploy_keys_missing_one_asked_on() {
+    let mut a = m39();
+    a.insert(
+        "home.deploy_keys".into(),
+        "Consultologist/Consultologist-Blazor = blazor\n\n".to_string()
+            + &keys_for("Consultologist/Consultologist-Blazor"),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok(), "{out}");
+    assert!(out.contains("has no key for"), "{out}");
+}
+
+#[test]
+fn credentials_checked_against_keys() {
+    let mut a = m39();
+    a.insert(
+        "home.credentials".into(),
+        "claude-token\ngh-token\nsigning-key\nssh-blazor\n\
+         ssh-package-format\nssh-agents\nssh-provenance\nssh-spare\n\n\
+         claude-token\ngh-token\nsigning-key\nssh-blazor\n\n\
+         claude-token\ngh-token\nsigning-key\nssh-blazor\n\
+         ssh-package-format\nssh-agents\nssh-provenance\n\n"
+            .into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok(), "{out}");
+    assert!(
+        out.contains("\"ssh-spare\" is no home.deploy_keys alias"),
+        "{out}"
+    );
+    assert!(out.contains("lacks \"ssh-agents\""), "{out}");
+}
+
 #[test]
 fn required_key_has_no_default() {
     let mut a = m39();
     a.insert("build.repository".into(), "\nConsultologist/x".into());
+    a.insert("home.deploy_keys".into(), keys_for("Consultologist/x"));
     let (r, out) = run_ask("m39", &script("m39", &a));
     let r = r.unwrap();
     assert_eq!(
@@ -259,6 +350,7 @@ fn required_key_has_no_default() {
 fn bad_answer_asked_again() {
     let mut a = m39();
     a.insert("build.repository".into(), "nope\no/r".into());
+    a.insert("home.deploy_keys".into(), keys_for("o/r"));
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert_eq!(
         r.unwrap().get("build.repository").and_then(|v| v.as_str()),
@@ -456,7 +548,9 @@ fn credentials_must_name_the_required_ids() {
     let mut a = m39();
     a.insert(
         "home.credentials".into(),
-        "claude-token\ngh-token\n\nclaude-token\ngh-token\nsigning-key\nssh-blazor\n\n".into(),
+        "claude-token\ngh-token\n\nclaude-token\ngh-token\nsigning-key\nssh-blazor\n\
+         ssh-package-format\nssh-agents\nssh-provenance\n\n"
+            .into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok());
@@ -510,6 +604,14 @@ fn nested_worktrees_and_content_repository_asked_again() {
     a.insert(
         "content_repositories".into(),
         "o/r = ~/Other/r\no/r = ~/Projects/r\n\n".into(),
+    );
+    a.insert(
+        "home.deploy_keys".into(),
+        "Consultologist/Consultologist-Blazor = blazor\no/r = r\n\n".into(),
+    );
+    a.insert(
+        "home.credentials".into(),
+        "claude-token\ngh-token\nsigning-key\nssh-blazor\nssh-r\n\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok());

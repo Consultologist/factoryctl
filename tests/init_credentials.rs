@@ -41,7 +41,15 @@ fn run(env: &Env, base: &Path, ids: &[&str]) -> (Result<(), String>, String) {
     (r, String::from_utf8(out).unwrap())
 }
 
-const ALL: [&str; 4] = ["claude-token", "gh-token", "signing-key", "ssh-blazor"];
+const ALL: [&str; 7] = [
+    "claude-token",
+    "gh-token",
+    "signing-key",
+    "ssh-blazor",
+    "ssh-package-format",
+    "ssh-agents",
+    "ssh-provenance",
+];
 
 fn cred(base: &Path) -> PathBuf {
     base.join("etc/factoryctl/credentials")

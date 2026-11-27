@@ -120,10 +120,12 @@ claude_args = []
 
 [home]
 credentials = ["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]
+deploy_keys = { "example/m39" = "github-m39", "example/Repo.x" = "github-Repo.x" }
 binds = ["~/Projects"]
 read_only_binds = { "~/ms-playwright" = "/opt/ms-playwright" }
 
 [content_repositories]
+"example/Repo.x" = "~/Projects/Repo.x"
 
 [notify]
 method = "none"
@@ -1311,6 +1313,114 @@ check "I7. with an enabledPlugins that lacks the fixture's plugin: ✗ managed s
 
 # What the section made is removed.
 as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload'
+
+# ---------------------------------------------------------------------------------------------
+# Plan 4c, Task 6: the steps `setup` prints, run for a fresh build m41 with new users (S rows).
+# The commands are cut out of setup's own output, not copied by hand. The build user b4c is made
+# as an existing one would be; the driver user d4c is made by step 1.
+say "== setup (plan 4c)"
+setup_step() { # setup_step <file> <title>: the command lines (exactly six spaces) of one step, indent removed
+    awk -v want="$2" '
+        /^[0-9]+\. / { t = $0; sub(/^[0-9]+\. /, "", t); on = (t == want); next }
+        on && /^      [^ ]/ { sub(/^      /, ""); print }' "$1"
+}
+SETUP_FAILED=
+run_lines() { # run_lines <label> <lines>: the lines run as root through bash -e -c, <builder>/<driver> filled in; a failure is remembered (called outside a pipe, so the variable survives)
+    local label=$1 lines rc=0
+    lines=$(printf '%s\n' "$2" | sed -e 's/<builder>/b4c/g' -e 's/<driver>/d4c/g')
+    if [ -z "$lines" ]; then
+        SETUP_FAILED="$SETUP_FAILED [$label: no command lines]"
+        say "   $label: no command lines found"
+        return
+    fi
+    docker exec -w / "$NAME" bash -e -c "$lines" </dev/null >"$WORK/setup-step.out" 2>&1 || rc=$?
+    say "   $label (exit $rc):"
+    sed 's/^/   | /' "$WORK/setup-step.out"
+    [ "$rc" = 0 ] || SETUP_FAILED="$SETUP_FAILED [$label: exit $rc]"
+}
+doctor_ok_lines() { as_root "factoryctl doctor m39 2>&1" | grep '^✓' | sed -E 's/ +[0-9.]+ ?(ms|s)$//' || true; }
+M39_OK_BEFORE=$(doctor_ok_lines)
+had_claude_code=no; in_c test -e /etc/claude-code && had_claude_code=yes
+as_root 'cp /etc/gitconfig /root/gitconfig.before 2>/dev/null || rm -f /root/gitconfig.before'
+GITCONFIG_BEFORE=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')
+as_root 'useradd -m -s /bin/bash b4c'
+
+# The placeholder form: steps 1, 2, 4 and 5.
+SETUP_RC=0
+docker exec -u driver -w / "$NAME" factoryctl setup </dev/null >"$WORK/setup.out" 2>&1 || SETUP_RC=$?
+say "   setup (exit $SETUP_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup.out") steps"
+for title in "The accounts" "The groups and lingering" "No cron or at for the build user" "Git ignores bare repositories"; do
+    run_lines "step '$title'" "$(setup_step "$WORK/setup.out" "$title")"
+done
+
+# The config: m39's with the two users replaced, installed as `init config file` does.
+as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
+init_run setup-config root config file m41 /tmp/m41.toml
+config_rc=$INIT_RC
+as_root 'su b4c -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
+
+# The filled form: steps 10 and 11 whole, step 8's first line, step 9's setfacl lines.
+SETUP_M_RC=0
+docker exec -u driver -w / "$NAME" factoryctl setup m41 </dev/null >"$WORK/setup-m41.out" 2>&1 || SETUP_M_RC=$?
+say "   setup m41 (exit $SETUP_M_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup-m41.out") steps"
+run_lines "step 'The credentials' (first line)" "$(setup_step "$WORK/setup-m41.out" "The credentials: tokens and keys" | head -n 1)"
+run_lines "step 'The checkouts' (setfacl lines)" "$(setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access" | grep '^sudo setfacl ' || true)"
+run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units")"
+run_lines "step 'The managed settings'" "$(setup_step "$WORK/setup-m41.out" "The managed settings")"
+
+# What step 8's other lines would place (tokens and keys, made elsewhere): m39's files, as in I6.
+as_root "cp -a $CREDS/. /etc/factoryctl/credentials/m41/"
+
+check "S1. setup and setup m41 exit 0, and every step run exits 0" \
+    sh -c '[ "$1" = 0 ] && [ "$2" = 0 ] && [ "$3" = 0 ] && [ -z "$4" ]' _ "$SETUP_RC" "$SETUP_M_RC" "$config_rc" "$SETUP_FAILED"
+[ -z "$SETUP_FAILED" ] || say "   failed:$SETUP_FAILED"
+
+# S2: doctor m41's rows for what the steps made (root's doctor).
+as_root 'factoryctl doctor m41 2>&1' >"$WORK/doctor-m41.out" || true
+sed 's/^/   | /' "$WORK/doctor-m41.out"
+for row in users passwords groups 'cron and at' 'git system config' units socket 'managed settings' lingering 'runtime folder'; do
+    check "S2. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
+done
+# Ruling: the driver half cannot see the credentials folder in the container (/etc/factoryctl/credentials
+# is root 0700 above it), so its 'credentials folder' row is '!' and names the root half; the root
+# half's check of the folder is its 'credential files' row, which passes once the files are placed.
+check "S2. doctor m41: ✓ credential files (the root half's check of the credentials folder; the driver half's 'credentials folder' row is '!', as for m39)" \
+    grep -qE '^✓ credential files' "$WORK/doctor-m41.out"
+
+
+# S3: the driver user's read access: the ACL lines.
+acl_ok() {
+    local dir out
+    for dir in /home/b4c/Projects/m39 /home/b4c/Projects/Repo.x; do
+        out=$(in_c getfacl -p "$dir")
+        printf '%s\n' "$out" | grep -qx 'user:d4c:r-x' || return 1
+        printf '%s\n' "$out" | grep -qx 'default:user:d4c:r-x' || return 1
+    done
+    in_c getfacl -p /home/b4c | grep -qx 'user:d4c:--x'
+}
+check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; the home user:d4c:--x" acl_ok
+
+# S4: what was not run, so the record shows what was not tested.
+say "   not run here (S4): step 3 (SSH), 6 (Claude Code), 7 (the config came from a file),"
+say "     8 except its first line (tokens, keys, gh login), 9 except the ACL (the clone, needs GitHub),"
+say "     12 to 17 (caches, template, GitHub settings, notifications, the runbook, the first run)"
+check "S4. the output names the steps not run" true
+
+# The cleanup.
+as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/systemd/system/factoryctl-session-m41.socket "/etc/systemd/system/factoryctl-session-m41@.service"; systemctl daemon-reload
+    rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /tmp/m41.toml
+    loginctl disable-linger d4c; userdel -r d4c 2>/dev/null; userdel -r b4c 2>/dev/null
+    sed -i "/^b4c\$/d" /etc/cron.deny /etc/at.deny
+    if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
+    rm -f /root/gitconfig.before'
+[ "$had_claude_code" = yes ] || as_root 'rm -rf /etc/claude-code'
+leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
+gitconfig_now=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')
+M39_OK_AFTER=$(doctor_ok_lines)
+say "   left over: [$leftover]"
+check "S5. after the cleanup: m41's files, units and users are gone, the deny files, and doctor m39's ✓ lines as before" \
+    sh -c '[ -z "$1" ] && [ "$2" = "$3" ]' _ "$leftover" "$M39_OK_BEFORE" "$M39_OK_AFTER"
+check "S5. /etc/gitconfig is restored" sh -c '[ "$1" = "$2" ]' _ "$gitconfig_now" "$GITCONFIG_BEFORE"
 
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
 # step run by hand as root (outside the unit: it reads the same real folders).

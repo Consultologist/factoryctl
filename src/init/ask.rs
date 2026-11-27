@@ -43,6 +43,11 @@ pub enum Kind {
     Choice(&'static [&'static str]),
     /// `key = value` lines, an empty line ending them; each pair checked.
     Pairs(fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>),
+    /// Like `Pairs`, and the whole set checked too when the lines end (a refused set is asked on).
+    PairsWhole(
+        fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>,
+        fn(&toml::Table, &Ctx) -> Result<(), String>,
+    ),
     /// Repeated name, command and fix, an empty name ending them.
     Checks,
     /// Not asked: a value only one choice exists for.
@@ -230,6 +235,60 @@ fn check_credentials(items: &[String], c: &Ctx) -> Result<(), String> {
             "The list must hold at least one ssh-<alias> (a content repository's deploy key)."
                 .into(),
         );
+    }
+    let (repositories, keys) = answered_deploy_keys(c);
+    config::check_deploy_keys(&repositories, &keys, items)
+}
+
+/// The build's repositories and the deploy keys answered so far, as the loader orders its checks.
+fn answered_deploy_keys(c: &Ctx) -> (Vec<String>, Vec<(String, String)>) {
+    let mut repositories: Vec<String> = c
+        .answers
+        .str("build.repository")
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    if let Some(t) = c
+        .answers
+        .get("content_repositories")
+        .and_then(|v| v.as_table())
+    {
+        repositories.extend(t.keys().cloned());
+    }
+    let keys = c
+        .answers
+        .get("home.deploy_keys")
+        .and_then(|v| v.as_table())
+        .map(|t| {
+            t.iter()
+                .filter_map(|(r, a)| Some((r.clone(), a.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    (repositories, keys)
+}
+
+fn check_deploy_key_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(), String> {
+    if !repo_ok(k) {
+        return Err(format!("\"{k}\" is not owner/name."));
+    }
+    let (repositories, _) = answered_deploy_keys(c);
+    let earlier: Vec<(String, String)> = earlier
+        .iter()
+        .filter_map(|(r, a)| Some((r.clone(), a.as_str()?.to_string())))
+        .collect();
+    config::check_deploy_key_entry(&repositories, &earlier, k, v)
+}
+
+fn check_deploy_key_set(all: &toml::Table, c: &Ctx) -> Result<(), String> {
+    let (repositories, _) = answered_deploy_keys(c);
+    for repo in &repositories {
+        if !all.contains_key(repo) {
+            return Err(format!(
+                "home.deploy_keys has no key for \"{repo}\": add \"{repo}\" = \"<alias>\", \
+                 one deploy key per repository"
+            ));
+        }
     }
     Ok(())
 }
@@ -504,6 +563,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::Pairs(check_repo_pair),
         ),
         q(
+            "home.deploy_keys",
+            "The deploy key's host alias for each repository, one owner/name = alias per line, an empty line to end",
+            Default::None,
+            Kind::PairsWhole(check_deploy_key_pair, check_deploy_key_set),
+        ),
+        q(
             "home.credentials",
             "The credential ids a session loads: claude-token, gh-token, signing-key and at least one ssh-<alias>",
             Default::None,
@@ -653,12 +718,23 @@ fn ask_one(
         _ => String::new(),
     };
     match &question.kind {
-        Kind::Pairs(check) => {
+        Kind::Pairs(_) | Kind::PairsWhole(..) => {
+            let (check, whole) = match &question.kind {
+                Kind::Pairs(c) => (*c, None),
+                Kind::PairsWhole(c, w) => (*c, Some(*w)),
+                _ => unreachable!(),
+            };
             say(out, &format!("{}:\n", question.prompt))?;
             let mut map = toml::Table::new();
             loop {
                 let line = read_line(input, out)?;
                 if line.is_empty() {
+                    if let Some(w) = whole
+                        && let Err(e) = w(&map, &ctx)
+                    {
+                        say(out, &format!("{e}\n"))?;
+                        continue;
+                    }
                     return Ok(toml::Value::Table(map));
                 }
                 let Some((k, v)) = line.split_once('=') else {
@@ -755,7 +831,11 @@ fn ask_one(
                     Err(_) => Err(format!("\"{line}\" is not a whole number.")),
                 },
                 Kind::Ids => expand_ids(&line).map(strings),
-                Kind::List(_) | Kind::Pairs(_) | Kind::Checks | Kind::Fixed(_) => unreachable!(),
+                Kind::List(_)
+                | Kind::Pairs(_)
+                | Kind::PairsWhole(..)
+                | Kind::Checks
+                | Kind::Fixed(_) => unreachable!(),
             };
             match parsed {
                 Ok(v) => return Ok(v),
@@ -824,7 +904,10 @@ const LAYOUT: &[(&str, &[&str])] = &[
     ("protected", &["extra"]),
     ("guard", &["forbid_commands", "plugins"]),
     ("sessions", &["max_sessions", "wait_minutes", "claude_args"]),
-    ("home", &["credentials", "binds", "read_only_binds"]),
+    (
+        "home",
+        &["credentials", "deploy_keys", "binds", "read_only_binds"],
+    ),
     ("content_repositories", &[]),
     (
         "notify",

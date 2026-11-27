@@ -64,7 +64,7 @@ fn credentials_folder(t: &Target, path: &Path) -> Result<bool, String> {
 }
 
 /// Where a credential comes from, for the line of a missing one.
-fn source(id: &str) -> String {
+pub(crate) fn source(id: &str) -> String {
     match id {
         "claude-token" => {
             "the token `claude setup-token` prints, run as the build's machine account".to_string()

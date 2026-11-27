@@ -205,6 +205,7 @@ everything else a session writes there vanishes when it ends
 |---|---|---|---|
 | `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["~/Projects"]` |
 | `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token`, `gh-token` and `signing-key` (all required) and at least one `ssh-<alias>` (one per content repository's deploy key); each valid, none twice. **Decided** (the owner, 2026-11-26): the config is the one statement of them; `init units` renders the service from it, and `doctor` checks the files against it | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
+| `deploy_keys` | `"<owner>/<repo>" = "<alias>"`: the deploy key of each repository of the build, and the host alias its git remote and the template's `.ssh/config` use. **Decided** (the owner, 2026-11-26): exactly one key per repository (the build's and each `[content_repositories]` one, compared exactly, case included); an alias serves one repository only, since GitHub accepts a deploy key on one repository only; the `ssh-<alias>` entries of `credentials` are exactly these aliases. `setup` fills in every key's commands from it, and `doctor`'s `deploy key <repo>` row connects through the alias named here | required | the four repositories, aliases `blazor`, `package-format`, `agents`, `provenance` |
 | `read_only_binds` | `"~/<target>" = "<source>"`: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
 
 - **Each `binds` folder and each `read_only_binds` target must be a folder directly in the build
@@ -313,7 +314,8 @@ wait_minutes = 60
 claude_args = []
 
 [home]
-credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
+credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor", "ssh-package-format", "ssh-agents", "ssh-provenance"]
+deploy_keys = { "Consultologist/Consultologist-Blazor" = "blazor", "Consultologist/consultologist-package-format" = "package-format", "Consultologist/consultologist-agents" = "agents", "Consultologist/consultologist-provenance" = "provenance" }
 binds = ["~/Projects"]
 read_only_binds = {}
 
@@ -365,6 +367,18 @@ The integration branch, the area branches and the three derived labels take thei
   and `._-` only.
 - `[home] credentials` holds `claude-token`, `gh-token`, `signing-key` and at least one
   `ssh-<alias>`, every id is a valid credential id, and none appears twice.
+- A config written before plan 4c does not load until it gains `[home] deploy_keys` (and the
+  matching `ssh-<alias>` entries in `[home] credentials`).
+- `[home] deploy_keys` names exactly the build's repositories, one key each (**Decided**, plan 4c
+  build; `check_deploy_keys`). Each alias is a valid `ssh-<alias>` credential id (letters, digits
+  and `._-`, not starting with `.`, not a name ssh reads in `~/.ssh`) and serves one repository;
+  and `credentials` holds exactly the `ssh-<alias>` ids of those aliases. The refusals say, in turn:
+  - `home.deploy_keys: "<repo>" is not the build's repository or one of [content_repositories]; remove it`;
+  - `home.deploy_keys: "<alias>" (for "<repo>") is not a host alias: letters, digits and ._- only, not starting with ., and not a name ssh reads in ~/.ssh`;
+  - `home.deploy_keys: "<alias>" serves both "<other>" and "<repo>"; GitHub accepts a deploy key on one repository only`;
+  - `home.deploy_keys has no key for "<repo>": add "<repo>" = "<alias>", one deploy key per repository`;
+  - `home.credentials: "ssh-<alias>" is no home.deploy_keys alias; add its repository there, or remove it`;
+  - `home.credentials lacks "ssh-<alias>", the deploy key of "<repo>"`.
 - Paths beginning `~/` resolve against the home of the user who owns them: `checkout`, `worktrees`,
   the content repositories, `binds` and the read-only targets against the build user's; `state`
   against the driver user's. Never root's.

@@ -27,11 +27,12 @@ gave `init` and `setup`, each now named 4b or 4c.
 
 ## For `setup` (plan 4c)
 
-- [ ] **The reminder that neither token may write** Administration, Workflows, Secrets or Actions,
+- [x] **The reminder that neither token may write** Administration, Workflows, Secrets or Actions,
       and that the session token cannot merge: a token cannot report its own permissions
       (*confirmed*), so it is a setup step, not a check. **Decided (the owner, 2026-11-25):** in
-      `setup` only, with the step that creates the two tokens; `doctor` does not print it.
-- [ ] **`gh`'s `git_protocol ssh`**, in docs/04's former GitHub row: not checked by plan 4a.
+      `setup` only, with the step that creates the two tokens; `doctor` does not print it. Done (plan 4c: step 8, The credentials: tokens and keys).
+- [x] **`gh`'s `git_protocol ssh`**, in docs/04's former GitHub row: not checked by plan 4a. Done
+      (plan 4c: step 13, the template's `.config/gh/config.yml`).
 
 ## Later
 

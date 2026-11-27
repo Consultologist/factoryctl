@@ -125,7 +125,15 @@ fn credentials_come_from_the_config() {
         .collect();
     assert_eq!(
         ids,
-        ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
+        [
+            "claude-token",
+            "gh-token",
+            "signing-key",
+            "ssh-blazor",
+            "ssh-package-format",
+            "ssh-agents",
+            "ssh-provenance"
+        ]
     );
 }
 

@@ -15,6 +15,7 @@ pub mod protected;
 pub mod repo_checks;
 pub mod service;
 pub mod session;
+pub mod setup;
 pub mod state;
 pub mod tamper;
 pub mod units;

@@ -65,7 +65,15 @@ fn ids(list: &[&str]) -> Vec<String> {
 }
 
 fn all_ids() -> Vec<String> {
-    ids(&["claude-token", "gh-token", "signing-key", "ssh-blazor"])
+    ids(&[
+        "claude-token",
+        "gh-token",
+        "signing-key",
+        "ssh-blazor",
+        "ssh-package-format",
+        "ssh-agents",
+        "ssh-provenance",
+    ])
 }
 
 struct World {

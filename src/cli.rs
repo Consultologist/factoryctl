@@ -127,6 +127,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the one-time setup steps, with a build's values filled in; runs nothing
+    Setup {
+        /// The build; without it the steps print with placeholders
+        build: Option<String>,
+    },
     /// Write factoryctl's own files: a build's config, session units, credential folders, and the
     /// guard's managed settings (root only)
     #[command(subcommand_required = true, arg_required_else_help = true)]
