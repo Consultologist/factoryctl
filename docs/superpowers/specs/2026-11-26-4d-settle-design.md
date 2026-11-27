@@ -1,6 +1,6 @@
 # Plan 4d: settling the deferred work — design
 
-Status: **draft for the owner's approval** (2026-11-26). Decisions D1 to D8, D10 and D11 are the owner's
+Status: **draft for the owner's approval** (2026-11-26). Decisions D1 to D8 and D10 to D12 are the owner's
 (2026-11-26); D9's sorting is a proposal for the owner to approve line by line; the lines marked
 *my call* are the controller's, for the owner to check.
 
@@ -170,9 +170,17 @@ Like the other `init` commands: root only, it reads the build's config, prints w
 asks once `[y/N]` at a terminal before changing anything that exists, and ends by naming what it
 did and did not change.
 
+- **Its form (the owner, 2026-11-27: option C, with D12):** `init accounts <build>` reads the
+  **installed** config. D12 makes the config installable before its accounts exist, so the order
+  is: the config (`init config ask|file`), then `init accounts <build>`, then the rest. Rejected:
+  A, `--driver <d> --builder <b>` flags (the names typed outside the config, and a pair of flags
+  per role once v2 adds roles); B, `init accounts <build> <file>` (a second parse of an uninstalled
+  config).
 - **It does:**
-  - creates the driver user and the build user when they do not exist (`adduser
-    --disabled-password`);
+  - creates the `factoryctl-drivers` group when it does not exist (*my call*: until plan 5's
+    `.deb` creates it, nothing else does, and D10's credentials folder needs it);
+  - creates each account the config's `[accounts]` declares when it does not exist, with its
+    declared home (`adduser --disabled-password --home <home>`);
   - locks both accounts' passwords;
   - adds the driver user to `factoryctl-drivers`;
   - turns lingering on for the driver user and off for the build user;
@@ -188,11 +196,49 @@ did and did not change.
   first clone, and it is the one grant of access between the two users, worth reading line by
   line (*my call*).
 - A second run with nothing to change changes nothing and says so.
-- `setup` steps 1, 2 and 4 print `sudo factoryctl init accounts <build>` in place of the lines it
-  performs, each still naming the `doctor` rows that check it.
-- Container rows: on a fresh build (new users), `init accounts` then `doctor`'s users, passwords,
+- `setup` prints `sudo factoryctl init accounts <build>` in place of the lines it performs (today's
+  steps 1, 2 and 4), each still naming the `doctor` rows that check it. The config's step moves
+  first; with D12, `setup <build>` is filled in from its first step, and the placeholder form
+  stays for writing the config itself.
+- An account that exists with a home other than the declared one stops it, naming both (*my
+  call*: moving a home is the admin's).
+- Container rows: on a fresh build (new users, its config installed first), `init accounts` then
+  `doctor`'s users, passwords,
   groups, lingering and `cron and at` rows pass; a second run changes nothing; a shared group
   stops it; a non-terminal run with something to change refuses.
+
+### D12. Absolute paths only, and an `[accounts]` table (the owner, 2026-11-27)
+
+The loader resolves `~/` through the accounts' homes today, so a config cannot be installed before
+its accounts exist. D12 removes that dependency, so the config is the one source of truth for the
+accounts and the paths, and it grows to v2's several roles by entries, not new keys.
+
+- **Every path in the config is absolute:** `checkout`, `worktrees`, the content repositories,
+  `binds`, the read-only targets (and their sources) and `state`. A value starting `~` is refused,
+  naming the key and saying to write the absolute path.
+- **The accounts are declared with their homes,** replacing `[build] build_user` and `driver_user`:
+
+  ```toml
+  [accounts]
+  build  = { user = "builder", home = "/home/builder" }
+  driver = { user = "driver",  home = "/home/driver" }
+  ```
+
+  Both entries required, unknown roles refused (v1 has two); `user` a valid user name, `home`
+  absolute, the two users and the two homes different, neither home `/` nor `/root`.
+- **The rules that used the resolved homes use the declared ones:** `binds` directly under the
+  build account's home, `checkout`, `worktrees` and the content repositories under a bind, `state`
+  under the driver account's home, and the rest of docs/05's path rules, unchanged in meaning.
+- **The loader reads no account.** The commands that need one look it up where they need it and
+  refuse when it is missing or its home differs from the declared one: `init units` (the uid),
+  `run`'s `config` row, `doctor`'s `users` row (which also checks each home), the session service
+  and the root step (which use the declared home, after checking it is the account's).
+- `init config ask` asks for each account's user and home (the home suggested as `/home/<user>`,
+  shown, never assumed), and for absolute paths.
+- **Not changed:** commands inside `[doctor] checks` (for example `ls -d ~/.cache/...`): they are
+  shell commands run in a session, not config paths.
+- `format` stays `1` (*my call*: no build has run on factoryctl and nothing is released). The M39
+  fixture, docs/05's example and tables, the wizard and the container configs are rewritten.
 
 ### For plan 5 (recorded here, built there)
 
