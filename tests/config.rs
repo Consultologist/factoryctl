@@ -1236,3 +1236,25 @@ fn check_accounts_cases() {
             .contains("driver's home is /srv/d")
     );
 }
+
+/// ssh's default identity names are read from `~/.ssh` by name, so never a host alias.
+#[test]
+fn ssh_default_identity_refused() {
+    let mut failures = Vec::new();
+    for name in [
+        "id_rsa",
+        "id_ecdsa",
+        "id_ecdsa_sk",
+        "id_ed25519",
+        "id_ed25519_sk",
+        "id_dsa",
+    ] {
+        if factoryctl::config::valid_credential_id(&format!("ssh-{name}")) {
+            failures.push(format!("ssh-{name} accepted"));
+        }
+        if !factoryctl::config::RESERVED_SSH_ALIASES.contains(&name) {
+            failures.push(format!("{name} not listed"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

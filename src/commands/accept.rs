@@ -157,7 +157,7 @@ fn review_staged(
         staging.above_stop,
         Some(&mut skipped),
     );
-    let points = mount_points(cfg, &home);
+    let points = mount_points(cfg, &home).map_err(|e| refused(vec![e]))?;
     let fp = read_staged(&dir, &path, above, &points, staging.staged_owner).map_err(refused)?;
     skipped.sort();
     for folder in &skipped {

@@ -2557,3 +2557,18 @@ fn refused_staged_copy_with_no_template_leaves_none() {
     assert!(!w.template().exists());
     assert_eq!(fs::read_dir(w.templates()).unwrap().count(), 0);
 }
+
+/// A bind that does not lie inside the home fails closed, as `fill_home` does: no mount point
+/// is dropped, so a link into it is never missed.
+#[test]
+fn mount_points_refuse_a_bind_outside_the_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let home = cfg.build_home.clone();
+    let points = factoryctl::service::root_step::mount_points(&cfg, &home).unwrap();
+    assert_eq!(points, vec![PathBuf::from("Projects")]);
+    let err =
+        factoryctl::service::root_step::mount_points(&cfg, &home.join("elsewhere")).unwrap_err();
+    assert!(err.contains("not inside the home"), "{err}");
+    assert!(err.contains("Projects"), "{err}");
+}

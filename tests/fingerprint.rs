@@ -2306,6 +2306,21 @@ fn git_config_error_hides_userinfo() {
             format!("[url \"https://u:{TOKEN}@h/\"]\n\tpushInsteadOf = https://h/\n"),
             "url.https://…@h/.pushinsteadof",
         ),
+        (
+            "a slash in the password",
+            format!("[remote \"https://u:{TOKEN}/w@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.https://…@h/x has no url",
+        ),
+        (
+            "an at sign and a colon in the password",
+            format!("[remote \"https://u:{TOKEN}@x:y@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.https://…@h/x has no url",
+        ),
+        (
+            "a slash and an at sign in the password",
+            format!("[remote \"https://u:{TOKEN}/a@b/c@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.https://…@h/x has no url",
+        ),
     ];
     let mut failures = Vec::new();
     for (name, contents, want) in rows {
@@ -2316,7 +2331,7 @@ fn git_config_error_hides_userinfo() {
             Err(errors) => {
                 if errors
                     .iter()
-                    .any(|e| e.contains(TOKEN) || e.contains("user:"))
+                    .any(|e| e.contains(TOKEN) || e.contains("user:") || e.contains("u:"))
                 {
                     failures.push(format!("{name}: shows the token"));
                 } else if !errors.iter().any(|e| e.contains(want)) {

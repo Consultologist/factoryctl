@@ -510,7 +510,10 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         _ => None,
     };
     let staged_path = state.home_next();
-    let points = mount_points(&cfg, &home);
+    let points = match mount_points(&cfg, &home) {
+        Ok(p) => p,
+        Err(e) => return Refuse(e),
+    };
 
     // The instruction files a session would see above the checkout with `template` as its home.
     // Found once, for the three checks below.
@@ -775,12 +778,24 @@ pub(crate) fn instruction_files_with(
 
 /// The persistent folders' mount points of `cfg` (`home.binds` and `home.read_only_binds`'
 /// targets), relative to the build user's `home`, for [`links_into_binds`].
-pub(crate) fn mount_points(cfg: &BuildConfig, home: &Path) -> Vec<PathBuf> {
+pub fn mount_points(cfg: &BuildConfig, home: &Path) -> Result<Vec<PathBuf>, String> {
     cfg.home
         .binds
         .iter()
         .chain(cfg.home.read_only_binds.iter().map(|(t, _)| t))
-        .filter_map(|p| p.strip_prefix(home).ok().map(Path::to_path_buf))
+        .map(|p| {
+            p.strip_prefix(home)
+                .ok()
+                .filter(|r| !r.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    format!(
+                        "the mount point {} is not inside the home {}",
+                        p.display(),
+                        home.display()
+                    )
+                })
+        })
         .collect()
 }
 

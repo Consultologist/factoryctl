@@ -180,7 +180,7 @@ ReadWritePaths=/home/<builder>/Projects
 container on 2026-11-24).** The `PATH` holds no folder of the home, so a planted `git` or `claude`
 is never found. Every value is checked before rendering, as below; a credential id is one of the
 kinds the wrapper knows, `claude-token`, `gh-token`, `signing-key` or `ssh-<host-alias>`, the alias
-`[A-Za-z0-9._-]+`, not starting with `.`, not a file ssh reads in `~/.ssh` by name (`config`,
+`[A-Za-z0-9._-]+`, not starting with `.`, not a file ssh reads in `~/.ssh` by name (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`, `config`,
 `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`;
 (**Decided**, plan 3c build, 2026-11-24)), the id at most 255 long, given once (`ssh-<host-alias>` loads
 `ssh/<host-alias>`; an alias with capitals and dots, `github-Repo.x`, loaded); the session home's

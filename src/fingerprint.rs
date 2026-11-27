@@ -1632,8 +1632,9 @@ fn without_userinfo(sub: &str) -> String {
     let Some(start) = sub.find("://").map(|at| at + 3) else {
         return sub.to_string();
     };
-    let host_end = sub[start..].find('/').map_or(sub.len(), |end| start + end);
-    match sub[start..host_end].rfind('@') {
+    // The host starts after the last `@`: a password may hold a `/`, a `:` or an `@` itself, and
+    // none of it is shown. (A path with an `@` hides more than it must; only a name is shown.)
+    match sub[start..].rfind('@') {
         Some(at) => format!("{}…{}", &sub[..start], &sub[start + at..]),
         None => sub.to_string(),
     }

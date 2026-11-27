@@ -244,9 +244,15 @@ pub fn valid_name(name: &str) -> bool {
 /// knows (`factoryctl session` refuses any other).
 pub const CREDENTIAL_IDS: [&str; 3] = ["claude-token", "gh-token", "signing-key"];
 
-/// The names ssh reads in `~/.ssh` by name (its settings, its known hosts, what `sshd` would
+/// The names ssh reads in `~/.ssh` by name (its default identities, its settings, its known hosts, what `sshd` would
 /// read): never a host alias, since the key would be written over or beside them.
-pub const RESERVED_SSH_ALIASES: [&str; 7] = [
+pub const RESERVED_SSH_ALIASES: [&str; 13] = [
+    "id_rsa",
+    "id_ecdsa",
+    "id_ecdsa_sk",
+    "id_ed25519",
+    "id_ed25519_sk",
+    "id_dsa",
     "config",
     "known_hosts",
     "known_hosts2",
