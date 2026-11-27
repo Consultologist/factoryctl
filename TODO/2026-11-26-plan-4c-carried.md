@@ -83,3 +83,16 @@ ticked.)
   - `check "S4…" true` cannot fail, and its names are hard-coded;
   - `| head -n 1` under `pipefail` (theoretical);
   - `bash -e` does not stop inside `&&` lists or `if` conditions (pre-existing, acceptable).
+- [ ] **Task 7 and the final review:**
+  - docs/04's ruling labels S1 to S12 read like the container's rows S1 to S5, which are another
+    set;
+  - some prose quotes a value (`Fill the staged copy at …`, `As …`), where S3 says prose names
+    values unquoted;
+  - step 14 opens with two `As …` lines in a row (the admin's shell, then the owner's gh login
+    in it): correct, but awkward to read;
+  - pasted without `-e`, the `test -s` after `gh api meta` fails silently; the clone's
+    `StrictHostKeyChecking=yes` then stops it ("Host key verification failed"), but nothing says
+    why at the line itself: add an `|| echo …` explaining that `gh api meta` failed;
+  - `a_driver_block_is_followed_by_the_admin_line` compares adjacent steps only, and unwraps
+    the next step's first command;
+  - docs/04's placeholder list omits `<file>` (step 7's prose).
