@@ -225,6 +225,9 @@ pub enum AcceptMode {
     /// Accept a change to the build user's Claude Code or git configuration, at the next session:
     /// the staged copy (home-next) if there is one, else the template as it is
     Config(BuildArg),
+    /// Accept the installed Claude Code, when it is newer than the version this factoryctl was
+    /// tested with, for the build (root only)
+    ClaudeVersion(BuildArg),
 }
 
 #[derive(clap::Args)]

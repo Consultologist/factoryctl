@@ -513,10 +513,31 @@ fn claude_old_fails() {
     let (out, _) = w.rows();
     assert_pass(&out, "claude version");
 
+    // Newer than the tested version and not accepted: a failure, not a warning (D4).
     w.claude("2.1.400 (Claude Code)\n");
     let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(
+        &out,
+        "claude version",
+        &["2.1.400", "2.1.330", "accept claude-version"],
+    );
+
+    // Accepted for this build: passes; a newer one than accepted fails again.
+    w.file("/etc/factoryctl/claude-version/m39", "2.1.400\n", 0o644);
+    let (out, failed) = w.rows();
     assert!(!failed, "{out}");
-    assert_warn(&out, "claude version", &["2.1.400", "2.1.330"]);
+    assert_pass(&out, "claude version");
+    w.claude("2.1.401 (Claude Code)\n");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["2.1.401", "2.1.400"]);
+
+    // A record that is there but is not a version fails the row.
+    w.file("/etc/factoryctl/claude-version/m39", "latest\n", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["not one version line"]);
 
     assert_eq!(compare_versions("2.1.10", "2.1.9"), Some(Ordering::Greater));
     assert_eq!(compare_versions("2.1.9", "2.1.10"), Some(Ordering::Less));

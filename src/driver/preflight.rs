@@ -140,6 +140,8 @@ pub struct Preflight<'a> {
     pub files: &'a dyn Lstat,
     /// Claude Code's managed-settings drop-in folder, `MANAGED_DROP_INS` in production.
     pub drop_ins: &'a Path,
+    /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
+    pub accepted_root: &'a Path,
 }
 
 /// Why the checks refused the run.
@@ -244,6 +246,11 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
+        name: "claude version",
+        run: claude_version,
+        read_only: true,
+    },
+    Check {
         name: "settings drop-ins",
         run: settings_drop_ins,
         read_only: true,
@@ -318,6 +325,7 @@ const CONFIG: &str = "config";
 pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
+    "claude version",
     "settings drop-ins",
     "credentials",
     "checkout",
@@ -568,6 +576,29 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
              instead of the subscription. Unset it (`unset {API_KEY}`) and remove it from the \
              driver user's profile and service environment."
         ));
+    }
+}
+
+/// The installed Claude Code is no newer than the tested version or the one accepted for the
+/// build (D4). A version that cannot be read, or a record that cannot, fails too.
+fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let installed = match p.probe.claude_version() {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            problems.push(
+                "Claude Code's --version printed no version. Reinstall Claude Code.".to_string(),
+            );
+            return;
+        }
+        Err(e) => {
+            problems.push(format!("Cannot tell Claude Code's version: {e}."));
+            return;
+        }
+    };
+    if let Err(e) = crate::claude_version::accepted(p.accepted_root, &p.cfg.name)
+        .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
+    {
+        problems.push(e.replace("<build>", &p.cfg.name));
     }
 }
 

@@ -73,6 +73,11 @@ impl ProcessProbe for NoProcesses {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
     }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        Ok(Some(
+            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+        ))
+    }
 }
 
 struct Untampered;
@@ -143,6 +148,7 @@ struct World {
     lock_dir: PathBuf,
     files: common::FakeFiles,
     drop_ins: PathBuf,
+    accepted: PathBuf,
 }
 
 impl World {
@@ -158,6 +164,7 @@ impl World {
             lock_dir: tmp.path().join("run"),
             files: common::FakeFiles::default(),
             drop_ins: tmp.path().join("managed-settings.d"),
+            accepted: tmp.path().join("claude-version"),
             cfg,
             _tmp: tmp,
         }
@@ -185,6 +192,7 @@ impl World {
             lock_dir: &self.lock_dir,
             files: &self.files,
             drop_ins: &self.drop_ins,
+            accepted_root: &self.accepted,
         }
     }
 }
@@ -217,7 +225,7 @@ fn all_pass_gives_every_name() {
         .map(|n| format!("✓ {n}\n"))
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
-    assert_eq!(READ_ONLY_CHECKS.len(), 14);
+    assert_eq!(READ_ONLY_CHECKS.len(), 15);
 }
 
 #[test]

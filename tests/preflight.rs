@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use common::FakeStarter;
+use factoryctl::commands::version::TESTED_CLAUDE_CODE;
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, preflight};
 use factoryctl::github::fake::FakeGh;
@@ -76,6 +77,7 @@ impl ConfigMeta for FakeMeta {
 struct FakeProbe {
     answer: Result<Vec<u32>, String>,
     calls: Cell<usize>,
+    version: std::cell::RefCell<Result<Option<String>, String>>,
 }
 
 impl ProcessProbe for FakeProbe {
@@ -83,6 +85,9 @@ impl ProcessProbe for FakeProbe {
         assert_eq!(user, "builder");
         self.calls.set(self.calls.get() + 1);
         self.answer.clone()
+    }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        self.version.borrow().clone()
     }
 }
 
@@ -241,6 +246,7 @@ struct World {
     tamper: FakeTamper,
     files: common::FakeFiles,
     drop_ins: PathBuf,
+    accepted: PathBuf,
 }
 
 impl World {
@@ -262,10 +268,12 @@ impl World {
             probe: FakeProbe {
                 answer: Ok(vec![]),
                 calls: Cell::new(0),
+                version: std::cell::RefCell::new(Ok(Some(TESTED_CLAUDE_CODE.to_string()))),
             },
             tamper: FakeTamper(Ok(vec![])),
             files: common::FakeFiles::default(),
             drop_ins: tmp.path().join("managed-settings.d"),
+            accepted: tmp.path().join("claude-version"),
             _tmp: tmp,
         }
     }
@@ -287,6 +295,7 @@ impl World {
             lock_dir: &self.lock_dir,
             files: &self.files,
             drop_ins: &self.drop_ins,
+            accepted_root: &self.accepted,
         };
         preflight(&p, env, meta)
     }
@@ -1207,4 +1216,44 @@ fn credentials_missing_folder_names_init_credentials() {
             "row {row}: {errs:#?}"
         );
     }
+}
+
+#[test]
+fn claude_version_row() {
+    use factoryctl::claude_version::write_accepted;
+    let w = World::new();
+    // The tested version passes (the World's default).
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
+    // A newer one, not accepted: refused, naming the way out.
+    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("Claude Code 99.0.0 is newer than")
+                && e.contains("accept claude-version")),
+        "{errs:#?}"
+    );
+    // Accepted: passes.
+    w.starter.push_doctor(Ok((vec![], 0)));
+    write_accepted(&w.accepted, "m39", "99.0.0").unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
+    // A probe that cannot tell, and a record that is not a version: refused.
+    *w.probe.version.borrow_mut() = Err("claude exited 1".into());
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter().any(|e| e.contains("claude exited 1")),
+        "{errs:#?}"
+    );
+    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
+    std::fs::write(w.accepted.join("m39"), "latest\n").unwrap();
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter().any(|e| e.contains("not one version line")),
+        "{errs:#?}"
+    );
 }

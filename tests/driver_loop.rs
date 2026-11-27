@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use common::FakeStarter;
+use factoryctl::commands::version::TESTED_CLAUDE_CODE;
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::{
     Driver, ProcProbe, ProcessProbe, RunEnd, Tamper, proc_processes, run_driver,
@@ -112,12 +113,20 @@ impl<T: Clone> Scripted<T> {
     }
 }
 
-struct FakeProbe(Scripted<Result<Vec<u32>, String>>);
+struct FakeProbe(
+    Scripted<Result<Vec<u32>, String>>,
+    Scripted<Result<Option<String>, String>>,
+);
 
 impl ProcessProbe for FakeProbe {
     fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String> {
         assert_eq!(user, "builder");
         self.0.next().unwrap_or(Ok(vec![]))
+    }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        self.1
+            .next()
+            .unwrap_or(Ok(Some(TESTED_CLAUDE_CODE.to_string())))
     }
 }
 
@@ -345,6 +354,7 @@ struct World {
     protected: Protected,
     paths: StatePaths,
     clock: FakeClock,
+    accepted: std::path::PathBuf,
 }
 
 /// The M39 fixture with `areas` as its areas, its state folder created.
@@ -356,6 +366,7 @@ fn world(areas: &[&str]) -> World {
     let paths = StatePaths::for_build(&cfg);
     paths.ensure().unwrap();
     World {
+        accepted: tmp.path().join("claude-version"),
         _tmp: tmp,
         cfg,
         protected,
@@ -374,7 +385,7 @@ struct Parts {
 impl Parts {
     fn good() -> Parts {
         Parts {
-            probe: FakeProbe(Scripted::new(vec![])),
+            probe: FakeProbe(Scripted::new(vec![]), Scripted::new(vec![])),
             tamper: FakeTamper(Scripted::new(vec![])),
             notifier: RecordingNotifier::default(),
         }
@@ -402,6 +413,7 @@ fn run(
         paths: &w.paths,
         log: &log,
         mode: Mode::Foreground,
+        accepted_root: &w.accepted,
     };
     run_driver(&d, from)
 }
@@ -887,7 +899,7 @@ fn stray_process_exits_3() {
         issues(&mut gh, &w.cfg, vec![vec![]]);
         let starter = FakeStarter::new();
         let parts = Parts {
-            probe: FakeProbe(Scripted::new(vec![answer])),
+            probe: FakeProbe(Scripted::new(vec![answer]), Scripted::new(vec![])),
             ..Parts::good()
         };
         let got = run(&w, gh, &starter, &parts, None);
@@ -1829,7 +1841,10 @@ fn unreachable_socket_rechecks_before_the_retry() {
     let starter = FakeStarter::new();
     starter.push_session_err("cannot write the session log");
     let parts = Parts {
-        probe: FakeProbe(Scripted::new(vec![Ok(vec![]), Ok(vec![4242])])),
+        probe: FakeProbe(
+            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![]),
+        ),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -2138,4 +2153,55 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
     let status = DriverStatus::read(&w.paths).unwrap().unwrap();
     assert_eq!((status.session, status.session_started), (None, None));
     assert_eq!(status.last_exit, Some(3));
+}
+
+/// Claude Code updated mid-build: the tested version for the first session, a newer one before
+/// the second. The driver stops for the owner, and starts no second session.
+#[test]
+fn claude_updated_mid_build_stops_for_owner() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![], vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts {
+        probe: FakeProbe(
+            Scripted::new(vec![]),
+            Scripted::new(vec![
+                Ok(Some(TESTED_CLAUDE_CODE.to_string())),
+                Ok(Some("99.0.0".to_string())),
+            ]),
+        ),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::ClaudeVersion);
+    assert!(detail.contains("99.0.0"), "{detail}");
+    assert_eq!(starter.calls().len(), 1, "no second session");
+}
+
+/// The check does not depend on `run`'s preflight: a newer version at the first session stops
+/// it, and an accepted one does not.
+#[test]
+fn claude_version_checked_before_every_session() {
+    for (name, accepted, stops) in [("unaccepted", false, true), ("accepted", true, false)] {
+        let w = world(&["07"]);
+        if accepted {
+            factoryctl::claude_version::write_accepted(&w.accepted, &w.cfg.name, "99.0.0").unwrap();
+        }
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![Ok(Some("99.0.0".to_string()))]),
+            ),
+            ..Parts::good()
+        };
+        let _ = run(&w, gh, &starter, &parts, None);
+        assert_eq!(starter.calls().is_empty(), stops, "row {name}");
+    }
 }

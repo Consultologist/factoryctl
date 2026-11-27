@@ -8,7 +8,7 @@ use super::probe::{
 };
 use super::report::Report;
 use super::sys::Sys;
-use crate::commands::version::TESTED_CLAUDE_CODE;
+use crate::claude_version::{self, compare};
 use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP, load_all};
 use crate::guard::CONFIG_DIR;
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
@@ -31,7 +31,7 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     template(sys, cfg, r);
     credentials_folder(sys, cfg, r);
     tools(sys, r);
-    claude_version(sys, r);
+    claude_version(sys, cfg, r);
     managed_settings(sys, cfg, r);
     git_system_config(sys, r);
 }
@@ -317,7 +317,7 @@ fn tools(sys: &Sys, r: &mut Report) {
     }
 }
 
-fn claude_version(sys: &Sys, r: &mut Report) {
+fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     if let Err(why) = probe::verified(sys, probe::CLAUDE) {
         return r.fail("claude version", &probe::not_run(probe::CLAUDE, &why));
     }
@@ -341,7 +341,8 @@ fn claude_version(sys: &Sys, r: &mut Report) {
         }
         Ok(Some(v)) => v,
     };
-    if compare_or_less(&v, MIN_CLAUDE_CODE) == Ordering::Less {
+    let less = |a: &str, b: &str| compare(a, b).unwrap_or(Ordering::Less) == Ordering::Less;
+    if less(&v, MIN_CLAUDE_CODE) {
         r.fail(
             "claude version",
             &format!(
@@ -350,23 +351,15 @@ fn claude_version(sys: &Sys, r: &mut Report) {
                 probe::CLAUDE
             ),
         );
-    } else if compare_or_less(TESTED_CLAUDE_CODE, &v) == Ordering::Less {
-        r.warn(
-            "claude version",
-            &format!(
-                "Claude Code {v} is newer than {TESTED_CLAUDE_CODE}, the version this factoryctl \
-                 was tested with. Check the guard still refuses before a long build, or install \
-                 {TESTED_CLAUDE_CODE}."
-            ),
-        );
-    } else {
-        r.pass("claude version", &v);
+        return;
     }
-}
-
-/// `compare_versions`, with anything not comparable taken as `Less` (both are versions here).
-fn compare_or_less(a: &str, b: &str) -> Ordering {
-    probe::compare_versions(a, b).unwrap_or(Ordering::Less)
+    // Newer than the tested version and not accepted for this build: a failure (docs/04).
+    let verdict = claude_version::accepted(&sys.at(claude_version::ACCEPTED_ROOT), &cfg.name)
+        .and_then(|a| claude_version::allowed(&v, a.as_deref()));
+    match verdict {
+        Ok(()) => r.pass("claude version", &v),
+        Err(e) => r.fail("claude version", &e.replace("<build>", &cfg.name)),
+    }
 }
 
 /// The build user can reach and read `shown`: every folder from `/` down to the file's folder

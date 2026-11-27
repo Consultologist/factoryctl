@@ -23,7 +23,7 @@ the details below unless marked.
   short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
   The only exceptions are `-h` and `-V`, which every Unix tool has ([below](#standard-options)).
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
-  config`, later `accept claude-version`; `grant sessions`; `stage config` (plan 3c). A name of
+  config`, `accept claude-version`; `grant sessions`; `stage config` (plan 3c). A name of
   several words inside one level takes a hyphen: `claude-version`.
 - Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`,
   `version`, `info`.
@@ -130,7 +130,10 @@ area (default: the first not yet built).
 2. no other driver holds the build's lock (**new, B5**; an advisory lock in the driver user's
    runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Decided** 2026-11-23, [05](05-configuration.md#which-convention-each-file-follows));
 3. no `ANTHROPIC_API_KEY` in the environment sessions will get, set at all, even empty or not UTF-8
-   (**new, B6**: it would move billing to the API); and `/etc/claude-code/managed-settings.d/`
+   (**new, B6**: it would move billing to the API); the installed Claude Code is no newer than
+   both the version this `factoryctl` was tested with and the one accepted for the build
+   (`claude version`, **Decided** D4, plan 4d: [`accept claude-version`](#factoryctl-accept-claude-version-build));
+   and `/etc/claude-code/managed-settings.d/`
    absent or empty, with no entry of any kind, hidden ones included, and a folder that exists but
    cannot be listed (or is a link or a file) failing too (`settings drop-ins`, **Decided** D2, plan
    4d: Claude Code merges its files after the managed settings, so a drop-in could weaken them);
@@ -336,7 +339,7 @@ follow` stay the way to read it as text.
   | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, or never started), `reason`: `finished`, `usage_limit`, `failed`; `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
   | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is newer than the tested version and the one accepted for the build, or its version cannot be read: checked before every session), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
   | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
@@ -464,8 +467,32 @@ whose own check fails cannot be repaired by a staged copy: an admin fixes it, th
 it this way.
 
 Accepting is a safety decision, so it is its own command, never an option of `run`. `accept` is a
-verb that can take more objects later; **noted for later:** `factoryctl accept claude-version
-<build>`, to accept a Claude Code newer than the one factoryctl was tested with, after checking it.
+verb that can take more objects.
+
+## `sudo factoryctl accept claude-version <build>`
+
+**Decided (2026-11-26, plan 4d, D4).** Records the installed Claude Code as accepted for the build,
+when it is newer than the version this `factoryctl` was tested with (`factoryctl version`).
+
+- **Root only,** through `sudo`: the record is `/etc/factoryctl/claude-version/<build>` (the folder
+  `0755`, the file `0644`, both root's, one line `<version>`), so a session cannot write it, and
+  everyone can read it. It is written atomically. The build's config is loaded first, so the build
+  exists.
+- It runs `claude --version` (only if the program is root-owned and not writable by others), and
+  prints the installed, the tested and the accepted versions. With nothing newer than both it
+  prints `nothing to accept` and writes nothing (exit 0).
+- It prints `Before accepting: check the guard still refuses (docs/guard-hook.md, the managed-hook
+  test), then run sudo factoryctl doctor <build>.` It does not run a session itself: a check that
+  runs a session is the owner's to run. Then it asks `Accept Claude Code <version> for <build>?
+  [y/N] ` and writes the record only on `y`. With no terminal it refuses, as `accept config` does.
+- **Each newer version is accepted on its own:** a record older than the installed version fails
+  the checks again. Versions are compared as dot-separated numbers; one that does not parse fails.
+- **Where it is checked:** in `run`'s preflight (the `claude version` row, after `api key`), **before
+  every session** (a separate check in the driver, not depending on the preflight: a Claude Code
+  updated during the build stops the driver for the owner, `stopped_for_owner` with the reason
+  `claude_version`, exit 3), and by `doctor`, where the row **fails** (it warned before) on a version
+  newer than both. A missing record means nothing is accepted. A record that is there but cannot be
+  read, is a link, or is not one version line fails the checks; a link is never followed.
 
 ## `factoryctl grant sessions <build> <area> --count <n>`
 
@@ -947,10 +974,10 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `template` | the template exists, root's up to `/`, not writable by group or others |
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0710`, group `factoryctl-drivers` (D10); when a folder above it is closed to the driver user (an older parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
-| | `claude version` | at least 2.1.295 (the hook's `onFailure`); a warning when newer than the version factoryctl was tested with |
+| | `claude version` | at least 2.1.295 (the hook's `onFailure`); a failure when newer than both the version factoryctl was tested with and the one accepted for the build (`accept claude-version`, D4) |
 | | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each plugin of the union of every installed build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25; `init settings` writes it) |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
-| run | `config`, `api key`, `settings drop-ins`, `credentials`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `settings drop-ins` (D2) fails while `/etc/claude-code/managed-settings.d/` holds any entry, naming each; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
+| run | `config`, `api key`, `claude version`, `settings drop-ins`, `credentials`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `settings drop-ins` (D2) fails while `/etc/claude-code/managed-settings.d/` holds any entry, naming each; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
 | | `secrets` | no repository-level secrets in the repository or any content repository |
 | | `environments` | each environment with secrets limits its deployment branches to the build's `base_branch` (ruling R7) |

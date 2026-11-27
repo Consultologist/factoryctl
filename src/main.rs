@@ -153,6 +153,18 @@ fn main() -> ExitCode {
             stage::config(env, &env.cfg.template_dir(), &mut std::io::stdout())
         }),
         Some(Command::Accept {
+            mode: AcceptMode::ClaudeVersion(b),
+        }) => {
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            let confirm = if stdin.is_terminal() {
+                accept::Confirm::Ask(&mut input)
+            } else {
+                accept::Confirm::NoTerminal
+            };
+            commands::accept_version::run(&b.build, confirm, &mut std::io::stdout())
+        }
+        Some(Command::Accept {
             mode: AcceptMode::Config(b),
         }) => with_env(&b.build, |env| {
             let template = env.cfg.template_dir();

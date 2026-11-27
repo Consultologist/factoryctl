@@ -79,6 +79,7 @@ reason_enum!(OwnerReason {
     StrayProcess => "stray_process",
     Config => "config",
     GithubError => "github_error",
+    ClaudeVersion => "claude_version",
 });
 
 reason_enum!(RunEndReason {

@@ -14,6 +14,9 @@ pub trait ProcessProbe {
     /// The pids of `user`'s processes (by real uid). An error means "cannot tell", which the
     /// driver counts as stray processes.
     fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String>;
+    /// The installed Claude Code's version (`/usr/local/bin/claude --version`, run only if it
+    /// is root-owned and not writable by others); `Ok(None)` when it printed no version.
+    fn claude_version(&self) -> Result<Option<String>, String>;
 }
 
 /// The real probe: `/proc/<pid>/status`.
@@ -27,6 +30,26 @@ impl ProcessProbe for ProcProbe {
             Err(e) => return Err(format!("cannot look up user {user}: {e}")),
         };
         proc_processes(Path::new("/proc"), uid)
+    }
+
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        use crate::doctor::probe;
+        use crate::doctor::sys::{CHILD_TIMEOUT, Sys, SystemRunner, SystemUsers};
+        let runner = SystemRunner {
+            timeout: CHILD_TIMEOUT,
+        };
+        let env = |k: &str| std::env::var(k).ok();
+        let sys = Sys {
+            root: Path::new("/"),
+            owner: 0,
+            users: &SystemUsers,
+            runner: &runner,
+            env: &env,
+            now: time::OffsetDateTime::now_utc(),
+            uid: nix::unistd::getuid().as_raw(),
+        };
+        probe::verified(&sys, probe::CLAUDE).map_err(|why| probe::not_run(probe::CLAUDE, &why))?;
+        probe::claude_version(&sys)
     }
 }
 

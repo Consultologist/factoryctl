@@ -1557,6 +1557,11 @@ impl ProcessProbe for NoProc {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
     }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        Ok(Some(
+            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+        ))
+    }
 }
 struct Untouched;
 impl Tamper for Untouched {
@@ -1657,6 +1662,7 @@ fn foreground_wiring() {
         paths: &fx.paths,
         log: &log,
         mode: Mode::Background,
+        accepted_root: std::path::Path::new("/nonexistent/claude-version"),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);
