@@ -508,6 +508,7 @@ fn new_repository_in_binds_refused() {
         })),
         request: Ok(None),
         staged: None,
+        staged_path: std::path::PathBuf::from("/home/driver/home-next"),
     });
     match d {
         RootDecision::Refuse(reason) => assert!(

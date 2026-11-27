@@ -95,6 +95,9 @@ fn baseline(f: Fingerprint) -> Result<Option<Baseline>, String> {
 }
 
 /// Inputs with nothing wrong: no key, nothing above, the baseline equal to now, no request.
+/// Where the fixtures' staged copy is.
+const STAGED: &str = "/home/driver/.local/state/factoryctl/m39/home-next";
+
 fn clean() -> RootInputs {
     RootInputs {
         build: "m39".into(),
@@ -106,6 +109,7 @@ fn clean() -> RootInputs {
         baseline: baseline(base()),
         request: Ok(None),
         staged: None,
+        staged_path: PathBuf::from(STAGED),
     }
 }
 
@@ -2328,8 +2332,9 @@ fn decide_staged() {
         ) && r.contains(".git/config (changed)")
             && r.contains(".git/hooks/pre-commit (added)")
             && r.contains(
-                "; accept them first with factoryctl accept config m39 (no staged copy)"
-            )),
+                "; accept them first with factoryctl accept config m39 (no staged copy). \
+                 To set the staged copy aside: sudo rm -r /home/driver/.local/state/factoryctl/m39/home-next"
+            ) && r.ends_with("To set the staged copy aside: sudo rm -r /home/driver/.local/state/factoryctl/m39/home-next")),
         "{got:?}"
     );
     let got = decide(RootInputs {
@@ -2571,4 +2576,30 @@ fn mount_points_refuse_a_bind_outside_the_home() {
         factoryctl::service::root_step::mount_points(&cfg, &home.join("elsewhere")).unwrap_err();
     assert!(err.contains("not inside the home"), "{err}");
     assert!(err.contains("Projects"), "{err}");
+}
+
+/// A change outside the template while the staged copy is installed is not recorded, and the
+/// refusal says how to set the staged copy aside.
+#[test]
+fn installed_baseline_not_recorded_names_the_way_to_set_the_staged_copy_aside() {
+    let w = World::new();
+    let repo = w.home().join("Projects/consultologist-agents/.git");
+    fs::create_dir_all(repo.join("hooks")).unwrap();
+    let w = w.accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    let nonce = NONCE.replace('0', "a");
+    w.request_staged(&nonce, &w.staged_hash());
+    let got = w.run_hooked(&|| fs::write(repo.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap());
+    assert_refused(
+        &got,
+        "the staged copy was installed as the template, but the baseline is not recorded",
+    );
+    assert!(
+        got.0.trim_end().ends_with(&format!(
+            "To set the staged copy aside: sudo rm -r {}",
+            w.staged().display()
+        )),
+        "{got:?}"
+    );
 }

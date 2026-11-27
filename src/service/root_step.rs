@@ -108,6 +108,9 @@ pub struct RootInputs {
     /// The staged copy's fingerprint, read (and checked as the template is) when the request
     /// names one; `None` otherwise.
     pub staged: Option<Result<Fingerprint, Vec<String>>>,
+    /// Where the staged copy is (the driver's `home-next` folder), named in the way to set it
+    /// aside.
+    pub staged_path: PathBuf,
 }
 
 /// What the root step does.
@@ -220,7 +223,14 @@ pub fn decide(i: RootInputs) -> RootDecision {
         };
     };
     let changes = changes(&baseline.fingerprint, &now, &shape);
-    if install && let Some(refused) = unseen_changes(&baseline.fingerprint, &now, &shape, &i.build)
+    if install
+        && let Some(refused) = unseen_changes(
+            &baseline.fingerprint,
+            &now,
+            &shape,
+            &i.build,
+            &i.staged_path,
+        )
     {
         return Refuse(refused);
     }
@@ -265,6 +275,7 @@ fn unseen_changes(
     now: &Fingerprint,
     shape: &Shape,
     build: &str,
+    staged: &Path,
 ) -> Option<String> {
     let outside = |f: &Fingerprint| {
         Fingerprint(
@@ -278,8 +289,10 @@ fn unseen_changes(
     (!unseen.is_empty()).then(|| {
         format!(
             "changes outside the template were not part of the staged copy: {}; accept them \
-             first with factoryctl accept config {build} (no staged copy)",
-            named(&unseen, ", ")
+             first with factoryctl accept config {build} (no staged copy). To set the staged copy \
+             aside: sudo rm -r {}",
+            named(&unseen, ", "),
+            staged.display()
         )
     })
 }
@@ -591,6 +604,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         baseline,
         request,
         staged,
+        staged_path: staged_path.clone(),
     });
     if let RootDecision::Accept {
         nonce,
@@ -682,7 +696,8 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
             };
             // What changed outside the template while the copy was installed was not seen either.
             if let Some(prior) = &prior
-                && let Some(refused) = unseen_changes(prior, &installed, &shape, &cfg.name)
+                && let Some(refused) =
+                    unseen_changes(prior, &installed, &shape, &cfg.name, &staged_path)
             {
                 return Refuse(format!(
                     "the staged copy was installed as the template, but the baseline is not \

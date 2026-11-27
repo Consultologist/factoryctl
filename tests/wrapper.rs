@@ -222,6 +222,7 @@ fn claude_argv_exact() {
 
 #[test]
 fn housekeeping_only_on_clean_main() {
+    const PRUNE: &str = "git worktree prune";
     const FETCH: &str = "git fetch --prune origin";
     const BRANCH: &str = "git branch --show-current";
     const STATUS: &str = "git status --porcelain";
@@ -348,6 +349,29 @@ fn housekeeping_only_on_clean_main() {
              Please make sure you have the correct access rights / and the repository exists.\n",
         ),
         (
+            // The prune is a step like the others: a failure is a line, and the rest goes on.
+            "prune fails: a line, the fetch and the merge still run",
+            "main",
+            &[
+                (PRUNE, Ans::Code(1, "fatal: boom\n")),
+                (BRANCH, Ans::Code(0, "main\n")),
+                (STATUS, Ans::Code(0, "")),
+            ],
+            Some("git merge --ff-only origin/main"),
+            "git worktree prune failed (exit 1): fatal: boom",
+        ),
+        (
+            "prune hangs: a line, the fetch still runs",
+            "main",
+            &[
+                (PRUNE, Ans::Hang),
+                (BRANCH, Ans::Code(0, "main\n")),
+                (STATUS, Ans::Code(0, "")),
+            ],
+            Some("git merge --ff-only origin/main"),
+            "timed out",
+        ),
+        (
             "merge fails: a line",
             "main",
             &[
@@ -376,8 +400,12 @@ fn housekeeping_only_on_clean_main() {
         housekeeping(&fake, "git", checkout, base, &mut out);
         let out = String::from_utf8(out).unwrap();
         let argvs = fake.argvs();
-        if argvs.first().map(String::as_str) != Some(FETCH) {
-            bad.push(format!("{name}: fetch is not first: {argvs:?}"));
+        if argvs.first().map(String::as_str) != Some(PRUNE)
+            || argvs.get(1).map(String::as_str) != Some(FETCH)
+        {
+            bad.push(format!(
+                "{name}: prune, then fetch, are not first: {argvs:?}"
+            ));
         }
         let merges: Vec<&String> = argvs.iter().filter(|a| a.contains("merge")).collect();
         match merge {
@@ -1167,6 +1195,7 @@ fn session_runs_housekeeping_then_claude() {
     assert_eq!(
         w.argvs,
         [
+            format!("{prefix}git worktree prune"),
             format!("{prefix}git fetch --prune origin"),
             format!("{prefix}git branch --show-current"),
             format!("{prefix}git status --porcelain"),
@@ -1399,7 +1428,7 @@ fn tokens_in_claude_env_only_after_checks() {
         .iter()
         .map(|c| c.argv.split(' ').next().unwrap())
         .collect();
-    let want: Vec<String> = ["gpg", "git", "git", "git", "git", "claude"]
+    let want: Vec<String> = ["gpg", "git", "git", "git", "git", "git", "claude"]
         .iter()
         .map(|n| format!("{prefix}{n}"))
         .collect();

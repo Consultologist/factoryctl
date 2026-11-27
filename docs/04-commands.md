@@ -480,7 +480,9 @@ nothing (a `driver.json` that cannot be read under the lock is refused too).
   takes the template's change alone** (**Decided**, plan 3c build, 2026-11-24): if anything outside the template changed
   too (a hook in a repository of a persistent folder, say), the session is refused naming it, and
   the owner accepts that first with `accept config` and no staged copy
-  ([06](06-safety.md#installing-a-staged-template)). The driver removes the staged copy after the
+  ([06](06-safety.md#installing-a-staged-template)). The refusal ends with the way to set the staged
+  copy aside: `To set the staged copy aside: sudo rm -r <staged>`, the path filled in (also when the
+  copy was installed and only the baseline was not recorded). The driver removes the staged copy after the
   install only while it is still the copy accepted.
 
 **Without a staged copy** it writes only the nonce line, as in 3b, asking nothing: the template is
@@ -621,7 +623,7 @@ argument runs as the build user, after the root step has sent the first line:
    home is filled from the template and the credentials are placed
    ([06](06-safety.md#the-wrapper-plan-3c)). A failure is a refusal, as above. `PATH` is
    `/usr/local/bin:/usr/bin`, and every tool is run by its absolute path.
-3. **Housekeeping** (`session` only; M39 parity). `git fetch --prune origin` (at most 120 s); then,
+3. **Housekeeping** (`session` only; M39 parity). `git worktree prune` (at most 30 s; so a worktree's administrative folder always takes its folder's name), then `git fetch --prune origin` (at most 120 s); then,
    only when `git branch --show-current` is the build's `base_branch` and `git status --porcelain`
    is empty (30 s each), `git merge --ff-only origin/<base_branch>` (60 s). The base branch is the
    config's, not a literal `main`. A failure or a skip is an output line starting `housekeeping:`,

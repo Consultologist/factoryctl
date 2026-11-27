@@ -11,7 +11,7 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | File | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config; written by `factoryctl init config ask` or `init config file` (plan 4b) |
-| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); the path is *confirmed*). Readable by the build user, and valid JSON; written (merged into what is there, with a diff) by `factoryctl init settings` (plan 4b) |
+| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); the path is *confirmed*). Readable by the build user, and valid JSON; written (merged into what is there, with a diff) by `factoryctl init settings` (plan 4b), which keeps the owner's key order; numbers may still be reformatted (a number is written as the JSON library prints it) |
 | `<state>/<build>/driver.log` | driver user | the events, one JSON object per line ([04](04-commands.md#factoryctl-events-build)) |
 | `<state>/<build>/driver.json` | driver user | what the driver is doing: the run, its mode, the area and session, `last_exit` |
 | `<state>/<build>/logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl` | driver user | one session's log |

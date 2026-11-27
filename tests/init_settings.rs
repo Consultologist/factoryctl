@@ -382,3 +382,26 @@ fn init_settings_refuses_drop_ins() {
     let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
     r.unwrap();
 }
+
+/// The owner's key order is kept, at the top and below it; the keys init adds come after.
+#[test]
+fn keeps_key_order() {
+    let p = plugins(&["a@m"]);
+    let old = r#"{"z": 1, "a": {"y": 1, "b": 2}, "m": [3, 1], "disableAllHooks": true, "k": 0, "enabledPlugins": {"q@m": false, "c@m": false}}"#;
+    let text = merge(Some(old), &p).unwrap();
+    let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let v: Value = parse(&text);
+    let top = keys(&v);
+    let position = |k: &str| top.iter().position(|t| t == k).unwrap();
+    assert!(
+        position("z") < position("a") && position("a") < position("m"),
+        "{top:?}"
+    );
+    assert_eq!(keys(&v["a"]), ["y", "b"], "{text}");
+    assert_eq!(keys(&v["enabledPlugins"]), ["q@m", "c@m", "a@m"], "{text}");
+    // A removed key does not move the others (`k` was after `disableAllHooks`).
+    assert!(
+        position("z") < position("k") && position("m") < position("k"),
+        "{top:?}"
+    );
+}

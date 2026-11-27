@@ -103,7 +103,7 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
     };
     env.insert("DISABLE_AUTOUPDATER".into(), json!("1"));
     if !matches!(root.get("disableAllHooks"), None | Some(Value::Bool(false))) {
-        root.remove("disableAllHooks");
+        root.shift_remove("disableAllHooks");
     }
     let servers: Vec<Value> = match root.get("allowedMcpServers") {
         Some(Value::Array(list)) => list

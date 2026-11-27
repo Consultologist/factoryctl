@@ -721,7 +721,9 @@ fn git(
     }
 }
 
-/// Before a session: `git fetch --prune origin` (as M39 did), then, only when the checkout is on
+/// Before a session: `git worktree prune` (so a worktree's administrative folder always takes
+/// its folder's name, never a numbered one left by a worktree whose folder is gone), then `git
+/// fetch --prune origin` (as M39 did), then, only when the checkout is on
 /// `base_branch` and `git status --porcelain` is empty, `git merge --ff-only
 /// origin/<base_branch>`. A failure or a skip is an output line, never a refusal: the session
 /// starts either way, from whatever the checkout holds. `git_path` is the program run.
@@ -732,6 +734,14 @@ pub fn housekeeping(
     base_branch: &str,
     out: &mut dyn Write,
 ) {
+    if let Err(line) = git(
+        r,
+        checkout,
+        &[git_path, "worktree", "prune"],
+        LOCAL_GIT_TIMEOUT,
+    ) {
+        say(out, &line);
+    }
     if let Err(line) = git(
         r,
         checkout,

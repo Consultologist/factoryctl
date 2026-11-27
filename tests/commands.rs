@@ -2591,3 +2591,178 @@ fn systemctl_error_hints_the_runtime_folder() {
     );
     assert_eq!(run::runtime_hint("Unit not found", "driver", 1001), "");
 }
+
+/// A compare error that is not a 404 marks only `behind` as unreadable: the area keeps its state,
+/// its pull request, its checks and its last commit.
+fn compare_error_gh(fx: &Fx) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(fx),
+        Ok(json!([issue_json(fx, "01", 6, &[])])),
+    );
+    gh.on(
+        Method::Get,
+        &prs_path("open", "01"),
+        Ok(json!([{"number": 14}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/pulls/14"),
+        Ok(json!({
+            "number": 14, "draft": false, "labels": [], "changed_files": 3,
+            "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
+            "base": {"ref": "m39-build"}
+        })),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/commits/abc1234def5678/check-runs?per_page=100&page=1"),
+        Ok(json!({"total_count": 1, "check_runs": [
+            {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+        ]})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/m39-area-01"),
+        Ok(json!({"commit": {"sha": "abc1234def5678",
+            "commit": {"committer": {"date": "2026-11-23T09:30:00Z"}}}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/m39-build...m39-area-01"),
+        Err(factoryctl::github::GhError {
+            status: Some(500),
+            message: "compare boom".into(),
+        }),
+    );
+    gh
+}
+
+#[test]
+fn status_compare_error_marks_only_behind() {
+    let fx = status_fx();
+    let gh = compare_error_gh(&fx);
+    let got = status_json(&fx, gh);
+    let area = &got["areas"][1];
+    assert_eq!(area["state"], "in_progress", "{got}");
+    assert_eq!(area["pr"], 14, "{got}");
+    assert_eq!(area["checks"], "passing", "{got}");
+    assert_eq!(area["last_commit"]["sha"], "abc1234def5678", "{got}");
+    assert!(area["behind_integration"].is_null(), "{got}");
+    assert!(
+        area["behind_error"]
+            .as_str()
+            .unwrap()
+            .contains("compare boom"),
+        "{got}"
+    );
+    assert!(area["error"].is_null(), "{got}");
+    // Text: the line keeps the rest and says the comparison could not be read.
+    let mut out = Vec::new();
+    status::run(
+        &fx.env(),
+        &compare_error_gh(&fx),
+        "tester",
+        false,
+        PLAIN,
+        &mut out,
+    )
+    .unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("last commit abc1234 at 2026-11-23T09:30:00Z, behind m39-build: could not read (GitHub: compare boom"),
+        "{text}"
+    );
+}
+
+/// A log replaced by another file (a new inode) is followed from its start, even when the new
+/// file is as long as or longer than the old one.
+#[test]
+fn tail_follows_a_replaced_file_of_equal_or_larger_size() {
+    for (name, new_text) in [
+        ("equal", "c\nd\n"),
+        ("larger", "c\nd\ne\nf\n"),
+        ("much larger", "c\nd\ne\nf\ng\nh\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, "a\nb\n").unwrap();
+        let mut tail = factoryctl::commands::log::Tail::new(&path);
+        assert_eq!(tail.poll().unwrap(), vec!["a", "b"], "{name}");
+        let next = dir.path().join("log.next");
+        std::fs::write(&next, new_text).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        let want: Vec<&str> = new_text.lines().collect();
+        assert_eq!(tail.poll().unwrap(), want, "{name}");
+        assert!(tail.poll().unwrap().is_empty(), "{name}");
+    }
+}
+
+/// An unterminated last line of the old file is printed before the switch to its replacement,
+/// and a file that is gone and comes back is read from its start.
+#[test]
+fn tail_keeps_the_old_files_unterminated_last_line_at_a_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    std::fs::write(&path, "a\nb").unwrap();
+    let mut tail = factoryctl::commands::log::Tail::new(&path);
+    assert_eq!(tail.poll().unwrap(), vec!["a"]);
+    let next = dir.path().join("log.next");
+    std::fs::write(&next, "c\n").unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["b", "c"]);
+    // Gone, then back.
+    std::fs::write(&path, "c\nd").unwrap();
+    assert!(tail.poll().unwrap().is_empty());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["d"]);
+    std::fs::write(&path, "e\n").unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["e"]);
+    // Truncated in place: read from the start.
+    std::fs::write(&path, "e\nfff\n").unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["fff"]);
+    std::fs::write(&path, "x\n").unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["x"]);
+}
+
+/// `watch` prints the old log's unterminated last line before the header of the newer log.
+#[test]
+fn watch_keeps_the_old_logs_unterminated_line_at_a_switch() {
+    let fx = Fx::new();
+    let old = write_session_log(&fx, "00", "20261123T080000Z", &[EDIT]);
+    let logs = fx.paths.logs();
+    let clock = ScriptClock::new(move |n| {
+        if n == 1 {
+            append(&old, ASSISTANT);
+            std::fs::write(
+                logs.join("area-01-20261123T090000Z.jsonl"),
+                format!("{EDIT}\n"),
+            )
+            .unwrap();
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    watch::run(
+        &fx.paths,
+        "tester",
+        watch::WatchMode::Text,
+        false,
+        None,
+        &clock,
+        &|| clock.sleeps() >= 3,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(
+        string(out).lines().collect::<Vec<_>>(),
+        vec![
+            "→ Edit: src/a.rs",
+            "Reading the plan.",
+            "→ Bash: cargo test",
+            "=== area-01-20261123T090000Z.jsonl ===",
+            "→ Edit: src/a.rs",
+        ]
+    );
+}
