@@ -20,12 +20,13 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
-settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's `setup` rows, S1 to S5, A1 to A4, or plan 4d's, X0 to X6), and every connection prints the raw
+settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
+`setup` rows, S1 to S5, A1 to A4, or plan 4d's, X0 to X6), and every connection prints the raw
 lines it received (indented, after `|`).
 A `SKIP` row is one that cannot be checked in this container (X5's Node); it is neither a pass
-nor a failure, and the summary line counts it apart. It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
-a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
-of 100,000 entries.
+nor a failure, and the summary line counts it apart. It exits 1 if any row fails, and removes its
+container either way. A run takes a few minutes: half a minute of it the request-deadline row, and
+a minute or so making and searching a `node_modules` of 100,000 entries.
 
 If `docker` fails on a missing credential helper, point it at an empty configuration folder:
 
@@ -128,10 +129,11 @@ testing what they did; everything of `m40` is removed at the end of the section.
 
 - **I1** `init config file` installs the config: root `0644`, identical to the file, and `doctor
   m40`'s `config` row is `✓`. **I3** a different config over it, with no terminal: exit 1, the file
-  unchanged.
+  unchanged, and the refusal says the file differs and there is no terminal to ask at.
 - **I2** every `init` subcommand as the driver user: exit 1, `run it with sudo`, nothing written.
 - **I4** `run foreground m40` (as the driver user) does not complain about the config (check 1).
-  The row looks for the absence of check 1's messages: the run then stops at the run lock (the
+  The row looks for the absence of check 1's messages, and for a `factoryctl: ` line of the run's
+  own (a later refusal), so a run that never started cannot pass: the run then stops at the run lock (the
   driver is not lingering here) or at GitHub (no network).
 - **I5** `init units`, then `daemon-reload`: `doctor m40`'s `units` row is `✓`.
 - **I6** `init credentials`: the folders root `0700`, the output lists every missing file; with
@@ -139,7 +141,7 @@ testing what they did; everything of `m40` is removed at the end of the section.
 - **I7** `init settings`, at a pseudo-terminal (a change to an existing file asks): the container
   has no managed settings of its own, so one is made by hand with an owner key and a wrong
   `enabledPlugins`; the owner's key is kept, `managed settings` is `✓` with the fixture's plugin,
-  and `✗` naming it when `enabledPlugins` lacks it.
+  and `✗` naming it when `enabledPlugins` lacks it. `init settings` itself must exit 0.
 
 `home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
 the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
@@ -153,8 +155,8 @@ indented six spaces), `<builder>` and `<driver>` filled in, and run as root thro
 `m41` is `m39`'s config with the two users replaced, installed by `init config file`. The image
 gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 
-- **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then, filled, the credentials step's first line (`init credentials`),
-  the checkouts step's `setfacl` lines (the checkouts' folders are made by hand first), the units
+- **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then,
+  filled, the credentials step's first line (`init credentials`), the checkouts step's `setfacl` lines (the checkouts' folders are made by hand first), the units
   step (the socket enabled) and the managed settings step.
 - **S2** `doctor m41` as root prints `✓` for `git
   system config`, `units`, `socket`, `managed settings` and `runtime folder`.
@@ -170,10 +172,13 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 - **A4** with `b4c` and `d4c` both in a group `shared4c`, `init accounts m41` exits 1 naming it.
 - **S3** `getfacl -p` on each checkout holds `user:d4c:r-x` and `default:user:d4c:r-x`; the home
   holds `user:d4c:--x`.
-- **S4** the output names the steps not run: the admin's sudo, SSH, Claude Code, the credentials
-  except the first line, the checkouts except the ACL (the clone needs GitHub), and the later steps.
+- **S4** the output names the steps not run, and the row checks the list: every step `setup m41`
+  prints is one the script ran (whole or in part), made another way (the config, the accounts) or
+  on the not-run list (the admin's sudo, SSH, Claude Code, the caches, the template, GitHub,
+  notifications, the runbook, the first run), and nothing on that list is missing from the output.
 - **S5** after the cleanup (the socket disabled, the units, config and credentials folder removed,
-  `d4c` and `b4c` removed, the deny files and `/etc/gitconfig` restored): nothing of `m41` is left,
+  `d4c` and `b4c` and their groups removed, `/etc/cron.deny` and `/etc/at.deny` put back as found
+  (owner, mode, content) and `/etc/gitconfig` restored): nothing of `m41` is left,
   and `doctor m39`'s `✓` lines equal those saved before the section.
 
 ## The plan 4d rows (X0 to X6)

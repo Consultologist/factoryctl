@@ -199,6 +199,12 @@ cp "$HERE/mq-probe.rs" "$RENDER/src/bin/mq-probe.rs"
 CARGO_TARGET_DIR="$REPO/target/container-render" \
     cargo build --quiet --bin mq-probe --manifest-path "$RENDER/Cargo.toml"
 cp "$REPO/target/container-render/debug/mq-probe" "$WORK/mq-probe"
+# The stand-in gh's launcher (fake-gh-launcher.rs): a compiled program, since a session's tool
+# check refuses a script at /usr/bin/gh.
+cp "$HERE/fake-gh-launcher.rs" "$RENDER/src/bin/fake-gh-launcher.rs"
+CARGO_TARGET_DIR="$REPO/target/container-render" \
+    cargo build --quiet --bin fake-gh-launcher --manifest-path "$RENDER/Cargo.toml"
+cp "$REPO/target/container-render/debug/fake-gh-launcher" "$WORK/fake-gh-launcher"
 
 say "== building the image"
 docker build --quiet -t "$IMAGE" -f "$HERE/Dockerfile" "$CTX" >/dev/null
@@ -1165,7 +1171,7 @@ check "D6. the baseline's modification time is unchanged, and the request is sti
 # a stand-in gh, first on run's PATH only, answering the calls preflight and the loop make up to
 # the first session, from fixed JSON and the checkout's own tree. A stop file, written once the
 # session has started, ends the run after it.
-docker exec -i "$NAME" sh -c 'install -d -m 0755 /usr/local/lib/fake-gh && cat > /usr/local/lib/fake-gh/gh && chmod 0755 /usr/local/lib/fake-gh/gh' <<'EOF'
+docker exec -i "$NAME" sh -c 'install -d -m 0755 /usr/local/lib/fake-gh && cat > /usr/local/lib/fake-gh/gh.sh && chmod 0755 /usr/local/lib/fake-gh/gh.sh' <<'EOF'
 #!/bin/sh
 # GitHub's stand-in for row D7: `gh api --method <M> <path>`, answered from fixed JSON enough for
 # run's preflight and its loop to reach a session. Every call is logged; any other is a 404.
@@ -1198,6 +1204,10 @@ case "$m $p" in
     ;;
 esac
 EOF
+# `run` calls gh by its absolute path (/usr/bin/gh, as doctor does), so the stand-in takes that
+# place for the D7 and X rows, and the real gh is put back after them.
+docker cp "$WORK/fake-gh-launcher" "$NAME:/usr/local/lib/fake-gh/gh"
+as_root 'chown root:root /usr/local/lib/fake-gh/gh && chmod 0755 /usr/local/lib/fake-gh/gh; if [ -e /usr/bin/gh ] && [ ! -e /usr/bin/gh.real ]; then mv /usr/bin/gh /usr/bin/gh.real; fi; cp -p /usr/local/lib/fake-gh/gh /usr/bin/gh'
 as_root 'set -e; F=/usr/local/lib/fake-gh; C=/home/builder/Projects/m39
     g() { git -c safe.directory="*" -C $C "$@"; }
     g rev-parse HEAD > $F/head; g rev-parse "HEAD^{tree}" > $F/tree-sha
@@ -1436,6 +1446,7 @@ set_actions <<<"$DEFAULT_ACTIONS"
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
 # fresh name, m40, so the rows above keep testing the hand-made files of m39; m40 is the same
 # config with one plugin named, and everything of it is removed at the end of the section.
+as_root 'rm -f /usr/bin/gh; if [ -e /usr/bin/gh.real ]; then mv /usr/bin/gh.real /usr/bin/gh; fi'
 say "== init (plan 4b)"
 INIT_RC=0
 init_run() { # init_run <name> <user> <args…>: factoryctl init <args> as <user>; output in $WORK/<name>.out, exit in INIT_RC
@@ -1477,6 +1488,8 @@ as_root 'sed "s/^title = .*/title = \"Another title\"/" /tmp/m40.toml > /tmp/m40
 init_run init-config-other root config file m40 /tmp/m40-other.toml
 check "I3. init config file with a different config and no terminal: exit 1, the installed file unchanged" \
     sh -c "[ '$INIT_RC' = 1 ] && [ \"\$(docker exec '$NAME' sha256sum /etc/factoryctl/builds/m40.toml | cut -d' ' -f1)\" = '$M40_SUM' ]"
+check "I3. the refusal says why: the file differs and there is no terminal to ask at, and it was not written" \
+    sh -c "grep -q 'exists and differs, and there is no terminal to ask at' '$WORK/init-config-other.out' && grep -q 'was not written' '$WORK/init-config-other.out'"
 
 # I4: the installed config passes run's check 1 (the driver user runs it; later checks fail
 # without the network, and nothing is asserted of them).
@@ -1485,6 +1498,10 @@ say "   run foreground m40 (the first lines):"
 head -n 8 "$WORK/run-m40.out" | sed 's/^/   | /'
 check "I4. run foreground m40: no complaint about the config (check 1)" \
     sh -c "! grep -qE 'm40\.toml|symbolic link|must be a plain file|is not a user on this system' '$WORK/run-m40.out'"
+# The absence above proves little alone (a run that never started prints nothing either): the run
+# also printed its own refusal from a later step (the lock or a GitHub read), as `factoryctl: ...`.
+check "I4. run foreground m40: it went on past check 1 (its own later refusal is printed)" \
+    grep -qE '^factoryctl: ' "$WORK/run-m40.out"
 as_driver "rm -rf $(dirname "$STATE")/m40" || true
 
 # I5: init units writes what doctor renders.
@@ -1493,7 +1510,7 @@ as_root 'systemctl daemon-reload'
 units_row=$(doctor_row units m40)
 say "   doctor m40: $units_row"
 check "I5. init units: exit 0, both units written, and doctor m40's units row has no difference" \
-    sh -c "[ '$INIT_RC' = 0 ] && docker exec '$NAME' test -f /etc/systemd/system/factoryctl-session-m40.socket && docker exec '$NAME' test -f '/etc/systemd/system/factoryctl-session-m40@.service'" 
+    sh -c "[ '$INIT_RC' = 0 ] && docker exec '$NAME' test -f /etc/systemd/system/factoryctl-session-m40.socket && docker exec '$NAME' test -f '/etc/systemd/system/factoryctl-session-m40@.service'"
 check "I5. doctor m40: ✓ units" starts_with "$units_row" "✓ units"
 
 # I6: init credentials makes the folders root:factoryctl-drivers 0710, lists what is missing; with the files placed
@@ -1536,12 +1553,14 @@ check "I6/D10. at a terminal, y: the folder is root:factoryctl-drivers 0710" \
 # The container has no managed settings of its own; this one is made by hand, with an owner key
 # and no plugins, and then merged into at a pseudo-terminal (a change to an existing file asks).
 as_root 'install -d -m 0755 /etc/claude-code && printf "{\n  \"ownerKey\": \"keep-me\",\n  \"enabledPlugins\": {\"other@market\": true}\n}\n" > /etc/claude-code/managed-settings.json && chmod 0644 /etc/claude-code/managed-settings.json'
-docker exec -i -w / "$NAME" script -qec 'factoryctl init settings' /dev/null <<<"y" >"$WORK/init-settings.out" 2>&1 || true
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings' /dev/null <<<"y" >"$WORK/init-settings.out" 2>&1 || INIT_RC=$?
 say "   init settings at a terminal:"
 tr -d '\r' <"$WORK/init-settings.out" | sed 's/^/   | /'
-kept=$(in_c sh -c 'grep -c keep-me /etc/claude-code/managed-settings.json || true')
+kept=$(in_c sh -c 'grep -c keep-me /etc/claude-code/managed-settings.json || [ $? = 1 ]')
 ms_row=$(doctor_row 'managed settings' m40)
 say "   doctor m40: $ms_row"
+check "I7. init settings at a terminal, y: exit 0" [ "$INIT_RC" = 0 ]
 check "I7. init settings: the owner's key is kept" [ "$kept" = 1 ]
 settings_ok() {
     in_c grep -q 'fixture@market' /etc/claude-code/managed-settings.json && starts_with "$ms_row" "✓ managed settings"
@@ -1601,6 +1620,10 @@ config_rc=$INIT_RC
 
 # A1 to A4: init accounts m41 makes b4c and d4c from the installed config (no account existed when
 # the config was installed above), then a second run changes nothing.
+# The deny files as found, to be put back as they were (init accounts adds b4c to both).
+as_root 'for f in cron.deny at.deny; do if [ -e /etc/$f ]; then cp -a /etc/$f /root/$f.before; else rm -f /root/$f.before; fi; done'
+deny_state() { in_c sh -c 'for f in cron.deny at.deny; do if [ -e /etc/$f ]; then echo "$f $(stat -c "%U:%G %a" /etc/$f) $(sha256sum < /etc/$f | cut -c1-64)"; else echo "$f absent"; fi; done'; }
+DENY_BEFORE=$(deny_state)
 init_run accounts-m41 root accounts m41
 a1_rc=$INIT_RC
 a1_state=$(in_c sh -c 'getent passwd b4c d4c | wc -l; id -nG d4c; echo ---; id -nG b4c')
@@ -1662,26 +1685,59 @@ acl_ok() {
 }
 check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; the home user:d4c:--x" acl_ok
 
-# S4: what was not run, so the record shows what was not tested.
-say "   not run here (S4): the admin's sudo, SSH, Claude Code (the config came from a file),"
-say "     the credentials except the first line (tokens, keys, gh login), the checkouts except the ACL (the clone, needs GitHub),"
-say "     the caches, template, GitHub settings, notifications, the runbook, the first run"
-check "S4. the output names the steps not run" true
+# S4: what was not run, so the record shows what was not tested. The list is printed from the
+# same data the row checks it with: every step `setup m41` prints is either one this script ran
+# (whole or in part), made another way (the config, the accounts), or on the not-run list, and
+# nothing on the not-run list is missing from the output.
+RAN_STEPS=("Git ignores bare repositories" "The credentials: tokens and keys (the first line only)"
+    "The checkouts, and the driver user's read access (the ACL lines only)" "The session units"
+    "The managed settings")
+MADE_ELSEWHERE=("The build's config" "The accounts")
+NOT_RUN_STEPS=("The admin's sudo" "SSH" "Claude Code, root-owned" "Caches and toolchains, root-owned"
+    "The template, and its first baseline" "GitHub: *" "Notifications" "The runbook"
+    "The full check, then the first run")
+say "   not run here (S4):"
+for step in "${NOT_RUN_STEPS[@]}"; do say "     - $step"; done
+say "   run in part or whole: ${RAN_STEPS[*]}"
+s4_ok() {
+    local title pat known found missing=
+    while IFS= read -r title; do
+        known=no
+        for pat in "${NOT_RUN_STEPS[@]}"; do
+            case $title in $pat) known=yes ;; esac
+        done
+        for pat in "${RAN_STEPS[@]}" "${MADE_ELSEWHERE[@]}"; do
+            case $pat in "$title"|"$title ("*) known=yes ;; esac
+        done
+        if [ "$known" = no ]; then say "   S4: step '$title' is on no list"; return 1; fi
+    done < <(grep -E '^[0-9]+\. ' "$WORK/setup-m41.out" | sed -E 's/^[0-9]+\. //')
+    for pat in "${NOT_RUN_STEPS[@]}"; do
+        found=no
+        while IFS= read -r title; do
+            case $title in $pat) found=yes ;; esac
+        done < <(grep -E '^[0-9]+\. ' "$WORK/setup-m41.out" | sed -E 's/^[0-9]+\. //')
+        [ "$found" = yes ] || missing="$missing [$pat]"
+    done
+    [ -z "$missing" ] || { say "   S4: on the not-run list, but not a step of setup m41:$missing"; return 1; }
+}
+check "S4. every step of setup m41 is run, made another way or on the not-run list, and the list has no step setup does not print" s4_ok
 
 # The cleanup.
 as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/systemd/system/factoryctl-session-m41.socket "/etc/systemd/system/factoryctl-session-m41@.service"; systemctl daemon-reload
     rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /tmp/m41.toml
-    loginctl disable-linger d4c; gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c 2>/dev/null; userdel -r b4c 2>/dev/null
-    sed -i "/^b4c\$/d" /etc/cron.deny /etc/at.deny
+    loginctl disable-linger d4c; gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
+    for f in cron.deny at.deny; do if [ -e /root/$f.before ]; then cp -a /root/$f.before /etc/$f && rm -f /root/$f.before; else rm -f /etc/$f; fi; done
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
     rm -f /root/gitconfig.before'
 [ "$had_claude_code" = yes ] || as_root 'rm -rf /etc/claude-code'
-leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
+leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
 gitconfig_now=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')
 M39_OK_AFTER=$(doctor_ok_lines)
 say "   left over: [$leftover]"
 check "S5. after the cleanup: m41's files, units and users are gone, the deny files, and doctor m39's ✓ lines as before" \
     sh -c '[ -z "$1" ] && [ "$2" = "$3" ]' _ "$leftover" "$M39_OK_BEFORE" "$M39_OK_AFTER"
+check "S5. /etc/cron.deny and /etc/at.deny are as found (owner, mode and content)" \
+    sh -c '[ "$1" = "$2" ]' _ "$(deny_state)" "$DENY_BEFORE"
 check "S5. /etc/gitconfig is restored" sh -c '[ "$1" = "$2" ]' _ "$gitconfig_now" "$GITCONFIG_BEFORE"
 
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
