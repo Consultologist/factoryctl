@@ -130,7 +130,9 @@ pub fn claude_version(sys: &Sys) -> Result<Option<String>, String> {
 fn parts(v: &str) -> Option<Vec<u64>> {
     v.split('.')
         .map(|p| {
-            if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            // No leading zero: "02" is refused, so no two spellings of one version.
+            let plain = p.len() == 1 || !p.starts_with('0');
+            if !p.is_empty() && plain && p.bytes().all(|b| b.is_ascii_digit()) {
                 p.parse().ok()
             } else {
                 None

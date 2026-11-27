@@ -193,6 +193,7 @@ impl World {
             files: &self.files,
             drop_ins: &self.drop_ins,
             accepted_root: &self.accepted,
+            accepted_owner: nix::unistd::getuid().as_raw(),
         }
     }
 }

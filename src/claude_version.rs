@@ -20,12 +20,33 @@ pub fn compare(a: &str, b: &str) -> Option<Ordering> {
     crate::doctor::probe::compare_versions(a, b)
 }
 
+/// Whether `m` is owned by `owner` and writable by neither its group nor others.
+fn root_only(m: &std::fs::Metadata, owner: u32) -> bool {
+    m.uid() == owner && m.mode() & 0o022 == 0
+}
+
 /// The version accepted for `build`: `Ok(None)` when there is no record; `Err` for a record that
-/// cannot be read, is a link or not a regular file, or is not one version line. A link is never
-/// followed.
-pub fn accepted(root: &Path, build: &str) -> Result<Option<String>, String> {
+/// cannot be read, is a link or not a regular file, is not one version line, or whose file or
+/// folder is not `owner`'s (root in production) or can be written by group or others: whoever
+/// could write it could accept any version. A link is never followed.
+pub fn accepted(root: &Path, build: &str, owner: u32) -> Result<Option<String>, String> {
     let path = root.join(build);
     let shown = path.display();
+    let fix = |what: &Path| {
+        format!(
+            "{0} is not root's alone (owner or mode). Fix it: sudo chown root:root {0} and sudo \
+             chmod go-w {0}, or remove the record and run sudo factoryctl accept \
+             claude-version {build} again.",
+            what.display()
+        )
+    };
+    match std::fs::symlink_metadata(root) {
+        Ok(m) if m.file_type().is_dir() && root_only(&m, owner) => {}
+        Ok(m) if m.file_type().is_dir() => return Err(fix(root)),
+        Ok(_) => return Err(format!("{} is not a folder", root.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", root.display())),
+    }
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -37,6 +58,9 @@ pub fn accepted(root: &Path, build: &str) -> Result<Option<String>, String> {
              sudo factoryctl accept claude-version {build} again."
         ));
     }
+    if !root_only(&meta, owner) {
+        return Err(fix(&path));
+    }
     if meta.len() > MAX_RECORD {
         return Err(format!("{shown} is too large to be a version record"));
     }
@@ -45,6 +69,12 @@ pub fn accepted(root: &Path, build: &str) -> Result<Option<String>, String> {
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(&path)
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !opened.is_file() || !root_only(&opened, owner) {
+        return Err(fix(&path));
+    }
     let mut text = String::new();
     Read::take(&mut file, MAX_RECORD + 1)
         .read_to_string(&mut text)
@@ -86,7 +116,7 @@ pub fn allowed(installed: &str, accepted: Option<&str>) -> Result<(), String> {
 
 /// Records `version` as accepted for `build`: the folder `0755`, the file `0644`, written to a
 /// temporary file and renamed, so a reader sees the old record or the new one.
-pub fn write_accepted(root: &Path, build: &str, version: &str) -> Result<(), String> {
+pub fn write_accepted(root: &Path, build: &str, version: &str, owner: u32) -> Result<(), String> {
     if build.is_empty() || build.starts_with('.') || build.contains('/') {
         return Err(format!("{build:?} is not a build name"));
     }
@@ -103,6 +133,14 @@ pub fn write_accepted(root: &Path, build: &str, version: &str) -> Result<(), Str
         Err(e) => return Err(w(root, e)),
     }
     let want = std::fs::symlink_metadata(root).map_err(|e| w(root, e))?;
+    if want.uid() != owner {
+        return Err(format!(
+            "{} is owned by uid {}, not {owner}: nothing was written. Fix it: sudo chown \
+             root:root {0}.",
+            root.display(),
+            want.uid()
+        ));
+    }
     if want.mode() & 0o7777 != 0o755 {
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| w(root, e))?;

@@ -354,8 +354,9 @@ fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         return;
     }
     // Newer than the tested version and not accepted for this build: a failure (docs/04).
-    let verdict = claude_version::accepted(&sys.at(claude_version::ACCEPTED_ROOT), &cfg.name)
-        .and_then(|a| claude_version::allowed(&v, a.as_deref()));
+    let verdict =
+        claude_version::accepted(&sys.at(claude_version::ACCEPTED_ROOT), &cfg.name, sys.owner)
+            .and_then(|a| claude_version::allowed(&v, a.as_deref()));
     match verdict {
         Ok(()) => r.pass("claude version", &v),
         Err(e) => r.fail("claude version", &e.replace("<build>", &cfg.name)),

@@ -19,7 +19,7 @@ pub fn run(build: &str, confirm: Confirm, out: &mut dyn Write) -> Result<(), Str
         ));
     }
     super::load(build)?;
-    claude_version(build, Path::new(ACCEPTED_ROOT), &ProcProbe, confirm, out)
+    claude_version(build, Path::new(ACCEPTED_ROOT), 0, &ProcProbe, confirm, out)
 }
 
 /// The command with its seams: the records' folder, the probe and the confirmation. Prints the
@@ -28,6 +28,7 @@ pub fn run(build: &str, confirm: Confirm, out: &mut dyn Write) -> Result<(), Str
 pub fn claude_version(
     build: &str,
     root: &Path,
+    owner: u32,
     probe: &dyn ProcessProbe,
     confirm: Confirm,
     out: &mut dyn Write,
@@ -36,7 +37,7 @@ pub fn claude_version(
     let installed = probe
         .claude_version()?
         .ok_or("the installed Claude Code printed no version")?;
-    let current = accepted(root, build)?;
+    let current = accepted(root, build, owner)?;
     let mut max = TESTED_CLAUDE_CODE;
     if let Some(a) = current.as_deref() {
         match compare(a, max) {
@@ -50,8 +51,7 @@ pub fn claude_version(
         Some(_) => {
             return writeln!(
                 out,
-                "nothing to accept: Claude Code {installed} is not newer than {max}, the newest \
-                 build {build} accepts."
+                "Claude Code {installed} is not newer than {max}: nothing to accept."
             )
             .map_err(w);
         }
@@ -93,6 +93,6 @@ pub fn claude_version(
             ));
         }
     }
-    write_accepted(root, build, &installed)?;
+    write_accepted(root, build, &installed, owner)?;
     writeln!(out, "Accepted Claude Code {installed} for {build}.").map_err(w)
 }

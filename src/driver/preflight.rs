@@ -142,6 +142,8 @@ pub struct Preflight<'a> {
     pub drop_ins: &'a Path,
     /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
     pub accepted_root: &'a Path,
+    /// Who must own the record and its folder: 0 in production.
+    pub accepted_owner: u32,
 }
 
 /// Why the checks refused the run.
@@ -595,7 +597,7 @@ fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems
             return;
         }
     };
-    if let Err(e) = crate::claude_version::accepted(p.accepted_root, &p.cfg.name)
+    if let Err(e) = crate::claude_version::accepted(p.accepted_root, &p.cfg.name, p.accepted_owner)
         .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
     {
         problems.push(e.replace("<build>", &p.cfg.name));

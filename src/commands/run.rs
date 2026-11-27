@@ -198,6 +198,7 @@ pub(crate) fn with_real_preflight<T>(
         files: &crate::driver::SystemLstat,
         drop_ins: std::path::Path::new(crate::doctor::probe::MANAGED_DROP_INS),
         accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
+        accepted_owner: 0,
     };
     f(&p)
 }
@@ -478,6 +479,7 @@ fn foreground_inner(
             Mode::Foreground
         },
         accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
+        accepted_owner: 0,
     };
     run_with(&d, from.as_deref(), lock)
 }

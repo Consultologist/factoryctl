@@ -69,6 +69,8 @@ pub struct Driver<'a> {
     pub mode: Mode,
     /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
     pub accepted_root: &'a Path,
+    /// Who must own the record and its folder: 0 in production.
+    pub accepted_owner: u32,
 }
 
 /// How a run ended: its exit code and the `run_ended` reason.
@@ -747,7 +749,7 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
         Ok(None) => return Err("Claude Code's --version printed no version.".to_string()),
         Err(e) => return Err(format!("cannot tell Claude Code's version: {e}")),
     };
-    crate::claude_version::accepted(d.accepted_root, &d.cfg.name)
+    crate::claude_version::accepted(d.accepted_root, &d.cfg.name, d.accepted_owner)
         .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
         .map_err(|e| e.replace("<build>", &d.cfg.name))
 }

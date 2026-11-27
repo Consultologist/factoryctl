@@ -414,6 +414,7 @@ fn run(
         log: &log,
         mode: Mode::Foreground,
         accepted_root: &w.accepted,
+        accepted_owner: nix::unistd::getuid().as_raw(),
     };
     run_driver(&d, from)
 }
@@ -2189,7 +2190,13 @@ fn claude_version_checked_before_every_session() {
     for (name, accepted, stops) in [("unaccepted", false, true), ("accepted", true, false)] {
         let w = world(&["07"]);
         if accepted {
-            factoryctl::claude_version::write_accepted(&w.accepted, &w.cfg.name, "99.0.0").unwrap();
+            factoryctl::claude_version::write_accepted(
+                &w.accepted,
+                &w.cfg.name,
+                "99.0.0",
+                nix::unistd::getuid().as_raw(),
+            )
+            .unwrap();
         }
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
@@ -2204,4 +2211,62 @@ fn claude_version_checked_before_every_session() {
         let _ = run(&w, gh, &starter, &parts, None);
         assert_eq!(starter.calls().is_empty(), stops, "row {name}");
     }
+}
+
+/// A probe that cannot say what Claude Code's version is stops the driver before the session.
+#[test]
+fn claude_version_unknown_stops_for_owner() {
+    let rows: Vec<(&str, Result<Option<String>, String>, &str)> = vec![
+        ("no version", Ok(None), "printed no version"),
+        (
+            "probe error",
+            Err("claude exited 1".into()),
+            "claude exited 1",
+        ),
+    ];
+    for (name, answer, want) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(Scripted::new(vec![]), Scripted::new(vec![answer])),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeVersion, "row {name}");
+        assert!(detail.contains(want), "row {name}: {detail}");
+        assert!(starter.calls().is_empty(), "row {name}");
+        assert_eq!(used(&w, "07"), 0, "row {name}");
+    }
+}
+
+/// The version changes between the first attempt (the socket was unreachable) and the retry:
+/// the retry stops for the owner, and the session is not started a second time.
+#[test]
+fn claude_version_changes_before_the_retry() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket: refused");
+    starter.push_session(exited(0), &[]);
+    let parts = Parts {
+        probe: FakeProbe(
+            Scripted::new(vec![]),
+            Scripted::new(vec![
+                Ok(Some(TESTED_CLAUDE_CODE.to_string())),
+                Ok(Some("99.0.0".to_string())),
+            ]),
+        ),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::ClaudeVersion);
+    assert!(detail.contains("99.0.0"), "{detail}");
+    assert_eq!(starter.calls().len(), 1, "no second attempt");
 }

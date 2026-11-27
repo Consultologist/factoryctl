@@ -132,7 +132,7 @@ area (default: the first not yet built).
 3. no `ANTHROPIC_API_KEY` in the environment sessions will get, set at all, even empty or not UTF-8
    (**new, B6**: it would move billing to the API); the installed Claude Code is no newer than
    both the version this `factoryctl` was tested with and the one accepted for the build
-   (`claude version`, **Decided** D4, plan 4d: [`accept claude-version`](#factoryctl-accept-claude-version-build));
+   (`claude version`, **Decided** D4, plan 4d: [`accept claude-version`](#sudo-factoryctl-accept-claude-version-build));
    and `/etc/claude-code/managed-settings.d/`
    absent or empty, with no entry of any kind, hidden ones included, and a folder that exists but
    cannot be listed (or is a link or a file) failing too (`settings drop-ins`, **Decided** D2, plan
@@ -492,7 +492,9 @@ when it is newer than the version this `factoryctl` was tested with (`factoryctl
   updated during the build stops the driver for the owner, `stopped_for_owner` with the reason
   `claude_version`, exit 3), and by `doctor`, where the row **fails** (it warned before) on a version
   newer than both. A missing record means nothing is accepted. A record that is there but cannot be
-  read, is a link, or is not one version line fails the checks; a link is never followed.
+  read, is a link, is not one version line, or whose file or folder is not root's or can be written
+  by group or others fails the checks; a link is never followed. Versions with a leading zero,
+  a suffix or a sign do not parse.
 
 ## `factoryctl grant sessions <build> <area> --count <n>`
 
@@ -974,7 +976,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `template` | the template exists, root's up to `/`, not writable by group or others |
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0710`, group `factoryctl-drivers` (D10); when a folder above it is closed to the driver user (an older parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
-| | `claude version` | at least 2.1.295 (the hook's `onFailure`); a failure when newer than both the version factoryctl was tested with and the one accepted for the build (`accept claude-version`, D4) |
+| | `claude version` | (also a row of the run section below, which `doctor` prints too) at least 2.1.295 (the hook's `onFailure`); a failure when newer than both the version factoryctl was tested with and the one accepted for the build (`accept claude-version`, D4) |
 | | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each plugin of the union of every installed build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25; `init settings` writes it) |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
 | run | `config`, `api key`, `claude version`, `settings drop-ins`, `credentials`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `settings drop-ins` (D2) fails while `/etc/claude-code/managed-settings.d/` holds any entry, naming each; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |

@@ -1663,6 +1663,7 @@ fn foreground_wiring() {
         log: &log,
         mode: Mode::Background,
         accepted_root: std::path::Path::new("/nonexistent/claude-version"),
+        accepted_owner: 0,
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);

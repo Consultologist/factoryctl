@@ -296,6 +296,7 @@ impl World {
             files: &self.files,
             drop_ins: &self.drop_ins,
             accepted_root: &self.accepted,
+            accepted_owner: nix::unistd::getuid().as_raw(),
         };
         preflight(&p, env, meta)
     }
@@ -1237,7 +1238,7 @@ fn claude_version_row() {
     );
     // Accepted: passes.
     w.starter.push_doctor(Ok((vec![], 0)));
-    write_accepted(&w.accepted, "m39", "99.0.0").unwrap();
+    write_accepted(&w.accepted, "m39", "99.0.0", nix::unistd::getuid().as_raw()).unwrap();
     let gh = good_gh(&w.cfg, &GhOpts::default());
     w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
     // A probe that cannot tell, and a record that is not a version: refused.

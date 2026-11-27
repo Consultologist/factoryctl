@@ -19,6 +19,10 @@ impl factoryctl::driver::ProcessProbe for Probe {
     }
 }
 
+fn me() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
 fn newer() -> Probe {
     Probe(Ok(Some("99.0.0".into())))
 }
@@ -29,7 +33,7 @@ fn not_newer_writes_nothing() {
     let root = d.path().join("cv");
     let mut out = Vec::new();
     let probe = Probe(Ok(Some(TESTED_CLAUDE_CODE.into())));
-    claude_version("m39", &root, &probe, Confirm::NoTerminal, &mut out).unwrap();
+    claude_version("m39", &root, me(), &probe, Confirm::NoTerminal, &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("nothing to accept"), "{text}");
     assert!(!root.exists());
@@ -41,7 +45,15 @@ fn yes_at_a_terminal_writes_the_record() {
     let root = d.path().join("cv");
     let mut out = Vec::new();
     let mut input = Cursor::new(b"y\n".to_vec());
-    claude_version("m39", &root, &newer(), Confirm::Ask(&mut input), &mut out).unwrap();
+    claude_version(
+        "m39",
+        &root,
+        me(),
+        &newer(),
+        Confirm::Ask(&mut input),
+        &mut out,
+    )
+    .unwrap();
     let text = String::from_utf8(out).unwrap();
     for want in [
         "99.0.0",
@@ -62,7 +74,7 @@ fn yes_at_a_terminal_writes_the_record() {
         .mode()
         & 0o7777;
     assert_eq!(mode, 0o644);
-    assert_eq!(accepted(&root, "m39"), Ok(Some("99.0.0".into())));
+    assert_eq!(accepted(&root, "m39", me()), Ok(Some("99.0.0".into())));
 }
 
 #[test]
@@ -74,6 +86,7 @@ fn no_and_no_terminal_write_nothing() {
         let r = claude_version(
             "m39",
             &root,
+            me(),
             &newer(),
             Confirm::Ask(&mut input),
             &mut Vec::new(),
@@ -83,8 +96,15 @@ fn no_and_no_terminal_write_nothing() {
     }
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("cv");
-    let e =
-        claude_version("m39", &root, &newer(), Confirm::NoTerminal, &mut Vec::new()).unwrap_err();
+    let e = claude_version(
+        "m39",
+        &root,
+        me(),
+        &newer(),
+        Confirm::NoTerminal,
+        &mut Vec::new(),
+    )
+    .unwrap_err();
     assert!(e.contains("terminal"), "{e}");
     assert!(!root.exists());
 }
@@ -93,27 +113,30 @@ fn no_and_no_terminal_write_nothing() {
 fn an_older_accepted_one_is_replaced_and_a_bad_probe_refuses() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("cv");
-    factoryctl::claude_version::write_accepted(&root, "m39", "98.0.0").unwrap();
+    factoryctl::claude_version::write_accepted(&root, "m39", "98.0.0", me()).unwrap();
     let mut input = Cursor::new(b"yes\n".to_vec());
     claude_version(
         "m39",
         &root,
+        me(),
         &newer(),
         Confirm::Ask(&mut input),
         &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(accepted(&root, "m39"), Ok(Some("99.0.0".into())));
+    assert_eq!(accepted(&root, "m39", me()), Ok(Some("99.0.0".into())));
     // Already accepted: nothing to accept.
     let mut out = Vec::new();
-    claude_version("m39", &root, &newer(), Confirm::NoTerminal, &mut out).unwrap();
+    claude_version("m39", &root, me(), &newer(), Confirm::NoTerminal, &mut out).unwrap();
     assert!(
         String::from_utf8(out)
             .unwrap()
             .contains("nothing to accept")
     );
     for p in [Probe(Err("no claude".into())), Probe(Ok(None))] {
-        assert!(claude_version("m39", &root, &p, Confirm::NoTerminal, &mut Vec::new()).is_err());
+        assert!(
+            claude_version("m39", &root, me(), &p, Confirm::NoTerminal, &mut Vec::new()).is_err()
+        );
     }
 }
 
