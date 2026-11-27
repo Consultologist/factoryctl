@@ -17,6 +17,8 @@ use std::process::Command;
 
 const CRON_DENY: &str = "/etc/cron.deny";
 const AT_DENY: &str = "/etc/at.deny";
+const CRON_ALLOW: &str = "/etc/cron.allow";
+const AT_ALLOW: &str = "/etc/at.allow";
 
 /// What the system says about one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,51 @@ fn werr(e: std::io::Error) -> String {
     format!("Cannot write to the terminal: {e}.")
 }
 
+/// The checks both before and after the accounts are made: each home is the declared one, no
+/// group is shared, and the build user is not in the drivers group. `Err` is the reason alone.
+fn check_pair(
+    cfg: &BuildConfig,
+    builder: &Option<Account>,
+    driver: &Option<Account>,
+) -> Result<(), String> {
+    let (bu, du) = (cfg.build_user.as_str(), cfg.driver_user.as_str());
+    for (role, user, declared, found) in [
+        ("build", bu, &cfg.build_home, builder),
+        ("driver", du, &cfg.driver_home, driver),
+    ] {
+        if let Some(a) = found
+            && a.home != *declared
+        {
+            return Err(format!(
+                "the {role} account {user}'s home is {}, but the config declares {}. Moving a \
+                 home is the admin's: correct one of them, then run this again",
+                a.home.display(),
+                declared.display()
+            ));
+        }
+    }
+    if let (Some(b), Some(d)) = (builder, driver)
+        && let Some(g) = b.groups.iter().find(|g| d.groups.contains(g))
+    {
+        {
+            return Err(format!(
+                "{bu} and {du} share the group {g}: the build user must share no group with the \
+                 driver user. The admin must remove one of them from it (sudo gpasswd -d <user> \
+                 {g}), then run this again"
+            ));
+        }
+    }
+    if let Some(b) = builder
+        && b.groups.iter().any(|g| g == DRIVERS_GROUP)
+    {
+        return Err(format!(
+            "{bu} is in {DRIVERS_GROUP}, which is for the driver user only. The admin removes it \
+             (sudo gpasswd -d {bu} {DRIVERS_GROUP}), then runs this again"
+        ));
+    }
+    Ok(())
+}
+
 /// `init accounts <build>` on the loaded config.
 pub fn init_accounts(
     sys: &dyn AccountSystem,
@@ -74,39 +121,15 @@ pub fn init_accounts(
     let group_exists = sys.group_exists(DRIVERS_GROUP)?;
     let builder = sys.user(bu)?;
     let driver = sys.user(du)?;
-    for (role, user, declared, found) in [
-        ("build", bu, &cfg.build_home, &builder),
-        ("driver", du, &cfg.driver_home, &driver),
-    ] {
-        if let Some(a) = found
-            && a.home != *declared
-        {
+    check_pair(cfg, &builder, &driver).map_err(|e| format!("{e}. Nothing was changed."))?;
+    for (tool, file) in [("cron", CRON_ALLOW), ("at", AT_ALLOW)] {
+        if sys.denied(Path::new(file), bu)? == Some(true) {
             return Err(format!(
-                "the {role} account {user}'s home is {}, but the config declares {}. Moving a \
-                 home is the admin's: correct one of them, then run this again. Nothing was \
-                 changed.",
-                a.home.display(),
-                declared.display()
+                "{file} lists {bu}, and an allow file lets the build user use {tool}: remove the \
+                 line `{bu}` from {file} (init never edits an allow file), then run this again. \
+                 Nothing was changed."
             ));
         }
-    }
-    if let (Some(b), Some(d)) = (&builder, &driver) {
-        let shared: Vec<&String> = b.groups.iter().filter(|g| d.groups.contains(g)).collect();
-        if let Some(g) = shared.first() {
-            return Err(format!(
-                "{bu} and {du} share the group {g}: the build user must share no group with the \
-                 driver user. The admin must remove one of them from it (sudo deluser <user> {g}), \
-                 then runs this again. Nothing was changed."
-            ));
-        }
-    }
-    if let Some(b) = &builder
-        && b.groups.iter().any(|g| g == DRIVERS_GROUP)
-    {
-        return Err(format!(
-            "{bu} is in {DRIVERS_GROUP}, which is for the driver user only. The admin removes it \
-             (sudo deluser {bu} {DRIVERS_GROUP}), then runs this again. Nothing was changed."
-        ));
     }
 
     let mut plan: Vec<Planned> = Vec::new();
@@ -150,11 +173,18 @@ pub fn init_accounts(
     if builder.is_some() && sys.lingering(bu)? {
         push(Change::Linger { on: false }, true);
     }
-    for file in [CRON_DENY, AT_DENY] {
+    // cron: with neither file, everyone may use it, so the deny file is made. at: with neither
+    // file, only root may, so none is made (it would open at to everyone else). An allow file
+    // that exists without the build user needs nothing for that tool (listed: stopped above).
+    for (file, allow, make) in [(CRON_DENY, CRON_ALLOW, true), (AT_DENY, AT_ALLOW, false)] {
+        if sys.denied(Path::new(allow), bu)? == Some(false) {
+            continue;
+        }
         match sys.denied(Path::new(file), bu)? {
             Some(true) => {}
             Some(false) => push(Change::Deny { file }, builder.is_some()),
-            None => push(Change::Deny { file }, false),
+            None if make => push(Change::Deny { file }, false),
+            None => {}
         }
     }
 
@@ -221,57 +251,75 @@ pub fn init_accounts(
     }
 
     let mut done: Vec<String> = Vec::new();
-    for p in &plan {
-        match &p.change {
-            Change::AddGroup => {
-                sys.add_group(DRIVERS_GROUP)?;
-                done.push(format!("made the group {DRIVERS_GROUP}"));
-            }
-            Change::AddUser { builder: true } => {
-                sys.add_user(bu, &cfg.build_home)?;
-                done.push(format!("made the account {bu}"));
-            }
-            Change::AddUser { builder: false } => {
-                sys.add_user(du, &cfg.driver_home)?;
-                done.push(format!("made the account {du}"));
-            }
+    // Each step is reported as it succeeds, so a failure shows what was already done.
+    let fail = |done: &[String], e: String| -> String {
+        if done.is_empty() {
+            e
+        } else {
+            format!(
+                "{e} Already done: {}. The rest was not done; run this again after fixing it.",
+                done.join("; ")
+            )
+        }
+    };
+    for (i, p) in plan.iter().enumerate() {
+        let said = match &p.change {
+            Change::AddGroup => sys
+                .add_group(DRIVERS_GROUP)
+                .map(|()| format!("made the group {DRIVERS_GROUP}")),
+            Change::AddUser { builder: true } => sys
+                .add_user(bu, &cfg.build_home)
+                .map(|()| format!("made the account {bu}")),
+            Change::AddUser { builder: false } => sys
+                .add_user(du, &cfg.driver_home)
+                .map(|()| format!("made the account {du}")),
             Change::Lock { builder } => {
                 let u = if *builder { bu } else { du };
-                sys.lock_password(u)?;
-                done.push(format!("locked {u}'s password"));
+                sys.lock_password(u)
+                    .map(|()| format!("locked {u}'s password"))
             }
-            Change::Join => {
-                sys.add_to_group(du, DRIVERS_GROUP)?;
-                done.push(format!("added {du} to {DRIVERS_GROUP}"));
-            }
+            Change::Join => sys
+                .add_to_group(du, DRIVERS_GROUP)
+                .map(|()| format!("added {du} to {DRIVERS_GROUP}")),
             Change::Linger { on } => {
                 let u = if *on { du } else { bu };
-                sys.set_lingering(u, *on)?;
-                done.push(format!(
-                    "{u}'s lingering {}",
-                    if *on { "on" } else { "off" }
-                ));
+                sys.set_lingering(u, *on)
+                    .map(|()| format!("{u}'s lingering {}", if *on { "on" } else { "off" }))
             }
-            Change::Deny { file } => {
-                sys.deny(Path::new(file), bu)?;
-                done.push(format!("denied {bu} in {file}"));
-            }
+            Change::Deny { file } => sys
+                .deny(Path::new(file), bu)
+                .map(|()| format!("denied {bu} in {file}")),
+        };
+        let said = said.map_err(|e| fail(&done, e))?;
+        writeln!(out, "Did: {said}.").map_err(werr)?;
+        done.push(said);
+        let made = matches!(p.change, Change::AddUser { .. });
+        let next_made = matches!(
+            plan.get(i + 1).map(|n| &n.change),
+            Some(Change::AddUser { .. })
+        );
+        if made && !next_made {
+            // Read both accounts as the system made them, and check them again.
+            let (b2, d2) = (sys.user(bu), sys.user(du));
+            let (b2, d2) = (
+                b2.map_err(|e| fail(&done, e))?,
+                d2.map_err(|e| fail(&done, e))?,
+            );
+            check_pair(cfg, &b2, &d2)
+                .map_err(|e| fail(&done, format!("After making the accounts: {e}.")))?;
         }
-    }
-    for d in &done {
-        writeln!(out, "Did: {d}.").map_err(werr)?;
     }
     writeln!(
         out,
-        "Did not change: the admin's account, sudo, SSH, any group membership, the checkouts, \
-         the credentials. Next: sudo factoryctl doctor {} checks the accounts.",
+        "Did not change: the admin's account, sudo, SSH, the checkouts, the credentials; no user \
+         was removed from a group. Next: sudo factoryctl doctor {} checks the accounts.",
         cfg.name
     )
     .map_err(werr)?;
     Ok(())
 }
 
-/// The real system: `adduser`, `usermod`, `loginctl` and the files under `/etc`.
+/// The real system: `useradd`, `usermod`, `loginctl` and the files under `/etc`.
 pub struct SystemAccounts;
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
@@ -341,20 +389,21 @@ impl AccountSystem for SystemAccounts {
     }
 
     fn add_user(&self, user: &str, home: &Path) -> Result<(), String> {
+        // useradd, not adduser: adduser 3.x also puts a new regular user in the group `users`
+        // (reference/debian-notes.md), and two accounts there would share a group.
         let home = home.display().to_string();
         run(
-            "/usr/sbin/adduser",
-            &["--disabled-password", "--gecos", "", "--home", &home, user],
-        )?;
-        // adduser 3.x (Ubuntu 26.04, tested) also puts a regular user in the group `users`; two
-        // accounts there would share a group. The account was made a moment ago, so this takes
-        // away only what adduser gave it.
-        if let Some(a) = self.user(user)?
-            && a.groups.iter().any(|g| g == "users")
-        {
-            run("/usr/sbin/deluser", &[user, "users"])?;
-        }
-        Ok(())
+            "/usr/sbin/useradd",
+            &[
+                "--create-home",
+                "--home-dir",
+                &home,
+                "--shell",
+                "/bin/bash",
+                "--user-group",
+                user,
+            ],
+        )
     }
 
     fn lock_password(&self, user: &str) -> Result<(), String> {
@@ -441,7 +490,10 @@ impl AccountSystem for SystemAccounts {
                 .map_err(|e| format!("Cannot set the mode of {}: {e}.", tmp.display()))?;
             f.sync_all()
                 .map_err(|e| format!("Cannot sync {}: {e}.", tmp.display()))?;
-            fs::rename(&tmp, file).map_err(|e| format!("Cannot replace {shown}: {e}."))
+            fs::rename(&tmp, file).map_err(|e| format!("Cannot replace {shown}: {e}."))?;
+            fs::File::open(folder)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| format!("Cannot sync {}: {e}.", folder.display()))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&tmp);

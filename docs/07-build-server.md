@@ -40,7 +40,9 @@ A plain account with no sudo is the simplest of the three and gives the least aw
 | `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
 
 ```bash
-sudo adduser --disabled-password --gecos "" <driver>
+sudo factoryctl init accounts <build>             # makes both accounts, locks them, sets the group and lingering
+# By hand instead (not adduser: it also adds a user to the group `users`, see reference/debian-notes.md):
+# sudo useradd --create-home --home-dir <home> --shell /bin/bash --user-group <driver>
 sudo usermod -p '!*' <driver>                     # no password can ever match
 sudo loginctl enable-linger <driver>              # its services run without a login, survive logouts
 sudo loginctl disable-linger <builder>            # new: the build user no longer lingers

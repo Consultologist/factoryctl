@@ -696,7 +696,7 @@ usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 |---|---|
 | `init config ask <build>` | `/etc/factoryctl/builds/<build>.toml`, from answers |
 | `init config file <build> <file>` | the same, from a finished config (for scripting) |
-| `init accounts <build>` | the `factoryctl-drivers` group when missing, each account the config's `[accounts]` declares when missing (`adduser --disabled-password --home <home>`), both passwords locked, the driver user in the group, lingering on for the driver user and off for the build user, the build user in `/etc/cron.deny` and `/etc/at.deny` |
+| `init accounts <build>` | the `factoryctl-drivers` group when missing, each account the config's `[accounts]` declares when missing (`useradd --create-home --home-dir <home> --shell /bin/bash --user-group`, not `adduser`, which adds a user to the group `users`: [reference/debian-notes.md](../reference/debian-notes.md)), both passwords locked, the driver user in the group, lingering on for the driver user and off for the build user, the build user in `/etc/cron.deny` (made when missing) and in `/etc/at.deny` (only when it exists: with neither `at` file only root may use `at`, and a new file would open it) |
 | `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` |
 | `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0700`. Never a token: it prints which files to put there |
 | `init settings` | the guard's entries in `/etc/claude-code/managed-settings.json` (no build: one file for the server) |
@@ -780,6 +780,13 @@ than the config declares (naming both), or when the build user shares a group wi
 (naming the group; the admin removes one of them from it). With nothing to change it says `The
 accounts are as the config declares: nothing to change.` Otherwise it ends naming what it did and did
 not change.
+
+After making the accounts it reads both again and repeats the home and shared-group checks: a shared
+group then is an error naming it and what was already done. Each step is printed as it succeeds
+(`Did: …`), so a failure partway shows what was done, and the error says the rest was not. If
+`/etc/cron.allow` or `/etc/at.allow` lists the build user it stops before any change, naming the file
+(an allow file overrides the deny file; init never edits one). An allow file without the user needs
+nothing for that tool.
 
 **`init units <build>`.** Loads the installed config, renders the socket and the service exactly
 as `doctor`'s `units` row renders them (the service's `LoadCredential=` lines from the config's

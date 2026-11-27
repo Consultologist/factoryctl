@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 struct Fake {
     group: bool,
+    /// The groups a new account is found in after `add_user` (adduser-style extras).
+    new_groups: Vec<String>,
     users: RefCell<BTreeMap<String, Account>>,
     lingering: RefCell<BTreeMap<String, bool>>,
     denied: RefCell<BTreeMap<(String, String), bool>>,
@@ -73,6 +75,16 @@ impl AccountSystem for Fake {
     }
     fn add_user(&self, u: &str, home: &Path) -> Result<(), String> {
         self.log(format!("add_user {u} {}", home.display()));
+        let mut groups = vec![u.to_string()];
+        groups.extend(self.new_groups.iter().cloned());
+        self.users.borrow_mut().insert(
+            u.to_string(),
+            Account {
+                home: home.to_path_buf(),
+                password_locked: false,
+                groups,
+            },
+        );
         Ok(())
     }
     fn lock_password(&self, u: &str) -> Result<(), String> {
@@ -133,7 +145,6 @@ fn fresh_server_makes_everything() {
             "add_to_group driver factoryctl-drivers",
             "set_lingering driver true",
             "deny /etc/cron.deny builder",
-            "deny /etc/at.deny builder",
         ]
     );
     for want in [
@@ -142,7 +153,6 @@ fn fresh_server_makes_everything() {
         "the account driver",
         "driver's lingering on",
         "/etc/cron.deny",
-        "/etc/at.deny",
     ] {
         assert!(out.contains(want), "{want}: {out}");
     }
@@ -154,7 +164,7 @@ fn fresh_server_with_a_terminal_asks_nothing() {
     let (r, out) = run(&f, Some(""));
     r.unwrap();
     assert!(!out.contains("[y/N]"), "{out}");
-    assert_eq!(f.calls().len(), 9);
+    assert_eq!(f.calls().len(), 8);
 }
 
 #[test]
@@ -265,6 +275,91 @@ fn builder_in_the_drivers_group_stops() {
     let (r, _) = run(&f, Some("y\n"));
     assert!(r.unwrap_err().contains("factoryctl-drivers"));
     assert!(f.calls().is_empty());
+}
+
+fn deny_file(f: &Fake, file: &str, has_builder: bool) {
+    f.denied
+        .borrow_mut()
+        .insert((file.into(), "builder".into()), has_builder);
+}
+
+#[test]
+fn at_is_left_alone_when_neither_file_exists() {
+    let f = Fake::done();
+    f.denied.borrow_mut().clear();
+    deny_file(&f, "/etc/cron.deny", true);
+    let (r, out) = run(&f, None);
+    r.unwrap();
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert!(out.contains("nothing to change"), "{out}");
+}
+
+#[test]
+fn at_deny_that_exists_gets_the_builder() {
+    let f = Fake::done();
+    deny_file(&f, "/etc/at.deny", false);
+    let (r, _) = run(&f, Some("y\n"));
+    r.unwrap();
+    assert_eq!(f.calls(), ["deny /etc/at.deny builder"]);
+}
+
+#[test]
+fn allow_file_listing_the_builder_stops_before_any_change() {
+    for (allow, tool) in [("/etc/cron.allow", "cron"), ("/etc/at.allow", "at")] {
+        let f = Fake::default();
+        deny_file(&f, allow, true);
+        let (r, _) = run(&f, None);
+        let e = r.unwrap_err();
+        assert!(
+            e.contains(allow) && e.contains("remove the line `builder`"),
+            "{tool}: {e}"
+        );
+        assert!(f.calls().is_empty(), "{:?}", f.calls());
+    }
+}
+
+#[test]
+fn allow_file_without_the_builder_needs_nothing_for_that_tool() {
+    let f = Fake::done();
+    f.denied.borrow_mut().clear();
+    deny_file(&f, "/etc/cron.allow", false);
+    deny_file(&f, "/etc/at.allow", false);
+    let (r, _) = run(&f, None);
+    r.unwrap();
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+#[test]
+fn accounts_made_into_a_shared_group_stop_naming_it_and_what_was_done() {
+    let f = Fake {
+        new_groups: vec!["users".into()],
+        ..Fake::default()
+    };
+    let (r, out) = run(&f, None);
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("users") && e.contains("After making the accounts"),
+        "{e}"
+    );
+    assert!(
+        e.contains("made the account builder") && e.contains("The rest was not done"),
+        "{e}"
+    );
+    assert!(out.contains("Did: made the account driver."), "{out}");
+    assert!(
+        !f.calls().iter().any(|c| c.starts_with("lock_password")),
+        "{:?}",
+        f.calls()
+    );
+}
+
+#[test]
+fn closing_line_does_not_claim_group_membership_unchanged() {
+    let f = Fake::default();
+    let (r, out) = run(&f, None);
+    r.unwrap();
+    assert!(!out.contains("any group membership"), "{out}");
+    assert!(out.contains("no user was removed from a group"), "{out}");
 }
 
 #[test]

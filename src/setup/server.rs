@@ -36,6 +36,9 @@ pub fn steps(v: &Values) -> Vec<Step> {
                 "It asks before it changes an account that already exists, and it stops if the build user shares a group with the driver user.",
             ),
             cmd(format!("sudo factoryctl init accounts {}", v.q(&v.build))),
+            text(
+                "If the build user is listed in /etc/cron.allow or /etc/at.allow, remove that line first: init never edits an allow file, and stops if it finds one.",
+            ),
         ],
         check: Check::Rows(vec![
             "users",

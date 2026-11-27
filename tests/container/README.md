@@ -162,7 +162,8 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
   `m39`; the root half checks the folder in its `credential files` row, which is `✓` once `m39`'s
   files are copied in (as in I6), so that row stands for it.
 - **A1** `init accounts m41` (no terminal, nothing existing to change) exits 0 and makes `b4c` and
-  `d4c`; `d4c` is in `factoryctl-drivers`, `b4c` is not.
+  `d4c`; `d4c` is in `factoryctl-drivers`, `b4c` is not, neither is in `users` and they share no group
+  (the accounts are made with `useradd`: reference/debian-notes.md).
 - **A2** a second run exits 0 and says `nothing to change`.
 - **A3** `doctor m41` prints `✓` for `users`, `passwords`, `groups`, `lingering` and `cron and at`.
 - **A4** with `b4c` and `d4c` both in a group `shared4c`, `init accounts m41` exits 1 naming it.

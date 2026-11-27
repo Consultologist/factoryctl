@@ -1364,10 +1364,12 @@ config_rc=$INIT_RC
 init_run accounts-m41 root accounts m41
 a1_rc=$INIT_RC
 a1_state=$(in_c sh -c 'getent passwd b4c d4c | wc -l; id -nG d4c; echo ---; id -nG b4c')
+a1_shared=$(printf '%s\n' "$a1_state" | sed -n '2p' | tr ' ' '\n' | grep -vx factoryctl-drivers | grep -Fxf <(printf '%s\n' "$a1_state" | sed -n '4p' | tr ' ' '\n') || true)
 a1_ok() { [ "$a1_rc" = 0 ] && printf '%s\n' "$a1_state" | head -n 1 | grep -qx 2 \
     && printf '%s\n' "$a1_state" | sed -n '2p' | tr ' ' '\n' | grep -qx factoryctl-drivers \
-    && ! printf '%s\n' "$a1_state" | sed -n '4p' | tr ' ' '\n' | grep -qx factoryctl-drivers; }
-check "A1. init accounts m41 makes b4c and d4c; d4c is in factoryctl-drivers, b4c is not" a1_ok
+    && ! printf '%s\n' "$a1_state" | sed -n '4p' | tr ' ' '\n' | grep -qx factoryctl-drivers \
+    && ! printf '%s\n' "$a1_state" | tr ' ' '\n' | grep -qx users && [ -z "$a1_shared" ]; }
+check "A1. init accounts m41 makes b4c and d4c; d4c is in factoryctl-drivers, b4c is not; neither is in users and they share no group" a1_ok
 init_run accounts-m41-again root accounts m41
 check "A2. a second run changes nothing" sh -c '[ "$1" = 0 ] && grep -q "nothing to change" "$2"' _ "$INIT_RC" "$WORK/accounts-m41-again.out"
 as_root 'groupadd shared4c && usermod -aG shared4c b4c && usermod -aG shared4c d4c'
