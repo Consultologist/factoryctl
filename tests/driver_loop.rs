@@ -2216,7 +2216,8 @@ fn claude_version_checked_before_every_session() {
 /// A probe that cannot say what Claude Code's version is stops the driver before the session.
 #[test]
 fn claude_version_unknown_stops_for_owner() {
-    let rows: Vec<(&str, Result<Option<String>, String>, &str)> = vec![
+    type Row = (&'static str, Result<Option<String>, String>, &'static str);
+    let rows: Vec<Row> = vec![
         ("no version", Ok(None), "printed no version"),
         (
             "probe error",
