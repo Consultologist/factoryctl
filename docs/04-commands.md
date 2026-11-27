@@ -75,7 +75,7 @@ built, and installed by the `.deb` ([08](08-distribution.md)).
 | `factoryctl rulings <build> [<area>]` | driver user; needs only `gh` | no |
 | `factoryctl stop session <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop area <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
-| `factoryctl stop abort <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
+| `factoryctl stop abort <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file; the running driver then ends the running session now and stops |
 | `factoryctl stop clear <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the stop file only |
 | `factoryctl stop status <build>` | driver user | no |
 | `factoryctl stage config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the staged copy of the template, in the driver's state |

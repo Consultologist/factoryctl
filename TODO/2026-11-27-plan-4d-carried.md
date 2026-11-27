@@ -68,6 +68,12 @@ Each is *to verify* with the real thing; the container cannot show it (docs/10, 
 - [ ] The silence watch's periodic path has no test of its own (a 3a ledger minor that the design's
       lists did not name; the owner may drop it or have it tested).
 
+- [ ] `stop clear` written after the watch has cut a wait short turns a single failed gate or
+      tamper read into an owner stop (`github_error`, exit 3) without the usual three tries; not
+      unsafe.
+- [x] `others_in_group` skips members in state Z or X. Done (plan 4d: Task 11,
+      `live_pgrp_of_stat`).
+
 ## Lost
 
 - The deferred minors of the plan 4a ledger (`.superpowers/sdd/2026-11-24-4a-doctor-and-info/`):
