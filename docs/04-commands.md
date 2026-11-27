@@ -599,7 +599,7 @@ with `authMethod` `claude.ai`; what it says with a long-lived token is *to verif
 valid machine-account token passes is *to verify*); signing 20 s in all (an empty commit signed with
 `-S` in a new temporary repository, under a fixed name and address, then `git verify-commit`;
 standard input is `/dev/null`, so a passphrase prompt fails); `ssh -T -o BatchMode=yes -o
-ConnectTimeout=10 git@github-<repo>` 15 s per repository (GitHub's greeting passes); each `[doctor]
+ConnectTimeout=10 git@<alias>` 15 s per repository, `<alias>` the one `[home] deploy_keys` names for it (GitHub's greeting passes; **Decided**, the owner, 2026-11-26: before plan 4c the alias was guessed as `github-<repo>`); each `[doctor]
 checks` entry 15 s. The `[doctor] checks` are the one place a shell runs: each is `/usr/bin/sh -c
 <command>`, the owner's text from the root-owned config, run as the build user (**Decided**, plan
 3b build: a root-owned config's commands are the owner's; the request never reaches a shell).
@@ -795,7 +795,7 @@ settings, with a diff:
   it is not `false`; `allowedMcpServers` with the entries the guard does not read from removed (`[]`
   when absent, which allows none); and `enabledPlugins`: each plugin of the union of every build's
   `[guard] plugins` set `true`, every entry whose value is `false` kept (a `false` blocks a plugin
-  at every scope), every other entry removed. Every other key is kept.
+  at every scope), every other entry removed. Every other key is kept. **Decided (the owner, 2026-11-26, the open point of plan 4b):** the `false` entries are kept, and `doctor`'s `managed settings` row passes them, as both do. A managed `false` blocks a plugin at every scope, so a kept one can only take capability away. No code changed.
 - An existing file that is not a JSON object (or holds a `hooks`, `hooks.PreToolUse` or `env` of
   the wrong type) is refused, with the entries to add by hand.
 - The text is `serde_json`'s pretty form and a newline. Its keys come out sorted, so a hand-written
@@ -933,7 +933,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `checks: write` | warning when a workflow on the base branch grants `checks: write` or `write-all` (a text match). No `.github/workflows` (a 404) passes only when the base branch itself can be read: GitHub answers 404 for a missing ref too, so otherwise it is a `✗` naming both calls |
 | | `integration branch` | it exists; a warning when it does not: `run` will create it |
 | | `labels` | present; a warning naming those missing: `run` will create them |
-| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `gh login`, `signing`, `ssh -T` through each repository's host alias, and the build's `[doctor] checks` (B9) |
+| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias `[home] deploy_keys` names for each repository), and the build's `[doctor] checks` (B9) |
 
 The root half, before it:
 
@@ -967,11 +967,97 @@ the build's repository (`run`'s `checkout` row only reads the folder).
 
 ## `factoryctl setup [<build>]`
 
-**Decided:** prints the one-time setup steps and never performs them. With a build name, fills in
-that build's values. The steps are those of [07](07-build-server.md): accounts, SSH, deploy keys
-and clone, the two `gh` tokens, GPG signing, Claude login, managed settings, rulesets, secrets in
-environments, interaction limits, labels, notifications. Each step ends with the `factoryctl
-doctor` check that confirms it.
+**Decided:** prints the one-time setup steps and never performs them. Built in plan 4c
+(2026-11-26) as below; `src/setup/` holds the steps.
+
+**What it is (Decided, plan 4c build).** It acts on nothing: no command is run, no credential is
+read, no file is written, no network is used. It reads one thing, the build's config, through the
+loader (`load_build`). There is no mode (one thing to do) and no `--json` (plan 4a, ruling R9); a
+usage error exits 2, from clap.
+
+**Who runs it, and what it reads (S1).** Anyone: it needs no privilege, since it only prints. With a
+build name it loads `/etc/factoryctl/builds/<build>.toml`. An unknown build, a bad name or a config
+that does not load is an error (exit 1) naming the config's path and adding `Run factoryctl setup
+without a build for the steps with placeholders.` The loader's error for a user with no home
+directory says `Create the accounts first: factoryctl setup, steps 1 to 6.`, so `run`, `doctor`,
+`init` and `setup` all point the way (S12).
+
+**The two forms (S2).**
+
+| Form | Values | Use it |
+|---|---|---|
+| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<owner-login>`, `<check>` | for steps 1 to 6: a build's config can be installed only once its accounts exist (the loader resolves `~` through them). Its first paragraph says so |
+| `factoryctl setup <build>` | the build's own values, from the config; one step 14 per repository | for the rest, after step 7 installs the config |
+
+**The layout (S4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
+here is run for you.` Each step is its title, `<n>. <title>` (counted from 1), prose indented 3
+spaces, command blocks indented 6 spaces (one command a line, a blank line around each block), and a
+last line: `Checked by: sudo factoryctl doctor <build>: <row>, <row>.` or `Not checked: <why>.` One
+blank line between steps. A command that needs an earlier line's shell variable (`$d`, `$key`)
+is in the same block as that line. Every row a step names is checked by a test against `doctor`'s
+sources (S9), and every printed command parses with `sh -n`.
+
+**Quoting (S3).** A filled-in value in a command stays bare when it is not empty and every
+character is in `[A-Za-z0-9_./:@%+=,-]`; otherwise it is single-quoted, each `'` becoming `'\''`.
+Placeholders are never quoted, prose names values unquoted, and the whole output passes through the
+control-character escape (`service::escape_controls`).
+
+**Whose shell (S5).** The admin's commands carry `sudo` themselves. A block run as another user
+starts with a line: `As <driver> (machinectl shell <driver>@):`, or the same for `<builder>`. The
+REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner-login>:`.
+
+**The steps, in order (Decided, decision 2: the 4b note's order).**
+
+| # | Title | Checked by (`doctor` rows) |
+|---|---|---|
+| 1 | The accounts | `users`, `passwords`, `sudo`, `cloud-init sudo rule` |
+| 2 | The groups and lingering | `groups`, `lingering`, `runtime folder` |
+| 3 | SSH | `ssh` |
+| 4 | No cron or at for the build user | `cron and at` |
+| 5 | Git ignores bare repositories | `git system config` |
+| 6 | Claude Code, root-owned | `tools`, `claude version` |
+| 7 | The build's config | `config` |
+| 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `claude token age`, `signing key`, `driver token`, `token owner` |
+| 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
+| 10 | The session units | `units`, `socket` |
+| 11 | The managed settings | `managed settings` |
+| 12 | Caches and toolchains, root-owned (left out when every source is filled and `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
+| 13 | The template, and its first baseline | `template`, `session service` |
+| 14 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels` |
+| 15 | Notifications | not checked: `doctor` cannot see a phone |
+| 16 | The runbook's names | not checked: the gate checks the names on every merge |
+| 17 | The full check, then the first run | this is the check |
+
+**What the steps settle, decided with the owner (2026-11-26).**
+- **The reminder (decision 3)** that neither token may write Administration, Workflows, Secrets or
+  Actions is in step 8 only, with the step that creates the tokens: a token cannot report its own
+  permissions, so no `doctor` row can check it.
+- **The deploy keys (decision 5)** come from `[home] deploy_keys` ([05](05-configuration.md#home)):
+  the aliases, the `.ssh/config` and `insteadOf` lines of step 13, the key files of step 8 and the
+  clones of step 9 are filled in from it.
+- **The first clone (decision 6, step 9)** uses a temporary copy of the repository's deploy key. The
+  build user makes it with `mktemp` (`0600`), `sudo cat` fills it, and it is removed after the clone.
+  No new exposure: every session already gets the same key, and a running session has its own
+  `/tmp`. GitHub's host keys come from `gh api meta`, never trusted on first use.
+- **The runbook (decision 7, step 16)**: `setup` prints the names the runbook must use (the base,
+  integration and area branches, the issue title prefix, the four labels, and the rule that only the
+  owner's comments are followed). A skeleton printed by `setup` is a later plan
+  (`TODO/2026-11-26-plan-4c-carried.md`); [10](10-open-questions.md), question 4, stays **Open**.
+- **The test (decision 8)**: the container test runs the printed commands of the steps it can run,
+  for a fresh build `m41` with new users, and the matching `doctor` rows pass; the steps it cannot
+  run (those needing GitHub, real tokens or a shell as another user) are named as not run
+  (`tests/container/README.md`).
+
+**Rulings made during the build (Decided, plan 4c build).**
+- **R4, the worktrees (step 9):** no deploy key clones the worktrees folder, so the step prints
+  `sudo -u <builder> mkdir -p <path>` for every checkout no deploy key clones, before the ACL lines,
+  since the default ACL needs an existing folder.
+- **R5, the owner's `gh` login (steps 8 and 9; **Decided**, the owner, 2026-11-26):** the owner's
+  REST calls and `gh api meta` need `gh` logged in as the owner in the admin's shell on the server
+  (`gh auth login`), and the login stays there during setup, from step 8 to the last GitHub step,
+  which ends with `gh auth logout`.
+- **R6, the container's S2 row** requires `credential files` (the root half) to pass: the driver half
+  prints `!` for `credentials folder` by design when `/etc/factoryctl/credentials` is root `0700`.
 
 ## `factoryctl version [--json]`
 

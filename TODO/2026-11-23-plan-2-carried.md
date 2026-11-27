@@ -76,7 +76,7 @@ Each item names the one that takes it.
       token can post a run under a required check's name): `doctor` warns when the repository's
       default workflow permissions are read and write, or a workflow on the base branch grants
       `checks: write` (plan 4a: `workflow permissions` and `checks: write`).
-- [ ] (4c) **No workflow grants `checks: write`, `setup`'s half:** `setup` prints the step.
+- [x] (4c) **No workflow grants `checks: write`, `setup`'s half:** `setup` prints the step. Done (plan 4c: step 14, GitHub: <owner>/<repo>).
 
 ## For the owner
 

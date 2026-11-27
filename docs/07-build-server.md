@@ -274,7 +274,9 @@ lists the files to put there, never writing a token; `init units` writes the uni
 merges the managed settings. `setup` (plan 4c) prints the rest, in order: the template's first
 `stage config` and `accept config`, the groups, the driver user's read access and lingering,
 `safe.bareRepository`, denying cron and `at`, the tokens, and `daemon-reload` with enabling the
-socket. Until `setup` is built they are made by hand, as the container test does:
+socket. **Decided (plan 4c build):** `factoryctl setup <build>` prints them, in order
+([04](04-commands.md#factoryctl-setup-build)); the container test runs the printed commands for a
+fresh build:
 
 | Path | Owner and mode | Holds |
 |---|---|---|
@@ -415,8 +417,8 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 
 | What | How | Why |
 |---|---|---|
-| **Git over SSH, one deploy key per repository** | since plan 3c, `/etc/factoryctl/credentials/<build>/ssh/github-<repo>` (root `0600`), placed at `~/.ssh/github-<repo>` in each session; registered on that repository with write access; an SSH host alias `github-<repo>` per key, in the template's `.ssh/config` | a leaked key reaches one repository |
-| **URL rewriting** | `url."git@github-<repo>:<org>/<repo>".insteadOf` for the `https://`, `git@` and `ssh://` forms, in the template's `.gitconfig` | submodules (whose `.gitmodules` use https) fetch and push through the right key |
+| **Git over SSH, one deploy key per repository** | since plan 3c, `/etc/factoryctl/credentials/<build>/ssh/<alias>` (root `0600`), placed at `~/.ssh/<alias>` in each session; registered on that repository with write access; an SSH host alias `<alias>` per key, in the template's `.ssh/config`. **Decided (the owner, 2026-11-26):** the alias is the one `[home] deploy_keys` names for the repository ([05](05-configuration.md#home)); `github-<repo>` is only an example, and `doctor`'s `deploy key <repo>` row connects through the configured alias | a leaked key reaches one repository |
+| **URL rewriting** | `url."git@<alias>:<org>/<repo>".insteadOf` for the `https://`, `git@` and `ssh://` forms, in the template's `.gitconfig` | submodules (whose `.gitmodules` use https) fetch and push through the right key |
 | **GitHub's host keys** | taken from `https://api.github.com/meta` into the template's `.ssh/known_hosts` (ssh may add more keys to a session's copy, which vanishes) | not trusted on first use |
 | **The session token** (`<builder>`'s `gh`; since plan 3c the credential `gh-token`, given to `claude` as `GH_TOKEN`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents, Metadata and Checks: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets or Actions at all | issues, comments, labels, opening PRs, reading checks |
 | **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata and Checks: read (Metadata covers the branch rules and rulesets: *confirmed*); **read-only** Administration, Secrets and Actions (**Decided**, question 21) | merges, the `built` label and comment, creating the integration branch; `doctor`'s checks of interaction limits (Administration), secrets (Secrets, names only) and environments (Actions) |
@@ -428,8 +430,9 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 | **Interaction limits** | the repository's interactions limited to collaborators while a build runs, for six months (the longest; limits expire, *confirmed*), renewed before they end (`doctor` warns a month ahead) | sessions read issue comments ([06](06-safety.md#9-comments-from-strangers)) |
 
 The M39 clone script (`clone-consultologist-repos.sh`) did the keys, aliases, rewriting and cloning
-for ten repositories, and printed the REST calls that register each key. `factoryctl setup` prints the
-same steps; the script is the reference until then.
+for ten repositories, and printed the REST calls that register each key. `factoryctl setup <build>` prints the
+same steps (plan 4c, step 9 for the clones, step 8 for the keys, step 14 for registering them); the
+script stays the reference for what M39 did.
 
 ## Signing
 

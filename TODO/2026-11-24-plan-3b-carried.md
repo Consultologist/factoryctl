@@ -21,8 +21,9 @@ Plan 3c's items below are done; what plan 3c leaves is in
 - [x] **The first baseline, `doctor`'s half** (plan 4a): `doctor` says when no baseline is
       recorded, through the doctor connection's refusal (`✗ session service: the root step
       refused: no baseline …`).
-- [ ] (4c) **The first baseline, `setup`'s half:** after `init`, the root step refuses every
+- [x] (4c) **The first baseline, `setup`'s half:** after `init`, the root step refuses every
       session until the owner runs `factoryctl accept config <build>`; `setup` prints the step.
+      Done (plan 4c: step 13, The template, and its first baseline).
 - [x] **`doctor`'s "the build user's configuration matches the root step's baseline" (warning)**
       ([04](../docs/04-commands.md#factoryctl-doctor-build)): the baseline is root's `0600`, so the
       driver cannot read it. Decide how `doctor` learns it (a request over the socket, answered by

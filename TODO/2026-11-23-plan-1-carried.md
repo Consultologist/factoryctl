@@ -12,7 +12,7 @@ deleted.
       Done (plan 4a): `managed settings` requires the entry's keys to be exactly `type`,
       `command`, `timeout` (at least 10) and `onFailure` `"block"`, with matcher `"*"`; `claude
       version` requires 2.1.295.
-- [ ] (4c) **The hook entry, written:** `setup` prints it with `timeout` 30.
+- [x] (4c) **The hook entry, written:** `setup` prints it with `timeout` 30. Done (plan 4c: step 11, The managed settings).
 - [x] **`allowedMcpServers` names only servers in the guard's `MCP_READ_SERVERS`** (`github`), and
       `doctor` checks it ([07](../docs/07-build-server.md#claude-code), [04](../docs/04-commands.md)).
       Done (plan 4a): `managed settings`, with `allowManagedMcpServersOnly` true and the list
@@ -20,7 +20,7 @@ deleted.
 - [x] **A `doctor` check for `safe.bareRepository=explicit` in `/etc/gitconfig`**, root-owned
       ([07](../docs/07-build-server.md#claude-code), [04](../docs/04-commands.md)). Done (plan 4a):
       `git system config`.
-- [ ] (4c) **`safe.bareRepository=explicit` in `/etc/gitconfig`:** `setup` prints the step.
+- [x] (4c) **`safe.bareRepository=explicit` in `/etc/gitconfig`:** `setup` prints the step. Done (plan 4c: step 5, Git ignores bare repositories).
 
 ## For the owner's review
 

@@ -15,29 +15,37 @@ becomes an issue there and this file is deleted. The earlier notes
 performs them; `init` does not write the template, the accounts, the tokens or `/etc/gitconfig`.
 What `setup` prints, in order, each step ending with the `doctor` row that confirms it:
 
-- [ ] **The accounts:** the driver user and the build user, their groups (`factoryctl-drivers`),
+- [x] **The accounts:** the driver user and the build user, their groups (`factoryctl-drivers`),
       the driver user's read access to the build user's checkouts (an ACL), lingering for the
       driver user.
-- [ ] **`sudo factoryctl init config ask <build>`** (or `init config file`).
-- [ ] **`sudo factoryctl init credentials <build>`, then the tokens and keys** it lists: the files
+      Done (plan 4c: steps 1 and 2, The accounts; The groups and lingering; the ACL is in step 9).
+- [x] **`sudo factoryctl init config ask <build>`** (or `init config file`).
+      Done (plan 4c: step 7, The build's config).
+- [x] **`sudo factoryctl init credentials <build>`, then the tokens and keys** it lists: the files
       to put in the folders (`claude-token`, `gh-token`, `signing-key`, each `ssh/<alias>`), and
       the reminder that neither token may write Administration, Workflows, Secrets or Actions
       (the 4a note).
-- [ ] **`sudo factoryctl init units <build>`, then `sudo systemctl daemon-reload` and
+      Done (plan 4c: step 8, The credentials: tokens and keys).
+- [x] **`sudo factoryctl init units <build>`, then `sudo systemctl daemon-reload` and
       `sudo systemctl enable --now factoryctl-session-<build>.socket`.**
-- [ ] **The template:** `stage config` (empty when there is no template yet), the owner's edit,
+      Done (plan 4c: step 10, The session units).
+- [x] **The template:** `stage config` (empty when there is no template yet), the owner's edit,
       then `accept config`, whose checks and first baseline plan 3c built (the 3b note's first
       baseline).
-- [ ] **`sudo factoryctl init settings`**, then the hook entry's `timeout` of 30 (plan 1 note).
-- [ ] **The rest of Decision 1's list:**
+      Done (plan 4c: step 13, The template, and its first baseline).
+- [x] **`sudo factoryctl init settings`**, then the hook entry's `timeout` of 30 (plan 1 note).
+      Done (plan 4c: step 11, The managed settings).
+- [x] **The rest of Decision 1's list:**
       - `safe.bareRepository=explicit` in `/etc/gitconfig`;
       - deny cron and `at` to the build user;
       - the pre-filled caches and toolchains, and a root-owned `claude` at `/usr/local/bin/claude`
         (the 3c note);
       - no workflow grants `checks: write` (the plan 2 note);
       - `gh`'s `git_protocol ssh` (the 4a note).
-- [ ] **The runbook skeleton** ([10](../docs/10-open-questions.md), question 4): stays **Open**.
-      `init` does not write it; `setup` could print it, or a later plan write it.
+      Done (plan 4c: steps 4, 5, 6, 12 and 14, and step 13 for `git_protocol ssh`).
+- [x] **The runbook's names**. The skeleton stays **Open**
+      and is carried in [the 4c note](2026-11-26-plan-4c-carried.md).
+      Done (plan 4c: step 16, The runbook's names).
 
 ## Later
 
