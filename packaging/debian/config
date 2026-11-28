@@ -1,0 +1,7 @@
+#!/bin/sh
+# Loads the package's debconf template into debconf's database, so that postrm can ask
+# at purge time.
+set -e
+# shellcheck disable=SC1091
+. /usr/share/debconf/confmodule
+exit 0

@@ -40,7 +40,7 @@ clap_mangen = "0.3"
 maintainer = "Consultologist <noreply@consultologist.ai>"
 section = "admin"
 priority = "optional"
-depends = "git, gh, openssh-client"
+depends = "$auto, git, gh, openssh-client, procps, debconf (>= 0.5) | debconf-2.0"
 recommends = "jq"
 license-file = ["LICENSE", "0"]
 maintainer-scripts = "packaging/debian/"
@@ -52,7 +52,7 @@ assets = [
     ["packaging/tmpfiles.d/factoryctl.conf", "usr/lib/tmpfiles.d/factoryctl.conf", "644"],
     ["target/man/*.1", "usr/share/man/man1/", "644"],
     ["README.md", "usr/share/doc/factoryctl/", "644"],
-    ["docs/*.md", "usr/share/doc/factoryctl/", "644"],
+    ["docs/*.md", "usr/share/doc/factoryctl/docs/", "644"],
     ["packaging/systemd/factoryctl-session@.socket.in", "usr/share/doc/factoryctl/examples/", "644"],
     ["packaging/systemd/factoryctl-session@.service.in", "usr/share/doc/factoryctl/examples/", "644"],
     ["packaging/examples/README", "usr/share/doc/factoryctl/examples/", "644"],

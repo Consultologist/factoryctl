@@ -27,7 +27,12 @@ fn sysusers_makes_only_the_group() {
 fn tmpfiles_line() {
     assert_eq!(
         lines("packaging/tmpfiles.d/factoryctl.conf"),
-        ["d /etc/factoryctl/credentials :0710 root :factoryctl-drivers -"]
+        [
+            "d /etc/factoryctl :0755 root :root -",
+            "d /etc/factoryctl/builds :0755 root :root -",
+            "d /var/lib/factoryctl :0700 root :root -",
+            "d /etc/factoryctl/credentials :0710 root :factoryctl-drivers -",
+        ]
     );
 }
 
@@ -40,8 +45,11 @@ fn postinst_applies_both() {
     let a = s.find("systemd-sysusers factoryctl.conf").unwrap();
     let b = s.find("systemd-tmpfiles --create factoryctl.conf").unwrap();
     assert!(a < b, "the group first");
-    assert!(s.contains("command -v systemd-sysusers"));
-    assert!(s.contains("command -v systemd-tmpfiles"));
+    // unguarded: a failure fails the install
+    assert!(!s.contains("command -v"));
+    assert!(!s.contains("|| true"));
+    assert!(!s.contains("install -d"));
+    assert!(s.contains(". /usr/share/debconf/confmodule"));
     assert!(s.trim_end().ends_with("exit 0"));
 }
 
@@ -50,10 +58,23 @@ fn postrm_purge_only() {
     let s = read("packaging/debian/postrm");
     assert!(s.starts_with("#!/bin/sh\n"));
     assert!(s.contains("\nset -e\n"));
-    assert!(s.contains("/usr/share/debconf/confmodule"));
     assert!(s.contains("db_reset factoryctl/purge-data"));
     assert!(s.contains("db_input high factoryctl/purge-data"));
-    assert!(s.contains("pgrep -f '(^|/)factoryctl run '"));
+    assert!(s.contains("pgrep -x factoryctl"));
+    assert!(s.contains("cannot tell whether a build is running"));
+    let purge = s.find("purge)").unwrap();
+    let source = s.find(". /usr/share/debconf/confmodule").unwrap();
+    assert!(purge < source, "confmodule is sourced only inside purge)");
+    let pg = s.find("pgrep -x factoryctl").unwrap();
+    let rm = s.find("rm -rf").unwrap();
+    let gd = s.find("groupdel factoryctl-drivers;").unwrap();
+    assert!(
+        pg < rm && pg < gd,
+        "the running check comes before any removal"
+    );
+    // debconf's original stdout is the pipe to the frontend: messages go to stderr
+    assert!(s.contains("echo \"$@\" >&2"));
+    assert!(!s.contains(">&4"));
     assert!(s.contains("purge)"));
     for other in ["remove)", "upgrade)", "abort-upgrade)", "failed-upgrade)"] {
         assert!(!s.contains(other), "{other} must not be handled");
@@ -93,7 +114,10 @@ fn deb() -> toml::Table {
 fn deb_metadata() {
     let d = deb();
     for (k, v) in [
-        ("depends", "git, gh, openssh-client"),
+        (
+            "depends",
+            "$auto, git, gh, openssh-client, procps, debconf (>= 0.5) | debconf-2.0",
+        ),
         ("recommends", "jq"),
         ("section", "admin"),
         ("priority", "optional"),
@@ -139,7 +163,7 @@ fn deb_metadata() {
         ),
         ("target/man/*.1", "usr/share/man/man1/", "644"),
         ("README.md", "usr/share/doc/factoryctl/", "644"),
-        ("docs/*.md", "usr/share/doc/factoryctl/", "644"),
+        ("docs/*.md", "usr/share/doc/factoryctl/docs/", "644"),
         (
             "packaging/systemd/factoryctl-session@.socket.in",
             "usr/share/doc/factoryctl/examples/",
@@ -188,18 +212,10 @@ fn deb_metadata() {
 }
 
 #[test]
-fn shipped_folders() {
-    // cargo-deb 3.8.0 has no empty-folder assets (only files and symlinks), so postinst
-    // makes them, before systemd-tmpfiles, only when missing.
-    let s = read("packaging/debian/postinst");
-    let tmp = s.find("systemd-tmpfiles --create").unwrap();
-    for line in [
-        "install -d -m 0755 -o root -g root /etc/factoryctl\n",
-        "install -d -m 0755 -o root -g root /etc/factoryctl/builds\n",
-        "install -d -m 0700 -o root -g root /var/lib/factoryctl\n",
-    ] {
-        assert!(s.find(line).unwrap() < tmp, "{line}");
-    }
+fn config_script_loads_debconf() {
+    let s = read("packaging/debian/config");
+    assert!(s.starts_with("#!/bin/sh\n"));
+    assert!(s.contains(". /usr/share/debconf/confmodule"));
 }
 
 #[test]
