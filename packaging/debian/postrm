@@ -52,15 +52,16 @@ case "$1" in
                 no)
                     if rm -rf /etc/factoryctl /var/lib/factoryctl; then
                         say "factoryctl: removed /etc/factoryctl and /var/lib/factoryctl."
+                        if getent group factoryctl-drivers >/dev/null 2>&1; then
+                            if groupdel factoryctl-drivers; then
+                                say "factoryctl: removed the group factoryctl-drivers."
+                            else
+                                say "factoryctl: could not remove the group factoryctl-drivers; it remains."
+                            fi
+                        fi
                     else
                         say "factoryctl: could not remove all of /etc/factoryctl and /var/lib/factoryctl; what is left stays."
-                    fi
-                    if getent group factoryctl-drivers >/dev/null 2>&1; then
-                        if groupdel factoryctl-drivers; then
-                            say "factoryctl: removed the group factoryctl-drivers."
-                        else
-                            say "factoryctl: could not remove the group factoryctl-drivers; it remains."
-                        fi
+                        say "factoryctl: kept the group factoryctl-drivers, because files that use it remain."
                     fi
                     ;;
             esac

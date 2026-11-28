@@ -101,8 +101,8 @@ fn debconf_template() {
     assert!(s.contains("Template: factoryctl/purge-data\n"));
     assert!(s.contains("Type: boolean\n"));
     assert!(s.contains("Default: false\n"));
-    assert!(s.contains("/etc/factoryctl"));
-    assert!(s.contains("/var/lib/factoryctl"));
+    assert!(s.contains("/etc/factoryctl (the build configs, the tokens and keys)"));
+    assert!(s.contains("/var/lib/factoryctl (the baselines)"));
 }
 
 fn deb() -> toml::Table {
