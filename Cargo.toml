@@ -40,7 +40,7 @@ clap_mangen = "0.3"
 maintainer = "Consultologist <noreply@consultologist.ai>"
 section = "admin"
 priority = "optional"
-depends = "$auto, git, gh, openssh-client, procps, debconf (>= 0.5) | debconf-2.0"
+depends = "$auto, git, gh, openssh-client, procps, systemd, debconf (>= 0.5) | debconf-2.0"
 recommends = "jq"
 license-file = ["LICENSE", "0"]
 maintainer-scripts = "packaging/debian/"

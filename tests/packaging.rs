@@ -58,7 +58,7 @@ fn postrm_purge_only() {
     let s = read("packaging/debian/postrm");
     assert!(s.starts_with("#!/bin/sh\n"));
     assert!(s.contains("\nset -e\n"));
-    assert!(s.contains("db_reset factoryctl/purge-data"));
+    assert!(s.contains("db_fset factoryctl/purge-data seen false"));
     assert!(s.contains("db_input high factoryctl/purge-data"));
     assert!(s.contains("pgrep -x factoryctl"));
     assert!(s.contains("cannot tell whether a build is running"));
@@ -116,7 +116,7 @@ fn deb_metadata() {
     for (k, v) in [
         (
             "depends",
-            "$auto, git, gh, openssh-client, procps, debconf (>= 0.5) | debconf-2.0",
+            "$auto, git, gh, openssh-client, procps, systemd, debconf (>= 0.5) | debconf-2.0",
         ),
         ("recommends", "jq"),
         ("section", "admin"),

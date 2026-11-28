@@ -20,7 +20,7 @@ case "$1" in
 
         answer=false
         if type db_input >/dev/null 2>&1; then
-            db_reset factoryctl/purge-data || true
+            db_fset factoryctl/purge-data seen false || true
             db_input high factoryctl/purge-data || true
             db_go || true
             db_get factoryctl/purge-data || true
