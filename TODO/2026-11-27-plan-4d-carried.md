@@ -27,7 +27,10 @@ one first.
 
 Check 2 is done (2026-11-27, `reference/debian-notes.md`). Checks 1, 3, 4 and 5 need factoryctl
 installed on the server and root, so they run when plan 5's `.deb` is installed there (the owner's
-decision, 2026-11-27).
+decision, 2026-11-27). Plan 5 built the `.deb` and the apt repository (Tasks 2 to 6): they run at
+the first install from `packages.consultologist.ai`, the last steps of
+[08](../docs/08-distribution.md#the-owners-steps-to-the-first-release) (plan 5 note:
+[2026-11-28-plan-5-carried.md](2026-11-28-plan-5-carried.md)).
 
 | # | Check | How | If it fails |
 |---|---|---|---|
@@ -64,6 +67,8 @@ Each is *to verify* with the real thing; the container cannot show it (docs/10, 
       (2026-11-27, on the build server: `reference/debian-notes.md`).
 - [ ] **Added by plan 4d:** the `remote` and `automatic reboot` rows on a real server (server check
       5, at plan 5's install).
+      Plan 5 wrote the install step (Task 4); the check itself is still to run, at the first
+      install from `packages.consultologist.ai` (check 5).
 - [ ] **Added by plan 4d:** `real_capture_drain_grace` is tight by nature: the test needs the
       child to end within the 0.5 s grace of the deadline. A `DRAIN_GRACE` seam would loosen it; a
       wide-margin sibling test exists (Task 11).
