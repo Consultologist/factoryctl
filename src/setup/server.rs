@@ -239,9 +239,18 @@ mod tests {
         assert_eq!(s.title, "factoryctl itself");
         let c = commands(&s);
         assert_eq!(c.len(), 4);
-        // GitHub's own lines for gh, as cli.github.com documents them.
-        assert!(c[0].contains("https://cli.github.com/packages/githubcli-archive-keyring.gpg"));
-        assert!(c[0].contains("/etc/apt/sources.list.d/github-cli.list"));
+        // GitHub's own lines for gh, as cli.github.com documents them (checked 2026-11-28), in
+        // order, as one command.
+        let want_gh = [
+            "(type -p wget >/dev/null || (sudo apt update && sudo apt install wget -y))",
+            "sudo mkdir -p -m 755 /etc/apt/keyrings",
+            "out=$(mktemp) && wget -nv -O$out https://cli.github.com/packages/githubcli-archive-keyring.gpg",
+            "cat $out | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null",
+            "sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg",
+            "sudo mkdir -p -m 755 /etc/apt/sources.list.d",
+            "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null",
+        ];
+        assert_eq!(c[0], want_gh.join(" && "));
         assert_eq!(
             c[1],
             "curl -fsSL https://packages.consultologist.ai/key.gpg | sudo tee /etc/apt/keyrings/consultologist.gpg >/dev/null"
