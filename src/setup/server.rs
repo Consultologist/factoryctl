@@ -41,6 +41,9 @@ pub fn factoryctl_step() -> Step {
         title: "factoryctl itself".to_string(),
         lines: vec![
             text(
+                "Shown for reference: factoryctl must already be installed to print this, so the same steps are in the README and docs/08-distribution.md, for a server that has no copy yet.",
+            ),
+            text(
                 "The package installs the binary, the man pages, the completions, the factoryctl-drivers group and the empty folders under /etc/factoryctl and /var/lib/factoryctl. It depends on gh, which comes from GitHub's own apt repository, so that is added first.",
             ),
             cmd(gh.to_string()),

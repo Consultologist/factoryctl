@@ -291,7 +291,8 @@ pub fn command() -> clap::Command {
     <Cli as clap::CommandFactory>::command()
 }
 
-/// The command tree without the hidden commands (`guard`), for the shell completions: clap_complete
+/// The command tree without the hidden commands (`guard`; `session` has no clap definition at all,
+/// it is run by systemd from `main`), for the shell completions: clap_complete
 /// writes hidden subcommands too, and the completions must not offer a command run by Claude Code.
 /// `clap` has no way to remove a subcommand, so the top command is rebuilt from the visible ones.
 pub fn public_command() -> clap::Command {

@@ -50,7 +50,7 @@ case "$1" in
                     keep
                     ;;
                 no)
-                    if rm -rf /etc/factoryctl /var/lib/factoryctl; then
+                    if rm -rf --one-file-system /etc/factoryctl /var/lib/factoryctl; then
                         say "factoryctl: removed /etc/factoryctl and /var/lib/factoryctl."
                         if getent group factoryctl-drivers >/dev/null 2>&1; then
                             if groupdel factoryctl-drivers; then
