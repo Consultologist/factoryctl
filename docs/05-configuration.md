@@ -68,7 +68,8 @@ unit sets `FACTORYCTL_MODE=background`; it names a mode, never a path, and is th
 | Session sockets | FHS, system runtime | `/run/factoryctl/` |
 | Session service units | systemd, written by an administrator | `/etc/systemd/system/` |
 | The driver's user service unit | systemd, shipped by a package | `/usr/lib/systemd/user/factoryctl-driver@.service` |
-| The binary, docs, completions, unit templates | FHS, packaged | `/usr/bin/`, `/usr/share/doc/factoryctl/`, `/usr/share/bash-completion/`, `/usr/share/factoryctl/` |
+| The binary, docs, completions, man pages | FHS, packaged | `/usr/bin/`, `/usr/share/doc/factoryctl/`, `/usr/share/bash-completion/`, `/usr/share/man/man1/` |
+| Reference copies of the session unit templates | packaged; `init units` does not read them (it renders from templates compiled into the binary) | `/usr/share/doc/factoryctl/examples/` |
 | The guard's hook | Claude Code's choice | `/etc/claude-code/managed-settings.json` |
 
 **Why the lock is in the runtime folder:** the runtime folder is emptied at every reboot, so a lock

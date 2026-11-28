@@ -76,7 +76,7 @@ in `Cargo.toml` and the files are under `packaging/`. Maintainer: `Consultologis
 | `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step) and `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) |
 | `/usr/share/man/man1/factoryctl*.1` | 40 man pages, one per command and mode, generated from `clap` (`clap_mangen`); a test fails when a subcommand has none |
 | `/usr/share/bash-completion/completions/factoryctl`, `/usr/share/zsh/vendor-completions/_factoryctl`, `/usr/share/fish/vendor_completions.d/factoryctl.fish` | completions (`clap_complete`); the hidden `session` and `guard` are left out |
-| `/usr/share/doc/factoryctl/` | the README, the licence, and `docs/` (these documents) |
+| `/usr/share/doc/factoryctl/` | the README, `copyright` (cargo-deb installs the `LICENSE` file under that name) and `docs/` (these documents) |
 | `/usr/share/doc/factoryctl/examples/` | reference copies of the session service's socket and service templates, with a `README` saying so. **`init units` does not read them:** it renders from the templates compiled into the binary, so a package file cannot change what a build's units say |
 
 **No folder is shipped in the `.deb`.** cargo-deb 3.8.0 cannot ship empty directories, so the
@@ -127,12 +127,18 @@ the domain's verification are done). Other projects of the organisation can be l
   - Draft and pre-release releases are ignored.
   - Any refusal fails the whole run, so the live site is never replaced by a partial one.
   - The index is rebuilt from nothing on every run, from every release.
-- **Signing:** a GPG key used **only** for the apt repository: RSA 4096, SHA-512 digests, signing
-  only, expiring in two years. apt on Ubuntu 26.04 (3.2.1) depends on `gpgv` and asserts
-  `>=rsa2048,ed25519,ed448`. Its armored private half is the secret `APT_SIGNING_KEY` of the
-  `github-pages` environment of `Consultologist/packages`, restricted to `main`; its public half is
-  published unarmored at `https://packages.consultologist.ai/key.gpg`. Not the owner's
-  commit-signing key and not the build server's.
+- **Signing:** a GPG key used **only** for the apt repository: an RSA 4096 primary key that only
+  certifies and stays offline, with an RSA 4096 signing subkey that is the only secret in CI. Both
+  expire in two years (note the date: the key is the only way to publish, and a renewal needs the
+  offline primary). apt on Ubuntu 26.04 (3.2.1) depends on `gpgv` and asserts
+  `>=rsa2048,ed25519,ed448`. The subkey's secret is the secret `APT_SIGNING_KEY` of the
+  `github-pages` environment of `Consultologist/packages`, restricted to `main`. **The digest:** it is
+  chosen by the gpg process that signs, so the publish workflow writes `personal-digest-preferences
+  SHA512` and `cert-digest-algo SHA512` to the `gpg.conf` of the `GNUPGHOME` it signs in, and its
+  test checks the `InRelease` digest (`gpg --list-packets InRelease` shows `digest algo 10`). The
+  public half, `key.gpg` (unarmored), is exported by the publish workflow from that keyring and
+  published with the site: nothing for the owner to upload. Not the owner's commit-signing key and
+  not the build server's.
 - **Suite and component:** `stable main`.
 
 **Installing on a server** (this is `factoryctl setup`'s first step; `gh` first, since the package
@@ -162,18 +168,43 @@ program with crates to vendor. A signed apt repository of our own gives the same
 
 Nothing here can be done by an agent: each needs the owner's account, key or word.
 
-1. **Generate the apt key:** `gpg --quick-generate-key "Consultologist packages" rsa4096 sign 2y`,
-   with SHA-512 digests (set `personal-digest-preferences SHA512` in the gpg configuration used for
-   it).
-2. **Store its armored private half** (`gpg --armor --export-secret-keys <key>`) as the secret
-   `APT_SIGNING_KEY` of the `github-pages` environment of `Consultologist/packages`.
-3. **Restrict that environment to `main`** (a deployment branch rule).
-4. **Set Pages' source to GitHub Actions**, with the domain `packages.consultologist.ai`.
-5. **Merge both pull requests** (factoryctl's and `packages`'), and run the publish workflow once by
-   hand (`gh workflow run publish --repo Consultologist/packages`), then **enforce HTTPS** in Pages.
-6. **Tag `v0.1.0` on `main`** (`git tag -s v0.1.0`), push the tag, and when the release is made run
+1. **Make the key** on the laptop. Use a passphrase for the primary, and let gpg ask for it:
+   ```bash
+   gpg --quick-generate-key "Consultologist packages" rsa4096 cert 2y
+   gpg --list-keys --with-colons "Consultologist packages"   # the fpr line is <fingerprint>
+   gpg --quick-add-key <fingerprint> rsa4096 sign 2y
+   ```
+   The digest is not chosen here (see Signing above).
+2. **Back up the primary and keep it offline:** `gpg --armor --export-secret-keys <fingerprint>` to
+   an encrypted offline medium, together with the revocation certificate gpg wrote when it made the
+   key, under `~/.gnupg/openpgp-revocs.d/<fingerprint>.rev`. Keep the two together. Without the
+   primary, nothing can renew or replace the subkey.
+3. **Put only the signing subkey's secret in CI,** with no passphrase on that export, since the
+   workflow signs unattended. Do it in a throwaway `GNUPGHOME` on a tmpfs, so that the primary's
+   passphrase is never removed: `export GNUPGHOME=$(mktemp -d -p /dev/shm)`, import the primary's
+   secret there (`gpg --import` of the step 2 export), run `gpg --edit-key <fingerprint>`, `passwd`
+   and enter the old passphrase, then **leave the new one empty** and confirm (a batch call with
+   `--pinentry-mode loopback --passphrase ''` is refused with "No passphrase given", checked with
+   GnuPG 2.4.7, so this is done with the pinentry). Then:
+   ```bash
+   gpg --export-secret-subkeys --armor <subkey-id>! > apt-subkey.asc
+   gh secret set APT_SIGNING_KEY --env github-pages --repo Consultologist/packages < apt-subkey.asc
+   shred -u apt-subkey.asc
+   ```
+   `<subkey-id>` is the `ssb` line's id from `gpg --list-secret-keys --with-subkey-fingerprint`; the
+   `!` selects exactly that subkey. Delete the throwaway home when done. *To verify* by the owner
+   before relying on it: in an empty `GNUPGHOME`, import the file and run `gpg --pinentry-mode error
+   --local-user <subkey-id>! --clearsign` on a file; it must sign without asking for anything.
+4. **Restrict the `github-pages` environment to `main`** (a deployment branch rule), in
+   `Consultologist/packages`.
+5. **Set Pages' source to GitHub Actions**, with the domain `packages.consultologist.ai`.
+6. **Merge both pull requests** (factoryctl's and `packages`'), and run the publish workflow once by
+   hand (`gh workflow run publish --repo Consultologist/packages`). **Then enforce HTTPS** in Pages:
+   the certificate exists only once the site has been published at the domain, so the option is not
+   there before.
+7. **Tag `v0.1.0` on `main`** (`git tag -s v0.1.0`), push the tag, and when the release is made run
    the publish workflow by hand again.
-7. **Install on the server** with `setup`'s first step, then run the server checks 1, 3, 4 and 5 of
+8. **Install on the server** with `setup`'s first step, then run the server checks 1, 3, 4 and 5 of
    `TODO/2026-11-27-plan-4d-carried.md` (the `PrivateDevices=yes` session check first).
 
 ## Upgrading during a build

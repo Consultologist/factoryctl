@@ -61,7 +61,7 @@ running the driver as root would make any bug in it a root bug
 - **Decided (question 17): the driver starts sessions through a socket-activated systemd service,
   with no sudo rule.** Each build has a root-owned socket that only the `factoryctl-drivers` group
   can open, and a service that runs as the build user (`factoryctl init` writes both from templates
-  the `.deb` ships). Each connection starts one
+  compiled into the binary). Each connection starts one
   `factoryctl session` in its own service instance; the driver sends the request (a build and an
   area, or a request for the build user's `doctor` checks) and reads the output from the socket
   ([04](04-commands.md#factoryctl-session), [07](07-build-server.md#the-session-service)). What this

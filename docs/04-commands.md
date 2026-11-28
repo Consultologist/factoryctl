@@ -1202,7 +1202,7 @@ signing key); a test pins that every such block has one.
 - **R4, the worktrees (step 9):** no deploy key clones the worktrees folder, so the step prints
   `sudo -u <builder> mkdir -p <path>` for every checkout no deploy key clones, before the ACL lines,
   since the default ACL needs an existing folder.
-- **R5, the owner's `gh` login (steps 9 and 10; **Decided**, the owner, 2026-11-26):** the owner's
+- **R5, the owner's `gh` login (steps 8 and 9; **Decided**, the owner, 2026-11-26):** the owner's
   REST calls and `gh api meta` need `gh` logged in as the owner in the admin's shell on the server
   (`gh auth login`), and the login stays there during setup, from step 8 to the last GitHub step,
   which ends with `gh auth logout --hostname github.com --user <owner-login>` (`--user` exists in
