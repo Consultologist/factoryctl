@@ -175,24 +175,35 @@ Nothing here can be done by an agent: each needs the owner's account, key or wor
    gpg --quick-add-key <fingerprint> rsa4096 sign 2y
    ```
    The digest is not chosen here (see Signing above).
-2. **Back up the primary and keep it offline:** `gpg --armor --export-secret-keys <fingerprint>` to
-   an encrypted offline medium, together with the revocation certificate gpg wrote when it made the
-   key, under `~/.gnupg/openpgp-revocs.d/<fingerprint>.rev`. Keep the two together. Without the
-   primary, nothing can renew or replace the subkey.
+2. **Back up the primary and take it off the laptop:**
+   - `gpg --armor --export-secret-keys <fingerprint> > apt-primary.asc`. The export stays protected
+     by the key's passphrase, but put it on a medium that is itself encrypted and kept offline,
+     together with the revocation certificate gpg wrote when it made the key, under
+     `~/.gnupg/openpgp-revocs.d/<fingerprint>.rev`. Keep the two together. Without the primary,
+     nothing can renew, replace or revoke the subkey.
+   - Step 3 imports `apt-primary.asc`; once step 3 is done, and the backup is checked, `shred -u` it
+     and run `gpg --delete-secret-keys <fingerprint>` on the laptop. That removes the primary's and the
+     subkey's secrets from the keyring; the public key stays. When a subkey must be renewed or
+     revoked, import the backup again (`gpg --import`), do it, and delete the secrets again.
 3. **Put only the signing subkey's secret in CI,** with no passphrase on that export, since the
    workflow signs unattended. Do it in a throwaway `GNUPGHOME` on a tmpfs, so that the primary's
-   passphrase is never removed: `export GNUPGHOME=$(mktemp -d -p /dev/shm)`, import the primary's
-   secret there (`gpg --import` of the step 2 export), run `gpg --edit-key <fingerprint>`, `passwd`
-   and enter the old passphrase, then **leave the new one empty** and confirm (a batch call with
-   `--pinentry-mode loopback --passphrase ''` is refused with "No passphrase given", checked with
+   passphrase is never removed: `tmp=$(mktemp -d -p /dev/shm); export GNUPGHOME=$tmp`, import the
+   primary's secret there (`gpg --import apt-primary.asc`), run `gpg --edit-key <fingerprint>`,
+   `passwd` and enter the old passphrase, then **leave the new one empty** and confirm (a batch call
+   with `--pinentry-mode loopback --passphrase ''` is refused with "No passphrase given", checked with
    GnuPG 2.4.7, so this is done with the pinentry). Then:
    ```bash
    gpg --export-secret-subkeys --armor <subkey-id>! > apt-subkey.asc
    gh secret set APT_SIGNING_KEY --env github-pages --repo Consultologist/packages < apt-subkey.asc
    shred -u apt-subkey.asc
+   gpgconf --homedir "$tmp" --kill gpg-agent
+   find "$tmp" -type f -exec shred -u {} +
+   rm -r "$tmp"
    ```
    `<subkey-id>` is the `ssb` line's id from `gpg --list-secret-keys --with-subkey-fingerprint`; the
-   `!` selects exactly that subkey. Delete the throwaway home when done. *To verify* by the owner
+   `!` selects exactly that subkey. After `passwd`, the throwaway home holds the key with no
+   passphrase, so the agent is stopped first (it would hold files open and keep keys in memory) and
+   every file is shredded, not just unlinked. *To verify* by the owner
    before relying on it: in an empty `GNUPGHOME`, import the file and run `gpg --pinentry-mode error
    --local-user <subkey-id>! --clearsign` on a file; it must sign without asking for anything.
 4. **Restrict the `github-pages` environment to `main`** (a deployment branch rule), in
