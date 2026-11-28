@@ -126,3 +126,18 @@ fn version_read_from_the_package_table_only() {
     let o = check(d.path(), "v0.1.0");
     assert!(o.status.success(), "{}", text(&o));
 }
+
+#[test]
+fn prerelease_tag_refused_even_when_cargo_matches() {
+    let d = repo();
+    std::fs::write(
+        d.path().join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.2.0-rc1\"\n",
+    )
+    .unwrap();
+    git(d.path(), &["commit", "-q", "-a", "-m", "rc"]);
+    git(d.path(), &["tag", "v0.2.0-rc1"]);
+    let o = check(d.path(), "v0.2.0-rc1");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("vX.Y.Z"), "{}", text(&o));
+}

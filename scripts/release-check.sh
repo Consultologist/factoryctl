@@ -9,6 +9,12 @@ case $tag in
 v*) ;;
 *) echo "The tag $tag must start with v and be v<version>." >&2; exit 1 ;;
 esac
+# Only a plain vX.Y.Z releases: cargo-deb writes a prerelease as ~rc1, which the asset names
+# would not match, and packages ignores such tags.
+if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "The tag $tag must be exactly vX.Y.Z (digits only); prereleases are not released." >&2
+    exit 1
+fi
 version=$(sed -n '/^\[package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' "$cargo_toml" | head -n 1)
 [ -n "$version" ] || { echo "No version found in $cargo_toml." >&2; exit 1; }
 if [ "$tag" != "v$version" ]; then

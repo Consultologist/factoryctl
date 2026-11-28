@@ -25,7 +25,6 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       # A tag push always releases; a manual run releases only when dry_run is turned off
       # and it was started on a tag.
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
@@ -34,6 +33,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          # No write credential stays in .git/config for the build steps below.
+          persist-credentials: false
       - name: Refuse unless the tag is v<version> and on main
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -68,6 +69,10 @@ jobs:
           path: dist/*
       - name: Draft, upload, publish
         if: env.DRY_RUN != 'true'
+        # The write token is given to this step only: cargo install, build scripts and the
+        # package test never see it.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           tag=$GITHUB_REF_NAME
           gh release create "$tag" --draft --verify-tag --title "$tag" --generate-notes
