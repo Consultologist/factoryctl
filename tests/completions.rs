@@ -1,0 +1,44 @@
+use clap_complete::Shell;
+use factoryctl::cli;
+
+fn names(cmd: &clap::Command, out: &mut Vec<String>) {
+    for s in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+        out.push(s.get_name().to_string());
+        names(s, out);
+    }
+}
+
+#[test]
+fn completions_name_every_command() {
+    let mut expected = Vec::new();
+    names(&cli::public_command(), &mut expected);
+    assert!(expected.contains(&"abort".to_string()));
+    assert!(expected.contains(&"claude-version".to_string()));
+    assert!(expected.contains(&"runbook".to_string()));
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        let mut buf = Vec::new();
+        clap_complete::generate(shell, &mut cli::public_command(), "factoryctl", &mut buf);
+        let text = String::from_utf8(buf).unwrap();
+        for n in &expected {
+            assert!(text.contains(n.as_str()), "{shell}: no {n}");
+        }
+        // `session` is also a mode of `stop`, so only `guard` (and its about text) can be
+        // checked as text; `session` has no clap definition at all (main.rs handles it).
+        assert!(
+            !text.contains("PreToolUse"),
+            "{shell} names the hidden guard"
+        );
+        assert!(
+            !text.contains("factoryctl__subcmd__guard") && !text.contains("(guard)"),
+            "{shell}"
+        );
+        assert!(
+            !text.contains("factoryctl,guard") && !text.contains("\"guard\""),
+            "{shell}"
+        );
+        assert!(
+            !text.contains("'guard:") && !text.contains(" guard "),
+            "{shell}"
+        );
+    }
+}
