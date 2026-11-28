@@ -1,7 +1,5 @@
-mod cli;
-
 use clap::{CommandFactory, Parser};
-use cli::{
+use factoryctl::cli::{
     AcceptMode, Cli, Command, ConfigMode, GrantMode, InitCommand, LogMode, RunMode, StageMode,
     StopMode, WatchMode,
 };

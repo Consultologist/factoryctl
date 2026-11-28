@@ -105,8 +105,9 @@ under the units it renders (Ubuntu 26.04.1, systemd 259.9, `tests/container/run.
 
 **One socket and one service per build.** The root fingerprint step must know which build it checks,
 and it runs before `factoryctl session` has read the request, so the build comes from the unit
-itself. The `.deb` ships templates in `/usr/share/factoryctl/` and creates the `factoryctl-drivers`
-group ([08](08-distribution.md)); `factoryctl init units <build>` (plan 4b) writes the build's two
+itself. The `.deb` creates the `factoryctl-drivers` group and ships reference copies of the templates in
+`/usr/share/doc/factoryctl/examples/` ([08](08-distribution.md)); `init units` renders from the
+templates compiled into the binary, not from those files; `factoryctl init units <build>` (plan 4b) writes the build's two
 units, rendered from the config as `doctor` renders them, root-owned; the admin then runs
 `daemon-reload` and enables the socket (printed by `setup`, plan 4c). **Decided (plan 3b build,
 2026-11-23/24):** the templates are `packaging/systemd/factoryctl-session@.socket.in` and

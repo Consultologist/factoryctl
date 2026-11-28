@@ -1,0 +1,248 @@
+//! The .deb's files and metadata, read from the repository (no dpkg).
+
+use std::fs;
+
+fn read(path: &str) -> String {
+    fs::read_to_string(format!("{}/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+fn lines(path: &str) -> Vec<String> {
+    read(path)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn sysusers_makes_only_the_group() {
+    assert_eq!(
+        lines("packaging/sysusers.d/factoryctl.conf"),
+        ["g factoryctl-drivers -"]
+    );
+}
+
+#[test]
+fn tmpfiles_line() {
+    assert_eq!(
+        lines("packaging/tmpfiles.d/factoryctl.conf"),
+        [
+            "d /etc/factoryctl :0755 root :root -",
+            "d /etc/factoryctl/builds :0755 root :root -",
+            "d /var/lib/factoryctl :0700 root :root -",
+            "d /etc/factoryctl/credentials :0710 root :factoryctl-drivers -",
+        ]
+    );
+}
+
+#[test]
+fn postinst_applies_both() {
+    let s = read("packaging/debian/postinst");
+    assert!(s.starts_with("#!/bin/sh\n"));
+    assert!(s.contains("\nset -e\n"));
+    assert!(s.contains("configure)"));
+    let a = s.find("systemd-sysusers factoryctl.conf").unwrap();
+    let b = s.find("systemd-tmpfiles --create factoryctl.conf").unwrap();
+    assert!(a < b, "the group first");
+    // unguarded: a failure fails the install
+    assert!(!s.contains("command -v"));
+    assert!(!s.contains("|| true"));
+    assert!(!s.contains("install -d"));
+    assert!(s.contains(". /usr/share/debconf/confmodule"));
+    assert!(s.trim_end().ends_with("exit 0"));
+}
+
+#[test]
+fn postrm_purge_only() {
+    let s = read("packaging/debian/postrm");
+    assert!(s.starts_with("#!/bin/sh\n"));
+    assert!(s.contains("\nset -e\n"));
+    assert!(s.contains("db_fset factoryctl/purge-data seen false"));
+    assert!(s.contains("db_input high factoryctl/purge-data"));
+    assert!(s.contains("pgrep -x factoryctl"));
+    assert!(s.contains("cannot tell whether a build is running"));
+    let purge = s.find("purge)").unwrap();
+    let source = s.find(". /usr/share/debconf/confmodule").unwrap();
+    assert!(purge < source, "confmodule is sourced only inside purge)");
+    let pg = s.find("pgrep -x factoryctl").unwrap();
+    let rm = s.find("rm -rf").unwrap();
+    let gd = s.find("groupdel factoryctl-drivers;").unwrap();
+    assert!(
+        pg < rm && pg < gd,
+        "the running check comes before any removal"
+    );
+    // debconf's original stdout is the pipe to the frontend: messages go to stderr
+    assert!(s.contains("echo \"$@\" >&2"));
+    assert!(!s.contains(">&4"));
+    assert!(s.contains("purge)"));
+    for other in ["remove)", "upgrade)", "abort-upgrade)", "failed-upgrade)"] {
+        assert!(!s.contains(other), "{other} must not be handled");
+    }
+    assert!(s.contains(
+        "factoryctl: kept /etc/factoryctl, /var/lib/factoryctl and the group factoryctl-drivers."
+    ));
+    assert!(s.contains(
+        "To remove them: sudo rm -r /etc/factoryctl /var/lib/factoryctl && sudo groupdel factoryctl-drivers"
+    ));
+    assert!(!s.contains("/etc/systemd/system"));
+    assert!(
+        !std::path::Path::new(&format!(
+            "{}/packaging/debian/prerm",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .exists()
+    );
+}
+
+#[test]
+fn debconf_template() {
+    let s = read("packaging/debian/templates");
+    assert!(s.contains("Template: factoryctl/purge-data\n"));
+    assert!(s.contains("Type: boolean\n"));
+    assert!(s.contains("Default: false\n"));
+    assert!(s.contains("/etc/factoryctl (the build configs, the tokens and keys)"));
+    assert!(s.contains("/var/lib/factoryctl (the baselines)"));
+}
+
+fn deb() -> toml::Table {
+    let t: toml::Table = read("Cargo.toml").parse().unwrap();
+    t["package"]["metadata"]["deb"].as_table().unwrap().clone()
+}
+
+#[test]
+fn deb_metadata() {
+    let d = deb();
+    for (k, v) in [
+        (
+            "depends",
+            "$auto, git, gh, openssh-client, procps, systemd, debconf (>= 0.5) | debconf-2.0",
+        ),
+        ("recommends", "jq"),
+        ("section", "admin"),
+        ("priority", "optional"),
+        ("maintainer-scripts", "packaging/debian/"),
+        ("maintainer", "Consultologist <noreply@consultologist.ai>"),
+    ] {
+        assert_eq!(d[k].as_str().unwrap(), v, "{k}");
+    }
+    let lf: Vec<&str> = d["license-file"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(lf, ["LICENSE", "0"]);
+
+    let assets: Vec<(String, String, String)> = d["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let a = a.as_array().unwrap();
+            let s = |i: usize| a[i].as_str().unwrap().to_string();
+            (s(0), s(1), s(2))
+        })
+        .collect();
+    let want = [
+        ("target/release/factoryctl", "usr/bin/", "755"),
+        (
+            "packaging/systemd/factoryctl-driver@.service",
+            "usr/lib/systemd/user/",
+            "644",
+        ),
+        (
+            "packaging/sysusers.d/factoryctl.conf",
+            "usr/lib/sysusers.d/factoryctl.conf",
+            "644",
+        ),
+        (
+            "packaging/tmpfiles.d/factoryctl.conf",
+            "usr/lib/tmpfiles.d/factoryctl.conf",
+            "644",
+        ),
+        ("target/man/*.1", "usr/share/man/man1/", "644"),
+        ("README.md", "usr/share/doc/factoryctl/", "644"),
+        ("docs/*.md", "usr/share/doc/factoryctl/docs/", "644"),
+        (
+            "packaging/systemd/factoryctl-session@.socket.in",
+            "usr/share/doc/factoryctl/examples/",
+            "644",
+        ),
+        (
+            "packaging/systemd/factoryctl-session@.service.in",
+            "usr/share/doc/factoryctl/examples/",
+            "644",
+        ),
+        (
+            "packaging/examples/README",
+            "usr/share/doc/factoryctl/examples/",
+            "644",
+        ),
+        (
+            "target/completions/factoryctl.bash",
+            "usr/share/bash-completion/completions/factoryctl",
+            "644",
+        ),
+        (
+            "target/completions/_factoryctl",
+            "usr/share/zsh/vendor-completions/",
+            "644",
+        ),
+        (
+            "target/completions/factoryctl.fish",
+            "usr/share/fish/vendor_completions.d/",
+            "644",
+        ),
+    ];
+    for (s, dest, mode) in want {
+        assert!(
+            assets.contains(&(s.into(), dest.into(), mode.into())),
+            "missing asset {s} -> {dest} {mode}"
+        );
+    }
+    for f in [
+        "packaging/systemd/factoryctl-driver@.service",
+        "packaging/systemd/factoryctl-session@.socket.in",
+        "packaging/systemd/factoryctl-session@.service.in",
+        "packaging/examples/README",
+    ] {
+        assert!(std::path::Path::new(&format!("{}/{f}", env!("CARGO_MANIFEST_DIR"))).exists());
+    }
+}
+
+#[test]
+fn config_script_loads_debconf() {
+    let s = read("packaging/debian/config");
+    assert!(s.starts_with("#!/bin/sh\n"));
+    assert!(s.contains(". /usr/share/debconf/confmodule"));
+}
+
+#[test]
+fn license_field() {
+    let t: toml::Table = read("Cargo.toml").parse().unwrap();
+    assert_eq!(
+        t["package"]["license"].as_str().unwrap(),
+        "AGPL-3.0-or-later"
+    );
+}
+
+#[test]
+fn changelog_top_version_is_the_cargo_version() {
+    let cargo = read("Cargo.toml");
+    let version = cargo
+        .lines()
+        .skip_while(|l| l.trim() != "[package]")
+        .find_map(|l| {
+            l.strip_prefix("version = \"")?
+                .strip_suffix('"')
+                .map(String::from)
+        })
+        .expect("version in Cargo.toml");
+    let changelog = read("packaging/changelog");
+    let top = changelog.lines().next().unwrap_or("");
+    assert!(
+        top.starts_with(&format!("factoryctl ({version}-1) ")),
+        "packaging/changelog's top entry must be {version}-1, found: {top}"
+    );
+}

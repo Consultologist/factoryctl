@@ -1,0 +1,11 @@
+Template: factoryctl/purge-data
+Type: boolean
+Default: false
+Description: Delete factoryctl's configs, credentials and state on purge?
+ Purging factoryctl can also delete:
+ /etc/factoryctl (the build configs, the tokens and keys),
+ /var/lib/factoryctl (the baselines), and the group factoryctl-drivers.
+ Nothing is deleted while a build is running.
+ .
+ The units rendered into /etc/systemd/system, the accounts and the driver's
+ state are not touched. Answer no to keep everything.

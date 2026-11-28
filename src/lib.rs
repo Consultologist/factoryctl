@@ -1,6 +1,7 @@
 //! factoryctl as a library: the binary, the tests and later plans use it.
 
 pub mod claude_version;
+pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod doctor;
@@ -11,6 +12,7 @@ pub mod gate;
 pub mod github;
 pub mod guard;
 pub mod init;
+pub mod man;
 pub mod notify;
 pub mod protected;
 pub mod repo_checks;

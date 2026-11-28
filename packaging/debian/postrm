@@ -1,0 +1,75 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    purge)
+        if [ -e /usr/share/debconf/confmodule ]; then
+            # shellcheck disable=SC1091
+            . /usr/share/debconf/confmodule
+        fi
+
+        # Under debconf the original standard output is the pipe to the frontend (anything
+        # written there is parsed as a debconf command), so messages go to standard error,
+        # which dpkg shows to the admin.
+        say() { echo "$@" >&2; }
+
+        keep() {
+            say "factoryctl: kept /etc/factoryctl, /var/lib/factoryctl and the group factoryctl-drivers."
+            say "To remove them: sudo rm -r /etc/factoryctl /var/lib/factoryctl && sudo groupdel factoryctl-drivers"
+        }
+
+        answer=false
+        if type db_input >/dev/null 2>&1; then
+            db_fset factoryctl/purge-data seen false || true
+            db_input high factoryctl/purge-data || true
+            db_go || true
+            db_get factoryctl/purge-data || true
+            answer="${RET:-false}"
+        fi
+
+        if [ "$answer" != true ]; then
+            keep
+        else
+            # Fail closed: remove nothing unless we can tell that no build is running.
+            running=unknown
+            if command -v pgrep >/dev/null 2>&1; then
+                rc=0
+                pgrep -x factoryctl >/dev/null 2>&1 || rc=$?
+                case "$rc" in
+                    0) running=yes ;;
+                    1) running=no ;;
+                esac
+            fi
+            case "$running" in
+                yes)
+                    say "factoryctl: a factoryctl process is running (a build may be); nothing was removed."
+                    keep
+                    ;;
+                unknown)
+                    say "factoryctl: cannot tell whether a build is running (pgrep is missing or failed); nothing was removed."
+                    keep
+                    ;;
+                no)
+                    if rm -rf --one-file-system /etc/factoryctl /var/lib/factoryctl; then
+                        say "factoryctl: removed /etc/factoryctl and /var/lib/factoryctl."
+                        if getent group factoryctl-drivers >/dev/null 2>&1; then
+                            if groupdel factoryctl-drivers; then
+                                say "factoryctl: removed the group factoryctl-drivers."
+                            else
+                                say "factoryctl: could not remove the group factoryctl-drivers; it remains."
+                            fi
+                        fi
+                    else
+                        say "factoryctl: could not remove all of /etc/factoryctl and /var/lib/factoryctl; what is left stays."
+                        say "factoryctl: kept the group factoryctl-drivers, because files that use it remain."
+                    fi
+                    ;;
+            esac
+        fi
+        if type db_purge >/dev/null 2>&1; then
+            db_purge || true
+        fi
+        ;;
+esac
+
+exit 0

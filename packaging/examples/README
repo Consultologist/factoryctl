@@ -1,0 +1,3 @@
+These are reference copies of the systemd unit templates that `factoryctl init units`
+renders. `init units` does not read these files: it renders from templates compiled into
+the binary. They are here to read, and to compare with what `init units` wrote.

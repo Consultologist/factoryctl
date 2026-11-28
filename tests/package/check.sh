@@ -1,0 +1,200 @@
+#!/bin/bash
+# Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail
+# Prints "PASS <row>" or "FAIL <row>: <why>"; exits 1 if any row failed.
+set -u
+deb=$(readlink -f "$1")
+mode=${2:-main}
+src=$(cd "$(dirname "$0")/../.." && pwd)
+export DEBIAN_FRONTEND=noninteractive
+fails=0
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+# row <name> <why-on-failure> <command...>
+row() { local n=$1 w=$2; shift 2; if "$@" >/dev/null 2>&1; then pass "$n"; else fail "$n" "$w"; fi; }
+mode_of() { stat -c '%a %U:%G' "$1" 2>/dev/null; }
+has() { grep -qF -- "$2" <<<"$1"; }
+
+# The image drops man pages and docs from packages; the rows need them.
+rm -f /etc/dpkg/dpkg.cfg.d/excludes /etc/dpkg/dpkg.cfg.d/docker-*
+apt-get update -qq >/dev/null 2>&1
+apt-get install -y -qq gh git openssh-client procps systemd debconf lintian man-db >/dev/null 2>&1 \
+    || { fail setup "apt-get could not install the tools"; exit 1; }
+# The minimised image diverts man to a stub; the real man-db binary is wanted.
+if [ -n "$(dpkg-divert --list /usr/bin/man)" ]; then rm -f /usr/bin/man; dpkg-divert --quiet --remove --rename /usr/bin/man; fi
+
+install_apt() { apt-get install -y "$deb"; }
+install_dpkg() { dpkg -i "$deb"; }
+install_with() { "install_$1"; }
+
+# Back to a state with the package purged, no files, no group, no fake process.
+reset() {
+    pkill -x factoryctl 2>/dev/null
+    [ -e /usr/bin/pgrep.off ] && mv /usr/bin/pgrep.off /usr/bin/pgrep
+    dpkg -P factoryctl >/dev/null 2>&1
+    rm -rf /etc/factoryctl /var/lib/factoryctl
+    getent group factoryctl-drivers >/dev/null && groupdel factoryctl-drivers
+    return 0
+}
+state() {
+    mkdir -p /etc/factoryctl/builds /var/lib/factoryctl/x
+    echo 'k = 1' >/etc/factoryctl/builds/x.toml
+    echo b >/var/lib/factoryctl/x/b
+    id tester >/dev/null 2>&1 || useradd -M tester
+    usermod -aG factoryctl-drivers tester
+}
+
+if [ "$mode" = rmfail ]; then
+    # /var/lib/factoryctl/x is a mount point here, so removing it fails with EBUSY.
+    for m in apt dpkg; do
+        out=$(install_with $m 2>&1) || { fail "purge_rm_failure_keeps_group_$m" "install failed"; continue; }
+        state
+        echo 'factoryctl factoryctl/purge-data boolean true' | debconf-set-selections
+        out=$(dpkg -P factoryctl 2>&1)
+        if getent group factoryctl-drivers >/dev/null && has "$out" "kept the group" \
+            && has "$out" "could not remove all"; then
+            pass "purge_rm_failure_keeps_group_$m"
+        else
+            fail "purge_rm_failure_keeps_group_$m" "group or message missing: $out"
+        fi
+        reset
+        mkdir -p /var/lib/factoryctl/x
+    done
+    echo "rows failed: $fails"
+    [ "$fails" -eq 0 ]
+    exit
+fi
+
+# installs
+if out=$(install_apt 2>&1); then pass installs; else fail installs "$out"; exit 1; fi
+
+# binary
+ver=$(dpkg-deb -f "$deb" Version)
+if [ "$(mode_of /usr/bin/factoryctl)" = "755 root:root" ] && has "$(factoryctl version 2>&1)" "${ver%%-*}"; then
+    pass binary
+else fail binary "mode $(mode_of /usr/bin/factoryctl), version '$(factoryctl version 2>&1)' vs $ver"; fi
+
+# group
+gid=$(getent group factoryctl-drivers | cut -d: -f3)
+if [ -n "$gid" ] && [ "$gid" -lt 1000 ]; then pass group; else fail group "gid '${gid}'"; fi
+
+# folders
+if [ "$(mode_of /etc/factoryctl)" = "755 root:root" ] && [ "$(mode_of /etc/factoryctl/builds)" = "755 root:root" ] \
+    && [ "$(mode_of /var/lib/factoryctl)" = "700 root:root" ] \
+    && [ "$(mode_of /etc/factoryctl/credentials)" = "710 root:factoryctl-drivers" ]; then
+    pass folders
+else fail folders "$(mode_of /etc/factoryctl) $(mode_of /etc/factoryctl/builds) $(mode_of /var/lib/factoryctl) $(mode_of /etc/factoryctl/credentials)"; fi
+
+# driver_unit
+u=/usr/lib/systemd/user/factoryctl-driver@.service
+if [ "$(mode_of $u)" = "644 root:root" ] && grep -qx 'ExecStart=/usr/bin/factoryctl run foreground %i' $u \
+    && grep -qx 'KillMode=mixed' $u; then pass driver_unit; else fail driver_unit "$(mode_of $u)"; fi
+
+# man
+if man -w factoryctl 2>/dev/null | grep -q '\.gz$' \
+    && man -w factoryctl-stop-abort 2>/dev/null | grep -q '\.gz$' && MANWIDTH=200 man factoryctl 2>/dev/null | col -b | grep -q 'EXIT STATUS'; then
+    pass man
+else fail man "pages or EXIT STATUS missing"; fi
+
+# lintian
+lout=$(lintian --fail-on error "$deb" 2>&1); lrc=$?
+while IFS= read -r l; do echo "  lintian: $l"; done <<<"$lout"
+if [ $lrc -eq 0 ]; then pass lintian; else fail lintian "errors"; fi
+
+# docs
+if ls /usr/share/doc/factoryctl/docs/*.md >/dev/null 2>&1 && [ -f /usr/share/doc/factoryctl/README.md ]; then pass docs; else fail docs "missing"; fi
+
+# examples_match
+ok=1
+for f in /usr/share/doc/factoryctl/examples/*; do
+    b=$(basename "$f")
+    [ "$b" = README ] && { cmp -s "$f" "$src/packaging/examples/README" || ok=0; continue; }
+    cmp -s "$f" "$src/packaging/systemd/$b" || { ok=0; echo "  differs: $b"; }
+done
+ls /usr/share/doc/factoryctl/examples/*.in >/dev/null 2>&1 || ok=0
+if [ $ok -eq 1 ]; then pass examples_match; else fail examples_match "a file differs or is missing"; fi
+
+# completions
+if [ -f /usr/share/bash-completion/completions/factoryctl ] && [ -f /usr/share/zsh/vendor-completions/_factoryctl ] \
+    && [ -f /usr/share/fish/vendor_completions.d/factoryctl.fish ] \
+    && bash -c 'source /usr/share/bash-completion/completions/factoryctl && complete -p factoryctl' >/dev/null 2>&1; then
+    pass completions
+else fail completions "file missing or bash cannot load"; fi
+
+# folders_created_once: all four creation-only folders keep a tightened mode over a reinstall
+fo="/etc/factoryctl /etc/factoryctl/builds /var/lib/factoryctl /etc/factoryctl/credentials"
+chmod 0750 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /etc/factoryctl/credentials; chmod 0500 /var/lib/factoryctl
+t0=$(stat -c %Z /usr/bin/factoryctl); sleep 1
+if ! rout=$(apt-get install -y --reinstall "$deb" 2>&1) || ! tout=$(systemd-tmpfiles --create 2>&1); then
+    fail folders_created_once "reinstall or tmpfiles failed: ${rout:-}${tout:-}"
+elif [ "$(stat -c %Z /usr/bin/factoryctl)" = "$t0" ]; then
+    fail folders_created_once "the reinstall did not replace the binary"
+else
+    got=$(for d in $fo; do stat -c %a "$d"; done | tr '\n' ' ')
+    if [ "$got" = "750 750 500 700 " ]; then pass folders_created_once; else fail folders_created_once "modes after: $got"; fi
+fi
+chmod 0755 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /var/lib/factoryctl; chmod 0710 /etc/factoryctl/credentials
+
+# reinstall_keeps_state
+state
+before=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
+apt-get install -y --reinstall "$deb" >/dev/null 2>&1; irc=$?
+after=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
+if [ $irc -eq 0 ] && [ "$before" = "$after" ] && has "$before" tester; then pass reinstall_keeps_state; else fail reinstall_keeps_state "install status $irc, changed: $before / $after"; fi
+
+# existing_group_kept (a group made before the package is installed)
+apt-get remove -y factoryctl >/dev/null 2>&1; reset
+groupadd -g 1500 factoryctl-drivers
+install_apt >/dev/null 2>&1; irc=$?
+if [ $irc -eq 0 ] && [ "$(getent group factoryctl-drivers | cut -d: -f3)" = 1500 ]; then pass existing_group_kept; else fail existing_group_kept "install status $irc or gid changed"; fi
+
+# remove_and_purge_keep_state
+state
+apt-get remove -y factoryctl >/dev/null 2>&1
+out=$(apt-get purge -y factoryctl 2>&1)
+if [ ! -e /usr/bin/factoryctl ] && [ -f /etc/factoryctl/builds/x.toml ] && [ -f /var/lib/factoryctl/x/b ] \
+    && getent group factoryctl-drivers >/dev/null && has "$out" "factoryctl: kept /etc/factoryctl"; then
+    pass remove_and_purge_keep_state
+else fail remove_and_purge_keep_state "$out"; fi
+reset
+
+# Purge rows, twice: after apt-get install and after dpkg -i.
+# purge_case <method> <true|false|none> <expect: removed|kept|running|unknown> [running|nopgrep]
+purge_case() {
+    local m=$1 ans=$2 expect=$3 extra=${4:-} name out
+    name="purge_${ans}_${expect}_${m}"
+    reset
+    case $ans in true|false) echo "factoryctl factoryctl/purge-data boolean $ans" | debconf-set-selections;; esac
+    install_with "$m" >/dev/null 2>&1 || { fail "$name" "install failed"; return; }
+    state
+    if [ "$extra" = running ]; then
+        # (a copied bash, as sleep is a multi-call binary here); comm is the file name
+        mkdir -p /tmp/fake && cp /usr/bin/bash /tmp/fake/factoryctl
+        (cd /tmp && exec -a 'factoryctl run foreground x' /tmp/fake/factoryctl -c 'while :; do sleep 1; done') >/dev/null 2>&1 &
+        sleep 1
+        pgrep -x factoryctl >/dev/null || { fail "$name" "fake process not found"; return; }
+    fi
+    [ "$extra" = nopgrep ] && mv /usr/bin/pgrep /usr/bin/pgrep.off
+    out=$(dpkg -P factoryctl 2>&1)
+    local present=1
+    [ -e /etc/factoryctl/builds/x.toml ] && [ -e /var/lib/factoryctl/x/b ] && getent group factoryctl-drivers >/dev/null || present=0
+    local gone=0
+    [ ! -e /etc/factoryctl ] && [ ! -e /var/lib/factoryctl ] && ! getent group factoryctl-drivers >/dev/null && gone=1
+    case $expect in
+        removed) [ $gone -eq 1 ] && has "$out" "removed /etc/factoryctl and /var/lib/factoryctl" && has "$out" "removed the group" && { pass "$name"; return; } ;;
+        kept) [ $present -eq 1 ] && has "$out" "factoryctl: kept /etc/factoryctl" && { pass "$name"; return; } ;;
+        running) [ $present -eq 1 ] && has "$out" "a factoryctl process is running" && has "$out" "nothing was removed" && { pass "$name"; return; } ;;
+        unknown) [ $present -eq 1 ] && has "$out" "cannot tell whether a build is running" && { pass "$name"; return; } ;;
+    esac
+    fail "$name" "present=$present gone=$gone out: $out"
+}
+for m in apt dpkg; do
+    purge_case $m true removed
+    purge_case $m false kept
+    purge_case $m none kept
+    purge_case $m true running running
+    purge_case $m true unknown nopgrep
+done
+reset
+
+echo "rows failed: $fails"
+[ "$fails" -eq 0 ]

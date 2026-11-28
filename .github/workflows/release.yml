@@ -1,0 +1,80 @@
+name: Release
+
+# A tag vX.Y.Z on main, equal to Cargo.toml's version, builds the .deb, the plain binary and
+# SHA256SUMS, runs the package test, then makes a draft release, uploads the three files and
+# publishes it (immutable releases accept no assets later). No signing key is held here: the
+# packages repository signs the apt index. A manual run with dry_run (the default) builds and
+# checks everything and makes no release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and check only; make no release
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # A tag push always releases; a manual run releases only when dry_run is turned off
+      # and it was started on a tag.
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    steps:
+      # Pinned to a full commit SHA: the organisation requires it (sha_pinning_required).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          # No write credential stays in .git/config for the build steps below.
+          persist-credentials: false
+      - name: Refuse unless the tag is v<version> and on main
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            scripts/release-check.sh "$GITHUB_REF_NAME" Cargo.toml origin/main
+          elif [ "$DRY_RUN" != true ]; then
+            echo "A release is made only from a tag; this run is on $GITHUB_REF_NAME." >&2
+            exit 1
+          else
+            echo "Dry run on $GITHUB_REF_NAME: no tag to check."
+          fi
+      - run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo install cargo-deb --version 3.8.0 --locked
+      - run: scripts/build-deb.sh
+      - name: Package test
+        run: |
+          docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb main
+          docker run --rm -v "$PWD":/work -w /work --mount type=tmpfs,destination=/var/lib/factoryctl/x ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb rmfail
+      - name: Assets
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          mkdir -p dist unpacked
+          cp "target/debian/factoryctl_${version}-1_amd64.deb" dist/
+          # The binary is the stripped one cargo-deb packed, taken from the .deb itself.
+          dpkg-deb -x "dist/factoryctl_${version}-1_amd64.deb" unpacked
+          cp unpacked/usr/bin/factoryctl "dist/factoryctl-${version}-x86_64-linux"
+          (cd dist && sha256sum "factoryctl_${version}-1_amd64.deb" "factoryctl-${version}-x86_64-linux" > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/*
+      - name: Draft, upload, publish
+        if: env.DRY_RUN != 'true'
+        # The write token is given to this step only: cargo install, build scripts and the
+        # package test never see it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          gh release create "$tag" --draft --verify-tag --title "$tag" --generate-notes
+          gh release upload "$tag" dist/*
+          gh release edit "$tag" --draft=false

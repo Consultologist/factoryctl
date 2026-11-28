@@ -21,6 +21,49 @@ fn ssh_file(name: &str, lines: &[String]) -> Line {
     ))
 }
 
+/// Step 1: the package. GitHub's own apt repository for `gh` first (the package depends on it),
+/// then this project's, as docs/08 prints them.
+pub fn factoryctl_step() -> Step {
+    // GitHub's lines for gh, quoted from
+    // https://github.com/cli/cli/blob/trunk/docs/install_linux.md (checked 2026-11-28), as one
+    // line, and without that page's last two (`sudo apt update`, `sudo apt install gh -y`):
+    // the last command here updates and installs, and the package depends on gh.
+    let gh = concat!(
+        "(type -p wget >/dev/null || (sudo apt update && sudo apt install wget -y))",
+        " && sudo mkdir -p -m 755 /etc/apt/keyrings",
+        " && out=$(mktemp) && wget -nv -O$out https://cli.github.com/packages/githubcli-archive-keyring.gpg",
+        " && cat $out | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null",
+        " && sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg",
+        " && sudo mkdir -p -m 755 /etc/apt/sources.list.d",
+        " && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null",
+    );
+    Step {
+        title: "factoryctl itself".to_string(),
+        lines: vec![
+            text(
+                "Shown for reference: factoryctl must already be installed to print this, so the same steps are in the README and docs/08-distribution.md, for a server that has no copy yet.",
+            ),
+            text(
+                "The package installs the binary, the man pages, the completions, the factoryctl-drivers group and the empty folders under /etc/factoryctl and /var/lib/factoryctl. It depends on gh, which comes from GitHub's own apt repository, so that is added first.",
+            ),
+            cmd(gh.to_string()),
+            text("Then this project's repository and its signing key, and the install."),
+            cmd(
+                "curl -fsSL https://packages.consultologist.ai/key.gpg | sudo tee /etc/apt/keyrings/consultologist.gpg >/dev/null"
+                    .to_string(),
+            ),
+            cmd(
+                "echo \"deb [signed-by=/etc/apt/keyrings/consultologist.gpg] https://packages.consultologist.ai stable main\" | sudo tee /etc/apt/sources.list.d/consultologist.list"
+                    .to_string(),
+            ),
+            cmd("sudo apt update && sudo apt install factoryctl".to_string()),
+        ],
+        check: Check::Not(
+            "doctor runs factoryctl itself, so it cannot run before it".to_string(),
+        ),
+    }
+}
+
 pub fn steps(v: &Values) -> Vec<Step> {
     let b = v.q(&v.builder);
     let d = v.q(&v.driver);
@@ -30,7 +73,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
         title: "The accounts".to_string(),
         lines: vec![
             text(
-                "One command makes the accounts the config declares, with their homes, and sets them up: it locks both passwords, makes the factoryctl-drivers group, puts the driver user in it, turns lingering on for the driver user and off for the build user, and denies cron and at to the build user.",
+                "One command makes the accounts the config declares, with their homes, and sets them up: it locks both passwords, puts the driver user in the factoryctl-drivers group (the package made the group; init accounts makes it only for a binary installed by hand), turns lingering on for the driver user and off for the build user, and denies cron and at to the build user.",
             ),
             text(
                 "It asks before it changes an account that already exists, and it stops if the build user shares a group with the driver user.",
@@ -144,7 +187,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
                 "Its folders must not be writable by group or others, so a session cannot replace it.",
             ),
             text(
-                "How to install it as root is to verify (docs/10); auto-update goes off in step 10.",
+                "How to install it as root is to verify (docs/10); auto-update goes off in step 11.",
             ),
         ],
         check: Check::Rows(vec!["tools", "claude version"]),
@@ -153,7 +196,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
     vec![accounts, sudo, ssh, git, claude]
 }
 
-/// Step 11: `None` when the build has no read-only source to own.
+/// Step 12: `None` when the build has no read-only source to own.
 pub fn caches(v: &Values) -> Option<Step> {
     if v.read_only_sources.is_empty() {
         return None;
@@ -163,7 +206,7 @@ pub fn caches(v: &Values) -> Option<Step> {
             "Fill each source first (for example the Playwright browsers, copied from the laptop).",
         ),
         text(
-            "Root owns it and no one else can write to it; the template's settings point at it (step 12).",
+            "Root owns it and no one else can write to it; the template's settings point at it (step 13).",
         ),
     ];
     for src in &v.read_only_sources {
@@ -191,6 +234,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn factoryctl_step_first() {
+        let s = factoryctl_step();
+        assert_eq!(s.title, "factoryctl itself");
+        let c = commands(&s);
+        assert_eq!(c.len(), 4);
+        // GitHub's own lines for gh, as cli.github.com documents them (checked 2026-11-28), in
+        // order, as one command.
+        let want_gh = [
+            "(type -p wget >/dev/null || (sudo apt update && sudo apt install wget -y))",
+            "sudo mkdir -p -m 755 /etc/apt/keyrings",
+            "out=$(mktemp) && wget -nv -O$out https://cli.github.com/packages/githubcli-archive-keyring.gpg",
+            "cat $out | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null",
+            "sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg",
+            "sudo mkdir -p -m 755 /etc/apt/sources.list.d",
+            "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null",
+        ];
+        assert_eq!(c[0], want_gh.join(" && "));
+        assert_eq!(
+            c[1],
+            "curl -fsSL https://packages.consultologist.ai/key.gpg | sudo tee /etc/apt/keyrings/consultologist.gpg >/dev/null"
+        );
+        assert_eq!(
+            c[2],
+            "echo \"deb [signed-by=/etc/apt/keyrings/consultologist.gpg] https://packages.consultologist.ai stable main\" | sudo tee /etc/apt/sources.list.d/consultologist.list"
+        );
+        assert_eq!(c[3], "sudo apt update && sudo apt install factoryctl");
+        match &s.check {
+            Check::Not(why) => assert_eq!(
+                why,
+                "doctor runs factoryctl itself, so it cannot run before it"
+            ),
+            Check::Rows(_) => panic!("no doctor row checks the install"),
+        }
     }
 
     #[test]

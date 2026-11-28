@@ -1,4 +1,4 @@
-//! Steps 7 to 11 and 13: factoryctl's own steps, from the build's config to the template.
+//! Steps 8 to 12 and 14: factoryctl's own steps, from the build's config to the template.
 
 use super::{Check, DeployKey, Line, Step, Values, shell_quote};
 use crate::config::CREDENTIALS_ROOT;
@@ -76,7 +76,7 @@ fn credentials_step(v: &Values) -> Step {
         .any(|k| v.credentials.contains(&format!("ssh-{}", k.alias)))
     {
         lines.push(text(&format!(
-            "The gh api blocks below, and step 8's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); step 13 ends that login.",
+            "The gh api blocks below, and step 9's gh api meta, run in the admin's shell on this server, with gh logged in as {} first (gh auth login); step 14 ends that login.",
             v.owner
         )));
     }
@@ -203,7 +203,7 @@ fn checkouts_step(v: &Values) -> Step {
         text(
             "GitHub's host keys come from GitHub's API, never trusted on first use; make the .ssh folder first if it is missing.",
         ),
-        text("gh api meta needs gh logged in as the owner, as in step 7."),
+        text("gh api meta needs gh logged in as the owner, as in step 8."),
         cmd(format!("sudo -u {b} mkdir -p -m 0700 {ssh_dir}")),
         cmd(format!(
             "{{ gh api meta --jq '.ssh_keys[] | \"github.com \" + .' || {{ echo \"gh api meta failed: log gh in as the owner first\" >&2; false; }}; }} | sudo -u {b} tee {known_q} >/dev/null"
@@ -316,7 +316,7 @@ pub fn before_caches(v: &Values) -> Vec<Step> {
     ]
 }
 
-/// Step 12: the template's staged copy, and its first baseline.
+/// Step 13: the template's staged copy, and its first baseline.
 pub fn template(v: &Values) -> Step {
     let n = v.q(&v.build);
     let mut lines = vec![
@@ -351,7 +351,7 @@ pub fn template(v: &Values) -> Step {
         })
         .collect();
     lines.push(text(&format!(".ssh/config: {}.", hosts.join("; "))));
-    lines.push(text(".ssh/known_hosts: from gh api meta, as in step 8."));
+    lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
     lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
     lines.push(text(".claude/settings.json: with the model."));
     if !v.plugins.is_empty() {
@@ -535,7 +535,7 @@ mod tests {
         let v = fixture_values();
         assert!(has(
             &step8(&v),
-            "with gh logged in as owner first (gh auth login); step 13"
+            "with gh logged in as owner first (gh auth login); step 14"
         ));
         assert!(has(&step9(&v), "gh api meta needs gh logged in"));
     }

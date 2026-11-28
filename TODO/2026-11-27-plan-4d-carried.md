@@ -1,7 +1,7 @@
 # Carried from plan 4d (2026-11-27)
 
-What plan 4d (settling the carried items) leaves for later. The next is plan 5, the `.deb` and the
-apt repository (start from `docs/08-distribution.md`). Every open line of the notes of plans 1, 2,
+What plan 4d (settling the carried items) leaves for later. Plan 5, the `.deb` and the
+apt repository, is built; its note is `TODO/2026-11-28-plan-5-carried.md`. Every open line of the notes of plans 1, 2,
 3a, 3b, 3c, 4a, 4b and 4c is ticked: `Done (plan 4d: Task <n>)`, `Dropped (plan 4d): <reason>`, or
 `Kept: see the 4d note`, which means it is in this note. When the `factoryctl` repository is on
 GitHub, each item becomes an issue there and this file is deleted.
@@ -20,14 +20,17 @@ GitHub, each item becomes an issue there and this file is deleted.
       views, do not.
 - [ ] **Review the controller's rulings S1 to S12** below, and R5's name `stop_abort`.
 
-## Server checks after the merge, before plan 5
+## Server checks at the first install (plan 5)
 
 Placeholders only: `<driver>` is the driver user, `<uid>` its user id, `<build>` a build. Do the first
 one first.
 
 Check 2 is done (2026-11-27, `reference/debian-notes.md`). Checks 1, 3, 4 and 5 need factoryctl
 installed on the server and root, so they run when plan 5's `.deb` is installed there (the owner's
-decision, 2026-11-27).
+decision, 2026-11-27). Plan 5 built the `.deb` and the apt repository (Tasks 2 to 6): they run at
+the first install from `packages.consultologist.ai`, the last steps of
+[08](../docs/08-distribution.md#the-owners-steps-to-the-first-release) (plan 5 note:
+[2026-11-28-plan-5-carried.md](2026-11-28-plan-5-carried.md)).
 
 | # | Check | How | If it fails |
 |---|---|---|---|
@@ -64,6 +67,8 @@ Each is *to verify* with the real thing; the container cannot show it (docs/10, 
       (2026-11-27, on the build server: `reference/debian-notes.md`).
 - [ ] **Added by plan 4d:** the `remote` and `automatic reboot` rows on a real server (server check
       5, at plan 5's install).
+      Plan 5 wrote the install step (Task 4); the check itself is still to run, at the first
+      install from `packages.consultologist.ai` (check 5).
 - [ ] **Added by plan 4d:** `real_capture_drain_grace` is tight by nature: the test needs the
       child to end within the 0.5 s grace of the deadline. A `DRAIN_GRACE` seam would loosen it; a
       wide-margin sibling test exists (Task 11).

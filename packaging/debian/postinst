@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+# Registers the template with debconf's database (the question itself is asked at purge).
+if [ -e /usr/share/debconf/confmodule ]; then
+    # shellcheck disable=SC1091
+    . /usr/share/debconf/confmodule
+fi
+
+case "$1" in
+    configure)
+        # The group first, then the folders (one tmpfiles file, creation only). A failure
+        # here fails the install, as with debhelper's sysusers snippet.
+        systemd-sysusers factoryctl.conf
+        systemd-tmpfiles --create factoryctl.conf
+        ;;
+esac
+
+exit 0

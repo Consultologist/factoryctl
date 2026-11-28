@@ -38,7 +38,7 @@ runs (on M39: `test`); an empty list must never pass.
 - The integration branch needs its ruleset **after** the branch exists (or "do not require status
   checks on creation" ticked). The driver creates the branch, so the owner adds the ruleset at first run.
 - **GitHub Pages** (the planned apt repository) publishes from **public** repositories on the Free
-  plan. `factoryctl` is private until it is ready ([08](../docs/08-distribution.md)).
+  plan. `factoryctl` is public (since 2026-11-28) ([08](../docs/08-distribution.md)).
 - GitHub's **immutable releases** are on in the organisation: a tag used by a release can never be
   reused, even after deleting the release. A fix is a new version.
 
