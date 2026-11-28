@@ -200,8 +200,8 @@ and `TODO/2026-11-27-plan-4d-carried.md`.
 **Interfaces:**
 - Produces:
   - `pub fn factoryctl::cli::command() -> clap::Command` (`<Cli as clap::CommandFactory>::command()`);
-  - `pub fn factoryctl::man::extra_sections() -> &'static str` (roff for EXIT STATUS, FILES,
-    ENVIRONMENT, SEE ALSO);
+  - `pub fn factoryctl::man::extra_sections() -> &'static str` (roff for COMMANDS RUN BY OTHER
+    PROGRAMS, EXIT STATUS, FILES, ENVIRONMENT, SEE ALSO);
   - `fn write_pages(dir: &Path) -> io::Result<Vec<PathBuf>>` in `examples/mangen/pages.rs`. It
     writes `factoryctl.1`, `factoryctl-<sub>.1` for every non-hidden top-level subcommand
     (`factoryctl-stop.1`, `factoryctl-init.1`, …), and `factoryctl-<sub>-<mode>.1` for each mode.
@@ -217,6 +217,11 @@ and `TODO/2026-11-27-plan-4d-carried.md`.
     `.SH ENVIRONMENT`, `.SH "SEE ALSO"`; EXIT STATUS lists 0, 1, 2, 3, 4, 5 with docs/04's meanings;
     FILES names `/etc/factoryctl/builds/<build>.toml`, `/etc/factoryctl/credentials/`,
     `/var/lib/factoryctl/`; ENVIRONMENT names `NO_COLOR`.
+  - `top_page_names_the_hidden_commands`: `factoryctl.1` contains `.SH "COMMANDS RUN BY OTHER
+    PROGRAMS"`, which names `session` (run by systemd, for each connection to a build's session
+    socket) and `guard` (run by Claude Code, from the managed settings, before every tool call),
+    says neither is run by hand, and points to docs/04. No page of their own exists, and the
+    completions still leave them out.
   - `pages_carry_the_about_text`: `factoryctl-stop-abort.1` contains `stop abort`'s `about` text.
   - `completions_name_every_command` (in `tests/completions.rs`, through `clap_complete::generate`
     into a buffer for each of bash, zsh and fish): each output names every non-hidden subcommand
