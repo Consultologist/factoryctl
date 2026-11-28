@@ -78,8 +78,10 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
   error, 1 for a failure; no `--config` flag ([04](docs/04-commands.md#standard-options)).
 - **Config:** proposed TOML, **root-owned** in `/etc/factoryctl/builds/<build>.toml`, so a session cannot
   weaken its own protection ([05](docs/05-configuration.md), [06](docs/06-safety.md)).
-- **Distribution:** a `.deb` built by GitHub Actions, published to an apt repository (proposed: GitHub
-  Pages at `apt.consultologist.ai`), installed root-owned ([08](docs/08-distribution.md)).
+- **Distribution:** a `.deb` built by GitHub Actions and released here, published by the separate public
+  `Consultologist/packages` repository (which fetches the releases and holds the signing key) as an apt
+  repository on GitHub Pages at `packages.consultologist.ai`, installed root-owned
+  ([08](docs/08-distribution.md)). The licence is `AGPL-3.0-or-later`.
 - **This repository is private until it is ready,** then public (Pages and branch rulesets need a
   public repository on GitHub's Free plan).
 - **M39 finishes on the bash tooling;** `factoryctl` starts with the next build ([09](docs/09-m39-handover.md)).

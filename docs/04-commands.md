@@ -59,8 +59,10 @@ not weaken the design.
 | `--dry-run` | the commands that would need it already print instead of acting (`setup`) or check without acting (`doctor`) |
 | other one-letter options | long flags only; `-h` and `-V` are the exceptions |
 
-Shell completions and a man page are generated from the same `clap` definitions when the package is
-built, and installed by the `.deb` ([08](08-distribution.md)).
+The man pages (one per command and mode, such as `man factoryctl-run-background`) and the shell
+completions (bash, zsh, fish) are generated from the same `clap` definitions when the package is
+built (`clap_mangen`, `clap_complete`), so they cannot drift from `--help`; a test fails when a
+subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 
 | Command | Run as | Changes anything? |
 |---|---|---|
@@ -922,7 +924,7 @@ sudo factoryctl doctor <build> checks them.`
 2026-11-26):** the template (`stage config`, empty when there is no template yet, then `accept
 config`, whose checks and first baseline plan 3c built); the admin's sudo, the driver
 user's read access; `/etc/gitconfig`; the tokens and keys;
-`daemon-reload` and enabling the socket; and the runbook (step 15, which names `factoryctl runbook`). `setup` is built
+`daemon-reload` and enabling the socket; and the runbook (step 16, which names `factoryctl runbook`). `setup` is built
 ([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is printed by
 [`factoryctl runbook`](#factoryctl-runbook-build) (**Decided**, [10](10-open-questions.md), question 4).
 
@@ -1117,8 +1119,8 @@ directory says `Create the accounts first: sudo factoryctl init accounts <build>
 
 | Form | Values | Use it |
 |---|---|---|
-| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, `<file>` (step 1's `init config file <build> <file>`), and the ones left in the filled form too: `<admin>` (step 4) and `<name> <email>` (step 7), each after a `Replace …` line | for writing the build's config (step 1): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
-| `factoryctl setup <build>` | the build's own values, from the config; one step 13 per repository | every step filled in, once step 1 has installed the config |
+| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, `<file>` (step 2's `init config file <build> <file>`), and the ones left in the filled form too: `<admin>` (step 5) and `<name> <email>` (step 8), each after a `Replace …` line | for writing the build's config (step 2): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
+| `factoryctl setup <build>` | the build's own values, from the config; one step 14 per repository | every step filled in, once step 2 has installed the config |
 
 **The layout (P4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
 here is run for you.` Each step is its title, `<n>. <title>` (counted from 1), prose indented 3
@@ -1135,58 +1137,59 @@ control-character escape (`service::escape_controls`).
 
 **Whose shell (P5).** The admin's commands carry `sudo` themselves. A block run as another user
 starts with a line: `As <driver> (machinectl shell <driver>@):`, or the same for `<builder>`. The
-REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner-login>:` (step 7's
+REST calls to GitHub are the owner's: `As the owner, with gh logged in as <owner-login>:` (step 8's
 deploy-key blocks), and in each GitHub step, which runs in the admin's shell after the driver's,
 one line: `As the owner, in the admin's shell with gh logged in as <owner-login>:`. A step
 that follows a block in the driver's shell and runs in the admin's opens with `As the admin, back in
-your own shell (exit the driver's shell first):` (step 8), so a paste from top to bottom
-cannot run the owner's calls, or `gh auth logout`, as the driver user. In step 7, the line `As the
+your own shell (exit the driver's shell first):` (step 9), so a paste from top to bottom
+cannot run the owner's calls, or `gh auth logout`, as the driver user. In step 8, the line `As the
 admin, back in your own shell:` ends an owner's block before the credential that follows it, and
 each token's how-to comes before its `Paste it, then press Ctrl-D.` line. A value the admin must
 choose and that no config holds is left as a placeholder in the filled form, with a `Replace … `
-prose line right before its block (`<admin>` in step 4's `AllowUsers`; `<name> <email>` in step 7's
+prose line right before its block (`<admin>` in step 5's `AllowUsers`; `<name> <email>` in step 8's
 signing key); a test pins that every such block has one.
 
 **The steps, in order (Decided, decision 2: the 4b note's order).**
 
 | # | Title | Checked by (`doctor` rows) |
 |---|---|---|
-| 1 | The build's config | `config` |
-| 2 | The accounts (prints `sudo factoryctl init accounts <build>`) | `users`, `passwords`, `groups`, `lingering`, `runtime folder`, `cron and at` |
-| 3 | The admin's sudo (the cloud-init rule and `visudo -c`, printed: a mistake locks the admin out) | `sudo`, `cloud-init sudo rule` |
-| 4 | SSH | `ssh` |
-| 5 | Git ignores bare repositories | `git system config` |
-| 6 | Claude Code, root-owned | `tools`, `claude version` |
-| 7 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
-| 8 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
-| 9 | The session units | `units`, `socket` |
-| 10 | The managed settings | `managed settings` |
-| 11 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
-| 12 | The template, and its first baseline | `template`, `session service` |
-| 13 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels` |
-| 14 | Notifications | not checked: `doctor` cannot see a phone |
-| 15 | The runbook | not checked: the runbook is the owner's text |
-| 16 | The full check, then the first run | this is the check |
+| 1 | factoryctl itself (the apt repositories of `gh` and of the package, then `sudo apt install factoryctl`; the same in both forms) | not checked: `doctor` runs factoryctl itself, so it cannot run before it |
+| 2 | The build's config | `config` |
+| 3 | The accounts (prints `sudo factoryctl init accounts <build>`) | `users`, `passwords`, `groups`, `lingering`, `runtime folder`, `cron and at` |
+| 4 | The admin's sudo (the cloud-init rule and `visudo -c`, printed: a mistake locks the admin out) | `sudo`, `cloud-init sudo rule` |
+| 5 | SSH | `ssh` |
+| 6 | Git ignores bare repositories | `git system config` |
+| 7 | Claude Code, root-owned | `tools`, `claude version` |
+| 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
+| 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
+| 10 | The session units | `units`, `socket` |
+| 11 | The managed settings | `managed settings` |
+| 12 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
+| 13 | The template, and its first baseline | `template`, `session service` |
+| 14 | GitHub: `<owner>/<repo>` (one per repository) | `rulesets`, `tag ruleset`, `approving reviews`, `secrets`, `environments`, `interaction limits`, `workflow permissions`, `checks: write`, `integration branch`, `labels` |
+| 15 | Notifications | not checked: `doctor` cannot see a phone |
+| 16 | The runbook | not checked: the runbook is the owner's text |
+| 17 | The full check, then the first run | this is the check |
 
 **What the steps settle, decided with the owner (2026-11-26).**
 - **The reminder (decision 3)** that neither token may write Administration, Workflows, Secrets or
-  Actions is in step 7 only, with the step that creates the tokens: a token cannot report its own
+  Actions is in step 8 only, with the step that creates the tokens: a token cannot report its own
   permissions, so no `doctor` row can check it.
 - **The deploy keys (decision 5)** come from `[home] deploy_keys` ([05](05-configuration.md#home)):
-  the aliases, the `.ssh/config` and `insteadOf` lines of step 12, the key files of step 7 and the
-  clones of step 8 are filled in from it.
+  the aliases, the `.ssh/config` and `insteadOf` lines of step 13, the key files of step 8 and the
+  clones of step 9 are filled in from it.
 - **The admin's sudo step's lockout guard (Decided, final review):** before it removes the cloud-init sudo rule,
   prose says to give the admin a password (`sudo passwd <admin>`) and check the admin's group
   (`groups <admin>`); after `visudo -c`, to test `sudo -k; sudo true` in a new login. They are prose,
   not commands, so the container test's unattended run is unchanged.
-- **The first clone (decision 6, step 8)** uses a temporary copy of the repository's deploy key. The
+- **The first clone (decision 6, step 9)** uses a temporary copy of the repository's deploy key. The
   build user makes it with `mktemp` (`0600`), `sudo cat` fills it, and it is removed after the clone.
   No new exposure: every session already gets the same key, and a running session has its own
   `/tmp`. GitHub's host keys come from `gh api meta`, never trusted on first use: the clone's
   `GIT_SSH_COMMAND` carries `-o StrictHostKeyChecking=yes`, and `sudo -u <builder> test -s` on the
   known-hosts file follows the `gh api meta` line, so an empty file (a failed `gh api meta`) stops
   there instead of ending in a yes/no prompt.
-- **The runbook (decision 7, step 15)**: `setup` prints the names the runbook must use (the base,
+- **The runbook (decision 7, step 16)**: `setup` prints the names the runbook must use (the base,
   integration and area branches, the issue title prefix, the four labels, and the rule that only the
   owner's comments are followed). A skeleton printed by `setup` is a later plan
   (`TODO/2026-11-26-plan-4c-carried.md`); [10](10-open-questions.md), question 4, stays **Open**.
@@ -1196,12 +1199,12 @@ signing key); a test pins that every such block has one.
   (`tests/container/README.md`).
 
 **Rulings made during the build (Decided, plan 4c build).**
-- **R4, the worktrees (step 8):** no deploy key clones the worktrees folder, so the step prints
+- **R4, the worktrees (step 9):** no deploy key clones the worktrees folder, so the step prints
   `sudo -u <builder> mkdir -p <path>` for every checkout no deploy key clones, before the ACL lines,
   since the default ACL needs an existing folder.
-- **R5, the owner's `gh` login (steps 8 and 9; **Decided**, the owner, 2026-11-26):** the owner's
+- **R5, the owner's `gh` login (steps 9 and 10; **Decided**, the owner, 2026-11-26):** the owner's
   REST calls and `gh api meta` need `gh` logged in as the owner in the admin's shell on the server
-  (`gh auth login`), and the login stays there during setup, from step 7 to the last GitHub step,
+  (`gh auth login`), and the login stays there during setup, from step 8 to the last GitHub step,
   which ends with `gh auth logout --hostname github.com --user <owner-login>` (`--user` exists in
   the installed gh, checked 2026-11-26 with `gh auth logout --help`; it ends only the owner's login,
   so the driver's token, stored in the driver's own home, is never touched).

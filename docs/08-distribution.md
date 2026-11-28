@@ -1,42 +1,51 @@
 # 08 Distribution
 
 **Decided:** factoryctl lives in its own repository in the Consultologist organisation; GitHub Actions
-builds and releases it; it installs from an apt repository, so that making, building, releasing,
-downloading and using are one pipeline. **Proposed:** the details below.
+builds and releases it; a second repository, `Consultologist/packages`, publishes it as an apt
+repository, so that making, building, releasing, downloading and using are one pipeline. The details
+below are as built (plan 5).
 
 ## The pipeline
 
+Two repositories. factoryctl's releases are **fetched** by the packages repository, which holds the
+signing key: a project holds no key and no write access to it.
+
 ```
- a PR merged into main          a tag vX.Y.Z pushed (by the owner)
-        │                                  │
-        ▼                                  ▼
-   CI: fmt, clippy,               release workflow:
-   test, build                      build x86_64 (and arm64) Linux binaries
-                                    package .deb files (cargo-deb)
-                                    create the GitHub release, attach the .debs and checksums
-                                    add the .debs to the apt repository (reprepro)
-                                    sign the indexes with the apt key
-                                    publish to GitHub Pages ─────▶ apt.consultologist.ai
-                                                                        │
-                                                       servers: apt update && apt upgrade
+ Consultologist/factoryctl                              Consultologist/packages (public, MIT)
+ ─────────────────────────                              ─────────────────────────────────────
+ a PR merged into main                                  publish workflow, daily and on demand
+        │                                               (`gh workflow run publish --repo
+        ▼                                                Consultologist/packages`):
+   CI: fmt, clippy, test,                                 fetch every listed project's releases
+   the .deb built and installed                           check each .deb's `Package:` name and the
+   in a fresh Ubuntu 26.04                                release's SHA256SUMS; refuse anything else
+                                                          rebuild the whole index from nothing
+ a tag vX.Y.Z pushed (the owner's, on main)               sign it with the apt key
+        │                                                 publish to GitHub Pages
+        ▼                                                         │
+   release workflow: refuses a tag that is not                    ▼
+   v<Cargo.toml version> or not on main; makes a    packages.consultologist.ai
+   draft, uploads the assets, publishes it ────────▶ servers: apt update && apt upgrade
 ```
 
 ## The repository
 
-| | Proposed, unless marked |
+| | |
 |---|---|
 | name | `Consultologist/factoryctl` (**Decided**) |
-| visibility | **Decided:** **private** until it is ready, then public: on GitHub's Free plan, GitHub Pages (the apt repository) and branch rulesets both need a public repository |
+| visibility | **Decided:** **private** until it is ready, then public: on GitHub's Free plan, GitHub Pages and branch rulesets both need a public repository |
+| licence | **Decided (2026-11-28):** `AGPL-3.0-or-later` (`LICENSE`) |
 | `main` | protected by a ruleset: pull request, required checks, no force push |
-| layout | a Cargo workspace or a single crate; `docs/` (these documents); `.github/workflows/` |
-| licence | to decide ([10](10-open-questions.md)) |
+| layout | a single crate; `docs/` (these documents); `packaging/` (what the `.deb` installs); `scripts/build-deb.sh`; `.github/workflows/` |
 
 ## CI (on every pull request)
 
 - `cargo fmt --check`
-- `cargo clippy -- -D warnings`
-- `cargo test` (the gate and guard tables of [06](06-safety.md))
-- a `.deb` build, so packaging breaks show before a release
+- `cargo clippy --all-targets -- -D warnings`, with and without `--features panic-test`
+- `cargo test`, with and without `--features panic-test` (the gate and guard tables of [06](06-safety.md))
+- the `package` job: `scripts/build-deb.sh` builds the `.deb` (cargo-deb 3.8.0), and `tests/package/`
+  installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, upgrade, remove,
+  purge, the folders' modes), so packaging breaks show before a release
 
 ## Releases
 
@@ -45,49 +54,102 @@ downloading and using are one pipeline. **Proposed:** the details below.
   in the number before anyone upgrades ([below](#what-counts-as-breaking)).
 - **Tags are the owner's**, one per release, on `main`. GitHub immutable releases mean a tag can
   never be reused: a fix is a new version.
-- **Targets:** `x86_64-unknown-linux-gnu` (the M39 server). `aarch64` if an ARM server is ever used
-  ([10](10-open-questions.md)).
-- **Release assets:** the `.deb` per architecture, a plain binary per architecture, and
-  `SHA256SUMS`.
+- **The release workflow refuses before making anything** when the tag is not `v<Cargo.toml
+  version>`, or when the tagged commit is not on `main`. It makes a draft, uploads every asset, then
+  publishes, because immutable releases accept no assets later.
+- **Targets:** `x86_64-unknown-linux-gnu` (the M39 server) only; an arm64 package only if an ARM
+  server is ever used ([10](10-open-questions.md)).
+- **Release assets:** `factoryctl_<version>-1_amd64.deb` (cargo-deb's name),
+  `factoryctl-<version>-x86_64-linux` (the stripped binary) and `SHA256SUMS`.
 
 ## The `.deb`
 
-Built with `cargo-deb`. It installs:
+Built with `cargo-deb` (3.8.0) by `scripts/build-deb.sh`; the metadata is `[package.metadata.deb]`
+in `Cargo.toml` and the files are under `packaging/`. Maintainer: `Consultologist
+<noreply@consultologist.ai>`. It installs:
 
 | Path | What |
 |---|---|
 | `/usr/bin/factoryctl` | the binary, root-owned |
-| `/etc/factoryctl/builds/` | created empty, root-owned (configs go here) |
-| `/usr/share/doc/factoryctl/` | the README, these docs, the licence |
-| `/usr/share/bash-completion/completions/factoryctl` | completions (proposed) |
-| `/usr/share/factoryctl/factoryctl-session.socket` and `factoryctl-session@.service` | the templates of the session service; `factoryctl init` writes each build's socket and service from them into `/etc/systemd/system/` ([07](07-build-server.md#the-session-service)) |
-| `/var/lib/factoryctl/` | created empty, root-owned `0700`: the baselines of the session service's root step |
+| `/usr/lib/systemd/user/factoryctl-driver@.service` | the driver's user unit ([04](04-commands.md)); it is not enabled |
+| `/usr/lib/sysusers.d/factoryctl.conf` | `g factoryctl-drivers -`: the system group whose members may open the session socket; `postinst` applies it |
+| `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step) and `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) |
+| `/usr/share/man/man1/factoryctl*.1` | 40 man pages, one per command and mode, generated from `clap` (`clap_mangen`); a test fails when a subcommand has none |
+| `/usr/share/bash-completion/completions/factoryctl`, `/usr/share/zsh/vendor-completions/_factoryctl`, `/usr/share/fish/vendor_completions.d/factoryctl.fish` | completions (`clap_complete`); the hidden `session` and `guard` are left out |
+| `/usr/share/doc/factoryctl/` | the README, the licence, and `docs/` (these documents) |
+| `/usr/share/doc/factoryctl/examples/` | reference copies of the session service's socket and service templates, with a `README` saying so. **`init units` does not read them:** it renders from the templates compiled into the binary, so a package file cannot change what a build's units say |
 
-The package also creates the system group `factoryctl-drivers` (in its `postinst`), whose members may open the session socket. It does not create the accounts, add anyone to the group, or write or enable a build's socket: those are the admin's steps (`factoryctl init` and what `factoryctl setup` prints).
+**No folder is shipped in the `.deb`.** cargo-deb 3.8.0 cannot ship empty directories, so the
+`tmpfiles.d` file makes all four, which means `dpkg -S` does not name them. The credentials folder
+needs its group to exist before it is made, which `postinst` arranges (sysusers first, then
+tmpfiles). An existing folder, such as an old `0700` credentials folder, is never widened by an
+upgrade: that stays `init credentials`' job, after its entry check.
 
-**Depends:** `git`, `gh` (the GitHub CLI package, from GitHub's own apt repository), `openssh-client`.
+The package **does** what it owns: the group, the folders, and the files in place. It **does not**
+create the accounts, put anyone in the group, put credentials anywhere, or write or enable a build's
+units: those are the admin's steps (`factoryctl init` and what `factoryctl setup` prints). It does
+not use cargo-deb's `systemd-units` table either, which would also enable and start units.
+
+**Depends:** `$auto` (the libraries the binary links, `libc6`), `git`, `gh` (the GitHub CLI package,
+from GitHub's own apt repository), `openssh-client`, `procps`, `systemd`, `debconf`.
 **Recommends:** `jq` (only for people's own use; factoryctl parses JSON itself). Claude Code is not a
 Debian package; `doctor` checks for it instead.
 
-## The apt repository
+**Removing and purging.** Removing the package keeps the admin's data. A purge asks a debconf
+question, `factoryctl/purge-data` (boolean, default no, asked at every purge), whose text lists the
+paths and says it deletes the build configs, the tokens and keys, and the baselines, and that the
+rendered units in `/etc/systemd/system/`, the accounts and the driver's state are not touched.
 
-**Proposed:** static files on GitHub Pages, at `apt.consultologist.ai`.
+- **No, or no terminal** (`DEBIAN_FRONTEND=noninteractive`): `postrm` prints what it kept and how to
+  remove it: `factoryctl: kept /etc/factoryctl, /var/lib/factoryctl and the group
+  factoryctl-drivers.` then `To remove them: sudo rm -r /etc/factoryctl /var/lib/factoryctl && sudo
+  groupdel factoryctl-drivers`.
+- **Yes:** it removes nothing while any `factoryctl` process runs (a run in progress), and says so.
+  Otherwise it removes `/etc/factoryctl` and `/var/lib/factoryctl`, and the group only after both
+  folders are gone, and prints what it removed.
+- The messages go to standard error: under debconf, standard output is the pipe to the frontend.
 
-- **Tooling:** `reprepro` keeps the pool and the indexes; the release workflow adds the new `.deb`s
-  and pushes the result to a `gh-pages` branch (or a Pages artifact).
-- **Signing:** a GPG key used **only** for the apt repository, its private half an Actions secret
-  in a `release` environment (so only the release workflow can use it), its public half published at
-  `https://apt.consultologist.ai/key.gpg`. Not the owner's commit-signing key and not the build
-  server's.
+## The packages repository
+
+**Decided (2026-11-28):** a separate public repository, `Consultologist/packages` (MIT), owns the
+apt repository, served as static files by GitHub Pages at **`packages.consultologist.ai`** (DNS and
+the domain's verification are done). Other projects of the organisation can be listed there later.
+
+- **Publishing fetches, and runs daily and on demand** (a `schedule` and a `workflow_dispatch`).
+  After a tag, the owner runs `gh workflow run publish --repo Consultologist/packages`, or waits for
+  the daily run. There is no signal from factoryctl: a project holds no write access to `packages`.
+  A signal from the release (a `repository_dispatch`, a token or a GitHub App) is recorded for a
+  later version in `TODO/v2/release-signal.md`.
+- **What it checks:**
+  - Each listed project is fetched with its allowed package names. A `.deb` whose `Package:` field is
+    not on that project's list is refused.
+  - So is any file whose checksum is not in the release's `SHA256SUMS`.
+  - Draft and pre-release releases are ignored.
+  - Any refusal fails the whole run, so the live site is never replaced by a partial one.
+  - The index is rebuilt from nothing on every run, from every release.
+- **Signing:** a GPG key used **only** for the apt repository: RSA 4096, SHA-512 digests, signing
+  only, expiring in two years. apt on Ubuntu 26.04 (3.2.1) depends on `gpgv` and asserts
+  `>=rsa2048,ed25519,ed448`. Its armored private half is the secret `APT_SIGNING_KEY` of the
+  `github-pages` environment of `Consultologist/packages`, restricted to `main`; its public half is
+  published unarmored at `https://packages.consultologist.ai/key.gpg`. Not the owner's
+  commit-signing key and not the build server's.
 - **Suite and component:** `stable main`.
-- **DNS:** one `CNAME` record, `apt.consultologist.ai` → `consultologist.github.io`, and the custom
-  domain set on the Pages site with HTTPS enforced. This is the owner's step.
 
-**Installing on a server:**
+**Installing on a server** (this is `factoryctl setup`'s first step; `gh` first, since the package
+depends on it):
 ```bash
-curl -fsSL https://apt.consultologist.ai/key.gpg | sudo tee /etc/apt/keyrings/consultologist.gpg >/dev/null
-echo "deb [signed-by=/etc/apt/keyrings/consultologist.gpg] https://apt.consultologist.ai stable main" \
-  | sudo tee /etc/apt/sources.list.d/consultologist.list
+# GitHub's lines for gh, from https://github.com/cli/cli/blob/trunk/docs/install_linux.md (checked 2026-11-28),
+# without that page's last two lines (apt update, apt install gh), which the last line here does.
+(type -p wget >/dev/null || (sudo apt update && sudo apt install wget -y)) \
+	&& sudo mkdir -p -m 755 /etc/apt/keyrings \
+	&& out=$(mktemp) && wget -nv -O$out https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+	&& cat $out | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null \
+	&& sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+	&& sudo mkdir -p -m 755 /etc/apt/sources.list.d \
+	&& echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+
+curl -fsSL https://packages.consultologist.ai/key.gpg | sudo tee /etc/apt/keyrings/consultologist.gpg >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/consultologist.gpg] https://packages.consultologist.ai stable main" | sudo tee /etc/apt/sources.list.d/consultologist.list
 sudo apt update && sudo apt install factoryctl
 ```
 After that, a new release arrives with `apt upgrade`, run by the admin user.
@@ -95,6 +157,24 @@ After that, a new release arrives with `apt upgrade`, run by the admin user.
 **Why not a PPA:** a Launchpad PPA lives on Launchpad's domain (so it cannot be
 `ppa.consultologist.ai`) and builds from source on Launchpad's servers, which is awkward for a Rust
 program with crates to vendor. A signed apt repository of our own gives the same `apt install`.
+
+### The owner's steps to the first release
+
+Nothing here can be done by an agent: each needs the owner's account, key or word.
+
+1. **Generate the apt key:** `gpg --quick-generate-key "Consultologist packages" rsa4096 sign 2y`,
+   with SHA-512 digests (set `personal-digest-preferences SHA512` in the gpg configuration used for
+   it).
+2. **Store its armored private half** (`gpg --armor --export-secret-keys <key>`) as the secret
+   `APT_SIGNING_KEY` of the `github-pages` environment of `Consultologist/packages`.
+3. **Restrict that environment to `main`** (a deployment branch rule).
+4. **Set Pages' source to GitHub Actions**, with the domain `packages.consultologist.ai`.
+5. **Merge both pull requests** (factoryctl's and `packages`'), and run the publish workflow once by
+   hand (`gh workflow run publish --repo Consultologist/packages`), then **enforce HTTPS** in Pages.
+6. **Tag `v0.1.0` on `main`** (`git tag -s v0.1.0`), push the tag, and when the release is made run
+   the publish workflow by hand again.
+7. **Install on the server** with `setup`'s first step, then run the server checks 1, 3, 4 and 5 of
+   `TODO/2026-11-27-plan-4d-carried.md` (the `PrivateDevices=yes` session check first).
 
 ## Upgrading during a build
 

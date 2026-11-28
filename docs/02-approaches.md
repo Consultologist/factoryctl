@@ -41,14 +41,16 @@ An apt repository is static files (the `.deb` packages, and signed `Release`/`In
 
 | Option | For | Against |
 |---|---|---|
-| **GitHub Pages at `apt.consultologist.ai`** | free; built and published by the same Actions workflow; one DNS record | public only (fine: the repository is public) |
+| **GitHub Pages at `packages.consultologist.ai`** | free; built and published by an Actions workflow; one DNS record | public only (fine: the repository is public) |
 | Azure Storage static website | the owner already uses Azure | storage, identity and CDN set-up for no gain |
 | A hosted service (Cloudsmith or similar) | they host and sign | another account; the signing key is theirs |
 | A Launchpad PPA | the familiar `add-apt-repository ppa:…` | lives on Launchpad's domain, so it cannot be `ppa.consultologist.ai`; builds from source on Launchpad, awkward for Rust |
 
-**Proposed:** GitHub Pages at `apt.consultologist.ai`, signed with a key used only for the apt
-repository. Other names considered: `repo.consultologist.ai/apt/`, `ppa.consultologist.ai`. A
-subdomain of its own suits Pages best. See [08](08-distribution.md).
+**Decided (2026-11-28):** GitHub Pages at `packages.consultologist.ai`, from a separate public
+`Consultologist/packages` repository that fetches the releases and holds the signing key (a key used
+only for the apt repository), so that no project holds a key or write access to it. Other names
+considered: an `apt.` subdomain (first proposed), `repo.consultologist.ai/apt/`,
+`ppa.consultologist.ai`. A subdomain of its own suits Pages best. See [08](08-distribution.md).
 
 ## Calling GitHub
 
