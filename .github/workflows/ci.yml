@@ -8,6 +8,8 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       # Pinned to a full commit SHA: the organisation requires it (sha_pinning_required).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -22,6 +24,8 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
@@ -31,7 +35,8 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck packaging/debian/postinst packaging/debian/postrm packaging/debian/config
+          shellcheck packaging/debian/postinst packaging/debian/postrm packaging/debian/config scripts/build-deb.sh tests/package/run.sh
+          shellcheck -s bash tests/package/check.sh
       - run: scripts/build-deb.sh
       # Two fresh containers: the rows, then the one row that needs a mount point.
       - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb main

@@ -90,14 +90,14 @@ if [ "$(mode_of $u)" = "644 root:root" ] && grep -qx 'ExecStart=/usr/bin/factory
     && grep -qx 'KillMode=mixed' $u; then pass driver_unit; else fail driver_unit "$(mode_of $u)"; fi
 
 # man
-if [ -z "$(man -w factoryctl 2>/dev/null | grep -v '\.gz$')" ] && [ -n "$(man -w factoryctl 2>/dev/null)" ] \
+if man -w factoryctl 2>/dev/null | grep -q '\.gz$' \
     && man -w factoryctl-stop-abort 2>/dev/null | grep -q '\.gz$' && MANWIDTH=200 man factoryctl 2>/dev/null | col -b | grep -q 'EXIT STATUS'; then
     pass man
 else fail man "pages or EXIT STATUS missing"; fi
 
 # lintian
 lout=$(lintian --fail-on error "$deb" 2>&1); lrc=$?
-echo "$lout" | sed 's/^/  lintian: /'
+while IFS= read -r l; do echo "  lintian: $l"; done <<<"$lout"
 if [ $lrc -eq 0 ]; then pass lintian; else fail lintian "errors"; fi
 
 # docs
@@ -120,26 +120,32 @@ if [ -f /usr/share/bash-completion/completions/factoryctl ] && [ -f /usr/share/z
     pass completions
 else fail completions "file missing or bash cannot load"; fi
 
-# folders_created_once
-chmod 0750 /etc/factoryctl/builds; chmod 0700 /etc/factoryctl/credentials
-apt-get install -y --reinstall "$deb" >/dev/null 2>&1; systemd-tmpfiles --create
-if [ "$(stat -c %a /etc/factoryctl/builds)" = 750 ] && [ "$(stat -c %a /etc/factoryctl/credentials)" = 700 ]; then
-    pass folders_created_once
-else fail folders_created_once "builds $(stat -c %a /etc/factoryctl/builds), credentials $(stat -c %a /etc/factoryctl/credentials)"; fi
-chmod 0755 /etc/factoryctl/builds; chmod 0710 /etc/factoryctl/credentials
+# folders_created_once: all four creation-only folders keep a tightened mode over a reinstall
+fo="/etc/factoryctl /etc/factoryctl/builds /var/lib/factoryctl /etc/factoryctl/credentials"
+chmod 0750 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /etc/factoryctl/credentials; chmod 0500 /var/lib/factoryctl
+t0=$(stat -c %Z /usr/bin/factoryctl); sleep 1
+if ! rout=$(apt-get install -y --reinstall "$deb" 2>&1) || ! tout=$(systemd-tmpfiles --create 2>&1); then
+    fail folders_created_once "reinstall or tmpfiles failed: ${rout:-}${tout:-}"
+elif [ "$(stat -c %Z /usr/bin/factoryctl)" = "$t0" ]; then
+    fail folders_created_once "the reinstall did not replace the binary"
+else
+    got=$(for d in $fo; do stat -c %a "$d"; done | tr '\n' ' ')
+    if [ "$got" = "750 750 500 700 " ]; then pass folders_created_once; else fail folders_created_once "modes after: $got"; fi
+fi
+chmod 0755 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /var/lib/factoryctl; chmod 0710 /etc/factoryctl/credentials
 
-# upgrade_keeps_state
+# reinstall_keeps_state
 state
 before=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
-apt-get install -y --reinstall "$deb" >/dev/null 2>&1
+apt-get install -y --reinstall "$deb" >/dev/null 2>&1; irc=$?
 after=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
-if [ "$before" = "$after" ] && has "$before" tester; then pass upgrade_keeps_state; else fail upgrade_keeps_state "changed: $before / $after"; fi
+if [ $irc -eq 0 ] && [ "$before" = "$after" ] && has "$before" tester; then pass reinstall_keeps_state; else fail reinstall_keeps_state "install status $irc, changed: $before / $after"; fi
 
 # existing_group_kept (a group made before the package is installed)
 apt-get remove -y factoryctl >/dev/null 2>&1; reset
 groupadd -g 1500 factoryctl-drivers
-install_apt >/dev/null 2>&1
-if [ "$(getent group factoryctl-drivers | cut -d: -f3)" = 1500 ]; then pass existing_group_kept; else fail existing_group_kept "gid changed"; fi
+install_apt >/dev/null 2>&1; irc=$?
+if [ $irc -eq 0 ] && [ "$(getent group factoryctl-drivers | cut -d: -f3)" = 1500 ]; then pass existing_group_kept; else fail existing_group_kept "install status $irc or gid changed"; fi
 
 # remove_and_purge_keep_state
 state
