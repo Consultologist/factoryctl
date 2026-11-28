@@ -273,3 +273,75 @@ fn silence_failure_reported() {
     drop(watch);
     assert_eq!(*errors.lock().unwrap(), vec!["curl failed".to_string()]);
 }
+
+/// A clock the test moves.
+struct Moving(std::sync::Mutex<OffsetDateTime>);
+impl factoryctl::gate::run::Clock for Moving {
+    fn now(&self) -> OffsetDateTime {
+        *self.0.lock().unwrap()
+    }
+    fn sleep(&self, _d: std::time::Duration) {}
+}
+
+/// Waits (at most 5 s) until `rec` holds `n` notifications.
+fn wait_for(rec: &Rec, n: usize) {
+    for _ in 0..500 {
+        if rec.0.lock().unwrap().len() >= n {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("no {n} notifications: {:?}", rec.0.lock().unwrap());
+}
+
+/// The watch's later checks (not only its first): silence that begins after the thread has
+/// started fires once, stays quiet while it lasts over many checks, and an event re-arms it.
+/// The clock and the last event are the test's; the checks come every 5 ms.
+#[test]
+fn silence_watch_periodic_path() {
+    use std::sync::{Arc, Mutex};
+    let every = std::time::Duration::from_millis(5);
+    let rec = Arc::new(Rec(Default::default()));
+    let e0 = t("2026-11-23T00:00:00Z");
+    let last = Arc::new(Mutex::new(e0));
+    let clock = Arc::new(Moving(Mutex::new(e0 + Duration::hours(1))));
+    let l = last.clone();
+    let watch = SilenceWatch::start_every(
+        "m39",
+        rec.clone(),
+        Arc::new(move || *l.lock().unwrap()),
+        6,
+        clock.clone(),
+        Arc::new(|_| {}),
+        every,
+    );
+    // Not silent yet: several checks pass, nothing is sent.
+    std::thread::sleep(every * 10);
+    assert!(rec.0.lock().unwrap().is_empty(), "sent before 6 hours");
+    // The silence reaches 6 hours after the thread started: the periodic check sends once.
+    *clock.0.lock().unwrap() = e0 + Duration::hours(7);
+    wait_for(&rec, 1);
+    // Many more checks of the same silence: no repeat.
+    std::thread::sleep(every * 10);
+    assert_eq!(
+        rec.0.lock().unwrap().len(),
+        1,
+        "repeated within one silence"
+    );
+    // An event re-arms it: not silent for the new event, then silent again, once more.
+    let e1 = e0 + Duration::hours(8);
+    *last.lock().unwrap() = e1;
+    *clock.0.lock().unwrap() = e1 + Duration::hours(1);
+    std::thread::sleep(every * 10);
+    assert_eq!(
+        rec.0.lock().unwrap().len(),
+        1,
+        "sent before the new silence"
+    );
+    *clock.0.lock().unwrap() = e1 + Duration::hours(7);
+    wait_for(&rec, 2);
+    std::thread::sleep(every * 10);
+    drop(watch);
+    let sent = rec.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+}
