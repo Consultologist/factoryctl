@@ -26,8 +26,21 @@ Facts the account steps rely on. Checked 2026-11-27 in the test container (Ubunt
 ## `Unattended-Upgrade::Automatic-Reboot` spellings (plan 4d, Task 9)
 
 `doctor`'s `automatic reboot` row warns on any value apt reads as true, case ignored: `yes`, `true`,
-`with`, `on`, `enable`, `1`. The list follows apt-pkg's `StringToBool` (from the source, not run on
-a server): *to verify* on the server with `apt-config dump` and each spelling.
+`with`, `on`, `enable`, `1`. The list follows apt-pkg's `StringToBool`.
+
+Checked on the build server on 2026-11-27 (Ubuntu 26.04.1 LTS, apt 3.2.1ubuntu0.1, unattended-upgrades
+2.12ubuntu9), without root and without changing the server: each value was written to a scratch
+file and read with `apt-config -c <file> shell R Unattended-Upgrade::Automatic-Reboot/b`, which
+prints the value as apt's boolean.
+
+| Value | apt reads it as |
+|---|---|
+| `true`, `True`, `TRUE`, `yes`, `on`, `with`, `enable`, `1` | true |
+| `false`, `no`, `off`, `0`, `maybe`, `2`, `-1`, `""`, `" yes"`, `"Yes "` | false |
+
+So the row's list is exact: case is ignored, any other word or number is false, and a value with
+spaces around it is false (the row does not trim either, so it agrees). The server sets no
+`Automatic-Reboot` key.
 
 ## A group added to a user whose processes run (plan 4d, final review)
 

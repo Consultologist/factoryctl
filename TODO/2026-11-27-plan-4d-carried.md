@@ -25,10 +25,14 @@ GitHub, each item becomes an issue there and this file is deleted.
 Placeholders only: `<driver>` is the driver user, `<uid>` its user id, `<build>` a build. Do the first
 one first.
 
+Check 2 is done (2026-11-27, `reference/debian-notes.md`). Checks 1, 3, 4 and 5 need factoryctl
+installed on the server and root, so they run when plan 5's `.deb` is installed there (the owner's
+decision, 2026-11-27).
+
 | # | Check | How | If it fails |
 |---|---|---|---|
 | 1 | Real Claude Code, Node and Chromium under `PrivateDevices=yes` | start one short real session: `factoryctl run foreground <build>` on a small test build | switch the session unit to `TemporaryFileSystem=/dev/shm` (owner ruling R7's fallback) |
-| 2 | apt's spellings of true | set `Unattended-Upgrade::Automatic-Reboot "on";` and then `"1"` in a scratch file under `/etc/apt/apt.conf.d/`, run `apt-config dump \| grep -i Automatic-Reboot`, then remove the file | low stakes (the row only warns): make the row accept the spelling apt printed |
+| 2 | apt's spellings of true | **Done 2026-11-27:** `apt-config -c <scratch file> shell R Unattended-Upgrade::Automatic-Reboot/b` for each spelling, no root needed; the row's list matches apt exactly (`reference/debian-notes.md`) | — |
 | 3 | A lingering driver user gets `factoryctl-drivers` after a restart | `grep Groups /proc/$(pgrep -u <driver> -f 'systemd --user')/status` before and after `sudo systemctl restart user@<uid>.service` | change the printed advice (`init accounts`, `setup`) to say the user manager must be restarted or the account logged in again |
 | 4 | The stop timeout behind `KillMode=mixed` | `systemctl show factoryctl-driver@<build> -p TimeoutStopUSec` | if too short for a merge, set `TimeoutStopSec=` in the driver unit |
 | 5 | The `remote` and `automatic reboot` rows | `sudo factoryctl doctor <build>` | fix what the rows report |
@@ -56,8 +60,10 @@ Each is *to verify* with the real thing; the container cannot show it (docs/10, 
 - [ ] **Added by plan 4d:** real Claude Code, Node and Chromium running under `PrivateDevices=yes`
       (the container has a stub `claude` and no Node: X5 skips Node; ruling S3). If one needs a
       device node, the fallback is R7's, found on the server (`reference/systemd-notes.md`).
-- [ ] **Added by plan 4d:** apt's true spellings for `Automatic-Reboot` values (ruling S12), and
-      the `remote` and `automatic reboot` rows on a real server.
+- [x] **Added by plan 4d:** apt's true spellings for `Automatic-Reboot` values (ruling S12). Done
+      (2026-11-27, on the build server: `reference/debian-notes.md`).
+- [ ] **Added by plan 4d:** the `remote` and `automatic reboot` rows on a real server (server check
+      5, at plan 5's install).
 - [ ] **Added by plan 4d:** `real_capture_drain_grace` is tight by nature: the test needs the
       child to end within the 0.5 s grace of the deadline. A `DRAIN_GRACE` seam would loosen it; a
       wide-margin sibling test exists (Task 11).
