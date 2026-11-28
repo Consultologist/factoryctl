@@ -273,11 +273,6 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
-        name: "gh",
-        run: gh_program,
-        read_only: true,
-    },
-    Check {
         name: "settings drop-ins",
         run: settings_drop_ins,
         read_only: true,
@@ -285,6 +280,11 @@ const CHECKS: &[Check] = &[
     Check {
         name: "credentials",
         run: credentials,
+        read_only: true,
+    },
+    Check {
+        name: "gh",
+        run: gh_program,
         read_only: true,
     },
     Check {
@@ -353,9 +353,9 @@ pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
     "claude version",
-    "gh",
     "settings drop-ins",
     "credentials",
+    "gh",
     "checkout",
     "driver token",
     "stop file",

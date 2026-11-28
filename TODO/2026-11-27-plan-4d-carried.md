@@ -16,7 +16,7 @@ GitHub, each item becomes an issue there and this file is deleted.
       tests/container/run.sh`, row 13 of plan 3c) (the 3c and 4b notes).
 - [x] **Whether `run`, `status` and `rulings` should verify `/usr/bin/gh`** as `doctor` does
       (`probe::verified`). Done (owner, 2026-11-27): `run` checks it at startup, the `gh` row
-      after `claude version` (also a row of `doctor`'s run section); `status` and `rulings`, read-only
+      after `credentials` (also a row of `doctor`'s run section); `status` and `rulings`, read-only
       views, do not.
 - [ ] **Review the controller's rulings S1 to S12** below, and R5's name `stop_abort`.
 
@@ -28,7 +28,7 @@ one first.
 | # | Check | How | If it fails |
 |---|---|---|---|
 | 1 | Real Claude Code, Node and Chromium under `PrivateDevices=yes` | start one short real session: `factoryctl run foreground <build>` on a small test build | switch the session unit to `TemporaryFileSystem=/dev/shm` (owner ruling R7's fallback) |
-| 2 | apt's spellings of true | set `on` and then `1` for `APT::Periodic::...`'s automatic-reboot key in a scratch file under `/etc/apt/apt.conf.d/`, run `apt-config dump \| grep -i Automatic-Reboot`, then remove the file | low stakes (the row only warns): make the row accept the spelling apt printed |
+| 2 | apt's spellings of true | set `Unattended-Upgrade::Automatic-Reboot "on";` and then `"1"` in a scratch file under `/etc/apt/apt.conf.d/`, run `apt-config dump \| grep -i Automatic-Reboot`, then remove the file | low stakes (the row only warns): make the row accept the spelling apt printed |
 | 3 | A lingering driver user gets `factoryctl-drivers` after a restart | `grep Groups /proc/$(pgrep -u <driver> -f 'systemd --user')/status` before and after `sudo systemctl restart user@<uid>.service` | change the printed advice (`init accounts`, `setup`) to say the user manager must be restarted or the account logged in again |
 | 4 | The stop timeout behind `KillMode=mixed` | `systemctl show factoryctl-driver@<build> -p TimeoutStopUSec` | if too short for a merge, set `TimeoutStopSec=` in the driver unit |
 | 5 | The `remote` and `automatic reboot` rows | `sudo factoryctl doctor <build>` | fix what the rows report |
