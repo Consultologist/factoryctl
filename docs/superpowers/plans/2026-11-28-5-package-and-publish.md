@@ -46,8 +46,8 @@ and `TODO/2026-11-27-plan-4d-carried.md`.
 - `cargo-deb` is installed in CI as `cargo install cargo-deb --version 3.8.0 --locked`. No new
   runtime dependency.
 - The licence is `AGPL-3.0-or-later` (the owner, 2026-11-28). `LICENSE` already holds the text.
-- The domain is `packages.consultologist.ai` (the owner, 2026-11-28). It replaces the first
-  proposal, an `apt.` subdomain, everywhere.
+- The domain is `packages.consultologist.ai` (the owner, 2026-11-28). It replaces
+  `apt.consultologist.ai` everywhere.
 - Public-safe:
   - no key ids, fingerprints, server addresses or personal emails in any file;
   - the apt key's public half is published as a file, never its id in text;
@@ -403,7 +403,7 @@ and `TODO/2026-11-27-plan-4d-carried.md`.
     - "The apt repository" moved under "The packages repository", with R5–R7;
     - the install lines;
     - the owner's steps (Task 7's list).
-  - **Everywhere:** the first proposal, an `apt.` subdomain → `packages.consultologist.ai`.
+  - **Everywhere:** `apt.consultologist.ai` → `packages.consultologist.ai`.
   - `grep -rn "apt\.consultologist" --exclude-dir=target .` returns nothing.
 - [ ] **Step 5: Run** the four CI commands: pass. **Commit** in two: `setup: the first step installs
   factoryctl`, then `docs: the package, the packages repository, the licence`.
