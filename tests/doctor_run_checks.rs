@@ -146,6 +146,25 @@ fn good_gh(cfg: &BuildConfig) -> FakeGh {
     f
 }
 
+/// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
+/// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+fn fake_tools(tmp: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp.join("tools");
+    let bin = root.join("usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mut cur = root.clone();
+    for part in ["", "usr", "usr/bin"] {
+        cur = root.join(part);
+        std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = cur;
+    let gh = bin.join("gh");
+    std::fs::write(&gh, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
 struct World {
     _tmp: tempfile::TempDir,
     cfg: BuildConfig,
@@ -155,6 +174,8 @@ struct World {
     files: common::FakeFiles,
     drop_ins: PathBuf,
     accepted: PathBuf,
+    gh_program: PathBuf,
+    tool_root: PathBuf,
 }
 
 impl World {
@@ -171,6 +192,8 @@ impl World {
             files: common::FakeFiles::default(),
             drop_ins: tmp.path().join("managed-settings.d"),
             accepted: tmp.path().join("claude-version"),
+            gh_program: PathBuf::from("/usr/bin/gh"),
+            tool_root: fake_tools(tmp.path()),
             cfg,
             _tmp: tmp,
         }
@@ -200,6 +223,9 @@ impl World {
             drop_ins: &self.drop_ins,
             accepted_root: &self.accepted,
             accepted_owner: nix::unistd::getuid().as_raw(),
+            gh_program: &self.gh_program,
+            tool_root: &self.tool_root,
+            tool_owner: nix::unistd::getuid().as_raw(),
         }
     }
 }
@@ -232,7 +258,7 @@ fn all_pass_gives_every_name() {
         .map(|n| format!("✓ {n}\n"))
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
-    assert_eq!(READ_ONLY_CHECKS.len(), 15);
+    assert_eq!(READ_ONLY_CHECKS.len(), 16);
 }
 
 #[test]

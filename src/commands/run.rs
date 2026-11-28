@@ -212,6 +212,9 @@ pub(crate) fn with_real_preflight<T>(
         drop_ins: std::path::Path::new(crate::doctor::probe::MANAGED_DROP_INS),
         accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
         accepted_owner: 0,
+        gh_program: Path::new("/usr/bin/gh"),
+        tool_root: Path::new("/"),
+        tool_owner: 0,
     };
     f(&p)
 }

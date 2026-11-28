@@ -255,6 +255,25 @@ fn good_gh(cfg: &BuildConfig, o: &GhOpts) -> FakeGh {
     f
 }
 
+/// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
+/// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+fn fake_tools(tmp: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp.join("tools");
+    let bin = root.join("usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mut cur = root.clone();
+    for part in ["", "usr", "usr/bin"] {
+        cur = root.join(part);
+        std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = cur;
+    let gh = bin.join("gh");
+    std::fs::write(&gh, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
 struct World {
     _tmp: tempfile::TempDir,
     cfg: BuildConfig,
@@ -267,6 +286,8 @@ struct World {
     files: common::FakeFiles,
     drop_ins: PathBuf,
     accepted: PathBuf,
+    gh_program: PathBuf,
+    tool_root: PathBuf,
 }
 
 impl World {
@@ -294,6 +315,8 @@ impl World {
             files: common::FakeFiles::default(),
             drop_ins: tmp.path().join("managed-settings.d"),
             accepted: tmp.path().join("claude-version"),
+            gh_program: PathBuf::from("/usr/bin/gh"),
+            tool_root: fake_tools(tmp.path()),
             _tmp: tmp,
         }
     }
@@ -317,6 +340,9 @@ impl World {
             drop_ins: &self.drop_ins,
             accepted_root: &self.accepted,
             accepted_owner: nix::unistd::getuid().as_raw(),
+            gh_program: &self.gh_program,
+            tool_root: &self.tool_root,
+            tool_owner: nix::unistd::getuid().as_raw(),
         };
         preflight(&p, env, meta)
     }
@@ -692,6 +718,85 @@ fn settings_drop_ins_row() {
     std::os::unix::fs::symlink(&empty, &w.drop_ins).unwrap();
     let (errs, _) = w.refused();
     assert!(errs.iter().any(|e| e.contains("is a link")), "{errs:#?}");
+}
+
+#[test]
+fn gh_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let gh = w.tool_root.join("usr/bin/gh");
+    let set = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let refused_for = |w: &World, what: &str| {
+        w.starter.push_doctor(Ok((vec![], 0)));
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter().any(|e| e.contains("/usr/bin/gh was not run")
+                && e.contains(what)
+                && e.contains("root's and writable only by root")),
+            "{what}: {errs:#?}"
+        );
+    };
+    // Passes: root-owned in the table's sense (the test user's), writable by its owner only.
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let ok = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&ok, &no_env, &FakeMeta::good()).unwrap();
+    // The tool writable by group, then by others.
+    for mode in [0o775, 0o757] {
+        set(&gh, mode);
+        refused_for(&w, "writable by group or others");
+    }
+    set(&gh, 0o755);
+    // A folder above it writable by group, then by others.
+    for (dir, mode) in [("usr/bin", 0o775), ("usr", 0o757)] {
+        let d = w.tool_root.join(dir);
+        set(&d, mode);
+        refused_for(&w, "must be");
+        set(&d, 0o755);
+    }
+    // Owned by another user: the check is made against an owner the files do not have.
+    let mut other = World::new();
+    other.starter.push_doctor(Ok((vec![], 0)));
+    let p_owner = nix::unistd::getuid().as_raw() + 1;
+    let found = {
+        let g = good_gh(&other.cfg, &GhOpts::default());
+        let p = Preflight {
+            gh: &g,
+            starter: &other.starter,
+            probe: &other.probe,
+            tamper: &other.tamper,
+            cfg: &other.cfg,
+            paths: &other.paths,
+            config_path: &other.config_path,
+            lock_dir: &other.lock_dir,
+            files: &other.files,
+            drop_ins: &other.drop_ins,
+            accepted_root: &other.accepted,
+            accepted_owner: nix::unistd::getuid().as_raw(),
+            gh_program: &other.gh_program,
+            tool_root: &other.tool_root,
+            tool_owner: p_owner,
+        };
+        preflight(&p, &no_env, &FakeMeta::good()).err().unwrap()
+    };
+    assert!(
+        found
+            .problems
+            .iter()
+            .any(|e| e.contains("/usr/bin/gh was not run") && e.contains("owned by")),
+        "{:#?}",
+        found.problems
+    );
+    drop(found);
+    other.gh_program = PathBuf::from("/usr/bin/gone");
+    let g = good_gh(&other.cfg, &GhOpts::default());
+    other.starter.push_doctor(Ok((vec![], 0)));
+    let (errs, _) = other.refused_with(g, &FakeMeta::good());
+    assert!(
+        errs.iter().any(|e| e.contains("/usr/bin/gone was not run")),
+        "{errs:#?}"
+    );
 }
 
 #[test]

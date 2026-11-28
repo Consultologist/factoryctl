@@ -158,6 +158,12 @@ pub struct Preflight<'a> {
     pub accepted_root: &'a Path,
     /// Who must own the record and its folder: 0 in production.
     pub accepted_owner: u32,
+    /// The `gh` program the driver runs, checked by the `gh` row: `/usr/bin/gh` in production.
+    pub gh_program: &'a Path,
+    /// Where `gh_program` is looked for: `/` in production, a test's folder in tests.
+    pub tool_root: &'a Path,
+    /// Who `gh` and its folders must belong to: 0 in production.
+    pub tool_owner: u32,
 }
 
 /// Why the checks refused the run.
@@ -267,6 +273,11 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
+        name: "gh",
+        run: gh_program,
+        read_only: true,
+    },
+    Check {
         name: "settings drop-ins",
         run: settings_drop_ins,
         read_only: true,
@@ -342,6 +353,7 @@ pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
     "claude version",
+    "gh",
     "settings drop-ins",
     "credentials",
     "checkout",
@@ -625,6 +637,22 @@ fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems
         .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
     {
         problems.push(e.replace("<build>", &p.cfg.name));
+    }
+}
+
+/// The `gh` the driver runs is root's, as is every folder above it, and writable only by root
+/// (the rule `doctor` applies before it runs `gh`): the build user could otherwise have replaced
+/// the program that holds the driver's token.
+fn gh_program(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let shown = p.gh_program.display();
+    let at = p
+        .tool_root
+        .join(p.gh_program.strip_prefix("/").unwrap_or(p.gh_program));
+    if let Err(why) = crate::service::home::check_tool_owned_by(&at, p.tool_owner, p.tool_root) {
+        problems.push(format!(
+            "{shown} was not run: {why}. Make {shown} and every folder above it root's and \
+             writable only by root (reinstall the gh package), then run this again."
+        ));
     }
 }
 
