@@ -15,6 +15,10 @@ on:
         type: boolean
         default: true
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -51,7 +55,7 @@ jobs:
           docker run --rm -v "$PWD":/work -w /work --mount type=tmpfs,destination=/var/lib/factoryctl/x ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb rmfail
       - name: Assets
         run: |
-          version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           mkdir -p dist unpacked
           cp "target/debian/factoryctl_${version}-1_amd64.deb" dist/
           # The binary is the stripped one cargo-deb packed, taken from the .deb itself.

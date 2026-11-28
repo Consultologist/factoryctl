@@ -57,6 +57,9 @@ signing key: a project holds no key and no write access to it.
 - **The release workflow refuses before making anything** when the tag is not `v<Cargo.toml
   version>`, or when the tagged commit is not on `main`. It makes a draft, uploads every asset, then
   publishes, because immutable releases accept no assets later.
+  **If a run fails after the draft was made,** nothing is published: delete the draft
+  (`gh release delete vX.Y.Z --yes`; the tag stays) and re-run the workflow on the tag. One run per
+  tag at a time (a `concurrency` group).
 - **Targets:** `x86_64-unknown-linux-gnu` (the M39 server) only; an arm64 package only if an ARM
   server is ever used ([10](10-open-questions.md)).
 - **Release assets:** `factoryctl_<version>-1_amd64.deb` (cargo-deb's name),

@@ -9,14 +9,15 @@ case $tag in
 v*) ;;
 *) echo "The tag $tag must start with v and be v<version>." >&2; exit 1 ;;
 esac
-version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$cargo_toml" | head -n 1)
+version=$(sed -n '/^\[package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' "$cargo_toml" | head -n 1)
 [ -n "$version" ] || { echo "No version found in $cargo_toml." >&2; exit 1; }
 if [ "$tag" != "v$version" ]; then
     echo "The tag $tag does not match $cargo_toml, whose version is $version (expected v$version)." >&2
     exit 1
 fi
-if ! git merge-base --is-ancestor "refs/tags/$tag" "$main_ref" 2>/dev/null \
-    && ! git merge-base --is-ancestor "$tag" "$main_ref" 2>/dev/null; then
+# The tag is resolved strictly as a tag: a branch with the same name must not pass.
+if ! commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}") \
+    || ! git merge-base --is-ancestor "$commit" "$main_ref" 2>/dev/null; then
     echo "The tag $tag is not on main ($main_ref); a release is made only from main." >&2
     exit 1
 fi

@@ -86,3 +86,43 @@ fn tag_without_v_refused() {
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o).contains("must start with v"), "{}", text(&o));
 }
+
+#[test]
+fn tag_behind_main_head_passes() {
+    let d = repo();
+    git(d.path(), &["tag", "v0.1.0"]);
+    git(d.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let o = check(d.path(), "v0.1.0");
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+#[test]
+fn annotated_tag_passes() {
+    let d = repo();
+    git(d.path(), &["tag", "-a", "v0.1.0", "-m", "release"]);
+    let o = check(d.path(), "v0.1.0");
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+#[test]
+fn branch_named_like_the_tag_refused() {
+    let d = repo();
+    git(d.path(), &["branch", "v0.1.0"]);
+    let o = check(d.path(), "v0.1.0");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o).contains("not on main"), "{}", text(&o));
+}
+
+#[test]
+fn version_read_from_the_package_table_only() {
+    let d = repo();
+    std::fs::write(
+        d.path().join("Cargo.toml"),
+        "[dependencies.y]\nversion = \"9.9.9\"\n\n[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    git(d.path(), &["commit", "-q", "-a", "-m", "deps first"]);
+    git(d.path(), &["tag", "v0.1.0"]);
+    let o = check(d.path(), "v0.1.0");
+    assert!(o.status.success(), "{}", text(&o));
+}
