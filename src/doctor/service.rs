@@ -8,8 +8,8 @@ use super::probe::{
 };
 use super::report::Report;
 use super::sys::Sys;
-use crate::commands::version::TESTED_CLAUDE_CODE;
-use crate::config::{BuildConfig, HomeLookup, load_all};
+use crate::claude_version::{self, compare};
+use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP, load_all};
 use crate::guard::CONFIG_DIR;
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
 use crate::service::root_step::check_read_only_source;
@@ -18,9 +18,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-const DRIVERS_GROUP: &str = "factoryctl-drivers";
 const GIT: &str = "/usr/bin/git";
 const GITCONFIG: &str = "/etc/gitconfig";
 const REINSTALL: &str = "the installed unit differs from what factoryctl renders for this config: reinstall it \
@@ -32,7 +31,7 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     template(sys, cfg, r);
     credentials_folder(sys, cfg, r);
     tools(sys, r);
-    claude_version(sys, r);
+    claude_version(sys, cfg, r);
     managed_settings(sys, cfg, r);
     git_system_config(sys, r);
 }
@@ -94,9 +93,9 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     if let Some(installed) = &service_text {
         match sys.users.user(&cfg.build_user) {
             None => problems.push(format!(
-                "the build user {} does not exist, so {service_name} cannot be compared. Create \
-                 the account, or correct `build_user` in the build's config.",
-                cfg.build_user
+                "the build user {} does not exist, so {service_name} cannot be compared. Run sudo \
+                 factoryctl init accounts {}, or correct `accounts.build` in the build's config.",
+                cfg.build_user, cfg.name
             )),
             Some(b) => {
                 // The ids are the config's: the one statement of what a session loads.
@@ -241,7 +240,7 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let shown = cfg.credentials_dir().to_string_lossy().into_owned();
     let problem = match lstat(&sys.at(&shown)) {
         // A folder above it closed to the driver user (`/etc/factoryctl/credentials` root
-        // `0700`, as the container test makes it): say only what was not seen, never tell the
+        // `0700`, as an older install left it): say only what was not seen, never tell the
         // owner to open it. The root half's `credential files` row checks the folder, its
         // parent and its files.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -257,25 +256,43 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         }
         Err(e) => Some(cannot(&shown, &e)),
         Ok(None) => Some(format!(
-            "{shown} does not exist. Make it: sudo install -d -m 700 -o root -g root {shown}"
+            "{shown} does not exist. Make it: sudo factoryctl init credentials {}",
+            cfg.name
         )),
         Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
             "{shown} is a link, which is never followed. Replace it with a root-owned folder \
-             (mode 0700)."
+             (mode 0710, group {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if !m.is_dir() => Some(format!(
-            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+             {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
             "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
             m.uid()
         )),
-        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-            "{shown} has mode {:04o}; it must be 0700, so only root reads the credentials. Run: \
-             sudo chmod 700 {shown}",
-            m.mode() & 0o7777
+        Ok(Some(m)) if m.mode() & 0o7777 != CREDENTIALS_MODE => Some(format!(
+            "{shown} has mode {:04o}; it must be 0710, so the driver user opens a credential by \
+             name and never lists the folder. Run: sudo factoryctl init credentials {}",
+            m.mode() & 0o7777,
+            cfg.name
         )),
-        Ok(Some(_)) => None,
+        Ok(Some(m)) => match sys.users.group_gid(DRIVERS_GROUP) {
+            None => Some(format!(
+                "the group {DRIVERS_GROUP} does not exist, so {shown}'s group cannot be checked. \
+                 Run: sudo factoryctl init accounts {}",
+                cfg.name
+            )),
+            Some(gid) if gid != m.gid() => Some(format!(
+                "{shown} has the group {}; it must be {DRIVERS_GROUP}, so the driver user can \
+                 open a credential by name. Run: sudo factoryctl init credentials {}",
+                sys.users
+                    .group_name(m.gid())
+                    .unwrap_or_else(|| m.gid().to_string()),
+                cfg.name
+            )),
+            Some(_) => None,
+        },
     };
     match problem {
         None => r.pass("credentials folder", ""),
@@ -300,7 +317,7 @@ fn tools(sys: &Sys, r: &mut Report) {
     }
 }
 
-fn claude_version(sys: &Sys, r: &mut Report) {
+fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     if let Err(why) = probe::verified(sys, probe::CLAUDE) {
         return r.fail("claude version", &probe::not_run(probe::CLAUDE, &why));
     }
@@ -324,7 +341,8 @@ fn claude_version(sys: &Sys, r: &mut Report) {
         }
         Ok(Some(v)) => v,
     };
-    if compare_or_less(&v, MIN_CLAUDE_CODE) == Ordering::Less {
+    let less = |a: &str, b: &str| compare(a, b).unwrap_or(Ordering::Less) == Ordering::Less;
+    if less(&v, MIN_CLAUDE_CODE) {
         r.fail(
             "claude version",
             &format!(
@@ -333,23 +351,16 @@ fn claude_version(sys: &Sys, r: &mut Report) {
                 probe::CLAUDE
             ),
         );
-    } else if compare_or_less(TESTED_CLAUDE_CODE, &v) == Ordering::Less {
-        r.warn(
-            "claude version",
-            &format!(
-                "Claude Code {v} is newer than {TESTED_CLAUDE_CODE}, the version this factoryctl \
-                 was tested with. Check the guard still refuses before a long build, or install \
-                 {TESTED_CLAUDE_CODE}."
-            ),
-        );
-    } else {
-        r.pass("claude version", &v);
+        return;
     }
-}
-
-/// `compare_versions`, with anything not comparable taken as `Less` (both are versions here).
-fn compare_or_less(a: &str, b: &str) -> Ordering {
-    probe::compare_versions(a, b).unwrap_or(Ordering::Less)
+    // Newer than the tested version and not accepted for this build: a failure (docs/04).
+    let verdict =
+        claude_version::accepted(&sys.at(claude_version::ACCEPTED_ROOT), &cfg.name, sys.owner)
+            .and_then(|a| claude_version::allowed(&v, a.as_deref()));
+    match verdict {
+        Ok(()) => r.pass("claude version", &v),
+        Err(e) => r.fail("claude version", &e.replace("<build>", &cfg.name)),
+    }
 }
 
 /// The build user can reach and read `shown`: every folder from `/` down to the file's folder
@@ -471,20 +482,11 @@ fn managed_settings(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
 }
 
-/// The account database as the config loader's home lookup.
-struct UsersHomes<'a>(&'a dyn super::sys::Users);
-
-impl HomeLookup for UsersHomes<'_> {
-    fn home(&self, user: &str) -> Option<PathBuf> {
-        self.0.user(user).map(|u| u.home)
-    }
-}
-
 /// The union of every installed build's `[guard] plugins`; `Err` the sentence when any config
 /// cannot be loaded.
 fn builds_plugins(sys: &Sys) -> Result<BTreeSet<String>, String> {
     let dir = sys.at(CONFIG_DIR);
-    let builds = load_all(&dir, &UsersHomes(sys.users)).map_err(|e| e.to_string())?;
+    let builds = load_all(&dir).map_err(|e| e.to_string())?;
     Ok(builds.into_iter().flat_map(|b| b.plugins).collect())
 }
 

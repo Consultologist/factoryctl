@@ -7,6 +7,7 @@ use crate::gate::run::Clock;
 use crate::state::StatePaths;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,9 +15,15 @@ use std::time::Duration;
 pub const DEFAULT_LINES: usize = 20;
 
 /// A file read from an offset on: the complete lines written since the last poll. A partial last
-/// line waits for its newline.
+/// line waits for its newline, unless the file is replaced or removed first: then the old file's
+/// last line is given as it stands, before the new file's lines.
 pub struct Tail {
     path: PathBuf,
+    /// The file being read, kept open so that what is left of it can be read after the path
+    /// names another file.
+    file: Option<File>,
+    /// (device, inode) of `file`.
+    ident: Option<(u64, u64)>,
     offset: u64,
 }
 
@@ -24,24 +31,63 @@ impl Tail {
     pub fn new(path: &Path) -> Tail {
         Tail {
             path: path.to_path_buf(),
+            file: None,
+            ident: None,
             offset: 0,
         }
     }
 
-    /// The new complete lines. A file that does not exist (yet) has none; one that became
-    /// shorter than the offset was replaced, and is read from its start.
+    /// The new complete lines. A file that does not exist (yet) has none. A file that is another
+    /// one than before (another device or inode, however long) or shorter than the offset was
+    /// replaced, and is read from its start; the old file's rest, an unterminated last line
+    /// included, comes first.
     pub fn poll(&mut self) -> io::Result<Vec<String>> {
-        let mut file = match File::open(&self.path) {
+        let opened = match File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.offset = 0;
-                return Ok(Vec::new());
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(self.finish()),
             Err(e) => return Err(e),
         };
-        if file.metadata()?.len() < self.offset {
+        let meta = opened.metadata()?;
+        let ident = (meta.dev(), meta.ino());
+        let mut lines = Vec::new();
+        if self.file.is_some() && self.ident != Some(ident) {
+            lines = self.finish();
+        }
+        // A first open, or a file shorter than what was read (truncated in place): from the start.
+        if self.file.is_none() || meta.len() < self.offset {
             self.offset = 0;
         }
+        self.file = Some(opened);
+        self.ident = Some(ident);
+        lines.extend(self.read_complete()?);
+        Ok(lines)
+    }
+
+    /// What is left of the file read last, an unterminated last line included, and the file
+    /// forgotten: for a switch to another log, and for a file that was removed.
+    pub fn finish(&mut self) -> Vec<String> {
+        let Some(mut file) = self.file.take() else {
+            return Vec::new();
+        };
+        self.ident = None;
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(self.offset)).is_ok() {
+            let _ = file.read_to_end(&mut bytes);
+        }
+        self.offset = 0;
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let text = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        text.split(|&b| b == b'\n')
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect()
+    }
+
+    fn read_complete(&mut self) -> io::Result<Vec<String>> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(Vec::new());
+        };
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;

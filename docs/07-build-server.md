@@ -40,7 +40,9 @@ A plain account with no sudo is the simplest of the three and gives the least aw
 | `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
 
 ```bash
-sudo adduser --disabled-password --gecos "" <driver>
+sudo factoryctl init accounts <build>             # makes both accounts, locks them, sets the group and lingering
+# By hand instead (not adduser: it also adds a user to the group `users`, see reference/debian-notes.md):
+# sudo useradd --create-home --home-dir <home> --shell /bin/bash --user-group <driver>
 sudo usermod -p '!*' <driver>                     # no password can ever match
 sudo loginctl enable-linger <driver>              # its services run without a login, survive logouts
 sudo loginctl disable-linger <builder>            # new: the build user no longer lingers
@@ -153,6 +155,11 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
+# System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
+# /dev/shm (plan 4d, D8)
+PrivateIPC=yes
+RemoveIPC=yes
+PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
 TemporaryFileSystem=/home/<builder>:mode=0700,uid=<builder uid>,gid=<builder gid>
@@ -173,7 +180,7 @@ ReadWritePaths=/home/<builder>/Projects
 container on 2026-11-24).** The `PATH` holds no folder of the home, so a planted `git` or `claude`
 is never found. Every value is checked before rendering, as below; a credential id is one of the
 kinds the wrapper knows, `claude-token`, `gh-token`, `signing-key` or `ssh-<host-alias>`, the alias
-`[A-Za-z0-9._-]+`, not starting with `.`, not a file ssh reads in `~/.ssh` by name (`config`,
+`[A-Za-z0-9._-]+`, not starting with `.`, not a file ssh reads in `~/.ssh` by name (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`, `config`,
 `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`;
 (**Decided**, plan 3c build, 2026-11-24)), the id at most 255 long, given once (`ssh-<host-alias>` loads
 `ssh/<host-alias>`; an alias with capitals and dots, `github-Repo.x`, loaded); the session home's
@@ -197,6 +204,35 @@ the client got no exit line); after a session that exited 0 it saw `EXIT_CODE=ex
 EXIT_STATUS=0 SERVICE_RESULT=success`; after a refusal by the root step only
 `SERVICE_RESULT=exit-code`, so the line is `exit -1`, and the first line's refusal decides
 (`reference/systemd-notes.md`).
+
+**The driver's hang-up ends the session** (**Decided**, plan 4d, D3, the owner's ruling R4).
+While `claude` runs, `factoryctl session` looks at its standard input, the connection to the
+driver, every second. A hang-up (`POLLHUP`, `POLLRDHUP`, or readable with a peeked read of 0
+bytes) sends `SIGTERM` to `claude`'s process group, which `claude` leads; the whole group, not
+`claude` alone, then has 10 seconds to go (a `git` finishing its cleanup is not cut short), and
+`SIGKILL` goes to the group only if members remain then; `KillMode=control-group` takes anything
+that left the group. Bytes from the driver are no hang-up and are never read. **Fail safe:** a
+socket the service cannot watch (the `epoll` set cannot be made, or waiting on it fails with
+anything but `EINTR`) ends the session the same way, with a line on standard error (the socket)
+saying so. Only a standard input that is not a socket is not watched, which happens in tests
+alone (the unit always gives a socket). The driver hangs up on `stop
+abort`, on `SIGTERM` or `SIGINT`, and when it dies, `kill -9` included, since the kernel closes
+its end. It keeps its end open otherwise: a client that shuts its writing down after the request
+has hung up. **Observed** on 2026-11-27 (Ubuntu 26.04.1, systemd 259.9): after `stop abort`,
+`kill -9` and `SIGTERM` of the driver, no session unit and no process of the build user was left
+within 1.2 seconds; the exit line's step ran after the driver had gone, without a panic
+(`reference/systemd-notes.md`).
+
+**Each session's own IPC and `/dev/shm`** (**Decided**, plan 4d, D8, question 30; the owner's
+ruling R7). `PrivateIPC=yes` gives the session its own System V and POSIX message queue
+namespace, `RemoveIPC=yes` removes the build user's IPC objects when it ends, and
+`PrivateDevices=yes` a private `/dev` with its own `/dev/shm` (a tmpfs). R7 was to try
+`PrivateDevices=yes` first and fall back to `TemporaryFileSystem=/dev/shm` if the session needed
+something it removes; the container showed nothing broken, so it is kept. **Observed** on
+2026-11-27: a file in `/dev/shm`, a POSIX message queue and a System V queue left by one session
+were not seen by the next nor by the host; the stub `claude --version`, `/bin/sh`,
+`/dev/urandom`, `/dev/zero` and `/dev/null` worked; the root step still saw the session's mounts.
+Real Claude Code and Node under `PrivateDevices=yes`: *to verify* on the server.
 
 **The root step** (`ExecStartPre=+`, **Decided**, question 22; the `+` prefix runs that command
 with full privileges, without `User=` or `Group=`, while the other lines still run as `User=`:
@@ -225,7 +261,7 @@ baseline and prints what changed. It reads no network and runs nothing it reads.
 | the sandbox holds, and leaves the home writable | `/etc` and `/usr/local` not writable, `/home/<builder>` writable, `/var/lib/factoryctl/` not writable, a private `/tmp`. *Still to try with a real build*: .NET, Playwright, Claude Code and git under it (add `ReadWritePaths=` where they write) |
 | the root step runs as root, outside the sandbox (`PrivateTmp=`, `ProtectSystem=`; the mounts of plan 3c do apply to it, above), and only it | the `ExecStartPre=+` step ran as `root` (uid 0), read a `0600` file of `<builder>`'s, wrote the baseline under `/var/lib/factoryctl/`, and saw the real `/tmp`; the session itself ran as `<builder>` |
 | a refusing root step stops the session | the root step exited 3: its message reached the driver, the connection closed, and the session never started ("Control process exited, status=3") |
-| a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `build_user`, and the socket is enabled only after `init` (in factoryctl's own tests) |
+| a misconfigured unit fails closed | a service without `User=` runs as root (the documented default): `factoryctl session` refuses to run as any user but the build's `[accounts] build` user, and the socket is enabled only after `init` (in factoryctl's own tests) |
 
 **Tested again on 2026-11-24 with the session's home of plan 3c** (`tests/container/run.sh`, 109 of
 109 rows; `reference/systemd-notes.md`): nothing a session wrote outside `~/Projects` reached the
@@ -240,7 +276,7 @@ itself.
 ### Why the user is fixed per service
 
 **Decided (2026-11-23).** Each session service's user is a setting of the service: its unit's
-`User=`, written by `init` from the root-owned config's `build_user`. The driver's request never
+`User=`, written by `init` from the root-owned config's `[accounts] build` user. The driver's request never
 names a user: `session <build> <area>` sent to a build's socket always runs as that build's build
 user. A second user (a reviewer role in v2, [`TODO/v2/`](../TODO/v2/2026-11-23-v2-plan.md)) would get a
 socket and a service of its own, with its own `User=`; the driver chooses the role by which socket it
@@ -281,7 +317,7 @@ fresh build:
 | Path | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
-| `/etc/factoryctl/credentials/<build>/` | root `0700`, files `0600` | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
+| `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers` `0710` (the driver user opens a file by its name, never lists the folder; **Decided**, D10, the owner, 2026-11-26), files `0600` root | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
 | `/usr/local/bin/claude` | root, not writable by group or others, its folders too | Claude Code, root-owned outside the home, auto-update off; how its native single binary is installed so is *to verify* ([10](10-open-questions.md#still-to-test)) |
 | toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions | found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 
@@ -479,7 +515,9 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 - **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
   too. A Claude Code update mid-build can change the hook's event format, so updating is a step
-  between builds, followed by `factoryctl doctor`. Managed `requiredMinimumVersion` and
+  between builds, followed by `factoryctl doctor`; a Claude Code newer than the tested version is
+  refused by `run` and `doctor`, and before every session, until the owner accepts it with
+  `sudo factoryctl accept claude-version <build>` ([04](04-commands.md#sudo-factoryctl-accept-claude-version-build)). Managed `requiredMinimumVersion` and
   `requiredMaximumVersion` can also pin the version Claude Code agrees to start with (**Proposed**:
   pin to the version factoryctl was tested with). Claude Code installed from a package manager does
   not update itself (*confirmed*).

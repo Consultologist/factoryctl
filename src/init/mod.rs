@@ -1,6 +1,7 @@
 //! `factoryctl init …`: the subcommands that write a build's files. Root only (R1); every file
 //! goes through [`install`].
 
+pub mod accounts;
 pub mod ask;
 pub mod credentials;
 pub mod install;
@@ -8,7 +9,7 @@ pub mod settings;
 pub mod units;
 
 use crate::commands::{ColorChoice, Style};
-use crate::config::{self, HomeLookup};
+use crate::config;
 use install::{Confirm, Installed, Target, install_file, read_input, read_installed};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ pub enum InitCommand {
     ConfigFile { build: String, file: PathBuf },
     ConfigAsk { build: String },
     Units { build: String },
+    Accounts { build: String },
     Credentials { build: String },
     Settings,
 }
@@ -27,31 +29,23 @@ pub enum InitCommand {
 /// as `<base>/etc/factoryctl/builds/<build>.toml`. Never reads a credential.
 pub fn config_file(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
     file: &Path,
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
-    if !config::valid_name(build) {
-        return Err(config::ConfigError::BadName {
-            name: build.to_string(),
-        }
-        .to_string());
-    }
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let text = read_input(file)?;
-    config::parse_build(build, &text, file, homes).map_err(|e| {
+    config::parse_build(build, &text, file).map_err(|e| {
         format!("{e}. Correct the file, then run this again; nothing was installed.")
     })?;
-    finish_config(t, homes, build, &rel, &text, confirm, out)
+    finish_config(t, build, &rel, &text, confirm, out)
 }
 
 /// The shared end of `init config …`: note an installed config that does not load, install the
 /// text, and name the next step (R4).
 fn finish_config(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
     rel: &Path,
     text: &str,
@@ -59,7 +53,7 @@ fn finish_config(
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
     let note = match read_installed(t, rel)? {
-        Some(old) => config::parse_build(build, &old, &t.base.join(rel), homes)
+        Some(old) => config::parse_build(build, &old, &t.base.join(rel))
             .err()
             .map(|e| {
                 format!("The installed config is not valid ({e}); it is shown below as it is.")
@@ -82,37 +76,43 @@ fn finish_config(
 /// loader `run` uses, then installed. `input` answers the questions and the `[y/N]` alike.
 pub fn config_ask(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
-    if !config::valid_name(build) {
-        return Err(config::ConfigError::BadName {
-            name: build.to_string(),
-        }
-        .to_string());
-    }
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
-    let answers = ask::ask(build, homes, input, out)?;
+    let answers = ask::ask(build, input, out)?;
     let text = ask::render(build, &answers);
-    config::parse_build(build, &text, &t.base.join(&rel), homes).map_err(|e| {
+    config::parse_build(build, &text, &t.base.join(&rel)).map_err(|e| {
         format!(
             "The answers do not make a valid config: {e}. Run this again; nothing was installed."
         )
     })?;
-    finish_config(t, homes, build, &rel, &text, &mut Confirm::Ask(input), out)
+    finish_config(t, build, &rel, &text, &mut Confirm::Ask(input), out)
 }
 
 /// `init credentials <build>`: load the installed config, then [`credentials::init_credentials`].
 pub fn init_credentials_installed(
     t: &Target,
-    homes: &dyn HomeLookup,
     build: &str,
+    users: &dyn crate::doctor::sys::Users,
+    confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let cfg = install::load_installed_build(t, homes, build)?;
-    credentials::init_credentials(t, &cfg, out)
+    let cfg = install::load_installed_build(t, build)?;
+    credentials::init_credentials(t, &cfg, users, confirm, out)
+}
+
+/// `init accounts <build>`: load the installed config (no account is read), then
+/// [`accounts::init_accounts`] on the real system.
+pub fn init_accounts_installed(
+    t: &Target,
+    build: &str,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let cfg = install::load_installed_build(t, build)?;
+    accounts::init_accounts(&accounts::SystemAccounts, &cfg, confirm, out)
 }
 
 /// What the subcommand writes, named in the refusal for anyone but root (R1).
@@ -120,6 +120,11 @@ fn writes(cmd: &InitCommand) -> String {
     match cmd {
         InitCommand::ConfigFile { build, .. } | InitCommand::ConfigAsk { build } => {
             format!("/etc/factoryctl/builds/{build}.toml")
+        }
+        InitCommand::Accounts { .. } => {
+            "the accounts, the factoryctl-drivers group, lingering and /etc/cron.deny and \
+             /etc/at.deny"
+                .to_string()
         }
         InitCommand::Credentials { build } => {
             format!("{}/{build}", crate::config::CREDENTIALS_ROOT)
@@ -151,6 +156,7 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         InitCommand::ConfigFile { build, .. }
         | InitCommand::ConfigAsk { build }
         | InitCommand::Units { build }
+        | InitCommand::Accounts { build }
         | InitCommand::Credentials { build } => Some(build.clone()),
         InitCommand::Settings => None,
     };
@@ -180,14 +186,7 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             } else {
                 Confirm::NoTerminal
             };
-            config_file(
-                &t,
-                &config::SystemHomes,
-                &build,
-                &file,
-                &mut confirm,
-                &mut std::io::stdout(),
-            )
+            config_file(&t, &build, &file, &mut confirm, &mut std::io::stdout())
         }
         InitCommand::ConfigAsk { build } => {
             if !is_terminal {
@@ -197,21 +196,32 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                         .into(),
                 );
             }
-            config_ask(
-                &t,
-                &config::SystemHomes,
-                &build,
-                &mut input,
-                &mut std::io::stdout(),
-            )
+            config_ask(&t, &build, &mut input, &mut std::io::stdout())
         }
         InitCommand::Credentials { build } => {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
             return match init_credentials_installed(
                 &t,
-                &config::SystemHomes,
                 &build,
+                &crate::doctor::sys::SystemUsers,
+                &mut confirm,
                 &mut std::io::stdout(),
             ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            };
+        }
+        InitCommand::Accounts { build } => {
+            let mut confirm = if is_terminal {
+                Confirm::Ask(&mut input)
+            } else {
+                Confirm::NoTerminal
+            };
+            return match init_accounts_installed(&t, &build, &mut confirm, &mut std::io::stdout()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             };
@@ -225,7 +235,6 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             return match settings::init_settings(
                 &t,
                 &t.base.join("etc/factoryctl/builds"),
-                &config::SystemHomes,
                 &mut confirm,
                 &mut std::io::stdout(),
             ) {
@@ -241,7 +250,6 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
             };
             return match units::init_units_installed(
                 &t,
-                &config::SystemHomes,
                 &crate::doctor::sys::SystemUsers,
                 &build,
                 &mut confirm,

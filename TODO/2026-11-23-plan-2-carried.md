@@ -20,11 +20,12 @@ Each item names the one that takes it.
       `MergeUncertain` outcome.
 - [x] (3a) **Config validation refuses `worktrees` inside `checkout`:** the tamper walk would read a
       worktree as part of the checkout, and its protected files would fail the check.
-- [ ] (3a) **One style for messages before `run` prints them:** the gate's reasons and the tamper
+- [x] (3a) **One style for messages before `run` prints them:** the gate's reasons and the tamper
       messages are lowercase fragments; `repo_checks` writes sentences with advice. Settled as a
       rule in [04](../docs/04-commands.md#factoryctl-events-build): event `detail` texts are short
       lowercase fragments, messages printed to a terminal are sentences that say what to do; the
       existing texts are not all rewritten to it yet.
+      Done (plan 4d: Task 10). The gate's and the tamper check's terminal texts are sentences that say what to do; event `detail` texts stay fragments.
 - [x] (3a) **The driver acts on `Built::LabelWithoutMerge`** (exit 3).
 - [x] (3a) **A ruling holds the merge, then starts a session:** when the gate answers `NotYet` because
       of an owner comment newer than the last session's start, the driver starts another session
@@ -44,6 +45,7 @@ Each item names the one that takes it.
 - [ ] (after 3a, outside the core) **A herdr adapter** (optional, outside the core): a herdr plugin for the driver user that
       reads `events` and shows each running area as an agent
       ([04](../docs/04-commands.md#integrations)).
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md). It goes to `TODO/v2/network-limits.md`.
 - [x] (3a) **The standard options** ([04](../docs/04-commands.md#standard-options)): `-V`/`--version` and
       `version [--json]`, `--json` on `status`, `list` and `version`, `--color` and `NO_COLOR`, exit 2
       for a usage error and 1 for a failure.
@@ -82,3 +84,4 @@ Each item names the one that takes it.
 
 - [ ] **Create the two machine accounts** and their tokens (question 25), and move the signing key
       to the account that pushes ([07](../docs/07-build-server.md)).
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).

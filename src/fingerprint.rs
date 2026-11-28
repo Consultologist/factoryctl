@@ -1198,6 +1198,23 @@ fn read_small_stat(dir: &OwnedFd, name: &str) -> Result<(Vec<u8>, FileStat), Str
     Ok((content, st))
 }
 
+/// The regular file `name` in `dir`, at most `max` bytes, opened without following a link or
+/// blocking on a fifo (what was opened is checked, not what a look found). `Err` says why not.
+pub(crate) fn read_regular_in(dir: &OwnedFd, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    let (file, st) = open_regular(dir, name)?;
+    if st.st_size as u64 > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    let mut content = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut content)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    if content.len() as u64 > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    Ok(content)
+}
+
 /// What `name` in `dir` is, without following it.
 pub(crate) fn kind<P: AsRef<OsStr> + ?Sized>(dir: &OwnedFd, name: &P) -> Result<Kind, Errno> {
     let st = match fstatat(
@@ -1533,14 +1550,71 @@ struct PendingKey {
 /// git reads a name it does not know as a URL or a path. And every `remote.<name>` with a key
 /// must have a `url` in the same file: git reads a remote without one as a path of its own name.
 fn git_config_check(content: &[u8]) -> Result<(), String> {
-    let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
-    let mut section: Option<(String, Option<String>)> = None;
-    let mut value = ValueState::default();
-    let mut pending: Option<PendingKey> = None;
     let mut found = Vec::new();
     let mut remotes = BTreeSet::new();
     let mut named_remotes = BTreeSet::new();
     let mut branch_remotes = Vec::new();
+    for k in parse_git_config(content)? {
+        let allowed = git_key_allowed(&k.section, k.sub.as_deref(), &k.key)
+            && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &k.value);
+        if k.section == "remote"
+            && let Some(sub) = &k.sub
+        {
+            named_remotes.insert(sub.clone());
+        }
+        if !allowed {
+            found.push(not_allowed(&k.shown));
+        } else if let Some(sub) = k.sub {
+            match (k.section.as_str(), k.key.as_str()) {
+                ("remote", "url") => {
+                    remotes.insert(sub);
+                }
+                ("branch", "remote") => branch_remotes.push((k.shown, k.value.clone())),
+                _ => {}
+            }
+        }
+    }
+    for (shown, name) in branch_remotes {
+        if !remotes.contains(String::from_utf8_lossy(&name).as_ref()) {
+            found.push(not_allowed(&shown));
+        }
+    }
+    for name in named_remotes.difference(&remotes) {
+        found.push(format!(
+            "remote.{} has no url in this file, so git would use its name as a path",
+            without_userinfo(name)
+        ));
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(found.join("; "))
+    }
+}
+
+/// One key of a git config, as [`parse_git_config`] reads it.
+pub struct GitConfigKey {
+    /// `section.subsection.key` as an error may show it (a URL's userinfo hidden).
+    pub shown: String,
+    /// The section, lower case.
+    pub section: String,
+    /// The subsection, as written for `[name "sub"]`.
+    pub sub: Option<String>,
+    /// The key, lower case.
+    pub key: String,
+    /// The value, quotes and escapes taken away.
+    pub value: Vec<u8>,
+}
+
+/// The keys of a git config in the order written, read with the strict parser of
+/// [`git_config_check`]: nothing is executed or followed. An error names the line that cannot be
+/// parsed, a control character other than a tab, or a value left open.
+pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
+    let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
+    let mut section: Option<(String, Option<String>)> = None;
+    let mut value = ValueState::default();
+    let mut pending: Option<PendingKey> = None;
+    let mut keys = Vec::new();
     for (n, line) in content.split(|b| *b == b'\n').enumerate() {
         let bad = || format!("line {} cannot be parsed as git config", n + 1);
         if line
@@ -1584,56 +1658,35 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
         if !value.continued
             && let Some(k) = pending.take()
         {
-            let allowed = git_key_allowed(&k.section, k.sub.as_deref(), &k.key)
-                && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &value.text);
-            if k.section == "remote"
-                && let Some(sub) = &k.sub
-            {
-                named_remotes.insert(sub.clone());
-            }
-            if !allowed {
-                found.push(not_allowed(&k.shown));
-            } else if let Some(sub) = k.sub {
-                match (k.section.as_str(), k.key.as_str()) {
-                    ("remote", "url") => {
-                        remotes.insert(sub);
-                    }
-                    ("branch", "remote") => branch_remotes.push((k.shown, value.text.clone())),
-                    _ => {}
-                }
-            }
+            keys.push(GitConfigKey {
+                shown: k.shown,
+                section: k.section,
+                sub: k.sub,
+                key: k.key,
+                value: value.text.clone(),
+            });
         }
     }
     if value.continued || value.quoted {
         return Err("its last value is not closed".to_string());
     }
-    for (shown, name) in branch_remotes {
-        if !remotes.contains(String::from_utf8_lossy(&name).as_ref()) {
-            found.push(not_allowed(&shown));
-        }
-    }
-    for name in named_remotes.difference(&remotes) {
-        found.push(format!(
-            "remote.{} has no url in this file, so git would use its name as a path",
-            without_userinfo(name)
-        ));
-    }
-    if found.is_empty() {
-        Ok(())
-    } else {
-        Err(found.join("; "))
-    }
+    Ok(keys)
 }
 
 /// A subsection as an error may show it: a `scheme://` URL's user and password (before the last
-/// `@` of its host part) become `…`, so a refusal never prints a token. (`user@host:path` names
-/// a user, never a password: shown as it is.)
-fn without_userinfo(sub: &str) -> String {
+/// `@` of its host part) become `…`, so a refusal never prints a token. The scp-like form has the
+/// same rule: `user:SECRET@host:path` loses everything before its last `@`, while `user@host:path`
+/// (no `:` before the `@`) names a user, never a password, and is shown as it is.
+pub(crate) fn without_userinfo(sub: &str) -> String {
     let Some(start) = sub.find("://").map(|at| at + 3) else {
-        return sub.to_string();
+        return match sub.rfind('@') {
+            Some(at) if sub[..at].contains(':') => format!("…{}", &sub[at..]),
+            _ => sub.to_string(),
+        };
     };
-    let host_end = sub[start..].find('/').map_or(sub.len(), |end| start + end);
-    match sub[start..host_end].rfind('@') {
+    // The host starts after the last `@`: a password may hold a `/`, a `:` or an `@` itself, and
+    // none of it is shown. (A path with an `@` hides more than it must; only a name is shown.)
+    match sub[start..].rfind('@') {
         Some(at) => format!("{}…{}", &sub[..start], &sub[start + at..]),
         None => sub.to_string(),
     }

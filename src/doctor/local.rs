@@ -1,10 +1,12 @@
 //! The driver half's local rows: accounts, groups, lingering, the runtime folder, the process
-//! list, the state folder, the checkout paths, area ids, system folders, disk and reboot.
+//! list, the state folder, the checkout paths, area ids, system folders, disk, reboot, automatic
+//! reboot and the checkouts' remotes.
 //! Nothing is followed (`lstat` and `O_NOFOLLOW`); every path goes through `Sys::at`.
 
 use super::report::Report;
-use super::sys::{Sys, Users};
-use crate::config::BuildConfig;
+use super::sys::{Sys, Users, UsersHomes};
+use crate::config::{BuildConfig, DRIVERS_GROUP, check_accounts};
+use crate::fingerprint::without_userinfo;
 use crate::state::StatePaths;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -12,7 +14,6 @@ use std::path::{Component, Path, PathBuf};
 
 /// The share of a file system in use above which `disk` warns.
 const DISK_WARN_PERCENT: u64 = 85;
-const DRIVERS_GROUP: &str = "factoryctl-drivers";
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, paths: &StatePaths, r: &mut Report) {
     accounts(sys, cfg, r);
@@ -25,6 +26,8 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, paths: &StatePaths, r: &mut Rep
     system_folders(sys, r);
     disk(cfg, r);
     reboot(sys, r);
+    automatic_reboot(sys, r);
+    remotes(sys, cfg, r);
 }
 
 /// `lstat`: `Ok(None)` only when the path does not exist; any other error is an error.
@@ -67,8 +70,9 @@ fn accounts(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 r.fail(
                     "users",
                     &format!(
-                        "the {role} user {name} does not exist. Create the account, or correct \
-                         `{role}_user` in the build's config."
+                        "the {role} user {name} does not exist. Run sudo factoryctl \
+                         init accounts {}, or correct `accounts.{role}` in the build's config.",
+                        cfg.name
                     ),
                 );
             }
@@ -96,6 +100,10 @@ fn accounts(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 d.name, b.name
             ),
         );
+    }
+    if ok && let Err(e) = check_accounts(cfg, &UsersHomes(sys.users)) {
+        ok = false;
+        r.fail("users", &e);
     }
     if ok {
         r.pass("users", "");
@@ -573,5 +581,178 @@ fn reboot(sys: &Sys, r: &mut Report) {
         ),
         Ok(None) => r.pass("reboot", ""),
         Err(e) => r.warn("reboot", &cannot("/var/run/reboot-required", &e)),
+    }
+}
+
+const APT_CONFIG: &str = "/usr/bin/apt-config";
+const AUTO_REBOOT_KEY: &str = "Unattended-Upgrade::Automatic-Reboot";
+
+/// What apt reads as true (apt-pkg's `StringToBool`), case ignored: `yes`, `true`, `with`, `on`,
+/// `enable` and `1`. The list is *to verify* on the server (reference/debian-notes.md).
+fn apt_true(v: &str) -> bool {
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        "yes" | "true" | "with" | "on" | "enable" | "1"
+    )
+}
+
+/// A warning when unattended-upgrades reboots the server by itself, which would end a running
+/// build. Read through `apt-config dump`, so apt's own file order decides; `apt-config` missing,
+/// or the key absent or `"false"`, passes.
+fn automatic_reboot(sys: &Sys, r: &mut Report) {
+    const NAME: &str = "automatic reboot";
+    match lstat(&sys.at(APT_CONFIG)) {
+        Ok(None) => return r.pass(NAME, ""),
+        Err(e) => return r.warn(NAME, &cannot(APT_CONFIG, &e)),
+        Ok(Some(_)) => {}
+    }
+    if let Err(why) = super::probe::verified(sys, APT_CONFIG) {
+        return r.warn(NAME, &super::probe::not_run(APT_CONFIG, &why));
+    }
+    let ran = match sys.runner.run(&[APT_CONFIG, "dump"]) {
+        Ok(ran) => ran,
+        Err(e) => return r.warn(NAME, &format!("{e}, so the setting was not read.")),
+    };
+    if ran.code != Some(0) {
+        return r.warn(
+            NAME,
+            &format!(
+                "{APT_CONFIG} dump {}, so the setting was not read.",
+                ran.code
+                    .map_or("was killed".to_string(), |c| format!("exited {c}"))
+            ),
+        );
+    }
+    let on = ran
+        .stdout
+        .lines()
+        .rev()
+        .filter_map(|l| l.trim().strip_prefix(AUTO_REBOOT_KEY))
+        .find(|rest| rest.starts_with(char::is_whitespace))
+        .is_some_and(|rest| apt_true(rest.trim().trim_end_matches(';').trim_matches('"')));
+    if on {
+        r.warn(
+            NAME,
+            "unattended-upgrades reboots the server by itself, which ends a running build: set \
+             Unattended-Upgrade::Automatic-Reboot \"false\"",
+        );
+    } else {
+        r.pass(NAME, "");
+    }
+}
+
+/// Whether `url` is `git@<alias>:<repository>` or the same with `.git`, the alias and the
+/// repository compared with case ignored.
+fn remote_matches(url: &str, alias: &str, repository: &str) -> bool {
+    let Some(rest) = url.strip_prefix("git@") else {
+        return false;
+    };
+    let Some((host, path)) = rest.split_once(':') else {
+        return false;
+    };
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    host.eq_ignore_ascii_case(alias) && path.eq_ignore_ascii_case(repository)
+}
+
+/// The most a checkout's git config may hold; more is refused, not read.
+const MAX_GIT_CONFIG: u64 = 1024 * 1024;
+
+/// The `remote.origin.url` of the git config at `config`, read as data: the file and its folder
+/// are looked at without being followed, it is a regular file read with `O_NOFOLLOW`, and it is
+/// parsed by the strict parser the fingerprint uses. Nothing is executed, and git is never run
+/// in a repository the build user controls. An error says why the url cannot be known.
+fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
+    use nix::errno::Errno;
+    let git_dir = real.parent().unwrap_or(real);
+    // `.git` opened as a folder without following a link, then `config` in it: what is read is
+    // what was opened, whatever the build user swaps meanwhile.
+    let dir = crate::fingerprint::open_source(git_dir).map_err(|e| match e {
+        Errno::ELOOP | Errno::ENOTDIR => format!(
+            "{shown}: its .git is a link or not a folder, and a link is never followed. Replace it with the real .git."
+        ),
+        Errno::ENOENT => format!("{shown} does not exist."),
+        e => format!("{shown} cannot be read: {e}."),
+    })?;
+    let bytes = crate::fingerprint::read_regular_in(&dir, "config", MAX_GIT_CONFIG).map_err(|e| {
+        if e.contains("ENOENT") || e.contains("No such file") {
+            format!("{shown} does not exist.")
+        } else if e.contains("ELOOP") || e.contains("symbolic links") {
+            format!("{shown}: its config is a link, which is never followed. Replace it with the real config.")
+        } else {
+            format!("{shown} is not a regular file, or cannot be read ({e}).")
+        }
+    })?;
+    let keys = crate::fingerprint::parse_git_config(&bytes)
+        .map_err(|e| format!("{shown} cannot be read as git config: {e}."))?;
+    // What the row cannot see past: another file read in, or a rewrite of any URL.
+    let opaque: Vec<&str> = keys
+        .iter()
+        .filter(|k| {
+            matches!(k.section.as_str(), "include" | "includeif")
+                || (k.section == "url" && matches!(k.key.as_str(), "insteadof" | "pushinsteadof"))
+        })
+        .map(|k| k.shown.as_str())
+        .collect();
+    if !opaque.is_empty() {
+        return Err(format!(
+            "{shown} holds {}, which the row cannot see past. Remove it from the checkout's config.",
+            opaque.join(", ")
+        ));
+    }
+    let mut urls = keys
+        .iter()
+        .filter(|k| k.section == "remote" && k.sub.as_deref() == Some("origin") && k.key == "url");
+    let (Some(url), None) = (urls.next(), urls.next()) else {
+        let n = keys
+            .iter()
+            .filter(|k| {
+                k.section == "remote" && k.sub.as_deref() == Some("origin") && k.key == "url"
+            })
+            .count();
+        return Err(if n == 0 {
+            format!("{shown} has no remote.origin.url.")
+        } else {
+            format!("{shown} has {n} values of remote.origin.url, so the url is not the one.")
+        });
+    };
+    Ok(String::from_utf8_lossy(&url.value).into_owned())
+}
+
+/// The `origin` of the checkout and of each content repository is the repository over the host
+/// alias `[home] deploy_keys` gives it: a session pushes through that alias's key. Read from
+/// the repository's `.git/config` as data, never with git (see [`origin_url`]).
+fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "remote";
+    let repos = std::iter::once((&cfg.repository, &cfg.checkout))
+        .chain(cfg.content_repositories.iter().map(|(n, p)| (n, p)));
+    for (repo, path) in repos {
+        let Some((_, alias)) = cfg.home.deploy_keys.iter().find(|(n, _)| n == repo) else {
+            r.fail(
+                NAME,
+                &format!("{repo} has no entry in [home] deploy_keys. Add its host alias."),
+            );
+            continue;
+        };
+        let expected = format!("git@{alias}:{repo}.git");
+        let shown = path.join(".git/config").display().to_string();
+        let url = match origin_url(&sys.at(&shown), &shown) {
+            Ok(u) => u,
+            Err(e) => {
+                r.fail(NAME, &format!("{e} Expected remote.origin.url {expected}."));
+                continue;
+            }
+        };
+        if remote_matches(&url, alias, repo) {
+            r.pass(NAME, &format!("{repo}: {}", without_userinfo(&url)));
+        } else {
+            r.fail(
+                NAME,
+                &format!(
+                    "remote.origin.url in {shown} is {}, not {expected}. Set it: git -C {} remote set-url origin {expected}",
+                    without_userinfo(&url),
+                    path.display()
+                ),
+            );
+        }
     }
 }

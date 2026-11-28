@@ -8,11 +8,7 @@ use std::process::ExitCode;
 /// `factoryctl: exit <n>`. `<n>` is `$EXIT_STATUS` only when `$EXIT_CODE` is `exited` and the
 /// status is a canonical decimal 0-255; a signal, a missing value or anything else gives -1.
 /// (`$SERVICE_RESULT` is not needed for the code.)
-pub fn exit_line(
-    exit_code: Option<&str>,
-    exit_status: Option<&str>,
-    _service_result: Option<&str>,
-) -> String {
+pub fn exit_line(exit_code: Option<&str>, exit_status: Option<&str>) -> String {
     let code = match (exit_code, exit_status) {
         (Some("exited"), Some(s)) => canonical_status(s),
         _ => None,
@@ -35,11 +31,7 @@ fn canonical_status(s: &str) -> Option<i32> {
 pub fn report_exit_main() -> ExitCode {
     use std::io::Write;
     let get = |k: &str| std::env::var(k).ok();
-    let line = exit_line(
-        get("EXIT_CODE").as_deref(),
-        get("EXIT_STATUS").as_deref(),
-        get("SERVICE_RESULT").as_deref(),
-    );
+    let line = exit_line(get("EXIT_CODE").as_deref(), get("EXIT_STATUS").as_deref());
     let _ = std::io::stdout().write_all(line.as_bytes());
     ExitCode::SUCCESS
 }

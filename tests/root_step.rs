@@ -1,6 +1,8 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::no_watch;
+
+use common::TestHomes;
 use factoryctl::fingerprint::{
     Entry, Fingerprint, collect_tree, content_hash, normalised, sha256_hex,
 };
@@ -93,6 +95,9 @@ fn baseline(f: Fingerprint) -> Result<Option<Baseline>, String> {
 }
 
 /// Inputs with nothing wrong: no key, nothing above, the baseline equal to now, no request.
+/// Where the fixtures' staged copy is.
+const STAGED: &str = "/home/driver/.local/state/factoryctl/m39/home-next";
+
 fn clean() -> RootInputs {
     RootInputs {
         build: "m39".into(),
@@ -104,6 +109,7 @@ fn clean() -> RootInputs {
         baseline: baseline(base()),
         request: Ok(None),
         staged: None,
+        staged_path: PathBuf::from(STAGED),
     }
 }
 
@@ -512,7 +518,7 @@ impl World {
         };
         let etc = w.tmp.path().join("etc");
         fs::create_dir_all(&etc).unwrap();
-        fs::write(etc.join("m39.toml"), FIXTURE).unwrap();
+        fs::write(etc.join("m39.toml"), common::fixture_text(w.tmp.path())).unwrap();
         let template = w.template();
         fs::create_dir_all(template.join(".claude/rules")).unwrap();
         fs::write(template.join(".claude.json"), "{}").unwrap();
@@ -942,7 +948,7 @@ fn instruction_file_above_a_missing_worktrees_folder_refused() {
     let etc = w.tmp.path().join("etc/m39.toml");
     let config = fs::read_to_string(&etc)
         .unwrap()
-        .replace("~/Projects/worktrees", "~/Projects/a/wt");
+        .replace("/Projects/worktrees", "/Projects/a/wt");
     fs::write(&etc, config).unwrap();
     let w = w.accepted();
     fs::create_dir_all(w.home().join("Projects/a")).unwrap();
@@ -1393,7 +1399,9 @@ fn through_driver(reply: &[u8]) -> SessionRun {
         writer.write_all(&reply).unwrap();
     });
     let log = t.path().join("area-a1.jsonl");
-    let run = SocketStarter { path }.session("m39", "a1", &log).unwrap();
+    let run = SocketStarter { path }
+        .session("m39", "a1", &log, &no_watch)
+        .unwrap();
     handle.join().unwrap();
     run
 }
@@ -1714,13 +1722,15 @@ fn accept_config_hash_matches_the_root_step() {
         fn uid_of(&self, user: &str) -> Option<u32> {
             (user == "driver").then(|| nix::unistd::geteuid().as_raw())
         }
+        fn home_of(&self, _user: &str) -> Option<std::path::PathBuf> {
+            None
+        }
         fn current_uid(&self) -> u32 {
             nix::unistd::geteuid().as_raw()
         }
     }
     let w = World::new().accepted();
-    let homes = TestHomes(w.tmp.path().to_path_buf());
-    let cfg = factoryctl::config::load_build(&w.tmp.path().join("etc"), "m39", &homes).unwrap();
+    let cfg = factoryctl::config::load_build(&w.tmp.path().join("etc"), "m39").unwrap();
     let paths = factoryctl::state::StatePaths::for_build(&cfg);
     assert_eq!(paths.home_next(), w.staged());
     let lock_dir = w.tmp.path().join("run");
@@ -1744,7 +1754,6 @@ fn accept_config_hash_matches_the_root_step() {
     .unwrap();
     let staging = Staging {
         template: &template,
-        homes: &homes,
         above_stop: w.tmp.path(),
         staged_owner: nix::unistd::geteuid().as_raw(),
     };
@@ -2166,10 +2175,11 @@ fn read_only_source_checked_at_every_session() {
     let source = w.tmp.path().join("opt/pw");
     fs::write(
         w.tmp.path().join("etc/m39.toml"),
-        FIXTURE.replace(
+        common::fixture_text(w.tmp.path()).replace(
             "read_only_binds = {}",
             &format!(
-                "read_only_binds = {{ \"~/ms-playwright\" = \"{}\" }}",
+                "read_only_binds = {{ \"{}\" = \"{}\" }}",
+                w.tmp.path().join("home/builder/ms-playwright").display(),
                 source.display()
             ),
         ),
@@ -2320,8 +2330,9 @@ fn decide_staged() {
         ) && r.contains(".git/config (changed)")
             && r.contains(".git/hooks/pre-commit (added)")
             && r.contains(
-                "; accept them first with factoryctl accept config m39 (no staged copy)"
-            )),
+                "; accept them first with factoryctl accept config m39 (no staged copy). \
+                 To set the staged copy aside: sudo rm -r /home/driver/.local/state/factoryctl/m39/home-next"
+            ) && r.ends_with("To set the staged copy aside: sudo rm -r /home/driver/.local/state/factoryctl/m39/home-next")),
         "{got:?}"
     );
     let got = decide(RootInputs {
@@ -2548,4 +2559,45 @@ fn refused_staged_copy_with_no_template_leaves_none() {
     assert_refused(&got, "CLAUDE.md");
     assert!(!w.template().exists());
     assert_eq!(fs::read_dir(w.templates()).unwrap().count(), 0);
+}
+
+/// A bind that does not lie inside the home fails closed, as `fill_home` does: no mount point
+/// is dropped, so a link into it is never missed.
+#[test]
+fn mount_points_refuse_a_bind_outside_the_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = common::fixture_build(tmp.path());
+    let home = cfg.build_home.clone();
+    let points = factoryctl::service::root_step::mount_points(&cfg, &home).unwrap();
+    assert_eq!(points, vec![PathBuf::from("Projects")]);
+    let err =
+        factoryctl::service::root_step::mount_points(&cfg, &home.join("elsewhere")).unwrap_err();
+    assert!(err.contains("not inside the home"), "{err}");
+    assert!(err.contains("Projects"), "{err}");
+}
+
+/// A change outside the template while the staged copy is installed is not recorded, and the
+/// refusal says how to set the staged copy aside.
+#[test]
+fn installed_baseline_not_recorded_names_the_way_to_set_the_staged_copy_aside() {
+    let w = World::new();
+    let repo = w.home().join("Projects/consultologist-agents/.git");
+    fs::create_dir_all(repo.join("hooks")).unwrap();
+    let w = w.accepted();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    let nonce = NONCE.replace('0', "a");
+    w.request_staged(&nonce, &w.staged_hash());
+    let got = w.run_hooked(&|| fs::write(repo.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap());
+    assert_refused(
+        &got,
+        "the staged copy was installed as the template, but the baseline is not recorded",
+    );
+    assert!(
+        got.0.trim_end().ends_with(&format!(
+            "To set the staged copy aside: sudo rm -r {}",
+            w.staged().display()
+        )),
+        "{got:?}"
+    );
 }

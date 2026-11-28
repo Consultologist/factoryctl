@@ -6,7 +6,7 @@
 use super::probe::{self, MAX_SYSTEM_FILE, file_meta_ok, read_root_file};
 use super::report::Report;
 use super::sys::Sys;
-use crate::config::{BuildConfig, valid_credential_id};
+use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP, valid_credential_id};
 use crate::fingerprint::{
     MAX_FILE, collect_tree_in, content_hash, normalised, open_canonical_dir, open_dir, sha256_hex,
 };
@@ -406,61 +406,95 @@ fn credential_problem(sys: &Sys, shown: &str, m: Option<&fs::Metadata>) -> Optio
     None
 }
 
+/// A credentials folder's mode and group (D10): exactly `0710` (`CREDENTIALS_MODE`), group
+/// `factoryctl-drivers`, so the driver user opens a file by name and never lists the folder.
+fn mode_group_problem(
+    sys: &Sys,
+    build: &str,
+    shown: &str,
+    m: &fs::Metadata,
+    why: &str,
+) -> Option<String> {
+    if m.mode() & 0o7777 != CREDENTIALS_MODE {
+        return Some(format!(
+            "{shown} has mode {:04o}; it must be 0710 ({why}). Run: sudo factoryctl init \
+             credentials {build}, or sudo chmod 710 {shown}",
+            m.mode() & 0o7777
+        ));
+    }
+    match sys.users.group_gid(DRIVERS_GROUP) {
+        None => Some(format!(
+            "the group {DRIVERS_GROUP} does not exist, so {shown}'s group cannot be checked. Run: \
+             sudo factoryctl init accounts {build}"
+        )),
+        Some(gid) if gid != m.gid() => {
+            let g = sys
+                .users
+                .group_name(m.gid())
+                .unwrap_or_else(|| m.gid().to_string());
+            Some(format!(
+                "{shown} has the group {g}; it must be {DRIVERS_GROUP}, so the driver user can \
+                 open a credential by name. Run: sudo chgrp {DRIVERS_GROUP} {shown}"
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
 /// What is wrong with the build's credentials folder `shown` itself: it must be a folder, not a
-/// link, root's, mode exactly 0700. `Some` means its files are not checked through it.
-fn credentials_dir_problem(sys: &Sys, shown: &str) -> Option<String> {
+/// link, root's, mode exactly 0710, group `factoryctl-drivers` (D10). `Some` means its files are
+/// not checked through it.
+fn credentials_dir_problem(sys: &Sys, build: &str, shown: &str) -> Option<String> {
     match lstat(&sys.at(shown)) {
         Err(e) => Some(cannot(shown, &e)),
         Ok(None) => Some(format!(
             "{shown} does not exist, so a session cannot load its credentials. Make it: sudo \
-             install -d -m 700 -o root -g root {shown}"
+             factoryctl init credentials {build}"
         )),
         Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
             "{shown} is a link, which is never followed; no credential file was checked through \
-             it. Replace it with a root-owned folder (mode 0700)."
+             it. Replace it with a root-owned folder (mode 0710, group {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if !m.is_dir() => Some(format!(
-            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+             {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
             "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
             m.uid()
         )),
-        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-            "{shown} has mode {:04o}; it must be 0700, so only root reads the credentials. Run: \
-             sudo chmod 700 {shown}",
-            m.mode() & 0o7777
-        )),
-        Ok(Some(_)) => None,
+        Ok(Some(m)) => mode_group_problem(sys, build, shown, &m, "so only root lists it"),
     }
 }
 
 /// What is wrong with the folder `shown` holding the builds' credentials folders: not a link,
-/// root's, mode exactly 0700 (a folder others can list or write lets whoever can put another
-/// folder in the build's place, or learn its name).
-fn credentials_parent_problem(sys: &Sys, shown: &str) -> Option<String> {
+/// root's, mode exactly 0710, group `factoryctl-drivers` (a folder others can list or write lets
+/// whoever can put another folder in the build's place, or learn its name).
+fn credentials_parent_problem(sys: &Sys, build: &str, shown: &str) -> Option<String> {
     match lstat(&sys.at(shown)) {
         Err(e) => Some(cannot(shown, &e)),
         // The build's folder is then named missing.
         Ok(None) => None,
         Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
             "{shown} is a link, which is never followed. Replace it with a root-owned folder \
-             (mode 0700)."
+             (mode 0710, group {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if !m.is_dir() => Some(format!(
-            "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+            "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+             {DRIVERS_GROUP})."
         )),
         Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
             "{shown} is owned by user id {}, not root, so its owner could replace the build's \
              credentials. Run: sudo chown root:root {shown}",
             m.uid()
         )),
-        Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-            "{shown} has mode {:04o}; it must be 0700, so only root can list or replace the \
-             builds' credentials. Run: sudo chmod 0700 {shown}",
-            m.mode() & 0o7777
-        )),
-        Ok(Some(_)) => None,
+        Ok(Some(m)) => mode_group_problem(
+            sys,
+            build,
+            shown,
+            &m,
+            "so only root can list or replace the builds' credentials",
+        ),
     }
 }
 
@@ -470,9 +504,9 @@ fn credential_clean(sys: &Sys, cfg: &BuildConfig, file: &str) -> bool {
     let dir = cfg.credentials_dir();
     let parent_ok = dir
         .parent()
-        .is_none_or(|p| credentials_parent_problem(sys, &p.to_string_lossy()).is_none());
+        .is_none_or(|p| credentials_parent_problem(sys, &cfg.name, &p.to_string_lossy()).is_none());
     let dir_text = dir.to_string_lossy().into_owned();
-    if !parent_ok || credentials_dir_problem(sys, &dir_text).is_some() {
+    if !parent_ok || credentials_dir_problem(sys, &cfg.name, &dir_text).is_some() {
         return false;
     }
     let shown = format!("{dir_text}/{file}");
@@ -502,7 +536,7 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let mut problems: Vec<String> = cfg
         .credentials_dir()
         .parent()
-        .and_then(|parent| credentials_parent_problem(sys, &parent.to_string_lossy()))
+        .and_then(|parent| credentials_parent_problem(sys, &cfg.name, &parent.to_string_lossy()))
         .into_iter()
         .collect();
     let fail_all = |r: &mut Report, problems: Vec<String>| {
@@ -510,7 +544,7 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             r.fail(NAME, &p);
         }
     };
-    if let Some(p) = credentials_dir_problem(sys, &dir) {
+    if let Some(p) = credentials_dir_problem(sys, &cfg.name, &dir) {
         problems.push(p);
         return fail_all(r, problems);
     }
@@ -545,35 +579,35 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             Ok(None) => None, // each key under it is already named missing
             Ok(Some(m)) if m.file_type().is_symlink() => Some(format!(
                 "{shown} is a link, which is never followed. Replace it with a root-owned \
-                 folder (mode 0700)."
+                 folder (mode 0710, group {DRIVERS_GROUP})."
             )),
             Ok(Some(m)) if !m.is_dir() => Some(format!(
-                "{shown} is not a folder. Replace it with a root-owned folder (mode 0700)."
+                "{shown} is not a folder. Replace it with a root-owned folder (mode 0710, group \
+                 {DRIVERS_GROUP})."
             )),
             Ok(Some(m)) if m.uid() != sys.owner => Some(format!(
                 "{shown} is owned by user id {}, not root. Run: sudo chown root:root {shown}",
                 m.uid()
             )),
-            Ok(Some(m)) if m.mode() & 0o7777 != 0o700 => Some(format!(
-                "{shown} has mode {:04o}; it must be 0700. Run: sudo chmod 700 {shown}",
-                m.mode() & 0o7777
-            )),
-            Ok(Some(_)) => {
-                match names_in(&real, &shown) {
-                    Ok(names) => extra.extend(
-                        names
-                            .into_iter()
-                            .map(|n| format!("ssh/{n}"))
-                            .filter(|n| !files.contains(n)),
-                    ),
-                    Err(e) => problems.push(e),
+            Ok(Some(m)) => {
+                let bad = mode_group_problem(sys, &cfg.name, &shown, &m, "so only root lists it");
+                if bad.is_none() {
+                    match names_in(&real, &shown) {
+                        Ok(names) => extra.extend(
+                            names
+                                .into_iter()
+                                .map(|n| format!("ssh/{n}"))
+                                .filter(|n| !files.contains(n)),
+                        ),
+                        Err(e) => problems.push(e),
+                    }
                 }
-                None
+                bad
             }
         };
         problems.extend(ok);
     }
-    // The folder was checked above: a folder of root's, mode 0700, not a link.
+    // The folder was checked above: a folder of root's, mode 0710, not a link.
     match names_in(&sys.at(&dir), &dir) {
         Ok(names) => extra.extend(
             names
@@ -758,14 +792,25 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             ),
         );
     }
-    // The primary key's record: `pub` for a public key, `sec` for the secret key export a
-    // session imports (gpg 2.4.7 on the laptop and 2.4.8 in the container list it as `sec`).
-    let Some(fields) = ran
-        .stdout
-        .lines()
-        .map(|l| l.split(':').collect::<Vec<_>>())
-        .find(|f| matches!(f.first(), Some(&"pub" | &"sec")))
-    else {
+    // Every key of the listing: the primary (`pub`, or `sec` for the secret key export a session
+    // imports) and its subkeys (`sub`, or `ssb`), each with its validity, expiry and what it can
+    // do (gpg 2.4.7 on the laptop and 2.4.8 in the container). A `rev` record revokes the key
+    // before it.
+    let mut keys: Vec<GpgKey> = Vec::new();
+    for l in ran.stdout.lines() {
+        let f: Vec<&str> = l.split(':').collect();
+        match f.first().copied() {
+            Some("pub" | "sec") => keys.push(GpgKey::from_fields(&f)),
+            Some("sub" | "ssb") if !keys.is_empty() => keys.push(GpgKey::from_fields(&f)),
+            Some("rev") => {
+                if let Some(k) = keys.last_mut() {
+                    k.revoked = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(primary) = keys.first() else {
         return r.fail(
             NAME,
             &format!(
@@ -774,34 +819,107 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             ),
         );
     };
-    let expiry = fields.get(6).copied().unwrap_or("").trim();
-    if expiry.is_empty() {
-        return r.pass(NAME, "no expiry");
+    let renew = format!(
+        "Make a new signing key (or a new signing subkey), and write its export to {shown}."
+    );
+    if primary.revoked {
+        return r.fail(
+            NAME,
+            &format!("the signing key is revoked, so sessions cannot sign. {renew}"),
+        );
     }
-    let when = match expiry
-        .parse::<i64>()
-        .ok()
-        .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
-    {
-        Some(t) => t,
-        None => {
-            return r.fail(
-                NAME,
-                &format!("gpg gives {shown}'s expiry as {expiry}, which is not a time. Check the key: gpg --show-keys {shown}"),
-            );
-        }
-    };
-    let date = when.date();
     let extend = format!(
         "Extend it (gpg --quick-set-expire <fingerprint> <time>) and write the new export to \
          {shown}."
     );
-    if when <= sys.now {
-        r.fail(
+    let time_of = |k: &GpgKey| -> Result<Option<time::OffsetDateTime>, String> {
+        match k.expiry.as_str() {
+            "" => Ok(None),
+            e => e
+                .parse::<i64>()
+                .ok()
+                .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
+                .map(Some)
+                .ok_or_else(|| e.to_string()),
+        }
+    };
+    let not_a_time = |e: String| {
+        format!(
+            "gpg gives {shown}'s expiry as {e}, which is not a time. Check the key: gpg --show-keys {shown}"
+        )
+    };
+    let primary_expiry = match time_of(primary) {
+        Ok(t) => t,
+        Err(e) => return r.fail(NAME, &not_a_time(e)),
+    };
+    let ended = |t: Option<time::OffsetDateTime>, k: &GpgKey| {
+        k.validity == 'e' || t.is_some_and(|t| t <= sys.now)
+    };
+    if ended(primary_expiry, primary) {
+        let date = primary_expiry.map_or("an earlier day".to_string(), |t| t.date().to_string());
+        return r.fail(
             NAME,
             &format!("the signing key expired on {date}, so sessions cannot sign. {extend}"),
         );
-    } else if (when - sys.now).whole_days() < KEY_WARN_DAYS {
+    }
+    // The keys that can sign (a primary with `s` among its own capabilities, or a subkey).
+    let signers: Vec<&GpgKey> = keys.iter().filter(|k| k.can_sign).collect();
+    if signers.is_empty() {
+        return r.fail(
+            NAME,
+            &format!("{shown} holds no key that can sign, so sessions cannot sign. {renew}"),
+        );
+    }
+    // Of those, the usable ones: not revoked, not ended. Each lasts until the earlier of its
+    // own expiry and the primary's; the one that lasts longest is the one shown (no expiry is
+    // the longest), since gpg signs with any usable one.
+    let mut best: Option<Option<time::OffsetDateTime>> = None;
+    let mut last_ended: Option<time::OffsetDateTime> = None;
+    for k in signers {
+        let own = match time_of(k) {
+            Ok(t) => t,
+            Err(e) => return r.fail(NAME, &not_a_time(e)),
+        };
+        if k.revoked || k.validity == 'r' || matches!(k.validity, 'i' | 'd') {
+            continue;
+        }
+        if ended(own, k) {
+            last_ended = last_ended.max(own);
+            continue;
+        }
+        let until = match (own, primary_expiry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        best = Some(match best {
+            None => until,
+            Some(None) => None,
+            Some(Some(cur)) => until.map(|u| u.max(cur)),
+        });
+    }
+    let Some(until) = best else {
+        return match last_ended {
+            Some(t) => r.fail(
+                NAME,
+                &format!(
+                    "the signing key expired on {}, so sessions cannot sign. {extend}",
+                    t.date()
+                ),
+            ),
+            None => r.fail(
+                NAME,
+                &format!(
+                    "every key in {shown} that can sign is revoked or expired, so sessions \
+                     cannot sign. {renew}"
+                ),
+            ),
+        };
+    };
+    let Some(when) = until else {
+        return r.pass(NAME, "no expiry");
+    };
+    let date = when.date();
+    if (when - sys.now).whole_days() < KEY_WARN_DAYS {
         r.warn(
             NAME,
             &format!(
@@ -811,6 +929,31 @@ fn signing_key(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         );
     } else {
         r.pass(NAME, &format!("expires {date}"));
+    }
+}
+
+/// One key of `gpg --with-colons --show-keys`: a record of type `pub`, `sec`, `sub` or `ssb`.
+struct GpgKey {
+    /// Field 2: `r` revoked, `e` expired, `i` invalid, `d` disabled, and others.
+    validity: char,
+    /// Field 7: the expiry as seconds since 1970, or empty for none.
+    expiry: String,
+    /// Whether its own capabilities (field 12, lower case) include signing; a primary's upper
+    /// case letters are those of the whole key and say nothing about this one.
+    can_sign: bool,
+    /// A `rev` record followed it, or its validity is `r`.
+    revoked: bool,
+}
+
+impl GpgKey {
+    fn from_fields(f: &[&str]) -> GpgKey {
+        let validity = f.get(1).and_then(|v| v.chars().next()).unwrap_or('-');
+        GpgKey {
+            validity,
+            expiry: f.get(6).copied().unwrap_or("").trim().to_string(),
+            can_sign: f.get(11).is_some_and(|c| c.contains('s')),
+            revoked: validity == 'r',
+        }
     }
 }
 

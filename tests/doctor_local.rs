@@ -2,22 +2,50 @@
 
 mod common;
 
-use common::{FakeUsers, healthy_users};
+use common::{FakeUsers, ScriptedRunner, healthy_users};
 use factoryctl::commands::{ColorChoice, Style};
 use factoryctl::config::BuildConfig;
 use factoryctl::doctor::local::driver_rows;
 use factoryctl::doctor::report::Report;
-use factoryctl::doctor::sys::{Ran, Runner, Sys};
+use factoryctl::doctor::sys::Sys;
 use factoryctl::state::StatePaths;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-struct NoRun;
-impl Runner for NoRun {
-    fn run(&self, _: &[&str]) -> Result<Ran, String> {
-        panic!("local rows run no command");
-    }
+/// The checkouts the fixture names, with the repository each must be a remote of.
+const CHECKOUTS: [(&str, &str, &str); 4] = [
+    (
+        "/home/builder/Projects/Consultologist-Blazor",
+        "blazor",
+        "Consultologist/Consultologist-Blazor",
+    ),
+    (
+        "/home/builder/Projects/consultologist-package-format",
+        "package-format",
+        "Consultologist/consultologist-package-format",
+    ),
+    (
+        "/home/builder/Projects/consultologist-agents",
+        "agents",
+        "Consultologist/consultologist-agents",
+    ),
+    (
+        "/home/builder/Projects/consultologist-provenance",
+        "provenance",
+        "Consultologist/consultologist-provenance",
+    ),
+];
+
+/// A checkout's `.git/config` with `url` as its origin.
+fn git_config(url: &str) -> String {
+    format!(
+        "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+    )
+}
+
+fn config_path(checkout: &str) -> String {
+    format!("{checkout}/.git/config")
 }
 
 struct World {
@@ -27,6 +55,7 @@ struct World {
     paths: StatePaths,
     users: FakeUsers,
     xdg: Option<String>,
+    runner: ScriptedRunner,
 }
 
 impl World {
@@ -34,7 +63,7 @@ impl World {
     /// state folders.
     fn new() -> World {
         let cfg_dir = tempfile::tempdir().unwrap();
-        let cfg = common::fixture_build(cfg_dir.path());
+        let cfg = common::fixture_build_declared(cfg_dir.path());
         let paths = StatePaths::for_build(&cfg);
         let w = World {
             _cfg_dir: cfg_dir,
@@ -43,8 +72,16 @@ impl World {
             paths,
             users: healthy_users(),
             xdg: None,
+            runner: ScriptedRunner::new(),
         };
         w.file("/var/lib/systemd/linger/driver", "");
+        fs::set_permissions(w.root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        for (checkout, alias, repo) in CHECKOUTS {
+            w.file(
+                &config_path(checkout),
+                &git_config(&format!("git@{alias}:{repo}.git")),
+            );
+        }
         w.dir("/run/user/1001", 0o700);
         w.file("/proc/1/status", "Name: init\n");
         w.dir(&w.paths.dir.to_string_lossy(), 0o700);
@@ -70,6 +107,12 @@ impl World {
         fs::create_dir_all(self.at(p).parent().unwrap()).unwrap();
         fs::write(self.at(p), body).unwrap();
     }
+    /// A root-owned stand-in for a program the rows check before they run it.
+    fn tool(&self, p: &str) {
+        self.dir(Path::new(p).parent().unwrap().to_str().unwrap(), 0o755);
+        self.file(p, "\x7fELF");
+        fs::set_permissions(self.at(p), fs::Permissions::from_mode(0o755)).unwrap();
+    }
     fn rows(&self) -> (String, bool) {
         self.rows_owned_by(nix::unistd::getuid().as_raw())
     }
@@ -86,7 +129,7 @@ impl World {
             root: self.root.path(),
             owner,
             users: &self.users,
-            runner: &NoRun,
+            runner: &self.runner,
             env: &env,
             now: time::OffsetDateTime::now_utc(),
             uid: 1001,
@@ -131,6 +174,8 @@ fn healthy_world_passes_every_row() {
         "area ids",
         "system folders",
         "reboot",
+        "automatic reboot",
+        "remote",
     ] {
         assert!(line_of(&out, "✓", name).is_some(), "no ✓ {name} in:\n{out}");
     }
@@ -166,6 +211,19 @@ fn users_missing_fails() {
     let (out, failed) = w.rows();
     assert!(failed);
     assert_fail(&out, "users", &["driver", "does not exist"]);
+}
+
+#[test]
+fn users_row_fails_on_another_home() {
+    let mut w = World::new();
+    w.users.users[1].home = PathBuf::from("/srv/builder");
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "users",
+        &["builder's home is /srv/builder", "declares /home/builder"],
+    );
 }
 
 #[test]
@@ -338,6 +396,7 @@ fn checkout_through_link_fails() {
     let above = checkout.parent().unwrap().to_path_buf();
     fs::create_dir_all(w.at(&above.parent().unwrap().to_string_lossy())).unwrap();
     fs::create_dir_all(w.at("/elsewhere")).unwrap();
+    fs::remove_dir_all(w.at(&above.to_string_lossy())).unwrap();
     symlink("/elsewhere", w.at(&above.to_string_lossy())).unwrap();
     let (out, failed) = w.rows();
     assert!(failed);
@@ -379,7 +438,7 @@ fn system_folder_wrong_owner_fails() {
         root: w.root.path(),
         owner: nix::unistd::getuid().as_raw() + 1,
         users: &w.users,
-        runner: &NoRun,
+        runner: &w.runner,
         env: &env,
         now: time::OffsetDateTime::now_utc(),
         uid: 1001,
@@ -574,4 +633,322 @@ fn reboot_pending_warns() {
     assert!(!failed, "{out}");
     let l = line_of(&out, "!", "reboot").expect("reboot warning");
     assert!(l.contains("stop"), "{l}");
+}
+
+#[test]
+fn remote_table() {
+    let blazor = CHECKOUTS[0].0;
+    let rows: Vec<(&str, &str, bool, &str)> = vec![
+        (
+            "the ssh url",
+            "git@blazor:Consultologist/Consultologist-Blazor.git",
+            true,
+            "",
+        ),
+        (
+            "without .git",
+            "git@blazor:Consultologist/Consultologist-Blazor",
+            true,
+            "",
+        ),
+        (
+            "case ignored",
+            "git@BLAZOR:consultologist/CONSULTOLOGIST-blazor.git",
+            true,
+            "",
+        ),
+        (
+            "https",
+            "https://github.com/Consultologist/Consultologist-Blazor.git",
+            false,
+            "git@blazor:Consultologist/Consultologist-Blazor.git",
+        ),
+        (
+            "the host itself",
+            "git@github.com:Consultologist/Consultologist-Blazor.git",
+            false,
+            "git@blazor:",
+        ),
+        (
+            "another alias",
+            "git@agents:Consultologist/Consultologist-Blazor.git",
+            false,
+            "git@blazor:",
+        ),
+        (
+            "another repository",
+            "git@blazor:Consultologist/other.git",
+            false,
+            "git@blazor:",
+        ),
+        (
+            "another user",
+            "root@blazor:Consultologist/Consultologist-Blazor.git",
+            false,
+            "git@blazor:",
+        ),
+        (
+            "a longer name",
+            "git@blazor:Consultologist/Consultologist-Blazor.git.evil",
+            false,
+            "git@blazor:",
+        ),
+        (
+            "a token in the url",
+            "https://x-access-token:SECRET@github.com/o/r.git",
+            false,
+            "git@blazor:",
+        ),
+        (
+            "a prefix of the alias",
+            "git@blazor2:Consultologist/Consultologist-Blazor.git",
+            false,
+            "git@blazor:",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, url, passes, want) in rows {
+        let w = World::new();
+        w.file(&config_path(blazor), &git_config(url));
+        let (out, failed) = w.rows();
+        if out.contains("SECRET") {
+            failures.push(format!("{name}: shows the token\n{out}"));
+        }
+        let bad = out
+            .lines()
+            .any(|l| l.starts_with("✗ remote") && l.contains(want));
+        if passes && failed {
+            failures.push(format!("{name}: failed\n{out}"));
+        } else if !passes && !(failed && bad) {
+            failures.push(format!("{name}: not refused with {want:?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn remote_of_a_content_repository_is_checked_too() {
+    let w = World::new();
+    w.file(
+        &config_path(CHECKOUTS[2].0),
+        &git_config("git@blazor:Consultologist/consultologist-agents.git"),
+    );
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "remote",
+        &[
+            "consultologist-agents",
+            "git@agents:Consultologist/consultologist-agents.git",
+        ],
+    );
+}
+
+/// What the row cannot know from the file is a failure, naming the key.
+#[test]
+fn remote_config_failures_table() {
+    const GOOD: &str = "git@blazor:Consultologist/Consultologist-Blazor.git";
+    let origin = format!("[remote \"origin\"]\n\turl = {GOOD}\n");
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "an include",
+            format!("[include]\n\tpath = /tmp/x\n{origin}"),
+            "include.path",
+        ),
+        (
+            "an includeIf",
+            format!("[includeIf \"gitdir:/\"]\n\tpath = /tmp/x\n{origin}"),
+            "includeif.gitdir:/.path",
+        ),
+        (
+            "an insteadOf",
+            format!("{origin}[url \"https://h/\"]\n\tinsteadOf = git@blazor:\n"),
+            "url.https://h/.insteadof",
+        ),
+        (
+            "a pushInsteadOf",
+            format!("{origin}[url \"https://h/\"]\n\tpushInsteadOf = git@blazor:\n"),
+            "url.https://h/.pushinsteadof",
+        ),
+        (
+            "no origin url",
+            "[core]\n\tbare = false\n".to_string(),
+            "no remote.origin.url",
+        ),
+        (
+            "another remote only",
+            "[remote \"up\"]\n\turl = git@blazor:Consultologist/Consultologist-Blazor.git\n"
+                .to_string(),
+            "no remote.origin.url",
+        ),
+        (
+            "two urls",
+            format!("{origin}\turl = {GOOD}\n"),
+            "2 values of remote.origin.url",
+        ),
+        (
+            "unparseable",
+            "this is not git config\n".to_string(),
+            "cannot be read as git config",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, text, want) in rows {
+        let w = World::new();
+        w.file(&config_path(CHECKOUTS[0].0), &text);
+        let (out, failed) = w.rows();
+        let ok = out
+            .lines()
+            .any(|l| l.starts_with("✗ remote") && l.contains(want) && l.contains(GOOD));
+        if !failed || !ok {
+            failures.push(format!("{name}: {out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn remote_missing_config_or_links_fail() {
+    // No config at all.
+    let w = World::new();
+    fs::remove_file(w.at(&config_path(CHECKOUTS[0].0))).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &["does not exist"]);
+    // The config a link.
+    let w = World::new();
+    let at = w.at(&config_path(CHECKOUTS[0].0));
+    fs::remove_file(&at).unwrap();
+    fs::write(w.at("/elsewhere"), git_config("git@blazor:x/y.git")).unwrap_or(());
+    symlink(w.at("/elsewhere"), &at).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &["config is a link"]);
+    // The config a folder.
+    let w = World::new();
+    let at = w.at(&config_path(CHECKOUTS[0].0));
+    fs::remove_file(&at).unwrap();
+    fs::create_dir(&at).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &["not a regular file"]);
+    // The .git a link.
+    let w = World::new();
+    let dot_git = w.at(&format!("{}/.git", CHECKOUTS[0].0));
+    let real = w.at("/elsewhere-git");
+    fs::rename(&dot_git, &real).unwrap();
+    symlink(&real, &dot_git).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "remote", &[".git is a link"]);
+}
+
+/// The row reads files: no process is spawned for it, git included.
+#[test]
+fn remote_spawns_no_process() {
+    let w = World::new();
+    let (_, failed) = w.rows();
+    assert!(!failed);
+    assert!(
+        w.runner.calls().iter().all(|c| !c.contains("git")),
+        "{:?}",
+        w.runner.calls()
+    );
+    assert!(w.runner.calls().is_empty(), "{:?}", w.runner.calls());
+}
+
+const REBOOT_WARNING: &str = "unattended-upgrades reboots the server by itself, which ends a running build: set Unattended-Upgrade::Automatic-Reboot \"false\"";
+
+#[test]
+fn automatic_reboot_table() {
+    let rows: Vec<(&str, Option<&str>, bool)> = vec![
+        (
+            "on",
+            Some(
+                "APT::Get::Assume-Yes \"false\";\nUnattended-Upgrade::Automatic-Reboot \"true\";\n",
+            ),
+            true,
+        ),
+        (
+            "True",
+            Some("Unattended-Upgrade::Automatic-Reboot \"True\";\n"),
+            true,
+        ),
+        (
+            "yes",
+            Some("Unattended-Upgrade::Automatic-Reboot \"yes\";\n"),
+            true,
+        ),
+        (
+            "with",
+            Some("Unattended-Upgrade::Automatic-Reboot \"With\";\n"),
+            true,
+        ),
+        (
+            "on",
+            Some("Unattended-Upgrade::Automatic-Reboot \"ON\";\n"),
+            true,
+        ),
+        (
+            "enable",
+            Some("Unattended-Upgrade::Automatic-Reboot \"enable\";\n"),
+            true,
+        ),
+        (
+            "one",
+            Some("Unattended-Upgrade::Automatic-Reboot \"1\";\n"),
+            true,
+        ),
+        (
+            "no",
+            Some("Unattended-Upgrade::Automatic-Reboot \"no\";\n"),
+            false,
+        ),
+        (
+            "zero",
+            Some("Unattended-Upgrade::Automatic-Reboot \"0\";\n"),
+            false,
+        ),
+        (
+            "off",
+            Some("Unattended-Upgrade::Automatic-Reboot \"false\";\n"),
+            false,
+        ),
+        ("absent", Some("APT::Get::Assume-Yes \"false\";\n"), false),
+        (
+            "only the time is set",
+            Some("Unattended-Upgrade::Automatic-Reboot-Time \"02:00\";\n"),
+            false,
+        ),
+        ("apt-config missing", None, false),
+    ];
+    let mut failures = Vec::new();
+    for (name, dump, warns) in rows {
+        let mut w = World::new();
+        if let Some(d) = dump {
+            w.tool("/usr/bin/apt-config");
+            w.runner.answer("/usr/bin/apt-config dump", 0, d);
+        }
+        let (out, failed) = w.rows();
+        let line = line_of(&out, if warns { "!" } else { "✓" }, "automatic reboot");
+        let Some(line) = line else {
+            failures.push(format!("{name}:\n{out}"));
+            continue;
+        };
+        if warns != line.contains(REBOOT_WARNING) || failed {
+            failures.push(format!("{name}: {line}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn automatic_reboot_unreadable_warns() {
+    let mut w = World::new();
+    w.tool("/usr/bin/apt-config");
+    w.runner.error("/usr/bin/apt-config dump", "timed out");
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert!(line_of(&out, "!", "automatic reboot").is_some(), "{out}");
 }

@@ -20,6 +20,7 @@ use crate::github::area::{
 };
 use crate::github::{Gh, Method};
 use crate::protected::Protected;
+use crate::session::{Interrupt, WATCH_EVERY};
 
 /// The time between two reads of the check runs (M39's).
 const POLL: Duration = Duration::from_secs(60);
@@ -28,6 +29,41 @@ const POLL: Duration = Duration::from_secs(60);
 pub trait Clock {
     fn now(&self) -> OffsetDateTime;
     fn sleep(&self, d: Duration);
+    /// Whether the run is to end now (`stop abort`, a signal). Every waiting loop asks after
+    /// each sleep and returns at once when it is `Some`. A clock that is not watched: never.
+    fn interrupted(&self) -> Option<Interrupt> {
+        None
+    }
+}
+
+/// A clock that looks at `watch` while it waits: `sleep` sleeps `inner` in slices of at most
+/// [`WATCH_EVERY`] and returns early once `watch()` is `Some`; `interrupted` is `watch()`. The
+/// driver's clock in a real run, so an `abort` or a signal acts within `WATCH_EVERY` in any wait.
+pub struct WatchedClock<'a> {
+    pub inner: &'a dyn Clock,
+    pub watch: &'a dyn Fn() -> Option<Interrupt>,
+}
+
+impl Clock for WatchedClock<'_> {
+    fn now(&self) -> OffsetDateTime {
+        self.inner.now()
+    }
+
+    fn sleep(&self, d: Duration) {
+        let mut left = d;
+        while !left.is_zero() {
+            if (self.watch)().is_some() {
+                return;
+            }
+            let slice = left.min(WATCH_EVERY);
+            self.inner.sleep(slice);
+            left -= slice;
+        }
+    }
+
+    fn interrupted(&self) -> Option<Interrupt> {
+        (self.watch)()
+    }
 }
 
 /// The real clock.
@@ -105,12 +141,13 @@ pub fn run_gate(
             },
         };
         if clock.now() - t0 >= limit {
-            return match waiting {
-                Waiting::Gate(reason, text) => GateOutcome::NotYet(reason, text),
-                Waiting::Read(read) => GateOutcome::NeedsOwner(OwnerReason::GithubError, read),
-            };
+            return waiting.outcome();
         }
         clock.sleep(POLL);
+        // Interrupted during the wait: the outcome the wait has so far, as if the time ran out.
+        if clock.interrupted().is_some() {
+            return waiting.outcome();
+        }
     }
 }
 
@@ -120,6 +157,16 @@ enum Waiting {
     Gate(WaitReason, String),
     /// A GitHub read failed (the text names it): the owner is needed when the time runs out.
     Read(String),
+}
+
+impl Waiting {
+    /// The gate's outcome when it stops waiting.
+    fn outcome(self) -> GateOutcome {
+        match self {
+            Waiting::Gate(reason, text) => GateOutcome::NotYet(reason, text),
+            Waiting::Read(read) => GateOutcome::NeedsOwner(OwnerReason::GithubError, read),
+        }
+    }
 }
 
 /// One gathering pass.

@@ -53,6 +53,7 @@ What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.
       long-lived token; `gh api user` with a valid machine-account token), *to verify*
       ([10](../docs/10-open-questions.md#still-to-test)): the build server, or the container with
       `FACTORYCTL_REAL_TOKEN`.
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
 - [x] **`doctor` and a pending accept request** (plan 4a: decision 4, `doctor` does not connect
       while one is pending; ruling R1, `run`'s check 5 skips its doctor request too; seen in the
       container) (the final review of plan 3c, I5): a `doctor`
@@ -62,14 +63,16 @@ What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.
 - [ ] **A real `claude` with a long-lived token,** one session end to end under the session's home
       (the container test's row 13): the owner's to run, `FACTORYCTL_REAL_TOKEN=<path>
       tests/container/run.sh`.
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
 - [ ] **The 3b items still open** in [the 3b note](2026-11-24-plan-3b-carried.md): installing the
       units (4b, done), the first baseline's `setup` step (4c, done: plan 4c step 13), the sandbox with a real build,
       the checks still to run on the server. `doctor`'s baseline and session-service checks are done
       (plan 4a).
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
 
 ## Later
 
-- [ ] **The credentials folder at `0710 root:factoryctl-drivers`** (an option, not decided; the
+- [x] **The credentials folder at `0710 root:factoryctl-drivers`** (an option, not decided; the
       owner, 2026-11-24, while planning 4a). Today `/etc/factoryctl/credentials/<build>/` (and its
       `ssh/`) is root `0700`, so only `sudo factoryctl doctor` (its root half) can check the
       files' modes. With `0710` and the group, the driver user could `stat` each file by the name
@@ -80,15 +83,17 @@ What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.
       Changes docs/05 and docs/07's decided `0700`; `init` (plan 4b) would set it. Still an option
       after plan 4a, whose decision 3 keeps `0700`; carried in
       [the 4a note](2026-11-24-plan-4a-carried.md).
-- [ ] **Network egress** ([10](../docs/10-open-questions.md), question 29, **Open**): an
+      Done (plan 4d: Task 3). The build's folders are `0710 root:factoryctl-drivers`; `run` and `doctor` check the files by name.
+- [x] **Network egress** ([10](../docs/10-open-questions.md), question 29, **Open**): an
       allow-listing proxy or a local package feed; not in 3c (the owner, 2026-11-24).
+      Dropped (plan 4d): decided not v1 (question 29): the risk is in docs/06, the proxy idea in `TODO/v2/network-limits.md`.
 - [x] **The guard does not refuse `factoryctl stage`** (done in the final wave, 2026-11-24: the rule
       now lists `stage`, with a table row) (its rule lists `run`, `stop`, `accept`,
       `grant` and `session`). Harmless as it stands: as the build user `stage config` refuses
       (driver user only) and cannot write the driver's state; but "driving the build" in
       [06](../docs/06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook) should name it.
       Found while writing the docs (Task 11).
-- [ ] **The deferred minors of the plan 3c ledger**
+- [x] **The deferred minors of the plan 3c ledger**
       (`.superpowers/sdd/2026-11-24-3c-session-home/progress.md`), carried until the final review;
       those it fixes are ticked then:
       - (Task 1) the merged notes say "the owner's laptop" (`reference/systemd-notes.md`, append-only;
@@ -100,6 +105,7 @@ What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.
         (the message only);
       - (Task 9) a missing blank line in `tests/units.rs`; ~~an unreachable alias error branch in
         `place_credentials`~~ (gone in the final wave: the shared id check runs first).
+      Closed in plan 4d. Done: `without_userinfo` hides everything up to the last `@` before the host (Task 9; scp-like forms in Task 11). Dropped (plan 4d): "the owner's laptop" in `reference/systemd-notes.md` (append-only, not private), `in_refs`' hint wording, the link-chain suffix (message only), the blank line in `tests/units.rs`.
 - [x] **Given to the final review's fix wave** (all done in the final wave, 2026-11-24, with the
       final review's own findings: a template link into or above a persistent folder or through
       another link, a staged accept with changes outside the template, the build's tokens as
@@ -115,7 +121,11 @@ What 4a leaves is in [2026-11-24-plan-4a-carried.md](2026-11-24-plan-4a-carried.
 
 ## From the final fix wave's re-review (2026-11-24), parked for plan 4
 
-- [ ] **A bind that does not strip against the home is dropped silently** from the root step's mount points (`src/service/root_step.rs`, `mount_points`, `filter_map`), which turns the link rule off for it. It cannot happen today (the config resolves binds against the same home), but it should fail closed as `fill_home` does.
-- [ ] **The refusal "accept them first with `factoryctl accept config <build>` (no staged copy)"** does not say how to set the staged copy aside: `accept config` reviews `home-next` whenever it exists. The same holds after the rare "installed, baseline not recorded" refusal. Both fail closed; the owner needs a documented way (or a `stage config` mode) to set `home-next` aside.
-- [ ] **ssh's default identity names as aliases** (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`) are accepted as `ssh-<alias>`. A key placed there is offered to every host, not only its alias's. Refuse them with the other reserved names.
-- [ ] Two comment lines over 100 columns (`src/commands/accept.rs` ~148, `src/service/above.rs` ~37).
+- [x] **A bind that does not strip against the home is dropped silently** from the root step's mount points (`src/service/root_step.rs`, `mount_points`, `filter_map`), which turns the link rule off for it. It cannot happen today (the config resolves binds against the same home), but it should fail closed as `fill_home` does.
+      Done (plan 4d: Task 9).
+- [x] **The refusal "accept them first with `factoryctl accept config <build>` (no staged copy)"** does not say how to set the staged copy aside: `accept config` reviews `home-next` whenever it exists. The same holds after the rare "installed, baseline not recorded" refusal. Both fail closed; the owner needs a documented way (or a `stage config` mode) to set `home-next` aside.
+      Done (plan 4d: Task 9). The refusals name how to set the staged copy aside.
+- [x] **ssh's default identity names as aliases** (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`) are accepted as `ssh-<alias>`. A key placed there is offered to every host, not only its alias's. Refuse them with the other reserved names.
+      Done (plan 4d: Task 9).
+- [x] Two comment lines over 100 columns (`src/commands/accept.rs` ~148, `src/service/above.rs` ~37).
+      Done (plan 4d: Task 11).

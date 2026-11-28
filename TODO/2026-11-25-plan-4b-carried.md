@@ -49,25 +49,30 @@ What `setup` prints, in order, each step ending with the `doctor` row that confi
 
 ## Later
 
-- [ ] **`/etc/claude-code/managed-settings.d/` drop-ins are checked by nothing.** Claude Code may
+- [x] **`/etc/claude-code/managed-settings.d/` drop-ins are checked by nothing.** Claude Code may
       merge files from that folder into the managed settings, so a file there could weaken what
       `init settings` wrote (for example a `false` for the guard's hook, or an
       `enabledPlugins` entry). For `doctor` and `init settings`: fail or warn when the folder
       holds a file. How drop-ins merge, and whether they can override the single file, is *to
       verify* against Claude Code's managed-settings documentation before either is coded.
+      Done (plan 4d: Task 4). `run`, `doctor` and `init settings` refuse an entry in the folder.
 
-- [ ] **The runbook skeleton** (docs/10 question 4), if it is not part of `setup`.
+- [x] **The runbook skeleton** (docs/10 question 4), if it is not part of `setup`.
+      Done (plan 4d: Task 8). `factoryctl runbook <build>` prints it.
 - [ ] **The container test's findings** (`tests/container/`, 174 of 174 rows, 2026-11-26): none
       left open by the rows; the real-token session (row 13 of plan 3c) is still the owner's to
       run.
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md). The real-token session stays the owner's.
 - [ ] **Whether Claude Code rejects a whole managed-settings file over one malformed hook entry**
       (*to verify*, [guard-hook.md](../docs/guard-hook.md#merging-into-an-existing-file)): `init
       settings` keeps a hook entry it does not own as it is.
-- [ ] **`init settings` rewrites the file with sorted keys,** so a hand-written file's first diff
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
+- [x] **`init settings` rewrites the file with sorted keys,** so a hand-written file's first diff
       can reorder keys, reformat numbers (`1e3` becomes `1000.0`) and collapse duplicate keys. A
       form that keeps the owner's order needs a crate feature (`preserve_order`) or a new crate,
       which plan 4b did not add.
-- [ ] **The deferred minors of the plan 4b ledger**
+      Done (plan 4d: Task 9). `serde_json`'s `preserve_order` keeps the owner's key order; numbers may still be reformatted, which docs/05 says.
+- [x] **The deferred minors of the plan 4b ledger**
       (`.superpowers/sdd/2026-11-25-4b-init/progress.md`, the lines marked "minor (deferred)").
       The final review fixed some (the choice literals, the units messages, the installed-config
       reads, `owner_keys_kept` and the mixed `"*"` entry, the terminal test for the prompt); the
@@ -118,3 +123,4 @@ What `setup` prints, in order, each step ending with the `doctor` row that confi
         - I3 checks the exit code and a hash, not the refusal's text;
         - I7 ends its script with `|| true`; `run.sh` has trailing whitespace (line 1267) and the
           container README has a long line.
+      Closed in plan 4d. Done: Task 1's tests (Task 11); Task 3's `write_atomic` (Task 9), the failed `fsync` message, `read_regular`'s messages, the diff's cap, the trailing-newline change and `BadName` (Task 10), the name check and installed read once (Task 11); Task 4's tests and the two rules checked when asked (Task 11); Task 6's `set_permissions` on the opened folder (Task 9), "present (a link)" (Task 10), the `ssh/` tests and the `never_opens_a_credential` probe (Task 11); Task 7's tests (Task 11); Task 8's rows, `run.sh`'s trailing space and the README's long line (Task 11, Task 12). Dropped (plan 4d): the case of `HEAD` (Linux only), the test helper's `find().unwrap()`, the `Default` type name, `Question.fixed`, `check_build_user`, splitting `ask.rs`.

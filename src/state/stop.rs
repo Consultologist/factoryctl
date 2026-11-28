@@ -1,4 +1,5 @@
-//! The stop file: `session` (stop after the current session) or `area` (after the current area).
+//! The stop file: `session` (stop after the current session), `area` (after the current area)
+//! or `abort` (end the running session now, then stop).
 
 use super::{StateError, StatePaths, write_atomic};
 use std::io::ErrorKind;
@@ -7,6 +8,7 @@ use std::io::ErrorKind;
 pub enum StopMode {
     Session,
     Area,
+    Abort,
 }
 
 impl StopMode {
@@ -14,11 +16,12 @@ impl StopMode {
         match self {
             StopMode::Session => "session",
             StopMode::Area => "area",
+            StopMode::Abort => "abort",
         }
     }
 }
 
-/// No file is no stop; a file holding anything but `session` or `area` is an error.
+/// No file is no stop; a file holding anything but `session`, `area` or `abort` is an error.
 pub fn read_stop(p: &StatePaths) -> Result<Option<StopMode>, StateError> {
     let file = p.stop();
     let text = match std::fs::read(&file) {
@@ -29,9 +32,10 @@ pub fn read_stop(p: &StatePaths) -> Result<Option<StopMode>, StateError> {
     match String::from_utf8_lossy(&text).trim() {
         "session" => Ok(Some(StopMode::Session)),
         "area" => Ok(Some(StopMode::Area)),
+        "abort" => Ok(Some(StopMode::Abort)),
         other => Err(StateError::corrupt(
             &file,
-            format!("the stop file holds {other:?}, not `session` or `area`"),
+            format!("the stop file holds {other:?}, not `session`, `area` or `abort`"),
         )),
     }
 }

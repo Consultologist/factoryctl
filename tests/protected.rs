@@ -21,7 +21,7 @@ fn m39() -> Result<BuildConfig, ConfigError> {
         include_str!("fixtures/m39.toml"),
     )
     .unwrap();
-    load_build(dir.path(), "m39", &Homes)
+    load_build(dir.path(), "m39")
 }
 
 const RUNBOOK: &str = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md";

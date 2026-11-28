@@ -16,12 +16,13 @@ use crate::events::SessionEndReason;
 use crate::state::is_nonce;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where each build's session socket is.
 pub const SOCKET_DIR: &str = "/run/factoryctl";
@@ -29,6 +30,29 @@ pub const SOCKET_DIR: &str = "/run/factoryctl";
 /// How long connecting to the socket may take. A session itself has no timeout: it can run
 /// for hours.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the driver looks at its watch (the stop file, a signal) while a session runs: the
+/// read timeout on the session socket. The longest an `abort` or a signal waits to act.
+pub const WATCH_EVERY: Duration = Duration::from_secs(2);
+
+/// Why the driver ends a running session itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    /// `factoryctl stop abort` wrote `abort` to the stop file.
+    Abort,
+    /// The driver received SIGTERM or SIGINT.
+    Signal,
+}
+
+impl Interrupt {
+    /// The word for the session log's note.
+    pub fn word(self) -> &'static str {
+        match self {
+            Interrupt::Abort => "abort",
+            Interrupt::Signal => "signal",
+        }
+    }
+}
 
 /// How long `doctor` may stay silent before the driver gives up on it.
 pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
@@ -64,6 +88,9 @@ pub enum SessionReply {
     /// The first line was not the root step's, or the connection closed (or failed) without
     /// a final exit or refused line: a failed session.
     Closed,
+    /// The driver's watch said to stop (`stop abort`, or a signal): the driver shut the
+    /// connection down both ways, which ends the session. No gate pass follows.
+    Interrupted(Interrupt),
 }
 
 /// One session's reply, and what the root step accepted as a new baseline, if it did.
@@ -101,8 +128,16 @@ impl std::fmt::Display for StartError {
 
 /// Starts work as the build user. `SocketStarter` is the real one; tests script a fake.
 pub trait SessionStarter {
-    /// Runs one session of `area`, writing its output to `log` as it arrives.
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError>;
+    /// Runs one session of `area`, writing its output to `log` as it arrives. `watch` is called
+    /// at least every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session
+    /// is ended and the call returns `Interrupted`.
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError>;
     /// The build user's side of `doctor`: its check lines and its exit code.
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String>;
 }
@@ -228,7 +263,7 @@ impl SocketStarter {
             }
             Ok(())
         };
-        let outcome = read_reply(BufReader::new(stream), &mut sink)
+        let outcome = read_reply(BufReader::new(stream), &mut sink, None)
             .map_err(|e| format!("reading the doctor reply from {}: {e}", self.path.display()))?;
         if let Some(e) = outcome.read_error {
             return Err(match e.kind() {
@@ -262,7 +297,7 @@ impl SocketStarter {
             SessionReply::Refused(reason) | SessionReply::LateRefused(reason) => {
                 Err(format!("{DOCTOR_REFUSED}{reason}"))
             }
-            SessionReply::Closed => Err(format!(
+            SessionReply::Closed | SessionReply::Interrupted(_) => Err(format!(
                 "the build user's doctor ended without an exit line ({})",
                 self.path.display()
             )),
@@ -271,11 +306,26 @@ impl SocketStarter {
 }
 
 impl SessionStarter for SocketStarter {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
         check_word("build", build).map_err(StartError::NotConnected)?;
         check_word("area", area).map_err(StartError::NotConnected)?;
         let stream = self.connect(&format!("session {build} {area}\n"))?;
         // From here the request was sent: a session may be running.
+        let shown = self.path.display();
+        // The read wakes every WATCH_EVERY to look at the watch; a second handle shuts the
+        // connection down when it says to stop.
+        stream.set_read_timeout(Some(WATCH_EVERY)).map_err(|e| {
+            StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
+        })?;
+        let hangup = stream.try_clone().map_err(|e| {
+            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
+        })?;
         // Opened only once connected: an unreachable socket leaves no empty log.
         let mut file = OpenOptions::new()
             .create(true)
@@ -289,7 +339,12 @@ impl SessionStarter for SocketStarter {
                 ))
             })?;
         let mut sink = |bytes: &[u8]| -> io::Result<()> { file.write_all(bytes) };
-        let outcome = read_reply(BufReader::new(stream), &mut sink).map_err(|e| {
+        let read = read_reply(BufReader::new(stream), &mut sink, Some(watch));
+        // Hang up both ways: after an interrupt (or a log that failed mid-session) the session
+        // service sees the driver gone and ends the session. A connection the other side has
+        // already closed is fine, so the answer is not looked at.
+        let _ = hangup.shutdown(Shutdown::Both);
+        let outcome = read.map_err(|e| {
             StartError::AfterConnect(format!("writing the session log {}: {e}", log.display()))
         })?;
         Ok(outcome.run)
@@ -362,9 +417,16 @@ fn may_be_control(bytes: &[u8]) -> bool {
 /// A read error ends the reply as `Closed`, with a line noting it sent to `sink`, except after a
 /// first line that refused: then it ends the reply as the end of the connection would, and the
 /// reply stays `Refused`. Only a `sink` error is an `Err`.
+///
+/// With a `watch`, a read that times out or is interrupted by a signal is not an error: the
+/// watch is called, and once it gives `Some` the reply ends as `Interrupted`, with a line noting
+/// it sent to `sink` (the caller then hangs up). It is also called after a read that gave data,
+/// once [`WATCH_EVERY`] has passed since it was last called, so a session that never pauses is
+/// still watched. Without one, a timeout is a read error.
 fn read_reply<R: BufRead>(
     mut reader: R,
     sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    watch: Option<&dyn Fn() -> Option<Interrupt>>,
 ) -> io::Result<ReplyOutcome> {
     // The current line, while it may still be a control line (at most MAX_CONTROL_LINE bytes).
     let mut current: Vec<u8> = Vec::new();
@@ -375,9 +437,31 @@ fn read_reply<R: BufRead>(
     // How the first line read, once it is decided.
     let mut first: Option<First> = None;
     let mut read_error = None;
+    let mut interrupted = None;
+    // When the watch was last looked at: a session that keeps writing never lets a read time
+    // out, so the watch is also looked at after a data read once WATCH_EVERY has passed.
+    let mut watched = Instant::now();
     loop {
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
+            Err(e)
+                if watch.is_some()
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                watched = Instant::now();
+                match watch.and_then(|w| w()) {
+                    Some(i) => {
+                        interrupted = Some(i);
+                        break;
+                    }
+                    None => continue,
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             // After the root step's refusal, a read error is the expected end: the service
             // closes without reading the request, and the kernel resets the connection. The
@@ -424,11 +508,18 @@ fn read_reply<R: BufRead>(
             streaming = false;
         }
         reader.consume(used);
+        if let Some(w) = watch.filter(|_| watched.elapsed() >= WATCH_EVERY) {
+            watched = Instant::now();
+            if let Some(i) = w() {
+                interrupted = Some(i);
+                break;
+            }
+        }
     }
     // What is left: a held complete line, or a partial last line (in `current` or streamed).
     // After a partial line or a read error there is no final control line.
     let partial = streaming || !current.is_empty();
-    let last = if partial || read_error.is_some() {
+    let last = if partial || read_error.is_some() || interrupted.is_some() {
         if let Some(h) = held.take() {
             sink(&h)?;
         }
@@ -442,6 +533,14 @@ fn read_reply<R: BufRead>(
         let note = format!("{sep}factoryctl-driver: reading the session socket failed: {e}\n");
         sink(note.as_bytes())?;
     }
+    if let Some(i) = interrupted {
+        let sep = if partial { "\n" } else { "" };
+        let note = format!(
+            "{sep}factoryctl-driver: the driver ended the session ({})\n",
+            i.word()
+        );
+        sink(note.as_bytes())?;
+    }
     let final_exit = last.as_deref().and_then(exit_code);
     let final_refused = last
         .as_deref()
@@ -449,11 +548,18 @@ fn read_reply<R: BufRead>(
         .map(str::to_string);
     let is_final_control = final_exit.is_some() || final_refused.is_some();
     let mut accepted = None;
-    let reply = match first.unwrap_or(First::Invalid) {
-        First::Invalid => SessionReply::Closed,
+    let reply = match (first.unwrap_or(First::Invalid), interrupted) {
         // The root step refused: the session never started, whatever came after.
-        First::Refused(reason) => SessionReply::Refused(reason),
-        valid => {
+        (First::Refused(reason), _) => SessionReply::Refused(reason),
+        // Ended by the driver: no exit line came. What the root step accepted stands.
+        (valid, Some(i)) => {
+            if let First::Accepted(a) = valid {
+                accepted = Some(a);
+            }
+            SessionReply::Interrupted(i)
+        }
+        (First::Invalid, None) => SessionReply::Closed,
+        (valid, None) => {
             if let First::Accepted(a) = valid {
                 accepted = Some(a);
             }
@@ -535,6 +641,7 @@ pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
         SessionReply::Refused(_) | SessionReply::LateRefused(_) | SessionReply::Closed => {
             return SessionEndReason::Failed;
         }
+        SessionReply::Interrupted(_) => return SessionEndReason::Aborted,
     }
     let Ok(file) = File::open(log) else {
         return SessionEndReason::Failed;

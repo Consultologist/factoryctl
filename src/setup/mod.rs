@@ -7,7 +7,7 @@ pub mod github;
 pub mod server;
 pub mod shell;
 
-use crate::config::{self, BuildConfig, Notify, SystemHomes};
+use crate::config::{self, BuildConfig, Notify};
 use crate::guard::CONFIG_DIR;
 use crate::service::escape_controls;
 use crate::state::StatePaths;
@@ -54,6 +54,8 @@ pub struct Values {
     pub integration: String,
     /// `[areas] branch`, `{area}` as written.
     pub area_branch: String,
+    /// `[build] runbook`: the runbook's path in the checkout.
+    pub runbook: String,
     pub issue_title_prefix: String,
     /// area, parent, built, needs_decision.
     pub labels: [String; 4],
@@ -84,7 +86,7 @@ pub struct Step {
     pub check: Check,
 }
 
-const PLACEHOLDER_NOTE: &str = "These are placeholders. Steps 1 to 6 come before a build's config can be installed: follow them here, install the config (step 7), then run factoryctl setup <build> for the rest, filled in.";
+const PLACEHOLDER_NOTE: &str = "These are placeholders, for writing the build's config (step 1). Install it, then run factoryctl setup <build>: every step is then filled in from it.";
 
 fn path_text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -123,6 +125,7 @@ impl Values {
             base: s("<base>"),
             integration: s("<integration>"),
             area_branch: s("<area-branch>"),
+            runbook: s("<runbook>"),
             issue_title_prefix: s("<issue-title-prefix>"),
             labels: [
                 s("<area-label>"),
@@ -183,6 +186,7 @@ impl Values {
             base: cfg.base_branch.clone(),
             integration: cfg.integration_branch.clone(),
             area_branch: cfg.areas.branch.clone(),
+            runbook: cfg.runbook.clone(),
             issue_title_prefix: cfg.areas.issue_title_prefix.clone(),
             labels: [
                 cfg.labels.area.clone(),
@@ -215,7 +219,8 @@ impl Values {
 
 /// The steps, in order.
 pub fn steps(v: &Values) -> Vec<Step> {
-    let mut all = server::steps(v);
+    let mut all = vec![build::config_step(v)];
+    all.extend(server::steps(v));
     all.extend(build::before_caches(v));
     all.extend(server::caches(v));
     all.push(build::template(v));
@@ -285,7 +290,7 @@ pub fn setup_text_in(dir: &Path, build: Option<&str>) -> Result<String, String> 
     let values = match build {
         None => Values::placeholders(),
         Some(b) => {
-            let cfg = config::load_build(dir, b, &SystemHomes).map_err(|e| {
+            let cfg = config::load_build(dir, b).map_err(|e| {
                 format!(
                     "{e}. Run factoryctl setup without a build for the steps with placeholders."
                 )
@@ -302,14 +307,20 @@ pub fn setup_text(build: Option<&str>) -> Result<String, String> {
     setup_text_in(Path::new(CONFIG_DIR), build)
 }
 
+/// Writes `text` to `out`; a failed write is said on `err` (exit 1), never silent.
+fn print_text(text: &str, out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    match out.write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(err, "Cannot write to standard output: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn setup_main(build: Option<String>) -> ExitCode {
     match setup_text(build.as_deref()) {
-        Ok(text) => {
-            if std::io::stdout().write_all(text.as_bytes()).is_err() {
-                return ExitCode::from(1);
-            }
-            ExitCode::SUCCESS
-        }
+        Ok(text) => print_text(&text, &mut std::io::stdout(), &mut std::io::stderr()),
         Err(e) => {
             eprintln!("factoryctl setup: {e}");
             ExitCode::from(1)
@@ -320,19 +331,9 @@ pub fn setup_main(build: Option<String>) -> ExitCode {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::config::HomeLookup;
-    use std::path::PathBuf;
-
-    struct Homes;
-    impl HomeLookup for Homes {
-        fn home(&self, user: &str) -> Option<PathBuf> {
-            Some(PathBuf::from(format!("/home/{user}")))
-        }
-    }
-
     pub fn fixture_values() -> Values {
         let text = include_str!("../../tests/fixtures/m39.toml");
-        let cfg = config::parse_build("m39", text, Path::new("m39.toml"), &Homes).unwrap();
+        let cfg = config::parse_build("m39", text, Path::new("m39.toml")).unwrap();
         Values::from_config(&cfg)
     }
 }
@@ -346,6 +347,52 @@ mod tests {
         let mut out = Vec::new();
         render(v, steps, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("No space left on device"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_to_standard_output_is_said_on_standard_error() {
+        let mut err = Vec::new();
+        let code = print_text("x", &mut Full, &mut err);
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "Cannot write to standard output: No space left on device\n"
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            print_text("x", &mut out, &mut Vec::new()),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn prose_names_values_unquoted() {
+        let mut v = fixture_values();
+        v.driver = "d r".to_string();
+        v.staged = "/home/d r/staged".to_string();
+        for step in steps(&v) {
+            for l in &step.lines {
+                if let Line::Text(t) = l {
+                    assert!(!t.contains("'d r"), "{}: {t}", step.title);
+                }
+            }
+        }
+        let text = rendered(&v, &steps(&v));
+        assert!(text.contains("As d r (machinectl shell d r@):"), "{text}");
+        assert!(
+            text.contains("Fill the staged copy at /home/d r/staged, with"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -389,7 +436,7 @@ mod tests {
             "factoryctl setup <build>: the one-time steps, in order. Nothing here is run for you.\n\n{PLACEHOLDER_NOTE}\n"
         );
         assert_eq!(text, want);
-        assert!(text.contains("Steps 1 to 6 come before a build's config can be installed"));
+        assert!(text.contains("for writing the build's config (step 1)"));
     }
 
     #[test]
@@ -429,13 +476,12 @@ mod tests {
     #[test]
     fn all_titles_in_order() {
         let want = [
+            "The build's config",
             "The accounts",
-            "The groups and lingering",
+            "The admin's sudo",
             "SSH",
-            "No cron or at for the build user",
             "Git ignores bare repositories",
             "Claude Code, root-owned",
-            "The build's config",
             "The credentials: tokens and keys",
             "The checkouts, and the driver user's read access",
             "The session units",
@@ -446,33 +492,64 @@ mod tests {
             "GitHub: Consultologist/consultologist-package-format",
             "GitHub: Consultologist/consultologist-provenance",
             "Notifications",
-            "The runbook's names",
+            "The runbook",
             "The full check, then the first run",
         ];
         assert_eq!(all_titles(), want);
     }
 
-    #[test]
-    fn rows_are_doctors_rows() {
-        let text = [
+    /// The names the driver half's rows are reported under: the first argument of every
+    /// `pass`, `fail` or `warn` call in the doctor's row modules and a row function's `NAME`
+    /// constant or `name` binding (not any string that happens to hold a name), and the lists the root half and `run`'s preflight export.
+    fn doctor_row_names() -> std::collections::BTreeSet<String> {
+        let calls = regex::Regex::new(
+            r#"\b(?:pass|fail|warn|write)\(\s*"([^"]+)"|\b(?:const NAME: &str|let name) = "([^"]+)""#,
+        )
+        .unwrap();
+        let mut names: std::collections::BTreeSet<String> = [
             include_str!("../doctor/local.rs"),
             include_str!("../doctor/service.rs"),
             include_str!("../doctor/github.rs"),
             include_str!("../doctor/remote.rs"),
         ]
-        .concat();
+        .iter()
+        .flat_map(|src| {
+            calls.captures_iter(src).filter_map(|c| {
+                c.get(1)
+                    .or_else(|| c.get(2))
+                    .map(|m| m.as_str().to_string())
+            })
+        })
+        .collect();
+        names.extend(crate::doctor::root::ROOT_ROWS.iter().map(|r| r.to_string()));
+        names.extend(
+            crate::driver::READ_ONLY_CHECKS
+                .iter()
+                .map(|r| r.to_string()),
+        );
+        names
+    }
+
+    #[test]
+    fn rows_are_doctors_rows() {
+        let known = doctor_row_names();
+        assert!(known.len() > 20, "too few row names found: {known:?}");
+        let mut named = 0;
+        let mut missing: Vec<String> = Vec::new();
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {
                 if let Check::Rows(rows) = &step.check {
                     for r in rows {
-                        let known = crate::doctor::root::ROOT_ROWS.contains(r)
-                            || crate::driver::READ_ONLY_CHECKS.contains(r)
-                            || text.contains(&format!("\"{r}\""));
-                        assert!(known, "{}: {r}", step.title);
+                        if !known.contains(*r) {
+                            missing.push(format!("{}: {r}", step.title));
+                        }
+                        named += 1;
                     }
                 }
             }
         }
+        assert!(missing.is_empty(), "not doctor rows: {missing:?}");
+        assert!(named > 20, "only {named} rows were checked");
     }
 
     fn blocks(steps: &[Step], placeholder: bool) -> Vec<(String, String)> {
@@ -522,6 +599,7 @@ mod tests {
             "echo ",
             "printf ",
             "gh ",
+            "{ gh api meta ",
             "ssh-keygen ",
             "gpg ",
             "gpgconf ",
@@ -536,9 +614,11 @@ mod tests {
             for step in steps(&v) {
                 let mut named = false;
                 let mut last_as: Option<&str> = None;
+                let mut last_text = "";
                 for l in &step.lines {
                     match l {
                         Line::Text(t) => {
+                            last_text = t;
                             named = t.starts_with("As ");
                             if named {
                                 last_as = Some(t);
@@ -550,6 +630,19 @@ mod tests {
                                 "{}: {c}",
                                 step.title
                             );
+                            // A `gh api` line runs with the owner's login: under an `As the
+                            // owner` line, or (the `gh api meta` line, run in the admin's
+                            // shell) right after a line saying gh must be logged in as the owner.
+                            if c.contains("gh api ") {
+                                let under_owner =
+                                    last_as.is_some_and(|a| a.starts_with("As the owner"));
+                                let says_owner = last_text.contains("logged in as the owner");
+                                assert!(
+                                    under_owner || says_owner,
+                                    "{}: a gh api line with no owner named: {c}",
+                                    step.title
+                                );
+                            }
                             if c.starts_with("gh auth logout") {
                                 let a = last_as.unwrap_or_else(|| {
                                     panic!("{}: logout with no As line", step.title)
@@ -597,21 +690,25 @@ mod tests {
                     let first_cmd = w[1]
                         .lines
                         .iter()
-                        .position(|l| matches!(l, Line::Command(_)))
-                        .unwrap();
+                        .position(|l| matches!(l, Line::Command(_)));
                     let first_as = w[1]
                         .lines
                         .iter()
                         .position(|l| matches!(l, Line::Text(t) if t.starts_with("As ")));
+                    // A step with a command names whose shell it is before the first one; a
+                    // step with none has nothing to run, so it needs no such line.
+                    if let Some(cmd) = first_cmd {
+                        assert!(
+                            first_as.is_some_and(|i| i < cmd),
+                            "{}: no As line before its first command",
+                            w[1].title
+                        );
+                    }
                     assert!(
-                        first_as.is_some_and(|i| i < first_cmd),
-                        "{}: no As line before its first command",
-                        w[1].title
-                    );
-                    assert!(
-                        first_block_line.is_some_and(
-                            |a| a.starts_with("As the admin") || a.contains("machinectl")
-                        ),
+                        first_cmd.is_none()
+                            || first_block_line.is_some_and(|a| a.starts_with("As the admin")
+                                || a.starts_with("As the owner, in the admin's shell")
+                                || a.contains("machinectl")),
                         "{}: {first_block_line:?}",
                         w[1].title
                     );

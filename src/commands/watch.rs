@@ -142,6 +142,16 @@ pub fn run(
         if latest != current
             && let Some(path) = &latest
         {
+            // The old log's last line, if it had no newline yet, is not lost at the switch.
+            if let Some(old) = &mut tail {
+                for l in old.finish() {
+                    for e in entries(mode, terminal, &l) {
+                        if !wrote(writeln!(out, "{e}"))? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             if !wrote(writeln!(out, "=== {} ===", file_name(path)))? {
                 return Ok(());
             }

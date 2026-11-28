@@ -1,4 +1,4 @@
-//! Steps 14 to 17: GitHub per repository, notifications, the runbook's names, the full check.
+//! Steps 14 to 17: GitHub per repository, notifications, the runbook, the full check.
 
 use super::{Check, Line, Notice, Step, Values};
 
@@ -10,20 +10,14 @@ fn cmd(c: String) -> Line {
     Line::Command(c)
 }
 
-/// Step 14 for repository number `i` of `n`.
+/// Step 13 for repository number `i` of `n`.
 fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     let limits = v.q(&format!("repos/{repo}/interaction-limits"));
     let perms = v.q(&format!("repos/{repo}/actions/permissions/workflow"));
-    let mut lines = Vec::new();
-    if i == 0 {
-        lines.push(text(
-            "As the admin, back in your own shell (exit the driver's shell first):",
-        ));
-    }
-    lines.push(text(&format!(
-        "As the owner, with gh logged in as {}:",
+    let mut lines = vec![text(&format!(
+        "As the owner, in the admin's shell with gh logged in as {}:",
         v.owner
-    )));
+    ))];
     lines.extend([
         cmd(format!(
             "gh api -X PUT {limits} -f limit=collaborators_only -f expiry=six_months"
@@ -60,7 +54,7 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     }
     if i + 1 == n {
         lines.push(text(
-            "This ends the owner's gh login that step 8 began, so no session or later step can use it:",
+            "This ends the owner's gh login that step 7 began, so no session or later step can use it:",
         ));
         lines.push(cmd(format!(
             "gh auth logout --hostname github.com --user {}",
@@ -113,22 +107,16 @@ fn notifications(v: &Values) -> Step {
 
 fn runbook(v: &Values) -> Step {
     Step {
-        title: "The runbook's names".to_string(),
+        title: "The runbook".to_string(),
         lines: vec![
+            text("Print the skeleton into a file in the current folder:"),
+            cmd(format!("factoryctl runbook {} > runbook.md", v.build)),
             text(&format!(
-                "The runbook ([build] runbook, in the checkout) must use these names exactly: base {}, integration {}, area branches {}, issue titles starting {}, labels {}.",
-                v.base,
-                v.integration,
-                v.area_branch,
-                v.issue_title_prefix,
-                v.labels.join(", ")
-            )),
-            text(&format!(
-                "It follows only {}'s comments (docs/06, section 9). A skeleton is a later plan (docs/10, question 4).",
-                v.owner
+                "Complete runbook.md, then commit it at [build] runbook ({}) on {}.",
+                v.runbook, v.base
             )),
         ],
-        check: Check::Not("the gate checks the names on every merge, not doctor".to_string()),
+        check: Check::Not("the runbook is the owner's text".to_string()),
     }
 }
 
@@ -138,14 +126,10 @@ fn full_check(v: &Values) -> Step {
         title: "The full check, then the first run".to_string(),
         lines: vec![
             cmd(format!("sudo factoryctl doctor {n}")),
-            text(&format!(
-                "As {} (machinectl shell {}):",
-                v.q(&v.driver),
-                v.q(&format!("{}@", v.driver))
-            )),
+            text(&format!("As {d} (machinectl shell {d}@):", d = v.driver)),
             cmd(format!("factoryctl run background {n}")),
             text(
-                "Every row passes but session service, which waits for the first session to apply step 13's accept; run doctor again after the first session.",
+                "Every row passes but session service, which waits for the first session to apply step 12's accept; run doctor again after the first session.",
             ),
         ],
         check: Check::Not("this is the check".to_string()),
@@ -232,23 +216,31 @@ mod tests {
             .count();
         assert_eq!(n, 1);
         assert!(has(&all[3], "gh auth logout"));
-        assert!(has(&all[3], "that step 8 began"));
+        assert!(has(&all[3], "that step 7 began"));
     }
 
     #[test]
-    fn first_github_step_opens_with_the_admin() {
-        for v in [fixture_values(), Values::placeholders()] {
-            let all = steps(&v);
+    fn each_github_step_opens_with_one_owner_line_in_the_admins_shell() {
+        let all = steps(&fixture_values());
+        for step in &all[..2] {
             assert_eq!(
-                all[0].lines[0],
+                step.lines[0],
                 Line::Text(
-                    "As the admin, back in your own shell (exit the driver's shell first):"
-                        .to_string()
+                    "As the owner, in the admin's shell with gh logged in as owner:".to_string()
                 )
             );
+            let as_lines = step
+                .lines
+                .iter()
+                .filter(|l| matches!(l, Line::Text(t) if t.starts_with("As ")))
+                .count();
+            assert_eq!(as_lines, 1);
         }
-        let all = steps(&fixture_values());
-        assert!(!has(&all[1], "As the admin"));
+        let p = steps(&Values::placeholders());
+        assert!(has(
+            &p[0],
+            "As the owner, in the admin's shell with gh logged in as <owner-login>:"
+        ));
     }
 
     #[test]
@@ -280,13 +272,18 @@ mod tests {
     }
 
     #[test]
-    fn runbook_names() {
+    fn runbook_step() {
         let v = fixture_values();
         let s = runbook(&v);
-        assert!(has(&s, &v.issue_title_prefix));
-        for l in &v.labels {
-            assert!(has(&s, l), "{l}");
-        }
+        assert_eq!(s.title, "The runbook");
+        assert!(s.lines.contains(&Line::Command(
+            "factoryctl runbook m39 > runbook.md".to_string()
+        )));
+        assert!(has(&s, &v.runbook));
+        assert!(has(&s, &v.base));
+        assert!(has(&s, "factoryctl runbook"));
+        let p = runbook(&Values::placeholders());
+        assert!(has(&p, "factoryctl runbook <build> > runbook.md"));
     }
 
     #[test]

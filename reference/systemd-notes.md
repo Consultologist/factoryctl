@@ -458,3 +458,40 @@ added packages.
   the root half checks it: sudo factoryctl doctor m39`. Seen in the container: with the folder at
   `0755` the root half says `✗ credential files: /etc/factoryctl/credentials/m39 has mode 0755;
   it must be 0700 …`. `tests/container/run.sh` **161 passed, 0 failed**.
+
+## Tested 2026-11-27: the driver's hang-up and each session's own IPC (plan 4d)
+
+Observed in the container of `tests/container/run.sh` (Ubuntu 26.04.1 LTS, systemd 259
+(259.9-0ubuntu0.1), the binary built from the tree at `a924c1f` plus Task 7's change), no
+network, the stub `claude` (no Node in the image). `tests/container/run.sh` **228 passed, 0
+failed**; after the fix round (the whole group's grace, the fail-safe watch, and X5's Node row
+now a `SKIP` rather than a pass) **227 passed, 0 failed, 1 skipped**, with the same timings.
+
+| Test | Result |
+|---|---|
+| The service's side of a hang-up (ruling R4): `factoryctl session` looks at fd 0 (the connection) every second while `claude` runs, with `epoll` (`EPOLLIN`, `EPOLLRDHUP`, `EPOLLHUP`: nix's `poll` cannot report `POLLRDHUP`); a hang-up sends `SIGTERM` to `claude`'s group; the whole group then has 10 s (the leader's exit is seen with `waitid(WNOWAIT)`, so it stays a zombie, reserving its pid and so the group's number, until after the last `killpg`; the group is empty when no other process in `/proc/<pid>/stat` has its group id, field 5 read after the last `)`), and `SIGKILL` goes to the group only if members remain; a socket that cannot be watched (no `epoll` set, or `epoll_wait` failing other than `EINTR`) is ended the same way, with a line on standard error | built (first with `SIGKILL` as soon as `claude` exited, corrected in the Task 7 fix round to give the whole group the grace; in fix round 2 the leader is reaped only after the last signal); unit tests on a socket pair (close, `shutdown` both ways, data then close, a child that ignores `SIGTERM`: killed after 10 s; a member that takes 2 s to finish on `SIGTERM` finishes by itself; data alone is no hang-up and stays unread) and through a test watch (setup failing, the watch failing mid-session) |
+| A client that shuts its writing down after its request (`socat` at its input's end) | a hang-up: the long session ended `exit 143` (`SIGTERM`) 0.4 s after; no process of `builder` left. The test's client now keeps its end open (`socat … -,ignoreeof`), as the driver does |
+| `stop abort m39` during a long session (the stub's actions `sleep 300`) | no session unit 1.1 s after the command (1.2 s in an earlier run) (the driver looks at the stop file every 2 s, the service at the socket every 1 s); no process of `builder`; `run_ended stop_abort`, exit 0; `session_ended -1 aborted`; the session log ends with the driver's note; no write to GitHub's stand-in |
+| `kill -9` of the driver | no session unit 0.2 s after (the kernel closes the driver's end); no process of `builder`, no driver left |
+| `SIGTERM` to the driver | no session unit 0.2 s after; `run_ended interrupted`, exit 1 |
+| The exit line's step (`ExecStopPost=+`) after the driver had gone | it ran and ended (the units went away; `Failed with result 'exit-code'`, the session's 143); no panic in the journal. Its write to the closed socket fails, and the code ignores the error (Rust ignores `SIGPIPE`), so it exits 0 |
+| `PrivateIPC=yes`, `RemoveIPC=yes`, `PrivateDevices=yes` (ruling R7: `PrivateDevices=` first, `TemporaryFileSystem=/dev/shm` if it broke anything) | kept: nothing broke. The session's `/dev`: `char core fd full hugepages log mqueue null ptmx pts random shm stderr stdin stdout tty urandom zero`; `/dev/shm` a tmpfs; `/dev/mqueue` shows the session's own queues |
+| A file in `/dev/shm`, a POSIX message queue (`mq_open`) and a System V queue (`ipcmk -Q`) made by one session | each seen by that session; none seen by the next session, nor by the host |
+| Under the unit: the stub's `claude --version`, `/bin/sh`, `/dev/urandom`, `/dev/zero`, `/dev/null` | all worked |
+| The root step under the new lines | a drop-in's `ExecStartPre=+` after it still saw the tmpfs home and `~/Projects`, and row 9's comparison held |
+| Real Claude Code and Node (and the test tools: Playwright's Chromium uses `/dev/shm`) under `PrivateDevices=yes` | *to verify* on the server: the image has neither |
+
+A probe detail: nix 0.30's `mq_open` with no attributes calls `mq_open(3)` with no mode either,
+so `O_CREAT` reads garbage and fails `EINVAL`; the test's `mq-probe.rs` passes an attribute set.
+
+## Tested 2026-11-27: `KillMode=mixed` for the driver's unit (plan 4d, final review)
+
+The driver's unit (`packaging/systemd/factoryctl-driver@.service`) has `KillMode=mixed`, so that
+`systemctl stop` of a background run gives `SIGTERM` to the driver alone and a `gh` it is
+running (in its own process group, at most 15 s) can finish.
+
+| Fact | Result | Source |
+|---|---|---|
+| `KillMode=mixed`: `SIGTERM` goes to the main process; `SIGKILL` then goes to every remaining process of the unit's control group, once the main process has exited or `TimeoutStopSec=` has passed. `control-group` (the default) sends `SIGTERM` to every process of the group at once | confirmed | the systemd 257 man page `systemd.kill(5)` (`KillMode=`, laptop, 257.13-1~deb13u1); the container's image has no man pages |
+| The same, under systemd 259 (259.9-0ubuntu0.1), in the container of `tests/container/run.sh`: a service whose main process, on `SIGTERM`, waits for a child that runs 3 s more, then exits | `control-group`: both the main process and the child got `SIGTERM`. `mixed`: only the main process did; the child finished by itself, then the main process exited and the stop completed | observed 2026-11-27 |
+| What it means for the driver: it waits for a running `gh` (never longer than its 15 s bound), ends the session, writes `run_ended` (`interrupted`) and exits; the default `TimeoutStopSec=` (90 s, `DefaultTimeoutStopSec=` of the user manager) is the backstop | follows from the two rows above; the default timeout is from `systemd-system.conf(5)` 257 | *to verify* in the server's own user manager configuration |

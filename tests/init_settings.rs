@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::FIXTURE;
 use factoryctl::doctor::probe::managed_settings_problems;
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::settings::{init_settings, merge};
@@ -190,6 +190,31 @@ fn false_plugin_blocks_kept() {
     assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
 }
 
+/// A `hooks` that is not an object, a `PreToolUse` that is not a list and an `env` that is not an
+/// object each stop the merge, naming the key, with the entries to add by hand.
+#[test]
+fn wrong_shapes_of_owned_keys_refused_naming_the_key() {
+    for (old, key) in [
+        (r#"{"hooks": []}"#, "\"hooks\" that is not an object"),
+        (r#"{"hooks": "x"}"#, "\"hooks\" that is not an object"),
+        (
+            r#"{"hooks": {"PreToolUse": {}}}"#,
+            "\"hooks.PreToolUse\" that is not a list",
+        ),
+        (
+            r#"{"hooks": {"PreToolUse": "x"}}"#,
+            "\"hooks.PreToolUse\" that is not a list",
+        ),
+        (r#"{"env": []}"#, "\"env\" that is not an object"),
+        (r#"{"env": "x"}"#, "\"env\" that is not an object"),
+    ] {
+        let e = merge(Some(old), &plugins(&[])).unwrap_err();
+        assert!(e.contains(key), "{old}: {e}");
+        assert!(e.contains("it was not changed"), "{old}: {e}");
+        assert!(e.contains("allowManagedHooksOnly"), "{old}: {e}");
+    }
+}
+
 #[test]
 fn not_an_object_refused() {
     for old in ["[]", "\"x\"", "not json"] {
@@ -232,19 +257,16 @@ impl Env {
         }
         d
     }
-    fn homes(&self) -> TestHomes {
-        TestHomes(self.tmp.path().to_path_buf())
-    }
 }
 
 fn uid() -> u32 {
     nix::unistd::getuid().as_raw()
 }
 
-fn run(env: &Env, base: &Path, dir: &Path, confirm: &mut Confirm) -> (Result<(), String>, String) {
+fn run(_env: &Env, base: &Path, dir: &Path, confirm: &mut Confirm) -> (Result<(), String>, String) {
     let t = Target { base, owner: uid() };
     let mut out = Vec::new();
-    let r = init_settings(&t, dir, &env.homes(), confirm, &mut out);
+    let r = init_settings(&t, dir, confirm, &mut out);
     (r, String::from_utf8(out).unwrap())
 }
 
@@ -261,7 +283,7 @@ fn writes_and_second_run_unchanged_and_doctor_passes() {
     );
     let path = base.join("etc/claude-code/managed-settings.json");
     let v = parse(&fs::read_to_string(&path).unwrap());
-    let cfgs = factoryctl::config::load_all(&dir, &env.homes()).unwrap();
+    let cfgs = factoryctl::config::load_all(&dir).unwrap();
     let p: BTreeSet<String> = cfgs.into_iter().flat_map(|b| b.plugins).collect();
     assert_eq!(managed_settings_problems(&v, &p), Vec::<String>::new());
     let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
@@ -306,7 +328,9 @@ fn change_needs_terminal() {
     let file = cc.join("managed-settings.json");
     fs::write(&file, "{\"model\": \"opus\"}\n").unwrap();
     let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
-    assert!(r.is_err());
+    let e = r.unwrap_err();
+    assert!(e.contains("terminal"), "{e}");
+    assert!(e.contains("managed-settings.json"), "{e}");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
         "{\"model\": \"opus\"}\n"
@@ -357,6 +381,126 @@ fn declined_prints_no_next_step() {
     fs::write(cc.join("managed-settings.json"), "{}\n").unwrap();
     let mut cur = Cursor::new(b"n\n".to_vec());
     let (r, out) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
-    assert!(r.is_err());
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("managed-settings.json") && e.contains("was not written."),
+        "{e}"
+    );
     assert!(!out.contains("Next:"), "got {out:?}");
+}
+
+#[test]
+fn init_settings_refuses_drop_ins() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let d = base.join("etc/claude-code/managed-settings.d");
+    fs::create_dir_all(&d).unwrap();
+    for f in [base.join("etc/claude-code"), d.clone()] {
+        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(d.join("10-x.json"), "{}").unwrap();
+    fs::write(d.join(".hidden"), "").unwrap();
+    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(e.contains(".hidden, 10-x.json"), "got {e}");
+    assert!(e.contains("move them out") && e.contains("Nothing was written."));
+    assert!(out.is_empty(), "got {out:?}");
+    assert!(!base.join("etc/claude-code/managed-settings.json").exists());
+    // An empty folder passes.
+    fs::remove_file(d.join("10-x.json")).unwrap();
+    fs::remove_file(d.join(".hidden")).unwrap();
+    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    r.unwrap();
+}
+
+/// The owner's key order is kept, at the top and below it; the keys init adds come after.
+#[test]
+fn keeps_key_order() {
+    let p = plugins(&["a@m"]);
+    let old = r#"{"z": 1, "a": {"y": 1, "b": 2}, "m": [3, 1], "disableAllHooks": true, "k": 0, "enabledPlugins": {"q@m": false, "c@m": false}}"#;
+    let text = merge(Some(old), &p).unwrap();
+    let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let v: Value = parse(&text);
+    let top = keys(&v);
+    let position = |k: &str| top.iter().position(|t| t == k).unwrap();
+    assert!(
+        position("z") < position("a") && position("a") < position("m"),
+        "{top:?}"
+    );
+    assert_eq!(keys(&v["a"]), ["y", "b"], "{text}");
+    assert_eq!(keys(&v["enabledPlugins"]), ["q@m", "c@m", "a@m"], "{text}");
+    // A removed key does not move the others (`k` was after `disableAllHooks`).
+    assert!(
+        position("z") < position("k") && position("m") < position("k"),
+        "{top:?}"
+    );
+}
+
+/// The drop-in folder's path as a link, as a file, or as a folder that cannot be listed: each
+/// stops `init settings` before it writes, with the folder named.
+#[test]
+fn init_settings_refuses_a_drop_in_folder_that_is_not_a_plain_folder() {
+    type Make = fn(&Path, &Path);
+    let mut rows: Vec<(&str, Make, &str)> = vec![
+        (
+            "a link",
+            |d, elsewhere| std::os::unix::fs::symlink(elsewhere, d).unwrap(),
+            "is a link",
+        ),
+        (
+            "a file",
+            |d, _| fs::write(d, "x").unwrap(),
+            "is not a folder",
+        ),
+    ];
+    // Root lists any folder, so the unlistable one is only a test as another user.
+    if nix::unistd::getuid().as_raw() != 0 {
+        rows.push((
+            "an unlistable folder",
+            |d, _| {
+                fs::create_dir(d).unwrap();
+                fs::set_permissions(d, fs::Permissions::from_mode(0o000)).unwrap();
+            },
+            "cannot be listed",
+        ));
+    }
+    for (name, make, want) in rows {
+        let env = Env::new();
+        let base = env.base();
+        let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
+        let cc = base.join("etc/claude-code");
+        fs::create_dir_all(&cc).unwrap();
+        fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+        let d = cc.join("managed-settings.d");
+        let elsewhere = env.tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        make(&d, &elsewhere);
+        let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+        let e = r.expect_err(name);
+        assert!(
+            e.contains(want)
+                && e.contains("managed-settings.d")
+                && e.contains("nothing was written"),
+            "{name}: {e}"
+        );
+        assert!(out.is_empty(), "{name}: {out:?}");
+        assert!(!cc.join("managed-settings.json").exists(), "{name}");
+        // Let the folder be removed with the temporary tree.
+        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Two installed builds: one `Next:` line for each.
+#[test]
+fn two_builds_give_two_next_lines() {
+    let env = Env::new();
+    let base = env.base();
+    let dir = env.configs(&base, &[("m39.toml", FIXTURE), ("m40.toml", FIXTURE)]);
+    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    r.unwrap();
+    let next: Vec<&str> = out.lines().filter(|l| l.starts_with("Next:")).collect();
+    assert_eq!(next.len(), 2, "{out}");
+    assert!(next.iter().any(|l| l.contains("doctor m39")), "{out}");
+    assert!(next.iter().any(|l| l.contains("doctor m40")), "{out}");
 }

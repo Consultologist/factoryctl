@@ -7,11 +7,12 @@
 mod area;
 mod preflight;
 mod probe;
+pub mod signals;
 
 pub use area::{Next, area_pass};
 pub use preflight::{
-    ConfigMeta, Named, Preflight, READ_ONLY_CHECKS, Refusal, SystemMeta, preflight,
-    read_only_checks,
+    ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
+    SystemLstat, SystemMeta, preflight, read_only_checks,
 };
 pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
 
@@ -33,7 +34,7 @@ use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{
-    SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
+    Interrupt, SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
 };
 use crate::state::{
     AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
@@ -67,6 +68,10 @@ pub struct Driver<'a> {
     pub log: &'a EventLog,
     /// How the driver was started, for `driver.json`.
     pub mode: Mode,
+    /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
+    pub accepted_root: &'a Path,
+    /// Who must own the record and its folder: 0 in production.
+    pub accepted_owner: u32,
 }
 
 /// How a run ended: its exit code and the `run_ended` reason.
@@ -77,10 +82,15 @@ pub struct RunEnd {
 }
 
 impl RunEnd {
-    /// 0 built or stopped on the stop file, 3 the owner, 4 sessions used up, 5 setup.
+    /// 0 built or stopped on the stop file, 1 interrupted by a signal, 3 the owner, 4 sessions
+    /// used up, 5 setup.
     fn of(reason: RunEndReason) -> RunEnd {
         let code = match reason {
-            RunEndReason::Built | RunEndReason::StopSession | RunEndReason::StopArea => 0,
+            RunEndReason::Built
+            | RunEndReason::StopSession
+            | RunEndReason::StopArea
+            | RunEndReason::StopAbort => 0,
+            RunEndReason::Interrupted => 1,
             RunEndReason::SessionsUsedUp => 4,
             RunEndReason::Setup => 5,
             // Never written; if it were, the owner.
@@ -141,7 +151,11 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
 fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
     if let Err(e) = d.paths.ensure() {
         let why = format!("{}: {e}", d.paths.dir.display());
-        eprintln!("factoryctl: {why}");
+        eprintln!(
+            "factoryctl: Cannot make the state folder {}: {e}. Check that the folder above it is \
+             the driver user's, then run again.",
+            d.paths.dir.display()
+        );
         return Err(Halt::Setup(why));
     }
     let ids = &d.cfg.areas.ids;
@@ -164,7 +178,10 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             d.cfg.name,
             ids.join(", ")
         );
-        eprintln!("factoryctl: {why}");
+        eprintln!(
+            "factoryctl: {why}. Name one of the build's areas, or leave --from out to start at the \
+             first."
+        );
         return Err(Halt::Setup(why));
     };
     let todo = ids.get(start..).unwrap_or_default();
@@ -188,10 +205,15 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     let mut starting = true;
     let mut merge_retried = false;
     loop {
+        // A signal, or an abort the watch saw (in a wait it cut short).
+        if let Some(i) = d.clock.interrupted() {
+            return interrupt(d, i);
+        }
         // The stop file, at the top of every step: after a session and after every wait.
         match read_stop(d.paths) {
             Ok(None) => {}
             Ok(Some(StopMode::Session)) => return obey(d, RunEndReason::StopSession),
+            Ok(Some(StopMode::Abort)) => return obey(d, RunEndReason::StopAbort),
             // An `area` stop waits for the area to be merged (or to block).
             Ok(Some(StopMode::Area)) if starting => return obey(d, RunEndReason::StopArea),
             Ok(Some(StopMode::Area)) => {}
@@ -199,7 +221,16 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         }
         starting = false;
         let last = d.paths.last_session_start(area);
-        let wait = match area_pass(d.gh, d.clock, d.cfg, d.protected, area, last) {
+        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, last);
+        // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
+        // that might have cleared): the run ends on the interrupt instead. A merge whose marking
+        // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
+        if let Next::Session(_) | Next::NeedsOwner(OwnerReason::GithubError, ..) = next
+            && let Some(i) = d.clock.interrupted()
+        {
+            return interrupt(d, i);
+        }
+        let wait = match next {
             // Built before this run: no event.
             Next::Built { .. } => return Ok(()),
             // Merged here, or found merged without its label and marked now (a merge whose
@@ -226,6 +257,9 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 return Ok(());
             }
             Next::NeedsOwner(r, pr, text) => return owner_pr(d, area, r, pr, text),
+            Next::MergedNotMarked { pr, detail } => {
+                return owner_pr(d, area, OwnerReason::GithubError, Some(pr), detail);
+            }
             Next::Session(wait) => wait,
         };
         if let Some((reason, pr, detail)) = wait {
@@ -252,13 +286,41 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     }
 }
 
-/// Stops on the stop file: removes it, so the next `run` starts cleanly.
+/// Stops on the stop file: removes it, so the next `run` starts cleanly. A signal is not the
+/// stop file's: `Interrupted` leaves it as it is.
 fn obey(d: &Driver, reason: RunEndReason) -> Step {
+    if reason == RunEndReason::Interrupted {
+        return Err(Halt::End(reason));
+    }
     if let Err(e) = clear_stop(d.paths) {
         // The run stops anyway; the next `run` refuses the file it finds.
         eprintln!("factoryctl: the stop was obeyed, but removing it failed: {e}");
     }
     Err(Halt::End(reason))
+}
+
+/// The run's end for an interrupt: `stop_abort` (the stop file removed) or `interrupted`.
+fn interrupt_reason(i: Interrupt) -> RunEndReason {
+    match i {
+        Interrupt::Abort => RunEndReason::StopAbort,
+        Interrupt::Signal => RunEndReason::Interrupted,
+    }
+}
+
+/// Ends the run on an interrupt.
+fn interrupt(d: &Driver, i: Interrupt) -> Step {
+    obey(d, interrupt_reason(i))
+}
+
+/// As [`owner`], except that a GitHub error found while an interrupt is pending (a wait cut
+/// short ends with its last error) ends the run on the interrupt instead.
+fn owner_or_interrupt(d: &Driver, area: &str, reason: OwnerReason, detail: String) -> Step {
+    if reason == OwnerReason::GithubError
+        && let Some(i) = d.clock.interrupted()
+    {
+        return interrupt(d, i);
+    }
+    owner(d, area, reason, detail)
 }
 
 /// Writes `stopped_for_owner` (no PR) and ends the run for the owner.
@@ -297,11 +359,20 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     }
+    // The installed Claude Code, before every session (not only in `run`'s preflight): one
+    // updated during the build stops the driver for the owner.
+    if let Err(why) = claude_version_ok(d) {
+        return owner(d, area, OwnerReason::ClaudeVersion, why);
+    }
     // 2 and 3: no process of the build user, the tamper check.
     let folder_links = match before_session(d) {
         Ok(links) => links,
-        Err((reason, why)) => return owner(d, area, reason, why),
+        Err((reason, why)) => return owner_or_interrupt(d, area, reason, why),
     };
+    // Not counted, nor started, when the run is to end.
+    if let Some(i) = d.clock.interrupted() {
+        return interrupt(d, i);
+    }
     // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
     // and the record are one update under the counts lock, so a grant written meanwhile is
     // kept.
@@ -364,13 +435,21 @@ enum Retry {
     Owner((OwnerReason, String)),
 }
 
-/// Before the retry: the stop file, exactly as at the top of the loop (an `area` stop is not
-/// obeyed mid-area), then the process check and the tamper check again.
+/// Before the retry: an interrupt, then the stop file, exactly as at the top of the loop (an
+/// `area` stop is not obeyed mid-area; `abort` is as `session`), then the process check and the
+/// tamper check again.
 fn before_retry(d: &Driver) -> Retry {
+    if let Some(i) = d.clock.interrupted() {
+        return Retry::Stop(interrupt_reason(i));
+    }
     match read_stop(d.paths) {
         Ok(None) | Ok(Some(StopMode::Area)) => {}
         Ok(Some(StopMode::Session)) => return Retry::Stop(RunEndReason::StopSession),
+        Ok(Some(StopMode::Abort)) => return Retry::Stop(RunEndReason::StopAbort),
         Err(e) => return Retry::Owner((OwnerReason::Config, e.to_string())),
+    }
+    if let Err(why) = claude_version_ok(d) {
+        return Retry::Owner((OwnerReason::ClaudeVersion, why));
     }
     match before_session(d) {
         Ok(_) => Retry::Go,
@@ -389,7 +468,9 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
             reason,
             detail,
         };
-    let mut result = d.starter.session(&d.cfg.name, area, log);
+    // The session watches the same as every wait: a signal, or the stop file saying `abort`.
+    let watch = || d.clock.interrupted();
+    let mut result = d.starter.session(&d.cfg.name, area, log, &watch);
     // Any accept request is spent by the call that just returned, before any retry.
     let mut withdrawn = match spend_request(d, log, &result)? {
         Ok(w) => w,
@@ -426,10 +507,12 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
             match before_retry(d) {
                 Retry::Owner(why) => stop = Some(why),
                 Retry::Stop(reason) => {
-                    note(
-                        log,
-                        "factoryctl-driver: the stop file asks to stop: not tried again",
-                    );
+                    let why = if reason == RunEndReason::Interrupted {
+                        "the driver received a signal"
+                    } else {
+                        "the stop file asks to stop"
+                    };
+                    note(log, &format!("factoryctl-driver: {why}: not tried again"));
                     session_over(d, status);
                     emit(
                         d,
@@ -438,7 +521,7 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
                     return obey(d, reason);
                 }
                 Retry::Go => {
-                    result = d.starter.session(&d.cfg.name, area, log);
+                    result = d.starter.session(&d.cfg.name, area, log, &watch);
                     match spend_request(d, log, &result)? {
                         Ok(w) if w.is_empty() => {}
                         Ok(w) => withdrawn = w,
@@ -491,7 +574,7 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
             )?;
             let (reason, why) =
                 stop.unwrap_or((OwnerReason::Config, "the session did not run".to_string()));
-            return owner(d, area, reason, why);
+            return owner_or_interrupt(d, area, reason, why);
         }
     };
     match reply {
@@ -502,6 +585,12 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
         SessionReply::Exited(0) => {
             emit(d, ended(0, SessionEndReason::Finished))?;
             Ok(())
+        }
+        // Ended by the driver (`stop abort`, a signal): counted, and no gate pass on its work;
+        // the next run gates the area as usual.
+        SessionReply::Interrupted(i) => {
+            emit(d, ended(NO_EXIT_CODE, SessionEndReason::Aborted))?;
+            interrupt(d, i)
         }
         // Advisory: the session could have written it. A failed session, then the wait.
         SessionReply::LateRefused(why) => {
@@ -729,6 +818,19 @@ pub fn record_setup_failure(
     }
 }
 
+/// The installed Claude Code is no newer than the tested version or the one accepted for the
+/// build: `Err` is the sentence for the owner. A version or a record that cannot be read fails.
+fn claude_version_ok(d: &Driver) -> Result<(), String> {
+    let installed = match d.probe.claude_version() {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err("Claude Code's --version printed no version.".to_string()),
+        Err(e) => return Err(format!("cannot tell Claude Code's version: {e}")),
+    };
+    crate::claude_version::accepted(d.accepted_root, &d.cfg.name, d.accepted_owner)
+        .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
+        .map_err(|e| e.replace("<build>", &d.cfg.name))
+}
+
 /// Checks 2 and 3 before a session: no process of the build user (a probe that cannot tell
 /// fails closed), and the tamper check (GitHub's tree not read is tried three times, a minute
 /// apart, then `github_error`). The folder links accepted, or why the owner is needed.
@@ -753,7 +855,7 @@ fn before_session(d: &Driver) -> Result<Vec<String>, (OwnerReason, String)> {
     }
     // 3. the tamper check.
     // GitHub's tree not read is no tamper: tried three times, a minute apart, then
-    // `github_error`.
+    // `github_error` (at once when a wait is interrupted).
     let mut tries = 1;
     loop {
         match d.tamper.check() {
@@ -767,8 +869,16 @@ fn before_session(d: &Driver) -> Result<Vec<String>, (OwnerReason, String)> {
                     format!("the tamper check could not read GitHub's tree, {tries} tries: {e}"),
                 ));
             }
-            Err(TamperFailure::Read(_)) => {
+            Err(TamperFailure::Read(e)) => {
                 d.clock.sleep(RETRY);
+                if d.clock.interrupted().is_some() {
+                    return Err((
+                        OwnerReason::GithubError,
+                        format!(
+                            "the tamper check could not read GitHub's tree, {tries} tries: {e}"
+                        ),
+                    ));
+                }
                 tries += 1;
             }
         }

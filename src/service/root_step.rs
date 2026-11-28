@@ -12,7 +12,8 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_build,
+    template_dir_in,
 };
 use crate::fingerprint::{
     self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
@@ -107,6 +108,9 @@ pub struct RootInputs {
     /// The staged copy's fingerprint, read (and checked as the template is) when the request
     /// names one; `None` otherwise.
     pub staged: Option<Result<Fingerprint, Vec<String>>>,
+    /// Where the staged copy is (the driver's `home-next` folder), named in the way to set it
+    /// aside.
+    pub staged_path: PathBuf,
 }
 
 /// What the root step does.
@@ -219,7 +223,14 @@ pub fn decide(i: RootInputs) -> RootDecision {
         };
     };
     let changes = changes(&baseline.fingerprint, &now, &shape);
-    if install && let Some(refused) = unseen_changes(&baseline.fingerprint, &now, &shape, &i.build)
+    if install
+        && let Some(refused) = unseen_changes(
+            &baseline.fingerprint,
+            &now,
+            &shape,
+            &i.build,
+            &i.staged_path,
+        )
     {
         return Refuse(refused);
     }
@@ -264,6 +275,7 @@ fn unseen_changes(
     now: &Fingerprint,
     shape: &Shape,
     build: &str,
+    staged: &Path,
 ) -> Option<String> {
     let outside = |f: &Fingerprint| {
         Fingerprint(
@@ -277,8 +289,10 @@ fn unseen_changes(
     (!unseen.is_empty()).then(|| {
         format!(
             "changes outside the template were not part of the staged copy: {}; accept them \
-             first with factoryctl accept config {build} (no staged copy)",
-            named(&unseen, ", ")
+             first with factoryctl accept config {build} (no staged copy). To set the staged copy \
+             aside: sudo rm -r {}",
+            named(&unseen, ", "),
+            staged.display()
         )
     })
 }
@@ -462,16 +476,14 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(b) => b,
         Err(e) => return Refuse(e),
     };
-    let cfg = match load_build(env.config_dir, &build, env.homes) {
+    let cfg = match load_build(env.config_dir, &build) {
         Ok(c) => c,
         Err(e) => return Refuse(e.to_string()),
     };
-    let Some(home) = env.homes.home(&cfg.build_user) else {
-        return Refuse(format!(
-            "the build user {} has no home folder",
-            cfg.build_user
-        ));
-    };
+    if let Err(e) = check_accounts(&cfg, env.homes) {
+        return Refuse(e);
+    }
+    let home = cfg.build_home.clone();
     let owner = env.baseline_owner;
     // A read-only bind's source is bound into every session: it must be root's, all the way up.
     let sources: Vec<String> = cfg
@@ -511,7 +523,10 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         _ => None,
     };
     let staged_path = state.home_next();
-    let points = mount_points(&cfg, &home);
+    let points = match mount_points(&cfg, &home) {
+        Ok(p) => p,
+        Err(e) => return Refuse(e),
+    };
 
     // The instruction files a session would see above the checkout with `template` as its home.
     // Found once, for the three checks below.
@@ -589,6 +604,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         baseline,
         request,
         staged,
+        staged_path: staged_path.clone(),
     });
     if let RootDecision::Accept {
         nonce,
@@ -680,7 +696,8 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
             };
             // What changed outside the template while the copy was installed was not seen either.
             if let Some(prior) = &prior
-                && let Some(refused) = unseen_changes(prior, &installed, &shape, &cfg.name)
+                && let Some(refused) =
+                    unseen_changes(prior, &installed, &shape, &cfg.name, &staged_path)
             {
                 return Refuse(format!(
                     "the staged copy was installed as the template, but the baseline is not \
@@ -776,12 +793,24 @@ pub(crate) fn instruction_files_with(
 
 /// The persistent folders' mount points of `cfg` (`home.binds` and `home.read_only_binds`'
 /// targets), relative to the build user's `home`, for [`links_into_binds`].
-pub(crate) fn mount_points(cfg: &BuildConfig, home: &Path) -> Vec<PathBuf> {
+pub fn mount_points(cfg: &BuildConfig, home: &Path) -> Result<Vec<PathBuf>, String> {
     cfg.home
         .binds
         .iter()
         .chain(cfg.home.read_only_binds.iter().map(|(t, _)| t))
-        .filter_map(|p| p.strip_prefix(home).ok().map(Path::to_path_buf))
+        .map(|p| {
+            p.strip_prefix(home)
+                .ok()
+                .filter(|r| !r.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    format!(
+                        "the mount point {} is not inside the home {}",
+                        p.display(),
+                        home.display()
+                    )
+                })
+        })
         .collect()
 }
 

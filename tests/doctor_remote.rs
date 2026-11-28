@@ -7,7 +7,7 @@ mod common;
 use factoryctl::commands::{ColorChoice, Style};
 use factoryctl::doctor::remote::driver_rows;
 use factoryctl::doctor::report::Report;
-use factoryctl::session::{SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
 use factoryctl::state::StatePaths;
 use std::path::Path;
 
@@ -15,7 +15,13 @@ use std::path::Path;
 struct Fake(Option<Result<(Vec<String>, i32), String>>);
 
 impl SessionStarter for Fake {
-    fn session(&self, _: &str, _: &str, _: &Path) -> Result<SessionRun, StartError> {
+    fn session(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Path,
+        _: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
         panic!("doctor never starts a session");
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {

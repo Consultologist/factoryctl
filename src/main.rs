@@ -9,9 +9,9 @@ use factoryctl::commands::{
     self, Env, Style, accept, grant, list, log, rulings, run, stage, status, stop, stop::StopCmd,
     watch,
 };
+use factoryctl::doctor::sys::BoundedGh;
 use factoryctl::driver::SystemMeta;
 use factoryctl::gate::run::SystemClock;
-use factoryctl::github::cli::GhCli;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
@@ -63,6 +63,7 @@ fn main() -> ExitCode {
             commands::info::run(&sys, build.as_deref(), json, &mut std::io::stdout())
         }
         Some(Command::Setup { build }) => return factoryctl::setup::setup_main(build),
+        Some(Command::Runbook { build }) => return factoryctl::runbook::runbook_main(build),
         Some(Command::Doctor { build, after_root }) => {
             return factoryctl::doctor::doctor_main(&build, after_root, choice);
         }
@@ -97,6 +98,14 @@ fn main() -> ExitCode {
             );
         }
         Some(Command::Init {
+            cmd: InitCommand::Accounts(a),
+        }) => {
+            return factoryctl::init::init_main(
+                factoryctl::init::InitCommand::Accounts { build: a.build },
+                choice,
+            );
+        }
+        Some(Command::Init {
             cmd: InitCommand::Credentials(a),
         }) => {
             return factoryctl::init::init_main(
@@ -121,6 +130,7 @@ fn main() -> ExitCode {
             let (cmd, build) = match mode {
                 StopMode::Session(b) => (StopCmd::Session, b.build),
                 StopMode::Area(b) => (StopCmd::Area, b.build),
+                StopMode::Abort(b) => (StopCmd::Abort, b.build),
                 StopMode::Clear(b) => (StopCmd::Clear, b.build),
                 StopMode::Status(b) => (StopCmd::Status, b.build),
             };
@@ -145,12 +155,23 @@ fn main() -> ExitCode {
             stage::config(env, &env.cfg.template_dir(), &mut std::io::stdout())
         }),
         Some(Command::Accept {
+            mode: AcceptMode::ClaudeVersion(b),
+        }) => {
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            let confirm = if stdin.is_terminal() {
+                accept::Confirm::Ask(&mut input)
+            } else {
+                accept::Confirm::NoTerminal
+            };
+            commands::accept_version::run(&b.build, confirm, &mut std::io::stdout())
+        }
+        Some(Command::Accept {
             mode: AcceptMode::Config(b),
         }) => with_env(&b.build, |env| {
             let template = env.cfg.template_dir();
             let staging = accept::Staging {
                 template: &template,
-                homes: &factoryctl::config::SystemHomes,
                 above_stop: std::path::Path::new("/"),
                 staged_owner: nix::unistd::geteuid().as_raw(),
             };
@@ -221,7 +242,6 @@ fn main() -> ExitCode {
         }),
         Some(Command::List { json }) => list::run(
             std::path::Path::new(factoryctl::guard::CONFIG_DIR),
-            &factoryctl::config::SystemHomes,
             &|cfg| commands::lock_dir_for(cfg, &SystemMeta),
             &commands::current_user(),
             json,
@@ -231,7 +251,7 @@ fn main() -> ExitCode {
         Some(Command::Status { build, json }) => with_env(&build, |env| {
             status::run(
                 env,
-                &GhCli,
+                &BoundedGh::new(),
                 &commands::current_user(),
                 json,
                 stdout,
@@ -255,7 +275,7 @@ fn main() -> ExitCode {
                 rulings::run(
                     &cfg,
                     &paths,
-                    &GhCli,
+                    &BoundedGh::new(),
                     running,
                     &commands::current_user(),
                     area.as_deref(),

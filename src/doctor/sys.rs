@@ -32,6 +32,16 @@ pub trait Users {
     fn groups_of(&self, user: &UserInfo) -> Vec<u32>;
 }
 
+/// The account database as a [`HomeLookup`](crate::config::HomeLookup), for
+/// [`check_accounts`](crate::config::check_accounts).
+pub struct UsersHomes<'a>(pub &'a dyn Users);
+
+impl crate::config::HomeLookup for UsersHomes<'_> {
+    fn home(&self, user: &str) -> Option<PathBuf> {
+        self.0.user(user).map(|u| u.home)
+    }
+}
+
 pub struct SystemUsers;
 
 impl Users for SystemUsers {
@@ -299,7 +309,7 @@ const GH_KEEP: usize = 16 * 1024 * 1024;
 /// The `Gh` trait over `gh api`, as `GhCli` runs it (the same arguments, the driver user's own
 /// environment for its login, failures parsed the same way), but with stdin `/dev/null`, in
 /// its own process group and bounded: a `gh` that hangs is killed at `timeout` and the call is
-/// an error, `gh did not finish in <n> s`. `doctor` uses it; `run` keeps `GhCli`.
+/// an error, `gh did not finish in <n> s`. `doctor`, `run`, `status` and `rulings` use it.
 pub struct BoundedGh {
     /// `/usr/bin/gh`; a test's stand-in in tests.
     pub program: PathBuf,

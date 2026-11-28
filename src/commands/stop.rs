@@ -1,4 +1,4 @@
-//! `factoryctl stop session|area|clear|status <build>`.
+//! `factoryctl stop session|area|abort|clear|status <build>`.
 
 use super::{Env, Style};
 use crate::state::{DriverStatus, StopMode, clear_stop, read_stop, write_stop};
@@ -8,6 +8,7 @@ use std::io::Write;
 pub enum StopCmd {
     Session,
     Area,
+    Abort,
     Clear,
     Status,
 }
@@ -17,6 +18,7 @@ impl StopCmd {
         match self {
             StopCmd::Session => "session",
             StopCmd::Area => "area",
+            StopCmd::Abort => "abort",
             StopCmd::Clear => "clear",
             StopCmd::Status => "status",
         }
@@ -31,19 +33,24 @@ fn when(mode: StopMode) -> &'static str {
         StopMode::Area => {
             "the driver stops once the current area is merged (or blocks), before the next area starts"
         }
+        StopMode::Abort => "the driver ends the running session now, then stops",
     }
 }
+
+/// What `stop abort` says it does, as a sentence of its own.
+const ABORT_SAYS: &str = "The running session is ended now, then the driver stops. Only the task \
+                          in progress is lost; the next run resumes from what was pushed.";
 
 pub fn run(env: &Env, cmd: StopCmd, style: Style, out: &mut dyn Write) -> Result<(), String> {
     let build = &env.cfg.name;
     env.require_driver_user(&format!("stop {} {build}", cmd.word()))?;
     let io = |e: std::io::Error| e.to_string();
     match cmd {
-        StopCmd::Session | StopCmd::Area => {
-            let mode = if cmd == StopCmd::Session {
-                StopMode::Session
-            } else {
-                StopMode::Area
+        StopCmd::Session | StopCmd::Area | StopCmd::Abort => {
+            let mode = match cmd {
+                StopCmd::Session => StopMode::Session,
+                StopCmd::Area => StopMode::Area,
+                _ => StopMode::Abort,
             };
             env.paths
                 .ensure()
@@ -56,6 +63,9 @@ pub fn run(env: &Env, cmd: StopCmd, style: Style, out: &mut dyn Write) -> Result
                 when(mode)
             )
             .map_err(io)?;
+            if mode == StopMode::Abort {
+                writeln!(out, "{ABORT_SAYS}").map_err(io)?;
+            }
             if !env.driver_running()? {
                 writeln!(
                     out,

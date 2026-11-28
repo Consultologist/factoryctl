@@ -21,9 +21,10 @@ gave `init` and `setup`, each now named 4b or 4c.
       half's `credential files` row then requires exactly `0700` (today it also passes `0755`).
       The driver user's own `doctor` cannot see the build's folder and prints a `!` that the root
       half checks it.
-- [ ] **The build's credentials folder at `0710 root:factoryctl-drivers`** stays an option
+- [x] **The build's credentials folder at `0710 root:factoryctl-drivers`** stays an option
       (decision 3 of plan 4a keeps it root `0700`): see its item in
       [the 3c note](2026-11-24-plan-3c-carried.md#later).
+      Done (plan 4d: Task 3).
 
 ## For `setup` (plan 4c)
 
@@ -41,21 +42,29 @@ gave `init` and `setup`, each now named 4b or 4c.
       wrapper's fixed doctor checks (`src/service/wrapper.rs`). With them, on the build user's
       side: **the session token can write issues and pull requests** (docs/04's former GitHub
       row; not checked by plan 4a).
-- [ ] **No automatic reboot:** a `doctor` row (docs/04's former server row). Plan 4a checks only
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md). After the first real build.
+- [x] **No automatic reboot:** a `doctor` row (docs/04's former server row). Plan 4a checks only
       a pending reboot (`reboot`).
-- [ ] **The checkout's remote matches the build's repository:** a `doctor` row (docs/04's former
+      Done (plan 4d: Task 9). A warning row, read through `apt-config dump`.
+- [x] **The checkout's remote matches the build's repository:** a `doctor` row (docs/04's former
       repository row). `run`'s `checkout` row only reads the folder; no remote is compared.
-- [ ] **`run` gets the bounded `gh`** (`BoundedGh`, 15 s a call): `doctor` uses it; `run` still uses
+      Done (plan 4d: Task 9). The `remote` row reads the checkout's git config as data and runs no git.
+- [x] **`run` gets the bounded `gh`** (`BoundedGh`, 15 s a call): `doctor` uses it; `run` still uses
       the unbounded `GhCli`.
-- [ ] **The signing key row reads only the first `pub` or `sec` record:** a subkey's expiry and a
+      Done (plan 4d: Task 9).
+- [x] **The signing key row reads only the first `pub` or `sec` record:** a subkey's expiry and a
       revocation are not seen.
-- [ ] **That the build user cannot open the driver user's multiplexer sockets**
+      Done (plan 4d: Task 9).
+- [x] **That the build user cannot open the driver user's multiplexer sockets**
       ([06](../docs/06-safety.md#1-two-users-the-driver-and-the-sessions)): not a `doctor` row yet.
       A multiplexer running as the build user shows in `run`'s `processes` row.
+      Dropped (plan 4d): there is no general way to name another user's sockets; `run`'s `processes` row shows a multiplexer running as the build user.
 - [ ] **On the build server** ([10](../docs/10-open-questions.md#still-to-test)): the rows the
       container could not show (the driver user's lingering, the checkout readable by the driver
       user, the managed settings, `/etc/gitconfig`), the GitHub rows on a real repository, and
       whether stock Ubuntu 26.04 makes `/usr/bin/sudo` sudo-rs (*to verify*).
-- [ ] **The deferred minors of the plan 4a ledger**
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
+- [x] **The deferred minors of the plan 4a ledger**
       (`.superpowers/sdd/2026-11-24-4a-doctor-and-info/progress.md`, the lines marked "minor
       (deferred)"), carried until the final review; those it fixes are ticked then.
+      Dropped (plan 4d): the ledger was deleted with the build's workspace and this note does not list the minors, so they cannot be recovered without the session transcripts. Recorded as lost in the 4d note.

@@ -57,6 +57,9 @@ impl ConfigMeta for Meta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver").then_some(DRIVER_UID)
     }
+    fn home_of(&self, _user: &str) -> Option<std::path::PathBuf> {
+        None
+    }
     fn current_uid(&self) -> u32 {
         self.current
     }
@@ -170,6 +173,27 @@ fn stop_modes_print_when() {
         assert!(text.contains(words), "row {cmd:?}: {text}");
         assert_eq!(read_stop(&fx.paths).unwrap(), Some(mode), "row {cmd:?}");
     }
+}
+
+#[test]
+fn stop_abort_prints_what_it_does() {
+    let fx = Fx::new();
+    let text = stop_out(&fx, StopCmd::Abort).unwrap();
+    assert!(
+        text.contains(
+            "The running session is ended now, then the driver stops. Only the task in progress \
+             is lost; the next run resumes from what was pushed."
+        ),
+        "{text}"
+    );
+    assert_eq!(read_stop(&fx.paths).unwrap(), Some(StopMode::Abort));
+    let status = stop_out(&fx, StopCmd::Status).unwrap();
+    assert!(status.contains("Stop: abort pending"), "{status}");
+    let text = stop_out(&fx, StopCmd::Clear).unwrap();
+    assert!(
+        text.contains("The abort stop of build m39 is withdrawn"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -468,10 +492,8 @@ fn accept_refused_when_driver_json_cannot_be_read_under_the_lock() {
 /// `accept config` with no staged copy (none is made here), with no terminal.
 fn accept_config(fx: &Fx, out: &mut Vec<u8>, err: &mut Vec<u8>) -> Result<(), String> {
     let template = fx._tmp.path().join("etc/templates/m39");
-    let homes = common::TestHomes(fx._tmp.path().to_path_buf());
     let staging = accept::Staging {
         template: &template,
-        homes: &homes,
         above_stop: fx._tmp.path(),
         staged_owner: nix::unistd::geteuid().as_raw(),
     };
@@ -906,7 +928,6 @@ fn unreadable_state_says_not_readable_as_the_user() {
     let mut list_out = Vec::new();
     list::run(
         &fx.cfg_dir(),
-        &common::TestHomes(fx.root()),
         &|_| Ok(fx.lock_dir.clone()),
         "tester",
         false,
@@ -960,7 +981,6 @@ fn list_out(fx: &Fx, json: bool) -> String {
     let mut out = Vec::new();
     list::run(
         &fx.cfg_dir(),
-        &common::TestHomes(fx.root()),
         &|_| Ok(fx.lock_dir.clone()),
         "tester",
         json,
@@ -1478,6 +1498,8 @@ fn unit_file_contents() {
         "Restart=no",
         "WantedBy=default.target",
         "Type=simple",
+        // SIGTERM to the driver alone: a `gh` it is running finishes before the rest is killed
+        "KillMode=mixed",
     ] {
         assert!(lines.contains(&want), "missing line {want:?} in {text}");
     }
@@ -1555,6 +1577,11 @@ struct NoProc;
 impl ProcessProbe for NoProc {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
+    }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        Ok(Some(
+            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+        ))
     }
 }
 struct Untouched;
@@ -1656,6 +1683,8 @@ fn foreground_wiring() {
         paths: &fx.paths,
         log: &log,
         mode: Mode::Background,
+        accepted_root: std::path::Path::new("/nonexistent/claude-version"),
+        accepted_owner: 0,
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);
@@ -2041,7 +2070,7 @@ type TestLoader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), Stri
 type TestChecker<'a> = &'a dyn Fn(
     &BuildConfig,
     &StatePaths,
-    &factoryctl::github::cli::GhCli,
+    &dyn factoryctl::github::Gh,
     &Protected,
 ) -> Result<RunLock, Refusal>;
 
@@ -2081,18 +2110,17 @@ fn foreground_case(
             Ok((fx.cfg.clone(), fx.paths.clone()))
         }
     };
-    let check =
-        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
-            if check_fails {
-                Err(Refusal {
-                    problems: vec!["a check failed".to_string()],
-                    lock: None,
-                    transient: false,
-                })
-            } else {
-                panic!("the check is meant to fail")
-            }
-        };
+    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+        if check_fails {
+            Err(Refusal {
+                problems: vec!["a check failed".to_string()],
+                lock: None,
+                transient: false,
+            })
+        } else {
+            panic!("the check is meant to fail")
+        }
+    };
     let code = run::foreground_with(
         "m39",
         from,
@@ -2127,14 +2155,13 @@ fn background_run_disables_its_service_on_every_early_exit() {
 
 fn background_case(fx: &Fx, from: Option<&str>, enable: Result<(), String>) -> (u8, bool, bool) {
     let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-    let check =
-        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
-            RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| Refusal {
-                problems: vec![e.to_string()],
-                lock: None,
-                transient: false,
-            })
-        };
+    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+        RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| Refusal {
+            problems: vec![e.to_string()],
+            lock: None,
+            transient: false,
+        })
+    };
     let seen = std::cell::Cell::new(false);
     let enable = || {
         seen.set(run::from_file(&fx.paths).exists());
@@ -2387,14 +2414,13 @@ fn failure_before_the_lock_writes_nothing() {
 fn foreground_with_records_a_failure_after_the_lock() {
     let fx = Fx::new();
     let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-    let check =
-        |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
-            Err(Refusal {
-                problems: vec!["A stop is pending".to_string()],
-                lock: Some(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap()),
-                transient: false,
-            })
-        };
+    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+        Err(Refusal {
+            problems: vec!["A stop is pending".to_string()],
+            lock: Some(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap()),
+            transient: false,
+        })
+    };
     let code = run::foreground_with(
         "m39",
         None,
@@ -2443,7 +2469,7 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
         };
         let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
         let check =
-            |_: &BuildConfig, _: &StatePaths, _: &factoryctl::github::cli::GhCli, _: &Protected| {
+            |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
                 Ok(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap())
             };
         let w = run::Wiring {
@@ -2564,4 +2590,179 @@ fn systemctl_error_hints_the_runtime_folder() {
         "{hint}"
     );
     assert_eq!(run::runtime_hint("Unit not found", "driver", 1001), "");
+}
+
+/// A compare error that is not a 404 marks only `behind` as unreadable: the area keeps its state,
+/// its pull request, its checks and its last commit.
+fn compare_error_gh(fx: &Fx) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(fx),
+        Ok(json!([issue_json(fx, "01", 6, &[])])),
+    );
+    gh.on(
+        Method::Get,
+        &prs_path("open", "01"),
+        Ok(json!([{"number": 14}])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/pulls/14"),
+        Ok(json!({
+            "number": 14, "draft": false, "labels": [], "changed_files": 3,
+            "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
+            "base": {"ref": "m39-build"}
+        })),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/commits/abc1234def5678/check-runs?per_page=100&page=1"),
+        Ok(json!({"total_count": 1, "check_runs": [
+            {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+        ]})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/m39-area-01"),
+        Ok(json!({"commit": {"sha": "abc1234def5678",
+            "commit": {"committer": {"date": "2026-11-23T09:30:00Z"}}}})),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/m39-build...m39-area-01"),
+        Err(factoryctl::github::GhError {
+            status: Some(500),
+            message: "compare boom".into(),
+        }),
+    );
+    gh
+}
+
+#[test]
+fn status_compare_error_marks_only_behind() {
+    let fx = status_fx();
+    let gh = compare_error_gh(&fx);
+    let got = status_json(&fx, gh);
+    let area = &got["areas"][1];
+    assert_eq!(area["state"], "in_progress", "{got}");
+    assert_eq!(area["pr"], 14, "{got}");
+    assert_eq!(area["checks"], "passing", "{got}");
+    assert_eq!(area["last_commit"]["sha"], "abc1234def5678", "{got}");
+    assert!(area["behind_integration"].is_null(), "{got}");
+    assert!(
+        area["behind_error"]
+            .as_str()
+            .unwrap()
+            .contains("compare boom"),
+        "{got}"
+    );
+    assert!(area["error"].is_null(), "{got}");
+    // Text: the line keeps the rest and says the comparison could not be read.
+    let mut out = Vec::new();
+    status::run(
+        &fx.env(),
+        &compare_error_gh(&fx),
+        "tester",
+        false,
+        PLAIN,
+        &mut out,
+    )
+    .unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("last commit abc1234 at 2026-11-23T09:30:00Z, behind m39-build: could not read (GitHub: compare boom"),
+        "{text}"
+    );
+}
+
+/// A log replaced by another file (a new inode) is followed from its start, even when the new
+/// file is as long as or longer than the old one.
+#[test]
+fn tail_follows_a_replaced_file_of_equal_or_larger_size() {
+    for (name, new_text) in [
+        ("equal", "c\nd\n"),
+        ("larger", "c\nd\ne\nf\n"),
+        ("much larger", "c\nd\ne\nf\ng\nh\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, "a\nb\n").unwrap();
+        let mut tail = factoryctl::commands::log::Tail::new(&path);
+        assert_eq!(tail.poll().unwrap(), vec!["a", "b"], "{name}");
+        let next = dir.path().join("log.next");
+        std::fs::write(&next, new_text).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        let want: Vec<&str> = new_text.lines().collect();
+        assert_eq!(tail.poll().unwrap(), want, "{name}");
+        assert!(tail.poll().unwrap().is_empty(), "{name}");
+    }
+}
+
+/// An unterminated last line of the old file is printed before the switch to its replacement,
+/// and a file that is gone and comes back is read from its start.
+#[test]
+fn tail_keeps_the_old_files_unterminated_last_line_at_a_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    std::fs::write(&path, "a\nb").unwrap();
+    let mut tail = factoryctl::commands::log::Tail::new(&path);
+    assert_eq!(tail.poll().unwrap(), vec!["a"]);
+    let next = dir.path().join("log.next");
+    std::fs::write(&next, "c\n").unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["b", "c"]);
+    // Gone, then back.
+    std::fs::write(&path, "c\nd").unwrap();
+    assert!(tail.poll().unwrap().is_empty());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["d"]);
+    std::fs::write(&path, "e\n").unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["e"]);
+    // Truncated in place: read from the start.
+    std::fs::write(&path, "e\nfff\n").unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["fff"]);
+    std::fs::write(&path, "x\n").unwrap();
+    assert_eq!(tail.poll().unwrap(), vec!["x"]);
+}
+
+/// `watch` prints the old log's unterminated last line before the header of the newer log.
+#[test]
+fn watch_keeps_the_old_logs_unterminated_line_at_a_switch() {
+    let fx = Fx::new();
+    let old = write_session_log(&fx, "00", "20261123T080000Z", &[EDIT]);
+    let logs = fx.paths.logs();
+    let clock = ScriptClock::new(move |n| {
+        if n == 1 {
+            append(&old, ASSISTANT);
+            std::fs::write(
+                logs.join("area-01-20261123T090000Z.jsonl"),
+                format!("{EDIT}\n"),
+            )
+            .unwrap();
+        }
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    watch::run(
+        &fx.paths,
+        "tester",
+        watch::WatchMode::Text,
+        false,
+        None,
+        &clock,
+        &|| clock.sleeps() >= 3,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(
+        string(out).lines().collect::<Vec<_>>(),
+        vec![
+            "→ Edit: src/a.rs",
+            "Reading the plan.",
+            "→ Bash: cargo test",
+            "=== area-01-20261123T090000Z.jsonl ===",
+            "→ Edit: src/a.rs",
+        ]
+    );
 }

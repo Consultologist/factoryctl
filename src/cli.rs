@@ -21,12 +21,14 @@ impl From<Color> for ColorChoice {
 #[derive(Parser)]
 #[command(
     name = "factoryctl",
+    about = "Run an unattended agent build on a GitHub repository, area by area, stopping for the owner when the work needs them",
+    after_help = "Run by systemd and Claude Code, not by people: `factoryctl session` (the session service's wrapper) and `factoryctl guard` (the Claude Code hook).\n\nWho may run a command is in its own help: `factoryctl <command> --help`.",
     disable_version_flag = true,
     arg_required_else_help = true
 )]
 pub struct Cli {
-    /// Colour only when writing to a terminal (auto), always, or never; a non-empty NO_COLOR
-    /// turns auto off
+    /// Colour only when writing to a terminal (auto), always, or never; a non-empty NO_COLOR turns
+    /// auto off
     #[arg(
         long,
         global = true,
@@ -35,7 +37,7 @@ pub struct Cli {
         value_name = "WHEN"
     )]
     pub color: Color,
-    /// Print the version line (the same as `factoryctl version`)
+    /// Print the version line, the same as `factoryctl version` (anyone may run it)
     #[arg(short = 'V', long)]
     pub version: bool,
     #[command(subcommand)]
@@ -44,104 +46,108 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// The Claude Code PreToolUse hook (run by Claude Code, not people)
+    /// The Claude Code PreToolUse hook: Claude Code runs it as the build user, not people
     #[command(hide = true)]
     Guard,
-    /// Run the build's areas: in this terminal, or as a background service
+    /// Run the build's areas, in this terminal or as a background service; run as the driver user
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Run {
         #[command(subcommand)]
         mode: RunMode,
     },
-    /// Ask a running driver to stop, at a point the mode names
+    /// Ask a running driver to stop, at the point the mode names; run as the driver user
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Stop {
         #[command(subcommand)]
         mode: StopMode,
     },
-    /// Give an area more sessions
+    /// Give an area more sessions than max_sessions allows; run as the driver user
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Grant {
         #[command(subcommand)]
         mode: GrantMode,
     },
-    /// Copy a build's template, for the owner to edit and accept
+    /// Copy the build user's home template for the owner to edit; run as the driver user
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Stage {
         #[command(subcommand)]
         mode: StageMode,
     },
-    /// Accept a change the build stopped for
+    /// Accept a change the build stopped for, so the next session may use it; run as the driver user for config and as root for claude-version
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Accept {
         #[command(subcommand)]
         mode: AcceptMode,
     },
-    /// Show the driver's events as text
+    /// Show the driver's events as text; run as the driver user
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Log {
         #[command(subcommand)]
         mode: LogMode,
     },
-    /// Follow what the sessions say and do
+    /// Follow what the sessions say and do; run as the driver user
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Watch {
         #[command(subcommand)]
         mode: WatchMode,
     },
-    /// The driver's events as JSON lines: the current run so far, then each new one
+    /// Print the driver's events as JSON lines, the current run so far and then each new one; run as the driver user
     Events(BuildArg),
-    /// The configured builds, and whether each is running
+    /// List the configured builds and whether each is running; anyone may run it
     List {
-        /// One object per build
+        /// Print one JSON object per build
         #[arg(long)]
         json: bool,
     },
-    /// The driver's state and each area, read from GitHub
+    /// Show the driver's state and each area, read from GitHub; run as the driver user (the GitHub part needs only gh)
     Status {
-        /// The build
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
-        /// The same data as a JSON object
+        /// Print the same data as a JSON object
         #[arg(long)]
         json: bool,
     },
-    /// The owner's comments on each area's issue, and whether a session has read them
+    /// Show the owner's comments on each area's issue and whether a session has read them; run as the driver user (it needs only gh)
     Rulings {
-        /// The build
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
-        /// Only this area
+        /// Show only this area
         area: Option<String>,
     },
-    /// Check everything the build depends on: fully with sudo, the driver user's part without
+    /// Check everything the build depends on; run with sudo for the full check, or as the driver user for its part
     Doctor {
-        /// The build
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
         #[arg(long, hide = true)]
         after_root: bool,
     },
-    /// What is installed and where: the tools, the config, the managed settings, a build's names
+    /// Show what is installed and where: the tools, the config, the managed settings and a build's names; anyone may run it
     Info {
         /// The build, for its checkout, branches, socket and service names
         build: Option<String>,
-        /// The same facts as a JSON object
+        /// Print the same facts as a JSON object
         #[arg(long)]
         json: bool,
     },
-    /// Print the one-time setup steps, with a build's values filled in; runs nothing
+    /// Print the one-time server setup steps for the admin to run, with a build's values filled in; it runs nothing and anyone may run it
     Setup {
         /// The build; without it the steps print with placeholders
         build: Option<String>,
     },
-    /// Write factoryctl's own files: a build's config, session units, credential folders, and the
-    /// guard's managed settings (root only)
+    /// Print a runbook skeleton for a build, to complete and commit; it runs nothing and anyone may run it
+    Runbook {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+    },
+    /// Write factoryctl's own files: a build's config, accounts, session units, credential folders and the guard's managed settings; run as root (sudo)
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Init {
         #[command(subcommand)]
         cmd: InitCommand,
     },
-    /// The version of factoryctl, and the Claude Code version it was tested with
+    /// Print factoryctl's version and the Claude Code version it was tested with; anyone may run it
     Version {
-        /// The same fields as a JSON object, with the config and event formats
+        /// Print the same fields as a JSON object, with the config and event formats
         #[arg(long)]
         json: bool,
     },
@@ -149,32 +155,34 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum InitCommand {
-    /// Install a build's config
+    /// Install a build's config; run as root
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Config {
         #[command(subcommand)]
         mode: ConfigMode,
     },
-    /// Install a build's session socket and service
+    /// Install the build's session socket and service units; enable the socket afterwards (run as root)
     Units(BuildArg),
-    /// Make a build's credentials folders (never writes a token)
+    /// Make the accounts the build's config declares and set them up; run as root
+    Accounts(BuildArg),
+    /// Make the build's credential folders and list the files still missing; it never writes a token (run as root)
     Credentials(BuildArg),
-    /// Write the guard's entries into Claude Code's managed settings
+    /// Merge the guard's entries into Claude Code's managed settings, after showing the change and asking; sessions started afterwards use them (run as root)
     Settings,
 }
 
 #[derive(Subcommand)]
 pub enum ConfigMode {
-    /// Install a build's config from a finished file
+    /// Install a build's config from a finished file, asking before it replaces one; run as root
     File {
-        /// The build
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
-        /// The finished config file
+        /// The finished config file to install
         file: std::path::PathBuf,
     },
-    /// Answer questions, and install the config built from the answers (needs a terminal)
+    /// Ask questions at a terminal, then install the config built from the answers, asking before it replaces one; run as root
     Ask {
-        /// The build
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
     },
 }
@@ -182,31 +190,33 @@ pub enum ConfigMode {
 /// The build's name, as in `/etc/factoryctl/builds/<build>.toml`.
 #[derive(clap::Args)]
 pub struct BuildArg {
-    /// The build
+    /// The build: its config file's name in /etc/factoryctl/builds, without .toml
     pub build: String,
 }
 
 #[derive(Subcommand)]
 pub enum StopMode {
-    /// Stop when the running session ends: before the next session or gate pass
+    /// Stop when the running session ends, before the next session or gate pass; takes effect at the session's end (run as the driver user)
     Session(BuildArg),
-    /// Stop once the current area is merged (or blocks), before the next area starts
+    /// Stop once the current area is merged or blocks, before the next area starts; takes effect at the area's end (run as the driver user)
     Area(BuildArg),
-    /// Withdraw a pending stop
+    /// End the running session now, then stop, losing only the task in progress; takes effect at once (run as the driver user)
+    Abort(BuildArg),
+    /// Withdraw a pending stop; takes effect at once (run as the driver user)
     Clear(BuildArg),
-    /// Show the pending stop and whether a driver is running
+    /// Show the pending stop and whether a driver is running (run as the driver user)
     Status(BuildArg),
 }
 
 #[derive(Subcommand)]
 pub enum GrantMode {
-    /// Give an area more sessions beyond max_sessions
+    /// Give an area more sessions beyond max_sessions; the grant is recorded at once, so run the build again to use it (run as the driver user)
     Sessions {
-        /// The build
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
         /// The area
         area: String,
-        /// How many more sessions (at least 1)
+        /// How many more sessions to give (at least 1)
         #[arg(long)]
         count: u32,
     },
@@ -214,63 +224,64 @@ pub enum GrantMode {
 
 #[derive(Subcommand)]
 pub enum StageMode {
-    /// Copy the template of the build user's configuration into the state folder's home-next
+    /// Copy the template of the build user's configuration into the state folder's home-next for editing; nothing is accepted until `accept config` (run as the driver user)
     Config(BuildArg),
 }
 
 #[derive(Subcommand)]
 pub enum AcceptMode {
-    /// Accept a change to the build user's Claude Code or git configuration, at the next session:
-    /// the staged copy (home-next) if there is one, else the template as it is
+    /// Accept a change to the build user's Claude Code or git configuration, the staged copy (home-next) if there is one, else the template as it is; takes effect at the next session (run as the driver user, at a terminal when a staged copy exists)
     Config(BuildArg),
+    /// Accept the installed Claude Code for the build when it is newer than the version this factoryctl was tested with; takes effect at the next session's check (run as root)
+    ClaudeVersion(BuildArg),
 }
 
 #[derive(clap::Args)]
 pub struct LogArgs {
-    /// The build
+    /// The build: its config file's name in /etc/factoryctl/builds, without .toml
     pub build: String,
-    /// How many of the last events to start with
+    /// How many of the last events to print first
     #[arg(long, default_value_t = 20)]
     pub lines: usize,
 }
 
 #[derive(Subcommand)]
 pub enum LogMode {
-    /// The last events, then exit
+    /// Print the last events, then exit (run as the driver user)
     Show(LogArgs),
-    /// The last events, then each new one, until interrupted
+    /// Print the last events, then each new one until interrupted; the build keeps running (run as the driver user)
     Follow(LogArgs),
 }
 
 #[derive(clap::Args)]
 pub struct WatchArgs {
-    /// The build
+    /// The build: its config file's name in /etc/factoryctl/builds, without .toml
     pub build: String,
-    /// Only this area's session logs
+    /// Follow only this area's session logs
     pub area: Option<String>,
 }
 
 #[derive(Subcommand)]
 pub enum WatchMode {
-    /// Each assistant message's text, and one line per tool call
+    /// Print each assistant message's text and one line per tool call, until interrupted (run as the driver user)
     Text(WatchArgs),
-    /// The session log's lines as they are
+    /// Print the session log's lines as they are, until interrupted (run as the driver user)
     Raw(WatchArgs),
 }
 
 #[derive(clap::Args)]
 pub struct RunArgs {
-    /// The build
+    /// The build: its config file's name in /etc/factoryctl/builds, without .toml
     pub build: String,
-    /// Start at this area (default: the first not yet built)
+    /// Start at this area (default: the first area not yet built)
     #[arg(long, value_name = "AREA")]
     pub from: Option<String>,
 }
 
 #[derive(Subcommand)]
 pub enum RunMode {
-    /// Check, then start the driver as the driver user's systemd service and return
+    /// Check, then start the driver as the driver user's systemd service and return; the build runs at once (run as the driver user)
     Background(RunArgs),
-    /// Run the driver in this terminal, printing its events, until it ends
+    /// Check, then run the driver in this terminal, printing its events until it ends; the build runs at once (run as the driver user)
     Foreground(RunArgs),
 }

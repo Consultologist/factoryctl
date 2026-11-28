@@ -58,7 +58,7 @@ pub(crate) fn check_folders(t: &Target, folders: &Path, make: Option<u32>) -> Re
                 let Some(mode) = make else {
                     return Ok(false);
                 };
-                make_folder(&path, mode)?;
+                make_folder(&path, mode, t.owner)?;
                 fs::symlink_metadata(&path).map_err(|e| {
                     format!("Cannot read {shown} after making it: {e}. Check the folder above it.")
                 })?
@@ -100,16 +100,49 @@ pub(crate) fn check_folders(t: &Target, folders: &Path, make: Option<u32>) -> Re
     Ok(true)
 }
 
-fn make_folder(path: &Path, mode: u32) -> Result<(), String> {
+fn make_folder(path: &Path, mode: u32, owner: u32) -> Result<(), String> {
+    make_folder_with(path, mode, owner, &|| {})
+}
+
+/// Makes the folder `path` with `mode`, then sets the mode exactly (whatever the umask took
+/// away) on a descriptor opened as a folder without following a link, after checking it is
+/// `owner`'s: a path swapped for a link after the `mkdir` is refused, never written through.
+/// `after_mkdir` runs between the two: a test's swap.
+pub fn make_folder_with(
+    path: &Path,
+    mode: u32,
+    owner: u32,
+    after_mkdir: &dyn Fn(),
+) -> Result<(), String> {
     let shown = path.display();
-    // The mode is given at creation, so the folder is never briefly the umask's; then it is set
-    // exactly, whatever the umask took away.
+    // The mode is given at creation, so the folder is never briefly the umask's.
     fs::DirBuilder::new().mode(mode).create(path).map_err(|e| {
         format!(
             "Cannot make the folder {shown}: {e}. Check the folder above it, then run this again."
         )
     })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
+    after_mkdir();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "Cannot open the folder {shown} just made (a link or not a folder is refused): {e}. \
+                 Remove it (`sudo rm -r {shown}`), then run this again."
+            )
+        })?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("Cannot read {shown}: {e}. Check it and the folders above it."))?;
+    if !m.is_dir() || m.uid() != owner {
+        return Err(format!(
+            "{shown} is owned by uid {}, not {owner}, right after it was made: someone else is \
+             at work in that folder. Check it and run this again.",
+            m.uid()
+        ));
+    }
+    f.set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| {
         format!("Cannot set the mode of {shown} to {mode:04o}: {e}. Set it by hand (`sudo chmod {mode:04o} {shown}`).")
     })
 }
@@ -137,17 +170,7 @@ pub fn read_installed(t: &Target, rel: &Path) -> Result<Option<String>, String> 
 /// [`read_installed`] (the folders checked, no link followed, a size cap, no blocking on a pipe)
 /// and then the config's own validation. "Not installed" and "installed but invalid" are told
 /// apart.
-pub fn load_installed_build(
-    t: &Target,
-    homes: &dyn crate::config::HomeLookup,
-    build: &str,
-) -> Result<crate::config::BuildConfig, String> {
-    if !crate::config::valid_name(build) {
-        return Err(crate::config::ConfigError::BadName {
-            name: build.to_string(),
-        }
-        .to_string());
-    }
+pub fn load_installed_build(t: &Target, build: &str) -> Result<crate::config::BuildConfig, String> {
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let shown = t.base.join(&rel);
     let Some(text) = read_installed(t, &rel)? else {
@@ -157,7 +180,7 @@ pub fn load_installed_build(
             shown.display()
         ));
     };
-    crate::config::parse_build(build, &text, &shown, homes).map_err(|e| {
+    crate::config::parse_build(build, &text, &shown).map_err(|e| {
         format!(
             "The config of {build} is installed but invalid: {e}. Correct it (sudo factoryctl \
              init config file {build} <file> installs a corrected one); nothing was written."
@@ -171,8 +194,8 @@ pub fn read_input(path: &Path) -> Result<String, String> {
 }
 
 fn read_regular(path: &Path, what: &str) -> Result<String, String> {
-    let shown = path.display();
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("Cannot read {shown}: {e}."))?;
+    let shown = path.display().to_string();
+    let meta = fs::symlink_metadata(path).map_err(|e| cannot_read(&shown, &e))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "{what} is a link: init never follows a link. Name the file itself."
@@ -189,10 +212,8 @@ fn read_regular(path: &Path, what: &str) -> Result<String, String> {
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
         .open(path)
-        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+        .map_err(|e| cannot_read(&shown, &e))?;
+    let meta = file.metadata().map_err(|e| cannot_read(&shown, &e))?;
     if !meta.is_file() {
         return Err(format!(
             "{what} is not a regular file: name a regular file."
@@ -209,11 +230,23 @@ fn read_regular(path: &Path, what: &str) -> Result<String, String> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Cannot read {shown}: {e}."))?;
+        .map_err(|e| cannot_read(&shown, &e))?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(too_big());
     }
-    String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 text."))
+    String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "{what} is not UTF-8 text: save it as UTF-8 (no other encoding), then run this again."
+        )
+    })
+}
+
+/// The sentence for a read that failed: what failed and what to check.
+fn cannot_read(shown: &str, e: &std::io::Error) -> String {
+    format!(
+        "Cannot read {shown}: {e}. Check that it exists and that this user may read it, then run \
+         this again."
+    )
 }
 
 /// Whether the installed file is owned by `t.owner` with mode exactly 0644.
@@ -310,31 +343,62 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     tmp_name.push(name);
     tmp_name.push(format!(".tmp.{}", std::process::id()));
     let tmp: PathBuf = folder.join(tmp_name);
+    // The temporary file is removed only when this run made it: `create_new` failing means the
+    // name was taken by something else, which is left alone.
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| {
+            format!(
+                "Cannot make the temporary file {}: {e}. If it is left over from an earlier \
+                 run, remove it (`sudo rm {}`), then run this again.",
+                tmp.display(),
+                tmp.display()
+            )
+        })?;
     let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|e| format!("Cannot make a temporary file {}: {e}.", tmp.display()))?;
-        f.write_all(text.as_bytes())
-            .map_err(|e| format!("Cannot write {}: {e}.", tmp.display()))?;
+        f.write_all(text.as_bytes()).map_err(|e| {
+            format!(
+                "Cannot write {}: {e}. Check the disk's free space, then run this again.",
+                tmp.display()
+            )
+        })?;
         f.set_permissions(fs::Permissions::from_mode(0o644))
-            .map_err(|e| format!("Cannot set the mode of {}: {e}.", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("Cannot sync {}: {e}.", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("Cannot move the new file onto {shown}: {e}."))?;
-        let dir = fs::File::open(folder)
-            .map_err(|e| format!("Cannot open {}: {e}.", folder.display()))?;
-        dir.sync_all()
-            .map_err(|e| format!("Cannot sync {}: {e}.", folder.display()))
+            .map_err(|e| {
+                format!(
+                    "Cannot set the mode of {}: {e}. Run this again.",
+                    tmp.display()
+                )
+            })?;
+        f.sync_all().map_err(|e| {
+            format!(
+                "Cannot sync {}: {e}. Check the disk, then run this again.",
+                tmp.display()
+            )
+        })?;
+        fs::rename(&tmp, path).map_err(|e| {
+            format!(
+                "Cannot move the new file onto {shown}: {e}. Check the folder, then run this again."
+            )
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+        return result;
     }
-    result
+    // After the rename the file is in place: a failure here says so, and is not a failed write.
+    fs::File::open(folder)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| {
+            format!(
+                "{shown} was written, but syncing {} failed: {e}. The file is in place; it may be \
+                 lost if the machine stops before the disk catches up (run `sync`).",
+                folder.display()
+            )
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,12 +408,24 @@ enum Op {
     Add,
 }
 
+/// The most lines either file may have for [`diff`] to compare them line by line.
+pub const DIFF_MAX_LINES: usize = 2000;
+
+/// git's marker for a last line with no newline.
+const NO_NEWLINE: &str = "\\ No newline at end of file";
+
 /// A line diff of `old` against `new`: lines prefixed ` `, `-`, `+`, three lines of context
-/// around each change, `@@` where unchanged lines are left out. Longest common subsequence on
-/// lines; the files are a few hundred lines, so quadratic is fine.
+/// around each change, `@@` where unchanged lines are left out, a removal before the addition
+/// that replaces it. A last line with no newline is followed by git's `\ No newline at end of
+/// file`, so a change of the trailing newline alone is visible. Above [`DIFF_MAX_LINES`] lines in
+/// either file nothing is compared: both files are printed whole under `--- old` and `+++ new`.
+/// Longest common subsequence on lines, quadratic, which the cap bounds.
 pub fn diff(old: &str, new: &str) -> String {
     let a: Vec<&str> = old.split_inclusive('\n').collect();
     let b: Vec<&str> = new.split_inclusive('\n').collect();
+    if a.len() > DIFF_MAX_LINES || b.len() > DIFF_MAX_LINES {
+        return whole_files(&a, &b);
+    }
     let (n, m) = (a.len(), b.len());
     let mut lcs = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -368,12 +444,12 @@ pub fn diff(old: &str, new: &str) -> String {
             ops.push((Op::Same, a[i]));
             i += 1;
             j += 1;
-        } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
-            ops.push((Op::Add, b[j]));
-            j += 1;
-        } else {
+        } else if i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1]) {
             ops.push((Op::Del, a[i]));
             i += 1;
+        } else {
+            ops.push((Op::Add, b[j]));
+            j += 1;
         }
     }
     const CONTEXT: usize = 3;
@@ -400,8 +476,31 @@ pub fn diff(old: &str, new: &str) -> String {
             Op::Del => '-',
             Op::Add => '+',
         });
-        out.push_str(&plain(line.trim_end_matches('\n')));
+        push_line(&mut out, line);
+    }
+    out
+}
+
+/// `line` as the diff shows it: control characters removed, a newline added, and the marker
+/// under it when the file's last line has none.
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(&plain(line.trim_end_matches('\n')));
+    out.push('\n');
+    if !line.ends_with('\n') {
+        out.push_str(NO_NEWLINE);
         out.push('\n');
+    }
+}
+
+/// Both files, whole, for a diff too large to compare.
+fn whole_files(old: &[&str], new: &[&str]) -> String {
+    let mut out = String::from("--- old\n");
+    for line in old {
+        push_line(&mut out, line);
+    }
+    out.push_str("+++ new\n");
+    for line in new {
+        push_line(&mut out, line);
     }
     out
 }

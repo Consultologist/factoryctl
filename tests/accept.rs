@@ -2,7 +2,6 @@
 
 mod common;
 
-use common::TestHomes;
 use factoryctl::commands::accept::{self, Confirm, Staging};
 use factoryctl::commands::{Env, stage};
 use factoryctl::config::BuildConfig;
@@ -32,6 +31,9 @@ impl ConfigMeta for Meta {
     }
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver").then_some(DRIVER_UID)
+    }
+    fn home_of(&self, _user: &str) -> Option<std::path::PathBuf> {
+        None
     }
     fn current_uid(&self) -> u32 {
         self.current
@@ -111,11 +113,9 @@ impl Fx {
     }
     /// `accept config` with the staged copy's entries expected to be `owner`'s.
     fn accept_owned(&self, confirm: Confirm, owner: u32) -> (Result<(), String>, String, String) {
-        let homes = TestHomes(self.tmp.path().to_path_buf());
         let template = self.template();
         let staging = Staging {
             template: &template,
-            homes: &homes,
             above_stop: self.tmp.path(),
             staged_owner: owner,
         };

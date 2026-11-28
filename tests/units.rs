@@ -43,6 +43,11 @@ StandardError=socket
 KillMode=control-group
 NoNewPrivileges=yes
 PrivateTmp=yes
+# System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
+# /dev/shm (plan 4d, D8)
+PrivateIPC=yes
+RemoveIPC=yes
+PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
 TemporaryFileSystem=/home/builder:mode=0700,uid=1001,gid=1002
@@ -90,6 +95,23 @@ fn cfg_as(user: &str, name: &str) -> factoryctl::config::BuildConfig {
 fn socket_unit_exact() {
     let c = cfg_as("builder", "m39");
     assert_eq!(render_socket(&c).unwrap(), SOCKET);
+}
+
+/// D8: a session's IPC and `/dev/shm` are its own, and gone when it ends (ruling R7: a private
+/// `/dev`, `PrivateDevices=yes`, kept as the container showed).
+#[test]
+fn service_has_private_ipc_and_shm() {
+    let got = render_service(
+        &service_cfg(),
+        Path::new("/home/builder"),
+        1001,
+        1002,
+        &ids(),
+    )
+    .unwrap();
+    for line in ["PrivateIPC=yes", "RemoveIPC=yes", "PrivateDevices=yes"] {
+        assert_eq!(got.lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
 }
 
 #[test]

@@ -2,8 +2,10 @@
 //! every key factoryctl does not own, and install the result through the one install path.
 
 use super::install::{Confirm, Installed, Target, check_folders, install_file, read_installed};
-use crate::config::{self, HomeLookup};
-use crate::doctor::probe::{GUARD_COMMAND, MANAGED_SETTINGS};
+use crate::config;
+use crate::doctor::probe::{
+    GUARD_COMMAND, MANAGED_DROP_INS, MANAGED_SETTINGS, drop_ins, drop_ins_message,
+};
 use crate::guard::tools::MCP_READ_SERVERS;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -101,7 +103,7 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
     };
     env.insert("DISABLE_AUTOUPDATER".into(), json!("1"));
     if !matches!(root.get("disableAllHooks"), None | Some(Value::Bool(false))) {
-        root.remove("disableAllHooks");
+        root.shift_remove("disableAllHooks");
     }
     let servers: Vec<Value> = match root.get("allowedMcpServers") {
         Some(Value::Array(list)) => list
@@ -141,7 +143,6 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
 pub fn init_settings(
     t: &Target,
     configs_dir: &Path,
-    homes: &dyn HomeLookup,
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
@@ -155,7 +156,7 @@ pub fn init_settings(
             configs_dir.display()
         ));
     }
-    let builds = config::load_all(configs_dir, homes).map_err(|e| {
+    let builds = config::load_all(configs_dir).map_err(|e| {
         format!(
             "Cannot load the installed configs: {e}. Correct them, or install a build's config \
              first (sudo factoryctl init config file|ask <build>); nothing was written."
@@ -167,6 +168,23 @@ pub fn init_settings(
              config file|ask <build>).",
             configs_dir.display()
         ));
+    }
+    // D2: a drop-in could weaken what is written, so nothing is written while one exists.
+    let dir = t.base.join(MANAGED_DROP_INS.trim_start_matches('/'));
+    match drop_ins(&dir) {
+        Ok(found) if found.is_empty() => {}
+        Ok(found) => {
+            return Err(format!(
+                "{} Nothing was written.",
+                drop_ins_message(MANAGED_DROP_INS, &found)
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "{e} Claude Code reads drop-ins there, so the folder must be absent or empty; \
+                 nothing was written."
+            ));
+        }
     }
     let names: Vec<String> = builds.iter().map(|b| b.name.clone()).collect();
     let plugins: BTreeSet<String> = builds.into_iter().flat_map(|b| b.plugins).collect();

@@ -7,14 +7,15 @@
 
 use super::{notifier_for, plain};
 use crate::config::{BuildConfig, Notify};
+use crate::doctor::sys::BoundedGh;
 use crate::driver::{
     ConfigMeta, Driver, Preflight, ProcProbe, RealTamper, Refusal, RunEnd, SystemMeta, preflight,
     record_setup_failure, run_driver,
+    signals::{self, Watch},
 };
 use crate::events::{EventLog, rfc3339};
-use crate::gate::run::{Clock, SystemClock};
+use crate::gate::run::{Clock, SystemClock, WatchedClock};
 use crate::github::Gh;
-use crate::github::cli::GhCli;
 use crate::guard::CONFIG_DIR;
 use crate::notify::{Notifier, Ntfy, SilenceWatch};
 use crate::protected::Protected;
@@ -85,12 +86,21 @@ pub fn take_from(paths: &StatePaths) -> Result<Option<String>, String> {
     let file = from_file(paths);
     match std::fs::read_to_string(&file) {
         Ok(text) => {
-            std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            std::fs::remove_file(&file).map_err(|e| from_problem(&file, &e))?;
             Ok(Some(text.trim().to_string()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", file.display())),
+        Err(e) => Err(from_problem(&file, &e)),
     }
+}
+
+/// The sentence for a `--from` file that cannot be read or removed.
+fn from_problem(file: &Path, e: &std::io::Error) -> String {
+    format!(
+        "Cannot use {}: {e}. It is the driver user's file in the state folder: check its owner \
+         and mode, remove it, then run again.",
+        file.display()
+    )
 }
 
 /// The part of `run foreground` after the checks: runs the driver, holding `lock` until the
@@ -167,7 +177,10 @@ fn systemctl(action: &str, build: &str) -> Result<(), String> {
                 plain(stderr.trim())
             ))
         }
-        Err(e) => Err(format!("cannot run `{shown}`: {e}")),
+        Err(e) => Err(format!(
+            "Cannot run `{shown}`: {e}. Check that systemd is installed and `systemctl` is on \
+             the driver user's path."
+        )),
     }
 }
 
@@ -195,6 +208,13 @@ pub(crate) fn with_real_preflight<T>(
         paths,
         config_path: &config_path,
         lock_dir: &lock_dir,
+        files: &crate::driver::SystemLstat,
+        drop_ins: std::path::Path::new(crate::doctor::probe::MANAGED_DROP_INS),
+        accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
+        accepted_owner: 0,
+        gh_program: Path::new("/usr/bin/gh"),
+        tool_root: Path::new("/"),
+        tool_owner: 0,
     };
     f(&p)
 }
@@ -203,7 +223,7 @@ pub(crate) fn with_real_preflight<T>(
 fn real_preflight(
     cfg: &BuildConfig,
     paths: &StatePaths,
-    gh: &GhCli,
+    gh: &dyn Gh,
     protected: &Protected,
 ) -> Result<RunLock, Refusal> {
     with_real_preflight(cfg, paths, gh, protected, |p| {
@@ -219,7 +239,7 @@ fn print_problems(err: &mut dyn std::io::Write, problems: &[String]) {
 
 type Loader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), String>;
 type Checker<'a> =
-    &'a dyn Fn(&BuildConfig, &StatePaths, &GhCli, &Protected) -> Result<RunLock, Refusal>;
+    &'a dyn Fn(&BuildConfig, &StatePaths, &dyn Gh, &Protected) -> Result<RunLock, Refusal>;
 
 /// What the checks before the loop are run with.
 pub struct Setup<'a> {
@@ -394,7 +414,7 @@ fn foreground_inner(
         Ok(p) => p,
         Err(e) => return early(err, e.to_string()),
     };
-    let gh = GhCli;
+    let gh = BoundedGh::new();
     let lock = match checked(
         &setup,
         &mut || (w.check)(&cfg, &paths, &gh, &protected),
@@ -412,7 +432,11 @@ fn foreground_inner(
         // No log to write `run_ended` to: printed, and notified in a background run, which
         // nobody watches, so it is never silent. The lock is released on return.
         Err(e) => {
-            let problems = [format!("{}: {e}", paths.driver_log().display())];
+            let problems = [format!(
+                "Cannot write {}: {e}. Check that the state folder is the driver user's and has \
+                 free space, then run again.",
+                paths.driver_log().display()
+            )];
             print_problems(err, &problems);
             notify_early(&setup, &problems, err);
             // Best effort, for `status`: a failure here is ignored (the error is out already).
@@ -458,9 +482,31 @@ fn foreground_inner(
         cfg: &cfg,
         protected: &protected,
     };
+    // From here SIGTERM and SIGINT end the run through the driver's watch, which also reads
+    // the stop file for `abort`, in every wait and while a session runs.
+    if let Err(e) = signals::install() {
+        let problems = [e];
+        print_problems(err, &problems);
+        record_setup_failure(
+            &cfg,
+            &paths,
+            notifier.as_ref(),
+            setup.mode,
+            started,
+            time::OffsetDateTime::now_utc(),
+            &problems,
+        );
+        return 5;
+    }
+    let watch = Watch::new(&paths);
+    let watch_fn = || watch.check();
+    let clock = WatchedClock {
+        inner: &SystemClock,
+        watch: &watch_fn,
+    };
     let d = Driver {
         gh: &gh,
-        clock: &SystemClock,
+        clock: &clock,
         starter: &starter,
         notifier: notifier.as_ref(),
         probe: &ProcProbe,
@@ -474,6 +520,8 @@ fn foreground_inner(
         } else {
             Mode::Foreground
         },
+        accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
+        accepted_owner: 0,
     };
     run_with(&d, from.as_deref(), lock)
 }
@@ -517,7 +565,7 @@ pub fn background_with(
             return 5;
         }
     };
-    let gh = GhCli;
+    let gh = BoundedGh::new();
     let notifier = (w.notifier)(&cfg);
     let setup = Setup {
         cfg: &cfg,
@@ -539,7 +587,12 @@ pub fn background_with(
     drop(lock);
     // A first run has no state folder yet, and `from` is written into it.
     if let Err(e) = paths.ensure() {
-        let _ = writeln!(err, "factoryctl: {}: {e}", paths.dir.display());
+        let _ = writeln!(
+            err,
+            "factoryctl: Cannot make the state folder {}: {e}. Check that the folder above it is \
+             the driver user's, then run again.",
+            paths.dir.display()
+        );
         return 5;
     }
     let file = from_file(&paths);
@@ -551,7 +604,7 @@ pub fn background_with(
         },
     };
     if let Err(e) = left {
-        let _ = writeln!(err, "factoryctl: {}: {e}", file.display());
+        let _ = writeln!(err, "factoryctl: {}", from_problem(&file, &e));
         return 5;
     }
     if let Err(e) = enable() {

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, FakeUsers, TestHomes, healthy_users};
+use common::{FIXTURE, FakeUsers, healthy_users};
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::units::{init_units, init_units_installed};
 use factoryctl::units::{render_service, render_socket};
@@ -28,9 +28,6 @@ impl Env {
         fs::create_dir_all(&b).unwrap();
         b
     }
-    fn homes(&self) -> TestHomes {
-        TestHomes(self.tmp.path().to_path_buf())
-    }
     /// Install the fixture config under `base`, as `init config file` would have.
     fn with_config(&self, base: &Path) {
         let d = base.join("etc/factoryctl/builds");
@@ -50,38 +47,26 @@ fn service(base: &Path) -> PathBuf {
 }
 
 fn run(
-    env: &Env,
+    _env: &Env,
     base: &Path,
     users: &FakeUsers,
     answers: Option<&str>,
 ) -> (Result<(), String>, String) {
     let t = Target { base, owner: uid() };
     let mut out = Vec::new();
-    let homes = env.homes();
     let r = match answers {
         Some(a) => {
             let mut cur = Cursor::new(a.as_bytes().to_vec());
-            init_units_installed(
-                &t,
-                &homes,
-                users,
-                "m39",
-                &mut Confirm::Ask(&mut cur),
-                &mut out,
-            )
+            init_units_installed(&t, users, "m39", &mut Confirm::Ask(&mut cur), &mut out)
         }
-        None => init_units_installed(&t, &homes, users, "m39", &mut Confirm::NoTerminal, &mut out),
+        None => init_units_installed(&t, users, "m39", &mut Confirm::NoTerminal, &mut out),
     };
     (r, String::from_utf8(out).unwrap())
 }
 
 fn wants(env: &Env, users: &FakeUsers) -> (String, String) {
-    let cfg = factoryctl::config::load_build(
-        &env.base().join("etc/factoryctl/builds"),
-        "m39",
-        &env.homes(),
-    )
-    .unwrap();
+    let cfg =
+        factoryctl::config::load_build(&env.base().join("etc/factoryctl/builds"), "m39").unwrap();
     let b = factoryctl::doctor::sys::Users::user(users, &cfg.build_user).unwrap();
     (
         render_socket(&cfg).unwrap(),
@@ -286,7 +271,7 @@ fn no_config_refused() {
 fn init_units_takes_a_loaded_config() {
     let env = Env::new();
     let base = env.base();
-    let cfg = common::fixture_build(env.tmp.path());
+    let cfg = common::fixture_build_declared(env.tmp.path());
     let t = Target {
         base: &base,
         owner: uid(),
@@ -302,4 +287,41 @@ fn init_units_takes_a_loaded_config() {
     )
     .unwrap();
     assert!(socket(&base).exists());
+}
+
+/// Two builds on one server: each run names its own socket in one `Next:` line, so two runs give
+/// two lines, and each build's units are its own.
+#[test]
+fn two_builds_give_two_next_lines() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    fs::write(base.join("etc/factoryctl/builds/m40.toml"), FIXTURE).unwrap();
+    let users = healthy_users();
+    let t = Target {
+        base: &base,
+        owner: uid(),
+    };
+    let mut all = String::new();
+    for build in ["m39", "m40"] {
+        let mut out = Vec::new();
+        init_units_installed(&t, &users, build, &mut Confirm::NoTerminal, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let next: Vec<&str> = out.lines().filter(|l| l.starts_with("Next:")).collect();
+        assert_eq!(next.len(), 1, "{build}: {out}");
+        assert!(
+            next[0].ends_with(&format!("enable --now factoryctl-session-{build}.socket")),
+            "{build}: {out}"
+        );
+        all.push_str(&out);
+    }
+    assert_eq!(all.lines().filter(|l| l.starts_with("Next:")).count(), 2);
+    for f in [
+        "factoryctl-session-m39.socket",
+        "factoryctl-session-m39@.service",
+        "factoryctl-session-m40.socket",
+        "factoryctl-session-m40@.service",
+    ] {
+        assert!(base.join("etc/systemd/system").join(f).is_file(), "{f}");
+    }
 }

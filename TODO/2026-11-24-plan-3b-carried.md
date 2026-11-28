@@ -37,6 +37,7 @@ Plan 3c's items below are done; what plan 3c leaves is in
 - [ ] **The session sandbox with a real build** (`ProtectSystem=strict`): .NET, Playwright, Claude
       Code and git under it; add `ReadWritePaths=` where they write
       ([10](../docs/10-open-questions.md#still-to-test)).
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
 - [ ] **The checks still to run on the build server before the first real build**
       ([10](../docs/10-open-questions.md#still-to-test)), each *to verify* with real Claude Code:
       whether `~/.claude.json` churns (no longer needed since plan 3c: a session's copy vanishes);
@@ -47,6 +48,7 @@ Plan 3c's items below are done; what plan 3c leaves is in
       in (now with a long-lived token); the signing check under `PrivateTmp=`; whether the
       `~/.claude/` list covers every file Claude Code reads there (no longer needed since plan 3c:
       the whole template is fingerprinted).
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
 
 ## For plan 3c (the persistence gap; decided 2026-11-24)
 
@@ -92,8 +94,9 @@ git checks abandoned for an allow list).
 
 - [x] `doctor` checks that `checkout` and `worktrees` are real paths with no link (plan 4a:
       `checkout paths`).
-- [ ] docs/05: `checkout` and `worktrees` must be real paths with no link (every session after the
+- [x] docs/05: `checkout` and `worktrees` must be real paths with no link (every session after the
       first worktree is refused otherwise); not yet written there.
+      Done (plan 4d: Task 12). docs/05's validation list says it.
 - [x] Two over-long lines in docs/06 to wrap (wrapped with plan 3c's docs).
 - [x] Area ids that git renames for its admin dir (`x.lock`, `a..b`): `doctor` refuses them
       (plan 4a: `area ids`, `HEAD` too).
@@ -103,7 +106,7 @@ git checks abandoned for an allow list).
 
 ## Later
 
-- [ ] **The deferred minors of the plan 3b ledger** still open after the final review's fix wave
+- [x] **The deferred minors of the plan 3b ledger** still open after the final review's fix wave
       (`.superpowers/sdd/2026-11-23-3b-session-service/progress.md`):
       - fingerprint (Task 2): no test row pins a remote-name spelling mismatch
         (`branch.main.remote = Origin` against `[remote "origin"]`; a dotted `[remote.Origin]`);
@@ -114,10 +117,12 @@ git checks abandoned for an allow list).
         holds by construction);
       - units (Task 6): `exit_line`'s unused `_service_result` parameter; a comment on the refusal
         rows' socket condition.
-- [ ] **A worktree whose folder name is not its admin dir's** (git names the admin dir `area-011`
+      Closed in plan 4d. Done: the remote-name spelling rows (Task 11); `exit_line`'s unused parameter (Task 11); the drain grace widened with a wide-margin sibling test (Task 11; `real_capture_drain_grace` itself stays tight by nature, see the 4d note). Dropped (plan 4d): `key ;comment` with no `=` (git refuses the line, so it fails closed), a drip-fed request's deadline (it holds by construction), the refusal rows' comment.
+- [x] **A worktree whose folder name is not its admin dir's** (git names the admin dir `area-011`
       when `area-01` is taken, for example after a worktree folder was deleted without `git
       worktree prune`) is refused: its `.git` line must name `.git/worktrees/<its folder name>`.
       Housekeeping that prunes before `git worktree add` would avoid it; fails closed meanwhile.
+      Done (plan 4d: Task 9). Housekeeping runs `git worktree prune` before `git worktree add`.
 
 ## Fixed in the final review's fix wave (2026-11-24)
 

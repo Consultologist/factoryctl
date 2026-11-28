@@ -104,6 +104,14 @@ Two of the notes above need correcting in the light of this: the hook's exit cod
 but a **timeout** also lets the call through; and the auto memory of the build user is a channel
 from one session to the next, so factoryctl turns it off.
 
+## Checked against the docs, 2026-11-27
+
+Against code.claude.com/docs as read on 2026-11-27 (plan 4d); no Claude Code version stated there.
+
+| Fact | Result | Source |
+|---|---|---|
+| Drop-ins: Claude Code reads every `*.json` file in `managed-settings.d/` after `managed-settings.json`, in alphabetical order; a later file's single values replace earlier ones, blocks such as `env` merge key by key, and lists are added. A drop-in that is not a JSON object makes Claude Code refuse to start; a root-only file the OS denies is skipped, so sessions start without its policies. factoryctl therefore allows no entry in the folder (D2) | checked 2026-11-27 against code.claude.com/docs/en/managed-settings, no version stated (read by the planner; not re-fetched by the task 4 implementer) | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
+
 ## Tested on the laptop, 2026-11-21
 
 Claude Code 2.1.330, `claude -p … --model haiku --dangerously-skip-permissions --setting-sources user

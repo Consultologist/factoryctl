@@ -15,25 +15,31 @@
 //! holds a token prints only its name when debugged.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, load_build, template_dir_in,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_build,
+    template_dir_in,
 };
 use crate::service::home::{
     CLAUDE_TOKEN_ID, GH_TOKEN_ID, SIGNING_KEY_ID, SYSTEM_TOOLS, SessionEnv, Tools,
     check_tool_owned_by, fill_home, home_is_private, place_credentials,
 };
 use crate::service::{MAX_CONTROL_LINE, build_from_env, control_line, escape_into};
+use nix::errno::Errno;
 use nix::fcntl::OFlag;
+use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::signal::{Signal, killpg};
+use nix::sys::socket::{MsgFlags, recv};
+use nix::sys::stat::{SFlag, fstat};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -225,7 +231,7 @@ pub fn read_request_within(
 }
 
 /// The request names the service's own build (whose config is `cfg`), a configured area, and
-/// the process runs as that build's `build_user` (`uid` is ours, `build_uid` the build user's).
+/// the process runs as that build's `[accounts] build` user (`uid` is ours, `build_uid` the build user's).
 pub fn check_request(
     req: &Request,
     own_build: &str,
@@ -372,9 +378,236 @@ fn code_of(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+/// How often [`run_watched`] looks at the socket while the child runs (ruling R4), in
+/// milliseconds.
+const HANGUP_POLL_MS: u16 = 1000;
+/// How often [`run_watched`] looks at the socket while the child runs (ruling R4).
+pub const HANGUP_POLL: Duration = Duration::from_millis(HANGUP_POLL_MS as u64);
+/// How long the child's whole group has after the hang-up's `SIGTERM` before what is left of it
+/// is killed (ruling R4).
+pub const HANGUP_GRACE: Duration = Duration::from_secs(10);
+
+/// What one look at the driver's connection found.
+pub enum Look {
+    /// Nothing, for [`HANGUP_POLL`].
+    Quiet,
+    /// Bytes from the driver: not a hang-up, left where they are.
+    Data,
+    /// The driver hung up: closed its end, shut it down, or the connection failed.
+    HungUp,
+    /// The connection can no longer be watched (why): the session is ended, as for a hang-up.
+    Failed(String),
+}
+
+/// One look at the driver's connection, at most [`HANGUP_POLL`] long. The real one is an `epoll`
+/// set on the socket; tests give their own.
+pub trait Watch {
+    fn look(&mut self) -> Look;
+}
+
+/// The real watch: `epoll`, not `poll`: nix's `poll` cannot report `POLLRDHUP`, and `epoll`'s
+/// `EPOLLRDHUP` is the same event (the peer closed its end or shut its writing down).
+pub struct SocketWatch<'fd> {
+    epoll: Epoll,
+    socket: BorrowedFd<'fd>,
+}
+
+impl Watch for SocketWatch<'_> {
+    fn look(&mut self) -> Look {
+        let mut ev = [EpollEvent::empty()];
+        match self.epoll.wait(&mut ev, EpollTimeout::from(HANGUP_POLL_MS)) {
+            Ok(0) | Err(Errno::EINTR) => return Look::Quiet,
+            Ok(_) => {}
+            Err(e) => return Look::Failed(format!("epoll_wait: {e}")),
+        }
+        let got = ev[0].events();
+        if got.intersects(EpollFlags::EPOLLHUP | EpollFlags::EPOLLRDHUP | EpollFlags::EPOLLERR) {
+            return Look::HungUp;
+        }
+        if !got.contains(EpollFlags::EPOLLIN) {
+            return Look::Quiet;
+        }
+        // Peeked, never consumed: 0 bytes is the driver's end of file.
+        let mut byte = [0u8; 1];
+        match recv(
+            self.socket.as_raw_fd(),
+            &mut byte,
+            MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+        ) {
+            Ok(0) => Look::HungUp,
+            Ok(_) => Look::Data,
+            Err(Errno::EAGAIN | Errno::EINTR) => Look::Quiet,
+            // A reset or other error on the connection: the driver is gone.
+            Err(_) => Look::HungUp,
+        }
+    }
+}
+
+/// The watch on `socket`. `Ok(None)` when it is not a socket: then it is not watched at all.
+/// The unit always gives the session a socket (`StandardInput=socket`), so this is for tests,
+/// whose standard input may be a pipe or `/dev/null`. `Err` when it is a socket that cannot be
+/// watched: [`run_watched`] then ends the session.
+pub fn watch_of(socket: BorrowedFd<'_>) -> Result<Option<SocketWatch<'_>>, String> {
+    if !is_socket(socket) {
+        return Ok(None);
+    }
+    let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).map_err(|e| format!("epoll: {e}"))?;
+    let flags = EpollFlags::EPOLLIN | EpollFlags::EPOLLRDHUP | EpollFlags::EPOLLHUP;
+    epoll
+        .add(socket, EpollEvent::new(flags, 0))
+        .map_err(|e| format!("epoll_ctl: {e}"))?;
+    Ok(Some(SocketWatch { epoll, socket }))
+}
+
+fn is_socket(fd: BorrowedFd<'_>) -> bool {
+    fstat(fd)
+        .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFSOCK)
+}
+
+/// The line written to standard error when the connection cannot be watched.
+pub const UNWATCHABLE: &str = "session: the connection to the driver cannot be watched";
+
+/// Runs `argv` as [`Runner::run`] does, in a process group of its own, and watches `socket`
+/// (the connection to the driver) every [`HANGUP_POLL`] while it runs. When the driver hangs up
+/// (`POLLHUP`, `POLLRDHUP`, an error, or a peeked read of 0 bytes), the group is ended
+/// ([`end_group`]). Bytes from the driver are no hang-up, and are never read. A socket that
+/// cannot be watched ends the session too, with a line on standard error. A descriptor that is
+/// not a socket is not watched ([`watch_of`]). The child's code, 128 + the signal when a signal
+/// ended it.
+pub fn run_watched(
+    cwd: &Path,
+    argv: &[String],
+    env: &ChildEnv,
+    socket: BorrowedFd<'_>,
+) -> io::Result<i32> {
+    run_watched_by(cwd, argv, env, || watch_of(socket), &mut io::stderr())
+}
+
+/// [`run_watched`] with the watch and standard error given (a seam for tests).
+pub fn run_watched_by<'w, W: Watch + 'w>(
+    cwd: &Path,
+    argv: &[String],
+    env: &ChildEnv,
+    watch: impl FnOnce() -> Result<Option<W>, String>,
+    err: &mut dyn Write,
+) -> io::Result<i32> {
+    let mut cmd = command(cwd, argv, env)?;
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let Ok(group) = i32::try_from(child.id()).map(Pid::from_raw) else {
+        // Never on Linux (pid_max is at most 2^22); with no group to name, the child is killed.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("a process id out of range"));
+    };
+    let mut watch = match watch() {
+        Ok(Some(w)) => w,
+        Ok(None) => return Ok(code_of(child.wait()?)),
+        Err(why) => {
+            say(err, &format!("{UNWATCHABLE} ({why}); the session is ended"));
+            return Ok(code_of(end_group(&mut child, group)?));
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Ok(code_of(s)),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = end_group(&mut child, group);
+                return Err(e);
+            }
+        }
+        match watch.look() {
+            Look::Quiet => {}
+            Look::Data => std::thread::sleep(HANGUP_POLL),
+            Look::HungUp => break,
+            Look::Failed(why) => {
+                say(err, &format!("{UNWATCHABLE} ({why}); the session is ended"));
+                break;
+            }
+        }
+    }
+    Ok(code_of(end_group(&mut child, group)?))
+}
+
+/// The process group in a `/proc/<pid>/stat` line: field 5, counted after the last `)`, since
+/// the command name (field 2, in parentheses) may itself hold `)` and spaces.
+pub fn pgrp_of_stat(line: &str) -> Option<i32> {
+    let rest = line.get(line.rfind(')')? + 1..)?;
+    // Fields 3 (state), 4 (ppid), 5 (pgrp).
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Like [`pgrp_of_stat`], but only for a member that can still be signalled: a zombie (`Z`) or a
+/// dead one (`X`, `x`) gives `None`, since it holds no process to end and counting it would only
+/// delay the end of the group.
+pub fn live_pgrp_of_stat(line: &str) -> Option<i32> {
+    let rest = line.get(line.rfind(')')? + 1..)?;
+    if matches!(rest.split_whitespace().next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    pgrp_of_stat(line)
+}
+
+/// Whether a live process other than `leader` is in `group`, read from `/proc`. An entry that cannot
+/// be read has raced (it is gone). When `/proc` itself cannot be read, the answer is yes, so the
+/// group waits out the whole grace and is then killed.
+fn others_in_group(group: Pid, leader: Pid) -> bool {
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return true;
+    };
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid == leader.as_raw() {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        if live_pgrp_of_stat(&stat) == Some(group.as_raw()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ends `child`'s process group (ruling R4): `SIGTERM` to the group, then the whole group has
+/// [`HANGUP_GRACE`] from it to go, the leader and every other member; `SIGKILL` to the group only
+/// if members remain then. The leader is reaped only after the last signal: its exit is seen with
+/// `waitid(WNOWAIT)`, which leaves it a zombie, and a zombie keeps its pid, and so the group's
+/// number, from being handed out again, so every `killpg` reaches this group alone. A zombie
+/// leader still counts for `killpg(group, 0)`, so the group is empty when `/proc` shows no
+/// process but the leader with that group id. The leader's exit status.
+fn end_group(child: &mut Child, group: Pid) -> io::Result<ExitStatus> {
+    let _ = killpg(group, Signal::SIGTERM);
+    let start = Instant::now();
+    let exited = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    while start.elapsed() < HANGUP_GRACE {
+        let leader_gone = match waitid(Id::Pid(group), exited) {
+            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => false,
+            Ok(_) => true,
+            Err(_) => break,
+        };
+        if leader_gone && !others_in_group(group, group) {
+            return child.wait();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = killpg(group, Signal::SIGKILL);
+    child.wait()
+}
+
 impl Runner for SystemRunner {
+    /// The session's `claude`: watched on the wrapper's stdin, the connection to the driver
+    /// ([`run_watched`]), so the driver's hang-up ends it.
     fn run(&self, cwd: &Path, argv: &[String], env: &ChildEnv) -> io::Result<i32> {
-        Ok(code_of(command(cwd, argv, env)?.status()?))
+        run_watched(cwd, argv, env, io::stdin().as_fd())
     }
 
     fn capture(
@@ -499,7 +732,9 @@ fn git(
     }
 }
 
-/// Before a session: `git fetch --prune origin` (as M39 did), then, only when the checkout is on
+/// Before a session: `git worktree prune` (so a worktree's administrative folder always takes
+/// its folder's name, never a numbered one left by a worktree whose folder is gone), then `git
+/// fetch --prune origin` (as M39 did), then, only when the checkout is on
 /// `base_branch` and `git status --porcelain` is empty, `git merge --ff-only
 /// origin/<base_branch>`. A failure or a skip is an output line, never a refusal: the session
 /// starts either way, from whatever the checkout holds. `git_path` is the program run.
@@ -510,6 +745,14 @@ pub fn housekeeping(
     base_branch: &str,
     out: &mut dyn Write,
 ) {
+    if let Err(line) = git(
+        r,
+        checkout,
+        &[git_path, "worktree", "prune"],
+        LOCAL_GIT_TIMEOUT,
+    ) {
+        say(out, &line);
+    }
     if let Err(line) = git(
         r,
         checkout,
@@ -894,7 +1137,8 @@ pub fn wrapper(
     let checked = (|| {
         let req = read_request_within(input, deadline)?;
         let build = build_from_env(env.build)?;
-        let cfg = load_build(env.config_dir, &build, env.homes).map_err(|e| e.to_string())?;
+        let cfg = load_build(env.config_dir, &build).map_err(|e| e.to_string())?;
+        check_accounts(&cfg, env.homes)?;
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;
         check_request(&req, &build, &cfg, env.uid, build_uid)?;
@@ -902,10 +1146,7 @@ pub fn wrapper(
         for tool in t.all() {
             check_tool_owned_by(Path::new(tool), t.owner, Path::new(t.stop))?;
         }
-        let home = env
-            .homes
-            .home(&cfg.build_user)
-            .ok_or_else(|| format!("the build user {} has no home", cfg.build_user))?;
+        let home = cfg.build_home.clone();
         let credentials = env.credentials.map(Path::new).ok_or_else(|| {
             "CREDENTIALS_DIRECTORY is not set: the unit loads the credentials with \
              LoadCredential="

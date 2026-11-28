@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub struct Raw {
     pub format: u32,
+    pub accounts: BTreeMap<String, RawAccount>,
     pub build: RawBuild,
     pub areas: RawAreas,
     pub labels: RawLabels,
@@ -27,13 +28,19 @@ pub struct Raw {
 pub struct RawBuild {
     pub title: Option<String>,
     pub repository: String,
-    pub build_user: String,
-    pub driver_user: String,
     pub checkout: String,
     pub worktrees: String,
     pub base_branch: String,
     pub integration_branch: Option<String>,
     pub runbook: String,
+}
+
+/// One entry of `[accounts]`: a role's user and its home.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawAccount {
+    pub user: String,
+    pub home: String,
 }
 
 #[derive(Debug, Deserialize)]

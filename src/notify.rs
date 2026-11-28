@@ -119,6 +119,9 @@ impl SilenceState {
     }
 }
 
+/// The time between two checks of the silence watch.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+
 /// Checks every minute on its own thread; stops (and joins) on drop.
 pub struct SilenceWatch {
     stop: Option<Sender<()>>,
@@ -133,6 +136,28 @@ impl SilenceWatch {
         silent_hours: u32,
         clock: Arc<dyn Clock + Send + Sync>,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> SilenceWatch {
+        Self::start_every(
+            build,
+            notifier,
+            last_event,
+            silent_hours,
+            clock,
+            on_error,
+            CHECK_EVERY,
+        )
+    }
+
+    /// `start` with the time between checks given, so a test can see the periodic path in
+    /// milliseconds.
+    pub fn start_every(
+        build: &str,
+        notifier: Arc<dyn Notifier>,
+        last_event: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+        silent_hours: u32,
+        clock: Arc<dyn Clock + Send + Sync>,
+        on_error: Arc<dyn Fn(String) + Send + Sync>,
+        every: Duration,
     ) -> SilenceWatch {
         let (tx, rx) = mpsc::channel::<()>();
         let title = format!("factoryctl {build}");
@@ -152,7 +177,7 @@ impl SilenceWatch {
                 {
                     on_error(e);
                 }
-                match rx.recv_timeout(Duration::from_secs(60)) {
+                match rx.recv_timeout(every) {
                     Err(RecvTimeoutError::Timeout) => {}
                     _ => return,
                 }

@@ -191,7 +191,7 @@ fn parse_stamp(s: &str) -> Option<OffsetDateTime> {
     Some(time::PrimitiveDateTime::new(date, t).assume_utc())
 }
 
-/// Writes `<name>.tmp-<pid>` in the same folder, syncs it, renames it over `path`.
+/// Writes `<name>.tmp-<pid>` in the same folder, syncs it, renames it over `path`, syncs the folder.
 /// No temporary file is left on success or on error.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut name = path
@@ -210,7 +210,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        // The rename itself is made durable by syncing the folder.
+        match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => std::fs::File::open(p)?.sync_all(),
+            _ => std::fs::File::open(".")?.sync_all(),
+        }
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);

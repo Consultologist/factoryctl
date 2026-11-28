@@ -121,7 +121,7 @@ impl World {
             "[user]\n",
             0o644,
         );
-        w.dir("/etc/factoryctl/credentials/m39", 0o700);
+        w.dir("/etc/factoryctl/credentials/m39", 0o710);
         for t in TOOLS.iter().chain(&[SYSTEMCTL]) {
             w.file(t, "\x7fELF\x02\x01\x01\0", 0o755);
         }
@@ -404,7 +404,46 @@ fn credentials_folder_0755_fails() {
     assert_fail(
         &out,
         "credentials folder",
-        &["0755", "sudo chmod 700 /etc/factoryctl/credentials/m39"],
+        &[
+            "0755",
+            "must be 0710",
+            "sudo factoryctl init credentials m39",
+        ],
+    );
+}
+
+/// D10: the old 0700 is a failure now, and so is a folder in another group.
+#[test]
+fn credentials_folder_0700_fails() {
+    let w = World::new();
+    w.chmod("/etc/factoryctl/credentials/m39", 0o700);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "credentials folder",
+        &[
+            "0700",
+            "must be 0710",
+            "sudo factoryctl init credentials m39",
+        ],
+    );
+}
+
+#[test]
+fn credentials_folder_wrong_group_fails() {
+    let mut w = World::new();
+    let me = nix::unistd::getgid().as_raw();
+    w.users.groups.retain(|g| g.0 != "factoryctl-drivers");
+    w.users
+        .groups
+        .push(("factoryctl-drivers".into(), me + 1, vec!["driver".into()]));
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "credentials folder",
+        &["has the group", "must be factoryctl-drivers"],
     );
 }
 
@@ -474,10 +513,31 @@ fn claude_old_fails() {
     let (out, _) = w.rows();
     assert_pass(&out, "claude version");
 
+    // Newer than the tested version and not accepted: a failure, not a warning (D4).
     w.claude("2.1.400 (Claude Code)\n");
     let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(
+        &out,
+        "claude version",
+        &["2.1.400", "2.1.330", "accept claude-version"],
+    );
+
+    // Accepted for this build: passes; a newer one than accepted fails again.
+    w.file("/etc/factoryctl/claude-version/m39", "2.1.400\n", 0o644);
+    let (out, failed) = w.rows();
     assert!(!failed, "{out}");
-    assert_warn(&out, "claude version", &["2.1.400", "2.1.330"]);
+    assert_pass(&out, "claude version");
+    w.claude("2.1.401 (Claude Code)\n");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["2.1.401", "2.1.400"]);
+
+    // A record that is there but is not a version fails the row.
+    w.file("/etc/factoryctl/claude-version/m39", "latest\n", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["not one version line"]);
 
     assert_eq!(compare_versions("2.1.10", "2.1.9"), Some(Ordering::Greater));
     assert_eq!(compare_versions("2.1.9", "2.1.10"), Some(Ordering::Less));

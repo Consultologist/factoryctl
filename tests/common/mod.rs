@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
-use factoryctl::session::{SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,14 +17,62 @@ impl HomeLookup for TestHomes {
     }
 }
 
+thread_local! {
+    static HOME_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For a fake `ConfigMeta` whose test has no way to hand it the folder: the homes are those of
+/// `fixture_build(tmp)`. Set per test thread by [`fixture_build`].
+pub fn fixture_home_of(user: &str) -> Option<PathBuf> {
+    HOME_ROOT.with(|r| {
+        r.borrow()
+            .as_ref()
+            .and_then(|tmp| TestHomes(tmp.clone()).home(user))
+    })
+}
+
+/// Makes [`fixture_home_of`] answer as if the accounts lived under `tmp` (another folder than
+/// the build's): the account's home then differs from the declared one.
+pub fn set_fixture_home_root(tmp: &Path) {
+    HOME_ROOT.with(|r| *r.borrow_mut() = Some(tmp.to_path_buf()));
+}
+
 pub const FIXTURE: &str = include_str!("../fixtures/m39.toml");
+
+/// The fixture with its homes (`/home/builder`, `/home/driver`) moved under `tmp`, where
+/// [`TestHomes`] puts them: for tests that create the folders.
+pub fn fixture_text(tmp: &Path) -> String {
+    with_homes_under(FIXTURE, tmp)
+}
+
+/// `text` with every `/home/builder` and `/home/driver` moved under `tmp/home`.
+pub fn with_homes_under(text: &str, tmp: &Path) -> String {
+    let home = tmp.join("home");
+    text.replace("/home/builder", &home.join("builder").display().to_string())
+        .replace("/home/driver", &home.join("driver").display().to_string())
+}
 
 /// The M39 fixture, loaded with the homes under `tmp` (nothing is created).
 pub fn fixture_build(tmp: &Path) -> BuildConfig {
     let dir = tmp.join("etc");
     fs::create_dir_all(&dir).unwrap();
+    HOME_ROOT.with(|r| *r.borrow_mut() = Some(tmp.to_path_buf()));
+    fs::write(dir.join("m39.toml"), fixture_text(tmp)).unwrap();
+    load_build(&dir, "m39").unwrap()
+}
+
+/// The M39 fixture loaded as it is (`/home/builder`, `/home/driver`), for tests that touch no
+/// file of the build's and use [`healthy_users`], whose homes are those.
+pub fn fixture_build_declared(tmp: &Path) -> BuildConfig {
+    let dir = tmp.join("etc");
+    fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
-    load_build(&dir, "m39", &TestHomes(tmp.to_path_buf())).unwrap()
+    load_build(&dir, "m39").unwrap()
+}
+
+/// A watch that never interrupts: for session calls in tests that do not stop them.
+pub fn no_watch() -> Option<Interrupt> {
+    None
 }
 
 /// A scripted session's result, and the lines it writes to its log.
@@ -99,7 +147,13 @@ impl Default for FakeStarter {
 }
 
 impl SessionStarter for FakeStarter {
-    fn session(&self, build: &str, area: &str, log: &Path) -> Result<SessionRun, StartError> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
         self.calls
             .lock()
             .unwrap()
@@ -233,5 +287,50 @@ impl factoryctl::doctor::sys::Runner for ScriptedRunner {
             .find(|(a, _)| *a == line)
             .map(|(_, ans)| ans.clone())
             .unwrap_or_else(|| Err(format!("ScriptedRunner: nothing scripted for {line}")))
+    }
+}
+
+/// The credential files as `run`'s `credentials` check sees them: a table of what `lstat` says,
+/// every path not in it a healthy credential (a regular file of root's, `0600`). It can only
+/// `lstat`, so a check that opened a file or listed a folder would not compile against it; the
+/// paths asked for are recorded.
+#[derive(Default)]
+pub struct FakeFiles {
+    table: std::cell::RefCell<
+        Vec<(
+            std::path::PathBuf,
+            Result<factoryctl::driver::FileFacts, std::io::ErrorKind>,
+        )>,
+    >,
+    pub asked: std::cell::RefCell<Vec<std::path::PathBuf>>,
+}
+
+impl FakeFiles {
+    pub fn set(
+        &self,
+        path: &Path,
+        answer: Result<factoryctl::driver::FileFacts, std::io::ErrorKind>,
+    ) {
+        let mut t = self.table.borrow_mut();
+        t.retain(|(p, _)| p != path);
+        t.push((path.to_path_buf(), answer));
+    }
+    pub fn healthy() -> factoryctl::driver::FileFacts {
+        factoryctl::driver::FileFacts {
+            kind: factoryctl::driver::FileKind::File,
+            uid: 0,
+            mode: 0o600,
+        }
+    }
+}
+
+impl factoryctl::driver::Lstat for FakeFiles {
+    fn lstat(&self, path: &Path) -> std::io::Result<factoryctl::driver::FileFacts> {
+        self.asked.borrow_mut().push(path.to_path_buf());
+        match self.table.borrow().iter().find(|(p, _)| p == path) {
+            Some((_, Ok(f))) => Ok(*f),
+            Some((_, Err(k))) => Err(std::io::Error::from(*k)),
+            None => Ok(FakeFiles::healthy()),
+        }
     }
 }

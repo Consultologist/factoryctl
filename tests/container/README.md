@@ -19,12 +19,20 @@ It needs Docker and the Rust toolchain. It builds the release binary, renders th
 throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 (`claude-stub.rs`), both under `target/container-render/`, builds the image
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
-Every row prints `PASS` or `FAIL` (labelled with the spec's row number, 1 to 12, the item it
-settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, or plan 4c's `setup` rows, S1 to S5), and every connection prints the raw
+Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
+settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
+`setup` rows, S1 to S5, A1 to A5, or plan 4d's, X0 to X6), and every connection prints the raw
 lines it received (indented, after `|`).
-It exits 1 if any row fails, and removes its container either way. A run takes a few minutes: half
-a minute of it the request-deadline row, and a minute or so making and searching a `node_modules`
-of 100,000 entries.
+
+**Last run: 2026-11-27, 233 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04.1 with systemd
+259.9.** Plan 4d added the account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an existing `/etc/at.deny`) and
+the X rows (X0 to X6: the session service's side of `stop abort`, and each session's own IPC and
+`/dev/shm`).
+
+A `SKIP` row is one that cannot be checked in this container (X5's Node); it is neither a pass
+nor a failure, and the summary line counts it apart. It exits 1 if any row fails, and removes its
+container either way. A run takes a few minutes: half a minute of it the request-deadline row, and
+a minute or so making and searching a `node_modules` of 100,000 entries.
 
 If `docker` fails on a missing credential helper, point it at an empty configuration folder:
 
@@ -127,18 +135,19 @@ testing what they did; everything of `m40` is removed at the end of the section.
 
 - **I1** `init config file` installs the config: root `0644`, identical to the file, and `doctor
   m40`'s `config` row is `✓`. **I3** a different config over it, with no terminal: exit 1, the file
-  unchanged.
+  unchanged, and the refusal says the file differs and there is no terminal to ask at.
 - **I2** every `init` subcommand as the driver user: exit 1, `run it with sudo`, nothing written.
 - **I4** `run foreground m40` (as the driver user) does not complain about the config (check 1).
-  The row looks for the absence of check 1's messages: the run then stops at the run lock (the
-  driver is not lingering here) or at GitHub (no network).
+  The row looks for the absence of check 1's messages, and for a `factoryctl: ` line of the run's
+  own (a later refusal), so a run that never started cannot pass: the run then stops at the run
+  lock (the driver is not lingering here) or at GitHub (no network).
 - **I5** `init units`, then `daemon-reload`: `doctor m40`'s `units` row is `✓`.
 - **I6** `init credentials`: the folders root `0700`, the output lists every missing file; with
   `m39`'s files copied in, it lists them present and `doctor m40`'s `credential files` row is `✓`.
 - **I7** `init settings`, at a pseudo-terminal (a change to an existing file asks): the container
   has no managed settings of its own, so one is made by hand with an owner key and a wrong
   `enabledPlugins`; the owner's key is kept, `managed settings` is `✓` with the fixture's plugin,
-  and `✗` naming it when `enabledPlugins` lacks it.
+  and `✗` naming it when `enabledPlugins` lacks it. `init settings` itself must exit 0.
 
 `home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
 the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
@@ -146,26 +155,63 @@ the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
 ## The `setup` rows (plan 4c, S1 to S5)
 
 After the `init` rows, the commands `setup` prints are run for a fresh build `m41` with new users:
-the build user `b4c` (made with `useradd -m`, as an existing one would be) and the driver user
-`d4c` (made by step 1). The commands are cut out of `setup`'s own output by step title (the lines
-indented six spaces), `<builder>` and `<driver>` filled in, and run as root through `bash -e`.
+the build user `b4c` and the driver user `d4c` (both made by `init accounts m41`, plan 4d, after
+`m41`'s config is installed). The commands are cut out of `setup`'s own output by step title (the
+lines indented six spaces), `<builder>` and `<driver>` filled in, and run as root through `bash -e`.
 `m41` is `m39`'s config with the two users replaced, installed by `init config file`. The image
 gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 
-- **S1** `setup` and `setup m41` exit 0, and every step run exits 0: placeholder steps 1, 2, 4
-  and 5; then, filled, step 8's first line (`init credentials`), step 9's `setfacl` lines (the
-  checkouts' folders are made by hand first), steps 10 (the units, the socket enabled) and 11
-  (the managed settings).
-- **S2** `doctor m41` as root prints `✓` for `users`, `passwords`, `groups`, `cron and at`, `git
-  system config`, `units`, `socket`, `managed settings`, `lingering` and `runtime folder`.
+- **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then,
+  filled, the credentials step's first line (`init credentials`), the checkouts step's `setfacl`
+  lines (the checkouts' folders are made by hand first), the units step (the socket enabled) and
+  the managed settings step.
+- **S2** `doctor m41` as root prints `✓` for `git
+  system config`, `units`, `socket`, `managed settings` and `runtime folder`.
   Ruling: the driver half cannot see the credentials folder here (`/etc/factoryctl/credentials` is
   root `0700` above it), so its `credentials folder` row is `!` and names the root half, as for
   `m39`; the root half checks the folder in its `credential files` row, which is `✓` once `m39`'s
   files are copied in (as in I6), so that row stands for it.
+- **A1** `init accounts m41` (no terminal, nothing existing to change) exits 0 and makes `b4c` and
+  `d4c`; `d4c` is in `factoryctl-drivers`, `b4c` is not, neither is in `users` and they share no
+  group (the accounts are made with `useradd`: reference/debian-notes.md).
+- **A2** a second run exits 0 and says `nothing to change`.
+- **A3** `doctor m41` prints `✓` for `users`, `passwords`, `groups`, `lingering` and `cron and at`.
+- **A4** with `b4c` and `d4c` both in a group `shared4c`, `init accounts m41` exits 1 naming it.
 - **S3** `getfacl -p` on each checkout holds `user:d4c:r-x` and `default:user:d4c:r-x`; the home
   holds `user:d4c:--x`.
-- **S4** the output names the steps not run: 3 (SSH), 6 (Claude Code), 7 (the config came from a
-  file), 8 except its first line, 9 except the ACL (the clone needs GitHub), 12 to 17.
+- **S4** the output names the steps not run, and the row checks the list: every step `setup m41`
+  prints is one the script ran (whole or in part), made another way (the config, the accounts) or
+  on the not-run list (the admin's sudo, SSH, Claude Code, the caches, the template, GitHub,
+  notifications, the runbook, the first run), and nothing on that list is missing from the output.
 - **S5** after the cleanup (the socket disabled, the units, config and credentials folder removed,
-  `d4c` and `b4c` removed, the deny files and `/etc/gitconfig` restored): nothing of `m41` is left,
+  `d4c` and `b4c` and their groups removed, `/etc/cron.deny` and `/etc/at.deny` put back as found
+  (owner, mode, content) and `/etc/gitconfig` restored): nothing of `m41` is left,
   and `doctor m39`'s `✓` lines equal those saved before the section.
+
+## The plan 4d rows (X0 to X6)
+
+After the `doctor` rows: the session service's side of `stop abort` (D3) and each session's own
+IPC and `/dev/shm` (D8).
+
+- **The client keeps its end open.** The service ends `claude` when the driver hangs up, and a
+  client that shuts its writing down after the request has hung up. So `connect` sends the
+  request with `socat … -,ignoreeof`, as the driver keeps its end, and ends 0.1 s after the
+  service closes. **X0** shows the other case: a client that half-closes after its request ends
+  a long session at once, `exit 143` (SIGTERM).
+- **X1 to X3** run `run foreground m39` as `driver`, set up as D7's row is (the stand-in `gh`,
+  lingering, `driver` in `builder`'s group), with a long session: the stub's actions touch
+  `~/Projects/.x-long` and `sleep 300`, nothing on the network. Once the marker is there, X1 runs
+  `stop abort m39`, X2 `kill -9` of the driver, X3 `kill -TERM`. Each row checks that no session
+  unit is left within 10 s and no process of `builder`, that nothing was written to GitHub's
+  stand-in, and (X1, X3) the run's exit code, `run_ended`, `session_ended` and the driver's note
+  at the end of the session log. The journal of the session units, from these rows, holds no
+  panic of the exit line's step (`ExecStopPost=+`, run after the driver had gone).
+- **X4** one session leaves a file in `/dev/shm`, a POSIX message queue and a System V queue; the
+  next sees none of them, nor does the host. Ubuntu has no command for a POSIX queue, so
+  `mq-probe.rs` (built with the render program, installed root's at `/usr/local/bin/mq-probe`)
+  makes one or opens one.
+- **X5** under the unit: the stub's `claude --version`, `/bin/sh`, and `/dev/urandom`,
+  `/dev/zero` and `/dev/null`. `node --version` is checked when the image has Node; it has none,
+  so the row prints `SKIP` (to verify on the server, with real Claude Code).
+- **X6** a drop-in's `ExecStartPre=+`, after the root step, records the mounts it sees: the tmpfs
+  home and `~/Projects`, and row 9's comparison of the template and `.git` content still holds.

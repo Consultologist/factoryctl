@@ -2,6 +2,7 @@
 //! a writer, and everything it needs from the system is passed in, so tests use fakes.
 
 pub mod accept;
+pub mod accept_version;
 pub mod grant;
 pub mod info;
 pub mod list;
@@ -14,7 +15,7 @@ pub mod stop;
 pub mod version;
 pub mod watch;
 
-use crate::config::{BuildConfig, Notify, SystemHomes, load_build};
+use crate::config::{BuildConfig, Notify, load_build};
 use crate::driver::ConfigMeta;
 use crate::events::{Envelope, Event, EventLog, FORMAT, render_text, rfc3339};
 use crate::guard::CONFIG_DIR;
@@ -39,7 +40,7 @@ pub struct Env<'a> {
 
 /// Loads the build's config from `/etc/factoryctl/builds` and its state paths.
 pub fn load(build: &str) -> Result<(BuildConfig, StatePaths), String> {
-    let cfg = load_build(Path::new(CONFIG_DIR), build, &SystemHomes).map_err(|e| e.to_string())?;
+    let cfg = load_build(Path::new(CONFIG_DIR), build).map_err(|e| e.to_string())?;
     let paths = StatePaths::for_build(&cfg);
     Ok((cfg, paths))
 }
@@ -60,9 +61,10 @@ pub fn lock_dir_for(
     cfg: &BuildConfig,
     meta: &dyn ConfigMeta,
 ) -> Result<std::path::PathBuf, String> {
-    let uid = meta.uid_of(&cfg.driver_user).ok_or_else(|| {
+    let uid = meta.uid_lookup(&cfg.driver_user)?.ok_or_else(|| {
         format!(
-            "The driver user {} of build {} does not exist.",
+            "The driver user {} of build {} does not exist. Create it (`sudo factoryctl init \
+             accounts {1}`) or correct accounts.driver.",
             cfg.driver_user, cfg.name
         )
     })?;
@@ -75,9 +77,10 @@ impl Env<'_> {
     /// `factoryctl`.
     pub fn require_driver_user(&self, again: &str) -> Result<(), String> {
         let driver = &self.cfg.driver_user;
-        match self.meta.uid_of(driver) {
+        match self.meta.uid_lookup(driver)? {
             None => Err(format!(
-                "The driver user {driver} of build {} does not exist.",
+                "The driver user {driver} of build {} does not exist. Create it (`sudo factoryctl \
+                 init accounts {0}`) or correct accounts.driver.",
                 self.cfg.name
             )),
             Some(uid) if uid == self.meta.current_uid() => Ok(()),

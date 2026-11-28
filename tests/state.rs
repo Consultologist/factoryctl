@@ -20,6 +20,9 @@ fn stop_round_trip() {
     assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Area));
     write_stop(&p, StopMode::Session).unwrap();
     assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Session));
+    write_stop(&p, StopMode::Abort).unwrap();
+    assert_eq!(fs::read_to_string(p.stop()).unwrap(), "abort\n");
+    assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Abort));
     fs::write(p.stop(), "  area \n").unwrap();
     assert_eq!(read_stop(&p).unwrap(), Some(StopMode::Area));
     clear_stop(&p).unwrap();
@@ -40,7 +43,7 @@ fn stop_garbage_is_error() {
         fs::write(p.stop(), content).unwrap();
         let e = read_stop(&p).expect_err(row);
         assert!(
-            e.to_string().contains("not `session` or `area`"),
+            e.to_string().contains("not `session`, `area` or `abort`"),
             "{row}: {e}"
         );
     }
@@ -400,4 +403,22 @@ fn home_next_path() {
     let t = tempfile::tempdir().unwrap();
     let p = paths(t.path());
     assert_eq!(p.home_next(), p.dir.join("home-next"));
+}
+
+/// The folder is synced after the rename: in a folder that can be written and searched but not
+/// opened for reading (mode 0300) the file is written, and the missing sync is an error.
+#[test]
+fn atomic_write_syncs_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        return; // root opens any folder
+    }
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("d");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let r = write_atomic(&dir.join("x"), b"one");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(r.is_err(), "the folder was not synced");
+    assert_eq!(fs::read(dir.join("x")).unwrap(), b"one");
 }

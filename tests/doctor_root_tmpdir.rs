@@ -43,7 +43,7 @@ fn gpg_homedir_ignores_tmpdir() {
     let root = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     // Every folder as the root half wants it, whatever the umask: the key's folder root's
-    // 0700 under a parent not writable by group or others, gpg a root-owned stand-in.
+    // 0710 under a parent not writable by group or others, gpg a root-owned stand-in.
     let chmod = |p: &str, mode: u32| {
         fs::set_permissions(root.path().join(p), fs::Permissions::from_mode(mode)).unwrap()
     };
@@ -53,8 +53,8 @@ fn gpg_homedir_ignores_tmpdir() {
         ("tmp", 0o1777),
         ("etc", 0o755),
         ("etc/factoryctl", 0o755),
-        ("etc/factoryctl/credentials", 0o700),
-        ("etc/factoryctl/credentials/m39", 0o700),
+        ("etc/factoryctl/credentials", 0o710),
+        ("etc/factoryctl/credentials/m39", 0o710),
         ("usr", 0o755),
         ("usr/bin", 0o755),
     ] {
@@ -68,7 +68,15 @@ fn gpg_homedir_ignores_tmpdir() {
     // SAFETY: this binary's only test; nothing else reads the environment meanwhile.
     unsafe { std::env::set_var("TMPDIR", elsewhere.path()) };
     assert_eq!(std::env::temp_dir(), elsewhere.path());
-    let users = healthy_users();
+    // The folders have the test's group: let it be factoryctl-drivers.
+    let mut users = healthy_users();
+    let my_gid = nix::unistd::getgid().as_raw();
+    users
+        .groups
+        .retain(|g| g.0 != "factoryctl-drivers" && g.1 != my_gid);
+    users
+        .groups
+        .push(("factoryctl-drivers".into(), my_gid, vec!["driver".into()]));
     let runner = GpgRecorder {
         inner: ScriptedRunner::new(),
         homedirs: Mutex::new(Vec::new()),

@@ -56,6 +56,7 @@ reason_enum!(SessionEndReason {
     Finished => "finished",
     UsageLimit => "usage_limit",
     Failed => "failed",
+    Aborted => "aborted",
 });
 
 reason_enum!(WaitReason {
@@ -79,12 +80,63 @@ reason_enum!(OwnerReason {
     StrayProcess => "stray_process",
     Config => "config",
     GithubError => "github_error",
+    ClaudeVersion => "claude_version",
 });
+
+impl OwnerReason {
+    /// What the owner does about a stop of this kind: the sentence printed after the event's
+    /// fragment in a terminal (the event's `detail` itself never changes). Empty for a word this
+    /// version does not know.
+    pub fn advice(&self) -> &'static str {
+        match self {
+            OwnerReason::NeedsDecision => {
+                "Answer on the pull request, remove the label, then run the build again."
+            }
+            OwnerReason::WrongBranches => {
+                "Look at the pull request, close or retarget it, then run the build again."
+            }
+            OwnerReason::ShortFileList => {
+                "Look at the pull request on GitHub, then run the build again."
+            }
+            OwnerReason::ProtectedPath => {
+                "Review the change to the protected paths on the pull request, then run the build \
+                 again."
+            }
+            OwnerReason::LabelWithoutMerge => {
+                "Look at the area's issue and pull request, then run the build again."
+            }
+            OwnerReason::ConfigChanged => {
+                "Look at the build user's configuration, then run \
+                 `factoryctl accept config <build>` if the change is wanted."
+            }
+            OwnerReason::Tamper => {
+                "Restore the checkout's protected files from GitHub and find out what changed \
+                 them, then run the build again."
+            }
+            OwnerReason::StrayProcess => {
+                "End the build user's processes, or find what started them, then run the build \
+                 again."
+            }
+            OwnerReason::Config => "Fix what the detail names, then run the build again.",
+            OwnerReason::GithubError => {
+                "Check GitHub's status and the driver token (`factoryctl doctor`), then run the \
+                 build again."
+            }
+            OwnerReason::ClaudeVersion => {
+                "Test the installed Claude Code, then run `sudo factoryctl accept claude-version \
+                 <build>` or install the tested version."
+            }
+            OwnerReason::Unknown(_) => "",
+        }
+    }
+}
 
 reason_enum!(RunEndReason {
     Built => "built",
     StopSession => "stop_session",
     StopArea => "stop_area",
+    StopAbort => "stop_abort",
+    Interrupted => "interrupted",
     Owner => "owner",
     SessionsUsedUp => "sessions_used_up",
     Setup => "setup",
@@ -288,6 +340,18 @@ fn detail_text(detail: &str) -> String {
     }
 }
 
+/// The sentence that ends a stop's line: the detail is closed with a full stop when it is a
+/// fragment, then what to do follows. Nothing when there is no advice.
+fn advice_text(detail: &str, advice: &str) -> String {
+    if advice.is_empty() {
+        String::new()
+    } else if detail.ends_with('.') {
+        format!(" {advice}")
+    } else {
+        format!(". {advice}")
+    }
+}
+
 /// One line of text for an event.
 pub fn render_text(e: &Envelope) -> String {
     let when = OffsetDateTime::parse(&e.time, &Rfc3339)
@@ -357,10 +421,11 @@ pub fn render_text(e: &Envelope) -> String {
             reason,
             detail,
         } => format!(
-            "area {area}: stopped for the owner{}, {}{}",
+            "area {area}: stopped for the owner{}, {}{}{}",
             pr_text(*pr),
             reason.as_str(),
-            detail_text(detail)
+            detail_text(detail),
+            advice_text(detail, reason.advice())
         ),
         Event::RunEnded {
             exit_code,

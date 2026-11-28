@@ -1,4 +1,4 @@
-//! Steps 1 to 6 and 12: the server itself, before and after the build's config.
+//! The server's own steps, after the build's config (accounts to Claude Code), and the caches.
 
 use super::{Check, Line, Step, Values, shell_quote};
 use crate::doctor::probe::{CLAUDE, MIN_CLAUDE_CODE};
@@ -29,13 +29,33 @@ pub fn steps(v: &Values) -> Vec<Step> {
     let accounts = Step {
         title: "The accounts".to_string(),
         lines: vec![
-            text("Run this for each account that does not exist yet; the build user usually does."),
-            cmd(format!("sudo adduser --disabled-password --gecos \"\" {d}")),
             text(
-                "Neither account may log in with a password, and no cloud-init rule may give sudo.",
+                "One command makes the accounts the config declares, with their homes, and sets them up: it locks both passwords, makes the factoryctl-drivers group, puts the driver user in it, turns lingering on for the driver user and off for the build user, and denies cron and at to the build user.",
             ),
-            cmd(format!("sudo usermod -p '!*' {d}")),
-            cmd(format!("sudo usermod -p '!*' {b}")),
+            text(
+                "It asks before it changes an account that already exists, and it stops if the build user shares a group with the driver user.",
+            ),
+            cmd(format!("sudo factoryctl init accounts {}", v.q(&v.build))),
+            text(
+                "If the build user is listed in /etc/cron.allow or /etc/at.allow, remove that line first: init never edits an allow file, and stops if it finds one.",
+            ),
+        ],
+        check: Check::Rows(vec![
+            "users",
+            "passwords",
+            "groups",
+            "lingering",
+            "runtime folder",
+            "cron and at",
+        ]),
+    };
+
+    let sudo = Step {
+        title: "The admin's sudo".to_string(),
+        lines: vec![
+            text(
+                "No cloud-init rule may give sudo to the accounts. A mistake here can lock the admin out, so these lines stay yours to run.",
+            ),
             text(
                 "Before the next line, give the admin a password (sudo passwd <admin>) and check the admin is in the sudo group (groups <admin>): on a fresh cloud image the admin's sudo may come only from this rule.",
             ),
@@ -44,19 +64,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
             cmd("sudo visudo -c".to_string()),
             text("Then test sudo in a new login (sudo -k; sudo true) before closing this one."),
         ],
-        check: Check::Rows(vec!["users", "passwords", "sudo", "cloud-init sudo rule"]),
-    };
-
-    let groups = Step {
-        title: "The groups and lingering".to_string(),
-        lines: vec![
-            text("The .deb creates the group; the driver user joins it to reach the socket."),
-            text("The build user must share no group with the driver user."),
-            cmd(format!("sudo usermod -aG factoryctl-drivers {d}")),
-            cmd(format!("sudo loginctl enable-linger {d}")),
-            cmd(format!("sudo loginctl disable-linger {b}")),
-        ],
-        check: Check::Rows(vec!["groups", "lingering", "runtime folder"]),
+        check: Check::Rows(vec!["sudo", "cloud-init sudo rule"]),
     };
 
     let f04 = ssh_file(
@@ -115,17 +123,6 @@ pub fn steps(v: &Values) -> Vec<Step> {
         check: Check::Rows(vec!["ssh"]),
     };
 
-    let cron = Step {
-        title: "No cron or at for the build user".to_string(),
-        lines: vec![
-            text("A job scheduled by the build user would run outside the guard."),
-            cmd(format!("echo {b} | sudo tee -a /etc/cron.deny")),
-            cmd(format!("echo {b} | sudo tee -a /etc/at.deny")),
-            text("Remove the build user from /etc/cron.allow and /etc/at.allow if they exist."),
-        ],
-        check: Check::Rows(vec!["cron and at"]),
-    };
-
     let git = Step {
         title: "Git ignores bare repositories".to_string(),
         lines: vec![
@@ -147,16 +144,16 @@ pub fn steps(v: &Values) -> Vec<Step> {
                 "Its folders must not be writable by group or others, so a session cannot replace it.",
             ),
             text(
-                "How to install it as root is to verify (docs/10); auto-update goes off in step 11.",
+                "How to install it as root is to verify (docs/10); auto-update goes off in step 10.",
             ),
         ],
         check: Check::Rows(vec!["tools", "claude version"]),
     };
 
-    vec![accounts, groups, ssh, cron, git, claude]
+    vec![accounts, sudo, ssh, git, claude]
 }
 
-/// Step 12: `None` when the build has no read-only source to own.
+/// Step 11: `None` when the build has no read-only source to own.
 pub fn caches(v: &Values) -> Option<Step> {
     if v.read_only_sources.is_empty() {
         return None;
@@ -166,7 +163,7 @@ pub fn caches(v: &Values) -> Option<Step> {
             "Fill each source first (for example the Playwright browsers, copied from the laptop).",
         ),
         text(
-            "Root owns it and no one else can write to it; the template's settings point at it (step 13).",
+            "Root owns it and no one else can write to it; the template's settings point at it (step 12).",
         ),
     ];
     for src in &v.read_only_sources {
@@ -206,9 +203,8 @@ mod tests {
             t,
             [
                 "The accounts",
-                "The groups and lingering",
+                "The admin's sudo",
                 "SSH",
-                "No cron or at for the build user",
                 "Git ignores bare repositories",
                 "Claude Code, root-owned"
             ]
@@ -216,11 +212,23 @@ mod tests {
     }
 
     #[test]
-    fn accounts_name_both_users() {
+    fn accounts_is_one_command() {
         let all = steps(&fixture_values());
-        let c = commands(&all[0]);
-        assert!(c.contains(&"sudo usermod -p '!*' driver"));
-        assert!(c.contains(&"sudo usermod -p '!*' builder"));
+        assert_eq!(commands(&all[0]), ["sudo factoryctl init accounts m39"]);
+        let ph = steps(&Values::placeholders());
+        assert_eq!(commands(&ph[0]), ["sudo factoryctl init accounts <build>"]);
+    }
+
+    #[test]
+    fn sudo_step_keeps_the_admins_lines() {
+        let all = steps(&fixture_values());
+        assert_eq!(
+            commands(&all[1]),
+            [
+                "sudo rm -f /etc/sudoers.d/90-cloud-init-users",
+                "sudo visudo -c"
+            ]
+        );
     }
 
     #[test]
@@ -234,16 +242,49 @@ mod tests {
         assert!(c.contains("/etc/ssh/authorized_keys/driver"));
     }
 
+    /// The sshd files are the lines of docs/07's block (the design this step prints), as the
+    /// `printf | sudo tee` form that writes each file from the admin's shell.
     #[test]
-    fn cron_and_at_lines() {
+    fn ssh_files_are_docs_lines_in_the_printf_tee_form() {
+        let doc = include_str!("../../docs/07-build-server.md");
+        let start = doc.find("# 04-builder-local.conf").unwrap();
+        let block = &doc[start..start + doc[start..].find("```").unwrap()];
         let all = steps(&fixture_values());
-        assert_eq!(
-            commands(&all[3]),
-            [
-                "echo builder | sudo tee -a /etc/cron.deny",
-                "echo builder | sudo tee -a /etc/at.deny"
-            ]
-        );
+        let c = commands(&all[2]);
+        let mut seen = 0;
+        for line in block
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let line = line
+                .replace("<builder>", "builder")
+                .replace("<driver>", "driver");
+            let quoted = shell_quote(&line);
+            assert!(
+                c.iter().any(|x| x.contains(&format!(" {quoted} "))),
+                "docs line {line:?} is not in step SSH"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 7 + 3 + 1, "the block has changed shape");
+        for (file, first) in [
+            ("04-builder-local.conf", "Match User builder,driver"),
+            ("05-mfa.conf", "UsePAM yes"),
+            ("10-allow-users.conf", "AllowUsers <admin>"),
+        ] {
+            let line = c
+                .iter()
+                .find(|x| {
+                    x.ends_with(&format!(
+                        "| sudo tee /etc/ssh/sshd_config.d/{file} >/dev/null"
+                    ))
+                })
+                .unwrap_or_else(|| panic!("no command writes {file}"));
+            assert!(
+                line.starts_with(&format!("printf '%s\\n' '{first}")),
+                "{line}"
+            );
+        }
     }
 
     #[test]

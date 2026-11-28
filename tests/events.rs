@@ -107,7 +107,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 detail: "pid 9".into(),
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":null,"reason":"stray_process","detail":"pid 9"}"#,
-            "2026-11-23 10:15:00Z  area 07: stopped for the owner, stray_process: pid 9",
+            "2026-11-23 10:15:00Z  area 07: stopped for the owner, stray_process: pid 9. End the build user's processes, or find what started them, then run the build again.",
         ),
         (
             "run_ended",
@@ -321,4 +321,24 @@ fn other_format_skipped() {
     std::fs::write(&f, format!("{line}\n")).unwrap();
     let (events, skipped) = read_events(&f).unwrap();
     assert_eq!((events.len(), skipped), (0, 1));
+}
+
+/// The advice for a changed config and for a new Claude Code names the command in full, with the
+/// build argument it needs.
+#[test]
+fn advice_names_the_full_commands() {
+    assert!(
+        OwnerReason::ConfigChanged
+            .advice()
+            .contains("`factoryctl accept config <build>`"),
+        "{}",
+        OwnerReason::ConfigChanged.advice()
+    );
+    assert!(
+        OwnerReason::ClaudeVersion
+            .advice()
+            .contains("`sudo factoryctl accept claude-version <build>`"),
+        "{}",
+        OwnerReason::ClaudeVersion.advice()
+    );
 }

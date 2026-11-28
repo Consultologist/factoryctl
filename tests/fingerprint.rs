@@ -1740,6 +1740,16 @@ fn git_config_outside_the_allow_list_refused() {
             "[branch \"main\"]\n\tremote = upstream\n[remote \"origin\"]\n\turl = git@h:o/x\n",
             "branch.main.remote",
         ),
+        // A remote's name is case-sensitive: `Origin` is not the remote `origin`, whether that
+        // was written quoted or dotted (the dotted spelling is lower case, as git reads it).
+        (
+            "[branch \"main\"]\n\tremote = Origin\n[remote \"origin\"]\n\turl = git@h:o/x\n",
+            "branch.main.remote",
+        ),
+        (
+            "[branch \"main\"]\n\tremote = Origin\n[remote.Origin]\n\turl = git@h:o/x\n",
+            "branch.main.remote",
+        ),
     ];
     let mut failures = Vec::new();
     for (contents, what) in rows {
@@ -1756,6 +1766,21 @@ fn git_config_outside_the_allow_list_refused() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The dotted `[remote.Origin]` is the remote `origin` (git lower-cases it), so a branch's
+/// `remote = origin` names it, and a remote named so in the same file is accepted.
+#[test]
+fn git_dotted_remote_is_lower_case() {
+    let f = Fixture::new();
+    fs::write(
+        f.template().join(".gitconfig"),
+        "[remote.Origin]\n\turl = git@h:o/x\n[branch \"main\"]\n\tremote = origin\n",
+    )
+    .unwrap();
+    if let Err(errors) = collect(&f.sources()) {
+        panic!("refused: {}", joined(&errors));
+    }
 }
 
 #[test]
@@ -2306,6 +2331,31 @@ fn git_config_error_hides_userinfo() {
             format!("[url \"https://u:{TOKEN}@h/\"]\n\tpushInsteadOf = https://h/\n"),
             "url.https://…@h/.pushinsteadof",
         ),
+        (
+            "a slash in the password",
+            format!("[remote \"https://u:{TOKEN}/w@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.https://…@h/x has no url",
+        ),
+        (
+            "an at sign and a colon in the password",
+            format!("[remote \"https://u:{TOKEN}@x:y@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.https://…@h/x has no url",
+        ),
+        (
+            "a slash and an at sign in the password",
+            format!("[remote \"https://u:{TOKEN}/a@b/c@h/x\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.https://…@h/x has no url",
+        ),
+        (
+            "an scp-like remote with a password",
+            format!("[remote \"u:{TOKEN}@h:o/r\"]\n\tfetch = +refs/heads/*:refs/x/*\n"),
+            "remote.…@h:o/r has no url",
+        ),
+        (
+            "an scp-like remote, a user only (shown as it is)",
+            "[remote \"git@h:o/r\"]\n\tfetch = +refs/heads/*:refs/x/*\n".to_string(),
+            "remote.git@h:o/r has no url",
+        ),
     ];
     let mut failures = Vec::new();
     for (name, contents, want) in rows {
@@ -2316,7 +2366,7 @@ fn git_config_error_hides_userinfo() {
             Err(errors) => {
                 if errors
                     .iter()
-                    .any(|e| e.contains(TOKEN) || e.contains("user:"))
+                    .any(|e| e.contains(TOKEN) || e.contains("user:") || e.contains("u:"))
                 {
                     failures.push(format!("{name}: shows the token"));
                 } else if !errors.iter().any(|e| e.contains(want)) {

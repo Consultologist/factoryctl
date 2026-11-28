@@ -15,7 +15,7 @@ use factoryctl::driver::{
 };
 use factoryctl::github::Method;
 use factoryctl::github::fake::FakeGh;
-use factoryctl::session::{SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
 use factoryctl::tamper::TamperFailure;
 use serde_json::{Value, json};
@@ -43,6 +43,9 @@ impl ConfigMeta for FakeMeta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver").then_some(DRIVER_UID)
     }
+    fn home_of(&self, user: &str) -> Option<PathBuf> {
+        common::fixture_home_of(user)
+    }
     fn current_uid(&self) -> u32 {
         self.current
     }
@@ -56,7 +59,13 @@ const GOOD_META: FakeMeta = FakeMeta {
 struct PanickingStarter;
 
 impl SessionStarter for PanickingStarter {
-    fn session(&self, _: &str, _: &str, _: &Path) -> Result<SessionRun, StartError> {
+    fn session(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Path,
+        _: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
         panic!("read_only_checks started a session");
     }
     fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {
@@ -69,6 +78,11 @@ struct NoProcesses;
 impl ProcessProbe for NoProcesses {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
         Ok(vec![])
+    }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        Ok(Some(
+            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+        ))
     }
 }
 
@@ -132,12 +146,36 @@ fn good_gh(cfg: &BuildConfig) -> FakeGh {
     f
 }
 
+/// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
+/// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+fn fake_tools(tmp: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp.join("tools");
+    let bin = root.join("usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mut cur = root.clone();
+    for part in ["", "usr", "usr/bin"] {
+        cur = root.join(part);
+        std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = cur;
+    let gh = bin.join("gh");
+    std::fs::write(&gh, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
 struct World {
     _tmp: tempfile::TempDir,
     cfg: BuildConfig,
     paths: StatePaths,
     config_path: PathBuf,
     lock_dir: PathBuf,
+    files: common::FakeFiles,
+    drop_ins: PathBuf,
+    accepted: PathBuf,
+    gh_program: PathBuf,
+    tool_root: PathBuf,
 }
 
 impl World {
@@ -151,6 +189,11 @@ impl World {
             paths: StatePaths::for_build(&cfg),
             config_path: tmp.path().join("etc").join("m39.toml"),
             lock_dir: tmp.path().join("run"),
+            files: common::FakeFiles::default(),
+            drop_ins: tmp.path().join("managed-settings.d"),
+            accepted: tmp.path().join("claude-version"),
+            gh_program: PathBuf::from("/usr/bin/gh"),
+            tool_root: fake_tools(tmp.path()),
             cfg,
             _tmp: tmp,
         }
@@ -176,6 +219,13 @@ impl World {
             paths: &self.paths,
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
+            files: &self.files,
+            drop_ins: &self.drop_ins,
+            accepted_root: &self.accepted,
+            accepted_owner: nix::unistd::getuid().as_raw(),
+            gh_program: &self.gh_program,
+            tool_root: &self.tool_root,
+            tool_owner: nix::unistd::getuid().as_raw(),
         }
     }
 }
@@ -208,7 +258,7 @@ fn all_pass_gives_every_name() {
         .map(|n| format!("✓ {n}\n"))
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
-    assert_eq!(READ_ONLY_CHECKS.len(), 12);
+    assert_eq!(READ_ONLY_CHECKS.len(), 16);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes, fixture_build};
+use common::{TestHomes, fixture_build};
 use factoryctl::service::MAX_CONTROL_LINE;
 #[path = "common/runner.rs"]
 mod runner;
@@ -8,7 +8,11 @@ mod runner;
 use factoryctl::service::home::{SYSTEM_TOOLS, place_credentials};
 use factoryctl::service::wrapper::{
     Captured, ChildEnv, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SYSTEM_PATH, SystemRunner,
-    WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request, wrapper,
+    WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request,
+    run_watched, wrapper,
+};
+use factoryctl::service::wrapper::{
+    Look, UNWATCHABLE, Watch, live_pgrp_of_stat, pgrp_of_stat, run_watched_by,
 };
 use runner::*;
 use std::ffi::OsStr;
@@ -220,6 +224,7 @@ fn claude_argv_exact() {
 
 #[test]
 fn housekeeping_only_on_clean_main() {
+    const PRUNE: &str = "git worktree prune";
     const FETCH: &str = "git fetch --prune origin";
     const BRANCH: &str = "git branch --show-current";
     const STATUS: &str = "git status --porcelain";
@@ -346,6 +351,29 @@ fn housekeeping_only_on_clean_main() {
              Please make sure you have the correct access rights / and the repository exists.\n",
         ),
         (
+            // The prune is a step like the others: a failure is a line, and the rest goes on.
+            "prune fails: a line, the fetch and the merge still run",
+            "main",
+            &[
+                (PRUNE, Ans::Code(1, "fatal: boom\n")),
+                (BRANCH, Ans::Code(0, "main\n")),
+                (STATUS, Ans::Code(0, "")),
+            ],
+            Some("git merge --ff-only origin/main"),
+            "git worktree prune failed (exit 1): fatal: boom",
+        ),
+        (
+            "prune hangs: a line, the fetch still runs",
+            "main",
+            &[
+                (PRUNE, Ans::Hang),
+                (BRANCH, Ans::Code(0, "main\n")),
+                (STATUS, Ans::Code(0, "")),
+            ],
+            Some("git merge --ff-only origin/main"),
+            "timed out",
+        ),
+        (
             "merge fails: a line",
             "main",
             &[
@@ -374,8 +402,12 @@ fn housekeeping_only_on_clean_main() {
         housekeeping(&fake, "git", checkout, base, &mut out);
         let out = String::from_utf8(out).unwrap();
         let argvs = fake.argvs();
-        if argvs.first().map(String::as_str) != Some(FETCH) {
-            bad.push(format!("{name}: fetch is not first: {argvs:?}"));
+        if argvs.first().map(String::as_str) != Some(PRUNE)
+            || argvs.get(1).map(String::as_str) != Some(FETCH)
+        {
+            bad.push(format!(
+                "{name}: prune, then fetch, are not first: {argvs:?}"
+            ));
         }
         let merges: Vec<&String> = argvs.iter().filter(|a| a.contains("merge")).collect();
         match merge {
@@ -890,6 +922,33 @@ fn real_capture_drain_grace() {
     );
 }
 
+/// The same child under a 3 s timeout: it ends 2.2 s before its deadline, so the late line is
+/// drained whatever the machine's load. (The test above is the one that needs the fixed grace:
+/// its child must end within `DRAIN_GRACE` of the deadline, so its margin cannot be larger.)
+#[test]
+fn real_capture_drains_a_late_holder_with_a_wide_margin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let got = SystemRunner
+        .capture(
+            tmp.path(),
+            &s(&[
+                "/bin/sh",
+                "-c",
+                "sleep 0.8; (sleep 0.3; echo late) & echo early",
+            ]),
+            &ChildEnv::default(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        Captured::Exited {
+            code: 0,
+            output: b"early\nlate\n".to_vec()
+        }
+    );
+}
+
 // ---- the wrapper ----
 
 struct Wrapped {
@@ -960,7 +1019,10 @@ fn wrap_full(
     }
     let dir = tmp.join("etc");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("m39.toml"), FIXTURE).unwrap();
+    // A test may leave its own config text in `config-override` first.
+    let text = fs::read_to_string(tmp.join("config-override"))
+        .unwrap_or_else(|_| common::fixture_text(tmp));
+    fs::write(dir.join("m39.toml"), text).unwrap();
     let homes = TestHomes(tmp.to_path_buf());
     let uid_of = |user: &str| (user == "builder").then_some(1001);
     let set = toolset(tmp);
@@ -989,6 +1051,34 @@ fn wrap_full(
         out: String::from_utf8(out).unwrap(),
         argvs: fake.argvs(),
     }
+}
+
+/// The config declares a home other than the account's: refused before the home is filled, and
+/// nothing runs.
+#[test]
+fn wrapper_refuses_other_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let declared = tmp.path().join("srv/builder");
+    fs::write(
+        tmp.path().join("config-override"),
+        common::fixture_text(tmp.path()).replace(
+            &tmp.path().join("home/builder").display().to_string(),
+            &declared.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let fake = Fake::new(all_pass);
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 1, "{}", w.out);
+    assert!(w.out.starts_with("factoryctl: refused "), "{}", w.out);
+    assert!(
+        w.out.contains("builder's home is")
+            && w.out
+                .contains(&format!("the config declares {}", declared.display())),
+        "{}",
+        w.out
+    );
+    assert!(w.argvs.is_empty(), "{:?}", w.argvs);
 }
 
 /// A client that connects and never ends its request line is refused at the deadline, and
@@ -1134,6 +1224,7 @@ fn session_runs_housekeeping_then_claude() {
     assert_eq!(
         w.argvs,
         [
+            format!("{prefix}git worktree prune"),
             format!("{prefix}git fetch --prune origin"),
             format!("{prefix}git branch --show-current"),
             format!("{prefix}git status --porcelain"),
@@ -1305,7 +1396,7 @@ fn exit_line_table() {
     ];
     let mut failures = Vec::new();
     for (name, code, status, want) in rows {
-        let got = exit_line(*code, *status, Some("success"));
+        let got = exit_line(*code, *status);
         if got != *want {
             failures.push(format!("{name}: got {got:?}, want {want:?}"));
         }
@@ -1366,7 +1457,7 @@ fn tokens_in_claude_env_only_after_checks() {
         .iter()
         .map(|c| c.argv.split(' ').next().unwrap())
         .collect();
-    let want: Vec<String> = ["gpg", "git", "git", "git", "git", "claude"]
+    let want: Vec<String> = ["gpg", "git", "git", "git", "git", "git", "claude"]
         .iter()
         .map(|n| format!("{prefix}{n}"))
         .collect();
@@ -1910,4 +2001,318 @@ fn real_runner_env_and_stdin() {
             )
             .is_err()
     );
+}
+
+// ---- the driver's hang-up ends the session (plan 4d, D3, ruling R4) ----
+
+/// What [`run_watched`] gave, and how long it took, from a thread: the test can hang up on the
+/// socket meanwhile.
+fn watched(
+    cwd: &Path,
+    script: &str,
+    ours: std::os::unix::net::UnixStream,
+) -> std::sync::mpsc::Receiver<(io::Result<i32>, Duration)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cwd = cwd.to_path_buf();
+    let argv = s(&["/bin/sh", "-c", script]);
+    std::thread::spawn(move || {
+        use std::os::fd::AsFd;
+        let start = Instant::now();
+        let got = run_watched(&cwd, &argv, &ChildEnv::default(), ours.as_fd());
+        let _ = tx.send((got, start.elapsed()));
+    });
+    rx
+}
+
+/// The group leader's pid, once the child has written it (`echo $$ > pid`).
+fn pid_of(dir: &Path) -> i32 {
+    for _ in 0..500 {
+        if let Ok(t) = fs::read_to_string(dir.join("pid"))
+            && let Ok(p) = t.trim().parse()
+        {
+            return p;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the child never wrote its pid");
+}
+
+/// No process of the group is left (zombies reparented to init are given a moment to go).
+fn group_gone(pgid: i32) -> bool {
+    use nix::sys::signal::killpg;
+    use nix::unistd::Pid;
+    for _ in 0..200 {
+        if killpg(Pid::from_raw(pgid), None) == Err(nix::errno::Errno::ESRCH) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// The child leads its own process group, and a sleeper of its own is in it.
+const LONG: &str = "echo $$ > pid; sleep 60 & sleep 60";
+
+#[test]
+fn hangup_ends_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(tmp.path(), LONG, ours);
+    let pgid = pid_of(tmp.path());
+    assert_eq!(
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pgid)))
+            .unwrap()
+            .as_raw(),
+        pgid
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    drop(peer);
+    let (got, took) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("run_watched returned within 3 s");
+    assert_eq!(got.unwrap(), 128 + 15, "{took:?}");
+    assert!(group_gone(pgid), "a process of the group is left");
+}
+
+/// The driver's own way: `shutdown` both ways, its end still open.
+#[test]
+fn shutdown_ends_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(tmp.path(), LONG, ours);
+    let pgid = pid_of(tmp.path());
+    peer.shutdown(std::net::Shutdown::Both).unwrap();
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("returned within 3 s");
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert!(group_gone(pgid));
+    drop(peer);
+}
+
+/// A child that ignores SIGTERM is killed 10 s after the hang-up.
+#[test]
+fn hangup_kills_a_child_that_ignores_term() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(
+        tmp.path(),
+        "trap '' TERM; echo $$ > pid; sleep 60 & sleep 60",
+        ours,
+    );
+    let pgid = pid_of(tmp.path());
+    let start = Instant::now();
+    drop(peer);
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(14))
+        .expect("returned within 14 s");
+    let took = start.elapsed();
+    assert_eq!(got.unwrap(), 128 + 9);
+    assert!(
+        took >= Duration::from_secs(9) && took < Duration::from_secs(13),
+        "{took:?}"
+    );
+    assert!(group_gone(pgid));
+}
+
+/// Data from the driver is not a hang-up: the session runs on, and the bytes are only peeked.
+#[test]
+fn data_is_not_a_hangup() {
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut kept = ours.try_clone().unwrap();
+    peer.write_all(b"more\n").unwrap();
+    let rx = watched(tmp.path(), "sleep 2; exit 5", ours);
+    let (got, took) = rx.recv_timeout(Duration::from_secs(6)).expect("returned");
+    assert_eq!(got.unwrap(), 5);
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    kept.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut buf = [0u8; 16];
+    let n = kept.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"more\n");
+    drop(peer);
+}
+
+/// Bytes left unread do not hide a hang-up that follows them.
+#[test]
+fn data_then_hangup_ends_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.write_all(b"more\n").unwrap();
+    let rx = watched(tmp.path(), LONG, ours);
+    let pgid = pid_of(tmp.path());
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(peer);
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("returned within 4 s");
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert!(group_gone(pgid));
+}
+
+#[test]
+fn child_exit_returns_its_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (script, want) in [("exit 0", 0), ("exit 7", 7), ("kill -9 $$", 128 + 9)] {
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let rx = watched(tmp.path(), script, ours);
+        let (got, took) = rx.recv_timeout(Duration::from_secs(3)).expect("returned");
+        assert_eq!(got.unwrap(), want, "{script}");
+        assert!(took < Duration::from_millis(1500), "{script}: {took:?}");
+        drop(peer);
+    }
+}
+
+/// Not a socket (a pipe whose writer is gone, as a test's stdin may be): not watched, so its
+/// end is no hang-up, and the child runs to its own end.
+#[test]
+fn a_pipe_is_not_watched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (reader, writer) = io::pipe().unwrap();
+    drop(writer);
+    let argv = s(&["/bin/sh", "-c", "sleep 1; exit 4"]);
+    use std::os::fd::AsFd;
+    let got = run_watched(tmp.path(), &argv, &ChildEnv::default(), reader.as_fd());
+    assert_eq!(got.unwrap(), 4);
+}
+
+/// After the hang-up's SIGTERM the whole group has the grace, not the leader alone: a member
+/// that takes two seconds to finish on SIGTERM finishes by itself (it writes its marker), and the
+/// call returns once it has.
+#[test]
+fn hangup_gives_the_whole_group_the_grace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let rx = watched(
+        tmp.path(),
+        "echo $$ > pid; sh -c 'trap \"sleep 2; echo done > marker; exit 0\" TERM; echo $$ > member; while :; do sleep 0.1; done' & wait",
+        ours,
+    );
+    let pgid = pid_of(tmp.path());
+    for _ in 0..500 {
+        if tmp.path().join("member").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    drop(peer);
+    let (got, _) = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("returned within 8 s");
+    let took = start.elapsed();
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("marker")).unwrap_or_default(),
+        "done\n",
+        "the member was killed before it finished"
+    );
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+    assert!(group_gone(pgid));
+}
+
+/// A watch that says nothing `quiet` times, then fails.
+struct Failing {
+    quiet: usize,
+}
+
+impl Watch for Failing {
+    fn look(&mut self) -> Look {
+        if self.quiet == 0 {
+            return Look::Failed("a test's failure".to_string());
+        }
+        self.quiet -= 1;
+        std::thread::sleep(Duration::from_millis(100));
+        Look::Quiet
+    }
+}
+
+/// The session ends, as for a hang-up, with a line on standard error.
+fn ends_unwatched(watch: Result<Option<Failing>, String>, why: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let argv = s(&["/bin/sh", "-c", LONG]);
+    let mut err = Vec::new();
+    let start = Instant::now();
+    // The watch is made once the child runs: here, once it has written its pid.
+    let dir = tmp.path().to_path_buf();
+    let got = run_watched_by(
+        tmp.path(),
+        &argv,
+        &ChildEnv::default(),
+        move || {
+            pid_of(&dir);
+            watch
+        },
+        &mut err,
+    );
+    assert_eq!(got.unwrap(), 128 + 15);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(
+        err,
+        format!("{UNWATCHABLE} ({why}); the session is ended\n")
+    );
+    assert!(group_gone(pid_of(tmp.path())));
+}
+
+/// A socket the watch cannot be set up on: the session is ended at once.
+#[test]
+fn a_socket_that_cannot_be_watched_ends_the_session() {
+    ends_unwatched(
+        Err("epoll: a test's failure".to_string()),
+        "epoll: a test's failure",
+    );
+}
+
+/// The watch failing while the session runs: the session is ended.
+#[test]
+fn a_watch_that_fails_ends_the_session() {
+    ends_unwatched(Ok(Some(Failing { quiet: 3 })), "a test's failure");
+}
+
+/// The group is field 5, after the last `)`: a command name may hold `)` and spaces.
+#[test]
+fn pgrp_of_a_stat_line() {
+    assert_eq!(
+        pgrp_of_stat("4242 (sleep) S 1 4240 4240 0 -1 4194560"),
+        Some(4240)
+    );
+    assert_eq!(
+        pgrp_of_stat("4242 (a) b ) 7 9) R 17 31337 4240 0 -1"),
+        Some(31337)
+    );
+    assert_eq!(pgrp_of_stat("4242 (x) Z 1"), None);
+    assert_eq!(pgrp_of_stat("4242 (x) S 1 notanumber 0"), None);
+    assert_eq!(pgrp_of_stat("no parenthesis"), None);
+    assert_eq!(pgrp_of_stat(""), None);
+}
+
+/// A zombie (`Z`) or dead (`X`, `x`) member cannot be signalled, so it does not keep the group
+/// waiting; a live one (`S`, `R`, `D`, `T`) does.
+#[test]
+fn only_live_members_count_for_the_group() {
+    for (state, counts) in [
+        ("S", true),
+        ("R", true),
+        ("D", true),
+        ("T", true),
+        ("Z", false),
+        ("X", false),
+        ("x", false),
+    ] {
+        let line = format!("4242 (a) b ) 7 9) {state} 17 31337 4240 0 -1");
+        let want = counts.then_some(31337);
+        assert_eq!(live_pgrp_of_stat(&line), want, "state {state}");
+    }
+    assert_eq!(live_pgrp_of_stat("4242 (x) S 1"), None);
+    assert_eq!(live_pgrp_of_stat("no parenthesis"), None);
 }

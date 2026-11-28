@@ -4,7 +4,7 @@
 //! defaults that follow from the build's name and docs/05's `state` suggestion. Every value is
 //! written through `toml::Value`, never quoted by hand (R7).
 
-use crate::config::{self, HomeLookup};
+use crate::config;
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
@@ -21,13 +21,21 @@ pub enum Default {
     Derived(String),
     /// A suggestion the owner can take; written to the file.
     Suggested(String),
+    /// `/home/<user>` for the user answered under this key: shown, taken only by Enter.
+    HomeOf(&'static str),
+    /// `<home>/.local/state/factoryctl` for the driver home answered under this key.
+    StateIn(&'static str),
 }
 
 /// What the answers so far, and the system, allow a check to look at.
 pub struct Ctx<'a> {
-    pub homes: &'a dyn HomeLookup,
     pub answers: &'a Answers,
 }
+
+/// The check of one `key = value` pair, given the pairs answered before it.
+pub type PairCheck = fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>;
+/// The check of a whole set of pairs.
+pub type WholeCheck = fn(&toml::Table, &Ctx) -> Result<(), String>;
 
 pub enum Kind {
     /// One line of text, checked.
@@ -42,12 +50,9 @@ pub enum Kind {
     /// One of these words.
     Choice(&'static [&'static str]),
     /// `key = value` lines, an empty line ending them; each pair checked.
-    Pairs(fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>),
+    Pairs(PairCheck),
     /// Like `Pairs`, and the whole set checked too when the lines end (a refused set is asked on).
-    PairsWhole(
-        fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>,
-        fn(&toml::Table, &Ctx) -> Result<(), String>,
-    ),
+    PairsWhole(PairCheck, WholeCheck),
     /// Repeated name, command and fix, an empty name ending them.
     Checks,
     /// Not asked: a value only one choice exists for.
@@ -121,36 +126,78 @@ fn check_repository(s: &str, _: &Ctx) -> Result<(), String> {
     }
 }
 
-fn check_account(s: &str, c: &Ctx) -> Result<(), String> {
+fn check_user(role: &str, s: &str, other: Option<&str>) -> Result<(), String> {
     if s == "root" {
-        return Err("root cannot be the build's account: name another.".into());
+        return Err(format!("root cannot be the {role} account: name another."));
     }
-    if c.homes.home(s).is_none() {
+    if !config::valid_user_name(s) {
         return Err(format!(
-            "There is no account \"{s}\" on this server: create it, or name another."
+            "\"{s}\" is not a valid user name (lower-case letters, digits, _ and -, starting with a letter or _, at most 32 characters)."
         ));
+    }
+    if other == Some(s) {
+        return Err("The build user and the driver user must be different accounts.".into());
     }
     Ok(())
 }
 
 fn check_build_user(s: &str, c: &Ctx) -> Result<(), String> {
-    check_account(s, c)
+    check_user("build", s, c.answers.str("accounts.driver.user"))
 }
 
 fn check_driver_user(s: &str, c: &Ctx) -> Result<(), String> {
-    check_account(s, c)?;
-    if c.answers.str("build.build_user") == Some(s) {
-        return Err("The driver user must be a different account from the build user.".into());
+    check_user("driver", s, c.answers.str("accounts.build.user"))
+}
+
+fn check_home(s: &str, other: Option<&str>) -> Result<(), String> {
+    if s.starts_with('~') {
+        return Err(format!(
+            "\"{s}\" starts with ~: write the absolute path, such as /home/<user>."
+        ));
+    }
+    if !s.starts_with('/') {
+        return Err(format!(
+            "\"{s}\" is not absolute: write the absolute path, such as /home/<user>."
+        ));
+    }
+    let cleaned: std::path::PathBuf = std::path::Path::new(s).components().collect();
+    if s.split('/').any(|p| p == "." || p == "..") {
+        return Err(format!("\"{s}\" must not hold . or .. parts."));
+    }
+    if cleaned == std::path::Path::new("/") || cleaned == std::path::Path::new("/root") {
+        return Err(format!(
+            "\"{s}\" cannot be an account's home: name another."
+        ));
+    }
+    if other.is_some_and(|o| {
+        std::path::Path::new(o)
+            .components()
+            .collect::<std::path::PathBuf>()
+            == cleaned
+    }) {
+        return Err("The build user and the driver user need different homes.".into());
     }
     Ok(())
 }
 
+fn check_build_home(s: &str, c: &Ctx) -> Result<(), String> {
+    check_home(s, c.answers.str("accounts.driver.home"))
+}
+
+fn check_driver_home(s: &str, c: &Ctx) -> Result<(), String> {
+    check_home(s, c.answers.str("accounts.build.home"))
+}
+
 fn check_path(s: &str, _: &Ctx) -> Result<(), String> {
-    if s.starts_with("~/") || s.starts_with('/') {
+    if s.starts_with('/') {
         Ok(())
+    } else if s.starts_with('~') {
+        Err(format!(
+            "\"{s}\" starts with ~: write the absolute path (for example /home/<user>/...)."
+        ))
     } else {
         Err(format!(
-            "\"{s}\" must be an absolute path or start with ~/ (the user's home)."
+            "\"{s}\" is not absolute: write the absolute path (starting with /)."
         ))
     }
 }
@@ -171,6 +218,19 @@ fn check_branch(s: &str, _: &Ctx) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn check_integration_branch(s: &str, c: &Ctx) -> Result<(), String> {
+    check_branch(s, c)?;
+    match c.answers.str("build.base_branch") {
+        Some(base) => config::check_integration_differs(base, s),
+        None => Ok(()),
+    }
+}
+
+fn check_claude_args(items: &[String], c: &Ctx) -> Result<(), String> {
+    check_nonempty_items(items, c)?;
+    items.iter().try_for_each(|a| config::check_claude_arg(a))
 }
 
 fn check_area_pattern(s: &str, _: &Ctx) -> Result<(), String> {
@@ -282,23 +342,22 @@ fn check_deploy_key_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Re
 
 fn check_deploy_key_set(all: &toml::Table, c: &Ctx) -> Result<(), String> {
     let (repositories, _) = answered_deploy_keys(c);
-    for repo in &repositories {
-        if !all.contains_key(repo) {
-            return Err(format!(
-                "home.deploy_keys has no key for \"{repo}\": add \"{repo}\" = \"<alias>\", \
-                 one deploy key per repository"
-            ));
-        }
-    }
-    Ok(())
+    let keys: Vec<(String, String)> = all
+        .iter()
+        .filter_map(|(r, a)| Some((r.clone(), a.as_str()?.to_string())))
+        .collect();
+    // Every answered pair passed `check_deploy_key_entry`, so only a missing repository can
+    // fail here, with the loader's own text.
+    config::check_deploy_keys_cover(&repositories, &keys)
 }
 
-/// The build user's home, and what `home.binds` and the read-only targets were answered.
+/// The build account's home as answered, and what `home.binds` and the read-only targets were
+/// answered against.
 fn build_home(c: &Ctx) -> Result<std::path::PathBuf, String> {
-    let user = c.answers.str("build.build_user").unwrap_or_default();
-    c.homes
-        .home(user)
-        .ok_or_else(|| format!("There is no account \"{user}\" on this server."))
+    c.answers
+        .str("accounts.build.home")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "The build account's home is not answered yet.".to_string())
 }
 
 fn answered_binds(c: &Ctx, home: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -326,10 +385,6 @@ fn check_binds(items: &[String], c: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-fn resolved(v: &str, home: &std::path::Path) -> std::path::PathBuf {
-    std::path::PathBuf::from(v.replacen("~/", &format!("{}/", home.display()), 1))
-}
-
 /// A path that must lie in a persistent folder and not nest with the paths already given
 /// (`extra`: the content repositories of the question being answered).
 fn check_persistent_path(
@@ -340,11 +395,11 @@ fn check_persistent_path(
 ) -> Result<(), String> {
     check_path(s, c)?;
     let home = build_home(c)?;
-    let p = config::check_path_in_a_bind(key, s, &home, &answered_binds(c, &home))?;
+    let p = config::check_path_in_a_bind(key, s, &answered_binds(c, &home))?;
     let mut others: Vec<(String, std::path::PathBuf)> = extra.to_vec();
     for k in ["build.checkout", "build.worktrees"] {
         if let Some(v) = c.answers.str(k) {
-            others.push((k.to_string(), resolved(v, &home)));
+            others.push((k.to_string(), std::path::PathBuf::from(v)));
         }
     }
     config::check_not_nested_with(key, &p, &others)
@@ -362,13 +417,12 @@ fn check_repo_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(
     if !repo_ok(k) {
         return Err(format!("\"{k}\" is not owner/name."));
     }
-    let home = build_home(c)?;
     let extra: Vec<(String, std::path::PathBuf)> = earlier
         .iter()
         .filter_map(|(r, p)| {
             Some((
                 format!("content_repositories.\"{r}\""),
-                resolved(p.as_str()?, &home),
+                std::path::PathBuf::from(p.as_str()?),
             ))
         })
         .collect();
@@ -401,38 +455,50 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::Text(check_repository),
         ),
         q(
-            "build.build_user",
+            "accounts.build.user",
             "The account the sessions run as (the build user)",
             Default::None,
             Kind::Text(check_build_user),
         ),
         q(
-            "build.driver_user",
+            "accounts.build.home",
+            "The build user's home, absolute",
+            Default::HomeOf("accounts.build.user"),
+            Kind::Text(check_build_home),
+        ),
+        q(
+            "accounts.driver.user",
             "The account the driver runs as (the driver user)",
             Default::None,
             Kind::Text(check_driver_user),
         ),
         q(
+            "accounts.driver.home",
+            "The driver user's home, absolute",
+            Default::HomeOf("accounts.driver.user"),
+            Kind::Text(check_driver_home),
+        ),
+        q(
             "home.binds",
-            "The folders that persist in a session's home, directly in it (~/Projects)",
+            "The folders that persist in a session's home, directly in it, absolute (/home/<user>/Projects)",
             Default::None,
             Kind::List(check_binds),
         ),
         q(
             "home.read_only_binds",
-            "Root-owned folders bound read-only into the home, one `~/target = /source` per line, an empty line to end",
+            "Root-owned folders bound read-only into the home, one `/home/<user>/target = /source` per line, absolute, an empty line to end",
             Default::None,
             Kind::Pairs(check_ro_pair),
         ),
         q(
             "build.checkout",
-            "The main checkout, in a persistent folder of the build user's home (~/...)",
+            "The main checkout, absolute, in a persistent folder of the build user's home",
             Default::None,
             Kind::Text(check_checkout),
         ),
         q(
             "build.worktrees",
-            "Where area worktrees go, in a persistent folder (~/...)",
+            "Where area worktrees go, absolute, in a persistent folder",
             Default::None,
             Kind::Text(check_worktrees),
         ),
@@ -446,7 +512,7 @@ pub fn questions(build: &str) -> Vec<Question> {
             "build.integration_branch",
             "The integration branch, where areas merge",
             d(format!("{build}-build")),
-            Kind::Text(check_branch),
+            Kind::Text(check_integration_branch),
         ),
         q(
             "build.runbook",
@@ -558,7 +624,7 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "content_repositories",
-            "Content repositories the build also changes, one `owner/name = ~/path` per line, an empty line to end",
+            "Content repositories the build also changes, one `owner/name = /absolute/path` per line, an empty line to end",
             Default::None,
             Kind::Pairs(check_repo_pair),
         ),
@@ -590,7 +656,7 @@ pub fn questions(build: &str) -> Vec<Question> {
             "sessions.claude_args",
             "Extra arguments for claude -p",
             Default::None,
-            Kind::List(check_nonempty_items),
+            Kind::List(check_claude_args),
         ),
         q(
             "notify.method",
@@ -624,8 +690,8 @@ pub fn questions(build: &str) -> Vec<Question> {
         ),
         q(
             "paths.state",
-            "The driver's state folder, in the driver user's home",
-            Default::Suggested("~/.local/state/factoryctl".into()),
+            "The driver's state folder, absolute, in the driver user's home",
+            Default::StateIn("accounts.driver.home"),
             Kind::Text(check_path),
         ),
     ];
@@ -703,55 +769,35 @@ fn strings(items: Vec<String>) -> toml::Value {
 
 fn ask_one(
     question: &Question,
-    homes: &dyn HomeLookup,
     answers: &Answers,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<toml::Value, String> {
-    let ctx = Ctx { homes, answers };
-    let suffix = match &question.default {
-        Default::None => String::new(),
+    let ctx = Ctx { answers };
+    let default = match &question.default {
+        Default::HomeOf(key) => match answers.str(key) {
+            Some(v) => Default::Suggested(format!("/home/{v}")),
+            None => Default::None,
+        },
+        Default::StateIn(key) => match answers.str(key) {
+            Some(v) => Default::Suggested(format!("{v}/.local/state/factoryctl")),
+            None => Default::None,
+        },
+        other => other.clone(),
+    };
+    let suffix = match &default {
+        Default::None | Default::HomeOf(_) | Default::StateIn(_) => String::new(),
         Default::Derived(d) | Default::Suggested(d) => format!(" [{d}]"),
     };
     let options = match question.kind {
         Kind::Choice(c) => format!(" ({})", c.join(" or ")),
         _ => String::new(),
     };
+    let prompt = format!("{}{options}{suffix}: ", question.prompt);
     match &question.kind {
-        Kind::Pairs(_) | Kind::PairsWhole(..) => {
-            let (check, whole) = match &question.kind {
-                Kind::Pairs(c) => (*c, None),
-                Kind::PairsWhole(c, w) => (*c, Some(*w)),
-                _ => unreachable!(),
-            };
-            say(out, &format!("{}:\n", question.prompt))?;
-            let mut map = toml::Table::new();
-            loop {
-                let line = read_line(input, out)?;
-                if line.is_empty() {
-                    if let Some(w) = whole
-                        && let Err(e) = w(&map, &ctx)
-                    {
-                        say(out, &format!("{e}\n"))?;
-                        continue;
-                    }
-                    return Ok(toml::Value::Table(map));
-                }
-                let Some((k, v)) = line.split_once('=') else {
-                    say(out, "Write it as `key = value`, or an empty line to end.\n")?;
-                    continue;
-                };
-                let (k, v) = (k.trim(), v.trim());
-                if let Err(e) = check(k, v, &ctx, &map) {
-                    say(out, &format!("{e}\n"))?;
-                    continue;
-                }
-                if map.contains_key(k) {
-                    say(out, &format!("\"{k}\" is already given.\n"))?;
-                    continue;
-                }
-                map.insert(k.to_string(), toml::Value::String(v.to_string()));
-            }
+        Kind::Pairs(check) => ask_pairs(question, *check, None, &ctx, input, out),
+        Kind::PairsWhole(check, whole) => {
+            ask_pairs(question, *check, Some(*whole), &ctx, input, out)
         }
         Kind::Checks => {
             say(out, &format!("{}:\n", question.prompt))?;
@@ -804,55 +850,100 @@ fn ask_one(
             }
         },
         Kind::Fixed(v) => Ok(toml::Value::String((*v).to_string())),
-        kind => loop {
-            say(out, &format!("{}{options}{suffix}: ", question.prompt))?;
-            let mut line = read_line(input, out)?;
-            if line.is_empty() {
-                match &question.default {
-                    Default::Derived(d) | Default::Suggested(d) => line = d.clone(),
-                    Default::None => {
-                        say(out, "An answer is needed.\n")?;
-                        continue;
-                    }
+        Kind::Text(check) => ask_scalar(&prompt, &default, input, out, &|line| {
+            check(line, &ctx).map(|()| toml::Value::String(line.to_string()))
+        }),
+        Kind::Choice(c) => ask_scalar(&prompt, &default, input, out, &|line| {
+            if c.contains(&line) {
+                Ok(toml::Value::String(line.to_string()))
+            } else {
+                Err(format!("Answer {}.", c.join(" or ")))
+            }
+        }),
+        Kind::Number(min) => ask_scalar(&prompt, &default, input, out, &|line| match line
+            .parse::<u32>()
+        {
+            Ok(n) if n >= *min => Ok(toml::Value::Integer(i64::from(n))),
+            Ok(_) => Err(format!("The number must be at least {min}.")),
+            Err(_) => Err(format!("\"{line}\" is not a whole number.")),
+        }),
+        Kind::Ids => ask_scalar(&prompt, &default, input, out, &|line| {
+            expand_ids(line).map(strings)
+        }),
+    }
+}
+
+/// A question with a pair per line (`key = value`), each pair checked as it is given, and, when
+/// `whole` is set, the set checked at the empty line.
+fn ask_pairs(
+    question: &Question,
+    check: PairCheck,
+    whole: Option<WholeCheck>,
+    ctx: &Ctx,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<toml::Value, String> {
+    say(out, &format!("{}:\n", question.prompt))?;
+    let mut map = toml::Table::new();
+    loop {
+        let line = read_line(input, out)?;
+        if line.is_empty() {
+            if let Some(w) = whole
+                && let Err(e) = w(&map, ctx)
+            {
+                say(out, &format!("{e}\n"))?;
+                continue;
+            }
+            return Ok(toml::Value::Table(map));
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            say(out, "Write it as `key = value`, or an empty line to end.\n")?;
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if let Err(e) = check(k, v, ctx, &map) {
+            say(out, &format!("{e}\n"))?;
+            continue;
+        }
+        if map.contains_key(k) {
+            say(out, &format!("\"{k}\" is already given.\n"))?;
+            continue;
+        }
+        map.insert(k.to_string(), toml::Value::String(v.to_string()));
+    }
+}
+
+/// A one-line question: the prompt, an empty line taking the default, `parse` turning the line
+/// into the value or the reason it is refused (then the question is asked again).
+fn ask_scalar(
+    prompt: &str,
+    default: &Default,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    parse: &dyn Fn(&str) -> Result<toml::Value, String>,
+) -> Result<toml::Value, String> {
+    loop {
+        say(out, prompt)?;
+        let mut line = read_line(input, out)?;
+        if line.is_empty() {
+            match default {
+                Default::Derived(d) | Default::Suggested(d) => line = d.clone(),
+                Default::None | Default::HomeOf(_) | Default::StateIn(_) => {
+                    say(out, "An answer is needed.\n")?;
+                    continue;
                 }
             }
-            let parsed: Result<toml::Value, String> = match kind {
-                Kind::Text(check) => check(&line, &ctx).map(|_| toml::Value::String(line.clone())),
-                Kind::Choice(c) => {
-                    if c.contains(&line.as_str()) {
-                        Ok(toml::Value::String(line.clone()))
-                    } else {
-                        Err(format!("Answer {}.", c.join(" or ")))
-                    }
-                }
-                Kind::Number(min) => match line.parse::<u32>() {
-                    Ok(n) if n >= *min => Ok(toml::Value::Integer(i64::from(n))),
-                    Ok(_) => Err(format!("The number must be at least {min}.")),
-                    Err(_) => Err(format!("\"{line}\" is not a whole number.")),
-                },
-                Kind::Ids => expand_ids(&line).map(strings),
-                Kind::List(_)
-                | Kind::Pairs(_)
-                | Kind::PairsWhole(..)
-                | Kind::Checks
-                | Kind::Fixed(_) => unreachable!(),
-            };
-            match parsed {
-                Ok(v) => return Ok(v),
-                Err(e) => say(out, &format!("{e}\n"))?,
-            }
-        },
+        }
+        match parse(&line) {
+            Ok(v) => return Ok(v),
+            Err(e) => say(out, &format!("{e}\n"))?,
+        }
     }
 }
 
 /// Asks each question on `out`, reading one line per answer from `input`; an answer that fails
 /// its check is explained and asked again; end of input is an error and nothing is written.
-pub fn ask(
-    build: &str,
-    homes: &dyn HomeLookup,
-    input: &mut dyn BufRead,
-    out: &mut dyn Write,
-) -> Result<Answers, String> {
+pub fn ask(build: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<Answers, String> {
     let mut answers = Answers::default();
     say(
         out,
@@ -866,7 +957,7 @@ pub fn ask(
         {
             continue;
         }
-        let v = ask_one(&question, homes, &answers, input, out)?;
+        let v = ask_one(&question, &answers, input, out)?;
         answers.values.insert(question.key, v);
     }
     Ok(answers)
@@ -879,8 +970,6 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "title",
             "repository",
-            "build_user",
-            "driver_user",
             "checkout",
             "worktrees",
             "base_branch",
@@ -927,7 +1016,16 @@ pub fn render(build: &str, a: &Answers) -> String {
             _ => None,
         })
         .collect();
-    let mut s = String::from("format = 1\n");
+    let mut s = String::from("format = 1\n\n[accounts]\n");
+    for role in ["build", "driver"] {
+        let mut t = toml::Table::new();
+        for field in ["user", "home"] {
+            if let Some(v) = a.get(&format!("accounts.{role}.{field}")) {
+                t.insert(field.to_string(), v.clone());
+            }
+        }
+        s.push_str(&format!("{role} = {}\n", toml::Value::Table(t)));
+    }
     for (section, keys) in LAYOUT {
         s.push_str(&format!("\n[{section}]\n"));
         if *section == "content_repositories" {

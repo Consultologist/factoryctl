@@ -109,6 +109,10 @@ pub fn mark_built(
             return Err(e);
         }
         clock.sleep(std::time::Duration::from_secs(60));
+        // Interrupted during the wait: the last error, as if every try had failed.
+        if clock.interrupted().is_some() {
+            return Err(e);
+        }
         tries += 1;
     }
     let body = format!("Built: PR #{pr} merged as {merge_sha} (head {head_sha}).");

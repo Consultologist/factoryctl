@@ -50,6 +50,10 @@ pub struct AreaPart {
     pub last_commit: Option<CommitPart>,
     /// Commits the area branch lacks from the integration branch; none without a branch.
     pub behind_integration: Option<u64>,
+    /// Why `behind_integration` could not be read (a GitHub error other than a missing branch):
+    /// only that figure is unreadable, the rest of the area is shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind_error: Option<String>,
     pub error: Option<String>,
 }
 
@@ -253,6 +257,7 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         checks: None,
         last_commit: None,
         behind_integration: None,
+        behind_error: None,
         error: None,
     };
     let Some(issue) = area_issue(gh, cfg, area)? else {
@@ -286,7 +291,10 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         part.checks = Some(checks_summary(cfg, &check_runs(gh, cfg, &detail.head_sha)?));
     }
     part.last_commit = last_commit(gh, cfg, area)?;
-    part.behind_integration = behind_integration(gh, cfg, area)?;
+    match behind_integration(gh, cfg, area) {
+        Ok(n) => part.behind_integration = n,
+        Err(e) => part.behind_error = Some(e.to_string()),
+    }
     Ok(part)
 }
 
@@ -332,6 +340,7 @@ pub fn gather(env: &Env, gh: &dyn Gh, user: &str) -> Status {
                 checks: None,
                 last_commit: None,
                 behind_integration: None,
+                behind_error: None,
                 error: Some(e.to_string()),
             })
         })
@@ -459,9 +468,14 @@ pub fn run(
                 };
                 let commit = match &a.last_commit {
                     Some(c) => {
-                        let behind = a
-                            .behind_integration
-                            .map_or(String::new(), |n| format!(", {n} behind {i_branch}"));
+                        let behind = match (&a.behind_error, a.behind_integration) {
+                            (Some(e), _) => {
+                                format!(", behind {i_branch}: could not read ({})", plain(e))
+                            }
+                            (None, n) => {
+                                n.map_or(String::new(), |n| format!(", {n} behind {i_branch}"))
+                            }
+                        };
                         format!(
                             "last commit {} at {}{behind}",
                             short(&c.sha),

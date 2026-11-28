@@ -350,6 +350,10 @@ next session.
 settings file and `--settings` (*confirmed*). `disableAllHooks` in a lower file cannot switch off
 managed hooks (*confirmed*). The file must be readable by the build user (an unreadable file is
 skipped) and valid JSON (an invalid one stops Claude Code from starting): `doctor` checks both.
+**Decided (D2, plan 4d):** `/etc/claude-code/managed-settings.d/` must be absent or empty. Claude Code
+merges its `*.json` files after `managed-settings.json`, so a drop-in could weaken what factoryctl
+sets; `run`'s checks and `doctor` fail while it holds any entry (or cannot be listed), and `init
+settings` refuses to write.
 Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
 container with a managed settings file), and they still fired with `disableAllHooks: true` in the
 user's own settings.
@@ -770,7 +774,7 @@ runs ([04](04-commands.md#factoryctl-session)):
   credential is ever printed: errors name its id, never its content. **Only the known kinds**
   (**Decided**, plan 3c build, 2026-11-24): `claude-token`, `gh-token`, `signing-key` and `ssh-<host alias>`, the alias a plain
   name (`[A-Za-z0-9._-]`, not starting with `.`) and **not a file ssh reads in `~/.ssh` by name**
-  (`config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`,
+  (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`, `config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`,
   `environment`); one rule for the unit and the wrapper.
 
 **A session can read its tokens and keys.** gh runs as a child of `claude`'s Bash tool and inherits
@@ -806,7 +810,7 @@ home, and that every `read_only_binds` source and the template's path are root's
 | # | When | First line |
 |---|---|---|
 | 1 | `ANTHROPIC_API_KEY` is set in the service's environment | `refused` |
-| 2 | anything cannot be read or fails its check: the template, the repositories in the persistent folders, the folders above, the baseline (a format-1 baseline: `the baseline was recorded before plan 3c: run factoryctl stage config <build> and factoryctl accept config <build>`), the accept request, the staged copy it names; or the accept request is not the driver user's (not owned by `build.driver_user`, writable by group or others, or in a folder that is a link or writable by group or others) | `refused`, naming every problem |
+| 2 | anything cannot be read or fails its check: the template, the repositories in the persistent folders, the folders above, the baseline (a format-1 baseline: `the baseline was recorded before plan 3c: run factoryctl stage config <build> and factoryctl accept config <build>`), the accept request, the staged copy it names; or the accept request is not the driver user's (not owned by the driver account of `[accounts]`, writable by group or others, or in a folder that is a link or writable by group or others) | `refused`, naming every problem |
 | 3 | the accept request's nonce is the one the baseline records | `refused this accept request was already used (the driver withdraws it when the session ends): run factoryctl accept config <build> again` |
 | 4 | instruction files above the checkout, or in or above the worktrees folder, as the session sees them | `refused`, naming them |
 | 5 | the request names a staged copy whose hash is not the request's | `refused the staged copy changed after accept config: run factoryctl accept config <build> again` |
@@ -915,6 +919,15 @@ code. The gate would refuse the PR later, but the workflow has already run. So:
 - `doctor` checks there are no repository-level secrets in those repositories: listing them needs
   Secrets: read, which the driver token has, read-only, names only (**Decided**, question 21).
 
+**The credentials folders: `0710 root:factoryctl-drivers` (Decided, D10, the owner, 2026-11-26).**
+The driver user can open a file by the name the config implies, never list a folder, so `run` and
+`doctor` can tell a missing or loose credential before a long run starts. The files stay `0600`
+root's. The cost: the driver user learns each file's existence, size and times (it already holds
+the merge token). A file an admin left group-readable would be readable by the driver user;
+`run`'s `credentials` check and `doctor` fail on it (mode exactly 0600), and the root
+half fails a folder with any other mode or group. The build user is never in the group
+(`doctor` checks it).
+
 ### 9. Comments from strangers
 
 **Decided (A8):** the repository is public (branch rulesets need it on the Free plan), so anyone with
@@ -955,6 +968,13 @@ See [07](07-build-server.md).
 - **The content repositories' integration branches.** Sessions push them directly, ungated (M39's
   choice). They are merged into those repositories' `main` only by the owner, at release. Layer 8
   keeps their secrets out of reach.
+- **Which hosts or package sources a session reaches.** Within a session nothing limits them. A
+  planted package source dies with the session's home (layer 5's fresh home), but until the session
+  ends it can be used. `IPAddressAllow=` does not answer this: it takes IP addresses, prefixes and
+  the names `any`, `localhost`, `link-local` and `multicast`, no host names, and does nothing where
+  the kernel lacks eBPF cgroup support (`systemd.resource-control(5)` of systemd 257, checked
+  2026-11-26). Decided not v1 (question 29, [10](10-open-questions.md)); an allow-listing proxy is
+  in `TODO/v2/network-limits.md`.
 - **Usage limits.** A session that hits one ends; factoryctl waits and retries, and stops after
   `max_sessions`.
 

@@ -6,17 +6,6 @@ use factoryctl::config::{
 use std::fs;
 use std::path::{Path, PathBuf};
 
-struct Homes;
-impl HomeLookup for Homes {
-    fn home(&self, user: &str) -> Option<PathBuf> {
-        match user {
-            "builder" => Some("/home/builder".into()),
-            "driver" => Some("/home/driver".into()),
-            _ => None,
-        }
-    }
-}
-
 const FIXTURE: &str = include_str!("fixtures/m39.toml");
 
 fn write(dir: &Path, name: &str, text: &str) {
@@ -26,7 +15,7 @@ fn write(dir: &Path, name: &str, text: &str) {
 fn load_text(text: &str) -> Result<factoryctl::config::BuildConfig, ConfigError> {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "m39", text);
-    load_build(dir.path(), "m39", &Homes)
+    load_build(dir.path(), "m39")
 }
 
 #[test]
@@ -132,11 +121,14 @@ fn invalid_configs() {
             "integration branch",
         ),
         (
-            edit("driver_user = \"driver\"", "driver_user = \"builder\""),
+            edit(
+                "driver = { user = \"driver\"",
+                "driver = { user = \"builder\"",
+            ),
             "different accounts",
         ),
         (
-            edit("build_user = \"builder\"", "build_user = \"root\""),
+            edit("build = { user = \"builder\"", "build = { user = \"root\""),
             "root",
         ),
         (
@@ -202,8 +194,8 @@ fn invalid_configs() {
         ),
         (
             edit(
-                "worktrees = \"~/Projects/worktrees\"",
-                "worktrees = \"~/Projects/Consultologist-Blazor/wt\"",
+                "worktrees = \"/home/builder/Projects/worktrees\"",
+                "worktrees = \"/home/builder/Projects/Consultologist-Blazor/wt\"",
             ),
             "nested",
         ),
@@ -248,25 +240,21 @@ fn invalid_configs() {
         ),
         (
             edit(
-                "checkout = \"~/Projects/Consultologist-Blazor\"",
-                "checkout = \"~/Projects/worktrees/co\"",
+                "checkout = \"/home/builder/Projects/Consultologist-Blazor\"",
+                "checkout = \"/home/builder/Projects/worktrees/co\"",
             ),
             "worktrees",
         ),
         (
             edit(
-                "worktrees = \"~/Projects/worktrees\"",
-                "worktrees = \"~/Projects/Consultologist-Blazor\"",
+                "worktrees = \"/home/builder/Projects/worktrees\"",
+                "worktrees = \"/home/builder/Projects/Consultologist-Blazor\"",
             ),
             "worktrees",
         ),
         (
-            edit("build_user = \"builder\"", "build_user = \"ghost\""),
-            "ghost",
-        ),
-        (
             edit(
-                "checkout = \"~/Projects/Consultologist-Blazor\"",
+                "checkout = \"/home/builder/Projects/Consultologist-Blazor\"",
                 "checkout = \"relative/path\"",
             ),
             "absolute",
@@ -310,7 +298,7 @@ fn load_all_fails_on_one_bad_file() {
         "m40",
         &edit("required_checks = [\"test\"]", "required_checks = []"),
     );
-    let err = load_all(dir.path(), &Homes).unwrap_err();
+    let err = load_all(dir.path()).unwrap_err();
     assert!(err.to_string().contains("m40.toml"), "{err}");
 }
 
@@ -318,7 +306,7 @@ fn load_all_fails_on_one_bad_file() {
 fn load_all_loads_sorted() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "m39", FIXTURE);
-    let all = load_all(dir.path(), &Homes).unwrap();
+    let all = load_all(dir.path()).unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].name, "m39");
 }
@@ -327,7 +315,7 @@ fn load_all_loads_sorted() {
 fn load_all_empty_dir_is_error() {
     let dir = tempfile::tempdir().unwrap();
     assert!(matches!(
-        load_all(dir.path(), &Homes),
+        load_all(dir.path()),
         Err(ConfigError::NoBuilds { .. })
     ));
 }
@@ -382,7 +370,7 @@ fn load_all_fails_on_a_file_name_that_is_not_utf8() {
     let name = OsStr::from_bytes(b"m4\xff.toml");
     fs::write(dir.path().join(name), FIXTURE).unwrap();
     assert!(matches!(
-        load_all(dir.path(), &Homes),
+        load_all(dir.path()),
         Err(ConfigError::Invalid { .. })
     ));
 }
@@ -391,9 +379,14 @@ fn load_all_fails_on_a_file_name_that_is_not_utf8() {
 fn load_build_refuses_bad_names() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["", "a/b", "..", ".hidden", "a b"] {
-        match load_build(dir.path(), name, &Homes) {
+        match load_build(dir.path(), name) {
             Err(e @ ConfigError::BadName { .. }) => {
-                assert!(e.to_string().contains("build name"), "{name:?}: {e}")
+                assert!(e.to_string().contains("build name"), "{name:?}: {e}");
+                assert!(
+                    e.to_string()
+                        .ends_with("Use letters, digits and ._-, not starting with . _ or -."),
+                    "{name:?}: {e}"
+                )
             }
             other => panic!("{name:?} should be refused, got {other:?}"),
         }
@@ -405,13 +398,13 @@ fn load_all_names_a_file_with_a_bad_stem() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "m39", FIXTURE);
     write(dir.path(), ".hidden", FIXTURE);
-    let err = load_all(dir.path(), &Homes).unwrap_err();
+    let err = load_all(dir.path()).unwrap_err();
     assert!(err.to_string().contains(".hidden.toml"), "{err}");
 }
 
 fn with_home(home_table: &str) -> String {
     edit(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"~/Projects\"]\nread_only_binds = {}\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {}\n",
         home_table,
     )
 }
@@ -432,7 +425,7 @@ fn binds_resolved_against_build_user_home() {
     assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
     assert!(c.home.read_only_binds.is_empty());
     let c = load_text(&with_home(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"~/Projects/./\"]\nread_only_binds = {}\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects/./\"]\nread_only_binds = {}\n",
     ))
     .unwrap();
     assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
@@ -442,8 +435,8 @@ fn binds_resolved_against_build_user_home() {
 fn binds_must_be_under_home() {
     for (row, bind) in [
         ("outside", "/srv/x"),
-        ("home itself", "~/"),
-        ("dotdot", "~/../x"),
+        ("home itself", "/home/builder/"),
+        ("dotdot", "/home/builder/../x"),
         ("other user's home", "/home/driver/Projects"),
     ] {
         let e = problem(&with_home(&format!(
@@ -455,7 +448,10 @@ fn binds_must_be_under_home() {
 
 #[test]
 fn binds_not_nested() {
-    for list in ["[\"~/a\", \"~/a\"]", "[\"~/a\", \"~/a/\"]"] {
+    for list in [
+        "[\"/home/builder/a\", \"/home/builder/a\"]",
+        "[\"/home/builder/a\", \"/home/builder/a/\"]",
+    ] {
         let e = problem(&with_home(&format!(
             "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = {list}\nread_only_binds = {{}}\n"
         )));
@@ -472,10 +468,10 @@ fn binds_not_nested() {
 #[test]
 fn binds_directly_in_the_home() {
     for list in [
-        "[\"~/a/b\"]",
-        "[\"~/a\", \"~/a/b\"]",
-        "[\"~/a/b\", \"~/a\"]",
-        "[\"~/Projects/x\"]",
+        "[\"/home/builder/a/b\"]",
+        "[\"/home/builder/a\", \"/home/builder/a/b\"]",
+        "[\"/home/builder/a/b\", \"/home/builder/a\"]",
+        "[\"/home/builder/Projects/x\"]",
     ] {
         let e = problem(&with_home(&format!(
             "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = {list}\nread_only_binds = {{}}\n"
@@ -485,9 +481,13 @@ fn binds_directly_in_the_home() {
             "{list}: {e}"
         );
     }
-    for target in ["~/tools/x", "~/a/b/c", "~/Projects/x"] {
+    for target in [
+        "/home/builder/tools/x",
+        "/home/builder/a/b/c",
+        "/home/builder/Projects/x",
+    ] {
         let e = ro(
-            "[\"~/Projects\"]",
+            "[\"/home/builder/Projects\"]",
             &format!("\"{target}\" = \"/var/cache/x\"\n"),
         );
         assert!(
@@ -502,19 +502,25 @@ fn checkout_worktrees_content_inside_a_bind() {
     for (row, text, name) in [
         (
             "checkout",
-            edit("checkout = \"~/Projects/", "checkout = \"~/Elsewhere/"),
+            edit(
+                "checkout = \"/home/builder/Projects/",
+                "checkout = \"/home/builder/Elsewhere/",
+            ),
             "build.checkout",
         ),
         (
             "worktrees",
-            edit("worktrees = \"~/Projects/", "worktrees = \"~/Elsewhere/"),
+            edit(
+                "worktrees = \"/home/builder/Projects/",
+                "worktrees = \"/home/builder/Elsewhere/",
+            ),
             "build.worktrees",
         ),
         (
             "content",
             edit(
-                "= \"~/Projects/consultologist-agents\"",
-                "= \"~/Elsewhere/consultologist-agents\"",
+                "= \"/home/builder/Projects/consultologist-agents\"",
+                "= \"/home/builder/Elsewhere/consultologist-agents\"",
             ),
             "consultologist-agents",
         ),
@@ -527,7 +533,7 @@ fn checkout_worktrees_content_inside_a_bind() {
 #[test]
 fn read_only_binds_source_absolute_target_under_home() {
     let good = load_text(&with_home(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"~/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"/home/builder/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
     ))
     .unwrap();
     assert_eq!(
@@ -538,15 +544,15 @@ fn read_only_binds_source_absolute_target_under_home() {
         )]
     );
     for (row, target, source) in [
-        ("relative source", "~/nuget", "cache/nuget"),
-        ("tilde source", "~/nuget", "~/cache"),
+        ("relative source", "/home/builder/nuget", "cache/nuget"),
+        ("tilde source", "/home/builder/nuget", "/home/builder/cache"),
         ("target outside home", "/opt/x", "/var/cache/x"),
-        ("target is home", "~/", "/var/cache/x"),
-        ("target dotdot", "~/../x", "/var/cache/x"),
-        ("source dotdot", "~/nuget", "/var/cache/../x"),
+        ("target is home", "/home/builder/", "/var/cache/x"),
+        ("target dotdot", "/home/builder/../x", "/var/cache/x"),
+        ("source dotdot", "/home/builder/nuget", "/var/cache/../x"),
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
         )));
         assert!(e.contains("home.read_only_binds"), "{row}: {e}");
     }
@@ -560,9 +566,9 @@ fn ro(binds: &str, entries: &str) -> String {
 
 #[test]
 fn read_only_bind_target_not_in_a_bind() {
-    for target in ["~/Projects", "~/Projects/"] {
+    for target in ["/home/builder/Projects", "/home/builder/Projects/"] {
         let e = ro(
-            "[\"~/Projects\"]",
+            "[\"/home/builder/Projects\"]",
             &format!("\"{target}\" = \"/var/cache/x\"\n"),
         );
         assert!(
@@ -574,9 +580,9 @@ fn read_only_bind_target_not_in_a_bind() {
 
 #[test]
 fn bare_tilde_target_refused() {
-    let e = ro("[\"~/Projects\"]", "\"~\" = \"/var/cache/x\"\n");
+    let e = ro("[\"/home/builder/Projects\"]", "\"~\" = \"/var/cache/x\"\n");
     assert!(
-        e.contains("home.read_only_binds") && e.contains("must start with ~/"),
+        e.contains("home.read_only_binds") && e.contains("write the absolute path"),
         "{e}"
     );
 }
@@ -586,14 +592,14 @@ fn read_only_targets_not_duplicated_or_nested() {
     for (row, entries) in [
         (
             "duplicate",
-            "\"~/n\" = \"/var/cache/x\"\n\"~/n/\" = \"/var/cache/y\"\n",
+            "\"/home/builder/n\" = \"/var/cache/x\"\n\"/home/builder/n/\" = \"/var/cache/y\"\n",
         ),
         (
             "same folder",
-            "\"~/n\" = \"/var/cache/x\"\n\"~/./n\" = \"/var/cache/y\"\n",
+            "\"/home/builder/n\" = \"/var/cache/x\"\n\"/home/builder/./n\" = \"/var/cache/y\"\n",
         ),
     ] {
-        let e = ro("[\"~/Projects\"]", entries);
+        let e = ro("[\"/home/builder/Projects\"]", entries);
         assert!(
             e.contains("home.read_only_binds") && e.contains("nested"),
             "{row}: {e}"
@@ -608,7 +614,10 @@ fn read_only_source_not_in_the_home() {
         ("in a bind", "/home/builder/Projects/cache"),
         ("the home itself", "/home/builder"),
     ] {
-        let e = ro("[\"~/Projects\"]", &format!("\"~/n\" = \"{source}\"\n"));
+        let e = ro(
+            "[\"/home/builder/Projects\"]",
+            &format!("\"/home/builder/n\" = \"{source}\"\n"),
+        );
         assert!(
             e.contains("home.read_only_binds") && e.contains("inside the build user's home"),
             "{row}: {e}"
@@ -619,10 +628,10 @@ fn read_only_source_not_in_the_home() {
 #[test]
 fn binds_not_configuration_paths() {
     for bind in [
-        "~/.config",
-        "~/Projects/.x",
-        "~/.local/share/x",
-        "~/.cache/x",
+        "/home/builder/.config",
+        "/home/builder/Projects/.x",
+        "/home/builder/.local/share/x",
+        "/home/builder/.cache/x",
     ] {
         let e = problem(&with_home(&format!(
             "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
@@ -637,17 +646,17 @@ fn binds_not_configuration_paths() {
 #[test]
 fn read_only_targets_not_configuration_paths() {
     for target in [
-        "~/.config/git",
-        "~/.gitconfig",
-        "~/.nuget",
-        "~/.cache",
-        "~/.cache/ms-playwright",
-        "~/.cache/a/.b",
-        "~/tools/.x",
-        "~/.local/share/x",
+        "/home/builder/.config/git",
+        "/home/builder/.gitconfig",
+        "/home/builder/.nuget",
+        "/home/builder/.cache",
+        "/home/builder/.cache/ms-playwright",
+        "/home/builder/.cache/a/.b",
+        "/home/builder/tools/.x",
+        "/home/builder/.local/share/x",
     ] {
         let e = ro(
-            "[\"~/Projects\"]",
+            "[\"/home/builder/Projects\"]",
             &format!("\"{target}\" = \"/var/cache/x\"\n"),
         );
         assert!(
@@ -656,11 +665,11 @@ fn read_only_targets_not_configuration_paths() {
         );
     }
     for (target, want) in [
-        ("~/ms-playwright", "/home/builder/ms-playwright"),
-        ("~/tools", "/home/builder/tools"),
+        ("/home/builder/ms-playwright", "/home/builder/ms-playwright"),
+        ("/home/builder/tools", "/home/builder/tools"),
     ] {
         let c = load_text(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"~/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
+            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
         )))
         .unwrap_or_else(|e| panic!("{target}: {e}"));
         assert_eq!(
@@ -674,7 +683,7 @@ fn read_only_targets_not_configuration_paths() {
 #[test]
 fn home_unknown_key_refused() {
     let e = problem(&with_home(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"~/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
     ));
     assert!(e.contains("unknown field"), "{e}");
 }
@@ -730,7 +739,17 @@ fn plugins_loaded() {
 
 #[test]
 fn plugin_bad_forms_refused() {
-    for bad in ["superpowers", "@m", "p@", "p@m@x", "p m@x", "p@m/x"] {
+    for bad in [
+        "superpowers",
+        "@m",
+        "@",
+        "p@",
+        "p@m@x",
+        "p m@x",
+        "p@m/x",
+        "é@m",
+        "p@é",
+    ] {
         let e = problem(&edit(PLUGINS_LINE, &format!("plugins = [\"{bad}\"]\n")));
         assert!(e.contains("guard.plugins") && e.contains(bad), "{bad}: {e}");
     }
@@ -766,18 +785,18 @@ fn credentials_need_both_tokens() {
 
 #[test]
 fn credentials_bad_ids_refused() {
-    for (list, bad) in [
-        ("\"ssh\"", "ssh"),
-        ("\"ssh-config\"", "ssh-config"),
-        ("\"other\"", "other"),
-        ("\"gh-token\"", "gh-token"),
+    for (list, bad, what) in [
+        ("\"ssh\"", "ssh", "is not a credential id"),
+        ("\"ssh-config\"", "ssh-config", "is not a credential id"),
+        ("\"other\"", "other", "is not a credential id"),
+        ("\"gh-token\"", "gh-token", "appears twice"),
     ] {
         let e = problem(&edit(
             CREDS_LINE,
             &format!("credentials = [\"claude-token\", \"gh-token\", {list}]\n"),
         ));
         assert!(
-            e.contains("home.credentials") && e.contains(bad),
+            e.contains("home.credentials") && e.contains(bad) && e.contains(what),
             "{list}: {e}"
         );
     }
@@ -877,19 +896,29 @@ fn deploy_keys_rules() {
             edit("\"ssh-provenance\"]", "\"ssh-provenance\", \"ssh-spare\"]"),
             Some("\"ssh-spare\" is no home.deploy_keys alias"),
         ),
+        // A credential for an alias no deploy key has: its case differs, it extends a real
+        // alias, or it stands first in the list.
+        (
+            edit("\"ssh-provenance\"]", "\"ssh-provenance\", \"ssh-Blazor\"]"),
+            Some("\"ssh-Blazor\" is no home.deploy_keys alias"),
+        ),
+        (
+            edit(
+                "\"ssh-provenance\"]",
+                "\"ssh-provenance\", \"ssh-agents2\"]",
+            ),
+            Some("\"ssh-agents2\" is no home.deploy_keys alias"),
+        ),
+        (
+            edit("\"claude-token\", ", "\"ssh-first\", \"claude-token\", "),
+            Some("\"ssh-first\" is no home.deploy_keys alias"),
+        ),
     ];
     for (text, want) in cases {
         let got = load_text(&text);
         match want {
             None => {
                 let c = got.unwrap();
-                let alias_of = |r: &str| {
-                    c.home
-                        .deploy_keys
-                        .iter()
-                        .find(|(x, _)| x == r)
-                        .map(|(_, a)| a.clone())
-                };
                 assert_eq!(
                     c.home.deploy_keys,
                     [
@@ -903,10 +932,6 @@ fn deploy_keys_rules() {
                     ]
                     .map(|(r, a)| (r.to_string(), a.to_string()))
                 );
-                assert_eq!(
-                    alias_of("Consultologist/consultologist-agents").unwrap(),
-                    "agents"
-                );
             }
             Some(m) => {
                 let e = got.expect_err(m).to_string();
@@ -917,7 +942,7 @@ fn deploy_keys_rules() {
 }
 
 #[test]
-fn build_home_is_the_resolved_home() {
+fn build_home_is_the_declared_home() {
     let tmp = tempfile::tempdir().unwrap();
     let c = common::fixture_build(tmp.path());
     let want = common::TestHomes(tmp.path().to_path_buf())
@@ -926,12 +951,331 @@ fn build_home_is_the_resolved_home() {
     assert_eq!(c.build_home, want);
 }
 
+// ---- plan 4d task 1: absolute paths and [accounts] ----
+
 #[test]
-fn missing_user_points_at_setup() {
-    let e = problem(&edit("build_user = \"builder\"", "build_user = \"nobody\""));
+fn accounts_table_loads() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(c.build_user, "builder");
+    assert_eq!(c.build_home, PathBuf::from("/home/builder"));
+    assert_eq!(c.driver_user, "driver");
+    assert_eq!(c.driver_home, PathBuf::from("/home/driver"));
+    assert_eq!(
+        c.checkout,
+        PathBuf::from("/home/builder/Projects/Consultologist-Blazor")
+    );
+    assert_eq!(
+        c.state,
+        PathBuf::from("/home/driver/.local/state/factoryctl")
+    );
+}
+
+/// Every path key given as `~/x` is refused, naming the key and saying to write the absolute path.
+#[test]
+fn tilde_path_refused() {
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "build.checkout",
+            edit(
+                "checkout = \"/home/builder/Projects/Consultologist-Blazor\"",
+                "checkout = \"~/x\"",
+            ),
+            "build.checkout",
+        ),
+        (
+            "build.worktrees",
+            edit(
+                "worktrees = \"/home/builder/Projects/worktrees\"",
+                "worktrees = \"~/x\"",
+            ),
+            "build.worktrees",
+        ),
+        (
+            "content_repositories",
+            edit(
+                "\"Consultologist/consultologist-agents\" = \"/home/builder/Projects/consultologist-agents\"",
+                "\"Consultologist/consultologist-agents\" = \"~/x\"",
+            ),
+            "content_repositories.\"Consultologist/consultologist-agents\"",
+        ),
+        (
+            "home.binds",
+            edit("binds = [\"/home/builder/Projects\"]", "binds = [\"~/x\"]"),
+            "home.binds",
+        ),
+        (
+            "read_only target",
+            edit(
+                "read_only_binds = {}",
+                "read_only_binds = { \"~/n\" = \"/var/cache/x\" }",
+            ),
+            "home.read_only_binds",
+        ),
+        (
+            "read_only source",
+            edit(
+                "read_only_binds = {}",
+                "read_only_binds = { \"/home/builder/n\" = \"~/x\" }",
+            ),
+            "home.read_only_binds",
+        ),
+        (
+            "paths.state",
+            edit(
+                "state = \"/home/driver/.local/state/factoryctl\"",
+                "state = \"~/x\"",
+            ),
+            "paths.state",
+        ),
+    ];
+    for (row, text, key) in rows {
+        let e = problem(&text);
+        assert!(
+            e.contains(key) && e.contains("write the absolute path"),
+            "{row}: {e}"
+        );
+    }
+}
+
+#[test]
+fn relative_path_refused() {
+    let e = problem(&edit(
+        "checkout = \"/home/builder/Projects/Consultologist-Blazor\"",
+        "checkout = \"Projects/x\"",
+    ));
     assert!(
-        e.contains("no home directory for user \"nobody\"")
-            && e.contains("Create the accounts first: factoryctl setup, steps 1 to 6."),
+        e.contains("build.checkout") && e.contains("absolute"),
         "{e}"
     );
+}
+
+#[test]
+fn old_user_keys_refused() {
+    for key in ["build_user", "driver_user"] {
+        let e = problem(&edit("[build]\n", &format!("[build]\n{key} = \"x\"\n")));
+        assert!(
+            e.contains(key) && e.contains("[accounts] replaces it"),
+            "{key}: {e}"
+        );
+    }
+}
+
+#[test]
+fn accounts_rules() {
+    let both = "build = { user = \"builder\", home = \"/home/builder\" }\ndriver = { user = \"driver\", home = \"/home/driver\" }\n";
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "a role missing",
+            edit(
+                both,
+                "build = { user = \"builder\", home = \"/home/builder\" }\n",
+            ),
+            "accounts.driver is missing",
+        ),
+        (
+            "an unknown role",
+            edit(
+                both,
+                &format!("{both}review = {{ user = \"rev\", home = \"/home/rev\" }}\n"),
+            ),
+            "accounts.review",
+        ),
+        (
+            "equal users",
+            edit(
+                "driver = { user = \"driver\"",
+                "driver = { user = \"builder\"",
+            ),
+            "different accounts",
+        ),
+        (
+            "equal homes",
+            edit(
+                "driver = { user = \"driver\", home = \"/home/driver\"",
+                "driver = { user = \"driver\", home = \"/home/builder\"",
+            ),
+            "different",
+        ),
+        (
+            "one home inside the other",
+            edit("home = \"/home/builder\"", "home = \"/home\""),
+            "one inside the other",
+        ),
+        (
+            "home is /",
+            edit("home = \"/home/driver\"", "home = \"/\""),
+            "accounts.driver.home",
+        ),
+        (
+            "home is /root",
+            edit("home = \"/home/driver\"", "home = \"/root\""),
+            "accounts.driver.home",
+        ),
+        (
+            "home is /root/",
+            edit("home = \"/home/driver\"", "home = \"/root/\""),
+            "accounts.driver.home",
+        ),
+        (
+            "home relative",
+            edit("home = \"/home/driver\"", "home = \"home/driver\""),
+            "absolute",
+        ),
+        (
+            "home with a tilde",
+            edit("home = \"/home/driver\"", "home = \"~driver\""),
+            "absolute",
+        ),
+        (
+            "invalid user name",
+            edit(
+                "driver = { user = \"driver\"",
+                "driver = { user = \"Dri ver\"",
+            ),
+            "not a valid user name",
+        ),
+        (
+            "empty user name",
+            edit("driver = { user = \"driver\"", "driver = { user = \"\""),
+            "not a valid user name",
+        ),
+        (
+            "root as a user",
+            edit("driver = { user = \"driver\"", "driver = { user = \"root\""),
+            "must not be root",
+        ),
+        (
+            "an unknown key of a role",
+            edit(
+                "home = \"/home/driver\" }",
+                "home = \"/home/driver\", uid = 1 }",
+            ),
+            "uid",
+        ),
+        (
+            "accounts missing",
+            edit(both, "").replace("[accounts]\n", ""),
+            "accounts",
+        ),
+    ];
+    for (row, text, want) in rows {
+        let e = problem(&text);
+        assert!(e.contains(want), "{row}: wanted {want:?}: {e}");
+    }
+}
+
+/// The path rules use the declared homes: no account exists on this system by these names.
+#[test]
+fn paths_checked_against_declared_homes() {
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "a bind not directly under the build home",
+            edit(
+                "binds = [\"/home/builder/Projects\"]",
+                "binds = [\"/home/builder/a/b\"]",
+            ),
+            "directly in the build user's home /home/builder",
+        ),
+        (
+            "a bind under the driver's home",
+            edit(
+                "binds = [\"/home/builder/Projects\"]",
+                "binds = [\"/home/driver/Projects\"]",
+            ),
+            "must be inside the build user's home /home/builder",
+        ),
+        (
+            "a checkout not under a bind",
+            edit(
+                "checkout = \"/home/builder/Projects/Consultologist-Blazor\"",
+                "checkout = \"/home/builder/Elsewhere/x\"",
+            ),
+            "build.checkout",
+        ),
+        (
+            "state not under the driver home",
+            edit(
+                "state = \"/home/driver/.local/state/factoryctl\"",
+                "state = \"/var/lib/x\"",
+            ),
+            "must be inside the driver user's home /home/driver",
+        ),
+    ];
+    for (row, text, want) in rows {
+        let e = problem(&text);
+        assert!(e.contains(want), "{row}: wanted {want:?}: {e}");
+    }
+}
+
+struct Fake(Vec<(&'static str, &'static str)>);
+impl HomeLookup for Fake {
+    fn home(&self, user: &str) -> Option<PathBuf> {
+        self.0
+            .iter()
+            .find(|(u, _)| *u == user)
+            .map(|(_, h)| PathBuf::from(h))
+    }
+}
+
+#[test]
+fn check_accounts_cases() {
+    use factoryctl::config::check_accounts;
+    let cfg = load_text(FIXTURE).unwrap();
+    let ok = Fake(vec![
+        ("builder", "/home/builder"),
+        ("driver", "/home/driver"),
+    ]);
+    assert_eq!(check_accounts(&cfg, &ok), Ok(()));
+    let no_builder = Fake(vec![("driver", "/home/driver")]);
+    assert_eq!(
+        check_accounts(&cfg, &no_builder),
+        Err(
+            "the build account builder does not exist: run sudo factoryctl init accounts m39"
+                .to_string()
+        )
+    );
+    let other_home = Fake(vec![
+        ("builder", "/srv/builder"),
+        ("driver", "/home/driver"),
+    ]);
+    assert_eq!(
+        check_accounts(&cfg, &other_home),
+        Err("builder's home is /srv/builder, but the config declares /home/builder".to_string())
+    );
+    let no_driver = Fake(vec![("builder", "/home/builder")]);
+    assert_eq!(
+        check_accounts(&cfg, &no_driver),
+        Err(
+            "the driver account driver does not exist: run sudo factoryctl init accounts m39"
+                .to_string()
+        )
+    );
+    let other_driver = Fake(vec![("builder", "/home/builder"), ("driver", "/srv/d")]);
+    assert!(
+        check_accounts(&cfg, &other_driver)
+            .unwrap_err()
+            .contains("driver's home is /srv/d")
+    );
+}
+
+/// ssh's default identity names are read from `~/.ssh` by name, so never a host alias.
+#[test]
+fn ssh_default_identity_refused() {
+    let mut failures = Vec::new();
+    for name in [
+        "id_rsa",
+        "id_ecdsa",
+        "id_ecdsa_sk",
+        "id_ed25519",
+        "id_ed25519_sk",
+        "id_dsa",
+    ] {
+        if factoryctl::config::valid_credential_id(&format!("ssh-{name}")) {
+            failures.push(format!("ssh-{name} accepted"));
+        }
+        if !factoryctl::config::RESERVED_SSH_ALIASES.contains(&name) {
+            failures.push(format!("{name} not listed"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

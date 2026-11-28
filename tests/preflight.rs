@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use common::FakeStarter;
+use factoryctl::commands::version::TESTED_CLAUDE_CODE;
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, preflight};
 use factoryctl::github::fake::FakeGh;
@@ -31,6 +32,10 @@ struct FakeMeta {
     driver_known: bool,
     /// The config file is a symbolic link.
     symlink: bool,
+    /// `lstat` of the config fails (and so does `stat`).
+    unreadable: bool,
+    /// The user lookup itself fails.
+    lookup_error: bool,
     /// Other paths' owner and mode (the config's folders); any path not here is root's, 0755.
     folders: Vec<(PathBuf, (u32, u32))>,
 }
@@ -43,6 +48,8 @@ impl FakeMeta {
             current: DRIVER_UID,
             driver_known: true,
             symlink: false,
+            unreadable: false,
+            lookup_error: false,
             folders: Vec::new(),
         }
     }
@@ -53,6 +60,9 @@ impl ConfigMeta for FakeMeta {
         if let Some((_, om)) = self.folders.iter().find(|(p, _)| p == path) {
             return Ok(*om);
         }
+        if self.unreadable && path.extension().is_some_and(|e| e == "toml") {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         if path.extension().is_some_and(|e| e == "toml") {
             Ok((self.owner, self.mode))
         } else {
@@ -60,10 +70,24 @@ impl ConfigMeta for FakeMeta {
         }
     }
     fn is_symlink(&self, _path: &Path) -> io::Result<bool> {
+        if self.unreadable {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         Ok(self.symlink)
+    }
+    fn uid_lookup(&self, user: &str) -> Result<Option<u32>, String> {
+        if self.lookup_error {
+            return Err(format!(
+                "Cannot look up the user {user}: the name service failed."
+            ));
+        }
+        Ok(self.uid_of(user))
     }
     fn uid_of(&self, user: &str) -> Option<u32> {
         (user == "driver" && self.driver_known).then_some(DRIVER_UID)
+    }
+    fn home_of(&self, user: &str) -> Option<PathBuf> {
+        common::fixture_home_of(user)
     }
     fn current_uid(&self) -> u32 {
         self.current
@@ -73,6 +97,7 @@ impl ConfigMeta for FakeMeta {
 struct FakeProbe {
     answer: Result<Vec<u32>, String>,
     calls: Cell<usize>,
+    version: std::cell::RefCell<Result<Option<String>, String>>,
 }
 
 impl ProcessProbe for FakeProbe {
@@ -80,6 +105,9 @@ impl ProcessProbe for FakeProbe {
         assert_eq!(user, "builder");
         self.calls.set(self.calls.get() + 1);
         self.answer.clone()
+    }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        self.version.borrow().clone()
     }
 }
 
@@ -227,6 +255,25 @@ fn good_gh(cfg: &BuildConfig, o: &GhOpts) -> FakeGh {
     f
 }
 
+/// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
+/// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+fn fake_tools(tmp: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp.join("tools");
+    let bin = root.join("usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mut cur = root.clone();
+    for part in ["", "usr", "usr/bin"] {
+        cur = root.join(part);
+        std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = cur;
+    let gh = bin.join("gh");
+    std::fs::write(&gh, b"\x7fELF").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
 struct World {
     _tmp: tempfile::TempDir,
     cfg: BuildConfig,
@@ -236,6 +283,11 @@ struct World {
     starter: FakeStarter,
     probe: FakeProbe,
     tamper: FakeTamper,
+    files: common::FakeFiles,
+    drop_ins: PathBuf,
+    accepted: PathBuf,
+    gh_program: PathBuf,
+    tool_root: PathBuf,
 }
 
 impl World {
@@ -257,8 +309,14 @@ impl World {
             probe: FakeProbe {
                 answer: Ok(vec![]),
                 calls: Cell::new(0),
+                version: std::cell::RefCell::new(Ok(Some(TESTED_CLAUDE_CODE.to_string()))),
             },
             tamper: FakeTamper(Ok(vec![])),
+            files: common::FakeFiles::default(),
+            drop_ins: tmp.path().join("managed-settings.d"),
+            accepted: tmp.path().join("claude-version"),
+            gh_program: PathBuf::from("/usr/bin/gh"),
+            tool_root: fake_tools(tmp.path()),
             _tmp: tmp,
         }
     }
@@ -278,6 +336,13 @@ impl World {
             paths: &self.paths,
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
+            files: &self.files,
+            drop_ins: &self.drop_ins,
+            accepted_root: &self.accepted,
+            accepted_owner: nix::unistd::getuid().as_raw(),
+            gh_program: &self.gh_program,
+            tool_root: &self.tool_root,
+            tool_owner: nix::unistd::getuid().as_raw(),
         };
         preflight(&p, env, meta)
     }
@@ -387,6 +452,41 @@ fn config_symlink_refused() {
     );
 }
 
+/// One "Cannot read" for the config, not two: `lstat` and `stat` fail on the same path.
+#[test]
+fn an_unreadable_config_is_one_message() {
+    let w = World::new();
+    let meta = FakeMeta {
+        unreadable: true,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    let reads: Vec<&String> = errs.iter().filter(|e| e.contains("Cannot read")).collect();
+    assert_eq!(reads.len(), 1, "{errs:#?}");
+    assert!(reads[0].contains("m39.toml") && reads[0].contains("Check that the file exists"));
+}
+
+/// A user lookup that fails is reported as a failed lookup, not as a user that does not exist.
+#[test]
+fn a_failed_user_lookup_is_not_a_missing_user() {
+    let w = World::new();
+    let meta = FakeMeta {
+        lookup_error: true,
+        ..FakeMeta::good()
+    };
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("Cannot look up the user driver")),
+        "{errs:#?}"
+    );
+    assert!(
+        !errs
+            .iter()
+            .any(|e| e.contains("is not a user on this system"))
+    );
+}
+
 #[test]
 fn config_folders_refused() {
     let w = World::new();
@@ -455,7 +555,18 @@ fn unknown_driver_user() {
         ..FakeMeta::good()
     };
     let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &meta);
-    named(&errs, &["driver", "driver_user"]);
+    named(&errs, &["driver", "accounts.driver"]);
+}
+
+#[test]
+fn account_with_another_home_refused() {
+    let w = World::new();
+    common::set_fixture_home_root(std::path::Path::new("/elsewhere"));
+    let (errs, _) = w.refused_with(good_gh(&w.cfg, &GhOpts::default()), &FakeMeta::good());
+    named(
+        &errs,
+        &["builder's home is /elsewhere/home/builder", "declares"],
+    );
 }
 
 // ---- check 2: the lock ----
@@ -551,6 +662,141 @@ fn api_key_refused() {
         // The doctor answer was used; script the next row's.
         w.starter.push_doctor(Ok((vec![], 0)));
     }
+}
+
+#[test]
+fn settings_drop_ins_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let ok = |w: &World| {
+        w.starter.push_doctor(Ok((vec![], 0)));
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ())
+    };
+    // Missing: passes (the first run's answer is the World's own).
+    w.starter.push_doctor(Ok((vec![], 0)));
+    ok(&w).unwrap();
+    // Empty: passes.
+    std::fs::create_dir(&w.drop_ins).unwrap();
+    ok(&w).unwrap();
+    // One file, and a hidden one: both named.
+    for (row, name) in [("file", "10-x.json"), ("hidden", ".hidden")] {
+        let f = w.drop_ins.join(name);
+        std::fs::write(&f, "{}").unwrap();
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("holds") && e.contains(name) && e.contains("move them out")),
+            "row {row}: {errs:#?}"
+        );
+        w.starter.push_doctor(Ok((vec![], 0)));
+        std::fs::remove_file(&f).unwrap();
+    }
+    // Unlistable (skipped as root, which lists anything).
+    if nix::unistd::getuid().as_raw() != 0 {
+        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter().any(|e| e.contains("cannot be listed")),
+            "{errs:#?}"
+        );
+        w.starter.push_doctor(Ok((vec![], 0)));
+        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // A file at the folder's path, then a link to an empty folder.
+    std::fs::remove_dir(&w.drop_ins).unwrap();
+    std::fs::write(&w.drop_ins, "").unwrap();
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter().any(|e| e.contains("is not a folder")),
+        "{errs:#?}"
+    );
+    w.starter.push_doctor(Ok((vec![], 0)));
+    std::fs::remove_file(&w.drop_ins).unwrap();
+    let empty = w.drop_ins.with_file_name("elsewhere");
+    std::fs::create_dir(&empty).unwrap();
+    std::os::unix::fs::symlink(&empty, &w.drop_ins).unwrap();
+    let (errs, _) = w.refused();
+    assert!(errs.iter().any(|e| e.contains("is a link")), "{errs:#?}");
+}
+
+#[test]
+fn gh_row() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let gh = w.tool_root.join("usr/bin/gh");
+    let set = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let refused_for = |w: &World, what: &str| {
+        w.starter.push_doctor(Ok((vec![], 0)));
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter().any(|e| e.contains("/usr/bin/gh was not run")
+                && e.contains(what)
+                && e.contains("root's and writable only by root")),
+            "{what}: {errs:#?}"
+        );
+    };
+    // Passes: root-owned in the table's sense (the test user's), writable by its owner only.
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let ok = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&ok, &no_env, &FakeMeta::good()).unwrap();
+    // The tool writable by group, then by others.
+    for mode in [0o775, 0o757] {
+        set(&gh, mode);
+        refused_for(&w, "writable by group or others");
+    }
+    set(&gh, 0o755);
+    // A folder above it writable by group, then by others.
+    for (dir, mode) in [("usr/bin", 0o775), ("usr", 0o757)] {
+        let d = w.tool_root.join(dir);
+        set(&d, mode);
+        refused_for(&w, "must be");
+        set(&d, 0o755);
+    }
+    // Owned by another user: the check is made against an owner the files do not have.
+    let mut other = World::new();
+    other.starter.push_doctor(Ok((vec![], 0)));
+    let p_owner = nix::unistd::getuid().as_raw() + 1;
+    let found = {
+        let g = good_gh(&other.cfg, &GhOpts::default());
+        let p = Preflight {
+            gh: &g,
+            starter: &other.starter,
+            probe: &other.probe,
+            tamper: &other.tamper,
+            cfg: &other.cfg,
+            paths: &other.paths,
+            config_path: &other.config_path,
+            lock_dir: &other.lock_dir,
+            files: &other.files,
+            drop_ins: &other.drop_ins,
+            accepted_root: &other.accepted,
+            accepted_owner: nix::unistd::getuid().as_raw(),
+            gh_program: &other.gh_program,
+            tool_root: &other.tool_root,
+            tool_owner: p_owner,
+        };
+        preflight(&p, &no_env, &FakeMeta::good()).err().unwrap()
+    };
+    assert!(
+        found
+            .problems
+            .iter()
+            .any(|e| e.contains("/usr/bin/gh was not run") && e.contains("owned by")),
+        "{:#?}",
+        found.problems
+    );
+    drop(found);
+    other.gh_program = PathBuf::from("/usr/bin/gone");
+    let g = good_gh(&other.cfg, &GhOpts::default());
+    other.starter.push_doctor(Ok((vec![], 0)));
+    let (errs, _) = other.refused_with(g, &FakeMeta::good());
+    assert!(
+        errs.iter().any(|e| e.contains("/usr/bin/gone was not run")),
+        "{errs:#?}"
+    );
 }
 
 #[test]
@@ -997,4 +1243,203 @@ fn unreadable_request_is_a_problem() {
     named(&refusal.problems, &[&shown]);
     assert!(!refusal.transient, "an unreadable request is not transient");
     assert_no_writes(&gh);
+}
+
+// ---- the credentials check (D10) ----
+
+fn cred_path(w: &World, file: &str) -> PathBuf {
+    w.cfg.credentials_dir().join(file)
+}
+
+fn facts(kind: factoryctl::driver::FileKind, uid: u32, mode: u32) -> factoryctl::driver::FileFacts {
+    factoryctl::driver::FileFacts { kind, uid, mode }
+}
+
+#[test]
+fn credentials_healthy_by_name_only() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+    // Only the files' own paths are asked for, one `lstat` each: never a folder.
+    let want: Vec<PathBuf> = w
+        .cfg
+        .home
+        .credentials
+        .iter()
+        .map(|id| cred_path(&w, &factoryctl::units::credential_file(id)))
+        .collect();
+    assert_eq!(*w.files.asked.borrow(), want);
+}
+
+#[test]
+fn credentials_row_table() {
+    use factoryctl::driver::FileKind::{File, Link, Other};
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let fix = "sudo factoryctl init credentials m39";
+    let rows: Vec<(&str, Result<_, std::io::ErrorKind>, Vec<&str>)> = vec![
+        (
+            "missing",
+            Err(NotFound),
+            vec![
+                "is missing",
+                "sudo install -m 0600 -o root -g root /dev/stdin",
+            ],
+        ),
+        (
+            "link",
+            Ok(facts(Link, 0, 0o777)),
+            vec!["is a link", "sudo rm"],
+        ),
+        (
+            "folder",
+            Ok(facts(Other, 0, 0o700)),
+            vec!["not a regular file"],
+        ),
+        (
+            "0640",
+            Ok(facts(File, 0, 0o640)),
+            vec!["mode 0640", "chmod 600"],
+        ),
+        (
+            "0604",
+            Ok(facts(File, 0, 0o604)),
+            vec!["mode 0604", "chmod 600"],
+        ),
+        (
+            "not root",
+            Ok(facts(File, 1000, 0o600)),
+            vec!["owned by user id 1000", "chown root:root"],
+        ),
+        ("closed", Err(PermissionDenied), vec!["cannot be read", fix]),
+    ];
+    for (row, answer, words) in rows {
+        let w = World::new();
+        let file = cred_path(&w, "gh-token");
+        w.files.set(&file, answer);
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+        let mut all = vec!["gh-token"];
+        all.extend(words);
+        assert!(
+            errs.iter().any(|e| all.iter().all(|x| e.contains(x))),
+            "row {row}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
+fn credentials_0400_fails_like_the_root_half() {
+    let w = World::new();
+    w.files.set(
+        &cred_path(&w, "gh-token"),
+        Ok(facts(factoryctl::driver::FileKind::File, 0, 0o400)),
+    );
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("gh-token") && e.contains("mode 0400") && e.contains("0600")),
+        "{errs:#?}"
+    );
+}
+
+#[test]
+fn credentials_missing_folder_names_init_credentials() {
+    use std::io::ErrorKind::NotFound;
+    // The build folder gone, then only ssh/ gone: the fix is the folders' command, never the
+    // per-file install (which does not make a folder).
+    for (row, folder, file) in [
+        ("build folder", "", "gh-token"),
+        ("ssh folder", "ssh", "ssh/blazor"),
+    ] {
+        let w = World::new();
+        let parent = if folder.is_empty() {
+            w.cfg.credentials_dir()
+        } else {
+            w.cfg.credentials_dir().join(folder)
+        };
+        w.files.set(&parent, Err(NotFound));
+        w.files.set(&cred_path(&w, file), Err(NotFound));
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+        let hit: Vec<_> = errs
+            .iter()
+            .filter(|e| e.contains(&parent.display().to_string()))
+            .collect();
+        assert!(
+            hit.iter()
+                .any(|e| e.contains("sudo factoryctl init credentials m39")),
+            "row {row}: {errs:#?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("install -m 0600")
+                && e.contains(&cred_path(&w, file).display().to_string())),
+            "row {row}: {errs:#?}"
+        );
+    }
+}
+
+#[test]
+fn claude_version_row() {
+    use factoryctl::claude_version::write_accepted;
+    let w = World::new();
+    // The tested version passes (the World's default).
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
+    // A newer one, not accepted: refused, naming the way out.
+    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("Claude Code 99.0.0 is newer than")
+                && e.contains("accept claude-version")),
+        "{errs:#?}"
+    );
+    // Accepted: passes.
+    w.starter.push_doctor(Ok((vec![], 0)));
+    write_accepted(&w.accepted, "m39", "99.0.0", nix::unistd::getuid().as_raw()).unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
+    // A probe that cannot tell, and a record that is not a version: refused.
+    *w.probe.version.borrow_mut() = Err("claude exited 1".into());
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter().any(|e| e.contains("claude exited 1")),
+        "{errs:#?}"
+    );
+    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
+    std::fs::write(w.accepted.join("m39"), "latest\n").unwrap();
+    w.starter.push_doctor(Ok((vec![], 0)));
+    let (errs, _) = w.refused();
+    assert!(
+        errs.iter().any(|e| e.contains("not one version line")),
+        "{errs:#?}"
+    );
+}
+
+/// A credential that cannot be reached by name (EACCES) also names the other cause: a driver
+/// user added to the group while its user manager ran is not in it until that restarts.
+#[test]
+fn credentials_closed_names_a_group_not_yet_held() {
+    let w = World::new();
+    w.files.set(
+        &cred_path(&w, "gh-token"),
+        Err(std::io::ErrorKind::PermissionDenied),
+    );
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let (errs, _) = w.refused_with(gh, &FakeMeta::good());
+    let wants = [
+        "gh-token",
+        "sudo factoryctl init credentials m39",
+        "factoryctl-drivers",
+        "added to factoryctl-drivers while its processes ran",
+        "log driver out of every session and in again",
+        "sudo systemctl restart user@$(id -u driver).service",
+    ];
+    assert!(
+        errs.iter().any(|e| wants.iter().all(|x| e.contains(x))),
+        "{errs:#?}"
+    );
 }

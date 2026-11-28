@@ -1,13 +1,15 @@
 # /etc/factoryctl/builds/m39.toml
 format = 1
 
+[accounts]
+build = { user = "builder", home = "/home/builder" }
+driver = { user = "driver", home = "/home/driver" }
+
 [build]
 title = "Milestone 39: specVersion 31"
 repository = "Consultologist/Consultologist-Blazor"
-build_user = "builder"
-driver_user = "driver"
-checkout = "~/Projects/Consultologist-Blazor"
-worktrees = "~/Projects/worktrees"
+checkout = "/home/builder/Projects/Consultologist-Blazor"
+worktrees = "/home/builder/Projects/worktrees"
 base_branch = "main"
 runbook = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
 
@@ -44,13 +46,13 @@ claude_args = []
 [home]
 credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor", "ssh-package-format", "ssh-agents", "ssh-provenance"]
 deploy_keys = { "Consultologist/Consultologist-Blazor" = "blazor", "Consultologist/consultologist-package-format" = "package-format", "Consultologist/consultologist-agents" = "agents", "Consultologist/consultologist-provenance" = "provenance" }
-binds = ["~/Projects"]
+binds = ["/home/builder/Projects"]
 read_only_binds = {}
 
 [content_repositories]
-"Consultologist/consultologist-package-format" = "~/Projects/consultologist-package-format"
-"Consultologist/consultologist-agents" = "~/Projects/consultologist-agents"
-"Consultologist/consultologist-provenance" = "~/Projects/consultologist-provenance"
+"Consultologist/consultologist-package-format" = "/home/builder/Projects/consultologist-package-format"
+"Consultologist/consultologist-agents" = "/home/builder/Projects/consultologist-agents"
+"Consultologist/consultologist-provenance" = "/home/builder/Projects/consultologist-provenance"
 
 [notify]
 method = "ntfy"
@@ -64,4 +66,4 @@ checks = [
 ]
 
 [paths]
-state = "~/.local/state/factoryctl"
+state = "/home/driver/.local/state/factoryctl"

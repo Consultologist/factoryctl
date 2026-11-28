@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, DRIVERS_GROUP, HomeLookup, check_accounts};
 use crate::github::writes::{ensure_integration_branch, ensure_labels, token_login};
 use crate::github::{Gh, GhError, Method};
 use crate::repo_checks::{check_branch_rules, check_hash_algorithm, check_tag_ruleset};
@@ -25,6 +25,49 @@ use super::{ProcessProbe, Tamper};
 
 /// The variable that would move sessions' billing to the API (docs/04 check 3).
 const API_KEY: &str = "ANTHROPIC_API_KEY";
+
+/// What `lstat` says of a path, for the `credentials` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts {
+    pub kind: FileKind,
+    pub uid: u32,
+    /// The permission bits (`st_mode & 0o7777`).
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Link,
+    Other,
+}
+
+/// `lstat` and nothing else: the `credentials` check can name a file and never open one or list
+/// a folder, because this is all it is given.
+pub trait Lstat {
+    fn lstat(&self, path: &Path) -> io::Result<FileFacts>;
+}
+
+pub struct SystemLstat;
+
+impl Lstat for SystemLstat {
+    fn lstat(&self, path: &Path) -> io::Result<FileFacts> {
+        let m = std::fs::symlink_metadata(path)?;
+        let t = m.file_type();
+        let kind = if t.is_symlink() {
+            FileKind::Link
+        } else if t.is_file() {
+            FileKind::File
+        } else {
+            FileKind::Other
+        };
+        Ok(FileFacts {
+            kind,
+            uid: m.uid(),
+            mode: m.mode() & 0o7777,
+        })
+    }
+}
 
 /// What preflight needs to know about the config file and the users.
 pub trait ConfigMeta {
@@ -39,8 +82,25 @@ pub trait ConfigMeta {
     }
     /// The uid of a user by name; `None` when there is no such user (or it cannot be told).
     fn uid_of(&self, user: &str) -> Option<u32>;
+    /// [`uid_of`](Self::uid_of), but a failed lookup is an error, not a missing user. The
+    /// default trusts `uid_of`.
+    fn uid_lookup(&self, user: &str) -> Result<Option<u32>, String> {
+        Ok(self.uid_of(user))
+    }
+    /// A user's home by name; `None` when there is no such user. [`check_accounts`] compares it
+    /// with the home the config declares.
+    fn home_of(&self, user: &str) -> Option<std::path::PathBuf>;
     /// The uid this process runs as.
     fn current_uid(&self) -> u32;
+}
+
+/// A [`ConfigMeta`] as the home lookup of [`check_accounts`].
+struct MetaHomes<'a>(&'a dyn ConfigMeta);
+
+impl HomeLookup for MetaHomes<'_> {
+    fn home(&self, user: &str) -> Option<std::path::PathBuf> {
+        self.0.home_of(user)
+    }
 }
 
 /// The real metadata: `stat` (following links, as reading the config does), `lstat` for links
@@ -55,6 +115,21 @@ impl ConfigMeta for SystemMeta {
     fn uid_of(&self, user: &str) -> Option<u32> {
         match nix::unistd::User::from_name(user) {
             Ok(Some(u)) => Some(u.uid.as_raw()),
+            _ => None,
+        }
+    }
+    fn uid_lookup(&self, user: &str) -> Result<Option<u32>, String> {
+        match nix::unistd::User::from_name(user) {
+            Ok(found) => Ok(found.map(|u| u.uid.as_raw())),
+            Err(e) => Err(format!(
+                "Cannot look up the user {user}: {e}. Check the system's user database (the \
+                 name service and its logs), then run this again."
+            )),
+        }
+    }
+    fn home_of(&self, user: &str) -> Option<std::path::PathBuf> {
+        match nix::unistd::User::from_name(user) {
+            Ok(Some(u)) => Some(u.dir),
             _ => None,
         }
     }
@@ -75,6 +150,20 @@ pub struct Preflight<'a> {
     pub config_path: &'a Path,
     /// Where the lock is taken: `/run/user/<uid>/factoryctl` in production.
     pub lock_dir: &'a Path,
+    /// How the `credentials` check looks at the credential files: `lstat` by name.
+    pub files: &'a dyn Lstat,
+    /// Claude Code's managed-settings drop-in folder, `MANAGED_DROP_INS` in production.
+    pub drop_ins: &'a Path,
+    /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
+    pub accepted_root: &'a Path,
+    /// Who must own the record and its folder: 0 in production.
+    pub accepted_owner: u32,
+    /// The `gh` program the driver runs, checked by the `gh` row: `/usr/bin/gh` in production.
+    pub gh_program: &'a Path,
+    /// Where `gh_program` is looked for: `/` in production, a test's folder in tests.
+    pub tool_root: &'a Path,
+    /// Who `gh` and its folders must belong to: 0 in production.
+    pub tool_owner: u32,
 }
 
 /// Why the checks refused the run.
@@ -179,6 +268,26 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
+        name: "claude version",
+        run: claude_version,
+        read_only: true,
+    },
+    Check {
+        name: "settings drop-ins",
+        run: settings_drop_ins,
+        read_only: true,
+    },
+    Check {
+        name: "credentials",
+        run: credentials,
+        read_only: true,
+    },
+    Check {
+        name: "gh",
+        run: gh_program,
+        read_only: true,
+    },
+    Check {
         name: "checkout",
         run: checkout,
         read_only: true,
@@ -243,6 +352,10 @@ const CONFIG: &str = "config";
 pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
+    "claude version",
+    "settings drop-ins",
+    "credentials",
+    "gh",
     "checkout",
     "driver token",
     "stop file",
@@ -412,17 +525,25 @@ fn named_or_unnamed(what: &str, found: Vec<String>, transient: bool, problems: &
 fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
     let mut problems = Vec::new();
     let path = p.config_path.display();
+    let mut unreadable = false;
     match meta.is_symlink(p.config_path) {
         Ok(false) => {}
         Ok(true) => problems.push(format!(
             "{path} is a symbolic link; the config must be a plain file owned by root. Replace \
              the link with the file itself."
         )),
-        Err(e) => problems.push(format!(
-            "Cannot read {path}: {e}. Check that the file exists and the driver user can read it."
-        )),
+        Err(e) => {
+            // One message: `root_only` would only repeat that the same path cannot be read.
+            unreadable = true;
+            problems.push(format!(
+                "Cannot read {path}: {e}. Check that the file exists and the driver user can read \
+                 it."
+            ));
+        }
     }
-    root_only(meta, p.config_path, &mut problems);
+    if !unreadable {
+        root_only(meta, p.config_path, &mut problems);
+    }
     let folder = p.config_path.parent();
     let parent = folder.and_then(Path::parent);
     match (folder, parent) {
@@ -436,16 +557,24 @@ fn config_and_user(p: &Preflight, meta: &dyn ConfigMeta) -> Vec<String> {
     }
     let user = &p.cfg.driver_user;
     let current = meta.current_uid();
-    match meta.uid_of(user) {
-        Some(uid) if uid == current => {}
-        Some(uid) => problems.push(format!(
+    let found = meta.uid_lookup(user);
+    match &found {
+        Err(e) => problems.push(e.clone()),
+        Ok(Some(uid)) if *uid == current => {}
+        Ok(Some(uid)) => problems.push(format!(
             "`run` is running as uid {current}, not as the driver user {user} (uid {uid}): run it \
              as {user}."
         )),
-        None => problems.push(format!(
-            "The driver user {user} (build.driver_user in {path}) is not a user on this system: \
-             create it, or correct the setting."
+        Ok(None) => problems.push(format!(
+            "The driver user {user} (accounts.driver in {path}) is not a user on this system: \
+             run sudo factoryctl init accounts {}, or correct the setting.",
+            p.cfg.name
         )),
+    }
+    if matches!(found, Ok(Some(_)))
+        && let Err(e) = check_accounts(p.cfg, &MetaHomes(meta))
+    {
+        problems.push(e);
     }
     problems
 }
@@ -485,6 +614,147 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
              instead of the subscription. Unset it (`unset {API_KEY}`) and remove it from the \
              driver user's profile and service environment."
         ));
+    }
+}
+
+/// The installed Claude Code is no newer than the tested version or the one accepted for the
+/// build (D4). A version that cannot be read, or a record that cannot, fails too.
+fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let installed = match p.probe.claude_version() {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            problems.push(
+                "Claude Code's --version printed no version. Reinstall Claude Code.".to_string(),
+            );
+            return;
+        }
+        Err(e) => {
+            problems.push(format!("Cannot tell Claude Code's version: {e}."));
+            return;
+        }
+    };
+    if let Err(e) = crate::claude_version::accepted(p.accepted_root, &p.cfg.name, p.accepted_owner)
+        .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
+    {
+        problems.push(e.replace("<build>", &p.cfg.name));
+    }
+}
+
+/// The `gh` the driver runs is root's, as is every folder above it, and writable only by root
+/// (the rule `doctor` applies before it runs `gh`): the build user could otherwise have replaced
+/// the program that holds the driver's token.
+fn gh_program(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let shown = p.gh_program.display();
+    let at = p
+        .tool_root
+        .join(p.gh_program.strip_prefix("/").unwrap_or(p.gh_program));
+    if let Err(why) = crate::service::home::check_tool_owned_by(&at, p.tool_owner, p.tool_root) {
+        problems.push(format!(
+            "{shown} was not run: {why}. Make {shown} and every folder above it root's and \
+             writable only by root (reinstall the gh package), then run this again."
+        ));
+    }
+}
+
+/// The managed-settings drop-in folder is absent or empty (D2): Claude Code merges its files after
+/// the managed settings, so one could weaken them. A folder that cannot be listed fails too.
+fn settings_drop_ins(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    match crate::doctor::probe::drop_ins(p.drop_ins) {
+        Ok(names) if names.is_empty() => {}
+        Ok(names) => problems.push(crate::doctor::probe::drop_ins_message(
+            &p.drop_ins.display().to_string(),
+            &names,
+        )),
+        Err(e) => problems.push(format!(
+            "{e} Claude Code reads drop-ins there, so the folder must be absent or an empty \
+             folder."
+        )),
+    }
+}
+
+/// Each credential the config implies is there, by name (D10): a regular file of root's with no
+/// group or other permission bit. Only `lstat` is used, so the driver user, who may open a file of
+/// the folder by name but never list it, learns what is wrong without reading a credential.
+fn credentials(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let build = &p.cfg.name;
+    let dir = p.cfg.credentials_dir();
+    let fix_folders = format!("sudo factoryctl init credentials {build}");
+    let mut said: Vec<String> = Vec::new();
+    for id in &p.cfg.home.credentials {
+        let file = crate::units::credential_file(id);
+        let path = dir.join(&file);
+        let shown = path.display();
+        let found = match p.files.lstat(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A file's folder missing (the build folder, or `ssh/`): `install` does not make it.
+                let folder_gone = path.parent().is_some_and(|parent| {
+                    matches!(
+                        p.files.lstat(parent),
+                        Err(ref e) if e.kind() == io::ErrorKind::NotFound
+                    )
+                });
+                let msg = if folder_gone {
+                    format!(
+                        "the credentials folder {} does not exist, so {id} cannot be loaded. \
+                         Run: {fix_folders}",
+                        path.parent().unwrap_or(&dir).display()
+                    )
+                } else {
+                    format!(
+                        "the credential {id} is missing ({shown}). Put {} there, from the \
+                         machine that holds it: sudo install -m 0600 -o root -g root \
+                         /dev/stdin {shown}",
+                        crate::init::credentials::source(id)
+                    )
+                };
+                if !said.contains(&msg) {
+                    said.push(msg.clone());
+                    problems.push(msg);
+                }
+                continue;
+            }
+            Err(e) => {
+                let du = &p.cfg.driver_user;
+                let msg = format!(
+                    "the credential {id} ({shown}) cannot be read ({e}): the driver user must \
+                     reach it by name through folders of mode 0710, group {DRIVERS_GROUP}. Run: \
+                     {fix_folders}. If they are so already, {du} may have been added to \
+                     {DRIVERS_GROUP} while its processes ran, which are not in it until they \
+                     start again: log {du} out of every session and in again, or run: sudo \
+                     systemctl restart user@$(id -u {du}).service"
+                );
+                if !said.contains(&msg) {
+                    said.push(msg.clone());
+                    problems.push(msg);
+                }
+                continue;
+            }
+        };
+        if found.kind == FileKind::Link {
+            problems.push(format!(
+                "the credential {id} ({shown}) is a link, which is never followed. Replace it \
+                 with a regular file: sudo rm {shown}, then sudo install -m 0600 -o root -g root \
+                 /dev/stdin {shown}"
+            ));
+        } else if found.kind != FileKind::File {
+            problems.push(format!(
+                "the credential {id} ({shown}) is not a regular file. Remove it, then run: sudo \
+                 factoryctl init credentials {build}"
+            ));
+        } else if found.uid != 0 {
+            problems.push(format!(
+                "the credential {id} ({shown}) is owned by user id {}, not root. Run: sudo chown \
+                 root:root {shown}",
+                found.uid
+            ));
+        } else if found.mode != 0o600 {
+            problems.push(format!(
+                "the credential {id} ({shown}) has mode {:04o}; it must be 0600 (a group or other bit lets the \
+                 driver user read it). Run: sudo chmod 600 {shown}",
+                found.mode
+            ));
+        }
     }
 }
 

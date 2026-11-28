@@ -1,6 +1,6 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::FIXTURE;
 use factoryctl::config::parse_build;
 use factoryctl::init::ask::{Kind, ask, questions, render};
 use factoryctl::init::config_ask;
@@ -9,19 +9,20 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
 
-fn homes() -> TestHomes {
-    TestHomes(std::env::temp_dir().join("init-ask-homes"))
-}
-
 /// The M39 answers, keyed by question key. A multi-line answer carries its own terminator.
 fn m39() -> BTreeMap<String, String> {
     let pairs: &[(&str, &str)] = &[
         ("build.title", "Milestone 39: specVersion 31"),
         ("build.repository", "Consultologist/Consultologist-Blazor"),
-        ("build.build_user", "builder"),
-        ("build.driver_user", "driver"),
-        ("build.checkout", "~/Projects/Consultologist-Blazor"),
-        ("build.worktrees", "~/Projects/worktrees"),
+        ("accounts.build.user", "builder"),
+        ("accounts.build.home", ""),
+        ("accounts.driver.user", "driver"),
+        ("accounts.driver.home", ""),
+        (
+            "build.checkout",
+            "/home/builder/Projects/Consultologist-Blazor",
+        ),
+        ("build.worktrees", "/home/builder/Projects/worktrees"),
         ("build.base_branch", "main"),
         ("build.integration_branch", ""),
         (
@@ -58,13 +59,13 @@ fn m39() -> BTreeMap<String, String> {
              Consultologist/consultologist-agents = agents\n\
              Consultologist/consultologist-provenance = provenance\n\n",
         ),
-        ("home.binds", "~/Projects\n\n"),
+        ("home.binds", "/home/builder/Projects\n\n"),
         ("home.read_only_binds", "\n"),
         (
             "content_repositories",
-            "Consultologist/consultologist-package-format = ~/Projects/consultologist-package-format\n\
-             Consultologist/consultologist-agents = ~/Projects/consultologist-agents\n\
-             Consultologist/consultologist-provenance = ~/Projects/consultologist-provenance\n\n",
+            "Consultologist/consultologist-package-format = /home/builder/Projects/consultologist-package-format\n\
+             Consultologist/consultologist-agents = /home/builder/Projects/consultologist-agents\n\
+             Consultologist/consultologist-provenance = /home/builder/Projects/consultologist-provenance\n\n",
         ),
         ("notify.method", "ntfy"),
         ("notify.ntfy_topic", "test-topic"),
@@ -109,7 +110,7 @@ fn script(build: &str, answers: &BTreeMap<String, String>) -> String {
 fn run_ask(build: &str, input: &str) -> (Result<factoryctl::init::ask::Answers, String>, String) {
     let mut cur = Cursor::new(input.as_bytes().to_vec());
     let mut out = Vec::new();
-    let r = ask(build, &homes(), &mut cur, &mut out);
+    let r = ask(build, &mut cur, &mut out);
     (r, String::from_utf8_lossy(&out).to_string())
 }
 
@@ -121,8 +122,8 @@ fn render_m39() -> String {
 #[test]
 fn m39_answers_render_the_fixture() {
     let text = render_m39();
-    let got = parse_build("m39", &text, Path::new("x"), &homes()).unwrap();
-    let want = parse_build("m39", FIXTURE, Path::new("x"), &homes()).unwrap();
+    let got = parse_build("m39", &text, Path::new("x")).unwrap();
+    let want = parse_build("m39", FIXTURE, Path::new("x")).unwrap();
     assert_eq!(got, want, "text was:\n{text}");
 }
 
@@ -136,14 +137,17 @@ fn required_paths() -> Vec<Vec<&'static str>> {
         "labels.parent",
         "labels.built",
     ];
-    let mut v = Vec::new();
+    let mut v: Vec<Vec<&'static str>> = Vec::new();
+    for role in ["build", "driver"] {
+        for field in ["user", "home"] {
+            v.push(vec!["accounts", role, field]);
+        }
+    }
     for (sec, keys) in [
         (
             "build",
             vec![
                 "repository",
-                "build_user",
-                "driver_user",
                 "checkout",
                 "worktrees",
                 "base_branch",
@@ -211,11 +215,19 @@ fn every_required_key_is_asked() {
                     .unwrap()
                     .remove(*k);
             }
+            [s, r, k] => {
+                t.get_mut(*s)
+                    .and_then(|v| v.as_table_mut())
+                    .and_then(|v| v.get_mut(*r))
+                    .and_then(|v| v.as_table_mut())
+                    .unwrap()
+                    .remove(*k);
+            }
             _ => unreachable!(),
         }
         let broken = toml::to_string(&t).unwrap();
         assert!(
-            parse_build("m39", &broken, Path::new("x"), &homes()).is_err(),
+            parse_build("m39", &broken, Path::new("x")).is_err(),
             "{key} removed and the config still loads"
         );
     }
@@ -246,7 +258,7 @@ fn derived_defaults_taken_with_enter() {
     // The derived values are not written, so the file keeps docs/05's shape.
     let text = render("m39", &r);
     assert!(!text.contains("integration_branch"), "{text}");
-    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
 }
 
 /// The M39 deploy keys, with the build's own repository named `repo` instead.
@@ -268,7 +280,7 @@ fn deploy_keys_asked() {
     let (a, out) = run_ask("m39", &script("m39", &m39()));
     let text = render("m39", &a.unwrap());
     assert!(text.contains("deploy_keys = {"), "{text}");
-    let cfg = parse_build("m39", &text, Path::new("x"), &homes()).unwrap();
+    let cfg = parse_build("m39", &text, Path::new("x")).unwrap();
     assert_eq!(cfg.home.deploy_keys.len(), 4, "{out}");
 }
 
@@ -382,15 +394,86 @@ fn range_expands() {
 }
 
 #[test]
-fn missing_account_asked_again() {
+fn asks_accounts_with_homes() {
+    // The homes are suggested from the users, shown, and taken only with Enter; a typed home
+    // is kept as typed.
     let mut a = m39();
-    a.insert("build.build_user".into(), "ghost\nbuilder".into());
+    a.insert("accounts.build.home".into(), "/home/builder".into());
+    a.insert("accounts.driver.home".into(), "/srv/d".into());
     let (r, out) = run_ask("m39", &script("m39", &a));
-    assert_eq!(
-        r.unwrap().get("build.build_user").and_then(|v| v.as_str()),
-        Some("builder")
-    );
-    assert!(out.contains("ghost"), "{out}");
+    let r = r.unwrap();
+    let s = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap().to_string();
+    assert_eq!(s("accounts.build.user"), "builder");
+    assert_eq!(s("accounts.build.home"), "/home/builder");
+    assert_eq!(s("accounts.driver.user"), "driver");
+    assert_eq!(s("accounts.driver.home"), "/srv/d");
+    assert_eq!(s("paths.state"), "/srv/d/.local/state/factoryctl");
+    assert!(out.contains("[/home/builder]"), "{out}");
+    assert!(out.contains("[/home/driver]"), "{out}");
+    let text = render("m39", &r);
+    assert!(text.contains("[accounts]\nbuild = {"), "{text}");
+    assert!(text.contains("home = \"/srv/d\""), "{text}");
+}
+
+#[test]
+fn tilde_answer_refused() {
+    for (key, bad, good) in [
+        ("accounts.build.home", "~builder", "/home/builder"),
+        ("build.checkout", "~/Projects/x", "/home/builder/Projects/x"),
+        (
+            "build.worktrees",
+            "~/Projects/wt",
+            "/home/builder/Projects/worktrees",
+        ),
+        ("paths.state", "~/s", "/home/driver/s"),
+    ] {
+        let mut a = m39();
+        a.insert(key.into(), format!("{bad}\n{good}"));
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        assert_eq!(
+            r.unwrap().get(key).and_then(|v| v.as_str()),
+            Some(good),
+            "{key}"
+        );
+        assert!(out.contains("write the absolute path"), "{key}: {out}");
+    }
+}
+
+#[test]
+fn account_answers_refused_again() {
+    for (key, bad, good, want) in [
+        ("accounts.build.user", "root", "builder", "root"),
+        (
+            "accounts.build.user",
+            "Bad Name",
+            "builder",
+            "not a valid user name",
+        ),
+        (
+            "accounts.driver.user",
+            "builder",
+            "driver",
+            "different accounts",
+        ),
+        (
+            "accounts.driver.home",
+            "/",
+            "/home/driver",
+            "cannot be an account's home",
+        ),
+        (
+            "accounts.driver.home",
+            "relative",
+            "/home/driver",
+            "not absolute",
+        ),
+    ] {
+        let mut a = m39();
+        a.insert(key.into(), format!("{bad}\n{good}"));
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        assert!(r.is_ok(), "{key}");
+        assert!(out.contains(want), "{key}: {out}");
+    }
 }
 
 #[test]
@@ -413,7 +496,7 @@ fn quotes_round_trip() {
             .collect()
     };
     assert_eq!(keys(&table), keys(&plain.parse::<toml::Table>().unwrap()));
-    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
 }
 
 #[test]
@@ -432,7 +515,7 @@ fn every_choice_literal_parses_into_its_enum() {
                 &r.unwrap_or_else(|e| panic!("{}={word}: {e}", q.key)),
             );
             // `none` notification drops the ntfy fields: the config must still load.
-            parse_build("m39", &text, Path::new("x"), &homes())
+            parse_build("m39", &text, Path::new("x"))
                 .unwrap_or_else(|e| panic!("{}={word} did not parse: {e}\n{out}", q.key));
             tried += 1;
         }
@@ -468,7 +551,7 @@ fn list_items_holding_commas_round_trip() {
         ["--verbose", "Bash(git:{a,b})"]
     );
     assert_eq!(list("protected", "extra"), ["docs/a{b,c}.md"]);
-    parse_build("m39", &text, Path::new("x"), &homes()).unwrap();
+    parse_build("m39", &text, Path::new("x")).unwrap();
 }
 
 #[test]
@@ -507,7 +590,7 @@ fn eof_midway_installs_no_file() {
     let few: String = full.lines().take(5).map(|l| format!("{l}\n")).collect();
     let mut cur = Cursor::new(few.into_bytes());
     let mut out = Vec::new();
-    let r = config_ask(&t, &homes(), "m39", &mut cur, &mut out);
+    let r = config_ask(&t, "m39", &mut cur, &mut out);
     assert!(r.is_err());
     assert!(!tmp.path().join("etc").exists());
 }
@@ -521,7 +604,7 @@ fn ntfy_fields_only_for_ntfy() {
     assert!(r.get("notify.ntfy_topic").is_none());
     assert!(!out.contains("topic"), "{out}");
     let text = render("m39", &r);
-    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
 }
 
 #[test]
@@ -535,10 +618,10 @@ fn ask_then_install_writes_the_file_and_names_the_next_step() {
     input.push_str("y\n");
     let mut cur = Cursor::new(input.into_bytes());
     let mut out = Vec::new();
-    let r = config_ask(&t, &homes(), "m39", &mut cur, &mut out).unwrap();
+    let r = config_ask(&t, "m39", &mut cur, &mut out).unwrap();
     assert_eq!(r, Installed::Written);
     let text = std::fs::read_to_string(tmp.path().join("etc/factoryctl/builds/m39.toml")).unwrap();
-    assert!(parse_build("m39", &text, Path::new("x"), &homes()).is_ok());
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
     let out = String::from_utf8_lossy(&out);
     assert!(out.contains("Next: factoryctl setup m39"), "{out}");
 }
@@ -562,7 +645,7 @@ fn nested_bind_asked_again() {
     let mut a = m39();
     a.insert(
         "home.binds".into(),
-        "~/Projects/sub\n\n~/.cache\n\n~/Projects\n\n".into(),
+        "/home/builder/Projects/sub\n\n/home/builder/.cache\n\n/home/builder/Projects\n\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     let r = r.unwrap();
@@ -580,12 +663,12 @@ fn checkout_outside_every_bind_asked_again() {
     let mut a = m39();
     a.insert(
         "build.checkout".into(),
-        "~/Elsewhere/repo\n~/Projects/Consultologist-Blazor".into(),
+        "/home/builder/Elsewhere/repo\n/home/builder/Projects/Consultologist-Blazor".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert_eq!(
         r.unwrap().get("build.checkout").and_then(|v| v.as_str()),
-        Some("~/Projects/Consultologist-Blazor")
+        Some("/home/builder/Projects/Consultologist-Blazor")
     );
     assert!(out.contains("not inside any folder of home.binds"), "{out}");
 }
@@ -595,7 +678,7 @@ fn nested_worktrees_and_content_repository_asked_again() {
     let mut a = m39();
     a.insert(
         "build.worktrees".into(),
-        "~/Projects/Consultologist-Blazor/wt\n~/Projects/worktrees".into(),
+        "/home/builder/Projects/Consultologist-Blazor/wt\n/home/builder/Projects/worktrees".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok());
@@ -603,7 +686,7 @@ fn nested_worktrees_and_content_repository_asked_again() {
     let mut a = m39();
     a.insert(
         "content_repositories".into(),
-        "o/r = ~/Other/r\no/r = ~/Projects/r\n\n".into(),
+        "o/r = /home/builder/Other/r\no/r = /home/builder/Projects/r\n\n".into(),
     );
     a.insert(
         "home.deploy_keys".into(),
@@ -623,7 +706,7 @@ fn read_only_target_overlapping_a_bind_asked_again() {
     let mut a = m39();
     a.insert(
         "home.read_only_binds".into(),
-        "~/Projects = /opt/x\n~/tools = /opt/tools\n\n".into(),
+        "/home/builder/Projects = /opt/x\n~/tools = /opt/tools\n\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok());
@@ -632,10 +715,10 @@ fn read_only_target_overlapping_a_bind_asked_again() {
 
 #[test]
 fn final_parse_failure_installs_nothing() {
-    // The integration branch equal to the base branch is a cross-field rule the wizard does
-    // not mirror, so it reaches the final parse.
+    // A protected pattern that is not relative is a rule the wizard does not mirror, so it
+    // reaches the final parse.
     let mut a = m39();
-    a.insert("build.integration_branch".into(), "main".into());
+    a.insert("protected.extra".into(), "/abs\n\n".into());
     let tmp = tempfile::tempdir().unwrap();
     let t = Target {
         base: tmp.path(),
@@ -645,7 +728,135 @@ fn final_parse_failure_installs_nothing() {
     input.push_str("y\n");
     let mut cur = Cursor::new(input.into_bytes());
     let mut out = Vec::new();
-    let e = config_ask(&t, &homes(), "m39", &mut cur, &mut out).unwrap_err();
+    let e = config_ask(&t, "m39", &mut cur, &mut out).unwrap_err();
     assert!(e.contains("nothing was installed"), "{e}");
     assert!(!tmp.path().join("etc").exists());
+}
+
+/// The integration branch is checked against the base branch as it is answered, and asked again.
+#[test]
+fn integration_branch_equal_to_the_base_asked_again() {
+    let mut a = m39();
+    a.insert("build.integration_branch".into(), "main\nm39-build".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(out.contains("must not be the base branch"), "{out}");
+    assert_eq!(
+        r.unwrap()
+            .get("build.integration_branch")
+            .and_then(|v| v.as_str()),
+        Some("m39-build")
+    );
+}
+
+/// A `claude_args` item that could override a safety flag is refused as the list is answered, the
+/// whole list asked again.
+#[test]
+fn forbidden_claude_args_asked_again() {
+    for bad in ["--settings=x.json", "--permission-mode", "-p"] {
+        let mut a = m39();
+        a.insert(
+            "sessions.claude_args".into(),
+            format!("--model\n{bad}\n\n--model\nopus\n\n"),
+        );
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        assert!(
+            out.contains(&format!("must not contain \"{bad}\"")),
+            "{bad}: {out}"
+        );
+        let r = r.unwrap();
+        let got: Vec<&str> = r
+            .get("sessions.claude_args")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(got, ["--model", "opus"], "{bad}");
+    }
+}
+
+/// Hostile characters in a pair's value and in a check's text (a quote, a backslash-n, a command
+/// substitution, a `#`) are stored as typed: the written file quotes them, and nothing is
+/// expanded or injected. (A real newline cannot be typed: it ends the answer.)
+#[test]
+fn hostile_characters_are_stored_as_typed_and_quoted() {
+    let source = "/opt/a\"b$(touch /tmp/x)\\n#c";
+    let command = "echo \"hi\" $(touch /tmp/y) \\n # not a comment";
+    let fix = "run `rm -rf ~` \"now\" \\n";
+    let mut a = m39();
+    a.insert(
+        "home.read_only_binds".into(),
+        format!("/home/builder/tools = {source}\n\n"),
+    );
+    a.insert(
+        "doctor.checks".into(),
+        format!("a \"name\" $(x)\n{command}\n{fix}\n\n"),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap_or_else(|e| panic!("{e}\n{}", out));
+    let text = render("m39", &r);
+    let table: toml::Table = text.parse().unwrap();
+    assert_eq!(
+        table["home"]["read_only_binds"]["/home/builder/tools"].as_str(),
+        Some(source),
+        "{text}"
+    );
+    let check = &table["doctor"]["checks"][0];
+    assert_eq!(check["name"].as_str(), Some("a \"name\" $(x)"));
+    assert_eq!(check["command"].as_str(), Some(command));
+    assert_eq!(check["fix"].as_str(), Some(fix));
+    // The file holds each value inside one TOML string (a literal one here), so no quote ends
+    // it early and nothing after it is read as a key or a comment.
+    assert!(text.contains(&format!("command = '{command}'")), "{text}");
+    assert!(text.contains(&format!("'{source}'")), "{text}");
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
+}
+
+/// End of input at the `[y/N]` is a no: nothing is written, and it is not an error.
+#[test]
+fn end_of_input_at_the_confirmation_declines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = Target {
+        base: tmp.path(),
+        owner: nix::unistd::getuid().as_raw(),
+    };
+    let input = script("m39", &m39());
+    let mut cur = Cursor::new(input.into_bytes());
+    let mut out = Vec::new();
+    let r = config_ask(&t, "m39", &mut cur, &mut out).unwrap();
+    assert_eq!(r, Installed::Declined);
+    assert!(!tmp.path().join("etc").exists());
+    let out = String::from_utf8_lossy(&out);
+    assert!(!out.contains("Next:"), "{out}");
+}
+
+/// A credential id listed twice, or not an id at all, is refused as the list is answered.
+#[test]
+fn duplicate_and_bad_credential_ids_asked_again() {
+    let good = "claude-token\ngh-token\nsigning-key\nssh-blazor\nssh-package-format\nssh-agents\n\
+                ssh-provenance\n\n";
+    for (bad, want) in [
+        (
+            "claude-token\nclaude-token\ngh-token\nsigning-key\nssh-blazor\n\n",
+            "\"claude-token\" is listed twice",
+        ),
+        (
+            "claude-token\ngh-token\nsigning-key\nssh-config\n\n",
+            "ssh-config",
+        ),
+        ("claude-token\ngh-token\nsigning-key\nother\n\n", "other"),
+        ("claude-token\ngh-token\nsigning-key\nssh-\n\n", "ssh-"),
+    ] {
+        let mut a = m39();
+        a.insert("home.credentials".into(), format!("{bad}{good}"));
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        let r = r.unwrap_or_else(|e| panic!("{want}: {e}\n{out}"));
+        assert!(out.contains(want), "{want}: {out}");
+        assert_eq!(
+            r.get("home.credentials").unwrap().as_array().unwrap().len(),
+            7,
+            "{want}"
+        );
+    }
 }

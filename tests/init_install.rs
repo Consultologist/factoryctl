@@ -1,8 +1,8 @@
 mod common;
 
-use common::{FIXTURE, TestHomes};
+use common::FIXTURE;
 use factoryctl::init::config_file;
-use factoryctl::init::install::{Confirm, Installed, Target, install_file, read_input};
+use factoryctl::init::install::{Confirm, Installed, Target, diff, install_file, read_input};
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -35,9 +35,6 @@ impl Env {
         fs::write(&p, text).unwrap();
         p
     }
-    fn homes(&self) -> TestHomes {
-        TestHomes(self.tmp.path().to_path_buf())
-    }
 }
 
 const REL: &str = "etc/factoryctl/builds/m39.toml";
@@ -66,21 +63,13 @@ fn run_config(
 ) -> (Result<Installed, String>, String) {
     let file = env.input(text);
     let mut out = Vec::new();
-    let homes = env.homes();
     let t = env.target(base);
     let r = match answer {
         Some(a) => {
             let mut cur = Cursor::new(a.as_bytes().to_vec());
-            config_file(
-                &t,
-                &homes,
-                "m39",
-                &file,
-                &mut Confirm::Ask(&mut cur),
-                &mut out,
-            )
+            config_file(&t, "m39", &file, &mut Confirm::Ask(&mut cur), &mut out)
         }
-        None => config_file(&t, &homes, "m39", &file, &mut Confirm::NoTerminal, &mut out),
+        None => config_file(&t, "m39", &file, &mut Confirm::NoTerminal, &mut out),
     };
     (r, String::from_utf8(out).unwrap())
 }
@@ -355,8 +344,117 @@ fn read_input_refuses_fifo_link_and_big() {
     let bad = dir.join("bad");
     fs::write(&bad, [0xff, 0xfe]).unwrap();
     let e = read_input(&bad).unwrap_err();
-    assert!(e.contains("UTF-8"), "{e}");
+    assert!(e.contains("not UTF-8 text: save it as UTF-8"), "{e}");
 
     assert_eq!(read_input(&real).unwrap(), "x");
     assert!(read_input(&dir.join("missing")).is_err());
+}
+
+/// A folder swapped for a link after `mkdir` is refused, and the mode is never set through it.
+#[test]
+fn folder_swapped_for_a_link_after_mkdir_is_refused() {
+    let env = Env::new();
+    let elsewhere = env.tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = env.tmp.path().join("made");
+    let swap = || {
+        fs::remove_dir(&path).unwrap();
+        symlink(&elsewhere, &path).unwrap();
+    };
+    let r = factoryctl::init::install::make_folder_with(&path, 0o700, uid(), &swap);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(
+        fs::metadata(&elsewhere).unwrap().mode() & 0o7777,
+        0o755,
+        "the mode was set through the link"
+    );
+}
+
+/// A folder made and then handed to another owner is refused too.
+#[test]
+fn folder_of_another_owner_after_mkdir_is_refused() {
+    let env = Env::new();
+    let path = env.tmp.path().join("made");
+    let r = factoryctl::init::install::make_folder_with(&path, 0o700, uid() + 1, &|| {});
+    assert!(r.unwrap_err().contains("owned by uid"));
+}
+
+/// The temporary file is removed only when this run made it: one that was already there is left
+/// in place, and the error names it.
+#[test]
+fn a_temporary_file_that_was_there_is_left_and_named() {
+    let env = Env::new();
+    let base = env.base();
+    make_folders(&base);
+    let tmp = builds(&base).join(format!(".m39.toml.tmp.{}", std::process::id()));
+    fs::write(&tmp, "someone else's").unwrap();
+    let t = env.target(&base);
+    let mut out = Vec::new();
+    let r = install_file(
+        &t,
+        Path::new(REL),
+        FIXTURE,
+        None,
+        &mut Confirm::NoTerminal,
+        &mut out,
+    );
+    let e = r.unwrap_err();
+    assert!(e.contains(&tmp.display().to_string()), "{e}");
+    assert_eq!(fs::read_to_string(&tmp).unwrap(), "someone else's");
+}
+
+/// A change of the trailing newline alone is shown, with git's marker under the line it concerns.
+#[test]
+fn diff_shows_a_trailing_newline_change() {
+    let marker = "\\ No newline at end of file";
+    assert_eq!(diff("a\nb\n", "a\nb"), format!(" a\n-b\n+b\n{marker}\n"));
+    assert_eq!(diff("a\nb", "a\nb\n"), format!(" a\n-b\n{marker}\n+b\n"));
+    // Both files lacking it: the marker follows the context line, once.
+    assert_eq!(diff("a\nb", "c\nb"), format!("-a\n+c\n b\n{marker}\n"));
+    // Nothing changed: nothing shown.
+    assert_eq!(diff("a\nb\n", "a\nb\n"), "");
+}
+
+/// Above 2000 lines in either file, both files are shown whole, not diffed.
+#[test]
+fn diff_over_the_cap_shows_both_files_whole() {
+    let big: String = (0..2001).map(|i| format!("line {i}\n")).collect();
+    let small = "line 0\nother\n";
+    for (old, new) in [(big.as_str(), small), (small, big.as_str())] {
+        let d = diff(old, new);
+        assert!(d.starts_with("--- old\n"), "{}", &d[..40]);
+        let (a, b) = d.split_once("+++ new\n").unwrap();
+        assert_eq!(a, format!("--- old\n{old}"));
+        assert_eq!(b, new);
+        assert!(!d.contains("@@"));
+    }
+    // 2000 lines is still diffed.
+    let exact: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+    let d = diff(&exact, "line 0\n");
+    assert!(d.starts_with(" line 0\n-line 1\n"), "{}", &d[..40]);
+    // A whole file without a final newline still ends its section with one.
+    let d = diff(&big, "x");
+    assert!(d.contains("+++ new\nx\n"), "{}", &d[d.len() - 30..]);
+}
+
+/// A control character in a file is shown escaped on the whole-file path too, never raw, on
+/// either side (the terminal must not act on a file's escape sequences).
+#[test]
+fn control_characters_are_escaped_over_the_cap_too() {
+    let mut big: String = (0..2001).map(|i| format!("line {i}\n")).collect();
+    big.push_str("evil \u{1b}[2J \u{7} \r\n");
+    let small = "old \u{1b}[31m red\n";
+    for (old, new) in [(big.as_str(), small), (small, big.as_str())] {
+        let d = diff(old, new);
+        assert!(d.starts_with("--- old\n") && d.contains("+++ new\n"));
+        assert!(
+            !d.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "a raw control character is shown"
+        );
+        // Shown as the Control Pictures glyphs: escape, bell, carriage return.
+        for glyph in ['\u{241b}', '\u{2407}', '\u{240d}'] {
+            assert!(d.contains(glyph), "{glyph}: {d:.200}");
+        }
+    }
 }

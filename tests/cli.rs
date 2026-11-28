@@ -331,3 +331,120 @@ fn init_settings_takes_no_build() {
     let out = bin().args(["init", "settings", "m39"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// The command paths of docs/04's command table: `run background`, `init config file`, ...
+fn documented_commands() -> Vec<Vec<String>> {
+    let doc = include_str!("../docs/04-commands.md");
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    for line in doc.lines() {
+        let Some(rest) = line.strip_prefix("| `factoryctl ") else {
+            continue;
+        };
+        let Some((cmd, _)) = rest.split_once('`') else {
+            continue;
+        };
+        let words: Vec<String> = cmd
+            .split_whitespace()
+            .take_while(|w| !w.starts_with(['<', '[', '-']))
+            .map(str::to_string)
+            .collect();
+        if !words.is_empty() && !paths.contains(&words) {
+            paths.push(words);
+        }
+    }
+    paths
+}
+
+fn help_of(path: &[String]) -> (bool, String) {
+    let out = bin().args(path).arg("--help").output().unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// Every command of docs/04's table is named in the help, and each one's `--help` exits 0.
+/// `session` and `guard` are run by systemd and Claude Code, so their `--help` is refused on
+/// purpose (it must never answer for them): the tool's help names them instead.
+#[test]
+fn help_names_every_command() {
+    let commands = documented_commands();
+    assert!(commands.len() >= 30, "the table was not read: {commands:?}");
+    let (ok, top) = help_of(&[]);
+    assert!(ok);
+    for path in &commands {
+        let name = path.join(" ");
+        if path[0] == "session" || path[0] == "guard" {
+            assert!(top.contains(&format!("`factoryctl {name}`")), "{name}");
+            continue;
+        }
+        assert!(
+            top.lines()
+                .any(|l| l.trim_start().starts_with(&format!("{} ", path[0]))),
+            "`{name}` is not in factoryctl --help:\n{top}"
+        );
+        if path.len() > 1 {
+            let (ok, parent) = help_of(&path[..path.len() - 1]);
+            assert!(ok, "{name}");
+            assert!(
+                parent.lines().any(|l| l
+                    .trim_start()
+                    .starts_with(&format!("{} ", path[path.len() - 1]))),
+                "`{name}` is not in the help of its parent:\n{parent}"
+            );
+        }
+        let (ok, help) = help_of(path);
+        assert!(ok, "`factoryctl {name} --help` failed");
+        assert!(help.contains("Usage: factoryctl"), "{name}: {help}");
+    }
+}
+
+/// The exact words that end each command's first help line, saying who may run it.
+fn who_may_run(name: &str) -> Option<&'static str> {
+    const DRIVER: &str = "(run as the driver user)";
+    Some(match name {
+        "run background" | "run foreground" | "log show" | "log follow" | "watch text"
+        | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
+        | "stop abort" | "stage config" | "grant sessions" => DRIVER,
+        "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
+        "accept claude-version" | "init units" | "init credentials" | "init settings" => {
+            "(run as root)"
+        }
+        "init config ask" | "init config file" | "init accounts" => "run as root",
+        "status" => "run as the driver user (the GitHub part needs only gh)",
+        "rulings" => "run as the driver user (it needs only gh)",
+        "events" => "run as the driver user",
+        "doctor" => "run with sudo for the full check, or as the driver user for its part",
+        "list" | "version" | "info" | "setup" | "runbook" => "anyone may run it",
+        _ => return None,
+    })
+}
+
+/// Each command's help says who may run it, in the words of the table above, at the end of its
+/// first line. A command the table does not know fails, so a new one must be added to it.
+#[test]
+fn help_names_who_may_run_each_command() {
+    let mut checked = 0;
+    for path in documented_commands() {
+        if path[0] == "session" || path[0] == "guard" {
+            continue;
+        }
+        let name = path.join(" ");
+        let (_, help) = help_of(&path);
+        let first = help.lines().next().unwrap_or("");
+        match who_may_run(&name) {
+            Some(who) => {
+                assert!(
+                    first.ends_with(who),
+                    "`{name}` help should end its first line with {who:?}:\n{help}"
+                );
+                checked += 1;
+            }
+            // A command with modes is a heading: each mode's own help names who runs it.
+            None => assert!(
+                documented_commands()
+                    .iter()
+                    .any(|p| p.len() > path.len() && p[..path.len()] == path[..]),
+                "`{name}` has no who-may-run phrase in the table:\n{help}"
+            ),
+        }
+    }
+    assert!(checked >= 28, "only {checked} commands were checked");
+}

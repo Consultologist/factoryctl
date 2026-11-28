@@ -52,13 +52,12 @@ fn setup_without_build_lists_all_titles() {
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
     let titles = [
+        "The build's config",
         "The accounts",
-        "The groups and lingering",
+        "The admin's sudo",
         "SSH",
-        "No cron or at for the build user",
         "Git ignores bare repositories",
         "Claude Code, root-owned",
-        "The build's config",
         "The credentials: tokens and keys",
         "The checkouts, and the driver user's read access",
         "The session units",
@@ -67,7 +66,7 @@ fn setup_without_build_lists_all_titles() {
         "The template, and its first baseline",
         "GitHub: <owner>/<repo>",
         "Notifications",
-        "The runbook's names",
+        "The runbook",
         "The full check, then the first run",
     ];
     let mut lines = text.lines();

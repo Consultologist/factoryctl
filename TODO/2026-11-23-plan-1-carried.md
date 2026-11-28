@@ -27,6 +27,7 @@ deleted.
 - [ ] The guard's refusals beyond the table, the six readings of an edit path, and the accepted
       limits are written in [06, layer 4](../docs/06-safety.md#what-the-guard-refuses-beyond-the-table)
       as **Proposed**: confirm or change them.
+      Kept: see the 4d note (TODO/2026-11-27-plan-4d-carried.md).
 
 ## Fixed after plan 1 (follow-up pull request)
 
