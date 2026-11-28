@@ -14,10 +14,24 @@ GitHub, each item becomes an issue there and this file is deleted.
       to the account that pushes (the plan 2 note).
 - [ ] **Run a real `claude` with a long-lived token** (`FACTORYCTL_REAL_TOKEN=<path>
       tests/container/run.sh`, row 13 of plan 3c) (the 3c and 4b notes).
-- [ ] **Whether `run`, `status` and `rulings` should verify `/usr/bin/gh`** as `doctor` does
-      (`probe::verified`). They call `/usr/bin/gh` by its absolute path (Task 9, `BoundedGh`) but
-      do not check that it is the root-owned binary. Your decision; not built.
+- [x] **Whether `run`, `status` and `rulings` should verify `/usr/bin/gh`** as `doctor` does
+      (`probe::verified`). Done (owner, 2026-11-27): `run` checks it at startup, the `gh` row
+      after `claude version` (also a row of `doctor`'s run section); `status` and `rulings`, read-only
+      views, do not.
 - [ ] **Review the controller's rulings S1 to S12** below, and R5's name `stop_abort`.
+
+## Server checks after the merge, before plan 5
+
+Placeholders only: `<driver>` is the driver user, `<uid>` its user id, `<build>` a build. Do the first
+one first.
+
+| # | Check | How | If it fails |
+|---|---|---|---|
+| 1 | Real Claude Code, Node and Chromium under `PrivateDevices=yes` | start one short real session: `factoryctl run foreground <build>` on a small test build | switch the session unit to `TemporaryFileSystem=/dev/shm` (owner ruling R7's fallback) |
+| 2 | apt's spellings of true | set `on` and then `1` for `APT::Periodic::...`'s automatic-reboot key in a scratch file under `/etc/apt/apt.conf.d/`, run `apt-config dump \| grep -i Automatic-Reboot`, then remove the file | low stakes (the row only warns): make the row accept the spelling apt printed |
+| 3 | A lingering driver user gets `factoryctl-drivers` after a restart | `grep Groups /proc/$(pgrep -u <driver> -f 'systemd --user')/status` before and after `sudo systemctl restart user@<uid>.service` | change the printed advice (`init accounts`, `setup`) to say the user manager must be restarted or the account logged in again |
+| 4 | The stop timeout behind `KillMode=mixed` | `systemctl show factoryctl-driver@<build> -p TimeoutStopUSec` | if too short for a merge, set `TimeoutStopSec=` in the driver unit |
+| 5 | The `remote` and `automatic reboot` rows | `sudo factoryctl doctor <build>` | fix what the rows report |
 
 ## The build server, before the first real build
 
@@ -65,12 +79,13 @@ Each is *to verify* with the real thing; the container cannot show it (docs/10, 
 
 ## Kept in the code, not in a note
 
-- [ ] The silence watch's periodic path has no test of its own (a 3a ledger minor that the design's
-      lists did not name; the owner may drop it or have it tested).
+- [x] The silence watch's periodic path has no test of its own. Done (owner, 2026-11-27):
+      `silence_watch_periodic_path` in `tests/notify.rs`, through `SilenceWatch::start_every`.
 
-- [ ] `stop clear` written after the watch has cut a wait short turns a single failed gate or
+- [x] `stop clear` written after the watch has cut a wait short turns a single failed gate or
       tamper read into an owner stop (`github_error`, exit 3) without the usual three tries; not
-      unsafe.
+      unsafe. Decided (owner, 2026-11-27): kept as is; rare (stop abort then stop clear within about
+      2 s) and gives a resumable owner stop.
 - [x] `others_in_group` skips members in state Z or X. Done (plan 4d: Task 11,
       `live_pgrp_of_stat`).
 
