@@ -9,9 +9,10 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-27): plans 1, 2, 3a, 3b, 3c, 4a (`doctor`, `info`), 4b (`init`), 4c
-(`setup`) and 4d (the deferred work settled) built and merged; the server checks in the 4d note come
-next, then plan 5 (the `.deb` and the apt repository), not written yet.** The
+**Status (2026-11-28): plans 1, 2, 3a, 3b, 3c, 4a (`doctor`, `info`), 4b (`init`), 4c
+(`setup`), 4d (the deferred work settled) and 5 (the `.deb` and the packages repository) built and
+merged; next are the owner's steps to the first release (`v0.1.0`) in `docs/08-distribution.md`, then
+the first install on the server with the 4d note's server checks.** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -28,12 +29,13 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 4b | `init config ask\|file`, `init units`, `init credentials`, `init settings` (root only; never replaces a file without asking; the config gains `[guard] plugins` and `[home] credentials`; `doctor`'s `managed settings` row checks `enabledPlugins`). Tested in a container with systemd | built (subagent-driven), reviewed, merged (#27) (plan: `docs/superpowers/plans/2026-11-25-4b-init.md`; tested in an Ubuntu 26.04 container on 2026-11-26, 174 of 174 rows) |
 | 4c | `setup` (**prints** the server's setup steps for the admin to run, never acts; values filled from the build's config or left as placeholders; each step names the `doctor` row that checks it); the config gains `[home] deploy_keys`, and `doctor`'s `deploy key <repo>` row uses its alias. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#29) (plan: `docs/superpowers/plans/2026-11-26-4c-setup.md`; tested in an Ubuntu 26.04 container on 2026-11-26, 190 of 190 rows) |
 | 4d | settling the deferred work: every config path absolute and an `[accounts]` table (the loader reads no account), `init accounts`, the credentials folders at `0710 root:factoryctl-drivers`, managed-settings drop-ins refused, `accept claude-version`, `stop abort` and the driver's SIGTERM/SIGINT (the session service ends `claude` when the driver hangs up), a private IPC and `/dev/shm` per session, `runbook`, and the carried fixes, messages and help texts. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#31 design and plan, #32 build) (design: `docs/superpowers/specs/2026-11-26-4d-settle-design.md`; plan: `docs/superpowers/plans/2026-11-27-4d-settle.md`; tested in an Ubuntu 26.04 container on 2026-11-27, 233 rows pass and 1 skipped) |
-| 5 | the `.deb` and the apt repository | not written |
+| 5 | the `.deb` (cargo-deb: the binary, the driver's user unit, man pages from `clap_mangen`, bash/zsh/fish completions from `clap_complete`, the group from `sysusers.d`, the folders from creation-only `tmpfiles.d` lines, a purge that keeps the admin's data unless a debconf question is answered yes); a package test in a fresh Ubuntu 26.04 on every pull request; the release workflow (a tag on `main` → a draft, the `.deb`, the binary, `SHA256SUMS`, then published); `setup`'s first step; and the separate public `Consultologist/packages` repository, which fetches the releases, checks them, signs the index and deploys `packages.consultologist.ai`. Licence `AGPL-3.0-or-later` | built (subagent-driven), reviewed, merged (#36 plan, #37 build; Consultologist/packages #1) (plan: `docs/superpowers/plans/2026-11-28-5-package-and-publish.md`; package test 26 of 26 rows, publish test 29 of 29, on 2026-11-28; the release and publish workflows have not run for real yet) |
 
-What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`. Before plan 5, run the
-server checks listed in `TODO/2026-11-27-plan-4d-carried.md` (the `PrivateDevices=yes` session check
-first); then start plan 5 from `docs/08-distribution.md` and that note, which also carries every item
-still open from the earlier notes. The design's checks
+What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`. The newest is
+`TODO/2026-11-28-plan-5-carried.md`: the owner's steps to the first release (in full in
+`docs/08-distribution.md`), what is still to verify, and the rulings made during the build. The 4d
+note's server checks run at the first install from `packages.consultologist.ai`; it also carries
+every item still open from the earlier notes. The design's checks
 still to run are in `docs/10-open-questions.md`; the ones left need the server, the adapter, or
 GitHub Enterprise.
 
@@ -82,8 +84,8 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
   `Consultologist/packages` repository (which fetches the releases and holds the signing key) as an apt
   repository on GitHub Pages at `packages.consultologist.ai`, installed root-owned
   ([08](docs/08-distribution.md)). The licence is `AGPL-3.0-or-later`.
-- **This repository is private until it is ready,** then public (Pages and branch rulesets need a
-  public repository on GitHub's Free plan).
+- **This repository is public** (since 2026-11-28, under `AGPL-3.0-or-later`): the publish workflow
+  reads its releases, and branch rulesets need a public repository on GitHub's Free plan.
 - **M39 finishes on the bash tooling;** `factoryctl` starts with the next build ([09](docs/09-m39-handover.md)).
 - **Two users (three accounts with the admin):** the driver runs as a new driver user holding the
   only token that can merge, the stop file and the state; the sessions run as the build user
@@ -171,3 +173,4 @@ placeholders (`<admin>`, `<builder>`, `<driver>`, `<host>`) as the design does; 
 | `Consultologist/Consultologist-Blazor` | the app being built by M39; holds the live bash tooling (`scripts/m39-build/`, the runbook) | **No.** Those are protected paths of a running build; changes there are the owner's |
 | `Consultologist/vps-setup` (private) | how the build server is set up: accounts, SSH, herdr, GitHub access, toolchain, the bash helpers, `example.toml` with the real values | read it for server facts; it has its own agent and `CLAUDE.md` |
 | `Consultologist/factoryctl` (this) | the tool | yes |
+| `Consultologist/packages` (public, MIT) | the apt repository at `packages.consultologist.ai`: fetches the releases, checks them, signs the index with the apt key, deploys Pages | yes, through pull requests; it holds the signing key's subkey as its only secret |

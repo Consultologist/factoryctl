@@ -45,8 +45,9 @@ signing key: a project holds no key and no write access to it.
 - `cargo test`, with and without `--features panic-test` (the gate and guard tables of [06](06-safety.md))
 - the `package` job: `scripts/build-deb.sh` builds the `.deb` (cargo-deb 3.8.0), and `tests/package/`
   installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, reinstall, remove,
-  purge, the folders' modes). It does not test an upgrade from an older version: there is none
-  until the second release, so the first real upgrade (0.1.0 to 0.1.1) is *to verify*, so packaging breaks show before a release
+  purge, the folders' modes), so packaging breaks show before a release. It does not test an upgrade
+  from an older version: there is none until the second release, so the first real upgrade (0.1.0
+  to 0.1.1) is *to verify*
 
 ## Releases
 

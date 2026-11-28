@@ -33,7 +33,7 @@ In order. The exact commands are in [08, *The owner's steps to the first release
 
 - [ ] The first real upgrade (0.1.0 to 0.1.1): the package test covers a reinstall, not an upgrade.
 - [ ] That setting Pages' source creates the `github-pages` environment (step 3), as docs/08 expects.
-- [ ] The empty-passphrase subkey export (step 3): only the owner can do it, with the pinentry; the
+- [ ] The empty-passphrase subkey export (step 5): only the owner can do it, with the pinentry; the
       check is in docs/08.
 - [ ] Whether apt on the server uses `gpgv` or `sqv` for the signature, seen at the first
       `apt update` (apt 3.2.1 depends on `gpgv`; to verify).
