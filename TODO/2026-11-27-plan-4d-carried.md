@@ -1,7 +1,7 @@
 # Carried from plan 4d (2026-11-27)
 
-What plan 4d (settling the carried items) leaves for later. The next is plan 5, the `.deb` and the
-apt repository (start from `docs/08-distribution.md`). Every open line of the notes of plans 1, 2,
+What plan 4d (settling the carried items) leaves for later. Plan 5, the `.deb` and the
+apt repository, is built; its note is `TODO/2026-11-28-plan-5-carried.md`. Every open line of the notes of plans 1, 2,
 3a, 3b, 3c, 4a, 4b and 4c is ticked: `Done (plan 4d: Task <n>)`, `Dropped (plan 4d): <reason>`, or
 `Kept: see the 4d note`, which means it is in this note. When the `factoryctl` repository is on
 GitHub, each item becomes an issue there and this file is deleted.
@@ -20,7 +20,7 @@ GitHub, each item becomes an issue there and this file is deleted.
       views, do not.
 - [ ] **Review the controller's rulings S1 to S12** below, and R5's name `stop_abort`.
 
-## Server checks after the merge, before plan 5
+## Server checks at the first install (plan 5)
 
 Placeholders only: `<driver>` is the driver user, `<uid>` its user id, `<build>` a build. Do the first
 one first.

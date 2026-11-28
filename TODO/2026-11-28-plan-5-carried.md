@@ -13,9 +13,10 @@ In order. The exact commands are in [08, *The owner's steps to the first release
 (one source: do not copy them here).
 
 - [ ] 1. Make the apt key: a passphrase-protected primary and a signing subkey.
-- [ ] 2. Back up the primary (with its revocation certificate), offline, and delete its secret from
-      the laptop.
-- [ ] 3. Export only the signing subkey, with no passphrase, as the `APT_SIGNING_KEY` secret of the
+- [ ] 2. Back up the primary (with its revocation certificate) on an encrypted, offline medium.
+      The laptop's secrets are deleted only after step 3 has imported that backup and the backup
+      is checked (docs/08's order).
+- [ ] 3. Import the backup into a throwaway home and export only the signing subkey, with no passphrase, as the `APT_SIGNING_KEY` secret of the
       `github-pages` environment in `Consultologist/packages`.
 - [ ] 4. Restrict that environment to the `main` branch.
 - [ ] 5. Set Pages' source to GitHub Actions, with the domain `packages.consultologist.ai` (DNS and
@@ -32,6 +33,7 @@ In order. The exact commands are in [08, *The owner's steps to the first release
       check is in docs/08.
 - [ ] Whether apt on the server uses `gpgv` or `sqv` for the signature, seen at the first
       `apt update` (apt 3.2.1 depends on `gpgv`; to verify).
+- [ ] The first real publish's `InRelease` shows `digest algo 10` (`gpg --list-packets`).
 - [ ] The release and publish workflows' first real runs: neither has ever run end to end (both
       were checked with actionlint, shellcheck and tests in a container only).
 - [ ] CI's `package` job's first run: the branch is not yet pushed.
@@ -58,7 +60,8 @@ In order. The exact commands are in [08, *The owner's steps to the first release
 - **postrm uses `db_fset ... seen false`, not `db_reset`** (P11), and `db_purge` at the end of
   purge.
 - **The apt key** is a passphrase-protected primary kept offline, with a signing subkey in CI (P12).
-- **SHA-512** is set in the publish workflow's `conf/gpg.conf` (P13, P17).
+- **SHA-512** is set in the publish workflow's `conf/gpg.conf` (P13, P17); the digest check in the
+  publish test only guards the output, since RSA 4096 already defaults to SHA-512 on Ubuntu 26.04.
 - **A source with no release yet is skipped** with a log line (P15).
 - **Only the newest release is published** (P16): older versions are installable only from GitHub
   releases.
@@ -87,7 +90,8 @@ Each line ends with what it costs if wrong.
   explicitly.
 - **P12:** offline primary, CI signing subkey, the secret set with `gh secret set` from a file
   deleted after; `key.gpg` exported by the publish workflow. A few more steps for the owner.
-- **P13:** SHA-512 in the publish workflow's gpg.conf, checked in Task 6's test. SHA-256, which apt
+- **P13:** SHA-512 in the publish workflow's gpg.conf; Task 6's digest check guards the output
+  (RSA 4096 already defaults to SHA-512 on Ubuntu 26.04, P17). SHA-256, which apt
   accepts.
 - **P14:** `TODO/v2/release-signal.md` was written in Task 4 so docs/08's link resolves. None.
 - **P15:** a source with no usable release is skipped; the run fails only when no source yields a
