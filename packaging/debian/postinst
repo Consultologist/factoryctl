@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # cargo-deb 3.8.0 cannot ship empty folders with modes, so they are made here
+        # when missing; an existing folder keeps its owner and mode.
+        [ -d /etc/factoryctl ] || install -d -m 0755 -o root -g root /etc/factoryctl
+        [ -d /etc/factoryctl/builds ] || install -d -m 0755 -o root -g root /etc/factoryctl/builds
+        [ -d /var/lib/factoryctl ] || install -d -m 0700 -o root -g root /var/lib/factoryctl
+        # The group first, then the folders that name it (as debhelper's snippets do).
+        if [ -x "$(command -v systemd-sysusers)" ]; then
+            systemd-sysusers factoryctl.conf || true
+        fi
+        if [ -x "$(command -v systemd-tmpfiles)" ]; then
+            systemd-tmpfiles --create factoryctl.conf || true
+        fi
+        ;;
+esac
+
+exit 0

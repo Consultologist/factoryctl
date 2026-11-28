@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
+description = "Runs unattended agent builds on a GitHub repository: areas in order, each on its own branch, merged by a gate only when safe"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/Consultologist/factoryctl"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -32,3 +35,28 @@ panic = "unwind"
 [dev-dependencies]
 clap_complete = "4"
 clap_mangen = "0.3"
+
+[package.metadata.deb]
+maintainer = "Consultologist <noreply@consultologist.ai>"
+section = "admin"
+priority = "optional"
+depends = "git, gh, openssh-client"
+recommends = "jq"
+license-file = ["LICENSE", "0"]
+maintainer-scripts = "packaging/debian/"
+extended-description = "factoryctl runs unattended Claude Code builds on a GitHub repository, merging each area into an integration branch through a gate only when it is safe."
+assets = [
+    ["target/release/factoryctl", "usr/bin/", "755"],
+    ["packaging/systemd/factoryctl-driver@.service", "usr/lib/systemd/user/", "644"],
+    ["packaging/sysusers.d/factoryctl.conf", "usr/lib/sysusers.d/factoryctl.conf", "644"],
+    ["packaging/tmpfiles.d/factoryctl.conf", "usr/lib/tmpfiles.d/factoryctl.conf", "644"],
+    ["target/man/*.1", "usr/share/man/man1/", "644"],
+    ["README.md", "usr/share/doc/factoryctl/", "644"],
+    ["docs/*.md", "usr/share/doc/factoryctl/", "644"],
+    ["packaging/systemd/factoryctl-session@.socket.in", "usr/share/doc/factoryctl/examples/", "644"],
+    ["packaging/systemd/factoryctl-session@.service.in", "usr/share/doc/factoryctl/examples/", "644"],
+    ["packaging/examples/README", "usr/share/doc/factoryctl/examples/", "644"],
+    ["target/completions/factoryctl.bash", "usr/share/bash-completion/completions/factoryctl", "644"],
+    ["target/completions/_factoryctl", "usr/share/zsh/vendor-completions/", "644"],
+    ["target/completions/factoryctl.fish", "usr/share/fish/vendor_completions.d/", "644"],
+]

@@ -1,0 +1,42 @@
+#!/bin/sh
+set -e
+
+if [ -e /usr/share/debconf/confmodule ]; then
+    # shellcheck disable=SC1091
+    . /usr/share/debconf/confmodule
+fi
+
+keep() {
+    echo "factoryctl: kept /etc/factoryctl, /var/lib/factoryctl and the group factoryctl-drivers."
+    echo "To remove them: sudo rm -r /etc/factoryctl /var/lib/factoryctl && sudo groupdel factoryctl-drivers"
+}
+
+case "$1" in
+    purge)
+        answer=false
+        if command -v db_input >/dev/null 2>&1 || type db_input >/dev/null 2>&1; then
+            db_reset factoryctl/purge-data || true
+            db_input high factoryctl/purge-data || true
+            db_go || true
+            db_get factoryctl/purge-data || true
+            answer="${RET:-false}"
+        fi
+        if [ "$answer" = true ]; then
+            if pgrep -f '(^|/)factoryctl run ' >/dev/null 2>&1; then
+                echo "factoryctl: a build is running; nothing was removed."
+                keep
+            else
+                rm -rf /etc/factoryctl /var/lib/factoryctl
+                if getent group factoryctl-drivers >/dev/null 2>&1; then
+                    groupdel factoryctl-drivers || true
+                fi
+                echo "factoryctl: removed /etc/factoryctl, /var/lib/factoryctl and the group factoryctl-drivers."
+            fi
+        else
+            keep
+        fi
+        db_purge || true
+        ;;
+esac
+
+exit 0
