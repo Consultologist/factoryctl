@@ -32,15 +32,22 @@ In order. The exact commands are in [08, *The owner's steps to the first release
 ## Still to verify
 
 - [ ] The first real upgrade (0.1.0 to 0.1.1): the package test covers a reinstall, not an upgrade.
-- [ ] That setting Pages' source creates the `github-pages` environment (step 3), as docs/08 expects.
-- [ ] The empty-passphrase subkey export (step 5): only the owner can do it, with the pinentry; the
-      check is in docs/08.
+- [x] That setting Pages' source creates the `github-pages` environment (step 3), as docs/08 expects.
+      Done (2026-11-28): the environment exists, restricted to `main`; Pages builds from the
+      workflow, with `packages.consultologist.ai` and HTTPS enforced.
+- [x] The empty-passphrase subkey export (step 5): only the owner can do it, with the pinentry; the
+      check is in docs/08. Done (2026-11-28): the first publish signed unattended with it.
 - [ ] Whether apt on the server uses `gpgv` or `sqv` for the signature, seen at the first
       `apt update` (apt 3.2.1 depends on `gpgv`; to verify).
-- [ ] The first real publish's `InRelease` shows `digest algo 10` (`gpg --list-packets`).
-- [ ] The release and publish workflows' first real runs: neither has ever run end to end (both
-      were checked with actionlint, shellcheck and tests in a container only).
-- [ ] CI's `package` job's first run: the branch is not yet pushed.
+- [x] The first real publish signs with SHA-512. Done (2026-11-28): `gpg --list-packets Release.gpg`
+      shows `digest algo 10`, and `gpg --verbose --verify InRelease` (with `key.gpg` imported) shows
+      `digest algorithm SHA512` from the subkey. (`--list-packets` on the clearsigned `InRelease`
+      does not reach its signature, so it cannot show the digest; docs/08 says so.)
+- [x] The release and publish workflows' first real runs. Done (2026-11-28): the `v0.1.0` tag's
+      release run published the `.deb`, the binary and `SHA256SUMS` (all three match); the first
+      publish run deployed the site, whose `key.gpg`, signed `InRelease` and `Packages` (factoryctl
+      0.1.0-1, matching the release's checksum) are served at `packages.consultologist.ai`.
+- [x] CI's `package` job's first run. Done (2026-11-28): it passed on #37.
 
 ## Parked
 

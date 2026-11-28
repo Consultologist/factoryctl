@@ -142,7 +142,10 @@ the domain's verification are done). Other projects of the organisation can be l
   `github-pages` environment of `Consultologist/packages`, restricted to `main`. **The digest:** it is
   chosen by the gpg process that signs, so the publish workflow writes `personal-digest-preferences
   SHA512` and `cert-digest-algo SHA512` to the `gpg.conf` of the `GNUPGHOME` it signs in, and its
-  test checks the `InRelease` digest (`gpg --list-packets InRelease` shows `digest algo 10`). The
+  test checks the digest of the detached signature (`gpg --list-packets Release.gpg` shows `digest
+  algo 10`; `gpg --list-packets` on the clearsigned `InRelease` stops before its signature, so for
+  `InRelease` use `gpg --verbose --verify InRelease` with `key.gpg` imported, which prints `digest
+  algorithm SHA512`). Both were confirmed on the first publish (2026-11-28). The
   public half, `key.gpg` (unarmored), is exported by the publish workflow from that keyring and
   published with the site: nothing for the owner to upload. Not the owner's commit-signing key and
   not the build server's.
