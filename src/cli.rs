@@ -1,5 +1,5 @@
+use crate::commands::ColorChoice;
 use clap::{Parser, Subcommand, ValueEnum};
-use factoryctl::commands::ColorChoice;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Color {
@@ -284,4 +284,9 @@ pub enum RunMode {
     Background(RunArgs),
     /// Check, then run the driver in this terminal, printing its events until it ends; the build runs at once (run as the driver user)
     Foreground(RunArgs),
+}
+
+/// The whole command tree, for the man pages and the completions.
+pub fn command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
 }

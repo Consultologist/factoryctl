@@ -28,3 +28,7 @@ panic-test = []
 # The guard must never fail open: a panic is caught and turned into a refusal,
 # which needs unwinding. Never "abort". See docs/06-safety.md, layer 4.
 panic = "unwind"
+
+[dev-dependencies]
+clap_complete = "4"
+clap_mangen = "0.3"
