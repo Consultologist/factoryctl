@@ -52,6 +52,7 @@ fn setup_without_build_lists_all_titles() {
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).unwrap();
     let titles = [
+        "factoryctl itself",
         "The build's config",
         "The accounts",
         "The admin's sudo",

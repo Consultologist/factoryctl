@@ -1,4 +1,4 @@
-//! Steps 14 to 17: GitHub per repository, notifications, the runbook, the full check.
+//! Steps 15 to 18: GitHub per repository, notifications, the runbook, the full check.
 
 use super::{Check, Line, Notice, Step, Values};
 
@@ -10,7 +10,7 @@ fn cmd(c: String) -> Line {
     Line::Command(c)
 }
 
-/// Step 13 for repository number `i` of `n`.
+/// Step 14 for repository number `i` of `n`.
 fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     let limits = v.q(&format!("repos/{repo}/interaction-limits"));
     let perms = v.q(&format!("repos/{repo}/actions/permissions/workflow"));
@@ -54,7 +54,7 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
     }
     if i + 1 == n {
         lines.push(text(
-            "This ends the owner's gh login that step 7 began, so no session or later step can use it:",
+            "This ends the owner's gh login that step 8 began, so no session or later step can use it:",
         ));
         lines.push(cmd(format!(
             "gh auth logout --hostname github.com --user {}",
@@ -129,7 +129,7 @@ fn full_check(v: &Values) -> Step {
             text(&format!("As {d} (machinectl shell {d}@):", d = v.driver)),
             cmd(format!("factoryctl run background {n}")),
             text(
-                "Every row passes but session service, which waits for the first session to apply step 12's accept; run doctor again after the first session.",
+                "Every row passes but session service, which waits for the first session to apply step 13's accept; run doctor again after the first session.",
             ),
         ],
         check: Check::Not("this is the check".to_string()),
@@ -216,7 +216,7 @@ mod tests {
             .count();
         assert_eq!(n, 1);
         assert!(has(&all[3], "gh auth logout"));
-        assert!(has(&all[3], "that step 7 began"));
+        assert!(has(&all[3], "that step 8 began"));
     }
 
     #[test]

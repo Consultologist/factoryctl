@@ -86,7 +86,7 @@ pub struct Step {
     pub check: Check,
 }
 
-const PLACEHOLDER_NOTE: &str = "These are placeholders, for writing the build's config (step 1). Install it, then run factoryctl setup <build>: every step is then filled in from it.";
+const PLACEHOLDER_NOTE: &str = "These are placeholders, for writing the build's config (step 2). Install it, then run factoryctl setup <build>: every step is then filled in from it.";
 
 fn path_text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -219,7 +219,7 @@ impl Values {
 
 /// The steps, in order.
 pub fn steps(v: &Values) -> Vec<Step> {
-    let mut all = vec![build::config_step(v)];
+    let mut all = vec![server::factoryctl_step(), build::config_step(v)];
     all.extend(server::steps(v));
     all.extend(build::before_caches(v));
     all.extend(server::caches(v));
@@ -436,7 +436,7 @@ mod tests {
             "factoryctl setup <build>: the one-time steps, in order. Nothing here is run for you.\n\n{PLACEHOLDER_NOTE}\n"
         );
         assert_eq!(text, want);
-        assert!(text.contains("for writing the build's config (step 1)"));
+        assert!(text.contains("for writing the build's config (step 2)"));
     }
 
     #[test]
@@ -476,6 +476,7 @@ mod tests {
     #[test]
     fn all_titles_in_order() {
         let want = [
+            "factoryctl itself",
             "The build's config",
             "The accounts",
             "The admin's sudo",
@@ -597,6 +598,8 @@ mod tests {
         const PREFIXES: &[&str] = &[
             "sudo ",
             "echo ",
+            "curl ",
+            "(type -p wget ",
             "printf ",
             "gh ",
             "{ gh api meta ",

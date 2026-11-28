@@ -1707,7 +1707,7 @@ RAN_STEPS=("Git ignores bare repositories" "The credentials: tokens and keys (th
     "The checkouts, and the driver user's read access (the ACL lines only)" "The session units"
     "The managed settings")
 MADE_ELSEWHERE=("The build's config" "The accounts")
-NOT_RUN_STEPS=("The admin's sudo" "SSH" "Claude Code, root-owned" "Caches and toolchains, root-owned"
+NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "SSH" "Claude Code, root-owned" "Caches and toolchains, root-owned"
     "The template, and its first baseline" "GitHub: *" "Notifications" "The runbook"
     "The full check, then the first run")
 say "   not run here (S4):"
