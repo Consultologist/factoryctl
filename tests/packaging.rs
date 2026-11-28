@@ -226,3 +226,23 @@ fn license_field() {
         "AGPL-3.0-or-later"
     );
 }
+
+#[test]
+fn changelog_top_version_is_the_cargo_version() {
+    let cargo = read("Cargo.toml");
+    let version = cargo
+        .lines()
+        .skip_while(|l| l.trim() != "[package]")
+        .find_map(|l| {
+            l.strip_prefix("version = \"")?
+                .strip_suffix('"')
+                .map(String::from)
+        })
+        .expect("version in Cargo.toml");
+    let changelog = read("packaging/changelog");
+    let top = changelog.lines().next().unwrap_or("");
+    assert!(
+        top.starts_with(&format!("factoryctl ({version}-1) ")),
+        "packaging/changelog's top entry must be {version}-1, found: {top}"
+    );
+}
