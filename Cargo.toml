@@ -44,6 +44,7 @@ depends = "$auto, git, gh, openssh-client, procps, systemd, debconf (>= 0.5) | d
 recommends = "jq"
 license-file = ["LICENSE", "0"]
 maintainer-scripts = "packaging/debian/"
+changelog = "packaging/changelog"
 extended-description = "factoryctl runs unattended Claude Code builds on a GitHub repository, merging each area into an integration branch through a gate only when it is safe."
 assets = [
     ["target/release/factoryctl", "usr/bin/", "755"],
