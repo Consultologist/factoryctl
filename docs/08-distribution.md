@@ -33,7 +33,7 @@ signing key: a project holds no key and no write access to it.
 | | |
 |---|---|
 | name | `Consultologist/factoryctl` (**Decided**) |
-| visibility | **Decided:** **private** until it is ready, then public: on GitHub's Free plan, GitHub Pages and branch rulesets both need a public repository |
+| visibility | **Decided:** public (made public by the owner on 2026-11-28). The publish workflow in `packages` reads this repository's releases with its own `GITHUB_TOKEN`, which cannot list another repository's private releases; and on GitHub's Free plan branch rulesets need a public repository |
 | licence | **Decided (2026-11-28):** `AGPL-3.0-or-later` (`LICENSE`) |
 | `main` | protected by a ruleset: pull request, required checks, no force push |
 | layout | a single crate; `docs/` (these documents); `packaging/` (what the `.deb` installs); `scripts/build-deb.sh`; `.github/workflows/` |
@@ -44,14 +44,17 @@ signing key: a project holds no key and no write access to it.
 - `cargo clippy --all-targets -- -D warnings`, with and without `--features panic-test`
 - `cargo test`, with and without `--features panic-test` (the gate and guard tables of [06](06-safety.md))
 - the `package` job: `scripts/build-deb.sh` builds the `.deb` (cargo-deb 3.8.0), and `tests/package/`
-  installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, upgrade, remove,
-  purge, the folders' modes), so packaging breaks show before a release
+  installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, reinstall, remove,
+  purge, the folders' modes). It does not test an upgrade from an older version: there is none
+  until the second release, so the first real upgrade (0.1.0 to 0.1.1) is *to verify*, so packaging breaks show before a release
 
 ## Releases
 
 - **Versioning: semantic versioning** (`v0.1.0`, …), **Decided (2026-11-23)**, over the date-based
   tags the app uses: servers compare versions through apt, and a breaking change should be visible
   in the number before anyone upgrades ([below](#what-counts-as-breaking)).
+- **Bumping the version** means a new first entry in `packaging/changelog` (`factoryctl (<version>-1) …`)
+  in the same change as `Cargo.toml`'s `version`; a test (`tests/packaging.rs`) fails when they differ.
 - **Tags are the owner's**, one per release, on `main`. GitHub immutable releases mean a tag can
   never be reused: a fix is a new version.
 - **The release workflow refuses before making anything** when the tag is not `v<Cargo.toml
@@ -184,11 +187,18 @@ Nothing here can be done by an agent: each needs the owner's account, key or wor
      together with the revocation certificate gpg wrote when it made the key, under
      `~/.gnupg/openpgp-revocs.d/<fingerprint>.rev`. Keep the two together. Without the primary,
      nothing can renew, replace or revoke the subkey.
-   - Step 3 imports `apt-primary.asc`; once step 3 is done, and the backup is checked, `shred -u` it
+   - Step 5 imports `apt-primary.asc`; once step 5 is done, and the backup is checked, `shred -u` it
      and run `gpg --delete-secret-keys <fingerprint>` on the laptop. That removes the primary's and the
      subkey's secrets from the keyring; the public key stays. When a subkey must be renewed or
      revoked, import the backup again (`gpg --import`), do it, and delete the secrets again.
-3. **Put only the signing subkey's secret in CI,** with no passphrase on that export, since the
+3. **Set Pages' source to GitHub Actions**, with the domain `packages.consultologist.ai`. This is
+   what creates the `github-pages` environment, which the next two steps need (the API answers 404
+   for an environment that does not exist yet, *to verify*; if the environment is not in the
+   repository's Settings after this step, create it with `gh api -X PUT
+   repos/Consultologist/packages/environments/github-pages`).
+4. **Restrict the `github-pages` environment to `main`** (a deployment branch rule), in
+   `Consultologist/packages`.
+5. **Put only the signing subkey's secret in CI,** with no passphrase on that export, since the
    workflow signs unattended. Do it in a throwaway `GNUPGHOME` on a tmpfs, so that the primary's
    passphrase is never removed: `tmp=$(mktemp -d -p /dev/shm); export GNUPGHOME=$tmp`, import the
    primary's secret there (`gpg --import apt-primary.asc`), run `gpg --edit-key <fingerprint>`,
@@ -209,15 +219,13 @@ Nothing here can be done by an agent: each needs the owner's account, key or wor
    every file is shredded, not just unlinked. *To verify* by the owner
    before relying on it: in an empty `GNUPGHOME`, import the file and run `gpg --pinentry-mode error
    --local-user <subkey-id>! --clearsign` on a file; it must sign without asking for anything.
-4. **Restrict the `github-pages` environment to `main`** (a deployment branch rule), in
-   `Consultologist/packages`.
-5. **Set Pages' source to GitHub Actions**, with the domain `packages.consultologist.ai`.
-6. **Merge both pull requests** (factoryctl's and `packages`'), and run the publish workflow once by
-   hand (`gh workflow run publish --repo Consultologist/packages`). **Then enforce HTTPS** in Pages:
-   the certificate exists only once the site has been published at the domain, so the option is not
-   there before.
+6. **Merge both pull requests** (factoryctl's and `packages`'). Do not run the publish workflow
+   yet: with no release it fails by design ("no source yielded any package"), and nothing is
+   deployed.
 7. **Tag `v0.1.0` on `main`** (`git tag -s v0.1.0`), push the tag, and when the release is made run
-   the publish workflow by hand again.
+   the publish workflow by hand (`gh workflow run publish --repo Consultologist/packages`).
+   **Then enforce HTTPS** in Pages: the certificate exists only once the site has been published at
+   the domain, so the option is not there before this first successful publish.
 8. **Install on the server** with `setup`'s first step, then run the server checks 1, 3, 4 and 5 of
    `TODO/2026-11-27-plan-4d-carried.md` (the `PrivateDevices=yes` session check first).
 

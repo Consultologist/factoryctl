@@ -14,21 +14,25 @@ In order. The exact commands are in [08, *The owner's steps to the first release
 
 - [ ] 1. Make the apt key: a passphrase-protected primary and a signing subkey.
 - [ ] 2. Back up the primary (with its revocation certificate) on an encrypted, offline medium.
-      The laptop's secrets are deleted only after step 3 has imported that backup and the backup
+      The laptop's secrets are deleted only after step 5 has imported that backup and the backup
       is checked (docs/08's order).
-- [ ] 3. Import the backup into a throwaway home and export only the signing subkey, with no passphrase, as the `APT_SIGNING_KEY` secret of the
-      `github-pages` environment in `Consultologist/packages`.
+- [ ] 3. Set Pages' source to GitHub Actions, with the domain `packages.consultologist.ai` (DNS and
+      verification were done 2026-11-28). This creates the `github-pages` environment.
 - [ ] 4. Restrict that environment to the `main` branch.
-- [ ] 5. Set Pages' source to GitHub Actions, with the domain `packages.consultologist.ai` (DNS and
-      verification were done 2026-11-28).
-- [ ] 6. Merge both pull requests (factoryctl's and `packages`'), run `publish` once by hand, then
+- [ ] 5. Import the backup into a throwaway home and export only the signing subkey, with no
+      passphrase, as the `APT_SIGNING_KEY` secret of the `github-pages` environment in
+      `Consultologist/packages`.
+- [ ] 6. Merge both pull requests (factoryctl's and `packages`'). Do not run `publish` yet: it fails
+      until a release exists.
+- [ ] 7. Tag `v0.1.0` on `main` (signed), push it, and when the release exists run `publish`; then
       enforce HTTPS.
-- [ ] 7. Tag `v0.1.0` on `main` (signed), push it, and when the release exists run `publish` again.
 - [ ] 8. Install on the server (`setup`'s first step), then run server checks 1, 3, 4 and 5 of
       [the 4d note](2026-11-27-plan-4d-carried.md), check 1 first.
 
 ## Still to verify
 
+- [ ] The first real upgrade (0.1.0 to 0.1.1): the package test covers a reinstall, not an upgrade.
+- [ ] That setting Pages' source creates the `github-pages` environment (step 3), as docs/08 expects.
 - [ ] The empty-passphrase subkey export (step 3): only the owner can do it, with the pinentry; the
       check is in docs/08.
 - [ ] Whether apt on the server uses `gpgv` or `sqv` for the signature, seen at the first
@@ -101,6 +105,12 @@ Each line ends with what it costs if wrong.
   must start with the tag's `X.Y.Z`. Older versions not installable from apt.
 - **P17:** the three gpg.conf lines are in a tracked `conf/gpg.conf` used by the workflow and the
   test. None.
+
+## For the post-merge CLAUDE.md pull request
+
+- The "This repository is private until it is ready" line (Decided, in one place) says public now:
+  the owner made `Consultologist/factoryctl` public on 2026-11-28. Also `reference/github-notes.md:41`.
+- The status table and the plan 5 row (built, merged).
 
 ## Left in the 4d note
 
