@@ -274,6 +274,30 @@ The container was privileged, with its own cgroup namespace; the server's own sy
 may differ in detail, so `doctor`'s "session service" check makes a test request on the server
 itself.
 
+### User namespaces stay restricted
+
+Where an ordinary user can make a user namespace, a session can cover `/etc/claude-code` with an
+empty folder of its own. A second `claude` started there would not see the managed settings, and so
+would run without the guard (the cover was tried in a container with plain commands on 2026-11-30,
+not with Claude Code). Ubuntu can restrict this. Check it on the server, as any user (it only reads):
+
+```sh
+sysctl kernel.apparmor_restrict_unprivileged_userns
+```
+
+A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`; the build server shows `1` (2026-11-30).
+
+- **If it is `0`,** find out what set it, and why, before changing anything. It is one setting for the
+  whole server: `grep -rs apparmor_restrict_unprivileged_userns /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/local/lib/sysctl.d /usr/lib/sysctl.d`.
+- **If it does not exist,** this kernel does not have this restriction. Find out what else limits user
+  namespaces there before running a build.
+- **Never set it to `0` to make a program work,** such as Chromium's sandbox: that weakens every
+  account.
+
+`1` does not prove that the cover fails: an AppArmor profile can still allow namespaces to the
+programs it names. *To verify* from inside a real session. No `doctor` row reads the setting. From
+0.1.1, `factoryctl setup` prints the check in its step "The session units" (0.1.0 does not).
+
 ### Why the user is fixed per service
 
 **Decided (2026-11-23).** Each session service's user is a setting of the service: its unit's
@@ -457,8 +481,8 @@ To show running areas as herdr agents, a herdr adapter reads `factoryctl events`
 | **Git over SSH, one deploy key per repository** | since plan 3c, `/etc/factoryctl/credentials/<build>/ssh/<alias>` (root `0600`), placed at `~/.ssh/<alias>` in each session; registered on that repository with write access; an SSH host alias `<alias>` per key, in the template's `.ssh/config`. **Decided (the owner, 2026-11-26):** the alias is the one `[home] deploy_keys` names for the repository ([05](05-configuration.md#home)); `github-<repo>` is only an example, and `doctor`'s `deploy key <repo>` row connects through the configured alias | a leaked key reaches one repository |
 | **URL rewriting** | `url."git@<alias>:<org>/<repo>".insteadOf` for the `https://`, `git@` and `ssh://` forms, in the template's `.gitconfig` | submodules (whose `.gitmodules` use https) fetch and push through the right key |
 | **GitHub's host keys** | taken from `https://api.github.com/meta` into the template's `.ssh/known_hosts` (ssh may add more keys to a session's copy, which vanishes) | not trusted on first use |
-| **The session token** (`<builder>`'s `gh`; since plan 3c the credential `gh-token`, given to `claude` as `GH_TOKEN`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents, Metadata and Checks: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets or Actions at all | issues, comments, labels, opening PRs, reading checks |
-| **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata and Checks: read (Metadata covers the branch rules and rulesets: *confirmed*); **read-only** Administration, Secrets and Actions (**Decided**, question 21) | merges, the `built` label and comment, creating the integration branch; `doctor`'s checks of interaction limits (Administration), secrets (Secrets, names only) and environments (Actions) |
+| **The session token** (`<builder>`'s `gh`; since plan 3c the credential `gh-token`, given to `claude` as `GH_TOKEN`) | fine-grained, the build's repositories only; Issues and Pull requests: read and write; Contents and Metadata: read. **Cannot merge** (merging needs Contents write: *confirmed*). No Administration, Secrets or Actions at all. [The full list](#the-two-tokens-permissions) | issues, comments, labels, opening PRs, reading checks |
+| **The driver token** (`<driver>`'s `gh`) | fine-grained, the build's repositories only; Contents, Issues and Pull requests: read and write; Metadata: read (it covers the branch rules and rulesets: *confirmed*); **read-only** Administration, Secrets and Actions (**Decided**, question 21). [The full list](#the-two-tokens-permissions) | merges, the `built` label and comment, creating the integration branch; `doctor`'s checks of interaction limits (Administration), secrets (Secrets, names only) and environments (Actions) |
 | **Neither token** | **write** on Administration, Workflows, Secrets or Actions, or any organisation permission | a token that can change rulesets or secrets would undo the rest. A token cannot report its own permissions (*confirmed*), so this is a setup step to follow, not something `doctor` can prove |
 | **Organisation approval** | an organisation can require its owners to approve a fine-grained token, by default (*confirmed*); until then the token reads public resources only | approve both tokens before the first run |
 | **`gh` uses SSH for git** | `git_protocol: ssh` in the template's gh configuration | git operations go through the deploy keys, never the token |
@@ -470,6 +494,41 @@ The M39 clone script (`clone-consultologist-repos.sh`) did the keys, aliases, re
 for ten repositories, and printed the REST calls that register each key. `factoryctl setup <build>` prints the
 same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 14 for the repository settings); the
 script stays the reference for what M39 did.
+
+### The two tokens' permissions
+
+Both are fine-grained tokens of a machine account, never the owner's (question 25). For each:
+the resource owner is the organisation, repository access is **Only select repositories** with
+only the build's repositories (its content repositories too), and there is an expiry date.
+
+| Permission | Session token | Driver token | Why |
+|---|---|---|---|
+| **Contents** | read-only | **read and write** | merging needs write, so only the driver can merge; sessions push through the deploy keys |
+| **Issues** | read and write | read and write | issues, comments, labels |
+| **Pull requests** | read and write | read and write | opening pull requests (sessions); the driver's work on them |
+| **Metadata** | read-only | read-only | GitHub adds it to every token; it covers the branch rules and rulesets |
+| **Administration** | none | read-only | `doctor` reads the workflow permissions; the interaction limits need it too, but see below |
+| **Secrets** | none | read-only | `doctor` lists secrets (names only) |
+| **Actions** | none | read-only | `doctor` lists environments |
+| **Workflows** | none | none | neither token may change a workflow |
+| **Checks** | not offered | not offered | see below |
+| **Any other repository permission** | none | none | this includes Commit statuses, which is not a substitute for Checks |
+| **Any organisation permission** | none | none | |
+
+**Checks:** GitHub's form for a fine-grained token has no such permission (seen on 2026-11-29:
+searching "Checks" under **Add permissions** gives "No items available"). The gate reads check
+runs (`GET /repos/<owner>/<repo>/commits/<sha>/check-runs`). On a public repository that request
+answered `200` with no login (2026-11-29). The real driver token read it too,
+with no Checks permission (2026-11-29). *To verify:* whether any fine-grained token can read the
+check runs of a **private** repository.
+`factoryctl setup` 0.1.0 still prints Checks in its two token lines: skip it there.
+
+**Interaction limits:** GitHub lists both `GET .../interaction-limits` and
+`GET .../actions/permissions/workflow` under Administration: read. With the approved driver token
+of an account with the **Write** role, the second answered and the first gave **403** (2026-11-29);
+the owner's login could read it. *To verify:* whether the account's role is the cause. Never give
+the account Admin or Maintain for this: check the limits with the owner's login. `doctor` 0.1.0
+shows the 403 as a `✗`.
 
 ## Signing
 
