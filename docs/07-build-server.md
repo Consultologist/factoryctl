@@ -274,6 +274,30 @@ The container was privileged, with its own cgroup namespace; the server's own sy
 may differ in detail, so `doctor`'s "session service" check makes a test request on the server
 itself.
 
+### User namespaces stay restricted
+
+Where an ordinary user can make a user namespace, a session can cover `/etc/claude-code` with an
+empty folder of its own. A second `claude` started there would not see the managed settings, and so
+would run without the guard (the cover was tried in a container with plain commands on 2026-11-30,
+not with Claude Code). Ubuntu can restrict this. Check it on the server, as any user (it only reads):
+
+```sh
+sysctl kernel.apparmor_restrict_unprivileged_userns
+```
+
+A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`; the build server shows `1` (2026-11-30).
+
+- **If it is `0`,** find out what set it, and why, before changing anything. It is one setting for the
+  whole server: `grep -rs apparmor_restrict_unprivileged_userns /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/local/lib/sysctl.d /usr/lib/sysctl.d`.
+- **If it does not exist,** this kernel does not have this restriction. Find out what else limits user
+  namespaces there before running a build.
+- **Never set it to `0` to make a program work,** such as Chromium's sandbox: that weakens every
+  account.
+
+`1` does not prove that the cover fails: an AppArmor profile can still allow namespaces to the
+programs it names. *To verify* from inside a real session. No `doctor` row reads the setting. From
+0.1.1, `factoryctl setup` prints the check in its step "The session units" (0.1.0 does not).
+
 ### Why the user is fixed per service
 
 **Decided (2026-11-23).** Each session service's user is a setting of the service: its unit's
