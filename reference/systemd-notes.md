@@ -549,3 +549,63 @@ The container test (`tests/container/run.sh`, rows N0 to N3), Ubuntu 26.04.1, sy
 
 `Seccomp: 2` is not checked: other lines of the unit already add a filter, so it cannot fail. Real
 Claude Code, .NET, NuGet and Playwright's Chromium under the line: *to verify* on the server.
+
+## Tested 2026-12-02: no user manager, no system bus, no other process (0.2.0, Task 17)
+
+The container test (`tests/container/run.sh`, rows L1 to L9), Ubuntu 26.04, systemd 259.9-0ubuntu0.1,
+with the server's packages added to the image: `polkitd 127-2ubuntu1.1`, `libpam-systemd
+259.9-0ubuntu0.1`, `dbus-user-session 1.16.2-2ubuntu4` (`pkaction` for
+`org.freedesktop.login1.set-self-linger`: implicit any, inactive and active all `yes`). The real
+session unit with `TemporaryFileSystem=/run/user:ro`, `InaccessiblePaths=-/run/dbus` and
+`PrivatePIDs=yes`, privileged, no network, a stub `claude` whose actions are shell lines. The probe
+of each session lists `/proc`, the cgroup of each process it sees, every
+`/proc/<pid>/root/run/user/<uid>/bus` and `/proc/<pid>/root/run/dbus/system_bus_socket` it finds (and
+tries `systemd-run --user` and `loginctl enable-linger` through each), `/run/user`, `/run/dbus`,
+`loginctl enable-linger` with and without the name, `busctl --system list`, and `systemd-run --user`.
+
+| Row | What | Result (the session's raw lines, `act: ` dropped) |
+|---|---|---|
+| L7 | the control: a copy of the unit with only the three lines removed; no user manager | `pid1 /sbin/init`; 14 processes outside the unit seen (the container's own, `polkitd`, the driver's user manager); `linger-via <pid> rc=0` through the `/proc/<pid>/root` of root's processes; `linger-self rc=1 Could not enable linger: No such device or address` (no logind session) but `linger-name rc=0`: the linger file was made and `user@<uid>.service` was `active` after |
+| L7 | the same, with a user manager and a job in it started by root first | `procs 18 outside 14 via yes`, `linger-via … rc=0`, and `userrun rc=0 Running as unit: l-escape.service` |
+| L1 | the real unit, no user manager | `pid1 /usr/bin/factoryctl session`; `procs 4 outside 0 via no`; `run-user []`; `run-dbus [ls: cannot open directory '/run/dbus': Permission denied ]`; `linger-self` and `linger-name rc=1 Failed to connect to system scope bus via local transport: Operation not permitted`; `userrun rc=1 Failed to connect to user scope bus via local transport: No such file or directory`; no linger file, no user manager and no `sleep 777` after |
+| L2 | a user manager and a job in it (`systemd-run --user -M <builder>@ … sleep 900`) started by root before the session (the root step replaced by a drop-in that says ready, since it now refuses that session: L5) | the same lines as L1: `procs 4 outside 0 via no`, no route through `/proc`, the buses unreachable; nothing outlived it |
+| L3 | the same, the manager and its job started while the session waited | the same lines as L1 |
+| L4 | the system bus's socket made again while the session waited (`systemctl stop dbus.service dbus.socket; systemctl start dbus.socket dbus.service; systemctl restart systemd-logind`) | `run-dbus [ls: cannot open directory '/run/dbus': Permission denied ]`, `system-bus Failed to connect to system scope bus via local transport: Operation not permitted`, lingering refused; outside the session the bus worked again |
+| L5 | `doctor`, `run` and the root step with `user@<uid>.service` active, with the linger file alone, and with neither | the root step: `factoryctl: refused the build user builder has a user manager: user@1001.service is active. …` and `… lingers (/var/lib/systemd/linger/builder): … Run: sudo loginctl disable-linger builder`; `doctor`'s `✗ user manager` with the same text, `run`'s refusal too; with neither, `✓ user manager` and the session ran |
+| L6 | a signed commit in the session; `systemctl stop` of a running session | `signed U L6: signed`, its `gpg-agent` a process of the session's own namespace (pid 5); the unit gone 0.2 s after `systemctl stop`, the last line `factoryctl: exit 143`, no process of the build user left |
+| L8 | `varlinkctl list-methods` on each `/run/systemd/io.systemd.*` the session sees | see below |
+| L9 | process 1, a `SIGTERM` to it alone, an orphan | inside, `pid1 /usr/bin/factoryctl session`, `claude` pid 22, its actions' shell 23; the unit's `MainPID` was `/usr/bin/factoryctl session` with `NSpid: <host pid> 1`; an orphaned `sleep 1` had `PPid` 1 and was reaped (`orphan 55 reaped`); `kill -TERM <MainPID>` ended the unit in 0.2 s, the last line `factoryctl: exit 143` (the hang-up's path: `SIGTERM` to `claude`'s group), no process left |
+
+**L8, systemd's other sockets** (the real unit, 2026-12-02): the session sees
+`io.systemd.AskPassword` (`Ask`), `io.systemd.Credentials` (`Decrypt`, `Encrypt`),
+`io.systemd.FactoryReset` (`CanRequestFactoryReset`, `GetFactoryResetMode`), `io.systemd.Hostname`
+(`Describe`, and `io.systemd.service.*`: `GetEnvironment`, `Ping`, `Reload`, `SetLogLevel`),
+`io.systemd.Login` (`CreateSession`, `ReleaseSession`, `io.systemd.service.*`),
+`io.systemd.ManagedOOM` and `io.systemd.Manager` (both: `io.systemd.ManagedOOM.SubscribeManagedOOMCGroups`,
+`io.systemd.Manager.Describe`, `Reexecute`, `Reload`, `io.systemd.Unit.List`,
+`io.systemd.UserDatabase.GetGroupRecord`, `GetMemberships`, `GetUserRecord`, `io.systemd.service.*`),
+and cannot connect to `io.systemd.MuteConsole` or `io.systemd.sysext` (`Permission denied`).
+`CreateSession` with `{}`: `Invalid argument {"parameter":"UID"}`; with the parameters pam_systemd
+gives (its own `UID`, `Service`, `Type` `unspecified`, `Class` `user` and then `manager`):
+`Method call io.systemd.Login.CreateSession() failed: Permission denied`, and logind listed no session
+of the build user after. `io.systemd.Manager.Reload`: `io.systemd.InteractiveAuthenticationRequired`
+(`Reexecute` was not called, so that, were it allowed, the container's systemd would not be
+re-executed under the later rows). `systemctl --machine=builder@.host --user is-system-running`: `Failed to connect to system scope bus
+via machine transport: Protocol error`. None of these started a process outside the unit, turned
+lingering on or started a user manager: after L8 there was no linger file, no user manager, no logind
+session and no process of the build user.
+
+**In the container, a user manager started again at once does not start** (systemd 259.9): with
+`loginctl terminate-user` and `systemctl stop user@<uid>.service` just done, a `systemctl start
+user@<uid>.service` hung for its 90 s start timeout: logind, still ending the old user, failed to stop
+`user-runtime-dir@<uid>.service` ("Transaction … is destructive") and removed the new manager's
+session. The test's cleanup stops both units and waits until `loginctl show-user` no longer knows the
+user. Not a factoryctl matter; noted so the rows are not misread.
+
+**`factoryctl session` as process 1** (decision 15): a namespace's process 1 gets only the signals
+it has a handler for, and from an ancestor namespace `SIGKILL` and `SIGSTOP` too (pid_namespaces(7)),
+so the wrapper installs handlers for `SIGTERM`, `SIGINT` and `SIGHUP` first thing; orphans of the
+session come to it, and it reaps them between its waits (`waitid(P_ALL, WNOWAIT)` to peek, then by
+pid, never `claude`'s or a running capture's). `systemctl stop` sends `SIGTERM` to every process of
+the unit (`KillMode=control-group`), so `claude` ends either way (L6); a `SIGTERM` to the wrapper
+alone is what needs the handler (L9).

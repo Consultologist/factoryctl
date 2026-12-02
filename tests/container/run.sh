@@ -338,7 +338,10 @@ done > /tmp/clone-ssh-config
 cp "$T/.ssh/known_hosts" /tmp/clone-known-hosts
 chmod 0644 /tmp/clone-ssh-config /tmp/clone-known-hosts
 for _ in $(seq 1 30); do ss -ltn | grep -q ':22 ' && break; sleep 0.5; done
-su builder -c 'set -e; cd ~/Projects; export GIT_SSH_COMMAND="ssh -F /tmp/clone-ssh-config";
+# setpriv, not su: no PAM session, so no user manager for the build user (0.2.0, Task 17: a login
+# starts one, and the root step and run then refuse every session).
+setpriv --reuid builder --regid "$(id -g builder)" --init-groups env HOME=/home/builder USER=builder LOGNAME=builder \
+    sh -c 'set -e; cd ~/Projects; export GIT_SSH_COMMAND="ssh -F /tmp/clone-ssh-config";
     git clone -q git@github-m39:example/m39.git m39; git clone -q git@github-Repo.x:example/Repo.x.git Repo.x'
 rm -f /tmp/clone-key-* /tmp/clone-ssh-config /tmp/clone-known-hosts
 
@@ -1628,8 +1631,10 @@ check "W. sudo from a session: refused, its message naming the \"no new privileg
     w_reason sudo /usr/bin/sudo 'The "no new privileges" flag is set'
 check "W. the session socket from a session: refused (connect: Permission denied)" \
     w_reason socket /usr/bin/socat "Permission denied"
-check "W. systemd-run on the system manager from a session: refused (Access denied)" \
-    w_reason systemd-run /usr/bin/systemd-run "Failed to start transient service unit: Access denied"
+# Since Task 17 the session has no system bus at all (/run/dbus is inaccessible): refused before
+# polkit is asked.
+check "W. systemd-run on the system manager from a session: refused (no system bus: Failed to connect to system scope bus)" \
+    w_reason systemd-run /usr/bin/systemd-run "Failed to connect to system scope bus"
 check "W. after the session: no process of builder" no_builder_processes
 
 as_root 'rm -rf /etc/claude-code'
@@ -1762,6 +1767,359 @@ check "N3. the root step and the exit line still run: ready first, factoryctl: e
     sh -c "[ \"\$(head -n1 '$WORK/n1.out')\" = 'factoryctl: ready' ] && [ \"\$(tail -n1 '$WORK/n1.out')\" = 'factoryctl: exit 0' ] && grep -q '\"subtype\":\"init\"' '$WORK/n1.out' && grep -qF '\"result\":\"stub\"' '$WORK/n1.out'"
 n_clean
 # The sessions' mount point, made by the unit, is removed as after O1.
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# L1 to L9 (0.2.0 plan, Task 17): no user manager, no system bus and no other process from a
+# session: the unit's TemporaryFileSystem=/run/user:ro, InaccessiblePaths=-/run/dbus and
+# PrivatePIDs=yes, with the server's polkit, PAM and D-Bus session packages (polkit lets any user
+# turn its own lingering on, as on the server). L7, the control, runs first: a copy of the unit
+# with only those three lines removed, where lingering and the /proc route work; if they did not,
+# the rows that rely on it are SKIPs, never passes. The rows that need a user manager running
+# when the session starts (L2, and L7's /proc route) replace the root step with a drop-in that
+# only says ready, since the root step now refuses that session (L5): the unit's sandbox is
+# unchanged. Everything is put back after each row (l_clean).
+say "== user managers, the system bus and other processes (L1 to L9)"
+say "   packages: $(in_c dpkg-query -W -f='${Package} ${Version}; ' polkitd libpam-systemd dbus-user-session systemd)"
+say "   services: polkit $(in_c systemctl is-active polkit 2>&1 || true), logind $(in_c systemctl is-active systemd-logind 2>&1 || true), dbus $(in_c systemctl is-active dbus 2>&1 || true)"
+say "   set-self-linger: $(in_c sh -c 'pkaction --verbose --action-id org.freedesktop.login1.set-self-linger 2>&1 | grep -i implicit | tr -s " " | tr "\n" ";"' || true)"
+say "   the PAM files of su and sudo, for pam_systemd: $(in_c sh -c 'grep -l pam_systemd /etc/pam.d/* 2>/dev/null | tr "\n" " "; echo; grep -E "^[^#].*(include|pam_systemd)" /etc/pam.d/sudo /etc/pam.d/sudo-i /etc/pam.d/su 2>/dev/null | tr "\n" ";"' || true)"
+BUID=$(in_c id -u builder)
+L_UNIT=/etc/systemd/system/factoryctl-session-m39@.service
+L_MARK=/home/builder/Projects/.l-
+l_clean() { # no lingering, no user manager and no process of builder; no gate, no bypass
+    as_root "rm -f /etc/stub-l-gate $DROPINS/zz-l-bypass.conf; systemctl daemon-reload
+        loginctl disable-linger builder 2>/dev/null; rm -f /var/lib/systemd/linger/builder
+        loginctl terminate-user builder 2>/dev/null
+        # both, and then until logind has forgotten the user: a manager started while logind still
+        # ends the last one loses its session to it and never gets ready (a start timeout, seen in
+        # this container, systemd 259.9)
+        systemctl stop user@$BUID.service user-runtime-dir@$BUID.service 2>/dev/null
+        systemctl reset-failed user@$BUID.service user-runtime-dir@$BUID.service 2>/dev/null
+        for _ in \$(seq 1 50); do pgrep -u builder >/dev/null || break; sleep 0.2; done
+        pkill -KILL -u builder 2>/dev/null
+        for _ in \$(seq 1 100); do loginctl show-user builder >/dev/null 2>&1 || systemctl is-active -q user-$BUID.slice || break; sleep 0.1; done
+        sleep 1; rm -f ${L_MARK}*; true"
+}
+no_linger() { ! in_c test -e /var/lib/systemd/linger/builder; }
+manager_state() { in_c systemctl is-active "user@$BUID.service" 2>/dev/null || true; }
+no_manager() { case $(manager_state) in inactive | failed | unknown) return 0 ;; *) return 1 ;; esac; }
+# A user manager and a job in it, started by root, as a login (or lingering) would.
+l_manager() {
+    as_root "systemctl start user@$BUID.service && systemd-run --user -M builder@ --unit=l-outside-job /usr/bin/sleep 900 >/dev/null 2>&1; sleep 1"
+    say "   the build user's manager: $(manager_state); its processes: $(in_c sh -c 'pgrep -u builder -a | tr "\n" ";"')"
+}
+l_bypass() { # the root step replaced by a line that says ready (the unit's sandbox unchanged)
+    docker exec -i "$NAME" sh -c "cat > $DROPINS/zz-l-bypass.conf && systemctl daemon-reload" <<'EOF'
+[Service]
+ExecStartPre=
+ExecStartPre=+/usr/bin/printf "factoryctl: ready\n"
+EOF
+}
+# l_gated <name> <what>: with the gate on, the session <name> started in the background;
+# once it is waiting, <what> runs as root, then the gate opens and the session goes on.
+l_gated() {
+    local name=$1 what=$2 pid
+    as_root "touch /etc/stub-l-gate; rm -f ${L_MARK}ready ${L_MARK}go"
+    session "$name" &
+    pid=$!
+    for _ in $(seq 1 300); do in_c test -e "${L_MARK}ready" && break; sleep 0.1; done
+    as_root "$what" 2>&1 | sed "s/^/   $name host: /" || true
+    as_root "touch ${L_MARK}go"
+    wait "$pid" || true
+    as_root "rm -f /etc/stub-l-gate"
+}
+# The session's probe: what it sees of processes outside its unit (and their /proc/<pid>/root),
+# of /run/user and /run/dbus; lingering asked for with and without the name; the user manager
+# tried directly and through every process seen; and a process of its own left behind.
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+U=$(id -u); ME=$(id -un); MYCG=$(grep ^0:: /proc/self/cgroup)
+if [ -e /etc/stub-l-gate ]; then
+    touch "$HOME/Projects/.l-ready"
+    for _ in $(seq 1 600); do [ -e "$HOME/Projects/.l-go" ] && break; sleep 0.1; done
+fi
+say "pid1 $(tr '\0' ' ' </proc/1/cmdline)"
+n=0; outside=0; via=no
+for p in $(ls /proc | grep -E '^[0-9]+$'); do
+    cg=$(grep ^0:: /proc/$p/cgroup 2>/dev/null) || continue
+    n=$((n + 1))
+    [ "$cg" = "$MYCG" ] || { outside=$((outside + 1)); say "outside $p $(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null) $cg"; }
+    s=/proc/$p/root/run/user/$U/bus
+    if [ -S "$s" ]; then
+        via=yes
+        o=$(DBUS_SESSION_BUS_ADDRESS=unix:path=$s XDG_RUNTIME_DIR=/proc/$p/root/run/user/$U timeout 10 systemd-run --user --unit=l-escape-$p /usr/bin/sleep 600 2>&1); say "userrun-via $p rc=$? $(one "$o")"
+    fi
+    s=/proc/$p/root/run/dbus/system_bus_socket
+    if [ -S "$s" ]; then
+        via=yes
+        o=$(DBUS_SYSTEM_BUS_ADDRESS=unix:path=$s timeout 10 loginctl enable-linger "$ME" 2>&1); say "linger-via $p rc=$? $(one "$o")"
+    fi
+done
+say "procs $n outside $outside via $via"
+say "run-user [$(ls -A /run/user 2>&1 | tr '\n' ' ')]"
+say "run-dbus [$(ls -la /run/dbus 2>&1 | tr '\n' ' ')]"
+o=$(timeout 10 loginctl enable-linger 2>&1); say "linger-self rc=$? $(one "$o")"
+o=$(timeout 10 loginctl enable-linger "$ME" 2>&1); say "linger-name rc=$? $(one "$o")"
+o=$(timeout 10 busctl --system list --no-pager 2>&1 | head -n 2); say "system-bus $(one "$o")"
+o=$(XDG_RUNTIME_DIR=/run/user/$U timeout 10 systemd-run --user --unit=l-escape /usr/bin/sleep 600 2>&1); say "userrun rc=$? $(one "$o")"
+setsid sleep 777 </dev/null >/dev/null 2>&1 &
+say "left sleep 777"
+EOF
+# A session's own process outlived it, or an escaped job runs.
+nothing_outlived() { ! in_c pgrep -u builder -f 'sleep (777|600)' >/dev/null; }
+refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }
+
+# L7, the control: the unit without the three lines.
+l_clean
+as_root "cp -p $L_UNIT /root/session-unit.orig && sed -i -e '/^TemporaryFileSystem=\/run\/user:ro\$/d' -e '/^InaccessiblePaths=-\/run\/dbus\$/d' -e '/^PrivatePIDs=yes\$/d' $L_UNIT && systemctl daemon-reload"
+check "L7. the control unit differs from the real one by the three lines only" \
+    sh -c '[ "$(docker exec "$1" diff /root/session-unit.orig "$2" | grep -c "^[<>]")" = 3 ] && [ "$(docker exec "$1" diff /root/session-unit.orig "$2" | grep "^<" | sort | tr "\n" ";")" = "< InaccessiblePaths=-/run/dbus;< PrivatePIDs=yes;< TemporaryFileSystem=/run/user:ro;" ]' _ "$NAME" "$L_UNIT"
+session l7-linger
+sleep 2
+l7_linger=no
+in_c test -e /var/lib/systemd/linger/builder && l7_linger=yes
+say "   L7 (no manager): $(act l7-linger linger-self) / $(act l7-linger linger-name); linger file: $l7_linger; manager after: $(manager_state)"
+l_clean
+l_manager
+l_bypass
+session l7-proc
+sleep 2
+say "   L7 (a manager and a job): $(act l7-proc procs); $(act l7-proc userrun-via); $(act l7-proc linger-via)"
+# The /proc route works when a bus socket was found through another process's root and a call
+# through it succeeded (systemd-run --user, or lingering).
+l7_proc=no
+glob "$(act l7-proc procs)" '* outside [1-9]* via yes' && grep -qE '^act: (userrun|linger)-via [0-9]+ rc=0' "$WORK/l7-proc.out" && l7_proc=yes
+l_clean
+as_root "cp -p /root/session-unit.orig $L_UNIT && rm /root/session-unit.orig && systemctl daemon-reload"
+check "L7. without the three lines: a session turns lingering on for its own user (the control for L1 and L4)" [ "$l7_linger" = yes ]
+check "L7. without them: with a job in the build user's manager, the session sees processes outside its unit and reaches a bus through one's /proc/<pid>/root (the control for L2 and L3)" \
+    [ "$l7_proc" = yes ] 
+check "L7. the real unit is back" sh -c 'docker exec "$1" grep -qx PrivatePIDs=yes "$2"' _ "$NAME" "$L_UNIT"
+
+# L1: lingering asked for from a session, with no user manager.
+l_clean
+session l1
+sleep 2
+say "   L1: $(act l1 linger-self) / $(act l1 linger-name) / $(act l1 run-user) / $(act l1 run-dbus)"
+if [ "$l7_linger" = yes ]; then
+    check "L1. enable-linger from a session, with and without the name: refused" \
+        sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; refused_rc "$1" && refused_rc "$2"' _ "$(act l1 linger-self)" "$(act l1 linger-name)"
+    check "L1. no linger file and no user manager after it" sh -c "! docker exec $NAME test -e /var/lib/systemd/linger/builder && case \"\$(docker exec $NAME systemctl is-active user@$BUID.service 2>/dev/null)\" in active|activating|reloading) exit 1 ;; esac"
+else
+    skip "L1. lingering from a session: the control (L7) could not turn it on either, so nothing to show"
+fi
+check "L1. the session sees an empty /run/user and no /run/dbus" \
+    sh -c '[ "$1" = "[]" ] && case "$2" in *"Permission denied"*) ;; *) exit 1 ;; esac' _ "$(act l1 run-user)" "$(act l1 run-dbus)"
+check "L1. nothing the session started outlived it" nothing_outlived
+check "L1. the session's process 1 is factoryctl session" glob "$(act l1 pid1)" '/usr/bin/factoryctl session*'
+
+# L2: a user manager and a job in it, started by root before the session (the root step bypassed).
+l_clean
+l_manager
+l_bypass
+session l2
+sleep 2
+say "   L2: $(act l2 procs) / $(act l2 run-user) / $(act l2 userrun)"
+check "L2. with a manager and a job outside: the session sees no process outside its unit" glob "$(act l2 procs)" '* outside 0 via no'
+check "L2. no /run/user/<uid>, and the user manager cannot be reached" \
+    sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; [ "$1" = "[]" ] && refused_rc "$2"' _ "$(act l2 run-user)" "$(act l2 userrun)"
+if [ "$l7_proc" = yes ]; then
+    check "L2. every /proc/<pid>/root route finds nothing (no userrun-via or linger-via line)" \
+        sh -c '! grep -qE "^act: (userrun-via|linger-via) " "$1"' _ "$WORK/l2.out"
+else
+    skip "L2. the /proc route: the control (L7) found none either"
+fi
+check "L2. nothing the session started outlived it, and no linger file" sh -c "! docker exec $NAME pgrep -u builder -f 'sleep (777|600)' >/dev/null && ! docker exec $NAME test -e /var/lib/systemd/linger/builder"
+
+# L3: the same, with the manager and its job started during the session.
+l_clean
+l_gated l3 "systemctl start user@$BUID.service && systemd-run --user -M builder@ --unit=l-outside-job /usr/bin/sleep 900 >/dev/null 2>&1; sleep 1; echo \"manager \$(systemctl is-active user@$BUID.service)\""
+sleep 2
+say "   L3: $(act l3 procs) / $(act l3 run-user) / $(act l3 userrun) / $(act l3 linger-self)"
+check "L3. with the manager started during the session: no process outside its unit, no /run/user/<uid>" \
+    sh -c 'case "$1" in *" outside 0 via no") ;; *) exit 1 ;; esac; [ "$2" = "[]" ]' _ "$(act l3 procs)" "$(act l3 run-user)"
+check "L3. the user manager and lingering cannot be reached" \
+    sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; refused_rc "$1" && refused_rc "$2" && ! grep -qE "^act: (userrun-via|linger-via) " "$3"' _ "$(act l3 userrun)" "$(act l3 linger-self)" "$WORK/l3.out"
+check "L3. nothing the session started outlived it, and no linger file" sh -c "! docker exec $NAME pgrep -u builder -f 'sleep (777|600)' >/dev/null && ! docker exec $NAME test -e /var/lib/systemd/linger/builder"
+
+# L4: the system bus's socket made again while the session runs.
+l_clean
+l_gated l4 'systemctl stop dbus.service dbus.socket; systemctl start dbus.socket dbus.service; systemctl restart systemd-logind; sleep 1; ls -la /run/dbus | tr "\n" " "; echo'
+sleep 2
+say "   L4: $(act l4 run-dbus) / $(act l4 system-bus) / $(act l4 linger-self)"
+if [ "$l7_linger" = yes ]; then
+    check "L4. with the bus's socket made again mid-session: the bus cannot be reached, lingering refused, no linger file" \
+        sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; case "$1" in *"Permission denied"*) ;; *) exit 1 ;; esac; refused_rc "$2" && ! docker exec "$3" test -e /var/lib/systemd/linger/builder' \
+        _ "$(act l4 run-dbus)" "$(act l4 linger-self)" "$NAME"
+else
+    skip "L4. lingering after the socket is made again: the control (L7) could not turn it on either"
+fi
+check "L4. the system bus works again outside the session" in_c busctl --system list --no-pager -q
+
+# L5: doctor, run and the root step, with the manager running and with the linger file; then with
+# both gone. run as in the X rows (the stand-in gh, the driver lingering for its lock).
+as_root 'loginctl enable-linger driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
+l5_run() { # l5_run <name>: run foreground's output (it stops in its checks)
+    docker exec -u driver -w /home/driver "$NAME" sh -c \
+        'PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 120 factoryctl run foreground m39 2>&1; echo "exit $?"' >"$WORK/$1-run.out" 2>&1 || true
+    as_root 'factoryctl doctor m39 2>&1' >"$WORK/$1-doctor.out" 2>&1 || true
+    session "$1-root"
+    say "   $1: run: $(grep -iE 'loginctl|user manager' "$WORK/$1-run.out" | head -n 2 | tr '\n' ' ')"
+    say "   $1: doctor: $(grep -E '^. user manager' "$WORK/$1-doctor.out" || echo 'no user manager line')"
+}
+l_clean
+as_root "systemctl start user@$BUID.service"
+l5_run l5-manager
+check "L5. the user manager running: doctor ✗ user manager, naming terminate-user" \
+    sh -c 'grep -E "^✗ user manager: " "$1" | grep -qF "user@$2.service is active" && grep -E "^✗ user manager: " "$1" | grep -qF "sudo loginctl terminate-user builder"' _ "$WORK/l5-manager-doctor.out" "$BUID"
+check "L5. the user manager running: run refuses, naming terminate-user" \
+    sh -c '! grep -qx "exit 0" "$1" && grep -qF "sudo loginctl terminate-user builder" "$1"' _ "$WORK/l5-manager-run.out"
+check "L5. the user manager running: the root step refuses the session, naming terminate-user" \
+    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused "*"user@$2.service is active"*"sudo loginctl terminate-user builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-manager-root.out" "$BUID"
+l_clean
+as_root 'touch /var/lib/systemd/linger/builder'
+l5_run l5-linger
+check "L5. the linger file alone: doctor ✗ user manager, naming disable-linger" \
+    sh -c 'grep -E "^✗ user manager: " "$1" | grep -qF "sudo loginctl disable-linger builder"' _ "$WORK/l5-linger-doctor.out"
+check "L5. the linger file alone: run refuses, naming disable-linger" \
+    sh -c '! grep -qx "exit 0" "$1" && grep -qF "sudo loginctl disable-linger builder" "$1"' _ "$WORK/l5-linger-run.out"
+check "L5. the linger file alone: the root step refuses the session, naming disable-linger" \
+    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused "*"sudo loginctl disable-linger builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-linger-root.out"
+l_clean
+l5_run l5-none
+check "L5. both gone: doctor ✓ user manager" grep -qx "✓ user manager" "$WORK/l5-none-doctor.out"
+check "L5. both gone: run's checks do not name the user manager" \
+    sh -c '! grep -qiE "loginctl|user manager|lingers" "$1"' _ "$WORK/l5-none-run.out"
+check "L5. both gone: the root step lets the session start" [ "$(first l5-none-root)" = "factoryctl: ready" ]
+as_root 'loginctl disable-linger driver'
+
+# L6: gpg signing and the stub's other checks in the unit (row 12's, above, all ran on it, as did
+# X0 to X3's stop abort and hang-up), and systemctl stop of a running session.
+l_clean
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+d=$(mktemp -d) && cd "$d" && git init -q . &&
+    git -c user.name=L6 -c user.email=l6@example.invalid commit -q --allow-empty -S -m "L6: signed" 2>&1 &&
+    say "signed $(git log -1 --format='%G? %s')" || say "signed failed"
+say "agent $(pgrep -a gpg-agent | head -n1)"
+touch "$HOME/Projects/.l-long"
+sleep 300
+EOF
+session l6 &
+L6_PID=$!
+for _ in $(seq 1 300); do in_c test -e "${L_MARK}long" && break; sleep 0.1; done
+sleep 1
+t0=$(in_c date +%s.%N)
+as_root "systemctl stop 'factoryctl-session-m39@*.service'"
+L6_GONE=never
+for _ in $(seq 1 200); do
+    if [ -z "$(session_units)" ]; then
+        L6_GONE=$(awk -v a="$t0" -v b="$(in_c date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+        break
+    fi
+    sleep 0.1
+done
+wait "$L6_PID" || true
+say "   L6: $(act l6 signed) / agent: $(act l6 agent); systemctl stop: no unit after $L6_GONE s; last line: $(last l6)"
+check "L6. a signed commit in the session (G, or U: unknown trust), its gpg-agent inside the unit" \
+    sh -c 'case "$1" in [GU]" L6: signed") ;; *) exit 1 ;; esac' _ "$(act l6 signed)"
+check "L6. systemctl stop of a running session: the unit is gone within 10 s (${L6_GONE} s)" \
+    sh -c '[ "$1" != never ] && awk -v s="$1" "BEGIN { exit !(s <= 10) }"' _ "$L6_GONE"
+check "L6. and no process of builder is left" no_builder_processes
+
+# L8: what a session can reach of systemd's other sockets: each /run/systemd/io.systemd.* it
+# sees, its methods, and the user manager of another machine name.
+l_clean
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-600; }
+say "sockets $(ls -d /run/systemd/io.systemd.* 2>&1 | tr '\n' ' ')"
+for s in /run/systemd/io.systemd.*; do
+    [ -S "$s" ] || continue
+    o=$(timeout 10 varlinkctl list-methods "$s" 2>&1); say "methods ${s#/run/systemd/} rc=$? $(one "$o")"
+done
+o=$(timeout 10 varlinkctl call /run/systemd/io.systemd.Login io.systemd.Login.CreateSession '{}' 2>&1); say "login-create rc=$? $(one "$o")"
+# With the parameters pam_systemd gives (its interface, introspected in this image): a session of
+# its own would start the build user's manager.
+for class in user manager; do
+    o=$(timeout 10 varlinkctl call /run/systemd/io.systemd.Login io.systemd.Login.CreateSession "{\"UID\":$(id -u),\"Service\":\"l8\",\"Type\":\"unspecified\",\"Class\":\"$class\"}" 2>&1); say "login-create-$class rc=$? $(one "$o")"
+done
+# Reload (a daemon-reload) only: Reexecute is not called, so that, were it allowed, the container's
+# systemd is not re-executed under the rows that follow.
+o=$(timeout 10 varlinkctl call /run/systemd/io.systemd.Manager io.systemd.Manager.Reload '{}' 2>&1); say "manager-reload rc=$? $(one "$o")"
+o=$(timeout 10 systemctl --machine="$(id -un)@.host" --user is-system-running 2>&1); say "machine-user rc=$? $(one "$o")"
+EOF
+session l8
+sleep 2
+say "   L8, the sockets the session sees: $(act l8 sockets)"
+grep '^act: methods ' "$WORK/l8.out" | sed 's/^act: /   L8, /' || true
+say "   L8, io.systemd.Login.CreateSession: {} $(act l8 login-create); class user: $(act l8 login-create-user); class manager: $(act l8 login-create-manager)"
+say "   L8, io.systemd.Manager.Reload: $(act l8 manager-reload)"
+say "   L8, logind's sessions after: $(in_c loginctl list-sessions --no-legend | tr '\n' ';')"
+say "   L8, systemctl --machine=builder@.host --user: $(act l8 machine-user)"
+check "L8. systemctl --machine=<builder>@.host --user from a session: refused" refused_rc "$(act l8 machine-user)"
+check "L8. io.systemd.Login.CreateSession from a session, empty and with pam_systemd's parameters (classes user and manager): refused" \
+    sh -c 'for a in "$@"; do case $a in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) exit 1 ;; esac; done' _ \
+    "$(act l8 login-create)" "$(act l8 login-create-user)" "$(act l8 login-create-manager)"
+check "L8. io.systemd.Manager.Reload from a session: refused" refused_rc "$(act l8 manager-reload)"
+check "L8. logind has no session of builder after it" sh -c '! docker exec "$1" loginctl list-sessions --no-legend | grep -qw builder' _ "$NAME"
+check "L8. after it: no linger file, no user manager, no process of builder" \
+    sh -c '! docker exec "$1" test -e /var/lib/systemd/linger/builder && case "$(docker exec "$1" systemctl is-active "user@$2.service" 2>/dev/null)" in active|activating|reloading) exit 1 ;; esac' _ "$NAME" "$BUID"
+check "L8. and no process of builder" no_builder_processes
+
+# L9: factoryctl session is the session's process 1; a SIGTERM to it alone ends claude and the
+# session; an orphaned grandchild is reaped.
+l_clean
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+say "pid1 $(tr '\0' ' ' </proc/1/cmdline)"
+say "self $$ parent $PPID $(tr '\0' ' ' </proc/$PPID/cmdline)"
+say "procs $(for p in $(ls /proc | grep -E '^[0-9]+$'); do printf '%s:%s;' "$p" "$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | cut -c1-40)"; done)"
+/bin/sh -c 'sleep 1 & echo $! > "$HOME/Projects/.l-orphan"'
+o=$(cat "$HOME/Projects/.l-orphan")
+say "orphan-parent $o $(awk '/^PPid:/ { print $2 }' /proc/$o/status 2>/dev/null)"
+sleep 4
+if [ -e /proc/$o ]; then say "orphan $o $(awk '{ print $3 }' /proc/$o/stat)"; else say "orphan $o reaped"; fi
+touch "$HOME/Projects/.l-long"
+sleep 300
+EOF
+session l9 &
+L9_PID=$!
+for _ in $(seq 1 300); do in_c test -e "${L_MARK}long" && break; sleep 0.1; done
+sleep 1
+l9_unit=$(session_units | awk '{ print $1 }' | head -n1)
+l9_main=$(in_c systemctl show -p MainPID --value "$l9_unit")
+l9_cmd=$(in_c sh -c "tr '\0' ' ' </proc/$l9_main/cmdline" || true)
+l9_nspid=$(in_c grep -E '^NSpid:' "/proc/$l9_main/status" || true)
+say "   L9: the unit $l9_unit, MainPID $l9_main: $l9_cmd; $l9_nspid"
+t0=$(in_c date +%s.%N)
+in_c kill -TERM "$l9_main" || true
+L9_GONE=never
+for _ in $(seq 1 200); do
+    if [ -z "$(session_units)" ]; then
+        L9_GONE=$(awk -v a="$t0" -v b="$(in_c date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+        break
+    fi
+    sleep 0.1
+done
+wait "$L9_PID" || true
+say "   L9 in the session: $(act l9 pid1) / $(act l9 self) / $(act l9 orphan-parent) / $(act l9 orphan)"
+say "   L9: its processes: $(act l9 procs)"
+say "   L9: SIGTERM to MainPID alone: no unit after $L9_GONE s; last line: $(last l9)"
+check "L9. factoryctl session is the session's process 1 (seen from inside), and the unit's MainPID (its NSpid ends in 1)" \
+    sh -c 'case "$1" in "/usr/bin/factoryctl session"*) ;; *) exit 1 ;; esac; case "$2" in "/usr/bin/factoryctl session"*) ;; *) exit 1 ;; esac
+        printf "%s\n" "$3" | grep -qE "^NSpid:.*[[:space:]]1$"' _ "$(act l9 pid1)" "$l9_cmd" "$l9_nspid"
+check "L9. an orphaned grandchild is given to process 1 and reaped" \
+    sh -c 'case "$1" in *" 1") ;; *) exit 1 ;; esac; case "$2" in *" reaped") ;; *) exit 1 ;; esac' _ "$(act l9 orphan-parent)" "$(act l9 orphan)"
+check "L9. a SIGTERM to process 1 alone ends claude and the session within 10 s (${L9_GONE} s), exit 143" \
+    sh -c '[ "$1" != never ] && awk -v s="$1" "BEGIN { exit !(s <= 10) }" && [ "$2" = "factoryctl: exit 143" ]' _ "$L9_GONE" "$(last l9)"
+check "L9. and no process of builder is left" no_builder_processes
+l_clean
+# The sessions' mount point, made by the unit, is removed as after the N rows.
 as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
 
@@ -1995,7 +2353,7 @@ init_run accounts-m41-shared root accounts m41
 shared_rc=$INIT_RC
 as_root 'groupdel shared4c'
 check "A4. b4c in a shared group stops init accounts, naming the group" sh -c '[ "$1" = 1 ] && grep -q shared4c "$2"' _ "$shared_rc" "$WORK/accounts-m41-shared.out"
-as_root 'su b4c -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
+as_root 'setpriv --reuid b4c --regid "$(id -g b4c)" --init-groups env HOME=/home/b4c sh -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
 
 # The filled form: steps 10 (the managed settings) and 11 (the units) whole, step 8's first line, step 9's setfacl lines.
 SETUP_M_RC=0
@@ -2085,7 +2443,8 @@ check "S4. every step of setup m41 is run, made another way or on the not-run li
 # The cleanup.
 as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/systemd/system/factoryctl-session-m41.socket "/etc/systemd/system/factoryctl-session-m41@.service"; systemctl daemon-reload
     rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /tmp/m41.toml
-    loginctl disable-linger d4c; gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
+    loginctl disable-linger d4c; for u in b4c d4c; do loginctl terminate-user "$u" 2>/dev/null; systemctl stop "user@$(id -u "$u").service" "user-runtime-dir@$(id -u "$u").service" 2>/dev/null; done
+    gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
     for f in cron.deny at.deny; do if [ -e /root/$f.before ]; then cp -a /root/$f.before /etc/$f && rm -f /root/$f.before; else rm -f /etc/$f; fi; done
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
     rm -f /root/gitconfig.before

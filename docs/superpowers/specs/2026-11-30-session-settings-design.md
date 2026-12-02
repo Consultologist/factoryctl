@@ -248,7 +248,7 @@ stub `claude`, privileged, no network:
 | the same, with a job in the build user's manager (the second review, a probe unit) | **open:** through that process's `/proc/<pid>/root`, `systemd-run --user` escaped and `enable-linger` worked |
 | the same, with the socket made again mid-session (the second review) | **open:** the socket's hiding was lost, and `enable-linger` worked |
 | **the three lines** (`/run/user`, the whole `/run/dbus`, `PrivatePIDs=yes`), as a drop-in on the real unit, the whole container suite | **closed:** the session saw only its own processes and no bus, with a job outside and with the socket made again; nothing outlived it; the stop, abort and hang-up rows passed |
-| systemd's other sockets (`/run/systemd/io.systemd.*`) | still visible; in the second review's probe, `io.systemd.Login`'s two methods and `io.systemd.Manager`'s changes were refused. Checked again on the real unit (Task 17) |
+| systemd's other sockets (`/run/systemd/io.systemd.*`) | still visible; in the second review's probe, `io.systemd.Login`'s two methods and `io.systemd.Manager`'s changes were refused. Checked again on the real unit (Task 17, row L8, 2026-12-02): `CreateSession` with pam_systemd's parameters `Permission denied`, `Manager.Reload` `InteractiveAuthenticationRequired`, `systemctl --machine=<builder>@.host --user` refused; no linger file, user manager or logind session after |
 
 ## Tests to add (the steps come with the plan)
 

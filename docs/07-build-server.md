@@ -48,7 +48,7 @@ through a group. Several builds on one server are a later release's
 |---|---|---|
 | `<admin>` | you, administering the server | sudo **with a password**; SSH with key + password + TOTP |
 | `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `stage`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant`, `stage` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; SSH from `localhost` only, with its key (the owner's terminal, see [SSH](#ssh)); **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (the sessions' configuration, the template, and the repositories' `.git` are read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
-| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; **no SSH at all** (maintenance through `machinectl shell <builder>@` from the admin, see [SSH](#ssh)); **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
+| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; **no SSH at all** (maintenance through `machinectl shell <builder>@` from the admin, see [SSH](#ssh)); **no lingering and no user manager** (new: herdr moves to `<driver>`; `doctor`, `run` and the root step refuse while `<builder>` lingers or `user@<uid>.service` runs, and the session unit keeps every session away from any user manager, the system bus and other processes: [06](06-safety.md#no-user-manager-no-system-bus-no-other-process-020-task-17)); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
 
 ```bash
 sudo factoryctl init accounts <build>             # makes both accounts, locks them, sets the group and lingering
@@ -99,7 +99,19 @@ cannot read a file of a checkout, the tamper check fails and the build stops: it
 `sudo` (polkit asks for `<admin>`'s password). The package is `systemd-container`. Log out of a
 `<builder>` shell before the next session: the driver refuses to start one while any `<builder>`
 process runs ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)). A login of the owner's as
-`<builder>` (or any process of it) stops the build before the next session: log out first.
+`<builder>` (or any process of it) stops the build before the next session: log out first. **A
+login as `<builder>` starts its user manager** (`user@<uid>.service`, through `pam_systemd`), which
+`run` and the root step then refuse (`user_manager`, 0.2.0): never log in as `<builder>` while a
+build runs, and after a login log out and end the manager with `sudo loginctl terminate-user
+<builder>` (`doctor`'s `user manager` row shows when it still runs). Lingering for `<builder>` is
+refused the same way (`sudo loginctl disable-linger <builder>`). *To verify* on the server, by
+reading its PAM file only, never by trying: whether `sudo -u <builder>` (sudo-rs) opens a
+`pam_systemd` session too (`grep -r pam_systemd /etc/pam.d/` and the `include` lines of
+`/etc/pam.d/sudo`). In the test container (Ubuntu 26.04, 2026-12-02), `pam_systemd` is in
+`common-session` (and `runuser-l`); `/etc/pam.d/sudo` includes `common-session-noninteractive`, which
+does not have it, while `/etc/pam.d/sudo-i` and `/etc/pam.d/su` include `common-session`: so there
+`sudo -u <builder>` would open no user manager, and `sudo -i -u <builder>` and `su <builder>` would
+(whether sudo-rs uses `sudo-i` for `-i` is *to verify* too).
 `hidepid` must not hide pid 1 from `<driver>`: the driver reads `/proc` to find `<builder>`'s
 processes, and a check that cannot tell stops the build (`stray_process`).
 
@@ -269,7 +281,7 @@ baseline and prints what changed. It reads no network and runs nothing it reads.
 | the session starts from the service's environment, never the driver's (no token leaks) | the driver connected with a `DRIVER_TOKEN` in its own environment; the session saw none, and saw `HOME=/home/<builder>`, `USER`, `LOGNAME`, `SHELL` and the `PATH` the unit sets |
 | every process a session leaves (`nohup`, `setsid`, a double fork) is stopped when it ends | the session started three such processes; none was left when it ended, nor its service instance |
 | a session cannot leave its control group | writing its process id to the root cgroup's or `user.slice`'s `cgroup.procs`: `Permission denied` |
-| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` failed, and `user@<uid>.service` stayed inactive |
+| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` failed, and `user@<uid>.service` stayed inactive. **Not enough** (2026-12-01): a session could turn lingering on itself, or use a manager a login started; closed in 0.2.0 by the unit's three lines ([below](#no-user-manager-and-no-system-bus-in-a-session)) |
 | the sandbox holds, and leaves the home writable | `/etc` and `/usr/local` not writable, `/home/<builder>` writable, `/var/lib/factoryctl/` not writable, a private `/tmp`. *Still to try with a real build*: .NET, Playwright, Claude Code and git under it (add `ReadWritePaths=` where they write) |
 | the root step runs as root, outside the sandbox (`PrivateTmp=`, `ProtectSystem=`; the mounts of plan 3c do apply to it, above), and only it | the `ExecStartPre=+` step ran as `root` (uid 0), read a `0600` file of `<builder>`'s, wrote the baseline under `/var/lib/factoryctl/`, and saw the real `/tmp`; the session itself ran as `<builder>` |
 | a refusing root step stops the session | the root step exited 3: its message reached the driver, the connection closed, and the session never started ("Control process exited, status=3") |
@@ -323,6 +335,28 @@ processes will only be able to create user namespaces if they are confined"). Wi
 unit's line it no longer decides this one way (the unit's own text is compared by `doctor`'s `units`
 row). *To verify* on the server, in a real session. No `doctor` row reads the setting. `factoryctl setup` prints the check at the start of
 its step "The session units" (0.2.0).
+
+### No user manager and no system bus in a session
+
+From 0.2.0 the session unit has `TemporaryFileSystem=/run/user:ro`, `InaccessiblePaths=-/run/dbus` and
+`PrivatePIDs=yes`, always: a session sees no user's runtime folder, no system bus and no process
+outside its unit ([06](06-safety.md#no-user-manager-no-system-bus-no-other-process-020-task-17)).
+Without them a session could turn its own lingering on over the system bus, or reach a user manager
+a login started, and start a process outside its unit that outlives it (tested 2026-12-01).
+`factoryctl session` is the session's process 1: it handles `SIGTERM`, `SIGINT` and `SIGHUP`, and
+reaps the orphans given to it.
+
+**What cannot work in a session because of it:** `loginctl`, `systemctl --user`, `busctl`, desktop
+notifications, and anything else that needs the system bus or a user manager; `ps` shows only the
+session's own processes. git, gh, ssh and gpg do not need them.
+
+**On the server:** never log in as `<builder>` while a build runs, and do not let it linger
+([Accounts](#accounts)); `doctor`'s `user manager` row checks both.
+
+**Abstract sockets** are not files: the unit's lines do not hide them, and a session shares the
+server's network namespace, so it can reach any listening abstract socket. *To verify* on the
+server, read-only, as the admin: `ss -xl | grep ' @'` lists them; none should belong to a service a
+session could use to start a process (a user manager's, or a desktop session's).
 
 ### Why the user is fixed per service
 
@@ -402,7 +436,7 @@ fresh build:
 |---|---|---|
 | `<admin>` | anywhere | key, then password, then TOTP code |
 | `<driver>` | `localhost` only | its own key, listed in a **root-owned** file under `/etc/ssh/authorized_keys/` (the owner's terminal for the build: herdr, `watch`, `log follow`, `scp`) |
-| `<builder>` | **none** | not in `AllowUsers`, no key file. Maintenance goes through `machinectl shell <builder>@` from the admin, never while a build runs, and log out after: a login starts the build user's user manager, which would stop the next session (*to verify*, until the check that refuses a session beside a user manager is built). Nothing needs a login: `claude setup-token` runs on any machine, and checkouts and keys are set up with `sudo -u` from the admin |
+| `<builder>` | **none** | not in `AllowUsers`, no key file. Maintenance goes through `machinectl shell <builder>@` from the admin, never while a build runs, and log out after: a login starts the build user's user manager, which stops the next session (`user_manager`; end it with `sudo loginctl terminate-user <builder>`). Nothing needs a login: `claude setup-token` runs on any machine, and checkouts and keys are set up with `sudo -u` from the admin |
 
 Why the build user has none: a login left open as `<builder>` stops the build (`factoryctl`
 refuses to start a session while any of its processes runs), and nothing needs it. This departs

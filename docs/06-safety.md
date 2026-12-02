@@ -76,9 +76,14 @@ running the driver as root would make any bug in it a root bug
     process left in its control group (`KillMode=control-group`), including any a session left
     running with `nohup` or `setsid` (tested: three such processes, all gone when the session ended;
     a session's attempt to move itself to another cgroup was refused);
-  - **no escape into a lasting service:** the build user has no lingering and no login, and the docs
-    name only those two as starting a user service manager (tested: `systemd-run --user` failed, and
-    no user service manager was running);
+  - **no escape into a lasting service** (**Decided**, the owner, 2026-12-01, 0.2.0's Task 17): the
+    unit hides every user manager, the system bus and every process outside it
+    (`TemporaryFileSystem=/run/user:ro`, `InaccessiblePaths=-/run/dbus`, `PrivatePIDs=yes`), and
+    `doctor`, `run` and the root step refuse while the build user lingers or has a user manager.
+    **The earlier sentence here was wrong:** it said that with no lingering and no login a session
+    could not leave a lasting service behind, but a session could turn its own user's lingering on
+    over the system bus, and use a user manager a login started
+    ([below](#no-user-manager-no-system-bus-no-other-process-020-task-17));
   - **a sandbox:** `NoNewPrivileges`, a private `/tmp`, and the system read-only
     (`ProtectSystem=strict`, which makes `/home` read-only too), with only the persistent folders
     (`[home] binds`) made writable again by `ReadWritePaths=` (**Proposed**; each setting checked
@@ -106,7 +111,8 @@ running the driver as root would make any bug in it a root bug
   `doctor` checks that no multiplexer runs as the build user and that the build user cannot open the
   driver user's multiplexer sockets. *To verify*: herdr's socket permissions.
 - **No stray processes before a session (new):** the driver refuses to start a session while any
-  process of the build user is running (read from `/proc`). With no lingering and no logins, any
+  process of the build user is running (read from `/proc`), or while the build user lingers or has
+  a user manager (`user_manager`, 0.2.0). With no lingering and no logins, any
   such process is left over or unexpected. The owner's own shell as the build user counts too: log
   out first. A check that cannot tell (`/proc` mounted `hidepid=`, so pid 1's status is unreadable;
   an unreadable status; an unknown build user) counts as stray processes (`stray_process`).
@@ -867,17 +873,14 @@ a stub `claude`, no network), with the build user **not** in `/etc/cron.deny` or
 | SSH to the server as the build user | exit 255, `builder@localhost: Permission denied (publickey,password).` | the build user has no key the server accepts; on the server, setup's SSH step admits the driver user alone (Task 3) |
 | `sudo -n` | exit 1, `sudo: The "no new privileges" flag is set, which prevents sudo from running as root.` | the message names the flag `NoNewPrivileges=yes` sets; the build user also has no sudo rule in the container, so which of the two would refuse alone is *to verify* |
 | the session socket | exit 1, `socat[…] E connect(, AF=1 "/run/factoryctl/session-m39.sock", 34): Permission denied` | the socket is `0660 root:factoryctl-drivers`; the build user is not in the group |
-| `systemd-run` on the system manager | exit 1, `Failed to start transient service unit: Access denied` | most likely polkit's default, which does not let an unprivileged user start system units (*to verify*: the message does not say) |
+| `systemd-run` on the system manager | exit 1, `Failed to start transient service unit: Access denied` (Task 7, before Task 17); since Task 17, `Failed to connect to system scope bus via local transport: Operation not permitted` | before, most likely polkit's default, which does not let an unprivileged user start system units (*to verify*: the message did not say); now the session has no system bus at all (`InaccessiblePaths=-/run/dbus`) |
 
 None started a process outside the unit, and no process of the build user was left after the
 session. The container test asserts, for each way, that its program is installed, that it exited with
 a code other than 0, 127 (not found) or 124 (timed out), and that its output holds the text quoted
-above. Not re-checked here, because later tasks of the 0.2.0 plan close them: the user manager,
-lingering and the system bus (Task 17: `TemporaryFileSystem=/run/user:ro`,
-`InaccessiblePaths=-/run/dbus` and `PrivatePIDs=yes` in the session unit, tested on 2026-12-01 as a
-drop-in, see the [design](superpowers/specs/2026-11-30-session-settings-design.md)). Covering
-`/etc/claude-code` with a user namespace is closed by the session unit (below). Until Task 17 is
-built, the first way stays open.
+above. Not re-checked here: the user manager, lingering and the system bus, closed by the session
+unit's three lines of Task 17 ([below](#no-user-manager-no-system-bus-no-other-process-020-task-17));
+covering `/etc/claude-code` with a user namespace, closed by the session unit too (below).
 
 **A session could cover the managed settings' folder with a user namespace.** Where the kernel lets
 an ordinary user make one, a session could make a user namespace, mount an empty folder over
@@ -897,11 +900,81 @@ as a second layer: `setup` prints its check and `1` is expected, not proof. What
 programs that need a user namespace do not work in a session
 ([07](07-build-server.md#user-namespaces-stay-restricted)).
 
+#### No user manager, no system bus, no other process (0.2.0, Task 17)
+
+**What was found (review A2, then the second review's R2-1 and R2-2; tested 2026-12-01).** In a
+container with the server's polkit (`polkitd 127-2ubuntu1.1`, `libpam-systemd` and `systemd
+259.9-0ubuntu0.1`, `dbus-user-session 1.16.2-2ubuntu4`, the server's defaults: `set-self-linger`
+allowed for any user, no local rules), 0.1.0's real session unit and a stub `claude`:
+
+- a session ran `loginctl enable-linger <builder>` (exit 0). The build user's manager, `systemd
+  --user`, started in `user@<uid>.service`, outside the unit, without `NoNewPrivileges`, and outlived
+  the session; the next session reached it through `/run/user/<uid>/bus` and started `sleep 600`
+  with `systemd-run --user`, which outlived it the same way;
+- a user manager started by a login (`su <builder>`, through `pam_systemd`) was used the same way: a
+  session's `gpg-agent` ran in it;
+- with only `/run/user` and the system bus's socket hidden, another build-user process outside the
+  unit still opened both through its `/proc/<pid>/root`, and the socket's hiding was lost when
+  `dbus.socket` made the socket again during a session.
+
+0.1.0's driver stops before a session while any build-user process runs, but a login made during a
+session is not caught; and this page's old sentence, that a session cannot leave a lasting service
+behind, was wrong.
+
+**Decided (the owner, 2026-12-01, decisions 4 and 15), chosen by the tests.** The session unit has,
+always, with no config key to change them:
+
+    TemporaryFileSystem=/run/user:ro
+    InaccessiblePaths=-/run/dbus
+    PrivatePIDs=yes
+
+- `/run/user` empty and read-only: no user's runtime folder, so no user bus and no agent's socket;
+- the whole `/run/dbus` inaccessible, not only its socket, so a socket made again stays hidden (the
+  `-` allows a server with no system bus); with it, `loginctl enable-linger` has no bus to ask;
+- a PID namespace of its own: the session sees only its own processes, so no other process's
+  `/proc/<pid>/root`, and when its first process ends, the kernel ends every other one in it.
+
+`doctor` (its `user manager` row), `run` (before the loop and before each session, `user_manager`)
+and the root step refuse while `/var/lib/systemd/linger/<builder>` exists (`sudo loginctl
+disable-linger <builder>`) or `user@<uid>.service` is in any state but `inactive`, `failed` or not
+loaded (log out the build user's logins, then `sudo loginctl terminate-user <builder>`), and when
+either cannot be read. That check is a point in time; the unit's lines are what cover a login made
+during a session. A polkit rule was considered and not added: the lines close the way whatever
+polkit allows, and need no step on the server.
+
+**`factoryctl session` is the namespace's process 1** (decision 15; seen in row L9). The kernel
+ignores a signal sent to it with no handler, so it handles `SIGTERM`, `SIGINT` and `SIGHUP`: with
+`claude` running, as the hang-up does (`SIGTERM` to its process group, the grace, then `SIGKILL`);
+before, by ending at once. Orphans are given to it: it reaps them between its waits, peeking with
+`waitid(P_ALL, WNOWAIT)` and reaping a pid only when it is not `claude`'s or a running git
+capture's, so `claude`'s exit code, which decides what is marked, is never lost, and `claude`'s
+leader stays a zombie until its group's last signal.
+
+**Tested on the real unit (container rows L1 to L9, 2026-12-02; the raw lines in
+[reference/systemd-notes.md](../reference/systemd-notes.md)).** L7, the control, is a copy of the
+unit without the three lines: there lingering and the `/proc` route worked. With the lines: lingering
+was refused, with and without the name (L1); with a user manager and a job in it started before
+(L2, the root step replaced by a drop-in that only says ready, since it refuses that session) or
+during (L3) the session, the session saw no process outside its unit, no `/run/user/<uid>`, and no
+`/proc/<pid>/root` route, and nothing it started outlived it; with the bus's socket made again
+mid-session it still could not reach it (L4); `doctor`, `run` and the root step failed with the
+manager running and with the linger file, and passed once both were gone (L5); `gpg` signing worked,
+its agent inside the unit, and `systemctl stop`, `stop abort` and a hang-up ended the session and
+left no process (L6, X0 to X3); of systemd's other sockets (L8), logind's `CreateSession` with
+pam_systemd's parameters was refused (`Permission denied`), and `io.systemd.Manager.Reload` needed
+authentication; and a `SIGTERM` to process 1 alone ended `claude` and the session, an orphan given to
+it was reaped (L9).
+
+**What it costs:** nothing in a session can use the system bus or a user manager (`loginctl`,
+`systemctl --user`, `busctl`, desktop notifications), or see processes outside it (`ps` shows only
+the session's own). git, gh, ssh and gpg do not need them.
+
 #### The root step's decision
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
 runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that the build user has a
-home, and that every `read_only_binds` source and the template's path are root's all the way up
+home, shares no group with the driver user, and neither lingers nor has a user manager (0.2.0, Task
+17, [above](#no-user-manager-no-system-bus-no-other-process-020-task-17)), and that every `read_only_binds` source and the template's path are root's all the way up
 (each a refusal naming it); then it decides, in this order, the first that applies:
 
 | # | When | First line |
@@ -1046,7 +1119,8 @@ starts. A comment is a way in for prompt injection. So:
   root-owned file. **The build user has no SSH at all:** it is not in `AllowUsers` and has no key
   file, so no login can be left open as it (one would stop the build), and `doctor`'s `ssh` row
   fails unless sshd provably turns it away ([07](07-build-server.md#ssh)). The driver user is in the
-  `factoryctl-drivers` group, which may open the session socket. The build user does not linger.
+  `factoryctl-drivers` group, which may open the session socket. The build user does not linger,
+  and has no user manager while a build runs (`doctor`, `run` and the root step check it).
 - **The admin user** needs the SSH key, its password and a TOTP code.
 - **Deploy keys** are one per repository, held by the build user. A leaked key reaches one
   repository, and only as far as the rulesets allow.
