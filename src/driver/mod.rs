@@ -72,6 +72,9 @@ pub struct Driver<'a> {
     pub accepted_root: &'a Path,
     /// Who must own the record and its folder: 0 in production.
     pub accepted_owner: u32,
+    /// The build configs' folder, `/etc/factoryctl/builds` in production: it must hold this
+    /// build's config only, checked at the start of the run and before each session is counted.
+    pub config_dir: &'a Path,
 }
 
 /// How a run ended: its exit code and the `run_ended` reason.
@@ -193,10 +196,32 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             areas: todo.to_vec(),
         },
     )?;
+    // One build per server in this release: before GitHub is read or any session counted.
+    if let Some(first) = todo.first()
+        && let Err((reason, why)) = only_this_build(d)
+    {
+        return owner(d, first, reason, why);
+    }
     for area in todo {
         run_area(d, area, status)?;
     }
     Ok(())
+}
+
+/// The config folder holds this build's config and no other (one build per server in this
+/// release): a config added, moved out or swapped while the run is under way stops it for the
+/// owner (`several_builds`), since the guard would refuse every call of the next session.
+fn only_this_build(d: &Driver) -> Result<(), (OwnerReason, String)> {
+    use crate::config::ConfigError;
+    match crate::config::only_this_build(d.config_dir, &d.cfg.name) {
+        Ok(()) => Ok(()),
+        Err(
+            e @ (ConfigError::SeveralBuilds { .. }
+            | ConfigError::NotThisBuild { .. }
+            | ConfigError::NoBuilds { .. }),
+        ) => Err((OwnerReason::SeveralBuilds, e.to_string())),
+        Err(e) => Err((OwnerReason::Config, e.to_string())),
+    }
 }
 
 /// One area, until it is built (`Ok`) or the run ends.
@@ -372,6 +397,10 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     // Not counted, nor started, when the run is to end.
     if let Some(i) = d.clock.interrupted() {
         return interrupt(d, i);
+    }
+    // The config folder again (E5): a config added while the run was under way.
+    if let Err((reason, why)) = only_this_build(d) {
+        return owner(d, area, reason, why);
     }
     // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
     // and the record are one update under the counts lock, so a grant written meanwhile is

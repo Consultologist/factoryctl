@@ -20,8 +20,17 @@ fn skip() -> bool {
 }
 
 fn spawn() -> Child {
-    Command::new(env!("CARGO_BIN_EXE_factoryctl"))
-        .arg("guard")
+    spawn_as(Some("m39"))
+}
+
+/// The guard with `FACTORYCTL_BUILD` set to `build`, or removed (`None`).
+fn spawn_as(build: Option<&str>) -> Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_factoryctl"));
+    match build {
+        Some(b) => cmd.env("FACTORYCTL_BUILD", b),
+        None => cmd.env_remove("FACTORYCTL_BUILD"),
+    };
+    cmd.arg("guard")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -32,7 +41,11 @@ fn spawn() -> Child {
 /// Write `input` on a separate thread (errors ignored: the guard may stop reading),
 /// close stdin, and wait for the output.
 fn run(input: Vec<u8>) -> Output {
-    let mut child = spawn();
+    run_as(Some("m39"), input)
+}
+
+fn run_as(build: Option<&str>, input: Vec<u8>) -> Output {
+    let mut child = spawn_as(build);
     let mut stdin = child.stdin.take().unwrap();
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&input);
@@ -65,7 +78,7 @@ fn binary_refuses_without_config() {
     assert_refusal(&out);
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.starts_with("Refused by factoryctl guard: cannot load the build configs: "),
+        stderr.starts_with("Refused by factoryctl guard: cannot load the build config: "),
         "got {stderr:?}"
     );
 }
@@ -153,5 +166,17 @@ fn binary_refuses_on_panic() {
         String::from_utf8(out.stderr)
             .unwrap()
             .contains("the guard failed unexpectedly"),
+    );
+}
+
+/// Without `FACTORYCTL_BUILD` the guard refuses every call, exit 2, whatever is installed.
+#[test]
+fn binary_refuses_without_its_build() {
+    let out = run_as(None, READ_EVENT.as_bytes().to_vec());
+    assert_refusal(&out);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("FACTORYCTL_BUILD is not set"),
+        "got {stderr:?}"
     );
 }

@@ -12,7 +12,7 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_build,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_only,
     template_dir_in,
 };
 use crate::fingerprint::{
@@ -460,6 +460,9 @@ pub struct RootEnv<'a> {
     /// The builds' settings folders' parent ([`SETTINGS_ROOT`]): the build's own managed
     /// settings are `<it>/<build>`, mounted over `/etc/claude-code` in its sessions.
     pub settings_root: &'a Path,
+    /// The accounts and their groups: the build user must share no group with the driver user
+    /// and not be in `factoryctl-drivers`.
+    pub users: &'a dyn crate::doctor::sys::Users,
 }
 
 /// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
@@ -501,12 +504,18 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(b) => b,
         Err(e) => return Refuse(e),
     };
-    let cfg = match load_build(env.config_dir, &build) {
+    // One build per server in this release: exactly one config, this build's. Before anything
+    // else is read or acted on, a pending accept request included.
+    let cfg = match load_only(env.config_dir, &build) {
         Ok(c) => c,
         Err(e) => return Refuse(e.to_string()),
     };
     if let Err(e) = check_accounts(&cfg, env.homes) {
         return Refuse(e);
+    }
+    let groups = crate::doctor::sys::groups_apart(env.users, &cfg.driver_user, &cfg.build_user);
+    if !groups.is_empty() {
+        return Refuse(groups.join("; "));
     }
     let home = cfg.build_home.clone();
     let owner = env.baseline_owner;
@@ -1260,6 +1269,7 @@ pub fn root_main() -> ExitCode {
         },
         before_install: None,
         settings_root: Path::new(SETTINGS_ROOT),
+        users: &crate::doctor::sys::SystemUsers,
     });
     let mut out = io::stdout().lock();
     if out

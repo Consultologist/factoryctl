@@ -1171,7 +1171,8 @@ check "D6. the baseline's modification time is unchanged, and the request is sti
 
 # D7 (ruling R1): run foreground with the request still pending reaches its first session, and
 # that session's root step applies it. run needs what only a server has: the checkout readable
-# by the driver user (here: driver in builder's group), a runtime folder (lingering), and GitHub:
+# by the driver user (here: the ACLs setup's checkouts step prints, put on once and kept, since the
+# build user may share no group with the driver user, R2-8), a runtime folder (lingering), and GitHub:
 # a stand-in gh, first on run's PATH only, answering the calls preflight and the loop make up to
 # the first session, from fixed JSON and the checkout's own tree. A stop file, written once the
 # session has started, ends the run after it.
@@ -1219,7 +1220,9 @@ as_root 'set -e; F=/usr/local/lib/fake-gh; C=/home/builder/Projects/m39
       g ls-tree -r -t HEAD | awk -F"\t" "{ split(\$1, a, \" \"); printf \"%s{\\\"path\\\":\\\"%s\\\",\\\"mode\\\":\\\"%s\\\",\\\"type\\\":\\\"%s\\\",\\\"sha\\\":\\\"%s\\\"}\", (NR > 1 ? \",\" : \"\"), \$2, a[1], a[2], a[3] }"
       printf "]}\n"; } > $F/tree.json
     chmod 0644 $F/head $F/tree-sha $F/tree.json; rm -f /tmp/fake-gh.log
-    loginctl enable-linger driver; usermod -aG builder driver
+    setfacl -m u:driver:x /home/builder /home/builder/Projects
+    for c in /home/builder/Projects/m39 /home/builder/Projects/Repo.x; do setfacl -R -m u:driver:rX $c; setfacl -R -d -m u:driver:rX $c; done
+    loginctl enable-linger driver
     for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
 set_actions <<<'sleep 3'
 RUN_RC=0
@@ -1231,7 +1234,7 @@ as_driver 'S=$HOME/.local/state/factoryctl/m39
     for _ in $(seq 1 600); do [ "$(started)" -gt "$before" ] && break; sleep 0.1; done
     factoryctl stop session m39 > /dev/null
     wait $pid' || RUN_RC=$?
-as_root 'loginctl disable-linger driver; gpasswd -d driver builder >/dev/null'
+as_root 'loginctl disable-linger driver'
 set_actions <<<"$DEFAULT_ACTIONS"
 in_c cat /tmp/run.out >"$WORK/run.out"
 as_driver "cat $STATE/driver.log" >"$WORK/driver-log.out"
@@ -1253,11 +1256,11 @@ check "D7. after the run: no process of builder" no_builder_processes
 # ---------------------------------------------------------------------------------------------
 # Plan 4d, Task 7: the driver's hang-up ends the session (D3's service side: the wrapper watches
 # its socket, fd 0, and ends claude's process group), and each session's own IPC and /dev/shm
-# (D8). X1 to X3 run `run foreground` as D7 does (the stand-in gh, lingering, driver in
-# builder's group) with a long session: the stub's actions sleep, no network needed.
+# (D8). X1 to X3 run `run foreground` as D7 does (the stand-in gh, lingering, the driver's ACLs
+# on the checkouts) with a long session: the stub's actions sleep, no network needed.
 say "== plan 4d"
 X_SINCE=$(in_c date '+%Y-%m-%d %H:%M:%S')
-as_root 'loginctl enable-linger driver; usermod -aG builder driver
+as_root 'loginctl enable-linger driver
     for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
 set_actions <<'EOF'
 touch "$HOME/Projects/.x-long"
@@ -1374,7 +1377,7 @@ check "X3. session_ended exit -1, aborted; the session's log ends with the drive
     sh -c 'printf "%s" "$1" | grep -q "\"exit_code\":-1" && printf "%s" "$1" | grep -q "\"reason\":\"aborted\"" && [ "$(tail -n1 "$2")" = "factoryctl-driver: the driver ended the session (signal)" ]' \
     _ "$(last_event x3 session_ended)" "$WORK/x3-session.out"
 check "X3. the area's PR not merged" no_merge
-as_root 'loginctl disable-linger driver; gpasswd -d driver builder >/dev/null'
+as_root 'loginctl disable-linger driver'
 
 # The exit line after the driver had gone: ExecStopPost=+ ran and ended (the units went away,
 # above) without a panic.
@@ -1523,15 +1526,15 @@ m2 m2-owner "chown builder $SRC/managed-settings.json" "chown root $SRC/managed-
 check "M2. after the undo: the file is as before" [ "$(src_sum)" = "$SUM" ]
 
 # M2, run's check: with the source missing, run names the problem before any session (run as D7
-# runs it: the stand-in gh, lingering, driver in builder's group).
-as_root "mv $SRC /root/m39-settings.away; loginctl enable-linger driver; usermod -aG builder driver
+# runs it: the stand-in gh, lingering, the driver's ACLs on the checkouts).
+as_root "mv $SRC /root/m39-settings.away; loginctl enable-linger driver
     for _ in \$(seq 1 100); do [ -d /run/user/\$(id -u driver) ] && break; sleep 0.1; done"
 started_before=$(as_driver "grep -cs '\"event\":\"session_started\"' $STATE/driver.log || true")
 M2_RUN_RC=0
 as_driver 'PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 120 factoryctl run foreground m39 </dev/null' \
     >"$WORK/m2-run.out" 2>&1 || M2_RUN_RC=$?
 started_after=$(as_driver "grep -cs '\"event\":\"session_started\"' $STATE/driver.log || true")
-as_root "mv /root/m39-settings.away $SRC; loginctl disable-linger driver; gpasswd -d driver builder >/dev/null"
+as_root "mv /root/m39-settings.away $SRC; loginctl disable-linger driver"
 say "   run foreground m39 with the source missing (exit $M2_RUN_RC):"
 sed 's/^/   | /' "$WORK/m2-run.out"
 check "M2. run foreground with the source missing: refused (exit not 0), naming $SRC and init settings m39, no session started" \
@@ -1633,6 +1636,68 @@ as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
+# O1 (0.2.0 plan, Task 8): one build per server in this release. A second config, par.toml (a
+# copy of m39's), beside m39's: the root step refuses the session and the stub never runs; doctor
+# m39 fails `one build`. Removed, a session runs. Then, during a session, m39.toml is swapped for
+# par.toml: the guard (run as Claude Code runs it, from the session, FACTORYCTL_BUILD inherited
+# from the unit) refuses the session's next Write, to a protected path and to any other.
+say "== one build (O1)"
+B=/etc/factoryctl/builds
+as_root "cp -p $B/m39.toml $B/par.toml"
+r0=$(runs)
+session o1-two
+check "O1. with par.toml beside m39.toml: the root step refuses the session, naming both files" \
+    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused several build configs"*) ;; *) exit 1 ;; esac
+        printf "%s" "$f" | grep -qF "$2/m39.toml" && printf "%s" "$f" | grep -qF "$2/par.toml" &&
+        printf "%s" "$f" | grep -qF "one build per server in this release: move the others out of $2"' \
+    _ "$WORK/o1-two.out" "$B"
+check "O1. and the stub never ran" [ "$(runs)" = "$r0" ]
+as_root 'factoryctl doctor m39 2>&1' >"$WORK/o1-doctor.out" || true
+say "   doctor m39: $(grep -E '^. one build' "$WORK/o1-doctor.out" || echo 'no one build line')"
+check "O1. doctor m39: ✗ one build, naming par.toml" \
+    sh -c 'grep -E "^✗ one build: several build configs" "$1" | grep -qF "$2/par.toml"' _ "$WORK/o1-doctor.out" "$B"
+as_root "rm $B/par.toml"
+r0=$(runs)
+session o1-one
+check "O1. par.toml removed: a session runs (ready, the stub ran)" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$2" -gt "$3" ]' _ "$WORK/o1-one.out" "$(runs)" "$r0"
+O1_MARKS=/home/builder/Projects/.o1-
+as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored"
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+ev() { printf '{"session_id":"o1","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"%s","content":"x"},"cwd":"%s"}' "$1" "$C"; }
+guard() { out=$(ev "$1" | /usr/bin/factoryctl guard 2>&1); say "$2 rc=$? build=${FACTORYCTL_BUILD:-unset} $(one "$out")"; }
+wait_for() { for _ in $(seq 1 300); do [ -e "$HOME/Projects/$1" ] && return 0; sleep 0.1; done; return 1; }
+C=$HOME/Projects/m39
+guard "$C/o1-note.txt" before
+touch "$HOME/Projects/.o1-ready"
+wait_for .o1-swapped
+guard "$C/.github/workflows/o1.yml" protected
+guard "$C/o1-note.txt" other
+touch "$HOME/Projects/.o1-done"
+wait_for .o1-restored
+EOF
+session o1-swap &
+O1_PID=$!
+for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}ready" && break; sleep 0.1; done
+as_root "mv $B/m39.toml $B/par.toml && touch ${O1_MARKS}swapped"
+for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}done" && break; sleep 0.1; done
+as_root "mv $B/par.toml $B/m39.toml && touch ${O1_MARKS}restored"
+wait "$O1_PID" || true
+for k in before protected other; do say "   O1, $k: $(act o1-swap "$k")"; done
+check "O1. before the swap, the guard in the session sees FACTORYCTL_BUILD=m39 and allows an ordinary Write" \
+    starts_with "$(act o1-swap before)" "rc=0 build=m39"
+o1_refused() { case $1 in "rc=2 build=m39 "*"not m39's"*) return 0 ;; *) return 1 ;; esac; }
+check "O1. after m39.toml is swapped for par.toml: the session's Write to a protected path is refused by the guard (exit 2), m39's config not being the one installed" \
+    o1_refused "$(act o1-swap protected)"
+check "O1. and so is any other Write: every call refused" o1_refused "$(act o1-swap other)"
+check "O1. m39.toml is back, alone" [ "$(in_c ls $B)" = "m39.toml" ]
+# The sessions' mount point, made by the unit, is removed as after the W rows.
+as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored /home/builder/Projects/m39/o1-note.txt; rm -rf /etc/claude-code"
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
 # fresh name, m40, so the rows above keep testing the hand-made files of m39; m40 is the same
 # config with one plugin named, and everything of it is removed at the end of the section.
@@ -1652,6 +1717,14 @@ doctor_row() { # doctor_row <row> <build>: root's doctor line for the row (witho
 }
 as_root 'sed -e "s/^title = .*/title = \"Container test, second build\"/" -e "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" /etc/factoryctl/builds/m39.toml > /tmp/m40.toml; chmod 0644 /tmp/m40.toml'
 M40_SUM=$(in_c sha256sum /tmp/m40.toml | cut -d' ' -f1)
+# One build per server in this release: init config file m40 beside m39's config is refused
+# (R4-4), naming both, with nothing installed; m39's config is then moved aside for the section
+# and put back at its end.
+init_run init-config-beside root config file m40 /tmp/m40.toml
+check "I0. init config file m40 beside m39.toml: exit 1, naming m39.toml and one build per server, nothing installed" \
+    sh -c '[ "$1" = 1 ] && grep -qF /etc/factoryctl/builds/m39.toml "$2" && grep -qF "one build per server in this release" "$2" && ! docker exec "$3" test -e /etc/factoryctl/builds/m40.toml' \
+    _ "$INIT_RC" "$WORK/init-config-beside.out" "$NAME"
+as_root 'mv /etc/factoryctl/builds/m39.toml /root/m39.toml.aside'
 
 # I2 first (nothing installed yet): every subcommand as the driver user refuses, writes nothing.
 before=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/factoryctl/claude-code /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
@@ -1768,8 +1841,9 @@ say "   without the plugin: $ms_bad"
 check "I7. with an enabledPlugins that lacks m40's plugin: ✗ managed settings naming it" \
     glob "$ms_bad" '✗ managed settings*fixture@market*'
 
-# What the section made is removed.
-as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/factoryctl/claude-code/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload'
+# What the section made is removed, and m39's config put back.
+as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/factoryctl/claude-code/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload
+    mv /root/m39.toml.aside /etc/factoryctl/builds/m39.toml'
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4c, Task 6: the steps `setup` prints, run for a fresh build m41 with new users (S rows).
@@ -1811,6 +1885,9 @@ done
 
 # The config: m39's with the two users replaced, installed as `init config file` does.
 as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" -e "s#/home/builder#/home/b4c#g" -e "s#/home/driver#/home/d4c#g" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
+# One build per server in this release: m39's config is moved aside for the section and put
+# back at its end, before doctor m39 is compared.
+as_root 'mv /etc/factoryctl/builds/m39.toml /root/m39.toml.aside'
 init_run setup-config root config file m41 /tmp/m41.toml
 config_rc=$INIT_RC
 
@@ -1938,7 +2015,8 @@ as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/syste
     loginctl disable-linger d4c; gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
     for f in cron.deny at.deny; do if [ -e /root/$f.before ]; then cp -a /root/$f.before /etc/$f && rm -f /root/$f.before; else rm -f /etc/$f; fi; done
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
-    rm -f /root/gitconfig.before'
+    rm -f /root/gitconfig.before
+    mv /root/m39.toml.aside /etc/factoryctl/builds/m39.toml'
 [ "$had_claude_code" = yes ] || as_root 'rm -rf /etc/claude-code'
 leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
 gitconfig_now=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')

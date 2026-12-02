@@ -506,6 +506,8 @@ fn escapes() {
 /// configuration, the checkout, the driver's state folder and a baseline root.
 struct World {
     tmp: tempfile::TempDir,
+    /// The accounts and groups the root step reads (healthy: no group shared).
+    users: common::FakeUsers,
 }
 
 impl World {
@@ -520,6 +522,7 @@ impl World {
                 .prefix("root-step")
                 .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap(),
+            users: common::healthy_users(),
         };
         // Searchable by others, as `/` is: the build user reaches the settings from here.
         fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -634,6 +637,7 @@ impl World {
             uid_of,
             before_install,
             settings_root: &settings_root,
+            users: &self.users,
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -671,6 +675,154 @@ fn assert_refused(got: &(String, ExitCode), part: &str) {
     );
     one_line(&got.0);
     assert_eq!(got.1, ExitCode::from(3), "{got:?}");
+}
+
+/// One build per server in this release: with a second config of any kind beside the build's,
+/// the root step refuses the session, naming both files, before it acts on a pending accept
+/// request (the request stays and no baseline is made). A `.bak` file and a `README` are not
+/// configs; the build's config replaced by another's is refused too.
+#[test]
+fn one_build_rows() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, Option<&[&str]>)> = vec![
+        ("the one config", |_| {}, None),
+        (
+            "a .bak file and a README",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::write(etc.join("m39.toml.bak"), "x").unwrap();
+                fs::write(etc.join("README"), "x").unwrap();
+            },
+            None,
+        ),
+        (
+            "a second valid config",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::copy(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+            },
+            Some(&[
+                "several build configs",
+                "m39.toml",
+                "par.toml",
+                "one build per server in this release: move the others out of",
+            ]),
+        ),
+        (
+            "a second, invalid config",
+            |w| fs::write(w.tmp.path().join("etc/par.toml"), "[build]\nx = 1\n").unwrap(),
+            Some(&["several build configs", "m39.toml", "par.toml"]),
+        ),
+        (
+            "a second config that cannot be read",
+            |w| {
+                let f = w.tmp.path().join("etc/par.toml");
+                fs::write(&f, "x").unwrap();
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+            },
+            Some(&["several build configs", "m39.toml", "par.toml"]),
+        ),
+        (
+            "the build's config swapped for another",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::rename(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+            },
+            Some(&["par.toml", "not m39's"]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil, want) in rows {
+        let w = World::new();
+        w.request(NONCE);
+        spoil(&w);
+        let got = w.run();
+        let ok = match want {
+            None => got.1 != ExitCode::from(3) || !got.0.contains("several build configs"),
+            Some(needles) => {
+                got.0.starts_with("factoryctl: refused ")
+                    && got.1 == ExitCode::from(3)
+                    && needles.iter().all(|n| got.0.contains(n))
+                    // Refused before the request was acted on.
+                    && w.state().join("accept-config").exists()
+                    && !w.baseline_dir().exists()
+            }
+        };
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The build user in `factoryctl-drivers`, or sharing a group with the driver user, is refused
+/// at every session, naming `gpasswd -d` (R2-8).
+#[test]
+fn group_overlap_rows() {
+    type Spoil = fn(&mut common::FakeUsers);
+    let rows: Vec<(&str, Spoil, Option<&[&str]>)> = vec![
+        ("no group shared", |_| {}, None),
+        (
+            "the build user in factoryctl-drivers",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "factoryctl-drivers" {
+                        g.2.push("builder".into());
+                    }
+                }
+            },
+            Some(&[
+                "builder",
+                "factoryctl-drivers",
+                "sudo gpasswd -d builder factoryctl-drivers",
+            ]),
+        ),
+        (
+            "a supplementary group shared",
+            |u| {
+                u.groups.push((
+                    "docker".into(),
+                    950,
+                    vec!["driver".into(), "builder".into()],
+                ))
+            },
+            Some(&[
+                "builder",
+                "driver",
+                "docker",
+                "sudo gpasswd -d builder docker",
+            ]),
+        ),
+        (
+            "the build user in the driver's own group",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "driver" {
+                        g.2.push("builder".into());
+                    }
+                }
+            },
+            Some(&["share the group driver", "sudo gpasswd -d builder driver"]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil, want) in rows {
+        let mut w = World::new();
+        spoil(&mut w.users);
+        let got = w.run();
+        let ok = match want {
+            None => !got.0.contains("share the group") && !got.0.contains("gpasswd"),
+            Some(needles) => {
+                got.0.starts_with("factoryctl: refused ")
+                    && got.1 == ExitCode::from(3)
+                    && needles.iter().all(|n| got.0.contains(n))
+            }
+        };
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A right managed-settings file for the fixture's build (its `[guard] plugins`).
@@ -1125,7 +1277,8 @@ fn bad_build_name_refused() {
         assert_refused(&w.run_as(0, Some(name), false), "not a valid build name");
     }
     assert_refused(&w.run_as(0, None, false), "FACTORYCTL_BUILD");
-    assert_refused(&w.run_as(0, Some("other"), false), "other.toml");
+    // One build per server: the only config is m39's, not the one asked for.
+    assert_refused(&w.run_as(0, Some("other"), false), "not other's");
     assert!(!w.var().exists());
 }
 

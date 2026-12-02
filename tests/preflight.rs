@@ -318,6 +318,7 @@ struct World {
     accepted: PathBuf,
     gh_program: PathBuf,
     tool_root: PathBuf,
+    users: common::FakeUsers,
 }
 
 impl World {
@@ -348,6 +349,7 @@ impl World {
             accepted: tmp.path().join("claude-version"),
             gh_program: PathBuf::from("/usr/bin/gh"),
             tool_root,
+            users: common::healthy_users(),
             _tmp: tmp,
         }
     }
@@ -374,6 +376,7 @@ impl World {
             gh_program: &self.gh_program,
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
         };
         preflight(&p, env, meta)
     }
@@ -827,6 +830,7 @@ fn gh_row() {
             gh_program: &other.gh_program,
             tool_root: &other.tool_root,
             tool_owner: p_owner,
+            users: &other.users,
         };
         preflight(&p, &no_env, &FakeMeta::good()).err().unwrap()
     };
@@ -1492,4 +1496,66 @@ fn credentials_closed_names_a_group_not_yet_held() {
         errs.iter().any(|e| wants.iter().all(|x| e.contains(x))),
         "{errs:#?}"
     );
+}
+
+/// The build user in `factoryctl-drivers`, or sharing a group with the driver user, stops `run`
+/// before the lock, naming `gpasswd -d` (R2-8), as the root step refuses it at every session.
+#[test]
+fn group_overlap_rows() {
+    type Spoil = fn(&mut common::FakeUsers);
+    let rows: Vec<(&str, Spoil, &[&str])> = vec![
+        (
+            "the build user in factoryctl-drivers",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "factoryctl-drivers" {
+                        g.2.push("builder".into());
+                    }
+                }
+            },
+            &[
+                "builder is in factoryctl-drivers",
+                "sudo gpasswd -d builder factoryctl-drivers",
+            ],
+        ),
+        (
+            "a supplementary group shared",
+            |u| {
+                u.groups.push((
+                    "docker".into(),
+                    950,
+                    vec!["driver".into(), "builder".into()],
+                ))
+            },
+            &["share the group docker", "sudo gpasswd -d builder docker"],
+        ),
+        (
+            "the driver in the build user's own group",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "builder" {
+                        g.2.push("driver".into());
+                    }
+                }
+            },
+            &["share the group builder", "sudo gpasswd -d driver builder"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil, needles) in rows {
+        let mut w = World::new();
+        spoil(&mut w.users);
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        match w.run(&gh, &no_env, &FakeMeta::good()) {
+            Ok(_) => failures.push(format!("{name}: passed")),
+            Err(r) => {
+                let all = r.problems.join("\n");
+                if r.lock.is_some() || !needles.iter().all(|n| all.contains(n)) {
+                    failures.push(format!("{name}: {all} (lock {})", r.lock.is_some()));
+                }
+                assert_no_writes(&gh);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

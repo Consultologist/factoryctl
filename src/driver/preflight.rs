@@ -165,6 +165,9 @@ pub struct Preflight<'a> {
     pub tool_root: &'a Path,
     /// Who `gh` and its folders must belong to: 0 in production.
     pub tool_owner: u32,
+    /// The accounts and their groups: the build user must share no group with the driver user
+    /// and not be in `factoryctl-drivers` (R2-8).
+    pub users: &'a dyn crate::doctor::sys::Users,
 }
 
 /// Why the checks refused the run.
@@ -452,6 +455,12 @@ pub fn preflight(
     let problems = config_and_user(p, meta);
     if !problems.is_empty() {
         return Err(Refusal::before_lock(problems));
+    }
+    // The build user apart from the driver user's groups, as the root step checks it at every
+    // session: refused here before anything else, naming `gpasswd -d`.
+    let groups = crate::doctor::sys::groups_apart(p.users, &cfg.driver_user, &cfg.build_user);
+    if !groups.is_empty() {
+        return Err(Refusal::before_lock(groups));
     }
     // 2. Held elsewhere (or not to be taken): one message, nothing else read or changed.
     let lock = RunLock::acquire_in(p.lock_dir, &cfg.name).map_err(|e| {

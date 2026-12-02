@@ -29,6 +29,7 @@ const REINSTALL: &str = "the installed unit differs from what factoryctl renders
      (factoryctl setup prints how)";
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    one_build(sys, cfg, r);
     units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
@@ -39,6 +40,18 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     settings_folder(sys, cfg, r);
     old_settings(sys, r);
     git_system_config(sys, r);
+}
+
+/// `one build`: the builds' folder holds this build's config and no other, counted as the guard,
+/// `run` and the root step count them (`config::only_this_build`): one build per server in this
+/// release.
+fn one_build(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "one build";
+    let dir = sys.at(crate::guard::CONFIG_DIR);
+    match crate::config::only_this_build(&dir, &cfg.name) {
+        Ok(()) => r.pass(NAME, ""),
+        Err(e) => r.fail(NAME, &logical(sys, &e.to_string())),
+    }
 }
 
 /// The first line where `installed` and `rendered` differ, of each, numbered from 1.

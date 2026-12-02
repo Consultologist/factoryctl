@@ -230,7 +230,8 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 10] = [
+const ROWS: [&str; 11] = [
+    "one build",
     "units",
     "socket",
     "template",
@@ -1245,4 +1246,37 @@ fn claude_link_rows() {
     let (out, session) = both(&w);
     assert_fail(&out, "tools", &["/usr/bin/claude", "links"]);
     assert!(session.is_err());
+}
+
+/// One build per server in this release: `one build` fails with a second config of any kind,
+/// naming both files and what to do; a `.bak` file and a `README` are not configs.
+#[test]
+fn one_build_row() {
+    let w = World::new();
+    w.file("/etc/factoryctl/builds/m39.toml.bak", "x", 0o644);
+    w.file("/etc/factoryctl/builds/README", "x", 0o644);
+    let (out, failed) = w.rows();
+    assert_pass(&out, "one build");
+    assert!(!failed, "{out}");
+    for (name, text) in [("par.toml", common::FIXTURE), ("bad.toml", "[x")] {
+        let w = World::new();
+        w.file(&format!("/etc/factoryctl/builds/{name}"), text, 0o644);
+        let (out, failed) = w.rows();
+        assert!(failed, "{out}");
+        assert_fail(
+            &out,
+            "one build",
+            &[
+                "several build configs",
+                "m39.toml",
+                name,
+                "one build per server in this release: move the others out of /etc/factoryctl/builds",
+            ],
+        );
+    }
+    // The config swapped for another's.
+    let w = World::new();
+    fs::rename(w.at(CONFIG), w.at("/etc/factoryctl/builds/par.toml")).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "one build", &["par.toml", "not m39's"]);
 }

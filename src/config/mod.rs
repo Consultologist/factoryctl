@@ -110,6 +110,43 @@ pub enum ConfigError {
     BadName { name: String },
     #[error("no build configurations (*.toml) in {}", dir.display())]
     NoBuilds { dir: PathBuf },
+    #[error(
+        "several build configs in {} ({}): one build per server in this release: move the others out of {}",
+        dir.display(),
+        shown(files),
+        dir.display()
+    )]
+    SeveralBuilds { dir: PathBuf, files: Vec<PathBuf> },
+    #[error(
+        "the only build config in {} is {}, not {build}'s: one build per server in this release, and only the build whose config is installed runs",
+        dir.display(),
+        file.display()
+    )]
+    NotThisBuild {
+        dir: PathBuf,
+        file: PathBuf,
+        build: String,
+    },
+}
+
+/// Paths, comma-separated, for a message.
+fn shown(files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The message for configs of other builds found where a command for one build allows none:
+/// names every file and what to do.
+pub fn other_configs_message(dir: &Path, others: &[PathBuf]) -> String {
+    format!(
+        "another build's config is installed ({}): one build per server in this release: move \
+         the others out of {}",
+        shown(others),
+        dir.display()
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,8 +397,12 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
     build(raw, name).map_err(|problem| ConfigError::Invalid { path, problem })
 }
 
-/// Every `*.toml` in `dir`, sorted by name. Any error fails the whole load.
-pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
+/// The build configs in `dir`, as `(build, path)` sorted by name: every `*.toml`, nothing else
+/// (a `.bak` file, a `README` and the like are not configs). A `*.toml` whose name is not a valid
+/// build name (a hidden one among them) fails the listing. [`load_all`], [`load_only`] and
+/// [`other_configs`] all count with this, so the guard, `run`, the root step, `doctor` and `init`
+/// count the same files.
+pub fn config_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, ConfigError> {
     let read_err = |source| ConfigError::Read {
         path: dir.to_path_buf(),
         source,
@@ -371,7 +412,7 @@ pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
         let path = entry.map_err(read_err)?.path();
         if path.extension().is_some_and(|e| e == "toml") {
             match path.file_stem().and_then(|s| s.to_str()) {
-                Some(stem) if valid_name(stem) => names.push(stem.to_string()),
+                Some(stem) if valid_name(stem) => names.push((stem.to_string(), path.clone())),
                 Some(stem) => {
                     return Err(ConfigError::Invalid {
                         path: path.clone(),
@@ -390,13 +431,102 @@ pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
             }
         }
     }
+    names.sort();
+    Ok(names)
+}
+
+/// Every `*.toml` in `dir`, sorted by name. Any error fails the whole load.
+pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
+    let names = config_files(dir)?;
     if names.is_empty() {
         return Err(ConfigError::NoBuilds {
             dir: dir.to_path_buf(),
         });
     }
-    names.sort();
-    names.iter().map(|name| load_build(dir, name)).collect()
+    names
+        .iter()
+        .map(|(name, _)| load_build(dir, name))
+        .collect()
+}
+
+/// The one config in `dir`, which must be `build`'s: one build per server in this release
+/// (decision 2, 2026-12-01). Two or more configs (valid or not, readable or not) are
+/// [`ConfigError::SeveralBuilds`], naming every file; one of another build is
+/// [`ConfigError::NotThisBuild`]; none is [`ConfigError::NoBuilds`].
+pub fn load_only(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
+    only_this_build(dir, build)?;
+    load_build(dir, build)
+}
+
+/// [`load_only`]'s count alone: `dir` holds exactly one config, `build`'s (not read). For the
+/// checks made again while a run is under way.
+pub fn only_this_build(dir: &Path, build: &str) -> Result<(), ConfigError> {
+    if !valid_name(build) {
+        return Err(ConfigError::BadName {
+            name: build.to_string(),
+        });
+    }
+    let files = config_files(dir)?;
+    match files.as_slice() {
+        [] => Err(ConfigError::NoBuilds {
+            dir: dir.to_path_buf(),
+        }),
+        [(name, _)] if name == build => Ok(()),
+        [(_, file)] => Err(ConfigError::NotThisBuild {
+            dir: dir.to_path_buf(),
+            file: file.clone(),
+            build: build.to_string(),
+        }),
+        _ => Err(ConfigError::SeveralBuilds {
+            dir: dir.to_path_buf(),
+            files: files.into_iter().map(|(_, f)| f).collect(),
+        }),
+    }
+}
+
+/// The configs in `dir` that are not `build`'s, by path: what `init` refuses to work beside. A
+/// missing folder holds none.
+pub fn other_configs(dir: &Path, build: &str) -> Result<Vec<PathBuf>, ConfigError> {
+    if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(Vec::new());
+    }
+    Ok(config_files(dir)?
+        .into_iter()
+        .filter(|(name, _)| name != build)
+        .map(|(_, f)| f)
+        .collect())
+}
+
+/// The accounts of `cfg` against every other config's (E3): an account that is the driver user
+/// of one and the build user of another, or a build user shared by two, is refused, since a
+/// session of one build would then hold the other's driver groups or reach its files. A shared
+/// driver user is not refused here. `Err` names the account, the other build and the roles.
+pub fn check_roles_across(cfg: &BuildConfig, others: &[BuildConfig]) -> Result<(), String> {
+    for o in others.iter().filter(|o| o.name != cfg.name) {
+        let (b, d) = (&cfg.name, &o.name);
+        if o.build_user == cfg.driver_user {
+            return Err(format!(
+                "{} is the driver user of {b} and the build user of {d}: an account is the driver \
+                 user or a build user, never both",
+                cfg.driver_user
+            ));
+        }
+        if o.driver_user == cfg.build_user {
+            return Err(format!(
+                "{} is the build user of {b} and the driver user of {d}: an account is the driver \
+                 user or a build user, never both",
+                cfg.build_user
+            ));
+        }
+        if o.build_user == cfg.build_user {
+            return Err(format!(
+                "{} is the build user of both {b} and {d}: a build user belongs to one build \
+                 only",
+                cfg.build_user
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `[build] build_user` and `driver_user` were replaced by `[accounts]`: say so, rather than

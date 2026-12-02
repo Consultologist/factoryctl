@@ -342,3 +342,18 @@ fn advice_names_the_full_commands() {
         OwnerReason::ClaudeVersion.advice()
     );
 }
+
+/// One build per server in this release: the reason `run` stops with when a second config is
+/// installed, and its advice.
+#[test]
+fn several_builds_reason() {
+    let r: OwnerReason = serde_json::from_str("\"several_builds\"").unwrap();
+    assert_eq!(r, OwnerReason::SeveralBuilds);
+    assert_eq!(serde_json::to_string(&r).unwrap(), "\"several_builds\"");
+    let a = r.advice();
+    assert!(
+        a.contains("one build per server in this release")
+            && a.contains("move the others out of /etc/factoryctl/builds"),
+        "{a}"
+    );
+}

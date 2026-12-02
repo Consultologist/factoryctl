@@ -81,6 +81,7 @@ reason_enum!(OwnerReason {
     Config => "config",
     GithubError => "github_error",
     ClaudeVersion => "claude_version",
+    SeveralBuilds => "several_builds",
 });
 
 impl OwnerReason {
@@ -125,6 +126,11 @@ impl OwnerReason {
             OwnerReason::ClaudeVersion => {
                 "Test the installed Claude Code, then run `sudo factoryctl accept claude-version \
                  <build>` or install the tested version."
+            }
+            OwnerReason::SeveralBuilds => {
+                "Keep only this build's config: one build per server in this release, so move \
+                 the others out of /etc/factoryctl/builds (only when no build runs), then run \
+                 the build again."
             }
             OwnerReason::Unknown(_) => "",
         }

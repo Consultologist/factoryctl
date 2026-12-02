@@ -381,6 +381,8 @@ struct World {
     paths: StatePaths,
     clock: FakeClock,
     accepted: std::path::PathBuf,
+    /// The folder holding the build's config, `m39.toml`, and nothing else.
+    config_dir: std::path::PathBuf,
 }
 
 /// The M39 fixture with `areas` as its areas, its state folder created.
@@ -393,6 +395,7 @@ fn world(areas: &[&str]) -> World {
     paths.ensure().unwrap();
     World {
         accepted: tmp.path().join("claude-version"),
+        config_dir: tmp.path().join("etc"),
         _tmp: tmp,
         cfg,
         protected,
@@ -441,6 +444,7 @@ fn run(
         mode: Mode::Foreground,
         accepted_root: &w.accepted,
         accepted_owner: nix::unistd::getuid().as_raw(),
+        config_dir: &w.config_dir,
     };
     run_driver(&d, from)
 }
@@ -895,6 +899,66 @@ fn failed_session_waits() {
             );
         }
     }
+}
+
+/// One build per server in this release: a second config at the start of the run stops it for
+/// the owner (`several_builds`, exit 3) before GitHub is read or any session is counted.
+#[test]
+fn second_config_at_the_start_stops_for_the_owner() {
+    let w = world(&["07"]);
+    std::fs::copy(w.config_dir.join("m39.toml"), w.config_dir.join("par.toml")).unwrap();
+    let gh = FakeGh::new();
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SeveralBuilds);
+    assert!(
+        detail.contains("m39.toml") && detail.contains("par.toml"),
+        "{detail}"
+    );
+}
+
+/// The starter of a session during which the admin copies a second config in.
+struct CopyingConfig<'a> {
+    inner: FakeStarter,
+    dir: &'a Path,
+}
+
+impl SessionStarter for CopyingConfig<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        std::fs::copy(self.dir.join("m39.toml"), self.dir.join("par.toml")).unwrap();
+        self.inner.session(build, area, log, watch)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+}
+
+/// E5: a config added while a run is under way stops it before the next session is counted.
+#[test]
+fn second_config_during_a_run_stops_before_the_next_session() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![], vec![]]);
+    let starter = CopyingConfig {
+        inner: FakeStarter::new(),
+        dir: &w.config_dir,
+    };
+    starter.inner.push_session(exited(1), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(starter.inner.calls().len(), 1);
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(owner_event(&w).0, OwnerReason::SeveralBuilds);
 }
 
 /// A stop written during the wait after a failed session takes effect after the wait.
@@ -2618,6 +2682,7 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         mode: Mode::Foreground,
         accepted_root: &w.accepted,
         accepted_owner: nix::unistd::getuid().as_raw(),
+        config_dir: &w.config_dir,
     };
     run_driver(&d, None)
 }

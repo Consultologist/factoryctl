@@ -4,7 +4,7 @@
 //! Nothing is followed (`lstat` and `O_NOFOLLOW`); every path goes through `Sys::at`.
 
 use super::report::Report;
-use super::sys::{Sys, Users, UsersHomes};
+use super::sys::{Sys, UsersHomes};
 use crate::config::{BuildConfig, DRIVERS_GROUP, check_accounts};
 use crate::fingerprint::without_userinfo;
 use crate::state::StatePaths;
@@ -113,10 +113,6 @@ fn accounts(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
 }
 
-fn group_label(users: &dyn Users, gid: u32) -> String {
-    users.group_name(gid).unwrap_or_else(|| gid.to_string())
-}
-
 fn groups(
     sys: &Sys,
     driver: &super::sys::UserInfo,
@@ -124,8 +120,6 @@ fn groups(
     r: &mut Report,
 ) {
     let mut problems = Vec::new();
-    let driver_groups = sys.users.groups_of(driver);
-    let builder_groups = sys.users.groups_of(builder);
     match sys.users.group_gid(DRIVERS_GROUP) {
         None => problems.push(format!(
             "the group {DRIVERS_GROUP} does not exist. Create it: sudo groupadd {DRIVERS_GROUP}, \
@@ -133,42 +127,15 @@ fn groups(
             driver.name
         )),
         Some(gid) => {
-            if !driver_groups.contains(&gid) {
+            if !sys.users.groups_of(driver).contains(&gid) {
                 problems.push(format!(
                     "{} is not in {DRIVERS_GROUP}. Run: sudo usermod -aG {DRIVERS_GROUP} {}",
                     driver.name, driver.name
                 ));
             }
-            if builder_groups.contains(&gid) {
-                problems.push(format!(
-                    "{} is in {DRIVERS_GROUP}. Run: sudo gpasswd -d {} {DRIVERS_GROUP}",
-                    builder.name, builder.name
-                ));
-            }
         }
     }
-    let drivers_gid = sys.users.group_gid(DRIVERS_GROUP);
-    for gid in &builder_groups {
-        if !driver_groups.contains(gid) || Some(*gid) == drivers_gid {
-            continue;
-        }
-        let g = group_label(sys.users, *gid);
-        let (b, d) = (&builder.name, &driver.name);
-        let fix = if builder.gid == *gid && driver.gid == *gid {
-            format!("give {b} a primary group of its own (sudo usermod -g <group> {b})")
-        } else if driver.gid == *gid {
-            // The group is the driver's primary group: the build user is a member of it.
-            format!("sudo gpasswd -d {b} {g}")
-        } else if builder.gid == *gid {
-            // The group is the build user's primary group: the driver is a member of it.
-            format!("sudo gpasswd -d {d} {g}")
-        } else {
-            format!("sudo gpasswd -d {b} {g}")
-        };
-        problems.push(format!(
-            "the build user {b} and the driver user {d} share the group {g}. Run: {fix}"
-        ));
-    }
+    problems.extend(super::sys::group_overlap(sys.users, driver, builder));
     if problems.is_empty() {
         r.pass("groups", "");
     }

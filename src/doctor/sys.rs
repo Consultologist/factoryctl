@@ -42,6 +42,60 @@ impl crate::config::HomeLookup for UsersHomes<'_> {
     }
 }
 
+/// The build user's groups against the driver user's (R2-8): the build user in
+/// `factoryctl-drivers` (which reaches every build's socket), and every group the two share, each
+/// a sentence naming the `gpasswd -d` (or `usermod -g`) that ends it. Empty when none. The root
+/// step, `run` and `doctor`'s `groups` row all use this.
+pub fn group_overlap(users: &dyn Users, driver: &UserInfo, builder: &UserInfo) -> Vec<String> {
+    use crate::config::DRIVERS_GROUP;
+    let mut problems = Vec::new();
+    let driver_groups = users.groups_of(driver);
+    let builder_groups = users.groups_of(builder);
+    let drivers_gid = users.group_gid(DRIVERS_GROUP);
+    let (b, d) = (&builder.name, &driver.name);
+    if let Some(gid) = drivers_gid
+        && builder_groups.contains(&gid)
+    {
+        problems.push(format!(
+            "{b} is in {DRIVERS_GROUP}. Run: sudo gpasswd -d {b} {DRIVERS_GROUP}"
+        ));
+    }
+    for gid in &builder_groups {
+        if !driver_groups.contains(gid) || Some(*gid) == drivers_gid {
+            continue;
+        }
+        let g = users.group_name(*gid).unwrap_or_else(|| gid.to_string());
+        let fix = if builder.gid == *gid && driver.gid == *gid {
+            format!("give {b} a primary group of its own (sudo usermod -g <group> {b})")
+        } else if driver.gid == *gid {
+            // The group is the driver's primary group: the build user is a member of it.
+            format!("sudo gpasswd -d {b} {g}")
+        } else if builder.gid == *gid {
+            // The group is the build user's primary group: the driver is a member of it.
+            format!("sudo gpasswd -d {d} {g}")
+        } else {
+            format!("sudo gpasswd -d {b} {g}")
+        };
+        problems.push(format!(
+            "the build user {b} and the driver user {d} share the group {g}. Run: {fix}"
+        ));
+    }
+    problems
+}
+
+/// [`group_overlap`] for two accounts by name, as the root step and `run` check them before a
+/// session: an account that cannot be found is a problem too. Empty when all is well.
+pub fn groups_apart(users: &dyn Users, driver: &str, builder: &str) -> Vec<String> {
+    match (users.user(driver), users.user(builder)) {
+        (Some(d), Some(b)) => group_overlap(users, &d, &b),
+        (d, b) => [(driver, d.is_none()), (builder, b.is_none())]
+            .into_iter()
+            .filter(|(_, missing)| *missing)
+            .map(|(u, _)| format!("the account {u} is not a user on this system"))
+            .collect(),
+    }
+}
+
 pub struct SystemUsers;
 
 impl Users for SystemUsers {

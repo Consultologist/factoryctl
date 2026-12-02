@@ -206,6 +206,7 @@ struct World {
     accepted: PathBuf,
     gh_program: PathBuf,
     tool_root: PathBuf,
+    users: common::FakeUsers,
 }
 
 impl World {
@@ -225,6 +226,7 @@ impl World {
             accepted: tmp.path().join("claude-version"),
             gh_program: PathBuf::from("/usr/bin/gh"),
             tool_root,
+            users: common::healthy_users(),
             cfg,
             _tmp: tmp,
         }
@@ -257,6 +259,7 @@ impl World {
             gh_program: &self.gh_program,
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
         }
     }
 }

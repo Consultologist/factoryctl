@@ -1685,6 +1685,7 @@ fn foreground_wiring() {
         mode: Mode::Background,
         accepted_root: std::path::Path::new("/nonexistent/claude-version"),
         accepted_owner: 0,
+        config_dir: &fx._tmp.path().join("etc"),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);
@@ -2080,8 +2081,67 @@ fn wiring<'a>(load: TestLoader<'a>, check: TestChecker<'a>) -> run::Wiring<'a> {
     run::Wiring {
         load,
         check,
+        one_build: &|_| Ok(()),
         notifier: &|_| Box::new(factoryctl::notify::NoNotify),
         clock: &WiringClock,
+    }
+}
+
+/// One build per server in this release: with a second config installed, `run foreground` and
+/// `run background` stop before any check that could reach a session (exit 3, naming the files
+/// and what to do), and a background run is notified and disabled.
+#[test]
+fn run_stops_with_several_builds() {
+    for background_cmd in [false, true] {
+        for background in [false, true] {
+            if background_cmd && background {
+                continue;
+            }
+            let fx = Fx::new();
+            let etc = fx._tmp.path().join("etc");
+            std::fs::copy(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+            let keep = format!("Keep {} alone", etc.join("m39.toml").display());
+            let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
+            let check = |_: &BuildConfig,
+                         _: &StatePaths,
+                         _: &dyn factoryctl::github::Gh,
+                         _: &Protected|
+             -> Result<RunLock, Refusal> {
+                panic!("no check may run with several build configs")
+            };
+            let one_build = |b: &str| run::one_build_in(&etc, b);
+            let w = run::Wiring {
+                load: &load,
+                check: &check,
+                one_build: &one_build,
+                notifier: &|_| Box::new(factoryctl::notify::NoNotify),
+                clock: &WiringClock,
+            };
+            let (count, f) = disable_counter();
+            let toggle = || f(&count);
+            let mut err = Vec::new();
+            let code = if background_cmd {
+                run::background_with("m39", None, &w, &toggle, &mut err)
+            } else {
+                run::foreground_with("m39", None, background, &w, &toggle, &mut err)
+            };
+            let err = String::from_utf8(err).unwrap();
+            let case = format!("background_cmd {background_cmd}, background {background}");
+            assert_eq!(code, 3, "{case}: {err}");
+            assert!(err.contains(&keep), "{case}: {err}");
+            for want in [
+                "several build configs",
+                "m39.toml",
+                "par.toml",
+                "one build per server in this release: move the others out of",
+                "only when no build runs",
+            ] {
+                assert!(err.contains(want), "{case}: no {want:?} in {err}");
+            }
+            // Nothing enabled; a background run's service disabled once, as on every path out.
+            let toggled = *count.lock().unwrap();
+            assert_eq!(toggled, u32::from(background), "{case}");
+        }
     }
 }
 
@@ -2475,6 +2535,7 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
         let w = run::Wiring {
             load: &load,
             check: &check,
+            one_build: &|_| Ok(()),
             notifier: &factory,
             clock: &WiringClock,
         };
