@@ -422,15 +422,25 @@ fn write_atomic(path: &Path, text: &str, tmp_folder: Option<&Path>) -> Result<()
         return result;
     }
     // After the rename the file is in place: a failure here says so, and is not a failed write.
-    fs::File::open(folder)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| {
-            format!(
-                "{shown} was written, but syncing {} failed: {e}. The file is in place; it may be \
-                 lost if the machine stops before the disk catches up (run `sync`).",
-                folder.display()
-            )
-        })
+    // The rename changed both folders when the temporary file was in another: sync each.
+    let mut synced = vec![folder];
+    if let Some(tf) = tmp_folder
+        && tf != folder
+    {
+        synced.push(tf);
+    }
+    for f in synced {
+        fs::File::open(f)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| {
+                format!(
+                    "{shown} was written, but syncing {} failed: {e}. The file is in place; it \
+                     may be lost if the machine stops before the disk catches up (run `sync`).",
+                    f.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

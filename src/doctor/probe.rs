@@ -17,10 +17,9 @@ pub const UNIT_DIR: &str = "/etc/systemd/system";
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 /// Claude Code from Anthropic's `claude-code` apt package: the one place the path lives.
 pub const CLAUDE: &str = "/usr/bin/claude";
-pub const MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
-/// Claude Code's drop-in folder for managed settings: `*.json` files there are merged after
-/// `managed-settings.json`. None is allowed (D2).
-pub const MANAGED_DROP_INS: &str = "/etc/claude-code/managed-settings.d";
+/// The server's own managed settings, which factoryctl's sessions no longer see (each build's
+/// own folder is mounted over `/etc/claude-code`): only doctor's `old settings` row reads it.
+pub const SERVER_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
 /// The most a unit or the managed settings may hold.
 pub const MAX_SYSTEM_FILE: u64 = 1024 * 1024;
 pub const GUARD_COMMAND: &str = "/usr/bin/factoryctl guard";
@@ -46,44 +45,6 @@ pub const ALLOWED_KEYS: &[&str] = &[
 pub const ALLOWED_ENV: &[&str] = &["DISABLE_AUTOUPDATER", "DISABLE_UPDATES"];
 /// The only keys the guard's `PreToolUse` entry may hold.
 pub const GUARD_ENTRY_KEYS: &[&str] = &["matcher", "hooks"];
-
-/// Every entry of the drop-in folder `dir`, hidden ones included, sorted. `Ok(empty)` when the
-/// folder is missing or empty. `Err` when the path is a link (it is never followed), is not a
-/// folder, or cannot be listed: all fail closed.
-pub fn drop_ins(dir: &std::path::Path) -> Result<Vec<String>, String> {
-    let shown = dir.display();
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{shown} cannot be examined: {e}.")),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("{shown} is a link, which is never followed."));
-    }
-    if !meta.is_dir() {
-        return Err(format!("{shown} is not a folder."));
-    }
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("{shown} cannot be listed: {e}."))?;
-    let mut names = Vec::new();
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("{shown} cannot be listed: {e}."))?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    names.sort();
-    Ok(names)
-}
-
-/// The refusal for a drop-in folder that holds `names` (the documented merge rules, D2).
-pub fn drop_ins_message(dir: &str, names: &[String]) -> String {
-    format!(
-        "{dir} holds {}. Claude Code merges every *.json file there after \
-         managed-settings.json, in alphabetical order: a later file's single values replace the \
-         managed ones, its blocks such as env merge key by key, and its lists are added. A \
-         drop-in can weaken what factoryctl's managed settings hold, so none is allowed: move \
-         them out.",
-        names.join(", ")
-    )
-}
 
 /// `factoryctl-session-<build>.socket`.
 pub fn socket_unit(build: &str) -> String {

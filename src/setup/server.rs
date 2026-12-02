@@ -278,7 +278,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
                 "Its folders must not be writable by group or others, so a session cannot replace it.",
             ),
             text(
-                "How to install it as root is to verify (docs/10); auto-update goes off in step 11.",
+                "How to install it as root is to verify (docs/10); auto-update goes off in step 10.",
             ),
         ],
         check: Check::Rows(vec!["tools", "claude version"]),

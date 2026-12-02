@@ -473,6 +473,33 @@ mod tests {
             .collect()
     }
 
+    /// "auto-update goes off in step N" names the managed settings step, wherever it sits.
+    #[test]
+    fn auto_update_step_is_the_settings_step() {
+        let steps = steps(&fixture_values());
+        let n = steps
+            .iter()
+            .position(|s| s.title == "The managed settings")
+            .unwrap()
+            + 1;
+        let claude = steps
+            .iter()
+            .find(|s| s.title == "Claude Code, root-owned")
+            .unwrap();
+        let text: Vec<String> = claude
+            .lines
+            .iter()
+            .map(|l| match l {
+                Line::Command(c) | Line::Text(c) => c.clone(),
+            })
+            .collect();
+        assert!(
+            text.iter()
+                .any(|l| l.contains(&format!("auto-update goes off in step {n}."))),
+            "{text:?}"
+        );
+    }
+
     #[test]
     fn all_titles_in_order() {
         let want = [
@@ -485,8 +512,8 @@ mod tests {
             "Claude Code, root-owned",
             "The credentials: tokens and keys",
             "The checkouts, and the driver user's read access",
-            "The session units",
             "The managed settings",
+            "The session units",
             "The template, and its first baseline",
             "GitHub: Consultologist/Consultologist-Blazor",
             "GitHub: Consultologist/consultologist-agents",

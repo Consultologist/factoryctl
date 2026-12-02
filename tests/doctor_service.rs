@@ -22,7 +22,10 @@ const SOCKET_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39.socket";
 const SERVICE_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39@.service";
 const SOCKET: &str = "/run/factoryctl/session-m39.sock";
 const CONFIG: &str = "/etc/factoryctl/builds/m39.toml";
-const MANAGED: &str = "/etc/claude-code/managed-settings.json";
+const MANAGED: &str = "/etc/factoryctl/claude-code/m39/managed-settings.json";
+const SETTINGS_DIR: &str = "/etc/factoryctl/claude-code/m39";
+/// The server's own managed settings, which no session sees any more: `old settings` looks.
+const SERVER_MANAGED: &str = "/etc/claude-code/managed-settings.json";
 /// Run by the socket row; checked as every program is before it runs.
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const TOOLS: [&str; 6] = [
@@ -184,6 +187,11 @@ impl World {
             self.at("/etc/gitconfig").display()
         )
     }
+    /// This build's `[guard] plugins`, in the config doctor is given and the installed one.
+    fn plugins(&mut self, list: &[&str]) {
+        self.cfg.plugins = list.iter().map(|p| p.to_string()).collect();
+        self.file(CONFIG, &config_with_plugins(list), 0o644);
+    }
     fn managed(&self, edit: impl FnOnce(&mut serde_json::Value)) {
         let mut v: serde_json::Value = serde_json::from_str(GOOD_MANAGED).unwrap();
         edit(&mut v);
@@ -222,7 +230,7 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 8] = [
+const ROWS: [&str; 10] = [
     "units",
     "socket",
     "template",
@@ -230,6 +238,8 @@ const ROWS: [&str; 8] = [
     "tools",
     "claude version",
     "managed settings",
+    "settings folder",
+    "old settings",
     "git system config",
 ];
 
@@ -728,7 +738,15 @@ fn managed_missing_fails() {
     let w = World::new();
     fs::remove_file(w.at(MANAGED)).unwrap();
     let (out, _) = w.rows();
-    assert_fail(&out, "managed settings", &[MANAGED, "does not exist"]);
+    assert_fail(
+        &out,
+        "managed settings",
+        &[
+            MANAGED,
+            "does not exist",
+            "sudo factoryctl init settings m39",
+        ],
+    );
 }
 
 #[test]
@@ -787,84 +805,139 @@ fn managed_disable_all_hooks_fails() {
     assert!(!failed, "{out}");
 }
 
+/// The file must be readable by others: the root step's rule, so doctor never shows a ✓ where
+/// the session would be refused. Being in the file's group is not enough.
 #[test]
-fn managed_not_readable_by_build_user_fails() {
+fn managed_not_readable_by_others_fails() {
     let mut w = World::new();
-    // The file's group (the test's) is factoryctl-drivers, which builder is not in.
     w.chmod(MANAGED, 0o640);
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(&out, "managed settings", &[MANAGED, "builder", "read"]);
-    // The same mode passes when the file's group is one the build user is in.
+    assert_fail(
+        &out,
+        "managed settings",
+        &[MANAGED, "readable by others", "init settings m39"],
+    );
     let my_gid = nix::unistd::getgid().as_raw();
     for g in &mut w.users.groups {
         if g.1 == my_gid {
             g.2.push("builder".into());
         }
     }
-    let (out, _) = w.rows();
-    assert_pass(&out, "managed settings");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "managed settings", &[MANAGED, "readable by others"]);
 }
 
-/// The build user must reach the file, not only read it: every folder from / down to it must
-/// be searchable by it. `/etc/claude-code` at 0700 root's (here the test's, a group builder is
-/// not in) hides a readable file.
+/// Every folder from / down to the build's settings must be searchable by others, as the root
+/// step requires: a folder only its group can search fails, whoever is in the group.
 #[test]
-fn managed_folder_closed_to_build_user_fails() {
-    let w = World::new();
-    w.chmod("/etc/claude-code", 0o700);
+fn managed_folder_closed_to_others_fails() {
+    let mut w = World::new();
+    w.chmod("/etc/factoryctl/claude-code", 0o710);
+    let my_gid = nix::unistd::getgid().as_raw();
+    for g in &mut w.users.groups {
+        if g.1 == my_gid {
+            g.2.push("builder".into());
+        }
+    }
     let (out, failed) = w.rows();
     assert!(failed);
     assert_fail(
         &out,
         "managed settings",
-        &[
-            "/etc/claude-code cannot be searched",
-            "builder",
-            "0700",
-            MANAGED,
-        ],
+        &["/etc/factoryctl/claude-code cannot be searched", "0710"],
     );
-    // Searchable by the group only: passes once builder is in that group, not before.
-    w.chmod("/etc/claude-code", 0o710);
-    let (out, failed) = w.rows();
-    assert!(failed);
-    assert_fail(&out, "managed settings", &["/etc/claude-code", "0710"]);
-    let mut w = w;
-    let my_gid = nix::unistd::getgid().as_raw();
-    for g in &mut w.users.groups {
-        if g.1 == my_gid {
-            g.2.push("builder".into());
-        }
-    }
-    let (out, failed) = w.rows();
-    assert!(!failed, "{out}");
-    assert_pass(&out, "managed settings");
 }
 
-/// A link on the way to the managed settings is a `✗`, never followed.
+/// A link on the way to the build's settings is a `✗`, never followed.
 #[test]
 fn managed_folder_link_fails() {
     let w = World::new();
-    fs::rename(w.at("/etc/claude-code"), w.at("/etc/claude-code-real")).unwrap();
-    symlink(w.at("/etc/claude-code-real"), w.at("/etc/claude-code")).unwrap();
+    fs::rename(w.at(SETTINGS_DIR), w.at("/etc/factoryctl/claude-code/real")).unwrap();
+    symlink(w.at("/etc/factoryctl/claude-code/real"), w.at(SETTINGS_DIR)).unwrap();
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(
-        &out,
-        "managed settings",
-        &["/etc/claude-code, on the way to", "is a link"],
-    );
+    assert_fail(&out, "managed settings", &[SETTINGS_DIR, "is a link"]);
 }
 
-/// The test's root stands for `/`: closed to the build user, nothing under it is reached.
+/// The test's root stands for `/`: closed to others, nothing under it is reached.
 #[test]
-fn managed_root_closed_to_build_user_fails() {
+fn managed_root_closed_to_others_fails() {
     let w = World::new();
     w.chmod("/", 0o750);
     let (out, _) = w.rows();
     assert_fail(&out, "managed settings", &["/ cannot be searched", "0750"]);
     w.chmod("/", 0o755);
+}
+
+/// The build's folder holds its file alone: any other entry, a hidden one included, fails
+/// `settings folder`, naming it.
+#[test]
+fn settings_folder_other_entry_fails() {
+    let w = World::new();
+    let (out, _) = w.rows();
+    assert_pass(&out, "settings folder");
+    w.file(&format!("{SETTINGS_DIR}/managed-mcp.json"), "{}", 0o644);
+    w.file(&format!("{SETTINGS_DIR}/.hidden"), "", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "settings folder",
+        &[SETTINGS_DIR, ".hidden, managed-mcp.json"],
+    );
+}
+
+/// The server's own `/etc/claude-code/managed-settings.json`: a `!` when it still has the
+/// guard's hook or cannot be read, saying nothing is removed; nothing to say when it is missing
+/// or has no such hook.
+#[test]
+fn old_settings_rows() {
+    let w = World::new();
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    w.file(SERVER_MANAGED, "{}", 0o644);
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    w.file(SERVER_MANAGED, "{ not json", 0o644);
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    w.file(SERVER_MANAGED, GOOD_MANAGED, 0o644);
+    let (out, failed) = w.rows();
+    assert!(!failed, "a ! is not a failure: {out}");
+    assert_warn(
+        &out,
+        "old settings",
+        &[SERVER_MANAGED, "guard's hook", "nothing is removed"],
+    );
+    if !nix::unistd::getuid().is_root() {
+        w.chmod(SERVER_MANAGED, 0o000);
+        let (out, _) = w.rows();
+        assert_warn(
+            &out,
+            "old settings",
+            &[SERVER_MANAGED, "cannot be read", "nothing is removed"],
+        );
+    }
+}
+
+/// A 0.1.0 unit, without the mount of the build's settings, fails `units`.
+#[test]
+fn unit_without_the_settings_mount_fails() {
+    let w = World::new();
+    let old: String = w
+        .rendered_service(&all_ids())
+        .lines()
+        .filter(|l| !l.contains("/etc/claude-code") && !l.contains("missing source stops"))
+        .filter(|l| !l.contains("this build's own Claude Code managed settings"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(!old.contains("claude-code"), "{old}");
+    w.file(SERVICE_UNIT, &old, 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "units", &["factoryctl-session-m39@.service"]);
 }
 
 #[test]
@@ -937,8 +1010,8 @@ fn managed_with_plugins(w: &World, plugins: serde_json::Value) {
 
 #[test]
 fn plugins_exact_passes() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": true}));
     let (out, failed) = w.rows();
     assert_pass(&out, "managed settings");
@@ -947,8 +1020,8 @@ fn plugins_exact_passes() {
 
 #[test]
 fn plugin_missing_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true}));
     let (out, failed) = w.rows();
     assert!(failed);
@@ -957,8 +1030,8 @@ fn plugin_missing_fails() {
 
 #[test]
 fn plugin_extra_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(
         &w,
         serde_json::json!({"a@m": true, "b@m": true, "c@m": true}),
@@ -970,8 +1043,8 @@ fn plugin_extra_fails() {
 
 #[test]
 fn false_block_outside_union_passes() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "blocked@m": false}));
     let (out, failed) = w.rows();
     assert_pass(&out, "managed settings");
@@ -980,8 +1053,8 @@ fn false_block_outside_union_passes() {
 
 #[test]
 fn non_false_value_outside_union_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "x@m": "yes"}));
     let (out, failed) = w.rows();
     assert!(failed);
@@ -990,8 +1063,8 @@ fn non_false_value_outside_union_fails() {
 
 #[test]
 fn plugin_disabled_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": false}));
     let (out, failed) = w.rows();
     assert!(failed);
@@ -1011,44 +1084,14 @@ fn enabled_plugins_absent_with_plugins_fails() {
 
 #[test]
 fn enabled_plugins_absent_and_none_configured_passes() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&[]), 0o644);
+    let mut w = World::new();
+    w.plugins(&[]);
     w.managed(|v| {
         v.as_object_mut().unwrap().remove("enabledPlugins");
     });
     let (out, failed) = w.rows();
     assert_pass(&out, "managed settings");
     assert!(!failed, "{out}");
-}
-
-#[test]
-fn union_over_builds() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
-    w.file(
-        "/etc/factoryctl/builds/other.toml",
-        &config_with_plugins(&["b@m"]),
-        0o644,
-    );
-    managed_with_plugins(&w, serde_json::json!({"a@m": true}));
-    let (out, _) = w.rows();
-    assert_fail(&out, "managed settings", &["enabledPlugins", "b@m"]);
-    managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": true}));
-    let (out, _) = w.rows();
-    assert_pass(&out, "managed settings");
-}
-
-#[test]
-fn builds_unreadable_fails_managed_settings() {
-    let w = World::new();
-    w.file("/etc/factoryctl/builds/broken.toml", "not = [toml", 0o644);
-    let (out, failed) = w.rows();
-    assert!(failed);
-    assert_fail(
-        &out,
-        "managed settings",
-        &["cannot read the builds' plugins"],
-    );
 }
 
 #[test]

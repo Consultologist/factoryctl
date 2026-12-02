@@ -31,6 +31,9 @@ fn scripted() -> ScriptedRunner {
     r
 }
 
+/// The fixture build's own managed settings, under the test's root.
+const M39_SETTINGS: &str = "etc/factoryctl/claude-code/m39/managed-settings.json";
+
 /// The programs `info` runs, each checked before it runs.
 const PROGRAMS: [&str; 4] = [
     "/usr/bin/claude",
@@ -161,9 +164,8 @@ fn unreadable_is_noted() {
         return;
     }
     let root = root_with_config();
-    let dir = root.path().join("etc/claude-code");
-    fs::create_dir_all(&dir).unwrap();
-    let f = dir.join("managed-settings.json");
+    dirs(root.path(), "etc/factoryctl/claude-code/m39");
+    let f = root.path().join(M39_SETTINGS);
     fs::write(&f, "{}").unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
     let (r, out) = report(root.path(), &scripted(), None, true);
@@ -171,7 +173,7 @@ fn unreadable_is_noted() {
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let who = factoryctl::commands::current_user();
     assert_eq!(
-        v["where"]["managed_settings"]["guard_hook"],
+        v["where"]["managed_settings"][0]["guard_hook"],
         format!("not readable as {who}")
     );
 }
@@ -194,9 +196,8 @@ fn unknown_build_is_an_error() {
 }
 
 fn settings(root: &Path, body: &str) {
-    let dir = root.join("etc/claude-code");
-    fs::create_dir_all(&dir).unwrap();
-    let f = dir.join("managed-settings.json");
+    dirs(root, "etc/factoryctl/claude-code/m39");
+    let f = root.join(M39_SETTINGS);
     fs::write(&f, body).unwrap();
     fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
 }
@@ -212,7 +213,7 @@ fn wrong_owner_is_unknown_not_unreadable() {
     let other = nix::unistd::getuid().as_raw() + 1;
     let (r, out) = report_owned_by(root.path(), &scripted(), None, true, other);
     r.unwrap();
-    let g = as_json(&out)["where"]["managed_settings"]["guard_hook"]
+    let g = as_json(&out)["where"]["managed_settings"][0]["guard_hook"]
         .as_str()
         .unwrap()
         .to_string();
@@ -244,7 +245,7 @@ fn corrupt_managed_settings_is_unknown() {
     let (r, out) = report(root.path(), &scripted(), None, true);
     r.unwrap();
     assert_eq!(
-        as_json(&out)["where"]["managed_settings"]["guard_hook"],
+        as_json(&out)["where"]["managed_settings"][0]["guard_hook"],
         "unknown (not valid JSON)"
     );
 }
@@ -302,12 +303,12 @@ fn unverified_programs_are_not_run() {
 #[test]
 fn managed_settings_fifo_does_not_block() {
     let root = root_with_config();
-    dirs(root.path(), "etc/claude-code");
-    let f = root.path().join("etc/claude-code/managed-settings.json");
+    dirs(root.path(), "etc/factoryctl/claude-code/m39");
+    let f = root.path().join(M39_SETTINGS);
     nix::unistd::mkfifo(&f, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
     let (r, out) = report(root.path(), &scripted(), None, true);
     r.unwrap();
-    let g = as_json(&out)["where"]["managed_settings"]["guard_hook"]
+    let g = as_json(&out)["where"]["managed_settings"][0]["guard_hook"]
         .as_str()
         .unwrap()
         .to_string();
@@ -322,14 +323,59 @@ fn managed_settings_fifo_does_not_block() {
 fn managed_settings_link_is_unknown() {
     let root = root_with_config();
     settings(root.path(), "{}");
-    let f = root.path().join("etc/claude-code/managed-settings.json");
-    fs::rename(&f, root.path().join("etc/claude-code/real.json")).unwrap();
-    std::os::unix::fs::symlink(root.path().join("etc/claude-code/real.json"), &f).unwrap();
+    let f = root.path().join(M39_SETTINGS);
+    let real = root.path().join("etc/factoryctl/claude-code/m39/real.json");
+    fs::rename(&f, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &f).unwrap();
     let (r, out) = report(root.path(), &scripted(), None, true);
     r.unwrap();
-    let g = as_json(&out)["where"]["managed_settings"]["guard_hook"]
+    let g = as_json(&out)["where"]["managed_settings"][0]["guard_hook"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(g.starts_with("unknown (") && g.contains("is a link"), "{g}");
+}
+
+/// `managed_settings` lists each installed build's own file and whether it has the guard's hook;
+/// the server's `/etc/claude-code` is not one of them.
+#[test]
+fn managed_settings_one_per_build() {
+    let root = root_with_config();
+    fs::write(
+        root.path().join("etc/factoryctl/builds/m40.toml"),
+        common::FIXTURE,
+    )
+    .unwrap();
+    let hooked = factoryctl::init::settings::merge(None, &Default::default()).unwrap();
+    settings(root.path(), &hooked);
+    // The server's own file, with the hook: not reported.
+    dirs(root.path(), "etc/claude-code");
+    fs::write(
+        root.path().join("etc/claude-code/managed-settings.json"),
+        &hooked,
+    )
+    .unwrap();
+    let (r, out) = report(root.path(), &scripted(), None, true);
+    r.unwrap();
+    assert_eq!(
+        as_json(&out)["where"]["managed_settings"],
+        serde_json::json!([
+            {"build": "m39", "path": "/etc/factoryctl/claude-code/m39/managed-settings.json", "guard_hook": true},
+            {"build": "m40", "path": "/etc/factoryctl/claude-code/m40/managed-settings.json", "guard_hook": false},
+        ])
+    );
+    let (r, out) = report(root.path(), &scripted(), None, false);
+    r.unwrap();
+    assert!(
+        out.contains(
+            "  managed settings of m39: /etc/factoryctl/claude-code/m39/managed-settings.json (guard hook: true)\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "  managed settings of m40: /etc/factoryctl/claude-code/m40/managed-settings.json (guard hook: false)\n"
+        ),
+        "{out}"
+    );
 }

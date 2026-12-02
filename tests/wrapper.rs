@@ -1212,9 +1212,10 @@ fn refusals_run_nothing() {
 
 /// Every way the session's managed settings can be wrong is one refusal line and exit 1, for a
 /// session and a doctor request alike, with no tool run, the home not filled and no credential
-/// placed: each kind of check failure (the session's folder is the build's own here, as the
-/// unit mounts it), a valid file that is not the build's own (a stale unit, or another build's
-/// file), and a build's own folder that cannot be checked.
+/// placed: each kind of check failure of the build's own folder (the session's view is that
+/// folder here, as the unit mounts it), naming `init settings`; and a session's view that is not
+/// the build's own (a stale unit with no mount, the server's file, or another build's folder),
+/// naming `init units` and `daemon-reload`.
 #[test]
 fn refused_without_the_builds_own_settings() {
     type Spoil = fn(&Path);
@@ -1338,7 +1339,7 @@ fn refused_without_the_builds_own_settings() {
                 )
                 .unwrap();
             },
-            "not m39's own",
+            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
         ),
         (
             "another build's valid file",
@@ -1354,7 +1355,34 @@ fn refused_without_the_builds_own_settings() {
                 )
                 .unwrap();
             },
-            "not m39's own",
+            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
+        ),
+        (
+            "a stale unit: no /etc/claude-code at all",
+            |t| {
+                fs::write(
+                    t.join("session-settings"),
+                    t.join("none").to_string_lossy().as_bytes(),
+                )
+                .unwrap()
+            },
+            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
+        ),
+        (
+            "a stale unit: the server's file without the hook",
+            |t| {
+                let server = t.join("server-claude-code");
+                fs::create_dir(&server).unwrap();
+                chmod(&server, 0o755);
+                fs::write(server.join("managed-settings.json"), "{}").unwrap();
+                chmod(&server.join("managed-settings.json"), 0o644);
+                fs::write(
+                    t.join("session-settings"),
+                    server.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            },
+            "sudo factoryctl init units m39, then sudo systemctl daemon-reload",
         ),
         (
             "the build's own folder cannot be checked",
@@ -1367,7 +1395,7 @@ fn refused_without_the_builds_own_settings() {
                 )
                 .unwrap();
             },
-            "does not exist",
+            "sudo factoryctl init settings m39",
         ),
     ];
     let mut bad = Vec::new();
@@ -1388,6 +1416,9 @@ fn refused_without_the_builds_own_settings() {
                 || !w.out.starts_with("factoryctl: refused ")
                 || !one_line
                 || !w.out.contains(has)
+                || (!has.contains("init units")
+                    && !w.out.contains("sudo factoryctl init settings m39"))
+                || (has.contains("init units") && w.out.contains("init settings"))
                 || !w.argvs.is_empty()
                 || home != ["Projects"]
             {

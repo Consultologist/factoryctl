@@ -205,6 +205,18 @@ fn check_refuses() {
             &["not a regular file"],
         ),
         (
+            // Refused from the lstat, before any open (which would fail on a socket).
+            "the file a socket",
+            Box::new(move |_, d| {
+                fs::remove_file(file(d)).unwrap();
+                drop(std::os::unix::net::UnixListener::bind(file(d)).unwrap());
+            }),
+            None,
+            false,
+            "etc/m39/managed-settings.json",
+            &["not a regular file"],
+        ),
+        (
             "the file 0664",
             Box::new(move |_, d| chmod(&file(d), 0o664)),
             None,

@@ -24,7 +24,9 @@ use crate::fingerprint::{
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
 use crate::service::{build_from_env, control_line};
-use crate::session_settings::{SETTINGS_ROOT, check as check_settings, source_dir};
+use crate::session_settings::{
+    SETTINGS_ROOT, check as check_settings, searchable_by_others, source_dir,
+};
 use crate::state::{AcceptRequest, StatePaths, is_nonce, random_hex, read_accept_request};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -460,9 +462,9 @@ pub struct RootEnv<'a> {
     pub settings_root: &'a Path,
 }
 
-/// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then every
-/// folder from `stop` down to them searchable by others, so the build user (not their owner)
-/// can reach them. Claude Code skips a managed file it cannot read.
+/// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
+/// [`searchable_by_others`], so the build user (not their owner) can reach them. Claude Code
+/// skips a managed file it cannot read. doctor applies the same rule.
 fn check_builds_settings(
     settings_root: &Path,
     cfg: &BuildConfig,
@@ -475,23 +477,7 @@ fn check_builds_settings(
     check_settings(&dir, owner, stop, &plugins).map_err(|e| {
         format!("the build's managed settings are not right ({fix}): {e}").replace('\n', " ")
     })?;
-    let mut folders: Vec<&Path> = dir
-        .ancestors()
-        .take_while(|a| a.starts_with(stop))
-        .collect();
-    folders.reverse();
-    for folder in folders {
-        let m = fs::symlink_metadata(folder)
-            .map_err(|e| format!("cannot read {}: {e}", folder.display()))?;
-        if m.mode() & 0o001 == 0 {
-            return Err(format!(
-                "{} cannot be searched by others (mode {:04o}), so the build user cannot reach \
-                 the build's managed settings and Claude Code would skip them: it must be 0755",
-                folder.display(),
-                m.mode() & 0o7777
-            ));
-        }
-    }
+    searchable_by_others(&dir, stop)?;
     Ok(())
 }
 

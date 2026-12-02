@@ -1130,36 +1130,37 @@ pub struct WrapperEnv<'a> {
     pub session_settings: &'a Path,
 }
 
-/// The session sees its build's own managed settings: [`check_settings`] passes on
-/// `session_settings` (what Claude Code reads) and on the build's own folder under
-/// `settings_root`, and both are the same file (device and inode). So a stale unit without the
-/// mount, or one mounting another build's folder, is refused even when the file it shows is
-/// valid. `owner` and `stop` are the tools'.
+/// The session sees its build's own managed settings. First [`check_settings`] on the build's own
+/// folder under `settings_root`: a failure there is the build's settings (`init settings`).
+/// Then on `session_settings` (what Claude Code reads): it must pass and be the same file
+/// (device and inode). Otherwise the unit shows something else over `/etc/claude-code` (a stale
+/// unit without the mount, the server's own file, another build's folder), even a valid file,
+/// and the fix is the unit (`init units`, then `daemon-reload`). `owner` and `stop` are the
+/// tools'.
 fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> Result<(), String> {
     let owner = env.tools.owner;
     let stop = Path::new(env.tools.stop);
     let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
-    let fix = format!("run sudo factoryctl init settings {build}");
     let one_line = |e: String| e.replace('\n', " ");
-    let seen = check_settings(env.session_settings, owner, stop, &plugins).map_err(|e| {
-        one_line(format!(
-            "the managed settings Claude Code would read are not right ({fix}): {e}"
-        ))
-    })?;
     let own_dir = source_dir(env.settings_root, build);
     let own = check_settings(&own_dir, owner, stop, &plugins).map_err(|e| {
         one_line(format!(
-            "the build's own managed settings are not right ({fix}): {e}"
+            "the build's own managed settings are not right (run sudo factoryctl init settings \
+             {build}): {e}"
         ))
     })?;
-    if seen != own {
-        return Err(format!(
-            "{}/{SETTINGS_FILE} is not {build}'s own managed settings ({}/{SETTINGS_FILE}): the \
-             session unit is stale or mounts another build's folder. Run sudo factoryctl init \
-             units {build}, then sudo systemctl daemon-reload.",
-            env.session_settings.display(),
+    let stale = |why: String| {
+        one_line(format!(
+            "{} is not {build}'s own managed settings ({}/{SETTINGS_FILE}), so the session unit \
+             is stale or mounts another folder: {why} Run sudo factoryctl init units {build}, \
+             then sudo systemctl daemon-reload.",
+            env.session_settings.join(SETTINGS_FILE).display(),
             own_dir.display()
-        ));
+        ))
+    };
+    let seen = check_settings(env.session_settings, owner, stop, &plugins).map_err(stale)?;
+    if seen != own {
+        return Err(stale("it is another file.".to_string()));
     }
     Ok(())
 }

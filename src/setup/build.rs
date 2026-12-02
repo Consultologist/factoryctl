@@ -2,8 +2,9 @@
 
 use super::{Check, DeployKey, Line, Step, Values, shell_quote};
 use crate::config::CREDENTIALS_ROOT;
-use crate::doctor::probe::{MANAGED_DROP_INS, MANAGED_SETTINGS, socket_unit};
+use crate::doctor::probe::socket_unit;
 use crate::init::credentials::source;
+use crate::session_settings::{SESSION_DIR, SETTINGS_FILE, SETTINGS_ROOT};
 use crate::units::credential_file;
 use std::path::Path;
 
@@ -308,25 +309,32 @@ fn settings_step(v: &Values) -> Step {
         title: "The managed settings".to_string(),
         lines: vec![
             text(&format!(
-                "It merges the guard's hook (timeout 30), auto-update off and every installed build's [guard] plugins into {MANAGED_SETTINGS}."
+                "It writes {SETTINGS_ROOT}/{}/{SETTINGS_FILE} from this build's config: the guard's hook (timeout 30), auto-update off and the build's [guard] plugins.",
+                v.build
+            )),
+            text(&format!(
+                "The session unit mounts that folder over {SESSION_DIR}, so only this build's sessions see it; other accounts' Claude Code does not."
             )),
             text("It shows a diff and asks first."),
-            text(&format!(
-                "{MANAGED_DROP_INS} must be absent or empty: Claude Code merges its *.json files after the managed settings, so a drop-in could weaken them. init settings refuses while it holds any entry."
-            )),
+            text(
+                "The build's folder holds that one file: init settings refuses while it holds any other entry, or a key factoryctl has not reviewed. This step comes before the units, so the socket never opens before the settings exist.",
+            ),
             cmd(format!("sudo factoryctl init settings {n}")),
         ],
-        check: Check::Rows(vec!["managed settings", "session settings"]),
+        check: Check::Rows(vec![
+            "managed settings",
+            "settings folder",
+            "session settings",
+        ]),
     }
 }
 
-/// The credentials to the managed settings, before the caches.
 pub fn before_caches(v: &Values) -> Vec<Step> {
     vec![
         credentials_step(v),
         checkouts_step(v),
-        units_step(v),
         settings_step(v),
+        units_step(v),
     ]
 }
 
@@ -426,8 +434,8 @@ mod tests {
             [
                 "The credentials: tokens and keys",
                 "The checkouts, and the driver user's read access",
-                "The session units",
-                "The managed settings"
+                "The managed settings",
+                "The session units"
             ]
         );
         assert_eq!(template(&v).title, "The template, and its first baseline");
@@ -511,7 +519,7 @@ mod tests {
 
     #[test]
     fn units_lines() {
-        let s = before_caches(&fixture_values()).remove(2);
+        let s = before_caches(&fixture_values()).remove(3);
         assert_eq!(
             commands(&s),
             [
@@ -860,6 +868,38 @@ mod tests {
         }
     }
 
+    /// The managed settings step writes this build's own file with `init settings <build>`, says
+    /// its sessions alone see it and that its folder holds that one file; nothing of the server's
+    /// `/etc/claude-code` or of every build's plugins.
+    #[test]
+    fn settings_step_is_the_builds_own() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = settings_step(&v);
+            let n = v.q(&v.build);
+            assert_eq!(commands(&s), [format!("sudo factoryctl init settings {n}")]);
+            assert!(has(&s, "/etc/factoryctl/claude-code/"), "{:?}", all(&s));
+            assert!(has(&s, "holds that one file"), "{:?}", all(&s));
+            assert!(has(&s, "only this build's sessions"), "{:?}", all(&s));
+            assert!(!has(&s, "every installed build"), "{:?}", all(&s));
+            assert!(!has(&s, "managed-settings.d"), "{:?}", all(&s));
+            assert!(
+                !all(&s)
+                    .iter()
+                    .any(|l| l.contains("/etc/claude-code/managed-settings.json")),
+                "{:?}",
+                all(&s)
+            );
+            assert_eq!(
+                s.check,
+                Check::Rows(vec![
+                    "managed settings",
+                    "settings folder",
+                    "session settings"
+                ])
+            );
+        }
+    }
+
     #[test]
     fn step_12_sits_between_11_and_13() {
         let mut v = fixture_values();
@@ -872,7 +912,7 @@ mod tests {
             .iter()
             .position(|x| x == "Caches and toolchains, root-owned")
             .unwrap();
-        assert_eq!(t[i12 - 1], "The managed settings");
+        assert_eq!(t[i12 - 1], "The session units");
         assert_eq!(t[i12 + 1], "The template, and its first baseline");
     }
 }
