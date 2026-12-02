@@ -36,8 +36,8 @@ A plain account with no sudo is the simplest of the three and gives the least aw
 | Account | Purpose | Rights |
 |---|---|---|
 | `<admin>` | you, administering the server | sudo **with a password**; SSH with key + password + TOTP |
-| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `stage`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant`, `stage` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (the sessions' configuration, the template, and the repositories' `.git` are read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
-| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
+| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `stage`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant`, `stage` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; SSH from `localhost` only, with its key (the owner's terminal, see [SSH](#ssh)); **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (the sessions' configuration, the template, and the repositories' `.git` are read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
+| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; **no SSH at all** (maintenance through `machinectl shell <builder>@` from the admin, see [SSH](#ssh)); **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
 
 ```bash
 sudo factoryctl init accounts <build>             # makes both accounts, locks them, sets the group and lingering
@@ -368,17 +368,25 @@ fresh build:
 
 ## SSH
 
+**Decided (the owner, 2026-11-28): only `<driver>` has SSH.** This is about logins to the server
+(sshd) only; a session's git over SSH to GitHub, with its deploy keys, does not change.
+
 | Who | From | Needs |
 |---|---|---|
 | `<admin>` | anywhere | key, then password, then TOTP code |
-| `<driver>` | `localhost` only | its own key, listed in a **root-owned** file (the owner's terminal for the driver) |
-| `<builder>` | `localhost` only | its own key, listed in a **root-owned** file (for maintenance: Claude Code login, plugins, keys) |
+| `<driver>` | `localhost` only | its own key, listed in a **root-owned** file under `/etc/ssh/authorized_keys/` (the owner's terminal for the build: herdr, `watch`, `log follow`, `scp`) |
+| `<builder>` | **none** | not in `AllowUsers`, no key file. Maintenance goes through `machinectl shell <builder>@` from the admin, never while a build runs, and log out after: a login starts the build user's user manager, which stops the next session (Task 17 of the 0.2.0 plan). Nothing needs a login: `claude setup-token` runs on any machine, and checkouts and keys are set up with `sudo -u` from the admin |
 
-`/etc/ssh/sshd_config.d/` (sshd keeps the **first** value it reads, so prefixes matter):
+Why the build user has none: a login left open as `<builder>` stops the build (`factoryctl`
+refuses to start a session while any of its processes runs), and nothing needs it. This departs
+from the first design, which gave both accounts SSH from `localhost`.
+
+On a **new server**, `/etc/ssh/sshd_config.d/` holds three files (sshd keeps the **first** value it
+reads, so prefixes matter):
 
 ```
-# 04-builder-local.conf  (must sort before 05)
-Match User <builder>,<driver> Address 127.0.0.1,::1
+# 04-<driver>-local.conf  (must sort before 05)
+Match User <driver> Address 127.0.0.1,::1
     AuthorizedKeysFile /etc/ssh/authorized_keys/%u
     AuthenticationMethods publickey
     KbdInteractiveAuthentication no
@@ -392,19 +400,33 @@ KbdInteractiveAuthentication yes
 AuthenticationMethods publickey,keyboard-interactive
 
 # 10-allow-users.conf
-AllowUsers <admin> <builder>@127.0.0.1 <builder>@::1 <driver>@127.0.0.1 <driver>@::1
+AllowUsers <admin> <driver>@127.0.0.1 <driver>@::1
 ```
+
+**A server that already has SSH settings** (one `vps-setup` set up has the same three files, for its
+own build account, and its `04` file is named after that account, so the names cannot be assumed):
+**edit them as `setup`'s step 5 says, with `sudoedit`**; nothing is written by a generated command
+(**Decided**, the owner, 2026-12-01, decision 3). The step first looks (`ls` of the folder, a `grep`
+for `Match`, `AllowUsers` and `DenyUsers`, and `sshd -T -C` for `<builder>`), keeps a copy in
+`/root/ssh-before-<build>/` (never over an older one) and prints the line that puts it back; then add
+`<driver>` to the local block's `Match User` line, add `<driver>@127.0.0.1 <driver>@::1` to
+`AllowUsers` (or add `AllowUsers <admin> <driver>@127.0.0.1 <driver>@::1`, your own login first, if
+there is none), and in the same edit remove the build user wherever it is named, and a line or
+block left with no name. Never touch `05-mfa.conf` or the admin's entry. An account still used by
+M39 or an older build keeps its SSH until that build has finished. Check the admin is still let in
+(`sshd -T -C user=<admin>,…`), then `sudo sshd -t && sudo systemctl reload ssh`, and test a new
+login before closing the old one.
 
 - **TOTP:** `libpam-oath` with a root-owned `/etc/users.oath`; in `/etc/pam.d/sshd`, after
   `@include common-auth`: `auth required pam_oath.so usersfile=/etc/users.oath window=2 digits=6`.
   Keep the Base32 secret in a password manager: it is the recovery.
 - **The root-owned key files** mean nothing running as `<builder>` (an agent) can add a key and
-  open a way in, to either account.
-- Check with `sudo sshd -T -C user=<builder>,addr=127.0.0.1,host=localhost`; test from a new
-  terminal before closing the old session.
+  open a way in.
+- Check with `sudo sshd -T -C user=<builder>,addr=127.0.0.1,host=localhost`: no `allowusers` entry
+  may name `<builder>`. `doctor`'s `ssh` row fails unless the build user is provably turned away
+  ([04](04-commands.md#factoryctl-doctor-build)). Test from a new terminal before closing the old session.
 
-**From the laptop:** `<driver>` and `<builder>` are reached by jumping through `<admin>` (a
-`Host <host-alias>-driver` entry like the `-build` one below, with `User <driver>` and its own key):
+**From the laptop:** `<driver>` is reached by jumping through `<admin>`:
 
 ```
 Host <host-alias>
@@ -416,12 +438,12 @@ Host <host-alias>
   ControlPath ~/.ssh/cm-%r@%h:%p
   ControlPersist 4h
 
-Host <host-alias>-build
+Host <host-alias>-driver
   HostName 127.0.0.1
   Port <port>
-  User <builder>
+  User <driver>
   ProxyJump <host-alias>
-  IdentityFile ~/.ssh/<builder-key>
+  IdentityFile ~/.ssh/<driver-key>
   IdentitiesOnly yes
   HostKeyAlias [<host>]:<port>
   AddKeysToAgent 4h
@@ -430,7 +452,7 @@ Host <host-alias>-build
   ControlPersist 4h
 ```
 
-One `ssh <host-alias>-build true` asks for the password, the code and the key's passphrase, and
+One `ssh <host-alias>-driver true` asks for the password, the code and the key's passphrase, and
 then everything (terminals, herdr) reuses the connection for four hours. **Gotcha:** some
 terminals (Warp) define their own `ssh` shell function; use `command ssh` in aliases.
 

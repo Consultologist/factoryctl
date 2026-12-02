@@ -21,6 +21,148 @@ fn ssh_file(name: &str, lines: &[String]) -> Line {
     ))
 }
 
+/// The tail both branches of step 5 end with: the check and reload as one line (no reload after
+/// a failed check), the driver user's key file, the result for the build user, doctor, and a new
+/// login before this one is closed.
+fn ssh_tail(v: &Values, see_builder: &str, after: &str) -> Vec<Line> {
+    let d = v.q(&v.driver);
+    let dn = &v.driver;
+    vec![
+        text("Check the files, and reload sshd only if they pass:"),
+        cmd("sudo sshd -t && sudo systemctl reload ssh".to_string()),
+        text(&format!(
+            "The key file is root-owned, so nothing running as the build user can add a key. Paste {dn}'s public key, then press Ctrl-D."
+        )),
+        cmd("sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys".to_string()),
+        cmd(format!(
+            "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/{d}"
+        )),
+        text(
+            "See the result for the build user: no allowusers entry may name it, or a denyusers entry names it with no host. Then doctor's ssh row must pass.",
+        ),
+        cmd(see_builder.to_string()),
+        cmd(format!("sudo factoryctl doctor {}", v.q(&v.build))),
+        text(&format!(
+            "Test a new login as the admin and as {dn} before closing this one. If one fails, put the copy back with the restore line above.{after}"
+        )),
+    ]
+}
+
+/// Step 5: only the driver user has SSH, from localhost with its key (decided by the owner,
+/// 2026-11-28); the build user has none. The step looks at the server first; on one that has
+/// SSH settings the admin edits the files with sudoedit, guided, and nothing is written by a
+/// generated command (decision 3, 2026-12-01); on a new server it writes the three files.
+fn ssh_step(v: &Values) -> Step {
+    let b = v.q(&v.builder);
+    let (bn, dn) = (&v.builder, &v.driver);
+    let backup = v.q(&format!("/root/ssh-before-{}", v.build));
+    let see_builder = format!(
+        "sudo sshd -T -C user={b},addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'"
+    );
+    let local_block = [
+        format!("Match User {dn} Address 127.0.0.1,::1"),
+        "    AuthorizedKeysFile /etc/ssh/authorized_keys/%u".to_string(),
+        "    AuthenticationMethods publickey".to_string(),
+        "    KbdInteractiveAuthentication no".to_string(),
+        "    PasswordAuthentication no".to_string(),
+        "    AllowTcpForwarding no".to_string(),
+        "    X11Forwarding no".to_string(),
+    ];
+    let f04 = ssh_file(&v.q(&format!("04-{dn}-local.conf")), &local_block);
+    let f05 = ssh_file(
+        "05-mfa.conf",
+        &[
+            "UsePAM yes".to_string(),
+            "KbdInteractiveAuthentication yes".to_string(),
+            "AuthenticationMethods publickey,keyboard-interactive".to_string(),
+        ],
+    );
+    let f10 = ssh_file(
+        "10-allow-users.conf",
+        &[format!("AllowUsers <admin> {dn}@127.0.0.1 {dn}@::1")],
+    );
+
+    let mut lines = vec![
+        text(&format!(
+            "Only {dn} logs in over SSH: from localhost, with its own key, listed in a root-owned file (the owner's terminal for the build: herdr, watch, log follow, scp). The build user {bn} has no SSH at all; maintenance goes through machinectl shell {bn}@ from the admin. This is about logins to this server: a session's git over SSH to GitHub does not change."
+        )),
+        text("First look at what sshd reads:"),
+        cmd("sudo ls -l /etc/ssh/sshd_config.d/".to_string()),
+        cmd(
+            "sudo grep -n -i -E '^[[:space:]]*(Match|AllowUsers|DenyUsers)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*"
+                .to_string(),
+        ),
+        cmd(see_builder.clone()),
+        text(
+            "If any of these files exist, or the grep shows lines, follow *A server that has SSH settings*; otherwise *A new server*.",
+        ),
+        text(
+            "Either way, keep a copy of sshd's settings before any change. An existing copy is kept on purpose: it holds the settings from before the first change, so this line does nothing when it is there.",
+        ),
+        cmd(format!(
+            "sudo test ! -e {backup} && sudo mkdir -m 0700 {backup} && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d {backup}/"
+        )),
+        text(
+            "To put the copy back at any point (the folder is removed first, so a file added since goes too), then check and reload; keep this terminal open until a new login works:",
+        ),
+        cmd(format!(
+            "sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a {backup}/sshd_config.d /etc/ssh/ && sudo cp -a {backup}/sshd_config /etc/ssh/sshd_config"
+        )),
+        cmd("sudo sshd -t && sudo systemctl reload ssh".to_string()),
+        // The branch for a server that has SSH settings: guided edits, never a generated one.
+        text(
+            "A server that has SSH settings (vps-setup's, for one: its file names vary, so use the ones the grep named): edit the files yourself with sudoedit; nothing here writes them.",
+        ),
+        text("Replace <file> with each file the grep named, in turn:"),
+        cmd("sudoedit <file>".to_string()),
+        text(&format!(
+            "1. Add {dn} to the Match User line of the local block (the one on Address 127.0.0.1,::1). If there is none, add this block in a file of its own that sorts before the one setting AuthenticationMethods for everyone (05-mfa.conf), such as sudoedit /etc/ssh/sshd_config.d/04-{dn}-local.conf (sudoedit makes it):"
+        )),
+    ];
+    lines.extend(local_block.iter().map(|l| text(l)));
+    lines.extend([
+        text(&format!(
+            "2. Add {dn}@127.0.0.1 {dn}@::1 to the AllowUsers line, or, if there is no AllowUsers line, add AllowUsers <admin> {dn}@127.0.0.1 {dn}@::1, your own login first (in place of <admin>)."
+        )),
+        text(
+            "3. In the same edit, if the build user is named on any line, remove it, and remove a line or block that would be left with no name. Never touch 05-mfa.conf or the admin's entry.",
+        ),
+        text(
+            "An account still used by M39 or an older build keeps its SSH until that build has finished.",
+        ),
+        text("The build user's key file goes too:"),
+        cmd(format!("sudo rm -f /etc/ssh/authorized_keys/{b}")),
+        text(
+            "Before the reload, check you are still let in. Replace <admin>, <your address> and <your host> with your login, the address you connect from and its name; an allowusers entry must name you:",
+        ),
+        cmd(
+            "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers"
+                .to_string(),
+        ),
+    ]);
+    lines.extend(ssh_tail(
+        v,
+        &see_builder,
+        " This server is done: skip *A new server*, below.",
+    ));
+    // The branch for a new server: the three files, written whole.
+    lines.extend([
+        text(
+            "A new server: write the three files. sshd keeps the first value it reads, so the file names set the order: 04 before 05. The admin's TOTP uses libpam-oath (docs/07).",
+        ),
+        f04,
+        f05,
+        text("Replace <admin> with your own login before running the next line."),
+        f10,
+    ]);
+    lines.extend(ssh_tail(v, &see_builder, ""));
+    Step {
+        title: "SSH".to_string(),
+        lines,
+        check: Check::Rows(vec!["ssh"]),
+    }
+}
+
 /// Step 1: the package. GitHub's own apt repository for `gh` first (the package depends on it),
 /// then this project's, as docs/08 prints them.
 pub fn factoryctl_step() -> Step {
@@ -65,10 +207,6 @@ pub fn factoryctl_step() -> Step {
 }
 
 pub fn steps(v: &Values) -> Vec<Step> {
-    let b = v.q(&v.builder);
-    let d = v.q(&v.driver);
-    let (bn, dn) = (&v.builder, &v.driver);
-
     let accounts = Step {
         title: "The accounts".to_string(),
         lines: vec![
@@ -110,61 +248,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
         check: Check::Rows(vec!["sudo", "cloud-init sudo rule"]),
     };
 
-    let f04 = ssh_file(
-        "04-builder-local.conf",
-        &[
-            format!("Match User {bn},{dn} Address 127.0.0.1,::1"),
-            "    AuthorizedKeysFile /etc/ssh/authorized_keys/%u".to_string(),
-            "    AuthenticationMethods publickey".to_string(),
-            "    KbdInteractiveAuthentication no".to_string(),
-            "    PasswordAuthentication no".to_string(),
-            "    AllowTcpForwarding no".to_string(),
-            "    X11Forwarding no".to_string(),
-        ],
-    );
-    let f05 = ssh_file(
-        "05-mfa.conf",
-        &[
-            "UsePAM yes".to_string(),
-            "KbdInteractiveAuthentication yes".to_string(),
-            "AuthenticationMethods publickey,keyboard-interactive".to_string(),
-        ],
-    );
-    let f10 = ssh_file(
-        "10-allow-users.conf",
-        &[format!(
-            "AllowUsers <admin> {bn}@127.0.0.1 {bn}@::1 {dn}@127.0.0.1 {dn}@::1"
-        )],
-    );
-    let ssh = Step {
-        title: "SSH".to_string(),
-        lines: vec![
-            text(
-                "sshd keeps the first value it reads, so the file names set the order: 04 before 05.",
-            ),
-            f04,
-            f05,
-            text("Replace <admin> with your own login before running the next line."),
-            f10,
-            text(
-                "The key files are root-owned, so nothing running as the build user can add a key.",
-            ),
-            cmd("sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys".to_string()),
-            text("Paste each account's public key, then press Ctrl-D."),
-            cmd(format!(
-                "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/{b}"
-            )),
-            cmd(format!(
-                "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/{d}"
-            )),
-            cmd("sudo sshd -t".to_string()),
-            cmd("sudo systemctl reload ssh".to_string()),
-            text(
-                "Test a new login before closing this one. The admin's TOTP uses libpam-oath (docs/07).",
-            ),
-        ],
-        check: Check::Rows(vec!["ssh"]),
-    };
+    let ssh = ssh_step(v);
 
     let git = Step {
         title: "Git ignores bare repositories".to_string(),
@@ -310,34 +394,336 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ssh_files_filled_in() {
-        let all = steps(&fixture_values());
-        let c = commands(&all[2]).join("\n");
-        assert!(c.contains(
-            "AllowUsers <admin> builder@127.0.0.1 builder@::1 driver@127.0.0.1 driver@::1"
-        ));
-        assert!(c.contains("Match User builder,driver Address 127.0.0.1,::1"));
-        assert!(c.contains("/etc/ssh/authorized_keys/driver"));
+    fn ssh_step(v: &Values) -> Step {
+        steps(v)
+            .into_iter()
+            .find(|s| s.title == "SSH")
+            .expect("an SSH step")
     }
 
-    /// The sshd files are the lines of docs/07's block (the design this step prints), as the
-    /// `printf | sudo tee` form that writes each file from the admin's shell.
+    fn texts(s: &Step) -> Vec<&str> {
+        s.lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The index of the first line holding `needle`, text or command.
+    fn at(s: &Step, needle: &str) -> usize {
+        s.lines
+            .iter()
+            .position(|l| match l {
+                Line::Text(t) | Line::Command(t) => t.contains(needle),
+            })
+            .unwrap_or_else(|| panic!("no line holds {needle:?}"))
+    }
+
+    /// The lines of the branch whose first text line starts with `head`: up to the next branch,
+    /// or the end of the step.
+    fn branch<'a>(s: &'a Step, head: &str) -> &'a [Line] {
+        let start = s
+            .lines
+            .iter()
+            .position(|l| matches!(l, Line::Text(t) if t.starts_with(head)))
+            .unwrap_or_else(|| panic!("no branch {head:?}"));
+        let end = s.lines[start + 1..]
+            .iter()
+            .position(|l| matches!(l, Line::Text(t) if t.starts_with(SET_UP) || t.starts_with(NEW)))
+            .map_or(s.lines.len(), |i| start + 1 + i);
+        &s.lines[start..end]
+    }
+
+    fn branch_commands(lines: &[Line]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Command(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const SET_UP: &str = "A server that has SSH settings";
+    const NEW: &str = "A new server";
+
+    /// Only the driver user has SSH (decided by the owner, 2026-11-28): every line that grants a
+    /// login names the driver user and never the build user, except the one line that removes
+    /// the build user's key file.
+    #[test]
+    fn ssh_step_driver_only() {
+        let s = ssh_step(&fixture_values());
+        let grants =
+            regex::Regex::new(r"Match User |AllowUsers [^|)]|/etc/ssh/authorized_keys/[^%]")
+                .unwrap();
+        let builder = regex::Regex::new(r"\bbuilder\b").unwrap();
+        let rm = "sudo rm -f /etc/ssh/authorized_keys/builder";
+        let mut seen_rm = 0;
+        let mut seen = 0;
+        for l in &s.lines {
+            match l {
+                Line::Command(c) if c == rm => seen_rm += 1,
+                Line::Command(c) if grants.is_match(c) => {
+                    seen += 1;
+                    assert!(c.contains("driver"), "{c}");
+                    assert!(!builder.is_match(c), "{c}");
+                }
+                Line::Text(t) if grants.is_match(t) => {
+                    seen += 1;
+                    assert!(!builder.is_match(t), "{t}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen_rm, 1, "the build user's key file is removed once");
+        assert!(
+            branch_commands(branch(&s, SET_UP)).contains(&rm),
+            "the rm line is in the set-up branch"
+        );
+        assert!(seen >= 6, "only {seen} lines grant a login");
+        let c = commands(&s).join("\n");
+        assert!(c.contains("Match User driver Address 127.0.0.1,::1"), "{c}");
+        assert!(
+            c.contains("AllowUsers <admin> driver@127.0.0.1 driver@::1"),
+            "{c}"
+        );
+        assert!(c.contains("/etc/ssh/authorized_keys/driver"), "{c}");
+        assert!(
+            c.contains("/etc/ssh/sshd_config.d/04-driver-local.conf"),
+            "{c}"
+        );
+        assert!(!c.contains("04-builder-local.conf"), "{c}");
+        // The placeholders' form names the placeholders the same way.
+        let ph = commands(&ssh_step(&Values::placeholders())).join("\n");
+        assert!(
+            ph.contains("Match User <driver> Address 127.0.0.1,::1"),
+            "{ph}"
+        );
+        assert!(
+            ph.contains("/etc/ssh/sshd_config.d/04-<driver>-local.conf"),
+            "{ph}"
+        );
+        assert!(!ph.contains("Match User <builder>"), "{ph}");
+    }
+
+    /// The step looks at what the server holds before it says which branch to follow.
+    #[test]
+    fn ssh_step_looks_first() {
+        let s = ssh_step(&fixture_values());
+        let c = commands(&s);
+        assert_eq!(
+            &c[..3],
+            [
+                "sudo ls -l /etc/ssh/sshd_config.d/",
+                "sudo grep -n -i -E '^[[:space:]]*(Match|AllowUsers|DenyUsers)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*",
+                "sudo sshd -T -C user=builder,addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'",
+            ]
+        );
+        let says = at(
+            &s,
+            "If any of these files exist, or the grep shows lines, follow *A server that has SSH settings*; otherwise *A new server*.",
+        );
+        assert!(says > at(&s, "sudo sshd -T -C user=builder"));
+        let opens = |head: &str| {
+            s.lines
+                .iter()
+                .position(|l| matches!(l, Line::Text(t) if t.starts_with(head)))
+                .unwrap()
+        };
+        assert!(says < opens(SET_UP) && says < opens(NEW));
+        let ph_step = ssh_step(&Values::placeholders());
+        let ph = commands(&ph_step);
+        assert_eq!(
+            ph[2],
+            "sudo sshd -T -C user=<builder>,addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'"
+        );
+    }
+
+    /// A copy of sshd's settings is kept before any change, never over an older one, and the
+    /// line that puts it back is printed with the check and the reload (R1-2, R1-4, R4-6).
+    #[test]
+    fn ssh_step_backup_and_restore() {
+        let s = ssh_step(&fixture_values());
+        let backup = "sudo test ! -e /root/ssh-before-m39 && sudo mkdir -m 0700 /root/ssh-before-m39 && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-m39/";
+        let restore = "sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a /root/ssh-before-m39/sshd_config.d /etc/ssh/ && sudo cp -a /root/ssh-before-m39/sshd_config /etc/ssh/sshd_config";
+        let c = commands(&s);
+        let b = c
+            .iter()
+            .position(|x| *x == backup)
+            .expect("the backup line");
+        let r = c
+            .iter()
+            .position(|x| *x == restore)
+            .expect("the restore line");
+        assert_eq!(c[r + 1], "sudo sshd -t && sudo systemctl reload ssh");
+        // Before any change: no sudoedit, tee, rm or install comes before it.
+        let first_change = c
+            .iter()
+            .position(|x| {
+                x.starts_with("sudoedit ")
+                    || x.contains("| sudo tee ")
+                    || x.starts_with("sudo rm -f /etc/ssh/")
+                    || x.starts_with("sudo install ")
+            })
+            .unwrap();
+        assert!(b < first_change && b < r, "{c:?}");
+        let t = texts(&s).join("\n");
+        assert!(
+            t.contains("keep this terminal open until a new login works"),
+            "{t}"
+        );
+        assert!(t.contains("An existing copy is kept on purpose"), "{t}");
+        let ph_step = ssh_step(&Values::placeholders());
+        let ph = commands(&ph_step);
+        assert!(ph.contains(&"sudo test ! -e /root/ssh-before-<build> && sudo mkdir -m 0700 /root/ssh-before-<build> && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-<build>/"), "{ph:?}");
+    }
+
+    /// On a server that has SSH settings nothing is written by a generated command: the admin
+    /// edits the files with sudoedit, guided in order (decision 3, 2026-12-01).
+    #[test]
+    fn ssh_step_guided_edit() {
+        let s = ssh_step(&fixture_values());
+        let lines = branch(&s, SET_UP);
+        let c = branch_commands(lines);
+        let into_etc_ssh = regex::Regex::new(r">\s*/etc/ssh").unwrap();
+        for x in &c {
+            assert!(!x.contains("sed "), "{x}");
+            assert!(!x.contains("tee "), "{x}");
+            assert!(!into_etc_ssh.is_match(x), "{x}");
+        }
+        assert!(c.contains(&"sudoedit <file>"), "{c:?}");
+        let text: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let pos = |needle: &str| {
+            text.iter()
+                .position(|t| t.contains(needle))
+                .unwrap_or_else(|| panic!("no text holds {needle:?}: {text:#?}"))
+        };
+        let match_line = pos("Add driver to the Match User line of the local block");
+        let block = pos("Match User driver Address 127.0.0.1,::1");
+        let allow = pos("Add driver@127.0.0.1 driver@::1 to the AllowUsers line");
+        let no_allow = pos(
+            "if there is no AllowUsers line, add AllowUsers <admin> driver@127.0.0.1 driver@::1, your own login first",
+        );
+        let remove = pos(
+            "In the same edit, if the build user is named on any line, remove it, and remove a line or block that would be left with no name",
+        );
+        let never = pos("Never touch 05-mfa.conf or the admin's entry");
+        let m39 = pos(
+            "An account still used by M39 or an older build keeps its SSH until that build has finished",
+        );
+        assert!(
+            match_line < block && block < allow && allow <= no_allow,
+            "{text:#?}"
+        );
+        assert!(
+            no_allow < remove && remove <= never && never <= m39,
+            "{text:#?}"
+        );
+        // The admin is shown still let in, before the reload.
+        let admin = "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers";
+        let a = c
+            .iter()
+            .position(|x| *x == admin)
+            .expect("the admin's check");
+        let reload = c
+            .iter()
+            .position(|x| *x == "sudo sshd -t && sudo systemctl reload ssh")
+            .unwrap();
+        assert!(a < reload, "{c:?}");
+        assert!(
+            c.contains(&"sudo rm -f /etc/ssh/authorized_keys/builder"),
+            "{c:?}"
+        );
+    }
+
+    /// On a new server the three files are written, naming only the driver user.
+    #[test]
+    fn ssh_step_new_server() {
+        let s = ssh_step(&fixture_values());
+        let c = branch_commands(branch(&s, NEW));
+        for file in ["04-driver-local.conf", "05-mfa.conf", "10-allow-users.conf"] {
+            assert!(
+                c.iter().any(|x| x.starts_with("printf '%s\\n' ")
+                    && x.ends_with(&format!(
+                        "| sudo tee /etc/ssh/sshd_config.d/{file} >/dev/null"
+                    ))),
+                "no line writes {file}: {c:?}"
+            );
+        }
+        let files: Vec<&str> = c
+            .iter()
+            .copied()
+            .filter(|x| x.contains("| sudo tee "))
+            .collect();
+        assert_eq!(files.len(), 3, "{c:?}");
+        let builder = regex::Regex::new(r"\bbuilder\b").unwrap();
+        for f in files {
+            assert!(!builder.is_match(f), "{f}");
+        }
+        assert!(!c.join("\n").contains("sudoedit"), "{c:?}");
+    }
+
+    /// Both branches end the same way: the check and reload as one line, the driver's key file,
+    /// the result for the build user, doctor, and a new login before this one is closed.
+    #[test]
+    fn ssh_step_checks_and_reloads() {
+        let s = ssh_step(&fixture_values());
+        for head in [SET_UP, NEW] {
+            let lines = branch(&s, head);
+            let c = branch_commands(lines);
+            let tail = [
+                "sudo sshd -t && sudo systemctl reload ssh",
+                "sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys",
+                "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/driver",
+                "sudo sshd -T -C user=builder,addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'",
+                "sudo factoryctl doctor m39",
+            ];
+            assert!(c.len() >= tail.len(), "{head}: {c:?}");
+            assert_eq!(&c[c.len() - tail.len()..], tail, "{head}");
+            assert!(
+                !c.contains(&"sudo sshd -t"),
+                "{head}: a check without the reload"
+            );
+            assert!(
+                !c.contains(&"sudo systemctl reload ssh"),
+                "{head}: a reload alone"
+            );
+            let last = match lines.last() {
+                Some(Line::Text(t)) => t.as_str(),
+                other => panic!("{head}: ends with {other:?}"),
+            };
+            assert!(
+                last.contains(
+                    "Test a new login as the admin and as driver before closing this one"
+                ),
+                "{head}: {last}"
+            );
+        }
+    }
+
+    /// The new-server branch's sshd files are the lines of docs/07's block (the design this
+    /// step prints), as the `printf | sudo tee` form that writes each file from the admin's shell.
     #[test]
     fn ssh_files_are_docs_lines_in_the_printf_tee_form() {
         let doc = include_str!("../../docs/07-build-server.md");
-        let start = doc.find("# 04-builder-local.conf").unwrap();
+        let start = doc.find("# 04-<driver>-local.conf").unwrap();
         let block = &doc[start..start + doc[start..].find("```").unwrap()];
-        let all = steps(&fixture_values());
-        let c = commands(&all[2]);
+        let s = ssh_step(&fixture_values());
+        let c = branch_commands(branch(&s, NEW));
         let mut seen = 0;
         for line in block
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
         {
-            let line = line
-                .replace("<builder>", "builder")
-                .replace("<driver>", "driver");
+            let line = line.replace("<driver>", "driver");
             let quoted = shell_quote(&line);
             assert!(
                 c.iter().any(|x| x.contains(&format!(" {quoted} "))),
@@ -347,7 +733,7 @@ mod tests {
         }
         assert_eq!(seen, 7 + 3 + 1, "the block has changed shape");
         for (file, first) in [
-            ("04-builder-local.conf", "Match User builder,driver"),
+            ("04-driver-local.conf", "Match User driver Address"),
             ("05-mfa.conf", "UsePAM yes"),
             ("10-allow-users.conf", "AllowUsers <admin>"),
         ] {

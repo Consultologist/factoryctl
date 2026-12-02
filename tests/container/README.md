@@ -21,11 +21,11 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
-`setup` rows, S1 to S5, A1 to A5, or plan 4d's, X0 to X6), and every connection prints the raw
+`setup` rows, S1 to S6, A1 to A5, or plan 4d's, X0 to X6), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-11-27, 233 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04.1 with systemd
-259.9.** Plan 4d added the account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an existing `/etc/at.deny`) and
+**Last run: 2026-12-02, 240 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
+259.9 and OpenSSH 10.2p1; the 0.2.0 plan's Task 3 added S6.** Plan 4d added the account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an existing `/etc/at.deny`) and
 the X rows (X0 to X6: the session service's side of `stop abort`, and each session's own IPC and
 `/dev/shm`).
 
@@ -152,7 +152,7 @@ testing what they did; everything of `m40` is removed at the end of the section.
 `home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
 the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
 
-## The `setup` rows (plan 4c, S1 to S5)
+## The `setup` rows (plan 4c, S1 to S5; the 0.2.0 plan, S6)
 
 After the `init` rows, the commands `setup` prints are run for a fresh build `m41` with new users:
 the build user `b4c` and the driver user `d4c` (both made by `init accounts m41`, plan 4d, after
@@ -181,12 +181,25 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
   holds `user:d4c:--x`.
 - **S4** the output names the steps not run, and the row checks the list: every step `setup m41`
   prints is one the script ran (whole or in part), made another way (the config, the accounts) or
-  on the not-run list (the admin's sudo, SSH, Claude Code, the caches, the template, GitHub,
+  on the not-run list (the admin's sudo, Claude Code, the caches, the template, GitHub,
   notifications, the runbook, the first run), and nothing on that list is missing from the output.
+  The SSH step's new-server branch is run in S6, for `m39`.
 - **S5** after the cleanup (the socket disabled, the units, config and credentials folder removed,
   `d4c` and `b4c` and their groups removed, `/etc/cron.deny` and `/etc/at.deny` put back as found
   (owner, mode, content) and `/etc/gitconfig` restored): nothing of `m41` is left,
   and `doctor m39`'s `✓` lines equal those saved before the section.
+- **S6** (the 0.2.0 plan, Task 3: only the driver user has SSH) step 5's new-server branch, cut
+  out of `setup m39`'s output (`<admin>` as `root`, the driver's public key on standard input,
+  `doctor` run apart), with the container's real `sshd`: the lines exit 0, the three files name
+  only `driver`, `sshd -t` passes; `doctor m39`'s `ssh` row is `✓`; a login as `driver` from
+  `127.0.0.1` with its key works; a login as `builder` with a key in
+  `/etc/ssh/authorized_keys/builder` is refused, and the journal has sshd's `User builder from
+  127.0.0.1 not allowed because not listed in AllowUsers`. The control: with `builder` added to
+  the `Match User` line and to `AllowUsers` by hand, its login works (if it does not, the refusal
+  row is a `SKIP`, never a pass), and `doctor m39`'s `ssh` row is `✗` naming
+  `allowusers builder@127.0.0.1`. `sshd` stands in for GitHub in the later rows, so its files are
+  put back in a `trap` and after the row (compared by checksum), and the control's login leaves
+  no process of `builder`.
 
 ## The plan 4d rows (X0 to X6)
 

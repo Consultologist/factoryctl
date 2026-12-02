@@ -1705,9 +1705,9 @@ check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; t
 # nothing on the not-run list is missing from the output.
 RAN_STEPS=("Git ignores bare repositories" "The credentials: tokens and keys (the first line only)"
     "The checkouts, and the driver user's read access (the ACL lines only)" "The session units"
-    "The managed settings")
+    "The managed settings" "SSH (the new-server branch, for m39, in S6)")
 MADE_ELSEWHERE=("The build's config" "The accounts")
-NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "SSH" "Claude Code, root-owned" "Caches and toolchains, root-owned"
+NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "Claude Code, root-owned" "Caches and toolchains, root-owned"
     "The template, and its first baseline" "GitHub: *" "Notifications" "The runbook"
     "The full check, then the first run")
 say "   not run here (S4):"
@@ -1753,6 +1753,94 @@ check "S5. after the cleanup: m41's files, units and users are gone, the deny fi
 check "S5. /etc/cron.deny and /etc/at.deny are as found (owner, mode and content)" \
     sh -c '[ "$1" = "$2" ]' _ "$(deny_state)" "$DENY_BEFORE"
 check "S5. /etc/gitconfig is restored" sh -c '[ "$1" = "$2" ]' _ "$gitconfig_now" "$GITCONFIG_BEFORE"
+
+# S6 (0.2.0 plan, Task 3): step 5's new-server branch with the container's real sshd, for m39's
+# users. Only the driver user has SSH: its login from 127.0.0.1 works, the build user's is refused
+# with sshd's own journal line. The control: the build user admitted by a key-only Match logs in
+# (if it does not, the refusal row is a SKIP, never a pass); then doctor's ssh row fails. sshd
+# stands in for GitHub in later rows, so its files are put back in a trap and after the row.
+say "== setup's SSH step (S6)"
+ssh_files_sum() { in_c sh -c 'cd /etc/ssh && find sshd_config sshd_config.d -type f -exec sha256sum {} + | sort; ls -d authorized_keys 2>/dev/null; true'; }
+SSHD_BEFORE=$(ssh_files_sum)
+as_root 'rm -rf /root/s6-before && mkdir -m 0700 /root/s6-before && cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/s6-before/
+    if [ -e /etc/ssh/authorized_keys ]; then touch /root/s6-before/had-keys; fi'
+s6_restore() {
+    as_root 'rm -rf /etc/ssh/sshd_config.d && cp -a /root/s6-before/sshd_config.d /etc/ssh/ && cp -a /root/s6-before/sshd_config /etc/ssh/sshd_config
+        if [ ! -e /root/s6-before/had-keys ]; then rm -rf /etc/ssh/authorized_keys; fi
+        sshd -t && systemctl reload ssh' || say "   S6: putting sshd's files back failed"
+}
+trap 's6_restore; cleanup' EXIT
+as_root 'rm -rf /root/s6-keys && mkdir -m 0700 /root/s6-keys && for u in driver builder; do ssh-keygen -q -t ed25519 -N "" -C "s6 $u" -f /root/s6-keys/$u; done'
+login_as() { # login_as <user>: an ssh login from 127.0.0.1 with the user's key, running true
+    in_c timeout 30 ssh -F /dev/null -i "/root/s6-keys/$1" -o BatchMode=yes -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 "$1@127.0.0.1" true >/dev/null 2>&1
+}
+docker exec -u driver -w / "$NAME" factoryctl setup m39 </dev/null >"$WORK/setup-m39.out" 2>&1 || true
+# The new-server branch: the command lines after its first line, to the end of step SSH; the
+# admin's login is root here, and doctor is run below (it fails other rows in this container).
+S6_LINES=$(awk '
+    /^[0-9]+\. / { on = 0; ssh = ($0 ~ /^[0-9]+\. SSH$/); next }
+    ssh && /^   A new server:/ { on = 1; next }
+    on && /^      [^ ]/ { sub(/^      /, ""); print }' "$WORK/setup-m39.out" \
+    | sed 's/<admin>/root/g' | grep -v '^sudo factoryctl doctor ' || true)
+say "   the new-server branch, as run:"
+printf '%s\n' "$S6_LINES" | sed 's/^/   > /'
+S6_RC=0
+in_c cat /root/s6-keys/driver.pub >"$WORK/s6-driver.pub"
+docker exec -i -w / "$NAME" bash -e -c "$S6_LINES" <"$WORK/s6-driver.pub" >"$WORK/s6-step.out" 2>&1 || S6_RC=$?
+say "   (exit $S6_RC):"
+sed 's/^/   | /' "$WORK/s6-step.out"
+s6_files_ok() {
+    [ "$S6_RC" = 0 ] && printf '%s\n' "$S6_LINES" | grep -qxF 'sudo sshd -t && sudo systemctl reload ssh' \
+        && in_c test -s /etc/ssh/sshd_config.d/04-driver-local.conf \
+        && in_c grep -qxF 'Match User driver Address 127.0.0.1,::1' /etc/ssh/sshd_config.d/04-driver-local.conf \
+        && in_c grep -qxF 'AllowUsers root driver@127.0.0.1 driver@::1' /etc/ssh/sshd_config.d/10-allow-users.conf \
+        && ! in_c grep -rqw builder /etc/ssh/sshd_config.d \
+        && in_c sshd -t
+}
+check "S6. the new-server branch's lines run (exit 0): its three files name only driver, and sshd -t passes" s6_files_ok
+s6_row=$(doctor_row ssh m39)
+say "   doctor m39: $s6_row"
+check "S6. doctor m39: ✓ ssh (the build user turned away at every evaluation)" starts_with "$s6_row" "✓ ssh"
+check "S6. a login as driver from 127.0.0.1, with its key, works" login_as driver
+# The build user, with a key in place: refused, and sshd says why.
+as_root 'install -m 0644 -o root -g root /root/s6-keys/builder.pub /etc/ssh/authorized_keys/builder'
+t0=$(in_c date +%s)
+builder_refused=no
+login_as builder || builder_refused=yes
+not_allowed=no
+for _ in $(seq 1 20); do
+    if in_c journalctl --no-pager -q --since "@$t0" | grep -qF 'User builder from 127.0.0.1 not allowed because not listed in AllowUsers'; then
+        not_allowed=yes; break
+    fi
+    sleep 0.5
+done
+say "   builder refused: $builder_refused; sshd's journal line: $not_allowed"
+# The control: the build user admitted by a key-only Match.
+as_root 'sed -i "s/^Match User driver Address/Match User driver,builder Address/" /etc/ssh/sshd_config.d/04-driver-local.conf
+    sed -i "s/^AllowUsers root driver@127.0.0.1 driver@::1\$/AllowUsers root driver@127.0.0.1 driver@::1 builder@127.0.0.1 builder@::1/" /etc/ssh/sshd_config.d/10-allow-users.conf
+    sshd -t && systemctl reload ssh'
+control=no
+login_as builder && control=yes
+say "   the control (builder admitted by a key-only Match) logs in: $control"
+if [ "$control" = yes ]; then
+    check "S6. a login as builder with a key is refused, with sshd's line: User builder from 127.0.0.1 not allowed because not listed in AllowUsers" \
+        sh -c '[ "$1" = yes ] && [ "$2" = yes ]' _ "$builder_refused" "$not_allowed"
+else
+    skip "S6. a login as builder is refused: the control (builder admitted by a key-only Match) did not log in either"
+fi
+s6_bad=$(doctor_row ssh m39)
+say "   doctor m39 with builder in AllowUsers by hand:"
+printf '%s\n' "$s6_bad" | sed 's/^/   | /'
+check "S6. with builder added to AllowUsers by hand: ✗ ssh naming allowusers builder@127.0.0.1" \
+    sh -c 'printf "%s\n" "$1" | grep -q "^✗ ssh: sshd.s allowusers .*builder@127.0.0.1"' _ "$s6_bad"
+s6_restore
+trap cleanup EXIT
+as_root 'rm -rf /root/s6-keys /root/s6-before; loginctl terminate-user builder 2>/dev/null; true'
+for _ in $(seq 1 40); do no_builder_processes && break; sleep 0.5; done
+check "S6. sshd's files are put back as they were" \
+    sh -c '[ "$1" = "$2" ]' _ "$(ssh_files_sum)" "$SSHD_BEFORE"
+check "S6. no process of builder is left after the control's login" no_builder_processes
 
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
 # step run by hand as root (outside the unit: it reads the same real folders).

@@ -571,11 +571,16 @@ mod tests {
             }
             flush(&mut cur);
         }
-        if placeholder {
-            let re = regex::Regex::new("<[^>]*>").unwrap();
-            for (_, b) in &mut out {
-                *b = re.replace_all(b, "x").into_owned();
-            }
+        // A placeholder: every `<…>` in the placeholders' form; in a filled-in one, only the
+        // ones the admin is told to replace (`<admin>`, `<your address>`, `<file>`).
+        let re = regex::Regex::new(if placeholder {
+            "<[^>]*>"
+        } else {
+            "<[A-Za-z][A-Za-z -]*>"
+        })
+        .unwrap();
+        for (_, b) in &mut out {
+            *b = re.replace_all(b, "x").into_owned();
         }
         out
     }
@@ -612,6 +617,9 @@ mod tests {
             "key=",
             "rm ",
             "factoryctl ",
+            "sudoedit ",
+            "grep ",
+            "test ",
         ];
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {
@@ -722,7 +730,7 @@ mod tests {
 
     #[test]
     fn a_placeholder_left_in_a_command_is_told_to_be_replaced() {
-        let re = regex::Regex::new("<[A-Za-z][A-Za-z-]*>").unwrap();
+        let re = regex::Regex::new("<[A-Za-z][A-Za-z -]*>").unwrap();
         let v = fixture_values();
         for step in steps(&v) {
             let mut last_text = String::new();

@@ -999,8 +999,8 @@ login, as in `run`, and each of `doctor`'s `gh` calls has the same 15 seconds.
 `git`, `gh`, `systemctl`, `sudo`, `sshd`, `gpg`), it checks it as a session's tools are checked:
 root's, with every folder on its way and any link it is, not writable by group or others, and not
 a script. A program that fails is not run, so one the build user could have replaced never runs
-as the driver user or as root: its row is `✗ <row>: <program> was not run: <reason>` (`!` in the
-`ssh` row, a warning row), and `info` writes `unknown (not run: <reason>)`. `gh` is checked once,
+as the driver user or as root: its row is `✗ <row>: <program> was not run: <reason>` (in the `ssh`
+row too, since the build user is then not proved turned away), and `info` writes `unknown (not run: <reason>)`. `gh` is checked once,
 before the `run` and GitHub sections: if it fails, the GitHub section is one `✗ github:
 /usr/bin/gh was not run: <reason>` line, and every `run` check that calls GitHub fails with the
 same reason.
@@ -1057,7 +1057,7 @@ The root half, before it:
 | `passwords` | `/etc/shadow` is `0640` or tighter, and the driver user and the build user each have a locked password (no hash is printed) |
 | `sudo` | neither may use sudo (`sudo -n -l -U <user>`; the wording of sudo 1.9.17p2 and sudo-rs 0.2.13 both read, [systemd notes](../reference/systemd-notes.md)) |
 | `cloud-init sudo rule` | warning when `/etc/sudoers.d/90-cloud-init-users` exists |
-| `ssh` | warnings: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names the two users only at `127.0.0.1` or `localhost`; their keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
+| `ssh` | **only the driver user has SSH** (**Decided**, the owner, 2026-11-28; decision 3, 2026-12-01). **Fails unless the build user is provably turned away:** `sshd -T -C user=<builder>,addr=…,host=…,lport=…,laddr=…` at `127.0.0.1`/`localhost`, `::1`/`localhost` and `192.0.2.1`/`example.invalid`, once for every listening address and port `sshd -T` names; each answer must have a `denyusers` entry naming it with no host part or host `*`, or an `allowusers` in which no entry's user part matches it (a glob, letter case ignored, whatever the host part). Also fails: a `Match` on anything but `User`, `Group`, `Address`, `Host`, `LocalPort`, `LocalAddress` or `All`; a `Match` block that sets `AllowUsers` or `DenyUsers` on an address, host, local address or port not evaluated (unless its `User` list cannot name the build user); an `Include` other than `/etc/ssh/sshd_config.d/*.conf`; a configuration file not root's or writable by others; `sshd` that cannot be run or is not root-owned. With no `sshd` installed it passes, saying so. A key file left at `/etc/ssh/authorized_keys/<builder>` is a warning naming `sudo rm -f`. Warnings for the driver user: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names it only at `127.0.0.1`, `::1` or `localhost`; its keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
 | `credential files` | the build's credentials folder is a root folder `0710`, group `factoryctl-drivers`, not a link, and its parent and `ssh/` the same (**Decided**, D10, the owner, 2026-11-26; `init credentials` makes it so); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file the config's `[home] credentials` does not list (the ids come from the config, never from the installed unit) |
 | `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
 | `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (every `pub`, `sec`, `sub`, `ssb` and `rev` record): a revoked key fails; an expired signing key fails when no other signing subkey is usable; the date shown is the usable signing key's, the earlier of its own expiry and the primary's; a warning within 30 days |
@@ -1157,7 +1157,7 @@ signing key); a test pins that every such block has one.
 | 2 | The build's config | `config` |
 | 3 | The accounts (prints `sudo factoryctl init accounts <build>`) | `users`, `passwords`, `groups`, `lingering`, `runtime folder`, `cron and at` |
 | 4 | The admin's sudo (the cloud-init rule and `visudo -c`, printed: a mistake locks the admin out) | `sudo`, `cloud-init sudo rule` |
-| 5 | SSH | `ssh` |
+| 5 | SSH (only the driver user, from `localhost`: looks first, keeps a copy in `/root/ssh-before-<build>/` and prints the line that puts it back; on a server that has SSH settings, guided `sudoedit` edits, never a generated command; on a new server, the three files; both end with `sudo sshd -t && sudo systemctl reload ssh`, the driver's key file and a new login) | `ssh` |
 | 6 | Git ignores bare repositories | `git system config` |
 | 7 | Claude Code, root-owned | `tools`, `claude version` |
 | 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |

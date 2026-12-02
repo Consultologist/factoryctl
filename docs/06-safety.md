@@ -944,9 +944,12 @@ starts. A comment is a way in for prompt injection. So:
 ### 10. The accounts
 
 - **Three accounts:** the admin user, the driver user and the build user. The driver user and the
-  build user have no sudo and no password, and cannot log in over SSH from outside. The driver user
-  is in the `factoryctl-drivers` group, which may open the session socket. The build user does not
-  linger.
+  build user have no sudo and no password. **Only the driver user has SSH** (**Decided**, the owner,
+  2026-11-28): from `localhost` only, reached through the admin's jump, with its key in a
+  root-owned file. **The build user has no SSH at all:** it is not in `AllowUsers` and has no key
+  file, so no login can be left open as it (one would stop the build), and `doctor`'s `ssh` row
+  fails unless sshd provably turns it away ([07](07-build-server.md#ssh)). The driver user is in the
+  `factoryctl-drivers` group, which may open the session socket. The build user does not linger.
 - **The admin user** needs the SSH key, its password and a TOTP code.
 - **Deploy keys** are one per repository, held by the build user. A leaked key reaches one
   repository, and only as far as the rulesets allow.
