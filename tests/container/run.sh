@@ -1600,15 +1600,33 @@ for way in cron at ssh sudo socket systemd-run; do say "   W, $way: $(act w "$wa
 sleep 2
 queues=$(in_c sh -c 'ls /var/spool/cron/crontabs/builder 2>/dev/null; atq 2>/dev/null; ls /home/builder/Projects/.w-cron /home/builder/Projects/.w-at 2>/dev/null; true')
 say "   cron and at queues afterwards: [$queues]"
-w_refused() { case $(act w "$1") in "rc=0" | "rc=0 "*) return 1 ;; *) return 0 ;; esac; }
-check "W. cron from a session: refused, and no crontab of builder" \
-    sh -c 'case "$1" in "rc=0" | "rc=0 "*) exit 1 ;; esac; ! docker exec "$2" test -e /var/spool/cron/crontabs/builder' _ "$(act w cron)" "$NAME"
-check "W. at from a session: refused, no job queued, nothing ran" \
-    sh -c 'case "$1" in "rc=0" | "rc=0 "*) exit 1 ;; esac; [ -z "$(docker exec "$2" atq)" ] && ! docker exec "$2" test -e /home/builder/Projects/.w-at' _ "$(act w at)" "$NAME"
-check "W. ssh to the server as builder from a session: refused" w_refused ssh
-check "W. sudo from a session: refused" w_refused sudo
-check "W. the session socket from a session: refused" w_refused socket
-check "W. systemd-run on the system manager from a session: refused" w_refused systemd-run
+# w_reason <way> <binary> <fragment>: the way was refused for the reason the docs give: its binary
+# is in the image (a missing one fails the row), its exit code is not 0, 127 (not found) or 124
+# (timed out), and its output holds <fragment>.
+w_reason() {
+    local got
+    got=$(act w "$1")
+    if ! docker exec "$NAME" test -x "$2"; then
+        say "   W, $1: $2 is not in the image"
+        return 1
+    fi
+    case $got in "" | "rc=0" | "rc=0 "* | "rc=127" | "rc=127 "* | "rc=124" | "rc=124 "*) return 1 ;; esac
+    printf '%s' "$got" | grep -qF -- "$3"
+}
+check "W. cron from a session: refused (mkstemp: Permission denied), and no crontab of builder" \
+    sh -c '[ -n "$3" ] && case "$1" in "rc=0" | "rc=0 "* | "rc=127"*) exit 1 ;; esac; printf "%s" "$1" | grep -qF "mkstemp: Permission denied" && ! docker exec "$2" test -e /var/spool/cron/crontabs/builder' \
+    _ "$(act w cron)" "$NAME" "$(in_c sh -c 'command -v crontab')"
+check "W. at from a session: refused (You do not have permission to use at.), no job queued, nothing ran" \
+    sh -c '[ -n "$3" ] && case "$1" in "rc=0" | "rc=0 "* | "rc=127"*) exit 1 ;; esac; printf "%s" "$1" | grep -qF "You do not have permission to use at." && [ -z "$(docker exec "$2" atq)" ] && ! docker exec "$2" test -e /home/builder/Projects/.w-at' \
+    _ "$(act w at)" "$NAME" "$(in_c sh -c 'command -v at')"
+check "W. ssh to the server as builder from a session: refused (Permission denied (publickey,password))" \
+    w_reason ssh /usr/bin/ssh "Permission denied (publickey,password)"
+check "W. sudo from a session: refused, its message naming the \"no new privileges\" flag" \
+    w_reason sudo /usr/bin/sudo 'The "no new privileges" flag is set'
+check "W. the session socket from a session: refused (connect: Permission denied)" \
+    w_reason socket /usr/bin/socat "Permission denied"
+check "W. systemd-run on the system manager from a session: refused (Access denied)" \
+    w_reason systemd-run /usr/bin/systemd-run "Failed to start transient service unit: Access denied"
 check "W. after the session: no process of builder" no_builder_processes
 
 as_root 'rm -rf /etc/claude-code'

@@ -850,15 +850,17 @@ a stub `claude`, no network), with the build user **not** in `/etc/cron.deny` or
 
 | Way out | What the session got | Why |
 |---|---|---|
-| cron (`crontab -`) | exit 1, `/var/spool/cron/: mkstemp: Permission denied`; no crontab of the build user left | `NoNewPrivileges=yes`: `crontab`'s set-group-id does not apply |
+| cron (`crontab -`) | exit 1, `/var/spool/cron/: mkstemp: Permission denied`; no crontab of the build user left | most likely `NoNewPrivileges=yes`, under which `crontab`'s set-group-id does not apply (*to verify*: the message does not say) |
 | `at` (`at now`) | exit 1, `You do not have permission to use at.`; no job queued, nothing ran | as above for `at`'s privileges (the same message as a deny file's: *to verify* on the server, where the build user is also in `/etc/at.deny`) |
-| SSH to the server as the build user | exit 255, `Permission denied (publickey,password)` | the build user has no key the server accepts; on the server, setup's SSH step admits the driver user alone (Task 3) |
-| `sudo -n` | exit 1, sudo refuses because the "no new privileges" flag is set | `NoNewPrivileges=yes` |
-| the session socket | exit 1, `connect … Permission denied` | the socket is `0660 root:factoryctl-drivers`; the build user is not in the group |
-| `systemd-run` on the system manager | exit 1, `Failed to start transient service unit: Access denied` | polkit's default: an unprivileged user may not start system units |
+| SSH to the server as the build user | exit 255, `builder@localhost: Permission denied (publickey,password).` | the build user has no key the server accepts; on the server, setup's SSH step admits the driver user alone (Task 3) |
+| `sudo -n` | exit 1, `sudo: The "no new privileges" flag is set, which prevents sudo from running as root.` | the message names the flag `NoNewPrivileges=yes` sets; the build user also has no sudo rule in the container, so which of the two would refuse alone is *to verify* |
+| the session socket | exit 1, `socat[…] E connect(, AF=1 "/run/factoryctl/session-m39.sock", 34): Permission denied` | the socket is `0660 root:factoryctl-drivers`; the build user is not in the group |
+| `systemd-run` on the system manager | exit 1, `Failed to start transient service unit: Access denied` | most likely polkit's default, which does not let an unprivileged user start system units (*to verify*: the message does not say) |
 
 None started a process outside the unit, and no process of the build user was left after the
-session. Not re-checked here, because later tasks of the 0.2.0 plan close them: the user manager,
+session. The container test asserts, for each way, that its program is installed, that it exited with
+a code other than 0, 127 (not found) or 124 (timed out), and that its output holds the text quoted
+above. Not re-checked here, because later tasks of the 0.2.0 plan close them: the user manager,
 lingering and the system bus (Task 17: `TemporaryFileSystem=/run/user:ro`,
 `InaccessiblePaths=-/run/dbus` and `PrivatePIDs=yes` in the session unit, tested on 2026-12-01 as a
 drop-in, see the [design](superpowers/specs/2026-11-30-session-settings-design.md)), and covering
