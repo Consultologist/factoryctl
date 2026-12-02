@@ -148,6 +148,36 @@ fn good_gh(cfg: &BuildConfig) -> FakeGh {
 
 /// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
 /// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+/// The build's managed settings under `tool_root`, as `init settings m39` writes them: the
+/// settings root is `<tool_root>/etc/factoryctl/claude-code`, every folder `0755`, the file
+/// `0644`, all the test user's (root's, in the table's sense).
+fn settings_in(tool_root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tool_root.join("etc/factoryctl/claude-code");
+    let dir = root.join("m39");
+    std::fs::create_dir_all(&dir).unwrap();
+    for d in [
+        "etc",
+        "etc/factoryctl",
+        "etc/factoryctl/claude-code",
+        "etc/factoryctl/claude-code/m39",
+    ] {
+        std::fs::set_permissions(tool_root.join(d), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let plugins = ["superpowers@claude-plugins-official".to_string()]
+        .into_iter()
+        .collect();
+    let file = dir.join("managed-settings.json");
+    std::fs::write(
+        &file,
+        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    root
+}
+
 fn fake_tools(tmp: &std::path::Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let root = tmp.join("tools");
@@ -172,7 +202,7 @@ struct World {
     config_path: PathBuf,
     lock_dir: PathBuf,
     files: common::FakeFiles,
-    drop_ins: PathBuf,
+    settings_root: PathBuf,
     accepted: PathBuf,
     gh_program: PathBuf,
     tool_root: PathBuf,
@@ -185,15 +215,16 @@ impl World {
         let runbook = cfg.checkout.join(&cfg.runbook);
         std::fs::create_dir_all(runbook.parent().unwrap()).unwrap();
         std::fs::write(&runbook, "# runbook\n").unwrap();
+        let tool_root = fake_tools(tmp.path());
         World {
             paths: StatePaths::for_build(&cfg),
             config_path: tmp.path().join("etc").join("m39.toml"),
             lock_dir: tmp.path().join("run"),
             files: common::FakeFiles::default(),
-            drop_ins: tmp.path().join("managed-settings.d"),
+            settings_root: settings_in(&tool_root),
             accepted: tmp.path().join("claude-version"),
             gh_program: PathBuf::from("/usr/bin/gh"),
-            tool_root: fake_tools(tmp.path()),
+            tool_root,
             cfg,
             _tmp: tmp,
         }
@@ -220,7 +251,7 @@ impl World {
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
             files: &self.files,
-            drop_ins: &self.drop_ins,
+            settings_root: &self.settings_root,
             accepted_root: &self.accepted,
             accepted_owner: nix::unistd::getuid().as_raw(),
             gh_program: &self.gh_program,

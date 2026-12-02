@@ -176,6 +176,15 @@ pub fn prepare(tmp: &Path) {
     fs::create_dir_all(&c).unwrap();
     fs::write(c.join("claude-token"), format!("{CLAUDE_TOKEN}\n")).unwrap();
     fs::write(c.join("gh-token"), format!("{GH_TOKEN}\n")).unwrap();
+    // The build's managed settings, as `init settings m39` writes them (the fixture's plugins);
+    // the session sees this same folder unless a test says otherwise (see `SETTINGS_ROOT`).
+    let settings = tmp.join(SETTINGS_ROOT).join("m39");
+    fs::create_dir_all(&settings).unwrap();
+    chmod(&tmp.join(SETTINGS_ROOT), 0o755);
+    chmod(&settings, 0o755);
+    let file = settings.join("managed-settings.json");
+    fs::write(&file, settings_text()).unwrap();
+    chmod(&file, 0o644);
     let tools = tmp.join("tools");
     fs::create_dir(&tools).unwrap();
     chmod(&tools, 0o755);
@@ -184,6 +193,18 @@ pub fn prepare(tmp: &Path) {
         fs::write(tools.join(n), b"\x7fELF\x02\x01\x01\0").unwrap();
         chmod(&tools.join(n), 0o755);
     }
+}
+
+/// The settings root under a test's folder: the build's settings are `<it>/m39`.
+pub const SETTINGS_ROOT: &str = "claude-code";
+
+/// The fixture's `[guard] plugins`.
+pub const FIXTURE_PLUGINS: &[&str] = &["superpowers@claude-plugins-official"];
+
+/// A right managed-settings file for the fixture's build.
+pub fn settings_text() -> String {
+    let plugins = FIXTURE_PLUGINS.iter().map(|p| p.to_string()).collect();
+    factoryctl::init::settings::merge(None, &plugins).unwrap()
 }
 
 /// The tools' names under `tmp/tools`, in [`ToolSet::paths`]' order.

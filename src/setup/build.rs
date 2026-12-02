@@ -302,7 +302,8 @@ fn units_step(v: &Values) -> Step {
     }
 }
 
-fn settings_step(_v: &Values) -> Step {
+fn settings_step(v: &Values) -> Step {
+    let n = v.q(&v.build);
     Step {
         title: "The managed settings".to_string(),
         lines: vec![
@@ -313,9 +314,9 @@ fn settings_step(_v: &Values) -> Step {
             text(&format!(
                 "{MANAGED_DROP_INS} must be absent or empty: Claude Code merges its *.json files after the managed settings, so a drop-in could weaken them. init settings refuses while it holds any entry."
             )),
-            cmd("sudo factoryctl init settings".to_string()),
+            cmd(format!("sudo factoryctl init settings {n}")),
         ],
-        check: Check::Rows(vec!["managed settings", "settings drop-ins"]),
+        check: Check::Rows(vec!["managed settings", "session settings"]),
     }
 }
 

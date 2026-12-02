@@ -1029,6 +1029,12 @@ fn wrap_full(
     let tools = set.tools();
     let templates = tmp.join("templates");
     let creds = tmp.join("creds");
+    let settings_root = tmp.join(SETTINGS_ROOT);
+    // What the session sees as /etc/claude-code: the build's own folder, as the unit mounts it,
+    // unless a test left another path in `session-settings`.
+    let session_settings = fs::read_to_string(tmp.join("session-settings"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| settings_root.join("m39"));
     let env = WrapperEnv {
         build: build.map(OsStr::new),
         config_dir: &dir,
@@ -1039,6 +1045,8 @@ fn wrap_full(
         credentials: Some(creds.as_os_str()),
         tools: &tools,
         private_home,
+        settings_root: &settings_root,
+        session_settings: &session_settings,
     };
     let (mut reader, mut writer) = io::pipe().unwrap();
     writer.write_all(input).unwrap();
@@ -1197,6 +1205,200 @@ fn refusals_run_nothing() {
                 "{name}: exit {}, {:?}, ran {:?}",
                 w.code, w.out, w.argvs
             ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Every way the session's managed settings can be wrong is one refusal line and exit 1, for a
+/// session and a doctor request alike, with no tool run, the home not filled and no credential
+/// placed: each kind of check failure (the session's folder is the build's own here, as the
+/// unit mounts it), a valid file that is not the build's own (a stale unit, or another build's
+/// file), and a build's own folder that cannot be checked.
+#[test]
+fn refused_without_the_builds_own_settings() {
+    type Spoil = fn(&Path);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "the folder missing",
+            |t| fs::remove_dir_all(t.join(SETTINGS_ROOT).join("m39")).unwrap(),
+            "does not exist",
+        ),
+        (
+            "the folder a link",
+            |t| {
+                let d = t.join(SETTINGS_ROOT).join("m39");
+                let real = t.join(SETTINGS_ROOT).join("real");
+                fs::rename(&d, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &d).unwrap();
+            },
+            "is a link",
+        ),
+        (
+            "the folder 0775",
+            |t| chmod(&t.join(SETTINGS_ROOT).join("m39"), 0o775),
+            "writable by its group or others",
+        ),
+        (
+            "the file missing",
+            |t| fs::remove_file(t.join(SETTINGS_ROOT).join("m39/managed-settings.json")).unwrap(),
+            "does not exist",
+        ),
+        (
+            "the file a link",
+            |t| {
+                let f = t.join(SETTINGS_ROOT).join("m39/managed-settings.json");
+                let away = t.join("away.json");
+                fs::rename(&f, &away).unwrap();
+                std::os::unix::fs::symlink(&away, &f).unwrap();
+            },
+            "is a link",
+        ),
+        (
+            "the file 0664",
+            |t| {
+                chmod(
+                    &t.join(SETTINGS_ROOT).join("m39/managed-settings.json"),
+                    0o664,
+                )
+            },
+            "writable by its group or others",
+        ),
+        (
+            "the file 0600",
+            |t| {
+                chmod(
+                    &t.join(SETTINGS_ROOT).join("m39/managed-settings.json"),
+                    0o600,
+                )
+            },
+            "readable by others",
+        ),
+        (
+            "the file not JSON",
+            |t| fs::write(t.join(SETTINGS_ROOT).join("m39/managed-settings.json"), "{").unwrap(),
+            "not JSON",
+        ),
+        (
+            "no guard hook",
+            |t| {
+                let file = t.join(SETTINGS_ROOT).join("m39/managed-settings.json");
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["hooks"]["PreToolUse"] = serde_json::json!([]);
+                fs::write(&file, v.to_string()).unwrap();
+            },
+            "/usr/bin/factoryctl guard",
+        ),
+        (
+            "policyHelper",
+            |t| {
+                let file = t.join(SETTINGS_ROOT).join("m39/managed-settings.json");
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["policyHelper"] = serde_json::json!("/x");
+                fs::write(&file, v.to_string()).unwrap();
+            },
+            "policyHelper",
+        ),
+        (
+            "an env name not on the list",
+            |t| {
+                let file = t.join(SETTINGS_ROOT).join("m39/managed-settings.json");
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["env"]["ANTHROPIC_BASE_URL"] = serde_json::json!("https://example.invalid");
+                fs::write(&file, v.to_string()).unwrap();
+            },
+            "env.ANTHROPIC_BASE_URL",
+        ),
+        (
+            "another plugin",
+            |t| {
+                let file = t.join(SETTINGS_ROOT).join("m39/managed-settings.json");
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["enabledPlugins"]["other@m"] = serde_json::json!(true);
+                fs::write(&file, v.to_string()).unwrap();
+            },
+            "other@m",
+        ),
+        (
+            "an entry beside the file",
+            |t| fs::write(t.join(SETTINGS_ROOT).join("m39/CLAUDE.md"), "x").unwrap(),
+            "CLAUDE.md",
+        ),
+        (
+            "a stale unit: the server's own valid file",
+            |t| {
+                let server = t.join("server-claude-code");
+                fs::create_dir(&server).unwrap();
+                chmod(&server, 0o755);
+                fs::write(server.join("managed-settings.json"), settings_text()).unwrap();
+                chmod(&server.join("managed-settings.json"), 0o644);
+                fs::write(
+                    t.join("session-settings"),
+                    server.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            },
+            "not m39's own",
+        ),
+        (
+            "another build's valid file",
+            |t| {
+                let other = t.join(SETTINGS_ROOT).join("m40");
+                fs::create_dir(&other).unwrap();
+                chmod(&other, 0o755);
+                fs::write(other.join("managed-settings.json"), settings_text()).unwrap();
+                chmod(&other.join("managed-settings.json"), 0o644);
+                fs::write(
+                    t.join("session-settings"),
+                    other.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            },
+            "not m39's own",
+        ),
+        (
+            "the build's own folder cannot be checked",
+            |t| {
+                let seen = t.join("seen");
+                fs::rename(t.join(SETTINGS_ROOT).join("m39"), &seen).unwrap();
+                fs::write(
+                    t.join("session-settings"),
+                    seen.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            },
+            "does not exist",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, spoil, has) in rows {
+        for input in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            prepare(tmp.path());
+            spoil(tmp.path());
+            let fake = Fake::new(all_pass);
+            let w = wrap(tmp.path(), Some("m39"), 1001, input, &fake);
+            let one_line = w.out.ends_with('\n') && w.out.matches('\n').count() == 1;
+            let mut home: Vec<String> = fs::read_dir(tmp.path().join("home/builder"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            home.sort();
+            if w.code != 1
+                || !w.out.starts_with("factoryctl: refused ")
+                || !one_line
+                || !w.out.contains(has)
+                || !w.argvs.is_empty()
+                || home != ["Projects"]
+            {
+                bad.push(format!(
+                    "{name} ({}): exit {}, {:?}, ran {:?}, home {home:?}",
+                    String::from_utf8_lossy(input).trim(),
+                    w.code,
+                    w.out,
+                    w.argvs
+                ));
+            }
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
@@ -1784,9 +1986,11 @@ fn writable_tool_refused() {
             "sh",
         ),
         (
+            // The folder every check starts from: the managed settings' check, which comes
+            // first, names it now; either way nothing runs.
             "a folder above the tools writable by its group",
             |t| chmod(t, 0o775),
-            "tools",
+            "writable by",
         ),
         (
             "a tool refused and a bad template: the tool first",

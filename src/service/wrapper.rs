@@ -23,6 +23,9 @@ use crate::service::home::{
     check_tool_owned_by, fill_home, home_is_private, place_credentials,
 };
 use crate::service::{MAX_CONTROL_LINE, build_from_env, control_line, escape_into};
+use crate::session_settings::{
+    SESSION_DIR, SETTINGS_FILE, SETTINGS_ROOT, check as check_settings, source_dir,
+};
 use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
@@ -31,6 +34,7 @@ use nix::sys::socket::{MsgFlags, recv};
 use nix::sys::stat::{SFlag, fstat};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::Pid;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -1119,10 +1123,50 @@ pub struct WrapperEnv<'a> {
     pub tools: &'a Tools<'a>,
     /// Whether the home is the unit's private one ([`home_is_private`]).
     pub private_home: &'a dyn Fn(&Path) -> Result<(), String>,
+    /// The builds' settings folders' parent ([`SETTINGS_ROOT`]): the build's is `<it>/<build>`.
+    pub settings_root: &'a Path,
+    /// Where Claude Code reads its managed settings ([`SESSION_DIR`]), which the unit mounts the
+    /// build's own folder over.
+    pub session_settings: &'a Path,
+}
+
+/// The session sees its build's own managed settings: [`check_settings`] passes on
+/// `session_settings` (what Claude Code reads) and on the build's own folder under
+/// `settings_root`, and both are the same file (device and inode). So a stale unit without the
+/// mount, or one mounting another build's folder, is refused even when the file it shows is
+/// valid. `owner` and `stop` are the tools'.
+fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> Result<(), String> {
+    let owner = env.tools.owner;
+    let stop = Path::new(env.tools.stop);
+    let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
+    let fix = format!("run sudo factoryctl init settings {build}");
+    let one_line = |e: String| e.replace('\n', " ");
+    let seen = check_settings(env.session_settings, owner, stop, &plugins).map_err(|e| {
+        one_line(format!(
+            "the managed settings Claude Code would read are not right ({fix}): {e}"
+        ))
+    })?;
+    let own_dir = source_dir(env.settings_root, build);
+    let own = check_settings(&own_dir, owner, stop, &plugins).map_err(|e| {
+        one_line(format!(
+            "the build's own managed settings are not right ({fix}): {e}"
+        ))
+    })?;
+    if seen != own {
+        return Err(format!(
+            "{}/{SETTINGS_FILE} is not {build}'s own managed settings ({}/{SETTINGS_FILE}): the \
+             session unit is stale or mounts another build's folder. Run sudo factoryctl init \
+             units {build}, then sudo systemctl daemon-reload.",
+            env.session_settings.display(),
+            own_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Reads and checks the request, whose whole line must arrive within `deadline`, then serves
-/// it; its exit code. In order: the request and its checks; [`check_tool_owned_by`] for every
+/// it; its exit code. In order: the request and its checks; the session's managed settings
+/// (`check_session_settings`); [`check_tool_owned_by`] for every
 /// tool ([`Tools::all`]); `private_home` ([`home_is_private`]); [`fill_home`] from the build's
 /// template; [`place_credentials`]; then for a session, housekeeping and `claude` (with the
 /// tokens in its environment), for a doctor request, [`doctor`]. A refusal is one control line (`factoryctl: refused <reason>`,
@@ -1142,6 +1186,9 @@ pub fn wrapper(
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;
         check_request(&req, &build, &cfg, env.uid, build_uid)?;
+        // Before any tool runs, the home is filled or a credential placed: no session or doctor
+        // request without the build's own managed settings, the guard's hook among them.
+        check_session_settings(env, &cfg, &build)?;
         let t = env.tools;
         for tool in t.all() {
             check_tool_owned_by(Path::new(tool), t.owner, Path::new(t.stop))?;
@@ -1220,6 +1267,8 @@ pub fn wrapper_main() -> ExitCode {
         credentials: credentials.as_deref(),
         tools: &SYSTEM_TOOLS,
         private_home: &home_is_private,
+        settings_root: Path::new(SETTINGS_ROOT),
+        session_settings: Path::new(SESSION_DIR),
     };
     // The socket itself, not `io::stdin()`: its buffer would hold bytes that a poll on the
     // descriptor cannot see.

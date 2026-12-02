@@ -521,9 +521,15 @@ impl World {
                 .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap(),
         };
+        // Searchable by others, as `/` is: the build user reaches the settings from here.
+        fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let etc = w.tmp.path().join("etc");
         fs::create_dir_all(&etc).unwrap();
         fs::write(etc.join("m39.toml"), common::fixture_text(w.tmp.path())).unwrap();
+        // The build's managed settings, as `init settings m39` writes them.
+        let settings = w.settings_root().join("m39");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("managed-settings.json"), settings_text()).unwrap();
         let template = w.template();
         fs::create_dir_all(template.join(".claude/rules")).unwrap();
         fs::write(template.join(".claude.json"), "{}").unwrap();
@@ -542,6 +548,10 @@ impl World {
     }
     fn templates(&self) -> PathBuf {
         self.tmp.path().join("etc/templates")
+    }
+    /// The settings root: the build's own managed settings are `<it>/m39`.
+    fn settings_root(&self) -> PathBuf {
+        self.tmp.path().join("settings")
     }
     /// The build's template, which the root step fingerprints in place of the home.
     fn template(&self) -> PathBuf {
@@ -609,6 +619,7 @@ impl World {
         let etc = self.tmp.path().join("etc");
         let var = self.var();
         let templates = self.templates();
+        let settings_root = self.settings_root();
         let homes = TestHomes(self.tmp.path().to_path_buf());
         root_step(&RootEnv {
             euid,
@@ -622,6 +633,7 @@ impl World {
             homes: &homes,
             uid_of,
             before_install,
+            settings_root: &settings_root,
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -659,6 +671,123 @@ fn assert_refused(got: &(String, ExitCode), part: &str) {
     );
     one_line(&got.0);
     assert_eq!(got.1, ExitCode::from(3), "{got:?}");
+}
+
+/// A right managed-settings file for the fixture's build (its `[guard] plugins`).
+fn settings_text() -> String {
+    let plugins = ["superpowers@claude-plugins-official".to_string()]
+        .into_iter()
+        .collect();
+    factoryctl::init::settings::merge(None, &plugins).unwrap()
+}
+
+/// Each kind of failure of the build's own managed settings is a refusal naming it, before any
+/// baseline or template work and before a pending accept request is acted on: nothing is made in
+/// the baselines' folder and the request stays.
+#[test]
+fn settings_refused_before_anything_else() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "the folder missing",
+            |w| fs::remove_dir_all(w.settings_root().join("m39")).unwrap(),
+            "does not exist",
+        ),
+        (
+            "the folder a link",
+            |w| {
+                let d = w.settings_root().join("m39");
+                let real = w.settings_root().join("real");
+                fs::rename(&d, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &d).unwrap();
+            },
+            "is a link",
+        ),
+        (
+            "the folder group-writable",
+            |w| {
+                fs::set_permissions(
+                    w.settings_root().join("m39"),
+                    fs::Permissions::from_mode(0o775),
+                )
+                .unwrap()
+            },
+            "writable by its group or others",
+        ),
+        (
+            "a folder above not searchable by others",
+            |w| fs::set_permissions(w.settings_root(), fs::Permissions::from_mode(0o750)).unwrap(),
+            "cannot be searched",
+        ),
+        (
+            "the file unreadable by others",
+            |w| {
+                fs::set_permissions(
+                    w.settings_root().join("m39/managed-settings.json"),
+                    fs::Permissions::from_mode(0o600),
+                )
+                .unwrap()
+            },
+            "readable by others",
+        ),
+        (
+            "the file not JSON",
+            |w| fs::write(w.settings_root().join("m39/managed-settings.json"), "{").unwrap(),
+            "not JSON",
+        ),
+        (
+            "no guard hook",
+            |w| {
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["hooks"]["PreToolUse"] = serde_json::json!([]);
+                fs::write(
+                    w.settings_root().join("m39/managed-settings.json"),
+                    v.to_string(),
+                )
+                .unwrap();
+            },
+            "/usr/bin/factoryctl guard",
+        ),
+        (
+            "policyHelper",
+            |w| {
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["policyHelper"] = serde_json::json!("/x");
+                fs::write(
+                    w.settings_root().join("m39/managed-settings.json"),
+                    v.to_string(),
+                )
+                .unwrap();
+            },
+            "policyHelper",
+        ),
+        (
+            "an entry beside the file",
+            |w| fs::write(w.settings_root().join("m39/.hidden"), "").unwrap(),
+            ".hidden",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, spoil, has) in rows {
+        let w = World::new();
+        spoil(&w);
+        w.request(NONCE);
+        let got = w.run();
+        if !(got.0.starts_with("factoryctl: refused ")
+            && got.0.contains(has)
+            && got.0.matches('\n').count() == 1
+            && got.1 == ExitCode::from(3))
+        {
+            bad.push(format!("{name}: {got:?}"));
+        }
+        if w.var().exists() {
+            bad.push(format!("{name}: the baselines' folder was made"));
+        }
+        if !w.state().join("accept-config").exists() {
+            bad.push(format!("{name}: the accept request was acted on"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 #[test]

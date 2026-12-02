@@ -257,6 +257,36 @@ fn good_gh(cfg: &BuildConfig, o: &GhOpts) -> FakeGh {
 
 /// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
 /// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+/// The build's managed settings under `tool_root`, as `init settings m39` writes them: the
+/// settings root is `<tool_root>/etc/factoryctl/claude-code`, every folder `0755`, the file
+/// `0644`, all the test user's (root's, in the table's sense).
+fn settings_in(tool_root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tool_root.join("etc/factoryctl/claude-code");
+    let dir = root.join("m39");
+    std::fs::create_dir_all(&dir).unwrap();
+    for d in [
+        "etc",
+        "etc/factoryctl",
+        "etc/factoryctl/claude-code",
+        "etc/factoryctl/claude-code/m39",
+    ] {
+        std::fs::set_permissions(tool_root.join(d), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let plugins = ["superpowers@claude-plugins-official".to_string()]
+        .into_iter()
+        .collect();
+    let file = dir.join("managed-settings.json");
+    std::fs::write(
+        &file,
+        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    root
+}
+
 fn fake_tools(tmp: &std::path::Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let root = tmp.join("tools");
@@ -284,7 +314,7 @@ struct World {
     probe: FakeProbe,
     tamper: FakeTamper,
     files: common::FakeFiles,
-    drop_ins: PathBuf,
+    settings_root: PathBuf,
     accepted: PathBuf,
     gh_program: PathBuf,
     tool_root: PathBuf,
@@ -300,6 +330,7 @@ impl World {
         std::fs::write(&runbook, "# runbook\n").unwrap();
         let starter = FakeStarter::new();
         starter.push_doctor(Ok((vec!["claude: ok".to_string()], 0)));
+        let tool_root = fake_tools(tmp.path());
         World {
             paths: StatePaths::for_build(&cfg),
             config_path: tmp.path().join("etc").join("m39.toml"),
@@ -313,10 +344,10 @@ impl World {
             },
             tamper: FakeTamper(Ok(vec![])),
             files: common::FakeFiles::default(),
-            drop_ins: tmp.path().join("managed-settings.d"),
+            settings_root: settings_in(&tool_root),
             accepted: tmp.path().join("claude-version"),
             gh_program: PathBuf::from("/usr/bin/gh"),
-            tool_root: fake_tools(tmp.path()),
+            tool_root,
             _tmp: tmp,
         }
     }
@@ -337,7 +368,7 @@ impl World {
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
             files: &self.files,
-            drop_ins: &self.drop_ins,
+            settings_root: &self.settings_root,
             accepted_root: &self.accepted,
             accepted_owner: nix::unistd::getuid().as_raw(),
             gh_program: &self.gh_program,
@@ -664,60 +695,62 @@ fn api_key_refused() {
     }
 }
 
+/// The build's own managed settings pass `check`, or the run stops before any session, naming
+/// the problem and `sudo factoryctl init settings <build>`.
 #[test]
-fn settings_drop_ins_row() {
+fn session_settings_row() {
     use std::os::unix::fs::PermissionsExt;
     let w = World::new();
-    let ok = |w: &World| {
-        w.starter.push_doctor(Ok((vec![], 0)));
-        let gh = good_gh(&w.cfg, &GhOpts::default());
-        w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ())
-    };
-    // Missing: passes (the first run's answer is the World's own).
+    let dir = w.settings_root.join("m39");
+    let file = dir.join("managed-settings.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    // Right: passes.
     w.starter.push_doctor(Ok((vec![], 0)));
-    ok(&w).unwrap();
-    // Empty: passes.
-    std::fs::create_dir(&w.drop_ins).unwrap();
-    ok(&w).unwrap();
-    // One file, and a hidden one: both named.
-    for (row, name) in [("file", "10-x.json"), ("hidden", ".hidden")] {
-        let f = w.drop_ins.join(name);
-        std::fs::write(&f, "{}").unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+    type Spoil = fn(&std::path::Path);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "the file missing",
+            |d| std::fs::remove_file(d.join("managed-settings.json")).unwrap(),
+            "does not exist",
+        ),
+        (
+            "the folder group-writable",
+            |d| std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o775)).unwrap(),
+            "writable by its group or others",
+        ),
+        (
+            "an entry beside the file",
+            |d| std::fs::write(d.join("managed-mcp.json"), "{}").unwrap(),
+            "managed-mcp.json",
+        ),
+        (
+            "no guard hook",
+            |d| std::fs::write(d.join("managed-settings.json"), "{}").unwrap(),
+            "/usr/bin/factoryctl guard",
+        ),
+    ];
+    for (row, spoil, has) in rows {
+        w.starter.push_doctor(Ok((vec![], 0)));
+        spoil(&dir);
         let (errs, _) = w.refused();
         assert!(
-            errs.iter()
-                .any(|e| e.contains("holds") && e.contains(name) && e.contains("move them out")),
+            errs.iter().any(|e| e.contains(has)
+                && e.contains("sudo factoryctl init settings m39")
+                && e.contains(&*dir.to_string_lossy())),
             "row {row}: {errs:#?}"
         );
-        w.starter.push_doctor(Ok((vec![], 0)));
-        std::fs::remove_file(&f).unwrap();
-    }
-    // Unlistable (skipped as root, which lists anything).
-    if nix::unistd::getuid().as_raw() != 0 {
-        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let (errs, _) = w.refused();
         assert!(
-            errs.iter().any(|e| e.contains("cannot be listed")),
-            "{errs:#?}"
+            w.starter.calls().iter().all(|(k, _)| k != "session"),
+            "row {row}"
         );
-        w.starter.push_doctor(Ok((vec![], 0)));
-        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Put it right again.
+        let _ = std::fs::remove_file(dir.join("managed-mcp.json"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&file, &good).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    // A file at the folder's path, then a link to an empty folder.
-    std::fs::remove_dir(&w.drop_ins).unwrap();
-    std::fs::write(&w.drop_ins, "").unwrap();
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter().any(|e| e.contains("is not a folder")),
-        "{errs:#?}"
-    );
-    w.starter.push_doctor(Ok((vec![], 0)));
-    std::fs::remove_file(&w.drop_ins).unwrap();
-    let empty = w.drop_ins.with_file_name("elsewhere");
-    std::fs::create_dir(&empty).unwrap();
-    std::os::unix::fs::symlink(&empty, &w.drop_ins).unwrap();
-    let (errs, _) = w.refused();
-    assert!(errs.iter().any(|e| e.contains("is a link")), "{errs:#?}");
 }
 
 #[test]
@@ -771,7 +804,7 @@ fn gh_row() {
             config_path: &other.config_path,
             lock_dir: &other.lock_dir,
             files: &other.files,
-            drop_ins: &other.drop_ins,
+            settings_root: &other.settings_root,
             accepted_root: &other.accepted,
             accepted_owner: nix::unistd::getuid().as_raw(),
             gh_program: &other.gh_program,

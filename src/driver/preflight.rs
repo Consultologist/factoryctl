@@ -152,8 +152,9 @@ pub struct Preflight<'a> {
     pub lock_dir: &'a Path,
     /// How the `credentials` check looks at the credential files: `lstat` by name.
     pub files: &'a dyn Lstat,
-    /// Claude Code's managed-settings drop-in folder, `MANAGED_DROP_INS` in production.
-    pub drop_ins: &'a Path,
+    /// The builds' settings folders' parent, `SETTINGS_ROOT` in production: the build's own
+    /// managed settings are `<it>/<build>`, checked from `tool_root` with `tool_owner`.
+    pub settings_root: &'a Path,
     /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
     pub accepted_root: &'a Path,
     /// Who must own the record and its folder: 0 in production.
@@ -273,8 +274,8 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
-        name: "settings drop-ins",
-        run: settings_drop_ins,
+        name: "session settings",
+        run: session_settings,
         read_only: true,
     },
     Check {
@@ -353,7 +354,7 @@ pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
     "claude version",
-    "settings drop-ins",
+    "session settings",
     "credentials",
     "gh",
     "checkout",
@@ -656,19 +657,18 @@ fn gh_program(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &m
     }
 }
 
-/// The managed-settings drop-in folder is absent or empty (D2): Claude Code merges its files after
-/// the managed settings, so one could weaken them. A folder that cannot be listed fails too.
-fn settings_drop_ins(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
-    match crate::doctor::probe::drop_ins(p.drop_ins) {
-        Ok(names) if names.is_empty() => {}
-        Ok(names) => problems.push(crate::doctor::probe::drop_ins_message(
-            &p.drop_ins.display().to_string(),
-            &names,
-        )),
-        Err(e) => problems.push(format!(
-            "{e} Claude Code reads drop-ins there, so the folder must be absent or an empty \
-             folder."
-        )),
+/// The build's own managed settings pass the sessions' check (`session_settings::check`): a
+/// session would otherwise be refused at the root step or in the wrapper, or worse, so the run
+/// stops before any session, naming `init settings`.
+fn session_settings(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let build = &p.cfg.name;
+    let dir = crate::session_settings::source_dir(p.settings_root, build);
+    let plugins: std::collections::BTreeSet<String> = p.cfg.plugins.iter().cloned().collect();
+    if let Err(e) = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins) {
+        problems.push(format!(
+            "The build's managed settings, which every session of {build} must see, are not \
+             right: {e}\nRun sudo factoryctl init settings {build}, then run this again."
+        ));
     }
 }
 

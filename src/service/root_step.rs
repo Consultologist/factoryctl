@@ -24,6 +24,7 @@ use crate::fingerprint::{
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
 use crate::service::{build_from_env, control_line};
+use crate::session_settings::{SETTINGS_ROOT, check as check_settings, source_dir};
 use crate::state::{AcceptRequest, StatePaths, is_nonce, random_hex, read_accept_request};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -454,6 +455,44 @@ pub struct RootEnv<'a> {
     /// Called after the staged copy was read for the decision and before it is copied: a test's
     /// change in that window. `None` in [`root_main`].
     pub before_install: Option<&'a dyn Fn()>,
+    /// The builds' settings folders' parent ([`SETTINGS_ROOT`]): the build's own managed
+    /// settings are `<it>/<build>`, mounted over `/etc/claude-code` in its sessions.
+    pub settings_root: &'a Path,
+}
+
+/// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then every
+/// folder from `stop` down to them searchable by others, so the build user (not their owner)
+/// can reach them. Claude Code skips a managed file it cannot read.
+fn check_builds_settings(
+    settings_root: &Path,
+    cfg: &BuildConfig,
+    owner: u32,
+    stop: &Path,
+) -> Result<(), String> {
+    let dir = source_dir(settings_root, &cfg.name);
+    let fix = format!("run sudo factoryctl init settings {}", cfg.name);
+    let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
+    check_settings(&dir, owner, stop, &plugins).map_err(|e| {
+        format!("the build's managed settings are not right ({fix}): {e}").replace('\n', " ")
+    })?;
+    let mut folders: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|a| a.starts_with(stop))
+        .collect();
+    folders.reverse();
+    for folder in folders {
+        let m = fs::symlink_metadata(folder)
+            .map_err(|e| format!("cannot read {}: {e}", folder.display()))?;
+        if m.mode() & 0o001 == 0 {
+            return Err(format!(
+                "{} cannot be searched by others (mode {:04o}), so the build user cannot reach \
+                 the build's managed settings and Claude Code would skip them: it must be 0755",
+                folder.display(),
+                m.mode() & 0o7777
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The root step: its control line and exit code. On `Accept` the new baseline is recorded
@@ -485,6 +524,11 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     }
     let home = cfg.build_home.clone();
     let owner = env.baseline_owner;
+    // The guard's hook comes from the build's own managed settings: checked before any baseline
+    // or template work, and before an accept request is acted on.
+    if let Err(e) = check_builds_settings(env.settings_root, &cfg, owner, env.above_stop) {
+        return Refuse(e);
+    }
     // A read-only bind's source is bound into every session: it must be root's, all the way up.
     let sources: Vec<String> = cfg
         .home
@@ -1229,6 +1273,7 @@ pub fn root_main() -> ExitCode {
                 .map(|u| u.uid.as_raw())
         },
         before_install: None,
+        settings_root: Path::new(SETTINGS_ROOT),
     });
     let mut out = io::stdout().lock();
     if out

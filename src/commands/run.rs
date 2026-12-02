@@ -209,7 +209,7 @@ pub(crate) fn with_real_preflight<T>(
         config_path: &config_path,
         lock_dir: &lock_dir,
         files: &crate::driver::SystemLstat,
-        drop_ins: std::path::Path::new(crate::doctor::probe::MANAGED_DROP_INS),
+        settings_root: std::path::Path::new(crate::session_settings::SETTINGS_ROOT),
         accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
         accepted_owner: 0,
         gh_program: Path::new("/usr/bin/gh"),
