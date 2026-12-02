@@ -56,6 +56,16 @@ fn ssh_step(v: &Values) -> Step {
     let b = v.q(&v.builder);
     let (bn, dn) = (&v.builder, &v.driver);
     let backup = v.q(&format!("/root/ssh-before-{}", v.build));
+    let partial = v.q(&format!("/root/ssh-before-{}.partial", v.build));
+    let admin_check = [
+        text(
+            "Before the reload, check you are still let in. Replace <admin>, <your address> and <your host> with your login, the address you connect from and its name; an allowusers entry must name you:",
+        ),
+        cmd(
+            "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers"
+                .to_string(),
+        ),
+    ];
     let see_builder = format!(
         "sudo sshd -T -C user={b},addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'"
     );
@@ -97,16 +107,16 @@ fn ssh_step(v: &Values) -> Step {
             "If any of these files exist, or the grep shows lines, follow *A server that has SSH settings*; otherwise *A new server*.",
         ),
         text(
-            "Either way, keep a copy of sshd's settings before any change. An existing copy is kept on purpose: it holds the settings from before the first change, so this line does nothing when it is there.",
+            "Either way, keep a copy of sshd's settings before any change. An existing copy is kept on purpose: it holds the settings from before the first change, so this line does nothing when it is there. The copy is made beside it and moved into place only when whole, so a half-done copy is never kept.",
         ),
         cmd(format!(
-            "sudo test ! -e {backup} && sudo mkdir -m 0700 {backup} && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d {backup}/"
+            "sudo test ! -e {backup} && sudo rm -rf {partial} && sudo mkdir -m 0700 {partial} && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d {partial}/ && sudo mv {partial} {backup}"
         )),
         text(
-            "To put the copy back at any point (the folder is removed first, so a file added since goes too), then check and reload; keep this terminal open until a new login works:",
+            "To put the copy back at any point (only when the copy holds both, the live folder is removed first, so a file added since goes too), then check and reload; keep this terminal open until a new login works:",
         ),
         cmd(format!(
-            "sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a {backup}/sshd_config.d /etc/ssh/ && sudo cp -a {backup}/sshd_config /etc/ssh/sshd_config"
+            "sudo test -d {backup}/sshd_config.d && sudo test -f {backup}/sshd_config && sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a {backup}/sshd_config.d /etc/ssh/ && sudo cp -a {backup}/sshd_config /etc/ssh/sshd_config"
         )),
         cmd("sudo sshd -t && sudo systemctl reload ssh".to_string()),
         // The branch for a server that has SSH settings: guided edits, never a generated one.
@@ -122,7 +132,7 @@ fn ssh_step(v: &Values) -> Step {
     lines.extend(local_block.iter().map(|l| text(l)));
     lines.extend([
         text(&format!(
-            "2. Add {dn}@127.0.0.1 {dn}@::1 to the AllowUsers line, or, if there is no AllowUsers line, add AllowUsers <admin> {dn}@127.0.0.1 {dn}@::1, your own login first (in place of <admin>)."
+            "2. Add {dn}@127.0.0.1 {dn}@::1 to the AllowUsers line, or, if there is no AllowUsers line, add AllowUsers <admin> {dn}@127.0.0.1 {dn}@::1, your own login first (in place of <admin>), in /etc/ssh/sshd_config.d/10-allow-users.conf (sudoedit makes it), never after a Match line: everything after one belongs to that block."
         )),
         text(
             "3. In the same edit, if the build user is named on any line, remove it, and remove a line or block that would be left with no name. Never touch 05-mfa.conf or the admin's entry.",
@@ -130,16 +140,12 @@ fn ssh_step(v: &Values) -> Step {
         text(
             "An account still used by M39 or an older build keeps its SSH until that build has finished.",
         ),
-        text("The build user's key file goes too:"),
-        cmd(format!("sudo rm -f /etc/ssh/authorized_keys/{b}")),
         text(
-            "Before the reload, check you are still let in. Replace <admin>, <your address> and <your host> with your login, the address you connect from and its name; an allowusers entry must name you:",
+            "The build user's key file goes too, but run this only once no other build (M39 or an older one) still uses that account:",
         ),
-        cmd(
-            "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers"
-                .to_string(),
-        ),
+        cmd(format!("sudo rm -f /etc/ssh/authorized_keys/{b}")),
     ]);
+    lines.extend(admin_check.clone());
     lines.extend(ssh_tail(
         v,
         &see_builder,
@@ -155,6 +161,7 @@ fn ssh_step(v: &Values) -> Step {
         text("Replace <admin> with your own login before running the next line."),
         f10,
     ]);
+    lines.extend(admin_check);
     lines.extend(ssh_tail(v, &see_builder, ""));
     Step {
         title: "SSH".to_string(),
@@ -546,8 +553,11 @@ mod tests {
     #[test]
     fn ssh_step_backup_and_restore() {
         let s = ssh_step(&fixture_values());
-        let backup = "sudo test ! -e /root/ssh-before-m39 && sudo mkdir -m 0700 /root/ssh-before-m39 && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-m39/";
-        let restore = "sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a /root/ssh-before-m39/sshd_config.d /etc/ssh/ && sudo cp -a /root/ssh-before-m39/sshd_config /etc/ssh/sshd_config";
+        // The copy is made in a folder beside it and moved into place only when whole, so a
+        // half-done copy is never kept as the backup.
+        let backup = "sudo test ! -e /root/ssh-before-m39 && sudo rm -rf /root/ssh-before-m39.partial && sudo mkdir -m 0700 /root/ssh-before-m39.partial && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-m39.partial/ && sudo mv /root/ssh-before-m39.partial /root/ssh-before-m39";
+        // The live folder is removed only when the copy holds both.
+        let restore = "sudo test -d /root/ssh-before-m39/sshd_config.d && sudo test -f /root/ssh-before-m39/sshd_config && sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a /root/ssh-before-m39/sshd_config.d /etc/ssh/ && sudo cp -a /root/ssh-before-m39/sshd_config /etc/ssh/sshd_config";
         let c = commands(&s);
         let b = c
             .iter()
@@ -577,7 +587,8 @@ mod tests {
         assert!(t.contains("An existing copy is kept on purpose"), "{t}");
         let ph_step = ssh_step(&Values::placeholders());
         let ph = commands(&ph_step);
-        assert!(ph.contains(&"sudo test ! -e /root/ssh-before-<build> && sudo mkdir -m 0700 /root/ssh-before-<build> && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-<build>/"), "{ph:?}");
+        assert!(ph.contains(&"sudo test ! -e /root/ssh-before-<build> && sudo rm -rf /root/ssh-before-<build>.partial && sudo mkdir -m 0700 /root/ssh-before-<build>.partial && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-<build>.partial/ && sudo mv /root/ssh-before-<build>.partial /root/ssh-before-<build>"), "{ph:?}");
+        assert!(ph.contains(&"sudo test -d /root/ssh-before-<build>/sshd_config.d && sudo test -f /root/ssh-before-<build>/sshd_config && sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a /root/ssh-before-<build>/sshd_config.d /etc/ssh/ && sudo cp -a /root/ssh-before-<build>/sshd_config /etc/ssh/sshd_config"), "{ph:?}");
     }
 
     /// On a server that has SSH settings nothing is written by a generated command: the admin
@@ -612,6 +623,14 @@ mod tests {
         let no_allow = pos(
             "if there is no AllowUsers line, add AllowUsers <admin> driver@127.0.0.1 driver@::1, your own login first",
         );
+        // Where it goes: a file of its own, never after a Match line.
+        let where_ = pos("in /etc/ssh/sshd_config.d/10-allow-users.conf");
+        assert_eq!(where_, no_allow, "{text:#?}");
+        assert!(
+            text[no_allow]
+                .contains("never after a Match line: everything after one belongs to that block"),
+            "{text:#?}"
+        );
         let remove = pos(
             "In the same edit, if the build user is named on any line, remove it, and remove a line or block that would be left with no name",
         );
@@ -642,6 +661,20 @@ mod tests {
             c.contains(&"sudo rm -f /etc/ssh/authorized_keys/builder"),
             "{c:?}"
         );
+        // The old key file goes only when no other build still uses the account.
+        let rm_at = lines
+            .iter()
+            .position(|l| matches!(l, Line::Command(x) if x == "sudo rm -f /etc/ssh/authorized_keys/builder"))
+            .unwrap();
+        match &lines[rm_at - 1] {
+            Line::Text(t) => assert!(
+                t.contains(
+                    "only once no other build (M39 or an older one) still uses that account"
+                ),
+                "{t}"
+            ),
+            other => panic!("no text before the rm line: {other:?}"),
+        }
     }
 
     /// On a new server the three files are written, naming only the driver user.
@@ -669,6 +702,21 @@ mod tests {
             assert!(!builder.is_match(f), "{f}");
         }
         assert!(!c.join("\n").contains("sudoedit"), "{c:?}");
+        // The admin is shown still let in, after the files are written and before the reload.
+        let admin = "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers";
+        let a = c
+            .iter()
+            .position(|x| *x == admin)
+            .expect("the admin's check");
+        let f10 = c
+            .iter()
+            .position(|x| x.contains("10-allow-users.conf"))
+            .unwrap();
+        let reload = c
+            .iter()
+            .position(|x| *x == "sudo sshd -t && sudo systemctl reload ssh")
+            .unwrap();
+        assert!(f10 < a && a < reload, "{c:?}");
     }
 
     /// Both branches end the same way: the check and reload as one line, the driver's key file,

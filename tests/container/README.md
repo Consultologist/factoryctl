@@ -189,7 +189,7 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
   (owner, mode, content) and `/etc/gitconfig` restored): nothing of `m41` is left,
   and `doctor m39`'s `✓` lines equal those saved before the section.
 - **S6** (the 0.2.0 plan, Task 3: only the driver user has SSH) step 5's new-server branch, cut
-  out of `setup m39`'s output (`<admin>` as `root`, the driver's public key on standard input,
+  out of `setup m39`'s output (`<admin>` as `root`, `<your address>` and `<your host>` as `127.0.0.1` and `localhost`, the driver's public key on standard input,
   `doctor` run apart), with the container's real `sshd`: the lines exit 0, the three files name
   only `driver`, `sshd -t` passes; `doctor m39`'s `ssh` row is `✓`; a login as `driver` from
   `127.0.0.1` with its key works; a login as `builder` with a key in

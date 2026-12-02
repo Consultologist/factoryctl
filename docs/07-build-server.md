@@ -375,7 +375,7 @@ fresh build:
 |---|---|---|
 | `<admin>` | anywhere | key, then password, then TOTP code |
 | `<driver>` | `localhost` only | its own key, listed in a **root-owned** file under `/etc/ssh/authorized_keys/` (the owner's terminal for the build: herdr, `watch`, `log follow`, `scp`) |
-| `<builder>` | **none** | not in `AllowUsers`, no key file. Maintenance goes through `machinectl shell <builder>@` from the admin, never while a build runs, and log out after: a login starts the build user's user manager, which stops the next session (Task 17 of the 0.2.0 plan). Nothing needs a login: `claude setup-token` runs on any machine, and checkouts and keys are set up with `sudo -u` from the admin |
+| `<builder>` | **none** | not in `AllowUsers`, no key file. Maintenance goes through `machinectl shell <builder>@` from the admin, never while a build runs, and log out after: a login starts the build user's user manager, which would stop the next session (*to verify*, until the check that refuses a session beside a user manager is built). Nothing needs a login: `claude setup-token` runs on any machine, and checkouts and keys are set up with `sudo -u` from the admin |
 
 Why the build user has none: a login left open as `<builder>` stops the build (`factoryctl`
 refuses to start a session while any of its processes runs), and nothing needs it. This departs
@@ -411,9 +411,9 @@ for `Match`, `AllowUsers` and `DenyUsers`, and `sshd -T -C` for `<builder>`), ke
 `/root/ssh-before-<build>/` (never over an older one) and prints the line that puts it back; then add
 `<driver>` to the local block's `Match User` line, add `<driver>@127.0.0.1 <driver>@::1` to
 `AllowUsers` (or add `AllowUsers <admin> <driver>@127.0.0.1 <driver>@::1`, your own login first, if
-there is none), and in the same edit remove the build user wherever it is named, and a line or
+there is none, in `10-allow-users.conf`, never after a `Match` line), and in the same edit remove the build user wherever it is named, and a line or
 block left with no name. Never touch `05-mfa.conf` or the admin's entry. An account still used by
-M39 or an older build keeps its SSH until that build has finished. Check the admin is still let in
+M39 or an older build keeps its SSH, and its key file, until that build has finished. Check the admin is still let in
 (`sshd -T -C user=<admin>,…`), then `sudo sshd -t && sudo systemctl reload ssh`, and test a new
 login before closing the old one.
 

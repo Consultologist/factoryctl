@@ -1777,12 +1777,13 @@ login_as() { # login_as <user>: an ssh login from 127.0.0.1 with the user's key,
 }
 docker exec -u driver -w / "$NAME" factoryctl setup m39 </dev/null >"$WORK/setup-m39.out" 2>&1 || true
 # The new-server branch: the command lines after its first line, to the end of step SSH; the
-# admin's login is root here, and doctor is run below (it fails other rows in this container).
+# admin's login is root here (from 127.0.0.1, localhost), and doctor is run below (it fails other rows in this container).
 S6_LINES=$(awk '
     /^[0-9]+\. / { on = 0; ssh = ($0 ~ /^[0-9]+\. SSH$/); next }
     ssh && /^   A new server:/ { on = 1; next }
     on && /^      [^ ]/ { sub(/^      /, ""); print }' "$WORK/setup-m39.out" \
-    | sed 's/<admin>/root/g' | grep -v '^sudo factoryctl doctor ' || true)
+    | sed -e 's/<admin>/root/g' -e 's/<your address>/127.0.0.1/g' -e 's/<your host>/localhost/g' \
+    | grep -v '^sudo factoryctl doctor ' || true)
 say "   the new-server branch, as run:"
 printf '%s\n' "$S6_LINES" | sed 's/^/   > /'
 S6_RC=0
