@@ -215,7 +215,8 @@ Until steps 1 and 2 are done, sessions are refused, never unguarded. The changel
   1234) still worked with `--no-sandbox`, and stopped with "No usable sandbox" when using its own
   sandbox. docs/06 records the
   weakness, docs/07 has the check of the server's setting, and `setup` prints it (the 0.1.1 plan's
-  Task 9).
+  Task 9). **Built and tested 2026-12-02 (Task 10, rows N0 to N3):** the line is in the unit; the cover worked
+  without it and failed with it, and git and a signed commit still worked.
 
 ## Tested so far
 

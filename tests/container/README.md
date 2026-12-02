@@ -22,13 +22,13 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
 `setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, or the 0.2.0 plan's one-build rows, O1
-and I0), and every connection prints the raw
+and I0, and N0 to N3), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-12-02, 287 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
+**Last run: 2026-12-02, 297 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
 259.9 and OpenSSH 10.2p1; the 0.2.0 plan's Task 3 added S6, and Task 8 O1 and I0 (one build per
 server: the rows that add a second build, m40's and m41's, move `m39.toml` aside while they run,
-and the driver reads the checkouts through setup's ACLs, never builder's group).** O1 runs
+and the driver reads the checkouts through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's `RestrictNamespaces=~user`: N0 is the control, the unit with only that line removed, where `unshare -Urm` covers `/etc/claude-code`; if it did not, N1's cover rows would be SKIPs, never passes).** O1 runs
 `factoryctl guard` from the stub's actions, not from a real Claude Code, so it shows that the unit
 sets `FACTORYCTL_BUILD` for the session; that Claude Code 2.1.330 hands the variable on to its hooks
 was shown by the Task 8 probe (`task-8-probe.md`, in the build's notes), and the two together carry

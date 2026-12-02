@@ -528,3 +528,24 @@ network, a stub `claude`. 278 rows passed, 1 skipped (Node absent).
 - **A file replaced by `init settings`** (a temporary file renamed in) was what the next session
   saw.
 
+## Tested 2026-12-02: no user namespaces in a session (0.2.0, Task 10)
+
+Earlier probe, 2026-11-30: in an Ubuntu 26.04 container (systemd 259), `unshare -Urm` covered a folder
+without `RestrictNamespaces=~user` and failed (`Operation not permitted`) with it, in a child process
+too; the read-only settings mount could still be read and `git --version` ran. On the laptop (a
+Debian kernel, a systemd user service), Chromium's headless shell, build 1234, worked with
+`--no-sandbox`, and with its own sandbox worked without the line and stopped with "No usable
+sandbox" with it.
+
+The container test (`tests/container/run.sh`, rows N0 to N3), Ubuntu 26.04.1, systemd 259
+(259.9-0ubuntu0.1), the real session unit, privileged, no network, a stub `claude`:
+
+| Row | What | Result |
+|---|---|---|
+| N0 | the unit with only the `RestrictNamespaces=` line removed (the control): `unshare -Urm` with a tmpfs over `/etc/claude-code`, in the session and in a child process | rc 0, the folder empty: it covers |
+| N1 | the real unit, the same commands | `unshare: unshare failed: Operation not permitted`, in the session and in the child; `/etc/claude-code` still showed `managed-settings.json` |
+| N2 | `systemctl show -p RestrictNamespaces` for the loaded unit | `RestrictNamespaces=cgroup ipc net mnt pid uts time`: systemd lists the kinds it allows, and `user` is not among them |
+| N3 | the same session: `git --version`, a signed commit (`G` or `U`), the stub's init and result lines, the root step's `ready`, the exit line | all worked |
+
+`Seccomp: 2` is not checked: other lines of the unit already add a filter, so it cannot fail. Real
+Claude Code, .NET, NuGet and Playwright's Chromium under the line: *to verify* on the server.

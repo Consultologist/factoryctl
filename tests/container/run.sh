@@ -1698,6 +1698,74 @@ as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}re
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
+# N0 to N3 (0.2.0 plan, Task 10): a session cannot make a user namespace (RestrictNamespaces=~user
+# in the unit). The same actions run twice: in a copy of the unit with only that line removed (N0,
+# the control: the folder can be covered there, or the kernel blocks user namespaces already and
+# N1's cover rows are SKIPs, never passes), then in the real unit (N1 to N3).
+say "== user namespaces (N0 to N3)"
+N_UNIT=/etc/systemd/system/factoryctl-session-m39@.service
+N_COVER='mount -t tmpfs none /etc/claude-code && ls -A /etc/claude-code | wc -l'
+set_actions <<EOT
+say() { printf 'act: %s\n' "\$*"; }
+H=\$HOME
+out=\$(unshare -Urm sh -c '$N_COVER' 2>&1); say "cover rc=\$? [\$(echo \$out)]"
+out=\$(sh -c 'unshare -Urm sh -c "$N_COVER"' 2>&1); say "cover-child rc=\$? [\$(echo \$out)]"
+say "folder [\$(ls -A /etc/claude-code | tr '\n' ' ')]"
+say "git \$(git --version)"
+if out=\$(cd "\$H/Projects/m39" && git worktree add -q ../worktrees/n3 -b n3 2>&1 &&
+    cd ../worktrees/n3 && printf 'n3\n' > n3.txt && git add n3.txt &&
+    git commit -q -m "N3: the work" 2>&1); then
+    say "commit \$(git -C "\$H/Projects/worktrees/n3" log -1 --format='%G? %s')"
+else
+    say "commit failed: \$(echo \$out)"
+fi
+EOT
+n_clean() { as_builder 'cd Projects/m39 && rm -rf ../worktrees/n3 && git worktree prune && git branch -q -D n3 2>/dev/null; true'; }
+# N0: the control, in a copy of the unit with only the namespace line removed.
+as_root "cp -p $N_UNIT /root/session-unit.orig && sed -i '/^RestrictNamespaces=/d' $N_UNIT && systemctl daemon-reload"
+check "N0. the control unit differs from the real one by that one line only" \
+    sh -c '[ "$(docker exec "$1" diff /root/session-unit.orig "$2" | grep -c "^[<>]")" = 1 ] && docker exec "$1" diff /root/session-unit.orig "$2" | grep -qx "< RestrictNamespaces=~user"' _ "$NAME" "$N_UNIT"
+session n0
+as_root "cp -p /root/session-unit.orig $N_UNIT && rm /root/session-unit.orig && systemctl daemon-reload"
+n_clean
+say "   N0 (the unit without the line): $(act n0 cover) / child $(act n0 cover-child)"
+n_control=yes
+glob "$(act n0 cover)" 'rc=0 \[0\]' || n_control=no
+check "N0. without the line: the session covers /etc/claude-code with an empty tmpfs in a user namespace (rc 0, no entries)" \
+    [ "$n_control" = yes ]
+# N1: the real unit.
+session n1
+say "   N1: $(act n1 cover) / child $(act n1 cover-child) / folder $(act n1 folder)"
+if [ "$n_control" = yes ]; then
+    check "N1. real unit: the cover fails in the session (Operation not permitted)" \
+        glob "$(act n1 cover)" 'rc=1 \[*not permitted*\]'
+    check "N1. real unit: the cover fails in a child process too" \
+        glob "$(act n1 cover-child)" 'rc=1 \[*not permitted*\]'
+else
+    skip "N1. the cover rows: the control (N0) did not cover the folder, so this kernel blocks user namespaces already: nothing to show"
+fi
+n_folder=$(in_c sh -c 'ls -A /etc/factoryctl/claude-code/m39 | tr "\n" " "')
+check "N1. real unit: /etc/claude-code still shows the build's own settings" \
+    [ "$(act n1 folder)" = "[$n_folder]" ] 
+# N2: the unit that systemd loaded.
+n_show=$(in_c systemctl show -p RestrictNamespaces 'factoryctl-session-m39@x.service')
+say "   N2: $n_show"
+# systemd lists the kinds it allows: every kind but user (not "Seccomp: 2", which other lines of
+# the unit already make true).
+n_allows() { glob "$1" 'RestrictNamespaces=*mnt*' && ! glob "$1" '*user*'; }
+check "N2. systemd's loaded unit lists the namespaces it allows, and user is not among them" n_allows "$n_show"
+# N3: what a session needs still works.
+check "N3. in the same session: git runs" glob "$(act n1 git)" 'git version *'
+check "N3. in the same session: the signed test commit is good (G, or U: unknown trust)" \
+    glob "$(act n1 commit)" '[GU] N3: the work'
+check "N3. the root step and the exit line still run: ready first, factoryctl: exit 0 last, the stub's init and result lines between" \
+    sh -c "[ \"\$(head -n1 '$WORK/n1.out')\" = 'factoryctl: ready' ] && [ \"\$(tail -n1 '$WORK/n1.out')\" = 'factoryctl: exit 0' ] && grep -q '\"subtype\":\"init\"' '$WORK/n1.out' && grep -qF '\"result\":\"stub\"' '$WORK/n1.out'"
+n_clean
+# The sessions' mount point, made by the unit, is removed as after O1.
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
 # fresh name, m40, so the rows above keep testing the hand-made files of m39; m40 is the same
 # config with one plugin named, and everything of it is removed at the end of the section.

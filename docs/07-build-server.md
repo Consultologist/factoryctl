@@ -287,10 +287,20 @@ itself.
 
 ### User namespaces stay restricted
 
-Where an ordinary user can make a user namespace, a session can cover `/etc/claude-code` (where its
-unit shows the build's own managed settings, 0.2.0) with an empty folder of its own. A second `claude` started there would not see the managed settings, and so
-would run without the guard (the cover was tried in a container with plain commands on 2026-11-30,
-not with Claude Code). Ubuntu can restrict this. Check it on the server, as any user (it only reads):
+From 0.2.0 the session unit has `RestrictNamespaces=~user`: a session, and everything it starts,
+cannot make a user namespace. Without it, where an ordinary user can make one, a session can cover
+`/etc/claude-code` (where its unit shows the build's own managed settings) with an empty folder of
+its own, and a second `claude` started there would not see the managed settings, so it would run
+without the guard (tried in a container with plain commands, 2026-11-30). The line closes this one
+way; any code a session runs could still try another, so the users, the tokens, the gate and the
+rulesets stay the main protection ([06](06-safety.md#the-other-ways-out-of-the-unit-re-checked-2026-12-02-020-task-7)).
+
+**What cannot work in a session because of it:** anything that needs a user namespace, such as
+Chromium's own sandbox (`--no-sandbox` is then needed), rootless containers and `bubblewrap`. There
+is no way to allow them for one build; that would be a separate decision.
+
+The server's own setting is a second layer, and stays. Ubuntu can restrict user namespaces for every
+account. Check it on the server, as any user (it only reads):
 
 ```sh
 sysctl kernel.apparmor_restrict_unprivileged_userns
@@ -305,12 +315,13 @@ A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`; the build server s
 - **Never set it to `0` to make a program work,** such as Chromium's sandbox: that weakens every
   account.
 
-`1` does not prove that the cover fails: an AppArmor profile can still allow namespaces to the
+`1` does not prove that the setting alone stops a cover: an AppArmor profile can still allow namespaces to the
 programs it names (an `aa-exec` profile, a container manager such as LXD: *to verify* against Ubuntu's
 own wording, which was not found on 2026-12-02; its announcement of 9 October 2023,
 `https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces`, says "unprivileged
-processes will only be able to create user namespaces if they are confined"). *To verify* from inside
-a real session. No `doctor` row reads the setting. `factoryctl setup` prints the check at the start of
+processes will only be able to create user namespaces if they are confined"). With the
+unit's line it no longer decides this one way (the unit's own text is compared by `doctor`'s `units`
+row). *To verify* on the server, in a real session. No `doctor` row reads the setting. `factoryctl setup` prints the check at the start of
 its step "The session units" (0.2.0).
 
 ### Why the user is fixed per service

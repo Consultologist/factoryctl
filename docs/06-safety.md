@@ -875,13 +875,27 @@ a code other than 0, 127 (not found) or 124 (timed out), and that its output hol
 above. Not re-checked here, because later tasks of the 0.2.0 plan close them: the user manager,
 lingering and the system bus (Task 17: `TemporaryFileSystem=/run/user:ro`,
 `InaccessiblePaths=-/run/dbus` and `PrivatePIDs=yes` in the session unit, tested on 2026-12-01 as a
-drop-in, see the [design](superpowers/specs/2026-11-30-session-settings-design.md)), and covering
-`/etc/claude-code` with a user namespace (Task 10: `RestrictNamespaces=~user`). Until both are
-built, those two ways stay open.
+drop-in, see the [design](superpowers/specs/2026-11-30-session-settings-design.md)). Covering
+`/etc/claude-code` with a user namespace is closed by the session unit (below). Until Task 17 is
+built, the first way stays open.
 
-**A session may cover the managed settings' folder where user namespaces are allowed.** Ubuntu's
-`kernel.apparmor_restrict_unprivileged_userns = 1` is what stops it; `setup` prints the check, and
-`1` is expected, not proof. See [07](07-build-server.md#user-namespaces-stay-restricted).
+**A session could cover the managed settings' folder with a user namespace.** Where the kernel lets
+an ordinary user make one, a session could make a user namespace, mount an empty folder over
+`/etc/claude-code` and start a second `claude` there, which would not see the managed settings and so
+would run without the guard (the container, plain commands, 2026-11-30). **Decided (the owner,
+2026-11-30):** the session unit has `RestrictNamespaces=~user`, always, with no config key to turn it
+off. systemd's filter stops new user namespaces for the session and everything it starts; the other
+kinds need a privilege the session does not have. In the container test (rows N0 to N3, Ubuntu 26.04,
+systemd 259.9): in a copy of the unit without the line the cover worked, in the session and in a
+child process; with the line `unshare` failed with `Operation not permitted`, and the folder still
+showed the build's own settings; git and a signed commit still worked.
+
+**This closes this one way, not every way.** A session can run any code, so it could still start an
+unguarded Claude some other way, such as a changed copy. The users, the tokens, the gate and the
+rulesets remain the main protection. Ubuntu's `kernel.apparmor_restrict_unprivileged_userns = 1` stays
+as a second layer: `setup` prints its check and `1` is expected, not proof. What the line costs:
+programs that need a user namespace do not work in a session
+([07](07-build-server.md#user-namespaces-stay-restricted)).
 
 #### The root step's decision
 
