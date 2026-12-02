@@ -28,7 +28,11 @@ lines it received (indented, after `|`).
 **Last run: 2026-12-02, 287 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
 259.9 and OpenSSH 10.2p1; the 0.2.0 plan's Task 3 added S6, and Task 8 O1 and I0 (one build per
 server: the rows that add a second build, m40's and m41's, move `m39.toml` aside while they run,
-and the driver reads the checkouts through setup's ACLs, never builder's group).** Plan 4d added the account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an existing `/etc/at.deny`) and
+and the driver reads the checkouts through setup's ACLs, never builder's group).** O1 runs
+`factoryctl guard` from the stub's actions, not from a real Claude Code, so it shows that the unit
+sets `FACTORYCTL_BUILD` for the session; that Claude Code 2.1.330 hands the variable on to its hooks
+was shown by the Task 8 probe (`task-8-probe.md`, in the build's notes), and the two together carry
+the claim that the guard sees its session's build. Plan 4d added the account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an existing `/etc/at.deny`) and
 the X rows (X0 to X6: the session service's side of `stop abort`, and each session's own IPC and
 `/dev/shm`).
 

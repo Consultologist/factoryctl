@@ -167,10 +167,6 @@ pub fn read_installed(t: &Target, rel: &Path) -> Result<Option<String>, String> 
     }
 }
 
-/// The installed config of `build` (`<base>/etc/factoryctl/builds/<build>.toml`), read through
-/// [`read_installed`] (the folders checked, no link followed, a size cap, no blocking on a pipe)
-/// and then the config's own validation. "Not installed" and "installed but invalid" are told
-/// apart.
 /// One build per server in this release (R4-4): `Err` when a config of another build than
 /// `build` is installed, naming every such file, `build`'s own (`<base>/etc/factoryctl/builds/
 /// <build>.toml`) and what to do, with `nothing` (what was not done) at the end. A config whose
@@ -191,6 +187,10 @@ pub fn refuse_other_builds(t: &Target, build: &str, nothing: &str) -> Result<(),
     ))
 }
 
+/// The installed config of `build` (`<base>/etc/factoryctl/builds/<build>.toml`), read through
+/// [`read_installed`] (the folders checked, no link followed, a size cap, no blocking on a pipe)
+/// and then the config's own validation. "Not installed" and "installed but invalid" are told
+/// apart, after [`refuse_other_builds`].
 pub fn load_installed_build(t: &Target, build: &str) -> Result<crate::config::BuildConfig, String> {
     refuse_other_builds(t, build, "Nothing was written.")?;
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));

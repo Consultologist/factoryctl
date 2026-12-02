@@ -15,7 +15,7 @@
 //! holds a token prints only its name when debugged.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_build,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_only,
     template_dir_in,
 };
 use crate::service::home::{
@@ -1182,7 +1182,8 @@ pub fn wrapper(
     let checked = (|| {
         let req = read_request_within(input, deadline)?;
         let build = build_from_env(env.build)?;
-        let cfg = load_build(env.config_dir, &build).map_err(|e| e.to_string())?;
+        // One build per server in this release: a config added after the root step still refuses.
+        let cfg = load_only(env.config_dir, &build).map_err(|e| e.to_string())?;
         check_accounts(&cfg, env.homes)?;
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;

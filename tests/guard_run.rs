@@ -6,6 +6,7 @@ use factoryctl::guard::tools::Decision;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// A temporary tree: the M39 fixture in `<root>/etc`, its worktree and home created.
@@ -272,11 +273,11 @@ fn guard_needs_its_build() {
     };
     let read = |t: &Tree| event("Read", json!({"file_path": "a"}), &t.wt());
     type Setup = fn(&Tree);
-    let rows: [(&str, Option<&str>, Setup, Option<&str>); 7] = [
-        ("the right build", Some("m39"), |_| {}, None),
+    let rows: [(&str, Option<&OsStr>, Setup, Option<&str>); 8] = [
+        ("the right build", Some(OsStr::new("m39")), |_| {}, None),
         (
             "a .bak and a README beside it",
-            Some("m39"),
+            Some(OsStr::new("m39")),
             |t| {
                 fs::write(t.etc().join("m39.toml.bak"), "x").unwrap();
                 fs::write(t.etc().join("README"), "x").unwrap();
@@ -290,20 +291,26 @@ fn guard_needs_its_build() {
             Some("FACTORYCTL_BUILD is not set"),
         ),
         (
+            "FACTORYCTL_BUILD not UTF-8",
+            Some(OsStr::from_bytes(b"m3\xff")),
+            |_| {},
+            Some("FACTORYCTL_BUILD is not UTF-8"),
+        ),
+        (
             "FACTORYCTL_BUILD empty",
-            Some(""),
+            Some(OsStr::new("")),
             |_| {},
             Some("not a valid build name"),
         ),
         (
             "another build's name",
-            Some("par"),
+            Some(OsStr::new("par")),
             |_| {},
             Some("not par's"),
         ),
         (
             "two configs",
-            Some("m39"),
+            Some(OsStr::new("m39")),
             |t| {
                 fs::copy(t.etc().join("m39.toml"), t.etc().join("par.toml"))
                     .map(|_| ())
@@ -313,7 +320,7 @@ fn guard_needs_its_build() {
         ),
         (
             "the running build's config swapped for another",
-            Some("m39"),
+            Some(OsStr::new("m39")),
             |t| fs::rename(t.etc().join("m39.toml"), t.etc().join("par.toml")).unwrap(),
             Some("not m39's"),
         ),
@@ -323,7 +330,7 @@ fn guard_needs_its_build() {
         let t = Tree::new();
         setup(&t);
         for ev in [wt_write(&t), read(&t)] {
-            let got = t.eval_as(&t.etc(), build, &ev);
+            let got = evaluate(&serde_json::to_vec(&ev).unwrap(), &t.etc(), build, &t.homes);
             match (&got, want) {
                 (Decision::Allow, None) => {}
                 (Decision::Refuse(r), Some(w)) if r.contains(w) => {}

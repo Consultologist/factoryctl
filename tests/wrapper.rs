@@ -1435,6 +1435,69 @@ fn refused_without_the_builds_own_settings() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// One build per server in this release: a config added beside the build's after the root step
+/// (valid or not) refuses the wrapper too, for a session and a doctor request alike, with no tool
+/// run, the home not filled and no credential placed. A `.bak` file is not a config.
+#[test]
+fn refused_beside_another_build() {
+    type Add = fn(&Path);
+    let rows: Vec<(&str, Add, bool)> = vec![
+        (
+            "a second, valid config",
+            |t| fs::write(t.join("etc/par.toml"), common::fixture_text(t)).unwrap(),
+            true,
+        ),
+        (
+            "a second, invalid config",
+            |t| fs::write(t.join("etc/par.toml"), "[x").unwrap(),
+            true,
+        ),
+        (
+            "a .bak beside it",
+            |t| fs::write(t.join("etc/m39.toml.bak"), "[x").unwrap(),
+            false,
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, add, refused) in rows {
+        for input in [&b"session m39 03\n"[..], b"doctor m39\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            prepare(tmp.path());
+            fs::create_dir_all(tmp.path().join("etc")).unwrap();
+            add(tmp.path());
+            let fake = Fake::new(pass_in(tmp.path()));
+            let w = wrap(tmp.path(), Some("m39"), 1001, input, &fake);
+            let mut home: Vec<String> = fs::read_dir(tmp.path().join("home/builder"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            home.sort();
+            let ok = if refused {
+                w.code == 1
+                    && w.out
+                        .starts_with("factoryctl: refused several build configs")
+                    && w.out.contains("m39.toml")
+                    && w.out.contains("par.toml")
+                    && w.out.matches('\n').count() == 1
+                    && w.argvs.is_empty()
+                    && home == ["Projects"]
+            } else {
+                !w.out.contains("several build configs") && !w.argvs.is_empty()
+            };
+            if !ok {
+                bad.push(format!(
+                    "{name} ({}): exit {}, {:?}, ran {:?}, home {home:?}",
+                    String::from_utf8_lossy(input).trim(),
+                    w.code,
+                    w.out,
+                    w.argvs
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 #[test]
 fn session_runs_housekeeping_then_claude() {
     let tmp = tempfile::tempdir().unwrap();
