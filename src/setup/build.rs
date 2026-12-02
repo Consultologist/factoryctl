@@ -133,10 +133,10 @@ fn credentials_step(v: &Values) -> Step {
         "The session's gh-token and the driver's token are fine-grained tokens of the machine accounts, for the build's repositories only.",
     ));
     lines.push(text(
-        "Session token: Issues and Pull requests read and write; Contents, Metadata and Checks read.",
+        "Session token: Issues and Pull requests read and write; Contents and Metadata read.",
     ));
     lines.push(text(
-        "Driver token: Contents, Issues and Pull requests read and write; Metadata and Checks read; Administration, Secrets and Actions read only.",
+        "Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets and Actions read only.",
     ));
     lines.push(text(
         "Neither token may write Administration, Workflows, Secrets or Actions, or hold an organisation permission. The session token cannot merge. An organisation owner approves both.",
@@ -425,6 +425,19 @@ mod tests {
 
     fn step9(v: &Values) -> Step {
         before_caches(v).remove(1)
+    }
+
+    #[test]
+    fn token_lines_ask_for_no_checks_permission() {
+        let s = step8(&fixture_values());
+        let lines = all(&s);
+        assert!(!lines.iter().any(|l| l.contains("Checks")), "{lines:?}");
+        assert!(lines.contains(
+            &"Session token: Issues and Pull requests read and write; Contents and Metadata read."
+        ));
+        assert!(lines.contains(
+            &"Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets and Actions read only."
+        ));
     }
 
     #[test]

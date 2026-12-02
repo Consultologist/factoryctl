@@ -541,9 +541,9 @@ only the build's repositories (its content repositories too), and there is an ex
 searching "Checks" under **Add permissions** gives "No items available"). The gate reads check
 runs (`GET /repos/<owner>/<repo>/commits/<sha>/check-runs`). On a public repository that request
 answered `200` with no login (2026-11-29). The real driver token read it too,
-with no Checks permission (2026-11-29). *To verify:* whether any fine-grained token can read the
+with no Checks permission, and `test success` was in the list (2026-11-29, test build
+`fctest-sandbox`). `setup` 0.2.0 asks for no Checks permission. *To verify:* whether any fine-grained token can read the
 check runs of a **private** repository.
-`factoryctl setup` 0.1.0 still prints Checks in its two token lines: skip it there.
 
 **Interaction limits:** GitHub lists both `GET .../interaction-limits` and
 `GET .../actions/permissions/workflow` under Administration: read. With the approved driver token
