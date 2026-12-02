@@ -550,7 +550,10 @@ check runs of a **private** repository.
 of an account with the **Write** role, the second answered and the first gave **403** (2026-11-29);
 the owner's login could read it. *To verify:* whether the account's role is the cause. Never give
 the account Admin or Maintain for this: check the limits with the owner's login. `doctor` 0.1.0
-shows the 403 as a `✗`.
+showed the 403 as a `✗`; since 0.2.0 that 403 (its message contains "Resource not accessible by
+personal access token", compared ignoring case) is a `!` naming the owner's login and the request to
+run by hand, and saying that `doctor` cannot warn before the limit ends, so the owner notes the date.
+Every other error stays a `✗`.
 
 ## Signing
 

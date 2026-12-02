@@ -131,6 +131,7 @@ Read-only calls, `gh` 2.46.0 on the laptop, logged in as the owner.
 | Call | Answer |
 |---|---|
 | `GET repos/<private repo>/interaction-limits` | **HTTP 405**; the JSON's `message` is `Server Error` and its `errors` is the string `Interaction limits are not available for private repositories.` (`status` `"405"`); `gh`'s stderr is `gh: Interaction limits are not available for private repositories. (HTTP 405)`. `parse_failure` folds `errors` into the message. On a private repository only people with access can comment, so `doctor` passes the row |
+| `GET repos/<repo>/interaction-limits` with the driver token (Administration: read) on an account with the **Write** role | **HTTP 403**, "Resource not accessible by personal access token" (2026-11-29, both test repositories); the owner's login got `{}`. `GET .../actions/permissions/workflow` answered with the same token. *To verify:* that the role is the cause. `doctor` 0.2.0 warns on exactly this message and fails on any other error |
 | `GET repos/<repo>/environments` on a repository with no environments | `{"total_count":0,"environments":[]}` |
 
 ## Checks permission on fine-grained tokens, 2026-11-29

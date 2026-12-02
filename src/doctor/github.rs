@@ -33,7 +33,7 @@ pub fn driver_rows(gh: &dyn Gh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut 
     approving_reviews(gh, cfg, &main, r);
     secrets(gh, cfg, &all, r);
     environments(gh, cfg, &all, r);
-    interaction_limits(gh, &main, now, r);
+    interaction_limits(gh, cfg, &main, now, r);
     workflow_permissions(gh, &main, r);
     checks_write(gh, cfg, &main, r);
     integration_branch(gh, cfg, &main, r);
@@ -258,7 +258,13 @@ fn environments(gh: &dyn Gh, cfg: &BuildConfig, repos: &[(&str, String)], r: &mu
     found.write("environments", "", r);
 }
 
-fn interaction_limits(gh: &dyn Gh, repo: &str, now: OffsetDateTime, r: &mut Report) {
+fn interaction_limits(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    repo: &str,
+    now: OffsetDateTime,
+    r: &mut Report,
+) {
     let name = "interaction limits";
     let path = format!("{repo}/interaction-limits");
     let set = "Set them to collaborators only for 6 months (Settings, Moderation options, \
@@ -271,6 +277,22 @@ fn interaction_limits(gh: &dyn Gh, repo: &str, now: OffsetDateTime, r: &mut Repo
             return r.pass(
                 name,
                 "not available for a private repository; only people with access can comment",
+            );
+        }
+        // The driver token of an account with the Write role gets this 403 although
+        // Administration: read is granted (2026-11-29). GitHub also uses 403 for other
+        // refusals (rate limits), so the message must say it.
+        Err(e) if e.status == Some(403) && is_token_refusal(&e.message) => {
+            return r.warn(
+                name,
+                &format!(
+                    "GET {path} gave HTTP 403: GitHub does not let the driver token read the \
+                     limits, so doctor cannot see them. Check them as {owner} (gh api \
+                     {path}, or Settings, Moderation options, Interaction limits): they should \
+                     be collaborators_only for 6 months. doctor cannot warn before the limit \
+                     ends, so note the date and renew them before then.",
+                    owner = cfg.gate.owner
+                ),
             );
         }
         Err(e) => return r.fail(name, &read_failed(&path, &e)),
@@ -306,6 +328,13 @@ fn interaction_limits(gh: &dyn Gh, repo: &str, now: OffsetDateTime, r: &mut Repo
     } else {
         r.pass(name, &format!("collaborators only until {date}"));
     }
+}
+
+/// `Resource not accessible by personal access token`, compared ignoring case.
+fn is_token_refusal(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("resource not accessible by personal access token")
 }
 
 /// `Interaction limits are not available for private repositories.`, compared ignoring case.

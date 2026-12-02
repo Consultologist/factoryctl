@@ -798,6 +798,66 @@ fn interaction_limits_other_405_fails() {
     assert_line(&out, "✗", "interaction limits", &["HTTP 405"]);
 }
 
+fn limits_error(code: u16, message: &str) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Err(GhError {
+            status: Some(code),
+            message: message.to_string(),
+        }),
+    );
+    defaults(&mut gh);
+    gh
+}
+
+/// Seen with the real driver token on an account with the Write role (2026-11-29).
+#[test]
+fn interaction_limits_token_403_warns() {
+    let gh = limits_error(403, "Resource not accessible by personal access token");
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    let owner = cfg().gate.owner;
+    assert_line(
+        &out,
+        "!",
+        "interaction limits",
+        &[
+            "HTTP 403",
+            &owner,
+            "gh api repos/Consultologist/Consultologist-Blazor/interaction-limits",
+            "collaborators_only",
+            "cannot warn before the limit ends",
+            "note the date",
+        ],
+    );
+}
+
+#[test]
+fn interaction_limits_token_403_is_compared_ignoring_case() {
+    let gh = limits_error(403, "RESOURCE NOT ACCESSIBLE BY PERSONAL ACCESS TOKEN");
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "!", "interaction limits", &["HTTP 403"]);
+}
+
+#[test]
+fn interaction_limits_other_403_fails() {
+    let gh = limits_error(403, "API rate limit exceeded");
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "interaction limits", &["HTTP 403"]);
+}
+
+#[test]
+fn interaction_limits_404_fails() {
+    let gh = limits_error(404, "Resource not accessible by personal access token");
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "interaction limits", &["HTTP 404"]);
+}
+
 // ---- gh is checked before it runs ----
 
 /// A `gh` the build user could have replaced (here group-writable, under a test root) is never
