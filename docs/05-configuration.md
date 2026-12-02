@@ -6,11 +6,25 @@ the config names the build user; a setting has a default only where it follows f
 name, and every other setting is required (an empty list is a choice, a missing key is refused).
 **Proposed:** the format (TOML), the location, the exact keys.
 
+**One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's
+Task 8).** `/etc/factoryctl/builds` holds **one** config, counted as every loader counts
+them: each `*.toml` (a `.bak` file or a `README` is not a config; a hidden `*.toml` is refused).
+With a second, valid or not, `run` stops before any session (exit 3, `several_builds`), the root
+step refuses every session, the guard refuses every call, `doctor` fails its `one build` row, and
+`init` refuses to work on a build beside another's config ([04](04-commands.md#factoryctl-init-config-askfile-units-credentials-settings)).
+**A config changes only when no build runs:** the guard applies the running session's own build's
+config alone, so a config moved out, swapped or added under a running session refuses its every
+call, and the driver stops for the owner before its next session. **The accounts across configs
+(E3):** an account is the driver user of one config or a build user of one, never both, and a build
+user is one build's alone; `init accounts` refuses otherwise, reading every config in the folder,
+so the rule holds when several builds return. Several builds on one server are a later release's
+(question 11, [`TODO/2026-12-01-several-builds.md`](../TODO/2026-12-01-several-builds.md)).
+
 ## Where the files live
 
 | File | Owner and mode | Holds |
 |---|---|---|
-| `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config; written by `factoryctl init config ask` or `init config file` (plan 4b) |
+| `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config, the folder's only one (one build per server in this release); written by `factoryctl init config ask` or `init config file` (plan 4b) |
 | `/etc/factoryctl/claude-code/` | root, `0755` | the builds' managed settings folders; made by the package (a creation-only `tmpfiles.d` line, 0.2.0) |
 | `/etc/factoryctl/claude-code/<build>/managed-settings.json` | root, `0644`, its folder root `0755` and **its folder's only entry** | the build's own Claude Code managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, the reviewed keys and this build's `[guard] plugins`. The build's session unit mounts the folder read-only over `/etc/claude-code`, so only its sessions see it ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); 0.2.0, Task 7). Written by `factoryctl init settings <build>`, which keeps the key order of a file it merges into; numbers may still be reformatted (a number is written as the JSON library prints it) |
 | `/etc/claude-code/managed-settings.json` | the server's, not factoryctl's | every other account's Claude Code reads it; factoryctl's sessions never see it. `doctor`'s `old settings` row warns while it still holds the guard's hook (0.1.0 wrote it), and nothing removes it for the admin |

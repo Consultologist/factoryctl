@@ -127,11 +127,23 @@ systemd: the service's `ExecStart=` is `factoryctl run foreground <build>`. One 
 so a build has at most one driver, whichever way it was started. `--from <area>` starts at that
 area (default: the first not yet built).
 
+**One build per server in this release** (**Decided** (the owner, 2026-12-01, decision 2), 0.2.0's
+Task 8): `/etc/factoryctl/builds` holds exactly one config, this build's, counted as every loader
+counts them (each `*.toml`; a `.bak` file or a `README` is not a config; a hidden `*.toml` is
+refused). With a second config, valid or not, readable or not, `run` stops before any check that
+could reach a session (preflight's `doctor` request included): exit 3, naming every file and "one
+build per server in this release: move the others out of /etc/factoryctl/builds". The driver makes
+the check again at the start of the loop and before each session is counted, so a config added while
+a run is under way stops it for the owner (`stopped_for_owner`, `several_builds`). A config changes
+only when no build runs.
+
 **Before the loop** (exit 5 if any fails, naming what to fix):
 1. the config loads and validates; it is a plain file (not a symbolic link), owned by root and not
    writable by its group or others, in a folder and parent folder (`/etc/factoryctl/builds`,
    `/etc/factoryctl`) owned by root and not writable by group or others (**new, B6**); `run` runs as
-   the configured driver user (by uid);
+   the configured driver user (by uid); the build user is not in `factoryctl-drivers` and shares
+   no group with the driver user, the primary groups included (the problem names the `sudo gpasswd
+   -d` that ends it; R2-8, as the root step refuses it at every session);
 2. no other driver holds the build's lock (**new, B5**; an advisory lock in the driver user's
    runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Decided** 2026-11-23, [05](05-configuration.md#which-convention-each-file-follows));
 3. no `ANTHROPIC_API_KEY` in the environment sessions will get, set at all, even empty or not UTF-8
@@ -229,7 +241,7 @@ that matter also go to the notifier.
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file (`stop session`, `area` or `abort`) |
 | 1 | the driver received SIGTERM or SIGINT (`run_ended` reason `interrupted`): it ended the running session first, as `stop abort` does, but this is not a stop asked for through `stop` (**Decided**, plan 4d) |
-| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names) |
+| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`) |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
@@ -392,7 +404,7 @@ follow` stay the way to read it as text.
   | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `failed`, `aborted` (the driver ended it: `stop abort` or a signal); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
   | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is newer than the tested version and the one accepted for the build, or its version cannot be read: checked before every session), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is newer than the tested version and the one accepted for the build, or its version cannot be read: checked before every session), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
   | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
@@ -621,7 +633,10 @@ the build's session socket, with the connection as its standard input and output
   `factoryctl accept config` it installs a staged copy it names, then records the new baseline
   instead
   ([06](06-safety.md#6-the-tamper-check-before-every-session)). It decides in a fixed order: not
-  root, no build or config: refused; an `ANTHROPIC_API_KEY` in the service's environment; anything
+  root, no build or config: refused; a config folder that holds anything but this build's one
+  config (`factoryctl: refused several build configs …`, naming every file; one build per server in
+  this release), before it acts on a pending accept request; the build user in
+  `factoryctl-drivers` or sharing a group with the driver user (naming `sudo gpasswd -d`, R2-8); an `ANTHROPIC_API_KEY` in the service's environment; anything
   it cannot read; an accept request already used; instruction files above the checkout; no
   baseline (recorded with a request, refused without); a change (accepted with a request, refused
   without); with a request and no change, `accepted <nonce> no change`; otherwise `ready`
@@ -792,6 +807,17 @@ usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 Anyone else is refused before any question is asked or any file read, exit 1, with what the
 subcommand writes: `init writes <path>, which is root's: run it with sudo.` The build name is
 checked first (`config::valid_name`), so a name like `../x` is refused.
+
+**One build per server in this release (Decided (the owner, 2026-12-01, decision 2), review R4-4).**
+`init config ask|file`, `init accounts`, `init units`, `init credentials` and `init settings` for a
+build refuse while **another** build's config is in `/etc/factoryctl/builds`, naming every file
+and "one build per server in this release: move the others out of /etc/factoryctl/builds", with
+nothing written; `init config ask` refuses before its first question, so the admin is stopped at
+the mistake. Its own config may be replaced. (`stage config` stages a home template, not a config,
+and is unchanged.) `init accounts` also refuses an account that is the driver user of one config
+and the build user of another, and a build user shared by two configs (E3), reading every config
+in the folder: none while one build per server holds, but the rule stays for the release that
+brings several builds back.
 
 **The confirm rule (Decided (plan 4b build), ruling R2).** `init` never replaces a file without
 asking:
@@ -1052,7 +1078,8 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `reboot` | warning when a reboot is pending |
 | | `automatic reboot` | warning when `apt-config dump` prints `Unattended-Upgrade::Automatic-Reboot` as a value apt reads as true (`yes`, `true`, `with`, `on`, `enable`, `1`, case ignored: apt-pkg's `StringToBool`, checked on the build server with apt 3.2.1, [notes](../reference/debian-notes.md)) (unattended-upgrades reboots the server by itself, which ends a running build); any other value, the key absent, or `apt-config` missing passes (ruling R8) |
 | | `remote` | `remote.origin.url` (only: a `pushurl` is refused by the tamper and root checks) in `<checkout>/.git/config`, for the checkout and each content repository, is `git@<alias>:<owner>/<repo>.git` (or without `.git`), the alias and the repository compared with case ignored, `<alias>` the one `[home] deploy_keys` gives that repository; another host or alias, or `https://`, fails naming the expected URL. The file is read as data (no link followed, a regular file, no git run: the build user owns the repository, and the driver user holds the merge token); it fails, naming the key, when the file holds `include` or `includeIf`, a `url.<x>.insteadOf` or `pushInsteadOf` (a rewrite the row cannot see past), no `remote.origin.url`, or more than one. Never fetches or connects (ruling R8) |
-| service | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from `[home] credentials`, whose rule (the three required ids and at least one `ssh-<alias>`) the config's own validation holds (the first differing line is shown; `init units` writes them) |
+| service | `one build` | `/etc/factoryctl/builds` holds this build's config and no other (one build per server in this release): a second `*.toml`, valid or not, fails, naming every file and "move the others out of /etc/factoryctl/builds"; a `.bak` file or a `README` is not a config |
+| | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from `[home] credentials`, whose rule (the three required ids and at least one `ssh-<alias>`) the config's own validation holds (the first differing line is shown; `init units` writes them) |
 | | `socket` | `/run/factoryctl/session-<build>.sock` is a socket, mode `0660`, group `factoryctl-drivers`; the socket unit is enabled |
 | | `template` | the template exists, root's up to `/`, not writable by group or others |
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0710`, group `factoryctl-drivers` (D10); when a folder above it is closed to the driver user (an older parent at `0700`), a warning that the root half checks it |
@@ -1178,7 +1205,7 @@ signing key); a test pins that every such block has one.
 | # | Title | Checked by (`doctor` rows) |
 |---|---|---|
 | 1 | factoryctl itself (the apt repositories of `gh` and of the package, then `sudo apt install factoryctl`; the same in both forms) | not checked: `doctor` runs factoryctl itself, so it cannot run before it |
-| 2 | The build's config | `config` |
+| 2 | The build's config (its first line: one build per server in this release, `/etc/factoryctl/builds` holding this build's file alone; change a config only when no build is running) | `config`, `one build` |
 | 3 | The accounts (prints `sudo factoryctl init accounts <build>`) | `users`, `passwords`, `groups`, `lingering`, `runtime folder`, `cron and at` |
 | 4 | The admin's sudo (the cloud-init rule and `visudo -c`, printed: a mistake locks the admin out) | `sudo`, `cloud-init sudo rule` |
 | 5 | SSH (only the driver user, from `localhost`: looks first, keeps a copy in `/root/ssh-before-<build>/` and prints the line that puts it back; on a server that has SSH settings, guided `sudoedit` edits, never a generated command; on a new server, the three files; both end with `sudo sshd -t && sudo systemctl reload ssh`, the driver's key file and a new login) | `ssh` |

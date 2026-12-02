@@ -558,6 +558,39 @@ mod tests {
         names
     }
 
+    /// One build per server in this release: before step 2's commands (the config), the text
+    /// says so, names the one file the builds' folder keeps, and says a config changes only when
+    /// no build is running; `doctor`'s `one build` row checks it.
+    #[test]
+    fn setup_says_one_build_per_server() {
+        for (v, file) in [
+            (fixture_values(), "/etc/factoryctl/builds/m39.toml"),
+            (
+                Values::placeholders(),
+                "/etc/factoryctl/builds/<build>.toml",
+            ),
+        ] {
+            let all = steps(&v);
+            let config = &all[1];
+            assert_eq!(config.title, "The build's config");
+            let Some(Line::Text(first)) = config.lines.first() else {
+                panic!("step 2 starts with no text: {:?}", config.lines);
+            };
+            for want in [
+                "One build per server in this release",
+                file,
+                "change a config only when no build is running",
+            ] {
+                assert!(first.contains(want), "{want:?} not in {first:?}");
+            }
+            assert!(
+                matches!(&config.check, Check::Rows(r) if r.contains(&"one build")),
+                "{:?}",
+                config.check
+            );
+        }
+    }
+
     #[test]
     fn rows_are_doctors_rows() {
         let known = doctor_row_names();

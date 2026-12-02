@@ -32,13 +32,19 @@ pub fn config_step(v: &Values) -> Step {
     Step {
         title: "The build's config".to_string(),
         lines: vec![
+            text(&format!(
+                "One build per server in this release: /etc/factoryctl/builds holds \
+                 /etc/factoryctl/builds/{}.toml and no other config (doctor's one build row \
+                 fails otherwise); change a config only when no build is running.",
+                v.build
+            )),
             text("The wizard writes the root-owned config a session cannot change."),
             cmd(format!("sudo factoryctl init config ask {n}")),
             text(
                 "Or install a finished config with: sudo factoryctl init config file <build> <file>. docs/05 lists every key, [home] deploy_keys among them.",
             ),
         ],
-        check: Check::Rows(vec!["config"]),
+        check: Check::Rows(vec!["config", "one build"]),
     }
 }
 

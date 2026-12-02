@@ -452,11 +452,23 @@ servers the runbook needs: `allowManagedMcpServersOnly: true` with an `allowedMc
 load. The fingerprint (layer 6) still covers the template's `.claude.json`, and a session's own
 changes to its copy vanish with it.
 
-Which build a session belongs to: the hook in managed settings is one for the whole server, so it
-cannot carry `--build <build>`. **Decided (question 18):** the guard finds the build from the event's working
-directory (the checkout, a worktree or a content repository of exactly one build); when none or
-several match, it applies the protected paths of **every** build on the server, so it never fails
-open.
+Which build a session belongs to: until 0.1.0 the hook in managed settings was one for the whole
+server, so it could not carry `--build <build>`, and the guard applied the rules of **every**
+installed config. **Decided (decision 20, review R2-6; 0.2.0's Task 8):** the guard reads
+`FACTORYCTL_BUILD`, which the session unit sets, and applies that build's config alone; it refuses
+**every** call unless exactly one config is installed in `/etc/factoryctl/builds` and it is that
+build's: the variable missing (the hook runs only in sessions since Task 7) or naming another
+build, a second config (valid or not), or the running build's config moved out or swapped for
+another's. Applying the union would have left a session whose config was moved out guarded by
+another build's rules. Claude Code passes the session's environment to its hook processes: the hooks
+documentation says "A hook process inherits the parent environment, apart from the `OTEL_*`
+exporter variables …" (code.claude.com/docs/en/hooks, read 2026-12-02), and a run of Claude Code
+2.1.330 in a container, with no network and a stand-in API whose reply asked for one Bash call, had
+a PreToolUse hook see `FACTORYCTL_BUILD=m39` (2026-12-02). So **one build per server in this
+release**, and a config changes only when no build runs ([05](05-configuration.md)). The account
+rule across configs (E3): no account is the driver user of one config and the build user of
+another, and no build user is shared; the build user is never in `factoryctl-drivers` nor shares a
+group with the driver user, which `run` and the root step refuse at every session (R2-8).
 
 ### 6. The tamper check (before every session)
 

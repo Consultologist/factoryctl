@@ -33,6 +33,17 @@ itself. The other ways were weighed and not chosen:
 
 A plain account with no sudo is the simplest of the three and gives the least away.
 
+**One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's Task
+8).** `/etc/factoryctl/builds` holds one config: with a second, `run` stops (exit 3), the root
+step refuses every session, the guard refuses every call and `doctor` fails `one build`
+([05](05-configuration.md)). **A config changes only when no build runs.** Across configs (E3), an
+account is never the driver user of one and the build user of another, and no build user is
+shared; and the build user is never in `factoryctl-drivers` nor shares a group with `<driver>`
+(the primary groups included): `run` and the root step refuse it at every session, naming the
+`sudo gpasswd -d` that ends it (R2-8). The driver reads the checkouts through the ACL below, never
+through a group. Several builds on one server are a later release's
+([`TODO/2026-12-01-several-builds.md`](../TODO/2026-12-01-several-builds.md)).
+
 | Account | Purpose | Rights |
 |---|---|---|
 | `<admin>` | you, administering the server | sudo **with a password**; SSH with key + password + TOTP |
