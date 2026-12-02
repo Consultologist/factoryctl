@@ -306,8 +306,12 @@ A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`; the build server s
   account.
 
 `1` does not prove that the cover fails: an AppArmor profile can still allow namespaces to the
-programs it names. *To verify* from inside a real session. No `doctor` row reads the setting. From
-0.1.1, `factoryctl setup` prints the check in its step "The session units" (0.1.0 does not).
+programs it names (an `aa-exec` profile, a container manager such as LXD: *to verify* against Ubuntu's
+own wording, which was not found on 2026-12-02; its announcement of 9 October 2023,
+`https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces`, says "unprivileged
+processes will only be able to create user namespaces if they are confined"). *To verify* from inside
+a real session. No `doctor` row reads the setting. `factoryctl setup` prints the check at the start of
+its step "The session units" (0.2.0).
 
 ### Why the user is fixed per service
 

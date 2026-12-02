@@ -1936,7 +1936,9 @@ say "   setup m41 (exit $SETUP_M_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup-m41.ou
 run_lines "step 'The credentials' (first line)" "$(setup_step "$WORK/setup-m41.out" "The credentials: tokens and keys" | head -n 1)"
 run_lines "step 'The checkouts' (setfacl lines)" "$(setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access" | grep '^sudo setfacl ' || true)"
 run_lines "step 'The managed settings'" "$(setup_step "$WORK/setup-m41.out" "The managed settings")"
-run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units")"
+# The user-namespace check (sysctl line) is not run: the laptop's kernel, which the container
+# shares, has no such key, and it is one setting for the whole server (S4 prints it as not run).
+run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units" | grep -v '^sysctl ')"
 
 # What step 8's other lines would place (tokens and keys, made elsewhere): m39's files, as in I6.
 as_root "cp -a $CREDS/. /etc/factoryctl/credentials/m41/"
@@ -1985,6 +1987,7 @@ NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "Claude Code, root-owned" 
     "The full check, then the first run")
 say "   not run here (S4):"
 for step in "${NOT_RUN_STEPS[@]}"; do say "     - $step"; done
+say "     - the line 'sysctl kernel.apparmor_restrict_unprivileged_userns' of 'The session units': not run, one setting for the whole server"
 say "   run in part or whole: ${RAN_STEPS[*]}"
 s4_ok() {
     local title pat known found missing=
@@ -2007,6 +2010,8 @@ s4_ok() {
     done
     [ -z "$missing" ] || { say "   S4: on the not-run list, but not a step of setup m41:$missing"; return 1; }
 }
+s4_sysctl_printed() { setup_step "$WORK/setup-m41.out" "The session units" | grep -qx "sysctl kernel.apparmor_restrict_unprivileged_userns"; }
+check "S4. the sysctl line of the session units step is printed, and not run (one setting for the whole server)" s4_sysctl_printed
 check "S4. every step of setup m41 is run, made another way or on the not-run list, and the list has no step setup does not print" s4_ok
 
 # The cleanup.

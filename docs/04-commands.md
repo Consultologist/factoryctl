@@ -1213,7 +1213,7 @@ signing key); a test pins that every such block has one.
 | 7 | Claude Code, root-owned | `tools`, `claude version` |
 | 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
 | 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
-| 10 | The session units | `units`, `socket` |
+| 10 | The session units (it starts with the read-only check `sysctl kernel.apparmor_restrict_unprivileged_userns`: `= 1` is expected, not proof; no `doctor` row checks it; it never prints a command that changes the setting; [07](07-build-server.md#user-namespaces-stay-restricted)) | `units`, `socket` |
 | 11 | The managed settings | `managed settings` |
 | 12 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |
 | 13 | The template, and its first baseline | `template`, `session service` |

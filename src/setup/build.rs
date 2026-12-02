@@ -297,6 +297,20 @@ fn units_step(v: &Values) -> Step {
     Step {
         title: "The session units".to_string(),
         lines: vec![
+            text(
+                "First, check that Ubuntu restricts user namespaces. The command only reads; run it as any user.",
+            ),
+            cmd("sysctl kernel.apparmor_restrict_unprivileged_userns".to_string()),
+            text(
+                "A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`. No doctor row checks it, and it is one setting for the whole server, not for this build.",
+            ),
+            text(
+                "If it is 0, find out what set it, and why, before changing anything (docs/07-build-server.md, \"User namespaces stay restricted\", says how). If it does not exist, this kernel lacks the restriction: find out what else limits user namespaces before running a build.",
+            ),
+            text("Never set it to 0 to make a program work: that weakens every account."),
+            text(
+                "`= 1` is what is expected, not proof: the restriction can be bypassed where AppArmor allows user namespaces (a profile run with aa-exec, or a container manager such as LXD; to verify against Ubuntu's own wording). Ubuntu's announcement (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces, 9 October 2023, read 2026-12-02) says: \"unprivileged processes will only be able to create user namespaces if they are confined\". The server is not protected by this line alone.",
+            ),
             text("The units are written from the config, then the socket is started."),
             cmd(format!("sudo factoryctl init units {n}")),
             cmd("sudo systemctl daemon-reload".to_string()),
@@ -524,10 +538,49 @@ mod tests {
     }
 
     #[test]
+    fn units_step_checks_user_namespaces() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = before_caches(&v).remove(3);
+            assert_eq!(s.title, "The session units");
+            let cmds = commands(&s);
+            assert_eq!(
+                cmds[0],
+                "sysctl kernel.apparmor_restrict_unprivileged_userns"
+            );
+            let init = cmds.iter().position(|c| c.contains("init units")).unwrap();
+            assert!(init > 0, "the check comes before init units");
+            for c in &cmds {
+                assert!(!c.contains("sysctl -w"), "{c}");
+                assert!(!c.contains("sysctl.d"), "{c}");
+                assert!(!c.contains("tee"), "{c}");
+            }
+            for needle in [
+                "= 1",
+                "No doctor row",
+                "one setting for the whole server",
+                "find out what set it",
+                "If it does not exist",
+                "Never set it to 0 to make a program work",
+                "not proof",
+                "aa-exec",
+                "LXD",
+                "to verify",
+                "docs/07-build-server.md",
+            ] {
+                assert!(has(&s, needle), "missing {needle:?}");
+            }
+        }
+    }
+
+    #[test]
     fn units_lines() {
         let s = before_caches(&fixture_values()).remove(3);
+        let cmds: Vec<&str> = commands(&s)
+            .into_iter()
+            .filter(|c| !c.starts_with("sysctl "))
+            .collect();
         assert_eq!(
-            commands(&s),
+            cmds,
             [
                 "sudo factoryctl init units m39",
                 "sudo systemctl daemon-reload",

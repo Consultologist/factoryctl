@@ -879,6 +879,10 @@ drop-in, see the [design](superpowers/specs/2026-11-30-session-settings-design.m
 `/etc/claude-code` with a user namespace (Task 10: `RestrictNamespaces=~user`). Until both are
 built, those two ways stay open.
 
+**A session may cover the managed settings' folder where user namespaces are allowed.** Ubuntu's
+`kernel.apparmor_restrict_unprivileged_userns = 1` is what stops it; `setup` prints the check, and
+`1` is expected, not proof. See [07](07-build-server.md#user-namespaces-stay-restricted).
+
 #### The root step's decision
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
