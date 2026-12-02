@@ -49,6 +49,7 @@ fn without_r10_keys(v: &Value) -> Value {
     }
     if let Some(env) = root.get_mut("env").and_then(Value::as_object_mut) {
         env.remove("DISABLE_AUTOUPDATER");
+        env.remove("DISABLE_UPDATES");
     }
     v
 }
@@ -449,6 +450,38 @@ fn change_with_terminal_asks() {
         managed_settings_problems(&v, &m39_plugins(&dir)),
         Vec::<String>::new()
     );
+}
+
+/// A new file gets `DISABLE_UPDATES` beside `DISABLE_AUTOUPDATER`; an existing file without it is
+/// changed only after `[y/N]`, and refused without a terminal.
+#[test]
+fn init_settings_adds_disable_updates() {
+    let p = plugins(&[]);
+    let new = parse(&merge(None, &p).unwrap());
+    assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert_eq!(new["env"]["DISABLE_UPDATES"], "1");
+
+    let env = Env::new();
+    let base = env.base();
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let mut old = parse(&merge(None, &plugins(&[])).unwrap());
+    old["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("DISABLE_UPDATES");
+    let old = serde_json::to_string_pretty(&old).unwrap() + "\n";
+    let file = build_dir(&base).join("managed-settings.json");
+    fs::write(&file, &old).unwrap();
+    chmod(&file, 0o644);
+    let (r, _) = run(&base, "m39", &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(e.contains("terminal"), "{e}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), old);
+    let mut cur = Cursor::new(b"y\n".to_vec());
+    let (r, _) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
+    r.unwrap();
+    let v = parse(&fs::read_to_string(&file).unwrap());
+    assert_eq!(v["env"]["DISABLE_UPDATES"], "1");
 }
 
 #[test]

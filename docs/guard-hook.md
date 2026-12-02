@@ -66,6 +66,7 @@ and `doctor`'s `managed settings` row and every session require:
 | `allowManagedMcpServersOnly` | `true` |
 | `allowedMcpServers` | a list; entries the guard does not read from are removed, `[]` when absent (allows none) |
 | `env.DISABLE_AUTOUPDATER` | `"1"` |
+| `env.DISABLE_UPDATES` | `"1"` |
 | `disableAllHooks` | absent, or `false` |
 | `enabledPlugins` | every plugin of **this build's** `[guard] plugins` is `true`; no other key, except one whose value is `false` (the owner's block, which holds at every scope) |
 

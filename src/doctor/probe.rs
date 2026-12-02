@@ -284,6 +284,12 @@ pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<S
     );
     want(
         &mut out,
+        "env.DISABLE_UPDATES",
+        v.get("env").and_then(|e| e.get("DISABLE_UPDATES")),
+        Value::String("1".into()),
+    );
+    want(
+        &mut out,
         "allowManagedMcpServersOnly",
         v.get("allowManagedMcpServersOnly"),
         Value::Bool(true),

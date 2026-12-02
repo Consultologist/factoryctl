@@ -58,7 +58,7 @@ const GOOD_MANAGED: &str = r#"{
   "autoMemoryEnabled": false,
   "syncClaudeAiPlugins": false,
   "disableClaudeAiConnectors": true,
-  "env": { "DISABLE_AUTOUPDATER": "1" },
+  "env": { "DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1" },
   "allowManagedMcpServersOnly": true,
   "allowedMcpServers": [{ "serverName": "github" }],
   "enabledPlugins": { "superpowers@claude-plugins-official": true }
@@ -702,6 +702,29 @@ fn managed_autoupdater_missing_fails() {
         "managed settings",
         &["env.DISABLE_AUTOUPDATER", "\"1\""],
     );
+}
+
+#[test]
+fn doctor_requires_disable_updates() {
+    for edit in [
+        (|v: &mut serde_json::Value| {
+            v["env"].as_object_mut().unwrap().remove("DISABLE_UPDATES");
+        }) as fn(&mut serde_json::Value),
+        |v| v["env"]["DISABLE_UPDATES"] = serde_json::json!("0"),
+    ] {
+        let w = World::new();
+        w.managed(edit);
+        let (out, _) = w.rows();
+        assert_fail(
+            &out,
+            "managed settings",
+            &[
+                "env.DISABLE_UPDATES",
+                "\"1\"",
+                "sudo factoryctl init settings",
+            ],
+        );
+    }
 }
 
 #[test]

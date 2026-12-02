@@ -405,8 +405,8 @@ managed hooks and those of plugins the managed settings force-enable (`enabledPl
 project and other plugins' hooks, and hooks in agent frontmatter, are blocked. The runbook's plugins
 (M39: superpowers) are then force-enabled in the managed settings, so their own hooks still run.
 
-**What else the managed settings set (Decided; each build's file, 0.2.0):** `DISABLE_AUTOUPDATER=1` in their `env` (stops
-Claude Code's and plugins' background updates, *confirmed*); `syncClaudeAiPlugins: false` (no
+**What else the managed settings set (Decided; each build's file, 0.2.0):** `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in their `env` (stop
+Claude Code's and plugins' background updates, and block manual `claude update` and `claude install`, *confirmed* 2026-12-02); `syncClaudeAiPlugins: false` (no
 plugins synced from claude.ai); `disableClaudeAiConnectors: true` and an `allowedMcpServers` list
 (see "The account's claude.ai connectors" below); auto memory off (`autoMemoryEnabled: false`,
 *confirmed*; see below); the deny rules above.

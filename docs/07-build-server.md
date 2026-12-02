@@ -587,7 +587,7 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the claude.ai connectors
   off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
   (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`
-  rules, and `DISABLE_AUTOUPDATER=1` in `env`, and only those reviewed keys. `factoryctl init settings <build>`
+  rules, and `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in `env`, and only those reviewed keys. `factoryctl init settings <build>`
   writes it ([guard-hook.md](guard-hook.md#other-managed-keys)); `permissions.deny` is not one of
   the reviewed keys.
 - **Only read-only MCP servers (Proposed):** the managed `allowedMcpServers` names only servers in

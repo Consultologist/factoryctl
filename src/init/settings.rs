@@ -31,7 +31,7 @@ fn entries_to_add(plugins: &BTreeSet<String>) -> String {
         "allowManagedMcpServersOnly": true,
         "allowedMcpServers": servers,
         "enabledPlugins": enabled,
-        "env": {"DISABLE_AUTOUPDATER": "1"},
+        "env": {"DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1"},
     });
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }
@@ -106,6 +106,7 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
         return Err(refuse("holds an \"env\" that is not an object", plugins));
     };
     env.insert("DISABLE_AUTOUPDATER".into(), json!("1"));
+    env.insert("DISABLE_UPDATES".into(), json!("1"));
     if !matches!(root.get("disableAllHooks"), None | Some(Value::Bool(false))) {
         root.shift_remove("disableAllHooks");
     }
