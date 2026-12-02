@@ -42,6 +42,10 @@ StandardError=socket
 # when the session ends, stop every process it started
 KillMode=control-group
 NoNewPrivileges=yes
+# a session cannot make a user namespace: it could cover the managed settings folder with an
+# empty one and start a second claude that does not see them. systemd's filter stops new user
+# namespaces for the session and everything it starts (0.2.0, Task 10)
+RestrictNamespaces=~user
 PrivateTmp=yes
 # System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
 # /dev/shm (plan 4d, D8)
@@ -143,6 +147,21 @@ fn service_mounts_the_builds_settings() {
             .collect();
         assert_eq!(mounts, [want.as_str()], "{build}");
         assert!(!got.contains("BindReadOnlyPaths=-"), "{build}");
+    }
+}
+
+/// Task 10: no session can make a user namespace, whatever the build's config.
+#[test]
+fn service_blocks_user_namespaces() {
+    for build in ["m39", "fctest"] {
+        let mut c = service_cfg();
+        c.name = build.into();
+        let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+        let lines: Vec<&str> = got
+            .lines()
+            .filter(|l| l.starts_with("RestrictNamespaces="))
+            .collect();
+        assert_eq!(lines, ["RestrictNamespaces=~user"], "{build}");
     }
 }
 

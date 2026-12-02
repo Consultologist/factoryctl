@@ -301,7 +301,7 @@ fn units_differ_names_line() {
         &[
             "factoryctl-session-m39@.service",
             "the installed unit differs from what factoryctl renders for this config: reinstall \
-             it (factoryctl setup prints how)",
+             it with sudo factoryctl init units m39 (factoryctl setup prints how)",
         ],
     );
     assert!(
@@ -309,6 +309,27 @@ fn units_differ_names_line() {
         "{out}"
     );
     assert!(out.contains(&format!("rendered, line {n}: {old}")), "{out}");
+}
+
+/// Task 10: an installed unit from before the namespace line fails `units`, naming the reinstall.
+#[test]
+fn unit_without_the_namespace_line_fails() {
+    let w = World::new();
+    let rendered = w.rendered_service(&all_ids());
+    assert!(rendered.contains("RestrictNamespaces=~user\n"));
+    let old = rendered.replace("RestrictNamespaces=~user\n", "");
+    w.file(SERVICE_UNIT, &old, 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "units",
+        &[
+            "factoryctl-session-m39@.service",
+            "sudo factoryctl init units m39",
+        ],
+    );
+    assert!(out.contains(": RestrictNamespaces=~user"), "{out}");
 }
 
 #[test]

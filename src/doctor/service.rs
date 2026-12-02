@@ -25,8 +25,12 @@ use std::path::Path;
 
 const GIT: &str = "/usr/bin/git";
 const GITCONFIG: &str = "/etc/gitconfig";
-const REINSTALL: &str = "the installed unit differs from what factoryctl renders for this config: reinstall it \
-     (factoryctl setup prints how)";
+fn reinstall(build: &str) -> String {
+    format!(
+        "the installed unit differs from what factoryctl renders for this config: reinstall it \
+         with sudo factoryctl init units {build} (factoryctl setup prints how)"
+    )
+}
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     one_build(sys, cfg, r);
@@ -99,7 +103,8 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         match render_socket(cfg) {
             Ok(want) if want == *installed => {}
             Ok(want) => problems.push(format!(
-                "{socket_name}: {REINSTALL}.{}",
+                "{socket_name}: {}.{}",
+                reinstall(&cfg.name),
                 first_difference(installed, &want)
             )),
             Err(e) => problems.push(format!(
@@ -120,7 +125,8 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 match render_service(cfg, &b.home, b.uid, b.gid, &cfg.home.credentials) {
                     Ok(want) if want == *installed => {}
                     Ok(want) => problems.push(format!(
-                        "{service_name}: {REINSTALL}.{}",
+                        "{service_name}: {}.{}",
+                        reinstall(&cfg.name),
                         first_difference(installed, &want)
                     )),
                     Err(e) => problems.push(format!(
