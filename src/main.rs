@@ -112,9 +112,12 @@ fn main() -> ExitCode {
             );
         }
         Some(Command::Init {
-            cmd: InitCommand::Settings,
+            cmd: InitCommand::Settings(a),
         }) => {
-            return factoryctl::init::init_main(factoryctl::init::InitCommand::Settings, choice);
+            return factoryctl::init::init_main(
+                factoryctl::init::InitCommand::Settings { build: a.build },
+                choice,
+            );
         }
         Some(Command::Run { mode }) => {
             // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.

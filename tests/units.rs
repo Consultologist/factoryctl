@@ -50,6 +50,9 @@ RemoveIPC=yes
 PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
+# this build's own Claude Code managed settings, read-only over Claude Code's folder; no \"-\": a
+# missing source stops the session
+BindReadOnlyPaths=/etc/factoryctl/claude-code/m39:/etc/claude-code
 TemporaryFileSystem=/home/builder:mode=0700,uid=1001,gid=1002
 BindPaths=/home/builder/Projects
 BindReadOnlyPaths=/opt/m39-ro:/home/builder/.cache/ro
@@ -122,6 +125,25 @@ fn service_unit_exact() {
     assert!(!got.contains('@'), "an unreplaced placeholder");
     // no secret in the unit: credential paths only
     assert!(!got.contains("ANTHROPIC_API_KEY"));
+}
+
+/// Each build's service shows that build's own settings folder as `/etc/claude-code`, exactly
+/// once, with no `-`: a missing source must stop the session.
+#[test]
+fn service_mounts_the_builds_settings() {
+    for build in ["m39", "fctest"] {
+        let mut c = service_cfg();
+        c.name = build.into();
+        let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+        let want =
+            format!("BindReadOnlyPaths=/etc/factoryctl/claude-code/{build}:/etc/claude-code");
+        let mounts: Vec<&str> = got
+            .lines()
+            .filter(|l| l.contains("/etc/claude-code"))
+            .collect();
+        assert_eq!(mounts, [want.as_str()], "{build}");
+        assert!(!got.contains("BindReadOnlyPaths=-"), "{build}");
+    }
 }
 
 #[test]

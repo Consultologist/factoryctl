@@ -61,12 +61,7 @@ fn all_three(base: &Path) -> Vec<(&'static str, Result<(), String>)> {
         ),
         (
             "settings",
-            init_settings(
-                &t,
-                &base.join("etc/factoryctl/builds"),
-                &mut Confirm::NoTerminal,
-                &mut out,
-            ),
+            init_settings(&t, "m39", &mut Confirm::NoTerminal, &mut out),
         ),
     ]
 }
@@ -75,6 +70,7 @@ fn nothing_written(base: &Path) {
     for p in [
         "etc/systemd",
         "etc/claude-code",
+        "etc/factoryctl/claude-code",
         "etc/factoryctl/credentials",
     ] {
         assert!(!base.join(p).exists(), "{p} was made");
@@ -136,6 +132,8 @@ fn not_installed_is_told_from_invalid() {
     )
     .unwrap_err();
     assert!(e.contains("not installed"), "{e:?}");
+    let e = init_settings(&t, "m39", &mut Confirm::NoTerminal, &mut out).unwrap_err();
+    assert!(e.contains("not installed"), "{e:?}");
 
     fs::write(base.join("etc/factoryctl/builds/m39.toml"), "not = [toml").unwrap();
     let e = init_credentials_installed(&t, "m39", &users, &mut Confirm::NoTerminal, &mut out)
@@ -144,5 +142,7 @@ fn not_installed_is_told_from_invalid() {
     assert!(e.contains("is installed but invalid"), "{e:?}");
     assert!(e.contains("m39.toml"), "{e:?}");
     assert!(e.contains("Correct it"), "{e:?}");
+    let e = init_settings(&t, "m39", &mut Confirm::NoTerminal, &mut out).unwrap_err();
+    assert!(e.contains("is installed but invalid"), "{e:?}");
     nothing_written(&base);
 }

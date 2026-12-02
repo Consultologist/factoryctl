@@ -32,6 +32,7 @@ fn tmpfiles_line() {
             "d /etc/factoryctl/builds :0755 root :root -",
             "d /var/lib/factoryctl :0700 root :root -",
             "d /etc/factoryctl/credentials :0710 root :factoryctl-drivers -",
+            "d /etc/factoryctl/claude-code :0755 root :root -",
         ]
     );
 }

@@ -26,4 +26,7 @@ RemoveIPC=yes
 PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
+# this build's own Claude Code managed settings, read-only over Claude Code's folder; no "-": a
+# missing source stops the session
+BindReadOnlyPaths=/etc/factoryctl/claude-code/@BUILD@:/etc/claude-code
 @HOME_SETTINGS@

@@ -316,20 +316,26 @@ fn init_settings_as_non_root_says_sudo() {
     if nix::unistd::getuid().is_root() {
         return;
     }
-    let out = bin().args(["init", "settings"]).output().unwrap();
+    let out = bin().args(["init", "settings", "m39"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("run it with sudo"), "got {err:?}");
     assert!(
-        err.contains("/etc/claude-code/managed-settings.json"),
+        err.contains("/etc/factoryctl/claude-code/m39/managed-settings.json"),
         "got {err:?}"
     );
 }
 
+/// `init settings` takes exactly one build: none, or two, is a usage error.
 #[test]
-fn init_settings_takes_no_build() {
-    let out = bin().args(["init", "settings", "m39"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
+fn init_settings_takes_one_build() {
+    for args in [
+        &["init", "settings"][..],
+        &["init", "settings", "m39", "m40"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
 }
 
 /// The command paths of docs/04's command table: `run background`, `init config file`, ...

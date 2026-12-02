@@ -69,6 +69,32 @@ pub const DRIVERS_GROUP: &str = "factoryctl-drivers";
 pub const CREDENTIALS_MODE: u32 = 0o710;
 /// Where the root-only credentials live: `<root>/<build>`.
 pub const CREDENTIALS_ROOT: &str = "/etc/factoryctl/credentials";
+/// The folders holding factoryctl's configuration and Claude Code's managed settings: a build
+/// home, a bind or a read-only bind target that is, holds or is inside one is refused, since a
+/// session must never cover or reach them.
+pub const SETTINGS_FOLDERS: &[&str] = &["/etc/factoryctl", crate::session_settings::SESSION_DIR];
+/// What the session's unit hides or makes its own, with the settings folders: a read-only bind's
+/// source that is `/`, or is, holds or is inside one of these, would bring it back (R2-3).
+pub const HIDDEN_FROM_SESSIONS: &[&str] = &[
+    "/run",
+    "/var/run",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/tmp",
+    "/etc/factoryctl",
+    crate::session_settings::SESSION_DIR,
+];
+
+/// Whether the cleaned paths `a` and `b` are equal or one holds the other.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The first of `folders` that `p` (cleaned) is, holds or is inside.
+fn overlapped<'a>(p: &Path, folders: &[&'a str]) -> Option<&'a str> {
+    folders.iter().copied().find(|f| overlaps(p, Path::new(f)))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -640,6 +666,12 @@ pub fn check_bind(value: &str, build_home: &Path, earlier: &[PathBuf]) -> Result
             build_home.display()
         ));
     }
+    if let Some(f) = overlapped(&bind, SETTINGS_FOLDERS) {
+        return Err(format!(
+            "home.binds: {} is, holds or is inside {f}, which a session must never cover",
+            bind.display()
+        ));
+    }
     if let Some(a) = earlier
         .iter()
         .find(|a| a.starts_with(&bind) || bind.starts_with(a))
@@ -695,6 +727,23 @@ pub fn check_read_only_bind(
     if clean(src).starts_with(clean(build_home)) {
         return Err(format!(
             "{key}: the source \"{source}\" of {target} is inside the build user's home, where a session could write it"
+        ));
+    }
+    if let Some(f) = overlapped(&t, SETTINGS_FOLDERS) {
+        return Err(format!(
+            "{key}: the target {} is, holds or is inside {f}, which a session must never cover",
+            t.display()
+        ));
+    }
+    let cleaned = clean(src);
+    if cleaned == Path::new("/") {
+        return Err(format!(
+            "{key}: the source \"{source}\" of {target} is the whole system, which would bring back what the session's unit hides"
+        ));
+    }
+    if let Some(f) = overlapped(&cleaned, HIDDEN_FROM_SESSIONS) {
+        return Err(format!(
+            "{key}: the source \"{source}\" of {target} is, holds or is inside {f}, which the session's unit hides or makes its own; a bind from it would bring that back"
         ));
     }
     if let Some(b) = binds.iter().find(|b| t.starts_with(b) || b.starts_with(&t)) {

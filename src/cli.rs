@@ -167,8 +167,8 @@ pub enum InitCommand {
     Accounts(BuildArg),
     /// Make the build's credential folders and list the files still missing; it never writes a token (run as root)
     Credentials(BuildArg),
-    /// Merge the guard's entries into Claude Code's managed settings, after showing the change and asking; sessions started afterwards use them (run as root)
-    Settings,
+    /// Write the build's own Claude Code managed settings, which its sessions alone see, after showing the change and asking; sessions started afterwards use them (run as root)
+    Settings(BuildArg),
 }
 
 #[derive(Subcommand)]

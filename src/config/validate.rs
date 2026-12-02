@@ -353,6 +353,19 @@ fn accounts(raw: &Raw) -> Result<(), String> {
                 cleaned.display()
             ));
         }
+        // At or above a settings folder, the session's empty home would cover it; inside one,
+        // the home would be in factoryctl's or Claude Code's own configuration.
+        if role == "build"
+            && let Some(f) = super::SETTINGS_FOLDERS.iter().find(|f| {
+                let f = std::path::Path::new(f);
+                f.starts_with(&cleaned) || cleaned.starts_with(f)
+            })
+        {
+            return Err(format!(
+                "accounts.build.home \"{}\" is, holds or is inside {f}: the session's home must not cover it or lie in it",
+                cleaned.display()
+            ));
+        }
     }
     let (b, d) = (&raw.accounts["build"], &raw.accounts["driver"]);
     if b.user == d.user {

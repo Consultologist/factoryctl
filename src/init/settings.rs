@@ -1,12 +1,15 @@
-//! `init settings`: merge the guard's entries into Claude Code's managed settings (R10), keeping
-//! every key factoryctl does not own, and install the result through the one install path.
+//! `init settings <build>`: merge the guard's entries into that build's own managed settings,
+//! `/etc/factoryctl/claude-code/<build>/managed-settings.json` (mounted over `/etc/claude-code`
+//! in its sessions only), check the result before it is written, and install it through the one
+//! install path. Only the reviewed keys may be there: any other is named and nothing is written.
 
-use super::install::{Confirm, Installed, Target, check_folders, install_file, read_installed};
-use crate::config;
-use crate::doctor::probe::{
-    GUARD_COMMAND, MANAGED_DROP_INS, MANAGED_SETTINGS, drop_ins, drop_ins_message,
+use super::install::{
+    Confirm, Installed, Target, check_folders, install_file_in, load_installed_build,
+    read_installed,
 };
+use crate::doctor::probe::{GUARD_COMMAND, managed_settings_problems};
 use crate::guard::tools::MCP_READ_SERVERS;
+use crate::session_settings::{SETTINGS_FILE, SETTINGS_ROOT, check};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -45,7 +48,8 @@ fn guard_entry() -> Value {
 
 fn refuse(why: &str, plugins: &BTreeSet<String>) -> String {
     format!(
-        "{MANAGED_SETTINGS} {why}, so there is nothing to merge into safely; it was not changed. \
+        "The installed managed settings {why}, so there is nothing to merge into safely; it was \
+         not changed. \
          Make it a JSON object (or move it aside), or add these entries by hand:\n{}",
         entries_to_add(plugins)
     )
@@ -138,66 +142,75 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
     Ok(text)
 }
 
-/// `init settings`: render from every installed config under `configs_dir`, merge into the
-/// installed managed settings, and install the result (R2: a diff and `[y/N]` for a change).
+/// `init settings <build>`: load that build's config alone, merge into its installed managed
+/// settings, check the merged text, and install it (R2: a diff and `[y/N]` for a change). Its
+/// folder is made `0755` when missing; any other entry there, a key that is not a reviewed one or
+/// a second hook entry is refused with nothing written. The temporary file is written in the
+/// settings root and renamed into the build's folder. After writing, the session check runs and
+/// names any problem left.
 pub fn init_settings(
     t: &Target,
-    configs_dir: &Path,
+    build: &str,
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    // The folders on the way are checked as for every other read (not a link, root's, not
-    // writable by others); a missing one means no build is installed.
-    let rel_dir = configs_dir.strip_prefix(t.base).unwrap_or(configs_dir);
-    if !check_folders(t, rel_dir, None)? {
-        return Err(format!(
-            "No build is installed in {}: install a build's config first (sudo factoryctl init \
-             config file|ask <build>).",
-            configs_dir.display()
-        ));
-    }
-    let builds = config::load_all(configs_dir).map_err(|e| {
-        format!(
-            "Cannot load the installed configs: {e}. Correct them, or install a build's config \
-             first (sudo factoryctl init config file|ask <build>); nothing was written."
-        )
-    })?;
-    if builds.is_empty() {
-        return Err(format!(
-            "No build is installed in {}: install a build's config first (sudo factoryctl init \
-             config file|ask <build>).",
-            configs_dir.display()
-        ));
-    }
-    // D2: a drop-in could weaken what is written, so nothing is written while one exists.
-    let dir = t.base.join(MANAGED_DROP_INS.trim_start_matches('/'));
-    match drop_ins(&dir) {
-        Ok(found) if found.is_empty() => {}
-        Ok(found) => {
-            return Err(format!(
-                "{} Nothing was written.",
-                drop_ins_message(MANAGED_DROP_INS, &found)
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "{e} Claude Code reads drop-ins there, so the folder must be absent or empty; \
-                 nothing was written."
-            ));
-        }
-    }
-    let names: Vec<String> = builds.iter().map(|b| b.name.clone()).collect();
-    let plugins: BTreeSet<String> = builds.into_iter().flat_map(|b| b.plugins).collect();
-    let rel = Path::new(MANAGED_SETTINGS.trim_start_matches('/'));
-    let old = read_installed(t, rel)?;
-    let text = merge(old.as_deref(), &plugins)?;
-    match install_file(t, rel, &text, None, confirm, out)? {
-        Installed::Declined => Err(format!("{MANAGED_SETTINGS} was not written.")),
-        _ => {
-            for name in names {
-                writeln!(out, "Next: sudo factoryctl doctor {name} checks them.")
-                    .map_err(|e| format!("Cannot write to the terminal: {e}."))?;
+    let cfg = load_installed_build(t, build)?;
+    let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
+    let root_rel = Path::new(SETTINGS_ROOT.trim_start_matches('/'));
+    let dir_rel = root_rel.join(build);
+    let rel = dir_rel.join(SETTINGS_FILE);
+    let dir = t.base.join(&dir_rel);
+    let shown = t.base.join(&rel).display().to_string();
+    // The folder holds the file alone: Claude Code may read any other entry there.
+    if check_folders(t, &dir_rel, None)? {
+        let mut others = Vec::new();
+        let list = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Cannot list {}: {e}; nothing was written.", dir.display()))?;
+        for entry in list {
+            let entry = entry
+                .map_err(|e| format!("Cannot list {}: {e}; nothing was written.", dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != SETTINGS_FILE {
+                others.push(name);
             }
+        }
+        others.sort();
+        if !others.is_empty() {
+            return Err(format!(
+                "{} holds {}: its only entry must be {SETTINGS_FILE}, since Claude Code may read \
+                 any other file there. Move them out; nothing was written.",
+                dir.display(),
+                others.join(", ")
+            ));
+        }
+    }
+    let old = read_installed(t, &rel)?;
+    let text = merge(old.as_deref(), &plugins).map_err(|e| format!("{shown}: {e}"))?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Cannot read back the merged settings: {e}; nothing was written."))?;
+    let problems = managed_settings_problems(&v, &plugins);
+    if !problems.is_empty() {
+        return Err(format!(
+            "{shown} holds what factoryctl has not reviewed, so nothing was written. Remove it \
+             by hand, then run this again:\n{}",
+            problems
+                .iter()
+                .map(|p| format!("- {p}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    match install_file_in(t, &rel, &text, None, confirm, out, Some(root_rel))? {
+        Installed::Declined => Err(format!("{shown} was not written.")),
+        _ => {
+            check(&dir, t.owner, t.base, &plugins).map_err(|e| {
+                format!(
+                    "{shown} is in place, but the sessions' check refuses it, so no session of \
+                     {build} starts until it is fixed: {e}"
+                )
+            })?;
+            writeln!(out, "Next: sudo factoryctl doctor {build} checks them.")
+                .map_err(|e| format!("Cannot write to the terminal: {e}."))?;
             Ok(())
         }
     }

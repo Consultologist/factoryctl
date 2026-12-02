@@ -36,8 +36,9 @@ reset() {
     return 0
 }
 state() {
-    mkdir -p /etc/factoryctl/builds /var/lib/factoryctl/x
+    mkdir -p /etc/factoryctl/builds /var/lib/factoryctl/x /etc/factoryctl/claude-code/x
     echo 'k = 1' >/etc/factoryctl/builds/x.toml
+    echo '{}' >/etc/factoryctl/claude-code/x/managed-settings.json
     echo b >/var/lib/factoryctl/x/b
     id tester >/dev/null 2>&1 || useradd -M tester
     usermod -aG factoryctl-drivers tester
@@ -80,9 +81,10 @@ if [ -n "$gid" ] && [ "$gid" -lt 1000 ]; then pass group; else fail group "gid '
 # folders
 if [ "$(mode_of /etc/factoryctl)" = "755 root:root" ] && [ "$(mode_of /etc/factoryctl/builds)" = "755 root:root" ] \
     && [ "$(mode_of /var/lib/factoryctl)" = "700 root:root" ] \
-    && [ "$(mode_of /etc/factoryctl/credentials)" = "710 root:factoryctl-drivers" ]; then
+    && [ "$(mode_of /etc/factoryctl/credentials)" = "710 root:factoryctl-drivers" ] \
+    && [ "$(mode_of /etc/factoryctl/claude-code)" = "755 root:root" ]; then
     pass folders
-else fail folders "$(mode_of /etc/factoryctl) $(mode_of /etc/factoryctl/builds) $(mode_of /var/lib/factoryctl) $(mode_of /etc/factoryctl/credentials)"; fi
+else fail folders "$(mode_of /etc/factoryctl) $(mode_of /etc/factoryctl/builds) $(mode_of /var/lib/factoryctl) $(mode_of /etc/factoryctl/credentials) $(mode_of /etc/factoryctl/claude-code)"; fi
 
 # driver_unit
 u=/usr/lib/systemd/user/factoryctl-driver@.service
@@ -120,9 +122,10 @@ if [ -f /usr/share/bash-completion/completions/factoryctl ] && [ -f /usr/share/z
     pass completions
 else fail completions "file missing or bash cannot load"; fi
 
-# folders_created_once: all four creation-only folders keep a tightened mode over a reinstall
-fo="/etc/factoryctl /etc/factoryctl/builds /var/lib/factoryctl /etc/factoryctl/credentials"
+# folders_created_once: all five creation-only folders keep a tightened mode over a reinstall
+fo="/etc/factoryctl /etc/factoryctl/builds /var/lib/factoryctl /etc/factoryctl/credentials /etc/factoryctl/claude-code"
 chmod 0750 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /etc/factoryctl/credentials; chmod 0500 /var/lib/factoryctl
+chmod 0711 /etc/factoryctl/claude-code
 t0=$(stat -c %Z /usr/bin/factoryctl); sleep 1
 if ! rout=$(apt-get install -y --reinstall "$deb" 2>&1) || ! tout=$(systemd-tmpfiles --create 2>&1); then
     fail folders_created_once "reinstall or tmpfiles failed: ${rout:-}${tout:-}"
@@ -130,15 +133,16 @@ elif [ "$(stat -c %Z /usr/bin/factoryctl)" = "$t0" ]; then
     fail folders_created_once "the reinstall did not replace the binary"
 else
     got=$(for d in $fo; do stat -c %a "$d"; done | tr '\n' ' ')
-    if [ "$got" = "750 750 500 700 " ]; then pass folders_created_once; else fail folders_created_once "modes after: $got"; fi
+    if [ "$got" = "750 750 500 700 711 " ]; then pass folders_created_once; else fail folders_created_once "modes after: $got"; fi
 fi
-chmod 0755 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /var/lib/factoryctl; chmod 0710 /etc/factoryctl/credentials
+chmod 0755 /etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/claude-code; chmod 0700 /var/lib/factoryctl
+chmod 0710 /etc/factoryctl/credentials
 
 # reinstall_keeps_state
 state
-before=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
+before=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b /etc/factoryctl/claude-code/x/managed-settings.json; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials; mode_of /etc/factoryctl/claude-code) 2>&1)
 apt-get install -y --reinstall "$deb" >/dev/null 2>&1; irc=$?
-after=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
+after=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b /etc/factoryctl/claude-code/x/managed-settings.json; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials; mode_of /etc/factoryctl/claude-code) 2>&1)
 if [ $irc -eq 0 ] && [ "$before" = "$after" ] && has "$before" tester; then pass reinstall_keeps_state; else fail reinstall_keeps_state "install status $irc, changed: $before / $after"; fi
 
 # existing_group_kept (a group made before the package is installed)
@@ -152,7 +156,7 @@ state
 apt-get remove -y factoryctl >/dev/null 2>&1
 out=$(apt-get purge -y factoryctl 2>&1)
 if [ ! -e /usr/bin/factoryctl ] && [ -f /etc/factoryctl/builds/x.toml ] && [ -f /var/lib/factoryctl/x/b ] \
-    && getent group factoryctl-drivers >/dev/null && has "$out" "factoryctl: kept /etc/factoryctl"; then
+    && [ -f /etc/factoryctl/claude-code/x/managed-settings.json ] && getent group factoryctl-drivers >/dev/null && has "$out" "factoryctl: kept /etc/factoryctl"; then
     pass remove_and_purge_keep_state
 else fail remove_and_purge_keep_state "$out"; fi
 reset
@@ -176,7 +180,8 @@ purge_case() {
     [ "$extra" = nopgrep ] && mv /usr/bin/pgrep /usr/bin/pgrep.off
     out=$(dpkg -P factoryctl 2>&1)
     local present=1
-    [ -e /etc/factoryctl/builds/x.toml ] && [ -e /var/lib/factoryctl/x/b ] && getent group factoryctl-drivers >/dev/null || present=0
+    [ -e /etc/factoryctl/builds/x.toml ] && [ -e /var/lib/factoryctl/x/b ] \
+        && [ -e /etc/factoryctl/claude-code/x/managed-settings.json ] && getent group factoryctl-drivers >/dev/null || present=0
     local gone=0
     [ ! -e /etc/factoryctl ] && [ ! -e /var/lib/factoryctl ] && ! getent group factoryctl-drivers >/dev/null && gone=1
     case $expect in

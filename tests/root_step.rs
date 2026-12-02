@@ -513,8 +513,13 @@ impl World {
         // The template must not be writable by group or others: whatever the user's umask, what
         // the tests create is not (process-wide, and the same for every test here).
         nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+        // Outside /tmp: a read-only bind's source may not be in what the session's unit hides
+        // (R2-3), and some rows here use one under this folder.
         let w = World {
-            tmp: tempfile::tempdir().unwrap(),
+            tmp: tempfile::Builder::new()
+                .prefix("root-step")
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+                .unwrap(),
         };
         let etc = w.tmp.path().join("etc");
         fs::create_dir_all(&etc).unwrap();

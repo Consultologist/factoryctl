@@ -1279,3 +1279,116 @@ fn ssh_default_identity_refused() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// No `[home]` bind and no read-only bind's target may be, hold or be inside `/etc/claude-code`
+/// or `/etc/factoryctl`; no read-only bind's source may bring back what the session's unit hides
+/// (R2-3); and the build home may not be at or above either settings folder (A5).
+#[test]
+fn no_bind_covers_the_settings() {
+    const HOME_TABLE: &str = "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\n";
+    const BUILD_ACCOUNT: &str = "build = { user = \"builder\", home = \"/home/builder\" }";
+    // The fixture with the build home `home`, and the [home] table's binds and read-only binds.
+    let config = |home: &str, binds: &str, ro: &str| {
+        with_home(&format!(
+            "{HOME_TABLE}binds = [{binds}]\n[home.read_only_binds]\n{ro}"
+        ))
+        .replacen(
+            BUILD_ACCOUNT,
+            &format!("build = {{ user = \"builder\", home = \"{home}\" }}"),
+            1,
+        )
+    };
+    let mut bad = Vec::new();
+    // What is wrong with refusing `text`, if anything.
+    let refused = |row: String, text: String, words: &[&str]| match load_text(&text) {
+        Ok(_) => Some(format!("{row}: accepted")),
+        Err(e) => {
+            let e = e.to_string();
+            (!words.iter().all(|w| e.contains(w)))
+                .then(|| format!("{row}: does not say {words:?}: {e}"))
+        }
+    };
+    // The build home at, above or inside a settings folder.
+    for home in [
+        "/etc",
+        "/etc/claude-code",
+        "/etc/factoryctl",
+        "/etc/factoryctl/claude-code",
+        "/etc/claude-code/builder",
+        "/etc/factoryctl/builder",
+    ] {
+        bad.extend(refused(
+            format!("home {home}"),
+            config(home, "\"/home/builder/Projects\"", ""),
+            &["accounts.build.home", &format!("\"{home}\"")],
+        ));
+    }
+    // The bind and target rules on their own (the home rule above already keeps a home's binds
+    // and targets out of the folders): what `init config ask` calls too.
+    for folder in ["/etc/claude-code", "/etc/factoryctl"] {
+        let home = PathBuf::from(format!("{folder}/builder"));
+        let inside = format!("{folder}/builder/Projects");
+        match factoryctl::config::check_bind(&inside, &home, &[]) {
+            Ok(_) => bad.push(format!("the bind {inside}: accepted")),
+            Err(e) if !(e.contains("home.binds") && e.contains(folder)) => {
+                bad.push(format!("the bind {inside}: {e}"))
+            }
+            Err(_) => {}
+        }
+        match factoryctl::config::check_read_only_bind(&inside, "/var/cache/x", &home, &[], &[]) {
+            Ok(_) => bad.push(format!("the target {inside}: accepted")),
+            Err(e) if !(e.contains("home.read_only_binds") && e.contains(folder)) => {
+                bad.push(format!("the target {inside}: {e}"))
+            }
+            Err(_) => {}
+        }
+    }
+    // A home of `/`, the one way a bind could be a settings folder itself, is refused already.
+    bad.extend(refused(
+        "home /".to_string(),
+        config("/", "\"/home/builder/Projects\"", ""),
+        &["accounts.build.home"],
+    ));
+    // A read-only bind's source that is `/`, or is, holds or is inside what the unit hides.
+    for source in [
+        "/",
+        "/run",
+        "/run/user",
+        "/var/run",
+        "/var/run/dbus",
+        "/var",
+        "/proc",
+        "/proc/1/root",
+        "/sys",
+        "/dev",
+        "/dev/shm",
+        "/tmp",
+        "/tmp/x",
+        "/etc",
+        "/etc/factoryctl",
+        "/etc/factoryctl/claude-code/m39",
+        "/etc/factoryctl/credentials/m39",
+        "/etc/claude-code",
+        "/etc/claude-code/managed-settings.d",
+    ] {
+        bad.extend(refused(
+            format!("source {source}"),
+            config(
+                "/home/builder",
+                "\"/home/builder/Projects\"",
+                &format!("\"/home/builder/n\" = \"{source}\"\n"),
+            ),
+            &["home.read_only_binds", &format!("\"{source}\"")],
+        ));
+    }
+    // A source beside them is still fine.
+    let ok = config(
+        "/home/builder",
+        "\"/home/builder/Projects\"",
+        "\"/home/builder/n\" = \"/var/cache/runner\"\n",
+    );
+    if let Err(e) = load_text(&ok) {
+        bad.push(format!("/var/cache/runner: {e}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

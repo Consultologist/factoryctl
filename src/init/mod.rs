@@ -22,7 +22,7 @@ pub enum InitCommand {
     Units { build: String },
     Accounts { build: String },
     Credentials { build: String },
-    Settings,
+    Settings { build: String },
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -129,7 +129,11 @@ fn writes(cmd: &InitCommand) -> String {
         InitCommand::Credentials { build } => {
             format!("{}/{build}", crate::config::CREDENTIALS_ROOT)
         }
-        InitCommand::Settings => crate::doctor::probe::MANAGED_SETTINGS.to_string(),
+        InitCommand::Settings { build } => format!(
+            "{}/{build}/{}",
+            crate::session_settings::SETTINGS_ROOT,
+            crate::session_settings::SETTINGS_FILE
+        ),
         InitCommand::Units { build } => format!(
             "/etc/systemd/system/{} and {}",
             crate::doctor::probe::socket_unit(build),
@@ -157,12 +161,10 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         | InitCommand::ConfigAsk { build }
         | InitCommand::Units { build }
         | InitCommand::Accounts { build }
-        | InitCommand::Credentials { build } => Some(build.clone()),
-        InitCommand::Settings => None,
+        | InitCommand::Credentials { build }
+        | InitCommand::Settings { build } => build.clone(),
     };
-    if let Some(build) = build
-        && !config::valid_name(&build)
-    {
+    if !config::valid_name(&build) {
         return fail(config::ConfigError::BadName { name: build }.to_string());
     }
     if !nix::unistd::getuid().is_root() {
@@ -226,18 +228,13 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 Err(e) => fail(e),
             };
         }
-        InitCommand::Settings => {
+        InitCommand::Settings { build } => {
             let mut confirm = if is_terminal {
                 Confirm::Ask(&mut input)
             } else {
                 Confirm::NoTerminal
             };
-            return match settings::init_settings(
-                &t,
-                &t.base.join("etc/factoryctl/builds"),
-                &mut confirm,
-                &mut std::io::stdout(),
-            ) {
+            return match settings::init_settings(&t, &build, &mut confirm, &mut std::io::stdout()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             };
