@@ -349,11 +349,52 @@ next session.
 `/etc/claude-code/managed-settings.json` on Linux, a root-owned file that outranks every other
 settings file and `--settings` (*confirmed*). `disableAllHooks` in a lower file cannot switch off
 managed hooks (*confirmed*). The file must be readable by the build user (an unreadable file is
-skipped) and valid JSON (an invalid one stops Claude Code from starting): `doctor` checks both.
-**Decided (D2, plan 4d):** `/etc/claude-code/managed-settings.d/` must be absent or empty. Claude Code
-merges its `*.json` files after `managed-settings.json`, so a drop-in could weaken what factoryctl
-sets; `run`'s checks and `doctor` fail while it holds any entry (or cannot be listed), and `init
-settings` refuses to write.
+skipped) and valid JSON (an invalid one stops Claude Code from starting).
+
+**Decided (the owner, 2026-11-30; 0.2.0, Task 7): one set per build, in its sessions only.** Each
+build's settings are its own file, `/etc/factoryctl/claude-code/<build>/managed-settings.json`
+(root, `0644`, the folder root `0755`), and the build's session unit mounts that folder read-only
+over `/etc/claude-code` (`BindReadOnlyPaths=`, no `-`: a missing source stops the unit, status
+`226/NAMESPACE`). So the guard applies inside factoryctl's sessions alone. The server's own
+`/etc/claude-code` and its drop-ins are hidden from them, and every other account's Claude Code
+keeps the server's file ([design](superpowers/specs/2026-11-30-session-settings-design.md)). The
+mount is of the **folder**: it hides `managed-settings.d/`, and a file replaced by a rename is seen at
+once. **The folder's only entry is `managed-settings.json`:** any other entry, hidden ones
+included, is refused, so no list of the files Claude Code may read there has to be kept up to
+date (this replaces D2's empty drop-in folder).
+
+**Only reviewed keys (decision 5, review A7, 2026-12-01).** The file may hold only `hooks` (the
+guard's one `PreToolUse` entry), `allowManagedHooksOnly`, `autoMemoryEnabled`,
+`syncClaudeAiPlugins`, `disableClaudeAiConnectors`, `allowManagedMcpServersOnly`,
+`allowedMcpServers`, `enabledPlugins`, `env` (`DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`) and
+`disableAllHooks` (absent or `false`). `policyHelper` is refused by name: its output would replace
+the file's settings, the guard's hook among them.
+
+**No session without it: one check in three places.** `run`'s checks (`session settings`, before
+any session), the root step (`ExecStartPre=+`, before any baseline or template work and before an
+accept request is acted on) and the wrapper (inside the session, as the build user, before any tool
+runs, the home is filled or a credential is placed, for `session` and `doctor` requests alike)
+all run the same check. The folder and every folder above it are real, root's, not writable by
+group or others, and searchable by others. The file is regular (refused from its `lstat`, never
+opened otherwise), root's, readable by others, valid JSON and holds the reviewed keys with this
+build's plugins. The wrapper also checks that what Claude Code will read, `/etc/claude-code`, is
+**the same file** (device and inode) as the build's own, so a stale unit without the mount is
+refused even when the server has a valid file of its own. Any error is a refusal, never a skip. The
+same-file check proves where the file is, not that its hook runs (review A4): that proof is a real
+session before each release, where the guard refuses a forbidden action.
+
+**Not guarded any more: Claude Code outside a session.** The owner's own Claude Code, or one started
+by hand as the build user, no longer runs under factoryctl's guard. Do not run Claude Code as a
+build or driver user outside a session.
+
+**No organisation policy (decision 5, review A1).** By Claude Code's docs (read 2026-12-02), a Team
+or Enterprise organisation's server-managed settings outrank this file. By default, most of the file
+is then ignored, and hooks are not a listed exception. Such a policy reaches a session through a
+`CLAUDE_CODE_OAUTH_TOKEN` authorised for the organisation. The sessions' Claude account must
+have none (the owner's is a Max plan). A `doctor` row that checks this from inside the build's unit
+is coming. How it judges `claude doctor`'s answer waits on the owner's decision: in a one-shot
+run the remote-settings line stayed `checking…` even after the fetch had completed
+([notes](../reference/claude-code-notes.md)).
 Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
 container with a managed settings file), and they still fired with `disableAllHooks: true` in the
 user's own settings.
@@ -364,7 +405,7 @@ managed hooks and those of plugins the managed settings force-enable (`enabledPl
 project and other plugins' hooks, and hooks in agent frontmatter, are blocked. The runbook's plugins
 (M39: superpowers) are then force-enabled in the managed settings, so their own hooks still run.
 
-**What else the managed settings set (Proposed):** `DISABLE_AUTOUPDATER=1` in their `env` (stops
+**What else the managed settings set (Decided; each build's file, 0.2.0):** `DISABLE_AUTOUPDATER=1` in their `env` (stops
 Claude Code's and plugins' background updates, *confirmed*); `syncClaudeAiPlugins: false` (no
 plugins synced from claude.ai); `disableClaudeAiConnectors: true` and an `allowedMcpServers` list
 (see "The account's claude.ai connectors" below); auto memory off (`autoMemoryEnabled: false`,
@@ -799,6 +840,30 @@ root-owned absolute paths. **Except cron and `at`:** the stray-process check doe
 has not started. Denying them to the build user is a `setup` step (plan 4c) and a `doctor` check
 (the root half's `cron and at`, built in plan 4a); until they are denied, layer 6 does not protect
 against a session that plants one.
+
+#### The other ways out of the unit (re-checked 2026-12-02, 0.2.0 Task 7)
+
+With the guard in each build's sessions only (layer 5), a process a session starts **outside** its
+unit runs with no guard at all. Each way docs/06 names was tried again **from inside a session**, in
+the container test (row W, `tests/container/`; Ubuntu 26.04.1, systemd 259.9, the real session unit,
+a stub `claude`, no network), with the build user **not** in `/etc/cron.deny` or `/etc/at.deny`:
+
+| Way out | What the session got | Why |
+|---|---|---|
+| cron (`crontab -`) | exit 1, `/var/spool/cron/: mkstemp: Permission denied`; no crontab of the build user left | `NoNewPrivileges=yes`: `crontab`'s set-group-id does not apply |
+| `at` (`at now`) | exit 1, `You do not have permission to use at.`; no job queued, nothing ran | as above for `at`'s privileges (the same message as a deny file's: *to verify* on the server, where the build user is also in `/etc/at.deny`) |
+| SSH to the server as the build user | exit 255, `Permission denied (publickey,password)` | the build user has no key the server accepts; on the server, setup's SSH step admits the driver user alone (Task 3) |
+| `sudo -n` | exit 1, sudo refuses because the "no new privileges" flag is set | `NoNewPrivileges=yes` |
+| the session socket | exit 1, `connect … Permission denied` | the socket is `0660 root:factoryctl-drivers`; the build user is not in the group |
+| `systemd-run` on the system manager | exit 1, `Failed to start transient service unit: Access denied` | polkit's default: an unprivileged user may not start system units |
+
+None started a process outside the unit, and no process of the build user was left after the
+session. Not re-checked here, because later tasks of the 0.2.0 plan close them: the user manager,
+lingering and the system bus (Task 17: `TemporaryFileSystem=/run/user:ro`,
+`InaccessiblePaths=-/run/dbus` and `PrivatePIDs=yes` in the session unit, tested on 2026-12-01 as a
+drop-in, see the [design](superpowers/specs/2026-11-30-session-settings-design.md)), and covering
+`/etc/claude-code` with a user namespace (Task 10: `RestrictNamespaces=~user`). Until both are
+built, those two ways stay open.
 
 #### The root step's decision
 

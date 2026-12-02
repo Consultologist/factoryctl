@@ -276,8 +276,8 @@ itself.
 
 ### User namespaces stay restricted
 
-Where an ordinary user can make a user namespace, a session can cover `/etc/claude-code` with an
-empty folder of its own. A second `claude` started there would not see the managed settings, and so
+Where an ordinary user can make a user namespace, a session can cover `/etc/claude-code` (where its
+unit shows the build's own managed settings, 0.2.0) with an empty folder of its own. A second `claude` started there would not see the managed settings, and so
 would run without the guard (the cover was tried in a container with plain commands on 2026-11-30,
 not with Claude Code). Ubuntu can restrict this. Check it on the server, as any user (it only reads):
 
@@ -331,8 +331,9 @@ more socket and service per role, written once by `setup` and unchanged during a
 **Decided (plan 3c, 2026-11-24).** Each session starts in an empty home filled from a root-owned
 template, so nothing it writes there outlives it ([06](06-safety.md#the-sessions-home-plan-3c)).
 **Decided (the owner, 2026-11-26, plan 4b):** `init credentials` makes the credentials folders and
-lists the files to put there, never writing a token; `init units` writes the units; `init settings`
-merges the managed settings. `setup` (plan 4c) prints the rest, in order: the template's first
+lists the files to put there, never writing a token; `init settings <build>` writes the build's own
+managed settings, before the units (0.2.0: the socket never opens before the settings exist);
+`init units` writes the units. `setup` (plan 4c) prints the rest, in order: the template's first
 `stage config` and `accept config`, the groups, the driver user's read access and lingering,
 `safe.bareRepository`, denying cron and `at`, the tokens, and `daemon-reload` with enabling the
 socket. **Decided (plan 4c build):** `factoryctl setup <build>` prints them, in order
@@ -575,14 +576,20 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   and moves billing to the API.
 - **The model** is set in the template's `.claude/settings.json`, the only settings file sessions
   read besides the managed settings.
-- **Managed settings** (`/etc/claude-code/managed-settings.json`, root-owned, world-readable, valid
-  JSON; the path is *confirmed*) hold the guard's hook for every tool, with a short `timeout`, and
-  (**Proposed**) `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
+- **Managed settings, one set per build (0.2.0, Task 7):**
+  `/etc/factoryctl/claude-code/<build>/managed-settings.json`, root `0644` in a root `0755` folder
+  that holds nothing else, mounted by the build's session unit read-only over `/etc/claude-code`
+  (the path Claude Code reads, *confirmed*), so only that build's sessions see it. The server's own
+  `/etc/claude-code/managed-settings.json` is untouched and unseen by sessions. A 0.1.0 server
+  whose file there still holds the guard's hook: `doctor`'s `old settings` row says so, and the
+  admin removes factoryctl's keys by hand, keeping their own. The file holds the guard's hook for
+  every tool, with a short `timeout`, and `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
   memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the claude.ai connectors
   off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
   (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`
-  rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init settings` (plan 4b) writes and
-  merges it, apart from `permissions.deny` ([guard-hook.md](guard-hook.md#other-managed-keys)).
+  rules, and `DISABLE_AUTOUPDATER=1` in `env`, and only those reviewed keys. `factoryctl init settings <build>`
+  writes it ([guard-hook.md](guard-hook.md#other-managed-keys)); `permissions.deny` is not one of
+  the reviewed keys.
 - **Only read-only MCP servers (Proposed):** the managed `allowedMcpServers` names only servers in
   the guard's `MCP_READ_SERVERS` (`github`). The guard allows a listed server's tools whose names
   start `get_`, `list_` or `search_`, which is safe only for a server whose tools so named only

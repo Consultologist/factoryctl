@@ -11,7 +11,9 @@ name, and every other setting is required (an empty list is a choice, a missing 
 | File | Owner and mode | Holds |
 |---|---|---|
 | `/etc/factoryctl/builds/<build>.toml` | root, `0644` | the build's config; written by `factoryctl init config ask` or `init config file` (plan 4b) |
-| `/etc/claude-code/managed-settings.json` | root, `0644` | Claude Code's managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, for every build on the server ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); the path is *confirmed*). Readable by the build user, and valid JSON; written (merged into what is there, with a diff) by `factoryctl init settings` (plan 4b), which keeps the owner's key order; numbers may still be reformatted (a number is written as the JSON library prints it) |
+| `/etc/factoryctl/claude-code/` | root, `0755` | the builds' managed settings folders; made by the package (a creation-only `tmpfiles.d` line, 0.2.0) |
+| `/etc/factoryctl/claude-code/<build>/managed-settings.json` | root, `0644`, its folder root `0755` and **its folder's only entry** | the build's own Claude Code managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, the reviewed keys and this build's `[guard] plugins`. The build's session unit mounts the folder read-only over `/etc/claude-code`, so only its sessions see it ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); 0.2.0, Task 7). Written by `factoryctl init settings <build>`, which keeps the key order of a file it merges into; numbers may still be reformatted (a number is written as the JSON library prints it) |
+| `/etc/claude-code/managed-settings.json` | the server's, not factoryctl's | every other account's Claude Code reads it; factoryctl's sessions never see it. `doctor`'s `old settings` row warns while it still holds the guard's hook (0.1.0 wrote it), and nothing removes it for the admin |
 | `<state>/<build>/driver.log` | driver user | the events, one JSON object per line ([04](04-commands.md#factoryctl-events-build)) |
 | `<state>/<build>/driver.json` | driver user | what the driver is doing: the run, its mode, the area and session, `last_exit` |
 | `<state>/<build>/logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl` | driver user | one session's log |
@@ -70,7 +72,7 @@ unit sets `FACTORYCTL_MODE=background`; it names a mode, never a path, and is th
 | The driver's user service unit | systemd, shipped by a package | `/usr/lib/systemd/user/factoryctl-driver@.service` |
 | The binary, docs, completions, man pages | FHS, packaged | `/usr/bin/`, `/usr/share/doc/factoryctl/`, `/usr/share/bash-completion/`, `/usr/share/man/man1/` |
 | Reference copies of the session unit templates | packaged; `init units` does not read them (it renders from templates compiled into the binary) | `/usr/share/doc/factoryctl/examples/` |
-| The guard's hook | Claude Code's choice | `/etc/claude-code/managed-settings.json` |
+| The guard's hook | Claude Code reads `/etc/claude-code/managed-settings.json`; each build's unit shows its own folder there | `/etc/factoryctl/claude-code/<build>/managed-settings.json` |
 
 **Why the lock is in the runtime folder:** the runtime folder is emptied at every reboot, so a lock
 can never outlive the machine's uptime. The driver also holds it as an advisory lock (`flock`),
@@ -192,7 +194,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `forbid_commands` | commands a session may not run at all (cloud CLIs) | required | `["az"]` |
-| `plugins` | the runbook's Claude Code plugins, each `<plugin>@<marketplace>` (letters, digits, `._-`); `doctor` checks that the managed settings force-enable exactly the union of every build's list, and `init settings` writes it | required (may be empty) | `["superpowers@claude-plugins-official"]` (*to verify* against the plugin installed on the M39 server) |
+| `plugins` | the runbook's Claude Code plugins, each `<plugin>@<marketplace>` (letters, digits, `._-`); `doctor` and every session check that the build's own managed settings force-enable exactly this list, and `init settings <build>` writes it (0.2.0: per build, no longer the union of every build's) | required (may be empty) | `["superpowers@claude-plugins-official"]` (*to verify* against the plugin installed on the M39 server) |
 
 ### `[sessions]`
 

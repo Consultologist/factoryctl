@@ -90,7 +90,7 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl init accounts <build>` | root (`sudo`) | the accounts the installed config declares, the `factoryctl-drivers` group, lingering, `/etc/cron.deny` and `/etc/at.deny` |
 | `factoryctl init units <build>` | root (`sudo`) | the build's socket and service units in `/etc/systemd/system/` |
 | `factoryctl init credentials <build>` | root (`sudo`) | the credentials folders, never a token |
-| `factoryctl init settings` | root (`sudo`) | the guard's entries in the managed settings, merged |
+| `factoryctl init settings <build>` | root (`sudo`) | the build's own managed settings, `/etc/factoryctl/claude-code/<build>/managed-settings.json`, which only its sessions see |
 | `factoryctl doctor <build>` | driver user; an admin with `sudo` for the full check (**Decided**, 2026-11-24) | no |
 | `factoryctl setup [<build>]` | anyone | no (prints) |
 | `factoryctl runbook <build>` | anyone | no (prints) |
@@ -138,10 +138,13 @@ area (default: the first not yet built).
    (**new, B6**: it would move billing to the API); the installed Claude Code is no newer than
    both the version this `factoryctl` was tested with and the one accepted for the build
    (`claude version`, **Decided** D4, plan 4d: [`accept claude-version`](#sudo-factoryctl-accept-claude-version-build));
-   and `/etc/claude-code/managed-settings.d/`
-   absent or empty, with no entry of any kind, hidden ones included, and a folder that exists but
-   cannot be listed (or is a link or a file) failing too (`settings drop-ins`, **Decided** D2, plan
-   4d: Claude Code merges its files after the managed settings, so a drop-in could weaken them);
+   and the build's own managed settings as every session checks them (`session settings`,
+   **Decided** (the owner, 2026-11-30), 0.2.0's Task 7, replacing D2's `settings drop-ins`):
+   `/etc/factoryctl/claude-code/<build>/` and every folder above it real folders, root's, not
+   writable by group or others, and searchable by others; its only entry, hidden ones included,
+   `managed-settings.json`, a regular root-owned file readable by others, valid JSON, holding only
+   the reviewed keys with the guard's hook and this build's `[guard] plugins`. A failure stops the
+   run before any session, naming `sudo factoryctl init settings <build>`;
    and `/usr/bin/gh`, which the driver runs with the driver token, root's with every folder above
    it, and writable only by root (`gh`, **Decided** (owner, 2026-11-27), as `doctor` already does
    before it runs `gh`; a failure names the path and says to reinstall the package; `status` and
@@ -783,7 +786,7 @@ usage errors (exit 2) that list the subcommands. Built in plan 4b (`src/init/`):
 | `init accounts <build>` | the `factoryctl-drivers` group when missing, each account the config's `[accounts]` declares when missing (`useradd --create-home --home-dir <home> --shell /bin/bash --user-group`, not `adduser`, which adds a user to the group `users`: [reference/debian-notes.md](../reference/debian-notes.md)), both passwords locked, the driver user in the group, lingering on for the driver user and off for the build user, the build user in `/etc/cron.deny` (made when missing) and in `/etc/at.deny` (only when it exists: with neither `at` file only root may use `at`, and a new file would open it) |
 | `init units <build>` | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` |
 | `init credentials <build>` | the folders `/etc/factoryctl/credentials/`, `…/<build>/` and, when the config lists an ssh key, `…/<build>/ssh/`, all root `0710`, group `factoryctl-drivers` (D10; needs the group, made by `init accounts`). An existing folder with another mode or group is changed only after one `[y/N]` naming them, and refused without a terminal. Never a token: it prints which files to put there |
-| `init settings` | the guard's entries in `/etc/claude-code/managed-settings.json` (no build: one file for the server) |
+| `init settings <build>` | `/etc/factoryctl/claude-code/<build>/managed-settings.json`, the build's own managed settings, from that build's config alone (0.2.0) |
 
 **Root only (Decided (plan 4b build, 2026-11-26), ruling R1).** Every subcommand runs as uid 0.
 Anyone else is refused before any question is asked or any file read, exit 1, with what the
@@ -806,8 +809,11 @@ asking:
   and which was. `Next:` is printed whenever a file was written. End of input at a `[y/N]` is a
   "no".
 - The write: a temporary file in the same folder, `fsync`, rename, `fsync` of the folder; the
-  temporary file is removed on every error. Each file is root, `0644`.
-- The folders on the way (`/etc/factoryctl`, `/etc/factoryctl/builds`, `/etc/claude-code`) are made
+  temporary file is removed on every error. Each file is root, `0644`. `init settings` writes its
+  temporary file in `/etc/factoryctl/claude-code/` and renames it into the build's folder, then
+  syncs both, so a crash never leaves a second entry in that folder.
+- The folders on the way (`/etc/factoryctl`, `/etc/factoryctl/builds`,
+  `/etc/factoryctl/claude-code/<build>`) are made
   root `0755` when missing. An existing one that is a link, not root's, or writable by group or
   others is refused, named, with its fix (the rule of `run`'s check 1); `init` never follows or
   writes through a link.
@@ -894,22 +900,37 @@ machine account; `gh-token`: the session's token; `signing-key`: ASCII-armoured,
 `ssh-<alias>`: the deploy key the template's `.ssh/config` names) and the command
 `sudo install -m 0600 -o root -g root /dev/stdin <path>`.
 
-**`init settings` (Decided, the owner, 2026-11-26; ruling R10).** It merges into the managed
-settings, with a diff:
-- It renders from every installed config. A config that fails to load refuses the whole command,
-  naming it; with no build installed it refuses (install a build's config first).
-- It sets exactly the keys `doctor`'s `managed settings` row requires: the guard's
-  `hooks.PreToolUse` entry ([guard-hook.md](guard-hook.md); it is put first, and in any other entry
-  with matcher `"*"` only the hook running the guard is dropped, the entry going when none is left;
-  other entries are kept); `allowManagedHooksOnly: true`,
-  `autoMemoryEnabled: false`, `syncClaudeAiPlugins: false`, `disableClaudeAiConnectors: true`,
-  `allowManagedMcpServersOnly: true`, `env.DISABLE_AUTOUPDATER: "1"`; `disableAllHooks` removed when
-  it is not `false`; `allowedMcpServers` with the entries the guard does not read from removed (`[]`
-  when absent, which allows none); and `enabledPlugins`: each plugin of the union of every build's
-  `[guard] plugins` set `true`, every entry whose value is `false` kept (a `false` blocks a plugin
-  at every scope), every other entry removed. Every other key is kept. **Decided (the owner, 2026-11-26, the open point of plan 4b):** the `false` entries are kept, and `doctor`'s `managed settings` row passes them, as both do. A managed `false` blocks a plugin at every scope, so a kept one can only take capability away. No code changed.
-- An existing file that is not a JSON object (or holds a `hooks`, `hooks.PreToolUse` or `env` of
-  the wrong type) is refused, with the entries to add by hand.
+**`init settings <build>` (Decided, the owner, 2026-11-30; 0.2.0's Task 7, replacing R10's one
+file for the server).** It writes the build's own managed settings,
+`/etc/factoryctl/claude-code/<build>/managed-settings.json`, which the build's session unit mounts
+read-only over `/etc/claude-code`, so only that build's sessions see them and every other
+account's Claude Code keeps its own
+([design](superpowers/specs/2026-11-30-session-settings-design.md)). The server's own
+`/etc/claude-code` is never read or written.
+- The build is required: it loads that build's config alone, which must load (with none installed:
+  install the build's config first).
+- The build's folder is made root `0755` when missing. **Its only entry is `managed-settings.json`:**
+  any other entry, hidden ones included (`managed-settings.d/`, `managed-mcp.json`, `CLAUDE.md`),
+  is refused, named, with nothing written.
+- It sets the guard's `hooks.PreToolUse` entry ([guard-hook.md](guard-hook.md)),
+  `allowManagedHooksOnly: true`, `autoMemoryEnabled: false`, `syncClaudeAiPlugins: false`,
+  `disableClaudeAiConnectors: true`, `allowManagedMcpServersOnly: true`,
+  `env.DISABLE_AUTOUPDATER: "1"`; `disableAllHooks` removed when it is not `false`;
+  `allowedMcpServers` with the entries the guard does not read from removed (`[]` when absent); and
+  `enabledPlugins`: each of **this build's** `[guard] plugins` `true`, every `false` entry kept,
+  every other entry removed.
+- **Only reviewed keys (decision 5, review A7, 2026-12-01):** the merged text is checked before
+  anything is written. A top-level key that is not one of `hooks`, `allowManagedHooksOnly`,
+  `autoMemoryEnabled`, `syncClaudeAiPlugins`, `disableClaudeAiConnectors`,
+  `allowManagedMcpServersOnly`, `allowedMcpServers`, `enabledPlugins`, `env`, `disableAllHooks`; an
+  `env` name other than `DISABLE_AUTOUPDATER` and `DISABLE_UPDATES`; `policyHelper` (named on a
+  line of its own: its output would replace these settings, the guard's hook among them); or a
+  `hooks` with anything but the guard's one `PreToolUse` entry (matcher `"*"`, one hook) is named,
+  and nothing is written. The admin removes it by hand. Adding a key is a factoryctl change,
+  reviewed like any other.
+- After writing, it runs the sessions' own check on the result and names any problem left (such
+  as a folder above not searchable by others). The next line is
+  `Next: sudo factoryctl doctor <build> checks them.`
 - The text is `serde_json`'s pretty form and a newline. Its keys come out sorted, so a hand-written
   file's first diff can reorder keys and reformat numbers (`1e3` becomes `1000.0`), and duplicate
   keys collapse ([guard-hook.md](guard-hook.md#merging-into-an-existing-file)).
@@ -1037,9 +1058,12 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0710`, group `factoryctl-drivers` (D10); when a folder above it is closed to the driver user (an older parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
 | | `claude version` | (also a row of the run section below, which `doctor` prints too) at least 2.1.295 (the hook's `onFailure`); a failure when newer than both the version factoryctl was tested with and the one accepted for the build (`accept claude-version`, D4) |
-| | `managed settings` | `/etc/claude-code/managed-settings.json` exists, is valid JSON and readable by the build user, and every folder from `/` down to it is a real folder (not a link) the build user can search (judged by the owner's, the group's or the others' bits, as the kernel picks them; ACLs are not considered); `hooks.PreToolUse` has an entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each plugin of the union of every installed build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25; `init settings` writes it) |
+| | `managed settings` | the build's own `/etc/factoryctl/claude-code/<build>/managed-settings.json` (0.2.0) exists, is a regular root-owned file readable by others and valid JSON, and every folder from `/` down to it is a real root-owned folder (not a link), not writable by group or others and **searchable by others** (the root step's rule, so `doctor` never passes what a session refuses; being in a folder's group is not enough); only the reviewed keys are there (`init settings` above); `hooks.PreToolUse` has one entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each of this build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25 and 2026-11-30; `init settings <build>` writes it). Each failure names `sudo factoryctl init settings <build>` |
+| | `settings folder` | the build's folder `/etc/factoryctl/claude-code/<build>/` holds `managed-settings.json` alone: any other entry, hidden ones included, fails, naming each (Claude Code may read any file there) |
+| | `old settings` | a `!` while the server's own `/etc/claude-code/managed-settings.json` still has the guard's hook (every other account's Claude Code is then under the guard), or cannot be checked here; it says how to look and what to remove by hand, keeping the admin's own keys, and nothing is removed for the admin. It passes when the file is missing or has no such hook. The file is not factoryctl's: its owner and mode are not judged |
+| | `organisation policy` | *coming:* a row that reads `claude doctor`'s remote-settings line inside the build's unit, so a session's Claude account brings no organisation policy (decision 19). Its rule waits on the owner's decision; until then no such row exists |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
-| run | `config`, `api key`, `claude version`, `settings drop-ins`, `credentials`, `gh`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `gh` (owner, 2026-11-27) fails unless `/usr/bin/gh` and every folder above it are root's and writable only by root, naming the path (the GitHub rows then fail the same way); `settings drop-ins` (D2) fails while `/etc/claude-code/managed-settings.d/` holds any entry, naming each; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
+| run | `config`, `api key`, `claude version`, `session settings`, `credentials`, `gh`, `checkout`, `driver token`, `stop file`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `gh` (owner, 2026-11-27) fails unless `/usr/bin/gh` and every folder above it are root's and writable only by root, naming the path (the GitHub rows then fail the same way); `session settings` (0.2.0) fails unless the build's own managed settings pass the sessions' check, naming `sudo factoryctl init settings <build>`; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
 | | `secrets` | no repository-level secrets in the repository or any content repository |
 | | `environments` | each environment with secrets limits its deployment branches to the build's `base_branch` (ruling R7) |

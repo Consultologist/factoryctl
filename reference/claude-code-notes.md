@@ -179,3 +179,22 @@ Checked against the
   hidden from the marketplace; a plugin force-enabled there cannot be disabled by local settings.
 - With no entry at any scope a plugin follows its `defaultEnabled`. This matches the shape the
   design expected, so `doctor` requires exactly the builds' plugins, each `true`.
+
+## Server-managed settings and `claude doctor`, 2026-12-02 (0.2.0, Task 7)
+
+Against code.claude.com/docs as read on 2026-12-02, and Claude Code **2.1.330** run in a throwaway
+container with no network (a placeholder token, a fresh home, no terminal).
+
+| Fact | Result | Source |
+|---|---|---|
+| A Team or Enterprise organisation's server-managed settings and the managed settings file share the highest tier; by default the first source that delivers a policy key wins, server-managed first; hooks are not among the listed per-key exceptions | confirmed | [server-managed-settings](https://code.claude.com/docs/en/server-managed-settings) |
+| Server-managed settings reach a session authenticated with a Team or Enterprise OAuth login, an OAuth token in `CLAUDE_CODE_OAUTH_TOKEN`, a directly configured API key, or a `user_oauth` profile; a `CLAUDE_CODE_USE_*` variable or a custom `ANTHROPIC_BASE_URL` skips the fetch | confirmed | [server-managed-settings](https://code.claude.com/docs/en/server-managed-settings) |
+| `claude doctor` reports the fetch on a `Managed settings (remote)` line (v2.1.248 or later): loaded, none configured, failed (with the cause and whether a cached policy applies), skipped (with the reason), or in progress; a second line, `Organization policy`, says where the policy came from or why not (v2.1.261 or later) | confirmed | [server-managed-settings](https://code.claude.com/docs/en/server-managed-settings), [managed-settings](https://code.claude.com/docs/en/managed-settings) |
+| `policyHelper` computes managed settings at start-up, and its output replaces what the file selects | confirmed | [settings-reference](https://code.claude.com/docs/en/settings-reference) |
+| `claude doctor` runs without a terminal (stdin `/dev/null`), prints plain text to stdout and exits 0 whatever it reports, so its lines must be read | tested, 2.1.330 | |
+| No network, placeholder token: `Managed settings (remote): checking… (fetch in progress; re-run in a moment)`, on three runs 5 s apart; never `fetch failed` | tested, 2.1.330 | |
+| Skipped fetches: `not fetched — no usable credentials for the settings fetch` (no credential), `not fetched — not available with a custom ANTHROPIC_BASE_URL`, `not fetched — not available on Bedrock/Vertex/third-party providers` | tested, 2.1.330 | |
+| With the owner's real token (run by the controller, 2026-12-02): the line stays `checking… (fetch in progress; re-run in a moment)` in a one-shot run even after the fetch has written `~/.claude/remote-settings.json` (`{}`) within about a second | tested, 2.1.330 | |
+
+So a single `claude doctor` run cannot yet tell "no organisation policy" from "not fetched". The
+`organisation policy` row (decision 19) waits on the owner's decision about how to judge it.

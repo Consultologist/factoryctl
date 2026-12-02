@@ -495,3 +495,36 @@ running (in its own process group, at most 15 s) can finish.
 | `KillMode=mixed`: `SIGTERM` goes to the main process; `SIGKILL` then goes to every remaining process of the unit's control group, once the main process has exited or `TimeoutStopSec=` has passed. `control-group` (the default) sends `SIGTERM` to every process of the group at once | confirmed | the systemd 257 man page `systemd.kill(5)` (`KillMode=`, laptop, 257.13-1~deb13u1); the container's image has no man pages |
 | The same, under systemd 259 (259.9-0ubuntu0.1), in the container of `tests/container/run.sh`: a service whose main process, on `SIGTERM`, waits for a child that runs 3 s more, then exits | `control-group`: both the main process and the child got `SIGTERM`. `mixed`: only the main process did; the child finished by itself, then the main process exited and the stop completed | observed 2026-11-27 |
 | What it means for the driver: it waits for a running `gh` (never longer than its 15 s bound), ends the session, writes `run_ended` (`interrupted`) and exits; the default `TimeoutStopSec=` (90 s, `DefaultTimeoutStopSec=` of the user manager) is the backstop | follows from the two rows above; the default timeout is from `systemd-system.conf(5)` 257 | *to verify* in the server's own user manager configuration |
+
+## Tested 2026-12-02: each build's managed settings, mounted in its sessions (0.2.0, Task 7)
+
+The container test (`tests/container/run.sh`, rows M1 to M4 and W), Ubuntu 26.04.1, systemd 259
+(259.9-0ubuntu0.1), the real session unit with
+`BindReadOnlyPaths=/etc/factoryctl/claude-code/m39:/etc/claude-code` (no `-`), privileged, no
+network, a stub `claude`. 278 rows passed, 1 skipped (Node absent).
+
+- **The mount:** the session saw only `managed-settings.json` in `/etc/claude-code`, the build's
+  own (same content); the server's own file and its `managed-settings.d/` were hidden; `nobody`,
+  outside, saw the server's. Writing the file, creating a file in the folder, `umount` and writing
+  the source all failed from the session.
+- **The source missing:** the unit never ran a step. The journal:
+  `Failed to set up mount namespacing: /etc/claude-code: No such file or directory`, `Failed at step
+  NAMESPACE spawning /usr/bin/factoryctl`, `Control process exited, code=exited,
+  status=226/NAMESPACE`, `Failed with result 'exit-code'`. The driver received no line at all: the
+  connection was reset (`socat`: `read(5, …): Connection reset by peer`). So `run`'s own check must
+  name a missing source first, and it does: `run foreground` exited 5 with `The build's managed
+  settings, which every session of m39 must see, are not right: /etc/factoryctl/claude-code/m39 does
+  not exist.` and `Run sudo factoryctl init settings m39, then run this again.`, and no session
+  started.
+- **The source unreadable (`0700`), writable by others, without the hook, with an extra entry, or
+  owned by another user:** the root step refused (exit 3, `status=3/NOTIMPLEMENTED` in the journal),
+  and its one line named the problem and `init settings m39`; the driver then saw
+  `factoryctl: exit -1`. `claude` never ran.
+- **A stale unit** (the rendered unit without the mount) with a valid file in the server's
+  `/etc/claude-code`: the root step said `ready`, then the wrapper refused:
+  `/etc/claude-code/managed-settings.json is not m39's own managed settings (…), so the session unit
+  is stale or mounts another folder: it is another file. Run sudo factoryctl init units m39, then
+  sudo systemctl daemon-reload.`, `exit 1`. After `init units` and `daemon-reload` the session ran.
+- **A file replaced by `init settings`** (a temporary file renamed in) was what the next session
+  saw.
+

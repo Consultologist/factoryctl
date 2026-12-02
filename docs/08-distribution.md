@@ -80,14 +80,14 @@ in `Cargo.toml` and the files are under `packaging/`. Maintainer: `Consultologis
 | `/usr/bin/factoryctl` | the binary, root-owned |
 | `/usr/lib/systemd/user/factoryctl-driver@.service` | the driver's user unit ([04](04-commands.md)); it is not enabled |
 | `/usr/lib/sysusers.d/factoryctl.conf` | `g factoryctl-drivers -`: the system group whose members may open the session socket; `postinst` applies it |
-| `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step) and `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) |
+| `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step), `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) and `/etc/factoryctl/claude-code` (`0755 root:root`, the builds' managed settings folders, 0.2.0) |
 | `/usr/share/man/man1/factoryctl*.1` | 40 man pages, one per command and mode, generated from `clap` (`clap_mangen`); a test fails when a subcommand has none |
 | `/usr/share/bash-completion/completions/factoryctl`, `/usr/share/zsh/vendor-completions/_factoryctl`, `/usr/share/fish/vendor_completions.d/factoryctl.fish` | completions (`clap_complete`); the hidden `session` and `guard` are left out |
 | `/usr/share/doc/factoryctl/` | the README, `copyright` (cargo-deb installs the `LICENSE` file under that name) and `docs/` (these documents) |
 | `/usr/share/doc/factoryctl/examples/` | reference copies of the session service's socket and service templates, with a `README` saying so. **`init units` does not read them:** it renders from the templates compiled into the binary, so a package file cannot change what a build's units say |
 
 **No folder is shipped in the `.deb`.** cargo-deb 3.8.0 cannot ship empty directories, so the
-`tmpfiles.d` file makes all four, which means `dpkg -S` does not name them. The credentials folder
+`tmpfiles.d` file makes all five, which means `dpkg -S` does not name them. The credentials folder
 needs its group to exist before it is made, which `postinst` arranges (sysusers first, then
 tmpfiles). An existing folder, such as an old `0700` credentials folder, is never widened by an
 upgrade: that stays `init credentials`' job, after its entry check.
@@ -263,3 +263,22 @@ old binary in memory and is unaffected; the **guard** is started fresh for every
 switches to the new version at once. A release that changes the guard's rules or the config format
 should therefore be installed between builds, or at a planned stop (`factoryctl stop area <build>`). The release
 notes say when that applies.
+
+### Upgrading from 0.1.0 to 0.2.0: each build's managed settings
+
+0.2.0 moves the guard's hook from the server's `/etc/claude-code/managed-settings.json` into each
+build's own file, mounted in its sessions only (0.2.0's Task 7,
+[06](06-safety.md#5-the-sessions-read-only-trusted-settings)). **Do not run setup's managed
+settings step on 0.1.0; install 0.2.0 first.** A server where 0.1.0's step ran needs, with no
+build running:
+
+1. `sudo factoryctl init settings <build>` for each build.
+2. `sudo factoryctl init units <build>` for each build, then `sudo systemctl daemon-reload`.
+3. `sudo factoryctl doctor <build>`.
+4. By hand, remove factoryctl's keys from `/etc/claude-code/managed-settings.json`, keeping any of
+   the admin's own (`doctor`'s `old settings` row says while the hook is still there). Nothing
+   removes them automatically.
+
+Until steps 1 and 2 are done, sessions are refused, never unguarded: a missing build file stops
+the unit (`226/NAMESPACE`), and an old unit without the mount is refused by the same-file check.
+The release's changelog entry repeats these steps.
