@@ -19,6 +19,7 @@ pub mod repo_checks;
 pub mod runbook;
 pub mod service;
 pub mod session;
+pub mod session_settings;
 pub mod setup;
 pub mod state;
 pub mod tamper;

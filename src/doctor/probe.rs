@@ -28,6 +28,24 @@ pub const GUARD_COMMAND: &str = "/usr/bin/factoryctl guard";
 pub const MIN_HOOK_TIMEOUT: f64 = 10.0;
 /// The only keys the guard's hook object may hold (docs/guard-hook.md's entry).
 pub const GUARD_HOOK_KEYS: &[&str] = &["type", "command", "timeout", "onFailure"];
+/// The only top-level keys a build's managed settings may hold (decision 5, review A7). Adding
+/// one is a factoryctl change, reviewed like any other.
+pub const ALLOWED_KEYS: &[&str] = &[
+    "hooks",
+    "allowManagedHooksOnly",
+    "autoMemoryEnabled",
+    "syncClaudeAiPlugins",
+    "disableClaudeAiConnectors",
+    "allowManagedMcpServersOnly",
+    "allowedMcpServers",
+    "enabledPlugins",
+    "env",
+    "disableAllHooks",
+];
+/// The only `env` names a build's managed settings may hold.
+pub const ALLOWED_ENV: &[&str] = &["DISABLE_AUTOUPDATER", "DISABLE_UPDATES"];
+/// The only keys the guard's `PreToolUse` entry may hold.
+pub const GUARD_ENTRY_KEYS: &[&str] = &["matcher", "hooks"];
 
 /// Every entry of the drop-in folder `dir`, hidden ones included, sorted. `Ok(empty)` when the
 /// folder is missing or empty. `Err` when the path is a link (it is never followed), is not a
@@ -253,12 +271,16 @@ pub fn file_meta_ok(sys: &Sys, shown: &str, m: &std::fs::Metadata) -> Result<(),
 }
 
 /// What the managed settings `v` get wrong: one sentence per key, naming the key and the value
-/// expected. Empty when every rule holds. `plugins` is the union of every build's `[guard]
-/// plugins`: `enabledPlugins` must force-enable exactly those, each `true` (an object of
+/// expected. Empty when every rule holds. Only the reviewed keys ([`ALLOWED_KEYS`],
+/// [`ALLOWED_ENV`]) may be there, `policyHelper` named on its own line, and `hooks` holds only the
+/// guard's one `PreToolUse` entry. `plugins` is the build's `[guard] plugins` (every build's,
+/// where a caller still checks the server-wide file): `enabledPlugins` must force-enable exactly
+/// those, each `true` (an object of
 /// `plugin@marketplace` to a Boolean, checked against the docs on 2026-11-26, see
 /// reference/claude-code-notes.md).
 pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
+    out.extend(reviewed_keys_problems(v));
     if let Err(e) = guard_hook(v) {
         out.push(e);
     }
@@ -337,6 +359,90 @@ pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<S
         Some(_) => out.push(format!(
             "allowedMcpServers must be a list of {{\"serverName\": …}} naming only {allowed}."
         )),
+    }
+    out
+}
+
+/// The keys outside the reviewed lists, one sentence each; `hooks` with anything but the guard's
+/// one `PreToolUse` entry holding one hook.
+fn reviewed_keys_problems(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(root) = v.as_object() else {
+        out.push("The managed settings must be a JSON object. Rewrite them.".to_string());
+        return out;
+    };
+    let allowed = ALLOWED_KEYS.join(", ");
+    for key in root.keys() {
+        if key == "policyHelper" {
+            out.push(
+                "policyHelper must not be set: Claude Code runs it at start-up and its output \
+                 would replace these managed settings, the guard's hook among them. Remove it."
+                    .to_string(),
+            );
+        } else if !ALLOWED_KEYS.contains(&key.as_str()) {
+            out.push(format!(
+                "The key \"{key}\" is not one factoryctl has reviewed for a build's managed \
+                 settings (only {allowed}). Remove it."
+            ));
+        }
+    }
+    match root.get("env") {
+        None => {}
+        Some(Value::Object(env)) => {
+            let names = ALLOWED_ENV.join(", ");
+            for name in env.keys() {
+                if !ALLOWED_ENV.contains(&name.as_str()) {
+                    out.push(format!(
+                        "env.{name} is not a variable factoryctl has reviewed for a build's \
+                         managed settings (only {names}). Remove it."
+                    ));
+                }
+            }
+        }
+        Some(_) => out.push("env must be an object. Rewrite it.".to_string()),
+    }
+    match root.get("hooks") {
+        None => {}
+        Some(Value::Object(hooks)) => {
+            for event in hooks.keys().filter(|k| k.as_str() != "PreToolUse") {
+                out.push(format!(
+                    "hooks.{event} must not be set: the hooks hold only PreToolUse, whose only \
+                     entry is the guard's. Remove it."
+                ));
+            }
+            match hooks.get("PreToolUse") {
+                Some(Value::Array(list)) if list.len() > 1 => out.push(format!(
+                    "hooks.PreToolUse holds {} entries: it holds only the guard's. Remove the \
+                     others.",
+                    list.len()
+                )),
+                Some(Value::Array(list)) => {
+                    for entry in list {
+                        if let Some(obj) = entry.as_object() {
+                            for key in obj.keys() {
+                                if !GUARD_ENTRY_KEYS.contains(&key.as_str()) {
+                                    out.push(format!(
+                                        "hooks.PreToolUse's entry holds the key \"{key}\": it \
+                                         holds only matcher and hooks. Remove it."
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(list) = entry.get("hooks").and_then(Value::as_array)
+                            && list.len() != 1
+                        {
+                            out.push(format!(
+                                "hooks.PreToolUse's entry holds {} hooks: it holds one hook, \
+                                 the guard's. Remove the others.",
+                                list.len()
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(_) => out.push("hooks must be an object. Rewrite it.".to_string()),
     }
     out
 }

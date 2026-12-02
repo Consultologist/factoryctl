@@ -91,7 +91,17 @@ fn owner_keys_kept() {
     want["hooks"]["PreToolUse"] = old["hooks"]["PreToolUse"].clone();
     assert_eq!(got, want);
     assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
-    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
+    // The owner's keys are not reviewed ones: the check names each.
+    let problems = managed_settings_problems(&new, &p).join("\n");
+    for key in [
+        "\"permissions\"",
+        "\"model\"",
+        "env.FOO",
+        "hooks.PostToolUse",
+        "hooks.PreToolUse holds 2 entries",
+    ] {
+        assert!(problems.contains(key), "{key}: {problems}");
+    }
 }
 
 #[test]
@@ -115,7 +125,12 @@ fn guard_hook_beside_an_owner_hook_keeps_the_owner_hook() {
     );
     // A second run changes nothing.
     assert_eq!(merge(Some(&once), &p).unwrap(), once);
-    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
+    // A second entry is not the reviewed shape: the check names it.
+    let problems = managed_settings_problems(&new, &p).join("\n");
+    assert!(
+        problems.contains("hooks.PreToolUse holds 2 entries"),
+        "{problems}"
+    );
 }
 
 #[test]
