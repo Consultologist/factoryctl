@@ -1119,7 +1119,7 @@ directory says `Create the accounts first: sudo factoryctl init accounts <build>
 
 | Form | Values | Use it |
 |---|---|---|
-| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, `<file>` (step 2's `init config file <build> <file>`), and the ones left in the filled form too: `<admin>` (step 5) and `<name> <email>` (step 8), each after a `Replace …` line | for writing the build's config (step 2): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
+| `factoryctl setup` | every value a placeholder, printed as it is: `<build>`, `<builder>`, `<driver>`, `<home>`, `<owner>/<repo>`, `<host-alias>`, `<checkout>`, `<worktrees>`, `<staged>`, `<source>`, `<base>`, `<integration>`, `<area-branch>`, `<runbook>`, `<issue-title-prefix>`, `<area-label>`, `<parent-label>`, `<built-label>`, `<needs-decision-label>`, `<owner-login>`, `<check>`, `<plugin>@<marketplace>`, `<server>`, `<topic>`, `<file>` (step 2's `init config file <build> <file>`), and the ones left in the filled form too: `<admin>` (step 5) and `<name>` and `<email>` (step 8, on lines of their own; the email's brackets stay in the GPG user ID), each after a `Replace …` line | for writing the build's config (step 2): its first paragraph says so. The config's paths are absolute and its accounts are declared in it (D12), so it installs before any account exists |
 | `factoryctl setup <build>` | the build's own values, from the config; one step 14 per repository | every step filled in, once step 2 has installed the config |
 
 **The layout (P4).** The heading `factoryctl setup <build>: the one-time steps, in order. Nothing
@@ -1146,7 +1146,7 @@ cannot run the owner's calls, or `gh auth logout`, as the driver user. In step 8
 admin, back in your own shell:` ends an owner's block before the credential that follows it, and
 each token's how-to comes before its `Paste it, then press Ctrl-D.` line. A value the admin must
 choose and that no config holds is left as a placeholder in the filled form, with a `Replace … `
-prose line right before its block (`<admin>` in step 5's `AllowUsers`; `<name> <email>` in step 8's
+prose line right before its block (`<admin>` in step 5's `AllowUsers`; `<name>` and `<email>` in step 8's
 signing key); a test pins that every such block has one.
 
 **The steps, in order (Decided, decision 2: the 4b note's order).**

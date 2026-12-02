@@ -620,6 +620,9 @@ mod tests {
             "sudoedit ",
             "grep ",
             "test ",
+            "name=",
+            "email=",
+            "(umask ",
         ];
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {

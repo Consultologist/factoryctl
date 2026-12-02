@@ -100,17 +100,30 @@ fn credentials_step(v: &Values) -> Step {
         if id == "signing-key" {
             lines.push(text(&format!("{id}: {src}.")));
             lines.push(text(
-                "Replace <name> <email> with the machine account's name and its verified email.",
+                "Replace <name> and <email> below, the angle brackets included, with the machine account's name (no ' in it) and its verified email. The brackets around the email in the next command stay: GPG needs them in the user ID.",
             ));
+            lines.push(cmd("name='<name>'".to_string()));
+            lines.push(cmd("email='<email>'".to_string()));
             lines.push(cmd("export GNUPGHOME=$(mktemp -d)".to_string()));
             lines.push(cmd(
-                "gpg --batch --passphrase '' --quick-generate-key '<name> <email>' ed25519 sign 1y"
+                "gpg --batch --passphrase '' --quick-generate-key \"$name <$email>\" ed25519 sign 1y"
+                    .to_string(),
+            ));
+            lines.push(cmd("gpg --list-secret-keys --keyid-format long".to_string()));
+            lines.push(text(
+                "Check that the uid line ends in the address in angle brackets, as in Name <address>, before the key is installed. Without them GitHub lists the key with no email.",
+            ));
+            let key = cred_path(v, id);
+            lines.push(cmd(
+                "(umask 077; gpg --armor --export-secret-keys > \"$GNUPGHOME/signing-key.asc\")"
                     .to_string(),
             ));
             lines.push(cmd(format!(
-                "gpg --armor --export-secret-keys | {INSTALL} /dev/stdin {}",
-                cred_path(v, id)
+                "test -s \"$GNUPGHOME/signing-key.asc\" && grep -q -- '-----BEGIN PGP PRIVATE KEY BLOCK-----' \"$GNUPGHOME/signing-key.asc\" && gpg --batch --list-packets \"$GNUPGHOME/signing-key.asc\" >/dev/null && {INSTALL} \"$GNUPGHOME/signing-key.asc\" {key} && sudo cmp \"$GNUPGHOME/signing-key.asc\" {key}"
             )));
+            lines.push(text(
+                "If that command stopped, the saved key was left as it was: find out why, and run it again before the next line removes the folder.",
+            ));
             lines.push(cmd("gpg --armor --export".to_string()));
             lines.push(cmd("gpgconf --kill gpg-agent".to_string()));
             lines.push(cmd("rm -r \"$GNUPGHOME\"".to_string()));
@@ -698,6 +711,116 @@ mod tests {
         let got = String::from_utf8(out.stdout).unwrap();
         let want = "ssh\n-i\n/tmp/k\n-o\nIdentitiesOnly=yes\n-o\nStrictHostKeyChecking=yes\n-o\nUserKnownHostsFile=/home/a b'c/.ssh/known_hosts.setup\n";
         assert_eq!(got, want, "{script}");
+    }
+
+    fn key_lines(s: &Step) -> Vec<&str> {
+        commands(s)
+            .into_iter()
+            .skip_while(|c| !c.starts_with("name="))
+            .collect()
+    }
+
+    #[test]
+    fn signing_key_email_keeps_its_brackets() {
+        let s = step8(&fixture_values());
+        let c = key_lines(&s);
+        assert_eq!(c[0], "name='<name>'");
+        assert_eq!(c[1], "email='<email>'");
+        let g = c
+            .iter()
+            .position(|l| {
+                *l == "gpg --batch --passphrase '' --quick-generate-key \"$name <$email>\" ed25519 sign 1y"
+            })
+            .unwrap();
+        assert_eq!(c[g + 1], "gpg --list-secret-keys --keyid-format long");
+        let lines = all(&s);
+        let i = lines
+            .iter()
+            .position(|l| l.contains("uid line ends in the address in angle brackets"))
+            .unwrap();
+        let inst = lines
+            .iter()
+            .position(|l| l.contains("signing-key.asc\" /"))
+            .unwrap();
+        assert!(i < inst);
+    }
+
+    #[test]
+    fn signing_key_is_installed_from_a_file() {
+        let s = step8(&fixture_values());
+        for l in all(&s) {
+            assert!(!l.contains("| sudo install"), "{l}");
+            assert!(
+                !l.contains("/dev/stdin") || !l.contains("export-secret-keys"),
+                "{l}"
+            );
+        }
+        let c = key_lines(&s);
+        assert!(c.contains(
+            &"(umask 077; gpg --armor --export-secret-keys > \"$GNUPGHOME/signing-key.asc\")"
+        ));
+        let chain = c.iter().find(|l| l.starts_with("test -s")).unwrap();
+        let root = "/etc/factoryctl/credentials/m39/signing-key";
+        let want = format!(
+            "test -s \"$GNUPGHOME/signing-key.asc\" && grep -q -- '-----BEGIN PGP PRIVATE KEY BLOCK-----' \"$GNUPGHOME/signing-key.asc\" && gpg --batch --list-packets \"$GNUPGHOME/signing-key.asc\" >/dev/null && sudo install -m 0600 -o root -g root \"$GNUPGHOME/signing-key.asc\" {root} && sudo cmp \"$GNUPGHOME/signing-key.asc\" {root}"
+        );
+        assert_eq!(**chain, want);
+        assert!(
+            all(&s)
+                .iter()
+                .any(|l| l.contains("the saved key was left as it was"))
+        );
+    }
+
+    /// Runs the printed chain with stand-ins for sudo, gpg and install, and no real key or /etc.
+    fn run_chain(contents: &str) -> (bool, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log = dir.path().join("calls");
+        for (name, body) in [
+            ("sudo", "exec \"$@\"".to_string()),
+            ("gpg", "exit 0".to_string()),
+            ("cmp", "exit 0".to_string()),
+            ("install", format!("echo install >> {}", log.display())),
+        ] {
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let home = dir.path().join("gnupg");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("signing-key.asc"), contents).unwrap();
+        let s = step8(&fixture_values());
+        let chain = key_lines(&s)
+            .into_iter()
+            .find(|l| l.starts_with("test -s"))
+            .unwrap()
+            .to_string();
+        let status = std::process::Command::new("/usr/bin/sh")
+            .args(["-c", &chain])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("GNUPGHOME", &home)
+            .status()
+            .unwrap();
+        (
+            status.success(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn signing_key_chain_stops_on_empty() {
+        let (ok, calls) = run_chain("");
+        assert!(!ok);
+        assert_eq!(calls, "");
+        let (ok, calls) = run_chain("not a key\n");
+        assert!(!ok);
+        assert_eq!(calls, "");
+        let (ok, calls) = run_chain("-----BEGIN PGP PRIVATE KEY BLOCK-----\nx\n");
+        assert!(ok);
+        assert_eq!(calls, "install\n");
     }
 
     #[test]
