@@ -67,7 +67,7 @@ and fails its row.
 - what `doctor`'s root half reads, from Ubuntu: `sudo` and `sudo-rs` (the alternative
   `/usr/bin/sudo` points at `sudo-rs` by default), `cron` and `at` as their packages ship them;
 - the tools a session runs, root-owned: `git`, `ssh`, `gh`, `gpg` from Ubuntu, and the stub
-  `claude` at `/usr/local/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
+  `claude` at `/usr/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
   stream-json lines (the first with its uid, user and folder), counts its runs in
   `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
   for each row) with `/usr/bin/sh`, as Claude Code's Bash tool would, and exits with the code in

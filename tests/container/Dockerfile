@@ -35,8 +35,8 @@ RUN chmod 0644 /etc/systemd/system/factoryctl-session-m39* \
  && systemctl enable factoryctl-session-m39.socket
 
 # The stub claude (claude-stub.rs, compiled), root-owned, where factoryctl runs it from.
-COPY claude-stub /usr/local/bin/claude
-RUN chown root:root /usr/local/bin/claude && chmod 0755 /usr/local/bin/claude
+COPY claude-stub /usr/bin/claude
+RUN chown root:root /usr/bin/claude && chmod 0755 /usr/bin/claude
 
 # The build user's real home, which a session must never see: a configuration of its own, and a
 # planted `claude` and `git` early on a PATH, each of which would leave a mark in ~/Projects if it

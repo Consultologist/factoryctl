@@ -14,7 +14,7 @@ pub trait ProcessProbe {
     /// The pids of `user`'s processes (by real uid). An error means "cannot tell", which the
     /// driver counts as stray processes.
     fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String>;
-    /// The installed Claude Code's version (`/usr/local/bin/claude --version`, run only if it
+    /// The installed Claude Code's version (`/usr/bin/claude --version`, run only if it
     /// is root-owned and not writable by others); `Ok(None)` when it printed no version.
     fn claude_version(&self) -> Result<Option<String>, String>;
 }

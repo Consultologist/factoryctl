@@ -1,5 +1,5 @@
 //! The stub `claude` of the container test (`run.sh`), installed root-owned at
-//! `/usr/local/bin/claude`. A compiled program, not a script: factoryctl runs only binaries as
+//! `/usr/bin/claude`. A compiled program, not a script: factoryctl runs only binaries as
 //! its tools. Built by `run.sh` on the host, beside the program that renders the units.
 //!
 //! - `claude --version` (doctor's check): prints `2.1.330 (Claude Code)`, the version

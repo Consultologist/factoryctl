@@ -86,11 +86,11 @@ as_root 'set -e; umask 077; mkdir -p /etc/factoryctl/credentials/m39/ssh;
     chmod 0700 /etc/factoryctl/credentials /etc/factoryctl/credentials/m39 /etc/factoryctl/credentials/m39/ssh;
     chmod 0600 /etc/factoryctl/credentials/m39/claude-token /etc/factoryctl/credentials/m39/ssh/*'
 
-# The root-owned stub claude in /usr/local/bin (the Dockerfile's other stub, in
+# The root-owned stub claude in /usr/bin (the Dockerfile's other stub, in
 # ~builder/.local/bin, is in the real home, which the session must not see).
-docker exec -i "$NAME" sh -c 'cat > /usr/local/bin/claude && chown root:root /usr/local/bin/claude && chmod 0755 /usr/local/bin/claude' <<'EOF'
+docker exec -i "$NAME" sh -c 'cat > /usr/bin/claude && chown root:root /usr/bin/claude && chmod 0755 /usr/bin/claude' <<'EOF'
 #!/bin/sh
-echo "stub claude from /usr/local/bin, uid=$(id -u)"
+echo "stub claude from /usr/bin, uid=$(id -u)"
 EOF
 
 # What root sees at /home/builder (ExecStartPre=+).
@@ -332,9 +332,9 @@ check "6. the root step writes /var/lib/factoryctl and /etc/factoryctl/templates
 check "7. /etc/factoryctl/credentials is not readable by the session" \
     sh -c "grep -q '^session: ls credentials=.*Permission denied' '$WORK/first.out' && grep -q '^session: read credential file=refused' '$WORK/first.out'"
 
-check "8. claude is the root-owned stub in /usr/local/bin, run with PATH=/usr/local/bin:/usr/bin" \
-    sh -c "grep -q '^session: PATH=/usr/local/bin:/usr/bin\$' '$WORK/first.out' && grep -q '^session: command -v claude=/usr/local/bin/claude\$' '$WORK/first.out' \
-        && grep -q '^session: claude owner/mode=root:root 755\$' '$WORK/first.out' && grep -q '^session: claude says=stub claude from /usr/local/bin, uid=$BUID\$' '$WORK/first.out'"
+check "8. claude is the root-owned stub in /usr/bin, run with PATH=/usr/local/bin:/usr/bin" \
+    sh -c "grep -q '^session: PATH=/usr/local/bin:/usr/bin\$' '$WORK/first.out' && grep -q '^session: command -v claude=/usr/bin/claude\$' '$WORK/first.out' \
+        && grep -q '^session: claude owner/mode=root:root 755\$' '$WORK/first.out' && grep -q '^session: claude says=stub claude from /usr/bin, uid=$BUID\$' '$WORK/first.out'"
 
 check "9. TemporaryFileSystem= is applied to a + step (it sees an empty tmpfs)" [ "$side_tfs" = "fstype=tmpfs entries=[] " ]
 check "10. BindPaths= is applied to a + step (it sees the bound folder)" [ "$side_bind" = "entries=[bind-marker ] " ]

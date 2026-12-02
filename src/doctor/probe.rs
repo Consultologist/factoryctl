@@ -15,7 +15,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 pub const MIN_CLAUDE_CODE: &str = "2.1.295";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
-pub const CLAUDE: &str = "/usr/local/bin/claude";
+/// Claude Code from Anthropic's `claude-code` apt package: the one place the path lives.
+pub const CLAUDE: &str = "/usr/bin/claude";
 pub const MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
 /// Claude Code's drop-in folder for managed settings: `*.json` files there are merged after
 /// `managed-settings.json`. None is allowed (D2).

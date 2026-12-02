@@ -659,7 +659,7 @@ argument runs as the build user, after the root step has sent the first line:
    lines are, and cut to fit 4096 bytes. After a failed fetch there is no fast-forward.
 4. **The session.** In the checkout, from this argv (no shell, no timeout), with
    `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` in its environment (the only child that gets them):
-   `/usr/local/bin/claude -p "<prompt>" --dangerously-skip-permissions --setting-sources user
+   `/usr/bin/claude -p "<prompt>" --dangerously-skip-permissions --setting-sources user
    --output-format stream-json --verbose <claude_args…>`, its standard output and error the
    socket. The prompt is fixed, with the area, the build's title and name, the runbook path and
    `[gate] owner` filled in:

@@ -6,10 +6,11 @@ mod common;
 use common::{FakeUsers, ScriptedRunner, healthy_users};
 use factoryctl::commands::{ColorChoice, Style};
 use factoryctl::config::BuildConfig;
-use factoryctl::doctor::probe::compare_versions;
+use factoryctl::doctor::probe::{self, compare_versions};
 use factoryctl::doctor::report::Report;
 use factoryctl::doctor::service::driver_rows;
 use factoryctl::doctor::sys::Sys;
+use factoryctl::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
 use factoryctl::units::{render_service, render_socket};
 use std::cmp::Ordering;
 use std::fs;
@@ -25,7 +26,7 @@ const MANAGED: &str = "/etc/claude-code/managed-settings.json";
 /// Run by the socket row; checked as every program is before it runs.
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const TOOLS: [&str; 6] = [
-    "/usr/local/bin/claude",
+    "/usr/bin/claude",
     "/usr/bin/git",
     "/usr/bin/ssh",
     "/usr/bin/gh",
@@ -175,8 +176,7 @@ impl World {
         self.file(SERVICE_UNIT, &self.rendered_service(credentials), 0o644);
     }
     fn claude(&mut self, out: &str) {
-        self.runner
-            .answer("/usr/local/bin/claude --version", 0, out);
+        self.runner.answer("/usr/bin/claude --version", 0, out);
     }
     fn git_argv(&self) -> String {
         format!(
@@ -554,15 +554,15 @@ fn claude_not_a_version_fails() {
     let mut w = World::new();
     w.claude("Claude Code\n");
     let (out, _) = w.rows();
-    assert_fail(&out, "claude version", &["/usr/local/bin/claude --version"]);
+    assert_fail(&out, "claude version", &["/usr/bin/claude --version"]);
 }
 
 #[test]
 fn claude_cannot_run_fails() {
     let mut w = World::new();
     w.runner.error(
-        "/usr/local/bin/claude --version",
-        "/usr/local/bin/claude did not finish in 15 s",
+        "/usr/bin/claude --version",
+        "/usr/bin/claude did not finish in 15 s",
     );
     let (out, _) = w.rows();
     assert_fail(&out, "claude version", &["did not finish in 15 s"]);
@@ -889,7 +889,7 @@ fn managed_mcp_list_missing_fails() {
 #[test]
 fn unverified_programs_are_not_run() {
     for (program, row) in [
-        ("/usr/local/bin/claude", "claude version"),
+        ("/usr/bin/claude", "claude version"),
         ("/usr/bin/git", "git system config"),
         (SYSTEMCTL, "socket"),
     ] {
@@ -1066,4 +1066,88 @@ fn service_rendered_from_config_credentials() {
                 && l.contains("LoadCredential=ssh-blazor")),
         "{out}"
     );
+}
+
+// ---- Claude Code comes from the apt package: /usr/bin/claude ----
+
+#[test]
+fn claude_path_is_the_apt_one() {
+    assert_eq!(probe::CLAUDE, "/usr/bin/claude");
+    assert_eq!(SYSTEM_TOOLS.claude, probe::CLAUDE);
+}
+
+#[test]
+fn tools_row_names_the_apt_path() {
+    let w = World::new();
+    fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(
+        &out,
+        "tools",
+        &["/usr/bin/claude", "sudo apt install claude-code"],
+    );
+}
+
+/// `/usr/bin/claude` as a link, as the package may install it: followed like every tool's link
+/// (`check_tool_owned_by`), by the tools row and the session's tool check alike.
+#[test]
+fn claude_link_rows() {
+    let link = |w: &World, target: &str| {
+        fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+        symlink(w.at(target), w.at("/usr/bin/claude")).unwrap();
+    };
+    let both = |w: &World| {
+        let (out, _) = w.rows();
+        let session = check_tool_owned_by(
+            &w.at("/usr/bin/claude"),
+            nix::unistd::getuid().as_raw(),
+            w.root.path(),
+        );
+        (out, session)
+    };
+
+    // A link to a binary in folders only its owner may write: passes.
+    let w = World::new();
+    w.dir("/opt/claude", 0o755);
+    w.file("/opt/claude/claude", "\x7fELF\x02\x01\x01\0", 0o755);
+    link(&w, "/opt/claude/claude");
+    let (out, session) = both(&w);
+    assert_pass(&out, "tools");
+    assert_eq!(session, Ok(()));
+
+    // A target in a folder writable by others: fails.
+    let w = World::new();
+    w.dir("/opt/claude", 0o777);
+    w.file("/opt/claude/claude", "\x7fELF\x02\x01\x01\0", 0o755);
+    w.chmod("/opt/claude", 0o777);
+    link(&w, "/opt/claude/claude");
+    let (out, session) = both(&w);
+    assert_fail(&out, "tools", &["/usr/bin/claude", "writable"]);
+    assert!(session.is_err());
+
+    // A target writable by others: fails.
+    let w = World::new();
+    w.dir("/opt/claude", 0o755);
+    w.file("/opt/claude/claude", "\x7fELF\x02\x01\x01\0", 0o757);
+    link(&w, "/opt/claude/claude");
+    let (out, session) = both(&w);
+    assert_fail(&out, "tools", &["/usr/bin/claude", "writable"]);
+    assert!(session.is_err());
+
+    // A chain longer than the limit: fails.
+    let w = World::new();
+    w.dir("/opt/claude", 0o755);
+    w.file("/opt/claude/real", "\x7fELF\x02\x01\x01\0", 0o755);
+    let mut prev = w.at("/opt/claude/real");
+    for i in 0..10 {
+        let at = w.at(&format!("/opt/claude/l{i}"));
+        symlink(&prev, &at).unwrap();
+        prev = at;
+    }
+    fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+    symlink(&prev, w.at("/usr/bin/claude")).unwrap();
+    let (out, session) = both(&w);
+    assert_fail(&out, "tools", &["/usr/bin/claude", "links"]);
+    assert!(session.is_err());
 }

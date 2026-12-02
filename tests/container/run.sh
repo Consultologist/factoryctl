@@ -462,14 +462,14 @@ say "== rows"
 
 perms=$(in_c stat -c '%n %U:%G %a' /usr /usr/local /usr/local/bin /usr/bin | tr '\n' ' ')
 sh_kind=$(in_c sh -c 'stat -c "%F %U" /usr/bin/sh; readlink -f /usr/bin/sh')
-claude_kind=$(in_c sh -c 'stat -c "%U:%G %a" /usr/local/bin/claude; head -c 4 /usr/local/bin/claude | od -An -c | tr -d " "')
+claude_kind=$(in_c sh -c 'stat -c "%U:%G %a" /usr/bin/claude; head -c 4 /usr/bin/claude | od -An -c | tr -d " "')
 say "   tools' folders: $perms"
 say "   /usr/bin/sh: $(echo $sh_kind)"
-say "   /usr/local/bin/claude: $(echo $claude_kind)"
+say "   /usr/bin/claude: $(echo $claude_kind)"
 check "C2. /usr, /usr/local, /usr/local/bin and /usr/bin are root:root 0755" \
     [ "$perms" = "/usr root:root 755 /usr/local root:root 755 /usr/local/bin root:root 755 /usr/bin root:root 755 " ]
 check "C2. /usr/bin/sh exists" in_c test -e /usr/bin/sh
-check "C2. /usr/local/bin/claude is a compiled binary (ELF), root:root 0755" \
+check "C2. /usr/bin/claude is a compiled binary (ELF), root:root 0755" \
     [ "$(echo $claude_kind)" = "root:root 755 177ELF" ]
 
 check "C3. the unit loads the dotted, capitalised id: LoadCredential=ssh-github-Repo.x:$CREDS/ssh/github-Repo.x" \
@@ -1398,7 +1398,7 @@ say "sysv-own $(ipcs -q | grep -c '^0x')"
 say "dev $(ls /dev | tr '\n' ' ')"
 say "shm-mount $(findmnt -n -o FSTYPE --target /dev/shm)"
 say "mqueue-ls $(ls -A /dev/mqueue 2>&1 | tr '\n' ' ')"
-say "claude-version $(/usr/local/bin/claude --version 2>&1)"
+say "claude-version $(/usr/bin/claude --version 2>&1)"
 say "sh $(/bin/sh -c 'echo ok' 2>&1)"
 say "devices $(head -c 8 /dev/urandom | wc -c) $(head -c 8 /dev/zero | wc -c) $(echo x > /dev/null && echo null-ok)"
 if command -v node >/dev/null 2>&1; then say "node $(node --version 2>&1)"; else say "node absent"; fi
@@ -1794,10 +1794,10 @@ in_c journalctl --no-pager -q -p warning -u 'factoryctl-session-m39*' | sed 's/^
 # file into the credentials folder by stdin, and is never printed.
 if [ -n "$REAL_TOKEN" ]; then
     say "== row 13: a real claude"
-    docker cp "$REAL_CLAUDE" "$NAME:/usr/local/bin/claude"
-    as_root 'chown root:root /usr/local/bin/claude && chmod 0755 /usr/local/bin/claude && rm -f /etc/stub-claude-actions /etc/stub-claude-exit'
+    docker cp "$REAL_CLAUDE" "$NAME:/usr/bin/claude"
+    as_root 'chown root:root /usr/bin/claude && chmod 0755 /usr/bin/claude && rm -f /etc/stub-claude-actions /etc/stub-claude-exit'
     docker exec -i "$NAME" sh -c "umask 077 && cat > $CREDS/claude-token" <"$REAL_TOKEN"
-    say "   claude: $(in_c /usr/local/bin/claude --version 2>&1 | head -n1)"
+    say "   claude: $(in_c /usr/bin/claude --version 2>&1 | head -n1)"
     session real
     check "13. a real claude: ready, a result line, exit 0" \
         sh -c "[ \"\$(head -n1 '$WORK/real.out')\" = 'factoryctl: ready' ] && grep -q '\"type\":\"result\"' '$WORK/real.out' && [ \"\$(tail -n1 '$WORK/real.out')\" = 'factoryctl: exit 0' ]"

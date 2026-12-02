@@ -301,19 +301,28 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
 }
 
 fn tools(sys: &Sys, r: &mut Report) {
-    let problems: Vec<String> = SYSTEM_TOOLS
+    let problems: Vec<(&str, String)> = SYSTEM_TOOLS
         .all()
-        .iter()
-        .filter_map(|t| check_tool_owned_by(&sys.at(t), sys.owner, sys.root).err())
+        .into_iter()
+        .filter_map(|t| {
+            check_tool_owned_by(&sys.at(t), sys.owner, sys.root)
+                .err()
+                .map(|e| (t, e))
+        })
         .collect();
     if problems.is_empty() {
         r.pass("tools", "");
     }
-    for p in problems {
-        r.fail(
-            "tools",
-            &format!("{p}. Reinstall the tool root-owned, or fix the owner or mode named."),
-        );
+    for (tool, p) in problems {
+        let hint = if tool == probe::CLAUDE {
+            format!(
+                "Install Claude Code from the package (`sudo apt install claude-code` puts it at \
+                 {tool}), or fix the owner or mode named."
+            )
+        } else {
+            "Reinstall the tool root-owned, or fix the owner or mode named.".to_string()
+        };
+        r.fail("tools", &format!("{p}. {hint}"));
     }
 }
 

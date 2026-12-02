@@ -343,14 +343,14 @@ fresh build:
 |---|---|---|
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
 | `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers` `0710` (the driver user opens a file by its name, never lists the folder; **Decided**, D10, the owner, 2026-11-26), files `0600` root | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
-| `/usr/local/bin/claude` | root, not writable by group or others, its folders too | Claude Code, root-owned outside the home, auto-update off; how its native single binary is installed so is *to verify* ([10](10-open-questions.md#still-to-test)) |
+| `/usr/bin/claude` | root, not writable by group or others, its folders too | Claude Code from Anthropic's `claude-code` apt package (`sudo apt install claude-code`), root-owned outside the home; the package's updates come through apt, not the tool itself |
 | toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions | found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 
 - **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
   nothing about the login lives in the home. Its validity (about a year) is *to verify*; the owner
   renews it, and `doctor`'s root half warns when the token file is older than 330 days, its age
   standing in for its expiry (plan 4a, ruling R8).
-- **The tools are checked on every session:** `/usr/local/bin/claude`, `/usr/bin/git`,
+- **The tools are checked on every session:** `/usr/bin/claude`, `/usr/bin/git`,
   `/usr/bin/ssh`, `/usr/bin/gh`, `/usr/bin/gpg` and `/usr/bin/sh`, and every folder up to `/`, are
   root-owned and not writable by group or others (on Ubuntu 26.04 `/usr/local` and `/usr/local/bin`
   are `root:root 0755`, as the container test's C2 check observed in `ubuntu:26.04`,

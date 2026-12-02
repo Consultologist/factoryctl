@@ -11,11 +11,7 @@ use std::path::Path;
 
 fn scripted() -> ScriptedRunner {
     let mut r = ScriptedRunner::new();
-    r.answer(
-        "/usr/local/bin/claude --version",
-        0,
-        "2.1.330 (Claude Code)\n",
-    );
+    r.answer("/usr/bin/claude --version", 0, "2.1.330 (Claude Code)\n");
     r.answer(
         "/usr/bin/gh --version",
         0,
@@ -37,7 +33,7 @@ fn scripted() -> ScriptedRunner {
 
 /// The programs `info` runs, each checked before it runs.
 const PROGRAMS: [&str; 4] = [
-    "/usr/local/bin/claude",
+    "/usr/bin/claude",
     "/usr/bin/gh",
     "/usr/bin/git",
     "/usr/bin/systemctl",
@@ -120,10 +116,7 @@ fn text_lists_tools() {
     let root = root_with_config();
     let (r, out) = report(root.path(), &scripted(), None, false);
     r.unwrap();
-    assert!(
-        out.contains("claude: /usr/local/bin/claude 2.1.330\n"),
-        "{out}"
-    );
+    assert!(out.contains("claude: /usr/bin/claude 2.1.330\n"), "{out}");
     for h in ["factoryctl\n", "tools\n", "where things are\n"] {
         assert!(out.contains(h), "{out}");
     }
@@ -287,7 +280,7 @@ fn unverified_programs_are_not_run() {
         );
         let v = as_json(&out);
         let key = match p {
-            "/usr/local/bin/claude" => "claude",
+            "/usr/bin/claude" => "claude",
             "/usr/bin/gh" => "gh",
             "/usr/bin/git" => "git",
             _ => "systemd",

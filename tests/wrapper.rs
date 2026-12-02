@@ -1849,7 +1849,7 @@ fn claude_run_by_absolute_path() {
     assert_eq!(SYSTEM_TOOLS.owner, 0);
     assert_eq!(SYSTEM_TOOLS.stop, "/");
     assert_eq!(SYSTEM_TOOLS.sh, "/usr/bin/sh");
-    assert_eq!(SYSTEM_TOOLS.claude, "/usr/local/bin/claude");
+    assert_eq!(SYSTEM_TOOLS.claude, "/usr/bin/claude");
     assert_eq!(SYSTEM_TOOLS.git, "/usr/bin/git");
     assert_eq!(SYSTEM_TOOLS.ssh, "/usr/bin/ssh");
     assert_eq!(SYSTEM_TOOLS.gh, "/usr/bin/gh");
@@ -1857,7 +1857,7 @@ fn claude_run_by_absolute_path() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
     let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude);
-    assert_eq!(argv[0], "/usr/local/bin/claude");
+    assert_eq!(argv[0], "/usr/bin/claude");
     assert_eq!(argv[1], "-p");
 
     let fake = Fake::new(|_| Ans::Code(0, ""));

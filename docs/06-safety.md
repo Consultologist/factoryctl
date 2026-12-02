@@ -756,7 +756,7 @@ cannot read, is kept and noted in the session log.
 runs ([04](04-commands.md#factoryctl-session)):
 
 - **checks every tool,** `claude`, `git`, `ssh`, `gh`, `gpg` and `/usr/bin/sh`, by its absolute path
-  (`/usr/local/bin/claude`, `/usr/bin/…`): each, and every folder on its way up to `/`, root-owned
+  (`/usr/bin/claude`, from the `claude-code` package; the others `/usr/bin/…`): each, and every folder on its way up to `/`, root-owned
   and not writable by group or others; a tool that is a link must be root's, at most 8 hops, each
   target and its folders checked the same way. `PATH` is `/usr/local/bin:/usr/bin`, so nothing in
   the home is ever run by name. **A tool must be a compiled program:** a file starting with `#!` is
