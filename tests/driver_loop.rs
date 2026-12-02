@@ -855,6 +855,9 @@ fn refused_exits_3_config_changed() {
 fn failed_session_waits() {
     let rows: Vec<(&str, Option<SessionRun>, i32)> = vec![
         ("exit 1", Some(exited(1)), 1),
+        // A session stopped from outside (`systemctl stop`, a shutdown): the wrapper exits
+        // 128 + the signal (Task 17, fix round 1), a failure, never `finished`.
+        ("exit 143", Some(exited(143)), 143),
         (
             "closed",
             Some(SessionRun {

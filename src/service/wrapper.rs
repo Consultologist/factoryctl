@@ -619,7 +619,7 @@ pub fn run_watched_by<'w, W: Watch + 'w>(
     };
     loop {
         match child.try_wait() {
-            Ok(Some(s)) => return Ok(code_of(s)),
+            Ok(Some(s)) => return Ok(stopped_or(code_of(s))),
             Ok(None) => {}
             Err(e) => {
                 let _ = end_group(&mut child, group);
@@ -642,7 +642,18 @@ pub fn run_watched_by<'w, W: Watch + 'w>(
             }
         }
     }
-    Ok(code_of(end_group(&mut child, group)?))
+    Ok(stopped_or(code_of(end_group(&mut child, group)?)))
+}
+
+/// `code`, unless a stop signal was noted: then 128 + that signal, whatever `claude` exited with.
+/// A `claude` that catches `SIGTERM` and exits 0 must not make a session stopped from outside
+/// (`systemctl stop`, a shutdown) read as finished: before `PrivatePIDs=yes` the wrapper was
+/// killed by the signal and the exit line said `-1`; now it is `exit 128 + <signal>`, a failure.
+fn stopped_or(code: i32) -> i32 {
+    match stop_signal() {
+        Some(signal) => 128 + signal,
+        None => code,
+    }
 }
 
 /// The process group in a `/proc/<pid>/stat` line: field 5, counted after the last `)`, since

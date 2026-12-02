@@ -723,7 +723,12 @@ anything else) `-1`. It always exits 0, so it never adds a failure to the sessio
 refusal by the root step the line is `exit -1`: the main process never ran, and `ExecStopPost=`
 then sees `SERVICE_RESULT=exit-code` and no `EXIT_CODE` (observed, Ubuntu 26.04.1, systemd 259.9,
 `reference/systemd-notes.md`). The first line decides, so a refusal stays a refusal; `exit -1`
-after a `ready` is a failed session. The session can still print a line of the same form itself:
+after a `ready` is a failed session. **A session stopped from outside** (`systemctl stop`, a
+shutdown, a signal to its main process; 0.2.0, Task 17): `factoryctl session` is the session's
+process 1, so the signal no longer kills it; it ends `claude`'s process group and exits 128 + the
+signal (`exit 143` for `SIGTERM`), whatever `claude` exited with, even 0, so the driver records a
+failed session (`session_ended` `failed`, then the wait), never a finished one. Before 0.2.0 the
+line was `exit -1`. The session can still print a line of the same form itself:
 the line stays advisory.
 - When the connection closes or the session ends, the service instance ends, and systemd stops every
   process in it (*confirmed*, and tested in an Ubuntu 26.04 container). If the driver dies mid-session, the socket closes and the session

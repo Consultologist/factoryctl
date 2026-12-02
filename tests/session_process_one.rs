@@ -139,9 +139,10 @@ fn orphans_never_take_a_tracked_exit() {
     assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
 
     // Last (the flag stays): a stop signal while `claude` runs ends it as the hang-up does,
-    // SIGTERM to its group, within the poll.
+    // SIGTERM to its group, within the poll; and the code is 128 + the signal even when `claude`
+    // catches it and exits 0, so a stopped session never reads as finished (fix round 1, I1).
     let start = Instant::now();
-    let argv = s(&["/bin/sh", "-c", "sleep 30"]);
+    let argv = s(&["/bin/sh", "-c", "trap 'exit 0' TERM; sleep 30 & wait"]);
     let stopper = std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(300));
         note_stop(nix::libc::SIGTERM);
