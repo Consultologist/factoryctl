@@ -82,6 +82,7 @@ reason_enum!(OwnerReason {
     GithubError => "github_error",
     ClaudeVersion => "claude_version",
     SeveralBuilds => "several_builds",
+    UserManager => "user_manager",
 });
 
 impl OwnerReason {
@@ -131,6 +132,11 @@ impl OwnerReason {
                 "Keep only this build's config: one build per server in this release, so move \
                  the others out of /etc/factoryctl/builds (only when no build runs), then run \
                  the build again."
+            }
+            OwnerReason::UserManager => {
+                "Turn the build user's lingering off (`sudo loginctl disable-linger <builder>`), \
+                 log out its logins and end its user manager (`sudo loginctl terminate-user \
+                 <builder>`), then run the build again."
             }
             OwnerReason::Unknown(_) => "",
         }

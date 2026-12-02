@@ -17,6 +17,8 @@ pub trait ProcessProbe {
     /// The installed Claude Code's version (`/usr/bin/claude --version`, run only if it
     /// is root-owned and not writable by others); `Ok(None)` when it printed no version.
     fn claude_version(&self) -> Result<Option<String>, String>;
+    /// The build user's lingering and user manager.
+    fn user_manager(&self, user: &str) -> crate::user_manager::Facts;
 }
 
 /// The real probe: `/proc/<pid>/status`.
@@ -50,6 +52,10 @@ impl ProcessProbe for ProcProbe {
         };
         probe::verified(&sys, probe::CLAUDE).map_err(|why| probe::not_run(probe::CLAUDE, &why))?;
         probe::claude_version(&sys)
+    }
+
+    fn user_manager(&self, user: &str) -> crate::user_manager::Facts {
+        crate::user_manager::read_system(user)
     }
 }
 

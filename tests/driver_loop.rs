@@ -136,6 +136,7 @@ impl<T: Clone> Scripted<T> {
 struct FakeProbe(
     Scripted<Result<Vec<u32>, String>>,
     Scripted<Result<Option<String>, String>>,
+    Scripted<factoryctl::user_manager::Facts>,
 );
 
 impl ProcessProbe for FakeProbe {
@@ -147,6 +148,10 @@ impl ProcessProbe for FakeProbe {
         self.1
             .next()
             .unwrap_or(Ok(Some(TESTED_CLAUDE_CODE.to_string())))
+    }
+    fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
+        assert_eq!(user, "builder");
+        self.2.next().unwrap_or_else(common::no_user_manager)
     }
 }
 
@@ -414,7 +419,11 @@ struct Parts {
 impl Parts {
     fn good() -> Parts {
         Parts {
-            probe: FakeProbe(Scripted::new(vec![]), Scripted::new(vec![])),
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
             tamper: FakeTamper(Scripted::new(vec![])),
             notifier: RecordingNotifier::default(),
         }
@@ -990,7 +999,11 @@ fn stray_process_exits_3() {
         issues(&mut gh, &w.cfg, vec![vec![]]);
         let starter = FakeStarter::new();
         let parts = Parts {
-            probe: FakeProbe(Scripted::new(vec![answer]), Scripted::new(vec![])),
+            probe: FakeProbe(
+                Scripted::new(vec![answer]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
             ..Parts::good()
         };
         let got = run(&w, gh, &starter, &parts, None);
@@ -1004,6 +1017,58 @@ fn stray_process_exits_3() {
             parts.tamper.0.calls(),
             0,
             "row {name}: tamper after the probe"
+        );
+    }
+}
+
+/// Task 17: before each session, the build user lingering or with a user manager running (or
+/// either that cannot be told) stops the run for the owner (`user_manager`), before the stray
+/// process check, naming the fix; nothing is started or counted.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    for (name, facts, words) in fail {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![facts]),
+            ),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::UserManager, "row {name}");
+        for word in words {
+            assert!(detail.contains(word), "row {name}: {detail} lacks {word}");
+        }
+        assert!(starter.calls().is_empty(), "row {name}");
+        assert_eq!(used(&w, "07"), 0, "row {name}");
+        assert_eq!(parts.probe.0.calls(), 0, "row {name}: processes after it");
+    }
+    for (name, facts) in pass {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![facts]),
+            ),
+            ..Parts::good()
+        };
+        let _ = run(&w, gh, &starter, &parts, None);
+        assert!(parts.probe.2.calls() >= 1, "row {name}");
+        assert!(
+            !starter.calls().is_empty(),
+            "row {name}: no session started"
         );
     }
 }
@@ -1935,6 +2000,7 @@ fn unreachable_socket_rechecks_before_the_retry() {
         probe: FakeProbe(
             Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
             Scripted::new(vec![]),
+            Scripted::new(vec![]),
         ),
         ..Parts::good()
     };
@@ -2268,6 +2334,7 @@ fn claude_updated_mid_build_stops_for_owner() {
                 Ok(Some(TESTED_CLAUDE_CODE.to_string())),
                 Ok(Some("99.0.0".to_string())),
             ]),
+            Scripted::new(vec![]),
         ),
         ..Parts::good()
     };
@@ -2301,6 +2368,7 @@ fn claude_version_checked_before_every_session() {
             probe: FakeProbe(
                 Scripted::new(vec![]),
                 Scripted::new(vec![Ok(Some("99.0.0".to_string()))]),
+                Scripted::new(vec![]),
             ),
             ..Parts::good()
         };
@@ -2327,7 +2395,11 @@ fn claude_version_unknown_stops_for_owner() {
         issues(&mut gh, &w.cfg, vec![vec![]]);
         let starter = FakeStarter::new();
         let parts = Parts {
-            probe: FakeProbe(Scripted::new(vec![]), Scripted::new(vec![answer])),
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![answer]),
+                Scripted::new(vec![]),
+            ),
             ..Parts::good()
         };
         let got = run(&w, gh, &starter, &parts, None);
@@ -2357,6 +2429,7 @@ fn claude_version_changes_before_the_retry() {
                 Ok(Some(TESTED_CLAUDE_CODE.to_string())),
                 Ok(Some("99.0.0".to_string())),
             ]),
+            Scripted::new(vec![]),
         ),
         ..Parts::good()
     };

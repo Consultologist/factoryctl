@@ -46,6 +46,16 @@ NoNewPrivileges=yes
 # empty one and start a second claude that does not see them. systemd's filter stops new user
 # namespaces for the session and everything it starts (0.2.0, Task 10)
 RestrictNamespaces=~user
+# no user manager, no system bus and no other process (0.2.0, Task 17): a session could turn its
+# user's lingering on over the system bus, or use a user manager a login started, and leave a
+# process outside this unit that outlives it. /run/user hides every user's runtime folder (the
+# user bus, the agents' sockets); the whole of /run/dbus, so a socket made again is hidden too
+# (\"-\": a server with no system bus); and a PID namespace of its own, so no process outside the
+# unit is seen, nor its /proc/<pid>/root. factoryctl session is that namespace's process 1: it
+# handles SIGTERM, SIGINT and SIGHUP, and reaps the orphans given to it
+TemporaryFileSystem=/run/user:ro
+InaccessiblePaths=-/run/dbus
+PrivatePIDs=yes
 PrivateTmp=yes
 # System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
 # /dev/shm (plan 4d, D8)
@@ -162,6 +172,41 @@ fn service_blocks_user_namespaces() {
             .filter(|l| l.starts_with("RestrictNamespaces="))
             .collect();
         assert_eq!(lines, ["RestrictNamespaces=~user"], "{build}");
+    }
+}
+
+/// Task 17: no session reaches a user manager, the system bus or a process outside its unit,
+/// whatever the build's config: every rendered service has exactly these three lines.
+#[test]
+fn service_hides_user_managers() {
+    for build in ["m39", "fctest"] {
+        let mut c = service_cfg();
+        c.name = build.into();
+        with_home(
+            &mut c,
+            &["/home/builder/Projects"],
+            &[("/home/builder/x", "/opt/x")],
+        );
+        let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+        let lines = |prefix: &str| -> Vec<String> {
+            got.lines()
+                .filter(|l| l.starts_with(prefix))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(
+            lines("TemporaryFileSystem=/run"),
+            ["TemporaryFileSystem=/run/user:ro"],
+            "{build}"
+        );
+        assert_eq!(
+            lines("InaccessiblePaths="),
+            ["InaccessiblePaths=-/run/dbus"],
+            "{build}"
+        );
+        assert_eq!(lines("PrivatePIDs="), ["PrivatePIDs=yes"], "{build}");
+        // The home's own tmpfs is still there, beside them.
+        assert_eq!(lines("TemporaryFileSystem=").len(), 2, "{build}");
     }
 }
 

@@ -17,6 +17,9 @@ impl factoryctl::driver::ProcessProbe for Probe {
     fn claude_version(&self) -> Result<Option<String>, String> {
         self.0.clone()
     }
+    fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
+        panic!("not asked")
+    }
 }
 
 fn me() -> u32 {

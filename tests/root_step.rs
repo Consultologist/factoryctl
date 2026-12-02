@@ -508,6 +508,8 @@ struct World {
     tmp: tempfile::TempDir,
     /// The accounts and groups the root step reads (healthy: no group shared).
     users: common::FakeUsers,
+    /// The build user's lingering and user manager, as the root step reads them (none).
+    manager: std::cell::RefCell<factoryctl::user_manager::Facts>,
 }
 
 impl World {
@@ -523,6 +525,7 @@ impl World {
                 .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
                 .unwrap(),
             users: common::healthy_users(),
+            manager: std::cell::RefCell::new(common::no_user_manager()),
         };
         // Searchable by others, as `/` is: the build user reaches the settings from here.
         fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -638,6 +641,10 @@ impl World {
             before_install,
             settings_root: &settings_root,
             users: &self.users,
+            user_manager: &|user: &str| {
+                assert_eq!(user, "builder");
+                self.manager.borrow().clone()
+            },
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -819,6 +826,36 @@ fn group_overlap_rows() {
             }
         };
         if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Task 17: the build user lingering, or with a user manager running, or either that cannot be
+/// told, refuses every session, naming the fix; a manager stopped or not loaded does not. Even
+/// an accepted baseline does not let it start.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    let mut failures = Vec::new();
+    for (name, facts, words) in fail {
+        let w = World::new().accepted();
+        *w.manager.borrow_mut() = facts;
+        let got = w.run();
+        let ok = got.0.starts_with("factoryctl: refused ")
+            && got.1 == ExitCode::from(3)
+            && words.iter().all(|n| got.0.contains(n));
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+        one_line(&got.0);
+    }
+    for (name, facts) in pass {
+        let w = World::new().accepted();
+        *w.manager.borrow_mut() = facts;
+        let got = w.run();
+        if got.0 != "factoryctl: ready\n" {
             failures.push(format!("{name}: got {got:?}"));
         }
     }

@@ -312,6 +312,11 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
+        name: "user manager",
+        run: user_manager,
+        read_only: true,
+    },
+    Check {
         name: "processes",
         run: processes,
         read_only: true,
@@ -363,6 +368,7 @@ pub const READ_ONLY_CHECKS: &[&str] = &[
     "checkout",
     "driver token",
     "stop file",
+    "user manager",
     "processes",
     "rulesets",
     "tag ruleset",
@@ -871,6 +877,14 @@ fn stop_file(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mu
              `factoryctl stop clear {b}`."
         )),
     }
+}
+
+/// The build user neither lingers nor has a user manager running (0.2.0, Task 17); what cannot
+/// be told fails. The same check as before each session and in the root step.
+fn user_manager(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let user = &p.cfg.build_user;
+    let found = crate::user_manager::problems(user, &p.probe.user_manager(user));
+    problems.extend(found, false);
 }
 
 /// Check 8: no process of the build user; a probe that cannot tell fails.

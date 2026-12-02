@@ -384,6 +384,13 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     }
+    // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
+    // session stops the driver for the owner, before the version and the processes.
+    let user = &d.cfg.build_user;
+    let manager = crate::user_manager::problems(user, &d.probe.user_manager(user));
+    if !manager.is_empty() {
+        return owner(d, area, OwnerReason::UserManager, manager.join("; "));
+    }
     // The installed Claude Code, before every session (not only in `run`'s preflight): one
     // updated during the build stops the driver for the owner.
     if let Err(why) = claude_version_ok(d) {

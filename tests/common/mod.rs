@@ -334,3 +334,78 @@ impl factoryctl::driver::Lstat for FakeFiles {
         }
     }
 }
+
+/// The build user (`builder`, uid 1002) neither lingering nor with a user manager running.
+pub fn no_user_manager() -> factoryctl::user_manager::Facts {
+    factoryctl::user_manager::Facts {
+        linger: Ok(false),
+        unit_name: "user@1002.service".into(),
+        unit: Ok(factoryctl::user_manager::UnitState {
+            load: "loaded".into(),
+            active: "inactive".into(),
+        }),
+    }
+}
+
+/// The user-manager facts that must stop `doctor`, `run` and the root step (Task 17), each with
+/// words its message must hold; then the ones that pass.
+#[allow(clippy::type_complexity)]
+pub fn user_manager_cases() -> (
+    Vec<(
+        &'static str,
+        factoryctl::user_manager::Facts,
+        &'static [&'static str],
+    )>,
+    Vec<(&'static str, factoryctl::user_manager::Facts)>,
+) {
+    use factoryctl::user_manager::{Facts, UnitState};
+    let unit = |load: &str, active: &str| {
+        Ok(UnitState {
+            load: load.into(),
+            active: active.into(),
+        })
+    };
+    let f = |linger, unit| Facts {
+        linger,
+        unit_name: "user@1002.service".into(),
+        unit,
+    };
+    let fail: Vec<(&'static str, Facts, &'static [&'static str])> = vec![
+        (
+            "linger file",
+            f(Ok(true), unit("loaded", "inactive")),
+            &["builder", "sudo loginctl disable-linger builder"],
+        ),
+        (
+            "active",
+            f(Ok(false), unit("loaded", "active")),
+            &["user@1002.service", "sudo loginctl terminate-user builder"],
+        ),
+        (
+            "activating",
+            f(Ok(false), unit("loaded", "activating")),
+            &["user@1002.service", "sudo loginctl terminate-user builder"],
+        ),
+        (
+            "both",
+            f(Ok(true), unit("loaded", "active")),
+            &["sudo loginctl disable-linger builder"],
+        ),
+        (
+            "linger unreadable",
+            f(Err("Permission denied".into()), unit("loaded", "inactive")),
+            &["builder", "Permission denied"],
+        ),
+        (
+            "unit unreadable",
+            f(Ok(false), Err("systemctl: no bus".into())),
+            &["user@1002.service", "systemctl: no bus"],
+        ),
+    ];
+    let pass = vec![
+        ("neither", f(Ok(false), unit("loaded", "inactive"))),
+        ("failed", f(Ok(false), unit("loaded", "failed"))),
+        ("not loaded", f(Ok(false), unit("not-found", "inactive"))),
+    ];
+    (fail, pass)
+}

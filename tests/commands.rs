@@ -1583,6 +1583,9 @@ impl ProcessProbe for NoProc {
             factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
         ))
     }
+    fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
+        common::no_user_manager()
+    }
 }
 struct Untouched;
 impl Tamper for Untouched {

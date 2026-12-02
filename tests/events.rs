@@ -171,6 +171,15 @@ fn event_json_shape() {
     }
 }
 
+/// Task 17: `user_manager`'s advice names both fixes.
+#[test]
+fn user_manager_advice() {
+    let a = OwnerReason::UserManager.advice();
+    assert!(a.contains("sudo loginctl disable-linger"), "{a}");
+    assert!(a.contains("sudo loginctl terminate-user"), "{a}");
+    assert!(a.contains("log out"), "{a}");
+}
+
 #[test]
 fn reason_words() {
     let owner = [
@@ -184,6 +193,7 @@ fn reason_words() {
         (OwnerReason::StrayProcess, "stray_process"),
         (OwnerReason::Config, "config"),
         (OwnerReason::GithubError, "github_error"),
+        (OwnerReason::UserManager, "user_manager"),
     ];
     for (r, w) in owner {
         assert_eq!(

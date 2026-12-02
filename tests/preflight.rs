@@ -98,6 +98,7 @@ struct FakeProbe {
     answer: Result<Vec<u32>, String>,
     calls: Cell<usize>,
     version: std::cell::RefCell<Result<Option<String>, String>>,
+    manager: std::cell::RefCell<factoryctl::user_manager::Facts>,
 }
 
 impl ProcessProbe for FakeProbe {
@@ -108,6 +109,10 @@ impl ProcessProbe for FakeProbe {
     }
     fn claude_version(&self) -> Result<Option<String>, String> {
         self.version.borrow().clone()
+    }
+    fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
+        assert_eq!(user, "builder");
+        self.manager.borrow().clone()
     }
 }
 
@@ -342,6 +347,7 @@ impl World {
                 answer: Ok(vec![]),
                 calls: Cell::new(0),
                 version: std::cell::RefCell::new(Ok(Some(TESTED_CLAUDE_CODE.to_string()))),
+                manager: std::cell::RefCell::new(common::no_user_manager()),
             },
             tamper: FakeTamper(Ok(vec![])),
             files: common::FakeFiles::default(),
@@ -929,6 +935,29 @@ fn corrupt_stop_refused() {
     std::fs::write(w.paths.stop(), "later\n").unwrap();
     let (errs, _) = w.refused();
     named(&errs, &["stop", "factoryctl stop clear m39"]);
+}
+
+/// Task 17: the build user lingering, or with a user manager running, or either that cannot be
+/// told, refuses the run (`user manager`), naming the fix; one stopped or not loaded passes.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    for (row, facts, words) in fail {
+        let w = World::new();
+        *w.probe.manager.borrow_mut() = facts;
+        let (errs, _) = w.refused();
+        named(&errs, words);
+        assert!(!errs.is_empty(), "row {row}");
+    }
+    for (row, facts) in pass {
+        let w = World::new();
+        *w.probe.manager.borrow_mut() = facts;
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        assert!(
+            w.run(&gh, &no_env, &FakeMeta::good()).is_ok(),
+            "row {row}: refused"
+        );
+    }
 }
 
 #[test]

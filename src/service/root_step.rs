@@ -463,6 +463,8 @@ pub struct RootEnv<'a> {
     /// The accounts and their groups: the build user must share no group with the driver user
     /// and not be in `factoryctl-drivers`.
     pub users: &'a dyn crate::doctor::sys::Users,
+    /// The build user's lingering and user manager, read by name.
+    pub user_manager: &'a dyn Fn(&str) -> crate::user_manager::Facts,
 }
 
 /// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
@@ -516,6 +518,12 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let groups = crate::doctor::sys::groups_apart(env.users, &cfg.driver_user, &cfg.build_user);
     if !groups.is_empty() {
         return Refuse(groups.join("; "));
+    }
+    // No user manager of the build user (0.2.0, Task 17), before anything is acted on.
+    let manager =
+        crate::user_manager::problems(&cfg.build_user, &(env.user_manager)(&cfg.build_user));
+    if !manager.is_empty() {
+        return Refuse(manager.join("; "));
     }
     let home = cfg.build_home.clone();
     let owner = env.baseline_owner;
@@ -1270,6 +1278,7 @@ pub fn root_main() -> ExitCode {
         before_install: None,
         settings_root: Path::new(SETTINGS_ROOT),
         users: &crate::doctor::sys::SystemUsers,
+        user_manager: &crate::user_manager::read_system,
     });
     let mut out = io::stdout().lock();
     if out

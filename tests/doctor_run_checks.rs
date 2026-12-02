@@ -84,6 +84,25 @@ impl ProcessProbe for NoProcesses {
             factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
         ))
     }
+    fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
+        common::no_user_manager()
+    }
+}
+
+/// No process, and the build user's lingering and user manager as given.
+struct Manager(factoryctl::user_manager::Facts);
+
+impl ProcessProbe for Manager {
+    fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
+        Ok(vec![])
+    }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        NoProcesses.claude_version()
+    }
+    fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
+        assert_eq!(user, "builder");
+        self.0.clone()
+    }
 }
 
 struct Untampered;
@@ -292,7 +311,45 @@ fn all_pass_gives_every_name() {
         .map(|n| format!("✓ {n}\n"))
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
-    assert_eq!(READ_ONLY_CHECKS.len(), 16);
+    assert_eq!(READ_ONLY_CHECKS.len(), 17);
+}
+
+/// Task 17: doctor's `user manager` row fails while the build user lingers or has a user
+/// manager running, or when either cannot be told, naming the fix; it passes otherwise.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    for (row, facts, words) in fail {
+        let probe = Manager(facts);
+        let mut p = w.preflight(&gh);
+        p.probe = &probe;
+        let found = read_only_checks(&p, &no_env, &GOOD_META);
+        assert!(
+            found.iter().all(|n| n.check == "user manager"),
+            "row {row}: {found:#?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|n| words.iter().all(|x| n.problem.contains(x))),
+            "row {row}: {found:#?}"
+        );
+        let mut buf = Vec::new();
+        let mut r = Report::new(&mut buf, plain());
+        run_rows(&p, &no_env, &GOOD_META, &mut r);
+        assert!(r.failed(), "row {row}");
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("✗ user manager"), "row {row}: {out}");
+    }
+    for (row, facts) in pass {
+        let probe = Manager(facts);
+        let mut p = w.preflight(&gh);
+        p.probe = &probe;
+        let found = read_only_checks(&p, &no_env, &GOOD_META);
+        assert!(found.is_empty(), "row {row}: {found:#?}");
+    }
 }
 
 #[test]

@@ -44,6 +44,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -468,13 +469,111 @@ fn is_socket(fd: BorrowedFd<'_>) -> bool {
         .is_ok_and(|st| SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFSOCK)
 }
 
+/// The signal that asked the session to stop (SIGTERM, SIGINT or SIGHUP), 0 for none. Set by
+/// the handler, never cleared.
+static STOP: AtomicI32 = AtomicI32::new(0);
+
+/// `claude` has been started (or is about to be): from then on a stop signal ends its process
+/// group as the hang-up does ([`run_watched`]), and never the wrapper itself. Never cleared, so a
+/// signal after `claude`'s end does not change the wrapper's exit code.
+static CLAUDE_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Notes a stop signal, as the handler does: [`run_watched`] then ends `claude`'s process group,
+/// or starts no `claude` at all. (The handler also ends the wrapper when no `claude` was started.)
+pub fn note_stop(signal: i32) {
+    STOP.store(signal, Ordering::SeqCst);
+}
+
+/// The stop signal noted, if any.
+fn stop_signal() -> Option<i32> {
+    match STOP.load(Ordering::SeqCst) {
+        0 => None,
+        s => Some(s),
+    }
+}
+
+extern "C" fn on_stop(signal: nix::libc::c_int) {
+    note_stop(signal);
+    if !CLAUDE_STARTED.load(Ordering::SeqCst) {
+        // No `claude` to end: the wrapper ends here, and the kernel ends every other process of
+        // its PID namespace with it (a git capture). SAFETY: `_exit` is async-signal-safe.
+        unsafe { nix::libc::_exit(128 + signal) }
+    }
+}
+
+/// Installs the handler for SIGTERM, SIGINT and SIGHUP (0.2.0, Task 17). With `PrivatePIDs=yes`
+/// the wrapper is its PID namespace's process 1, and the kernel drops a signal sent to it with no
+/// handler (`SIGKILL` from outside aside, pid_namespaces(7)): without this, a `SIGTERM` to the
+/// unit's main process alone would do nothing. With it, a stop signal ends `claude` as the
+/// hang-up does, or the wrapper at once when no `claude` was started. Installed without `SA_RESTART`, so
+/// the watch's `epoll_wait` returns at once.
+pub fn install_stop_handlers() -> Result<(), String> {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
+    let action = SigAction::new(
+        SigHandler::Handler(on_stop),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        // SAFETY: the handler stores to atomics and calls only `_exit`, all async-signal-safe.
+        unsafe { sigaction(signal, &action) }
+            .map_err(|e| format!("cannot install the {signal} handler: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Whether orphans are given to this process: it is its PID namespace's process 1 (the session
+/// unit's `PrivatePIDs=yes`), or a child subreaper (a test standing in for it).
+fn receives_orphans() -> bool {
+    nix::unistd::getpid().as_raw() == 1 || nix::sys::prctl::get_child_subreaper().unwrap_or(false)
+}
+
+/// The most orphans one call of [`reap_orphans`] reaps; the next call reaps the rest.
+const REAP_BATCH: usize = 64;
+
+/// Reaps the exited children that no one waits for: with `PrivatePIDs=yes` the wrapper is its PID
+/// namespace's process 1, and every orphan of the session is given to it. Never one in `tracked`
+/// (`claude`, or a running capture), whose exit its owner takes by pid: the first exited child is
+/// only peeked at (`waitid(P_ALL, WNOWAIT)`) and reaped by its own pid only when it is not
+/// tracked. When it is, the call stops there, so an orphan that exited after it waits for the
+/// next call. In particular `claude`'s leader, held a zombie by [`end_group`] until its last
+/// `killpg`, is never reaped here.
+///
+/// Only a process that orphans are given to reaps ([`receives_orphans`]): any other's children
+/// are all someone's own (in a test binary, another test's), and none is taken.
+pub fn reap_orphans(tracked: &[Pid]) {
+    if !receives_orphans() {
+        return;
+    }
+    let peek = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    for _ in 0..REAP_BATCH {
+        let pid = match waitid(Id::All, peek) {
+            Ok(status) => match status.pid() {
+                Some(pid) => pid,
+                // None has exited.
+                None => return,
+            },
+            Err(Errno::EINTR) => continue,
+            // No child at all (ECHILD), or one that cannot be waited for.
+            Err(_) => return,
+        };
+        if tracked.contains(&pid) {
+            return;
+        }
+        // That pid alone, which has exited: this never blocks, nor takes another's exit.
+        let _ = waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG);
+    }
+}
+
 /// The line written to standard error when the connection cannot be watched.
 pub const UNWATCHABLE: &str = "session: the connection to the driver cannot be watched";
 
 /// Runs `argv` as [`Runner::run`] does, in a process group of its own, and watches `socket`
 /// (the connection to the driver) every [`HANGUP_POLL`] while it runs. When the driver hangs up
-/// (`POLLHUP`, `POLLRDHUP`, an error, or a peeked read of 0 bytes), the group is ended
-/// ([`end_group`]). Bytes from the driver are no hang-up, and are never read. A socket that
+/// (`POLLHUP`, `POLLRDHUP`, an error, or a peeked read of 0 bytes), or a stop signal comes
+/// ([`install_stop_handlers`]), the group is ended ([`end_group`]); after a stop signal, no child
+/// is started at all (128 + the signal). Between its looks it reaps orphans ([`reap_orphans`]),
+/// never the child. Bytes from the driver are no hang-up, and are never read. A socket that
 /// cannot be watched ends the session too, with a line on standard error. A descriptor that is
 /// not a socket is not watched ([`watch_of`]). The child's code, 128 + the signal when a signal
 /// ended it.
@@ -495,6 +594,12 @@ pub fn run_watched_by<'w, W: Watch + 'w>(
     watch: impl FnOnce() -> Result<Option<W>, String>,
     err: &mut dyn Write,
 ) -> io::Result<i32> {
+    // Marked first, then the stop looked at: a signal before the mark ended the wrapper, one
+    // after it is seen here or in the loop.
+    CLAUDE_STARTED.store(true, Ordering::SeqCst);
+    if let Some(signal) = stop_signal() {
+        return Ok(128 + signal);
+    }
     let mut cmd = command(cwd, argv, env)?;
     cmd.process_group(0);
     let mut child = cmd.spawn()?;
@@ -520,6 +625,12 @@ pub fn run_watched_by<'w, W: Watch + 'w>(
                 let _ = end_group(&mut child, group);
                 return Err(e);
             }
+        }
+        // Orphans only: `claude` is tracked, so an exit of its own since the look above stays
+        // for the next `try_wait`.
+        reap_orphans(&[group]);
+        if stop_signal().is_some() {
+            break;
         }
         match watch.look() {
             Look::Quiet => {}
@@ -601,6 +712,8 @@ fn end_group(child: &mut Child, group: Pid) -> io::Result<ExitStatus> {
         if leader_gone && !others_in_group(group, group) {
             return child.wait();
         }
+        // The leader is tracked: it stays a zombie until the last signal.
+        reap_orphans(&[group]);
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = killpg(group, Signal::SIGKILL);
@@ -656,6 +769,10 @@ impl Runner for SystemRunner {
         let status = loop {
             if let Some(s) = child.try_wait()? {
                 break s;
+            }
+            // Orphans only: the child is tracked, its exit stays for the next `try_wait`.
+            if let Ok(g) = group {
+                reap_orphans(&[g]);
             }
             if start.elapsed() >= timeout {
                 // Not reaped yet, so the group is still the child's own.
@@ -1251,6 +1368,13 @@ pub fn wrapper(
 
 /// `factoryctl session`, as systemd runs it: stdin and stdout are the connection.
 pub fn wrapper_main() -> ExitCode {
+    // First: as its PID namespace's process 1, the wrapper ignores every signal it has no handler
+    // for. Without them, no session.
+    if let Err(e) = install_stop_handlers() {
+        let line = control_line("refused ", e.as_bytes());
+        let _ = io::stdout().write_all(line.as_bytes());
+        return ExitCode::from(REFUSED);
+    }
     let build = std::env::var_os("FACTORYCTL_BUILD");
     let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
     let uid_of = |user: &str| {

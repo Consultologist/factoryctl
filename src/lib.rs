@@ -24,3 +24,4 @@ pub mod setup;
 pub mod state;
 pub mod tamper;
 pub mod units;
+pub mod user_manager;

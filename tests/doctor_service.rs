@@ -332,6 +332,36 @@ fn unit_without_the_namespace_line_fails() {
     assert!(out.contains(": RestrictNamespaces=~user"), "{out}");
 }
 
+/// Task 17: an installed unit without any one of the three lines that keep a session from user
+/// managers, the system bus and other processes fails `units`, naming the line and the reinstall.
+#[test]
+fn unit_without_them_fails() {
+    for line in [
+        "TemporaryFileSystem=/run/user:ro\n",
+        "InaccessiblePaths=-/run/dbus\n",
+        "PrivatePIDs=yes\n",
+    ] {
+        let w = World::new();
+        let rendered = w.rendered_service(&all_ids());
+        assert!(rendered.contains(line), "{line}");
+        w.file(SERVICE_UNIT, &rendered.replace(line, ""), 0o644);
+        let (out, failed) = w.rows();
+        assert!(failed, "{line}");
+        assert_fail(
+            &out,
+            "units",
+            &[
+                "factoryctl-session-m39@.service",
+                "sudo factoryctl init units m39",
+            ],
+        );
+        assert!(
+            out.contains(&format!(": {}", line.trim_end())),
+            "{line}: {out}"
+        );
+    }
+}
+
 #[test]
 fn unit_is_link_fails() {
     let w = World::new();
