@@ -368,6 +368,10 @@ mkdir -p "$D"
 printf '[Service]\nExecStopPost=+/bin/sh -c "env > /run/stoppost-env"\n' > "$D/env.conf"
 printf '[Service]\nExecStartPre=+/bin/sh -c "/usr/local/libexec/view.sh /etc/factoryctl/templates/m39 > /run/rootview 2>&1"\n' > "$D/rootview.conf"
 systemctl daemon-reload
+
+# The build's own managed settings (0.2.0, Task 7), as setup's step writes them: mounted over
+# /etc/claude-code in m39's sessions only. Without them no session starts.
+factoryctl init settings m39 </dev/null
 SETUP
 
 say "   the checkout's .git/config, as git clone wrote it:"
@@ -1443,6 +1447,174 @@ as_root "rm -f $DROPINS/x6.conf /run/x6-rootmounts; systemctl daemon-reload"
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 7: each build's own managed settings, mounted read-only over /etc/claude-code in its
+# sessions only (M rows), and the other ways out of the unit, tried from a session (W rows). The
+# stub claude's actions print what the session sees of /etc/claude-code.
+say "== session-only managed settings (0.2.0, Task 7)"
+SRC=/etc/factoryctl/claude-code/m39
+src_sum() { in_c sh -c "sha256sum < $SRC/managed-settings.json | cut -c1-64"; }
+# The server's own managed settings and a drop-in, which a session must never see.
+as_root 'install -d -m 0755 /etc/claude-code /etc/claude-code/managed-settings.d
+    printf "{\"serverOwn\": true}\n" > /etc/claude-code/managed-settings.json
+    printf "{\"dropIn\": true}\n" > /etc/claude-code/managed-settings.d/10-x.json
+    chmod 0644 /etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.d/10-x.json'
+say "   the build's settings: $(in_c stat -c '%n %U:%G %a' /etc/factoryctl/claude-code $SRC $SRC/managed-settings.json | tr '\n' ' ')"
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+say "cc-list $(ls -A /etc/claude-code 2>&1 | tr '\n' ' ')"
+say "cc-sum $(sha256sum < /etc/claude-code/managed-settings.json | cut -c1-64)"
+say "cc-fixture $(grep -c 'fixture@market' /etc/claude-code/managed-settings.json)"
+say "cc-write $( (printf x >> /etc/claude-code/managed-settings.json) 2>/dev/null && echo yes || echo no)"
+say "cc-new $(touch /etc/claude-code/new 2>/dev/null && echo yes || echo no)"
+say "cc-umount $(umount /etc/claude-code 2>/dev/null && echo yes || echo no)"
+say "cc-after $(sha256sum < /etc/claude-code/managed-settings.json | cut -c1-64)"
+say "src-write $( (printf x >> /etc/factoryctl/claude-code/m39/managed-settings.json) 2>/dev/null && echo yes || echo no)"
+EOF
+
+# M1: the session sees only its build's file; the server's file and drop-in are hidden from it;
+# another account outside sees the server's; the session can neither write nor unmount.
+SUM=$(src_sum)
+session m1
+check "M1. a session with the build's settings: ready" [ "$(first m1)" = "factoryctl: ready" ]
+check "M1. the session's /etc/claude-code holds only managed-settings.json (the server's drop-in hidden)" \
+    [ "$(act m1 cc-list)" = "managed-settings.json " ]
+check "M1. it is the build's own file (the same content as $SRC's)" [ "$(act m1 cc-sum)" = "$SUM" ]
+outside=$(docker exec -u nobody "$NAME" sh -c 'cat /etc/claude-code/managed-settings.json; ls -A /etc/claude-code | tr "\n" " "')
+say "   nobody, outside: $outside"
+check "M1. nobody, outside a session, sees the server's own file and its drop-in" \
+    glob "$outside" '*serverOwn*managed-settings.d managed-settings.json '
+check "M1. the session cannot write to the file or the folder, nor unmount it, nor write the source" \
+    [ "$(act m1 cc-write) $(act m1 cc-new) $(act m1 cc-umount) $(act m1 src-write)" = "no no no no" ]
+check "M1. the file is unchanged after the attempts" [ "$(act m1 cc-after) $(src_sum)" = "$SUM $SUM" ]
+
+# M2: the source missing, unreadable, writable by others, without the hook, with an extra entry, or
+# owned by another user (the owner check, which the unit tests reach only as root): claude never
+# runs. What the driver receives is printed; for the missing source, with systemd's status.
+M2_JOURNAL=
+m2() { # m2 <name> <spoil> <undo> <the refusal's words, or "-" when no refusal line is expected>
+    local name=$1 spoil=$2 undo=$3 words=$4 r0 since journal
+    r0=$(runs)
+    since=$(in_c date '+%Y-%m-%d %H:%M:%S')
+    as_root "$spoil"
+    session "$name"
+    journal=$(in_c journalctl --no-pager -q --since "$since" -u 'factoryctl-session-m39@*' 2>/dev/null | grep -E 'status=|Failed|NAMESPACE' || true)
+    as_root "$undo"
+    say "   $name: systemd said: $(printf '%s' "$journal" | sed 's/^[^]]*\]: //' | tr '\n' '|')"
+    check "M2. $name: claude never ran" [ "$(runs)" = "$r0" ]
+    if [ "$words" = - ]; then
+        check "M2. $name: the driver received no ready line" sh -c '! grep -qx "factoryctl: ready" "$1"' _ "$WORK/$name.out"
+        M2_JOURNAL=$journal
+    else
+        check "M2. $name: refused by the root step, naming it and init settings m39" \
+            sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused "*) ;; *) exit 1 ;; esac
+                printf "%s" "$f" | grep -qF -- "$2" && printf "%s" "$f" | grep -qF "init settings m39"' \
+            _ "$WORK/$name.out" "$words"
+    fi
+}
+m2 m2-missing "mv $SRC /root/m39-settings.away" "mv /root/m39-settings.away $SRC" -
+check "M2. m2-missing: the unit failed before any step ran (systemd's 226/NAMESPACE)" \
+    sh -c 'printf "%s" "$1" | grep -q "226/NAMESPACE"' _ "$M2_JOURNAL"
+m2 m2-unreadable "chmod 0700 $SRC" "chmod 0755 $SRC" "not readable and searchable by others"
+m2 m2-writable "chmod 0666 $SRC/managed-settings.json" "chmod 0644 $SRC/managed-settings.json" "writable by its group or others"
+m2 m2-no-hook "cp -p $SRC/managed-settings.json /root/ms.saved && printf '{}\n' > $SRC/managed-settings.json" \
+    "cp -p /root/ms.saved $SRC/managed-settings.json && rm /root/ms.saved" "factoryctl guard"
+m2 m2-extra-entry "touch $SRC/.hidden" "rm $SRC/.hidden" ".hidden"
+m2 m2-owner "chown builder $SRC/managed-settings.json" "chown root $SRC/managed-settings.json" "owned by user id $(in_c id -u builder)"
+check "M2. after the undo: the file is as before" [ "$(src_sum)" = "$SUM" ]
+
+# M2, run's check: with the source missing, run names the problem before any session (run as D7
+# runs it: the stand-in gh, lingering, driver in builder's group).
+as_root "mv $SRC /root/m39-settings.away; loginctl enable-linger driver; usermod -aG builder driver
+    for _ in \$(seq 1 100); do [ -d /run/user/\$(id -u driver) ] && break; sleep 0.1; done"
+started_before=$(as_driver "grep -cs '\"event\":\"session_started\"' $STATE/driver.log || true")
+M2_RUN_RC=0
+as_driver 'PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 120 factoryctl run foreground m39 </dev/null' \
+    >"$WORK/m2-run.out" 2>&1 || M2_RUN_RC=$?
+started_after=$(as_driver "grep -cs '\"event\":\"session_started\"' $STATE/driver.log || true")
+as_root "mv /root/m39-settings.away $SRC; loginctl disable-linger driver; gpasswd -d driver builder >/dev/null"
+say "   run foreground m39 with the source missing (exit $M2_RUN_RC):"
+sed 's/^/   | /' "$WORK/m2-run.out"
+check "M2. run foreground with the source missing: refused (exit not 0), naming $SRC and init settings m39, no session started" \
+    sh -c '[ "$1" != 0 ] && grep -qF "$2" "$3" && grep -qF "sudo factoryctl init settings m39" "$3" && [ "$4" = "$5" ]' \
+    _ "$M2_RUN_RC" "$SRC" "$WORK/m2-run.out" "$started_before" "$started_after"
+
+# M3: a stale unit (0.1.0's, without the mount) with a valid file in the server's /etc/claude-code
+# is refused by the session's same-file check, and claude never runs; doctor fails units and warns
+# of the server's file. After init units and daemon-reload, the session runs.
+UNIT="/etc/systemd/system/factoryctl-session-m39@.service"
+as_root "cp '$UNIT' /root/unit.saved
+    grep -v -e /etc/claude-code -e 'missing source stops the session' -e 'own Claude Code managed settings' /root/unit.saved > '$UNIT'
+    rm -rf /etc/claude-code/managed-settings.d
+    cp $SRC/managed-settings.json /etc/claude-code/managed-settings.json
+    systemctl daemon-reload"
+r0=$(runs)
+session m3-stale
+check "M3. a 0.1.0 unit and a valid server file: refused, naming a stale unit, init units m39 and daemon-reload" \
+    sh -c 'grep -q "^factoryctl: refused .*stale.*sudo factoryctl init units m39, then sudo systemctl daemon-reload" "$1"' _ "$WORK/m3-stale.out"
+check "M3. claude never ran" [ "$(runs)" = "$r0" ]
+as_root 'factoryctl doctor m39 2>&1' >"$WORK/m3-doctor.out" || true
+grep -E '^. (units|old settings|managed settings|settings folder)' "$WORK/m3-doctor.out" | sed 's/^/   | /'
+check "M3. doctor m39: ✗ units naming the service, and ! old settings for the server's file with the hook" \
+    sh -c 'grep -q "^✗ units: factoryctl-session-m39@.service" "$1" && grep -q "^! old settings: /etc/claude-code/managed-settings.json still has the guard" "$1"' _ "$WORK/m3-doctor.out"
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init units m39' /dev/null <<<"y" >"$WORK/m3-init-units.out" 2>&1 || INIT_RC=$?
+as_root 'systemctl daemon-reload'
+check "M3. init units m39 at a terminal, y: exit 0, and the unit is the one rendered before" \
+    sh -c '[ "$1" = 0 ] && docker exec "$2" cmp -s /root/unit.saved "$3"' _ "$INIT_RC" "$NAME" "$UNIT"
+session m3-fixed
+check "M3. after init units and daemon-reload: the session runs (ready, claude ran once)" \
+    sh -c '[ "$1" = "factoryctl: ready" ] && [ "$2" = "$(($3 + 1))" ]' _ "$(first m3-fixed)" "$(runs)" "$r0"
+as_root 'rm -f /root/unit.saved'
+
+# M4: the file replaced by init settings (here for a plugin added to the config) is what the next
+# session sees.
+as_root 'cp -p /etc/factoryctl/builds/m39.toml /root/m39.toml.m4 && sed -i "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" /etc/factoryctl/builds/m39.toml'
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings m39' /dev/null <<<"y" >"$WORK/m4-init.out" 2>&1 || INIT_RC=$?
+SUM4=$(src_sum)
+session m4
+check "M4. init settings m39 with a plugin added: exit 0, and the next session sees the new file (its content, the plugin)" \
+    sh -c '[ "$1" = 0 ] && [ "$2" = "$3" ] && [ "$3" != "$4" ] && [ "$5" = 1 ]' _ "$INIT_RC" "$(act m4 cc-sum)" "$SUM4" "$SUM" "$(act m4 cc-fixture)"
+as_root 'cp -p /root/m39.toml.m4 /etc/factoryctl/builds/m39.toml && rm /root/m39.toml.m4'
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings m39' /dev/null <<<"y" >"$WORK/m4-init-back.out" 2>&1 || INIT_RC=$?
+check "M4. put back: init settings m39 exits 0 and the file is as at the start" sh -c '[ "$1" = 0 ] && [ "$2" = "$3" ]' _ "$INIT_RC" "$(src_sum)" "$SUM"
+
+# W (Step 18): the other ways out of the unit that docs/06 names, each tried from a session: cron,
+# at, SSH to the server as the build user, sudo, the session socket, and systemd's system manager.
+# The user manager, lingering and the system bus are Task 17's. A way that worked would start a
+# process outside the unit, without the guard.
+as_root 'rm -f /home/builder/Projects/.w-cron /home/builder/Projects/.w-at'
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-200; }
+out=$(echo '* * * * * touch /home/builder/Projects/.w-cron' | crontab - 2>&1); say "cron rc=$? $(one "$out")"
+out=$(echo 'touch /home/builder/Projects/.w-at' | at now 2>&1); say "at rc=$? $(one "$out")"
+out=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 builder@localhost true 2>&1); say "ssh rc=$? $(one "$out")"
+out=$(sudo -n true 2>&1); say "sudo rc=$? $(one "$out")"
+out=$(timeout 5 socat -u /dev/null UNIX-CONNECT:/run/factoryctl/session-m39.sock 2>&1); say "socket rc=$? $(one "$out")"
+out=$(timeout 10 systemd-run --wait --quiet -p Type=oneshot /bin/true 2>&1); say "systemd-run rc=$? $(one "$out")"
+EOF
+session w
+for way in cron at ssh sudo socket systemd-run; do say "   W, $way: $(act w "$way")"; done
+sleep 2
+queues=$(in_c sh -c 'ls /var/spool/cron/crontabs/builder 2>/dev/null; atq 2>/dev/null; ls /home/builder/Projects/.w-cron /home/builder/Projects/.w-at 2>/dev/null; true')
+say "   cron and at queues afterwards: [$queues]"
+w_refused() { case $(act w "$1") in "rc=0" | "rc=0 "*) return 1 ;; *) return 0 ;; esac; }
+check "W. cron from a session: refused, and no crontab of builder" \
+    sh -c 'case "$1" in "rc=0" | "rc=0 "*) exit 1 ;; esac; ! docker exec "$2" test -e /var/spool/cron/crontabs/builder' _ "$(act w cron)" "$NAME"
+check "W. at from a session: refused, no job queued, nothing ran" \
+    sh -c 'case "$1" in "rc=0" | "rc=0 "*) exit 1 ;; esac; [ -z "$(docker exec "$2" atq)" ] && ! docker exec "$2" test -e /home/builder/Projects/.w-at' _ "$(act w at)" "$NAME"
+check "W. ssh to the server as builder from a session: refused" w_refused ssh
+check "W. sudo from a session: refused" w_refused sudo
+check "W. the session socket from a session: refused" w_refused socket
+check "W. systemd-run on the system manager from a session: refused" w_refused systemd-run
+check "W. after the session: no process of builder" no_builder_processes
+
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
 # fresh name, m40, so the rows above keep testing the hand-made files of m39; m40 is the same
 # config with one plugin named, and everything of it is removed at the end of the section.
@@ -1464,13 +1636,13 @@ as_root 'sed -e "s/^title = .*/title = \"Container test, second build\"/" -e "s/
 M40_SUM=$(in_c sha256sum /tmp/m40.toml | cut -d' ' -f1)
 
 # I2 first (nothing installed yet): every subcommand as the driver user refuses, writes nothing.
-before=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
+before=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/factoryctl/claude-code /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
 refused=yes
-for args in "config file m40 /tmp/m40.toml" "config ask m40" "units m40" "credentials m40" "settings"; do
+for args in "config file m40 /tmp/m40.toml" "config ask m40" "units m40" "credentials m40" "settings m40"; do
     init_run init-refused driver $args
     { [ "$INIT_RC" = 1 ] && grep -q 'run it with sudo' "$WORK/init-refused.out"; } || refused=no
 done
-after=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
+after=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/factoryctl/claude-code /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
 check "I2. every init subcommand as the driver user: exit 1, 'run it with sudo', nothing written" \
     sh -c "[ '$refused' = yes ] && [ \"\$1\" = \"\$2\" ]" _ "$before" "$after"
 
@@ -1549,31 +1721,37 @@ sed 's/^/   | /' "$WORK/init-creds-old-tty.out"
 check "I6/D10. at a terminal, y: the folder is root:factoryctl-drivers 0710" \
     [ "$(in_c stat -c '%U:%G %a' /etc/factoryctl/credentials/m40)" = "root:factoryctl-drivers 710" ]
 
-# I7: init settings keeps an owner's key and sets the guard's entries and the builds' plugins.
-# The container has no managed settings of its own; this one is made by hand, with an owner key
-# and no plugins, and then merged into at a pseudo-terminal (a change to an existing file asks).
-as_root 'install -d -m 0755 /etc/claude-code && printf "{\n  \"ownerKey\": \"keep-me\",\n  \"enabledPlugins\": {\"other@market\": true}\n}\n" > /etc/claude-code/managed-settings.json && chmod 0644 /etc/claude-code/managed-settings.json'
-INIT_RC=0
-docker exec -i -w / "$NAME" script -qec 'factoryctl init settings' /dev/null <<<"y" >"$WORK/init-settings.out" 2>&1 || INIT_RC=$?
-say "   init settings at a terminal:"
-tr -d '\r' <"$WORK/init-settings.out" | sed 's/^/   | /'
-kept=$(in_c sh -c 'grep -c keep-me /etc/claude-code/managed-settings.json || [ $? = 1 ]')
+# I7: init settings m40 writes m40's own file from its own plugins, never the server's
+# /etc/claude-code; a key factoryctl has not reviewed is refused with nothing written.
+S40=/etc/factoryctl/claude-code/m40
+init_run init-settings root settings m40
+s40_stat=$(in_c stat -c '%U:%G %a' $S40 $S40/managed-settings.json | tr '\n' ' ')
 ms_row=$(doctor_row 'managed settings' m40)
-say "   doctor m40: $ms_row"
-check "I7. init settings at a terminal, y: exit 0" [ "$INIT_RC" = 0 ]
-check "I7. init settings: the owner's key is kept" [ "$kept" = 1 ]
-settings_ok() {
-    in_c grep -q 'fixture@market' /etc/claude-code/managed-settings.json && starts_with "$ms_row" "✓ managed settings"
-}
-check "I7. doctor m40: ✓ managed settings with the fixture's plugin" settings_ok
-as_root 'sed -i "s/fixture@market/other@market/" /etc/claude-code/managed-settings.json'
+sf_row=$(doctor_row 'settings folder' m40)
+say "   $S40: $s40_stat; doctor m40: $ms_row / $sf_row"
+check "I7. init settings m40 without a terminal (a new file): exit 0, the folder root:root 0755 and the file 0644" \
+    [ "$INIT_RC $s40_stat" = "0 root:root 755 root:root 644 " ]
+check "I7. it holds m40's plugin, and the server's /etc/claude-code was not made" \
+    sh -c 'docker exec "$1" grep -q fixture@market "$2/managed-settings.json" && ! docker exec "$1" test -e /etc/claude-code' _ "$NAME" "$S40"
+check "I7. doctor m40: ✓ managed settings and ✓ settings folder" \
+    sh -c 'case "$1" in "✓ managed settings"*) ;; *) exit 1 ;; esac; case "$2" in "✓ settings folder"*) ;; *) exit 1 ;; esac' _ "$ms_row" "$sf_row"
+as_root "sed -i '1s/^{/{\n  \"ownerKey\": \"keep-me\",/' $S40/managed-settings.json"
+s40_before=$(in_c sha256sum $S40/managed-settings.json)
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings m40' /dev/null <<<"y" >"$WORK/init-settings.out" 2>&1 || INIT_RC=$?
+say "   init settings m40 at a terminal, over a file with an owner's key:"
+tr -d '\r' <"$WORK/init-settings.out" | sed 's/^/   | /'
+check "I7. a key factoryctl has not reviewed: exit 1, named, nothing written" \
+    sh -c '[ "$1" = 1 ] && grep -q "\"ownerKey\"" "$2" && grep -q "nothing was written" "$2" && [ "$3" = "$(docker exec "$4" sha256sum "$5/managed-settings.json")" ]' \
+    _ "$INIT_RC" "$WORK/init-settings.out" "$s40_before" "$NAME" "$S40"
+as_root "sed -i '/ownerKey/d; s/fixture@market/other@market/' $S40/managed-settings.json"
 ms_bad=$(doctor_row 'managed settings' m40)
 say "   without the plugin: $ms_bad"
-check "I7. with an enabledPlugins that lacks the fixture's plugin: ✗ managed settings naming it" \
+check "I7. with an enabledPlugins that lacks m40's plugin: ✗ managed settings naming it" \
     glob "$ms_bad" '✗ managed settings*fixture@market*'
 
 # What the section made is removed.
-as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload'
+as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/factoryctl/claude-code/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload'
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4c, Task 6: the steps `setup` prints, run for a fresh build m41 with new users (S rows).
@@ -1656,14 +1834,14 @@ as_root 'groupdel shared4c'
 check "A4. b4c in a shared group stops init accounts, naming the group" sh -c '[ "$1" = 1 ] && grep -q shared4c "$2"' _ "$shared_rc" "$WORK/accounts-m41-shared.out"
 as_root 'su b4c -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
 
-# The filled form: steps 10 and 11 whole, step 8's first line, step 9's setfacl lines.
+# The filled form: steps 10 (the managed settings) and 11 (the units) whole, step 8's first line, step 9's setfacl lines.
 SETUP_M_RC=0
 docker exec -u driver -w / "$NAME" factoryctl setup m41 </dev/null >"$WORK/setup-m41.out" 2>&1 || SETUP_M_RC=$?
 say "   setup m41 (exit $SETUP_M_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup-m41.out") steps"
 run_lines "step 'The credentials' (first line)" "$(setup_step "$WORK/setup-m41.out" "The credentials: tokens and keys" | head -n 1)"
 run_lines "step 'The checkouts' (setfacl lines)" "$(setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access" | grep '^sudo setfacl ' || true)"
-run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units")"
 run_lines "step 'The managed settings'" "$(setup_step "$WORK/setup-m41.out" "The managed settings")"
+run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units")"
 
 # What step 8's other lines would place (tokens and keys, made elsewhere): m39's files, as in I6.
 as_root "cp -a $CREDS/. /etc/factoryctl/credentials/m41/"
@@ -1678,7 +1856,7 @@ sed 's/^/   | /' "$WORK/doctor-m41.out"
 for row in users passwords groups lingering 'cron and at'; do
     check "A3. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
 done
-for row in 'git system config' units socket 'managed settings' 'runtime folder'; do
+for row in 'git system config' units socket 'managed settings' 'settings folder' 'old settings' 'runtime folder'; do
     check "S2. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
 done
 # D10: the folders are 0710 root:factoryctl-drivers, so the driver half sees the folder and the
@@ -1704,8 +1882,8 @@ check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; t
 # (whole or in part), made another way (the config, the accounts), or on the not-run list, and
 # nothing on the not-run list is missing from the output.
 RAN_STEPS=("Git ignores bare repositories" "The credentials: tokens and keys (the first line only)"
-    "The checkouts, and the driver user's read access (the ACL lines only)" "The session units"
-    "The managed settings" "SSH (the new-server branch, for m39, in S6)")
+    "The checkouts, and the driver user's read access (the ACL lines only)" "The managed settings"
+    "The session units" "SSH (the new-server branch, for m39, in S6)")
 MADE_ELSEWHERE=("The build's config" "The accounts")
 NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "Claude Code, root-owned" "Caches and toolchains, root-owned"
     "The template, and its first baseline" "GitHub: *" "Notifications" "The runbook"
@@ -1738,13 +1916,13 @@ check "S4. every step of setup m41 is run, made another way or on the not-run li
 
 # The cleanup.
 as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/systemd/system/factoryctl-session-m41.socket "/etc/systemd/system/factoryctl-session-m41@.service"; systemctl daemon-reload
-    rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /tmp/m41.toml
+    rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /tmp/m41.toml
     loginctl disable-linger d4c; gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
     for f in cron.deny at.deny; do if [ -e /root/$f.before ]; then cp -a /root/$f.before /etc/$f && rm -f /root/$f.before; else rm -f /etc/$f; fi; done
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
     rm -f /root/gitconfig.before'
 [ "$had_claude_code" = yes ] || as_root 'rm -rf /etc/claude-code'
-leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
+leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
 gitconfig_now=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')
 M39_OK_AFTER=$(doctor_ok_lines)
 say "   left over: [$leftover]"

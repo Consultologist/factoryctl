@@ -730,6 +730,18 @@ fn session_settings_row() {
             |d| std::fs::write(d.join("managed-settings.json"), "{}").unwrap(),
             "/usr/bin/factoryctl guard",
         ),
+        (
+            // The root step's and doctor's rule too: the build user must reach the file.
+            "a folder above not searchable by others",
+            |d| {
+                std::fs::set_permissions(
+                    d.parent().unwrap(),
+                    std::fs::Permissions::from_mode(0o750),
+                )
+                .unwrap()
+            },
+            "cannot be searched by others",
+        ),
     ];
     for (row, spoil, has) in rows {
         w.starter.push_doctor(Ok((vec![], 0)));
@@ -738,7 +750,7 @@ fn session_settings_row() {
         assert!(
             errs.iter().any(|e| e.contains(has)
                 && e.contains("sudo factoryctl init settings m39")
-                && e.contains(&*dir.to_string_lossy())),
+                && e.contains(&*w.settings_root.to_string_lossy())),
             "row {row}: {errs:#?}"
         );
         assert!(
@@ -748,6 +760,11 @@ fn session_settings_row() {
         // Put it right again.
         let _ = std::fs::remove_file(dir.join("managed-mcp.json"));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            dir.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::write(&file, &good).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }

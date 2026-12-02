@@ -917,9 +917,38 @@ fn old_settings_rows() {
         assert_warn(
             &out,
             "old settings",
-            &[SERVER_MANAGED, "cannot be read", "nothing is removed"],
+            &[
+                SERVER_MANAGED,
+                "cannot be checked here",
+                "nothing is removed",
+            ],
         );
+        // The server's file is not factoryctl's: no chown/chmod advice about it.
+        assert!(
+            !out.contains(&format!("chown root:root {SERVER_MANAGED}")),
+            "{out}"
+        );
+        assert!(!out.contains("Fix its permissions"), "{out}");
+        w.chmod(SERVER_MANAGED, 0o644);
     }
+    // Owned by another user, or writable by others: still only looked at, never judged.
+    w.file(SERVER_MANAGED, "{}", 0o666);
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    // A link: not followed, and said so.
+    fs::remove_file(w.at(SERVER_MANAGED)).unwrap();
+    w.file("/elsewhere/server.json", GOOD_MANAGED, 0o644);
+    symlink(w.at("/elsewhere/server.json"), w.at(SERVER_MANAGED)).unwrap();
+    let (out, _) = w.rows();
+    assert_warn(
+        &out,
+        "old settings",
+        &[
+            SERVER_MANAGED,
+            "cannot be checked here: it is a link",
+            "nothing is removed",
+        ],
+    );
 }
 
 /// A 0.1.0 unit, without the mount of the build's settings, fails `units`.

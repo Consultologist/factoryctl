@@ -379,3 +379,26 @@ fn managed_settings_one_per_build() {
         "{out}"
     );
 }
+
+/// The config folder cannot be read: there is no build to list, so `managed_settings` is empty.
+#[test]
+fn managed_settings_empty_when_the_builds_cannot_be_read() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let root = root_with_config();
+    settings(root.path(), "{}");
+    let builds = root.path().join("etc/factoryctl/builds");
+    fs::set_permissions(&builds, fs::Permissions::from_mode(0o000)).unwrap();
+    let (r, out) = report(root.path(), &scripted(), None, true);
+    fs::set_permissions(&builds, fs::Permissions::from_mode(0o755)).unwrap();
+    r.unwrap();
+    let v = as_json(&out);
+    assert!(
+        v["where"]["builds"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("not readable as")),
+        "{v}"
+    );
+    assert_eq!(v["where"]["managed_settings"], serde_json::json!([]));
+}

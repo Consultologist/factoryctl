@@ -443,7 +443,9 @@ fn settings_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
 
 /// `old settings`: the server's own `/etc/claude-code/managed-settings.json`, which no session
 /// reads any more. A `!` while it still has the guard's hook (every other account's Claude Code
-/// is then under the guard) or cannot be read; nothing is removed for the admin.
+/// is then under the guard) or cannot be checked here; nothing is removed for the admin. The
+/// file is not factoryctl's: its owner and mode are not judged, only read (never through a link,
+/// never blocking on a FIFO).
 fn old_settings(sys: &Sys, r: &mut Report) {
     const NAME: &str = "old settings";
     let look = format!(
@@ -451,7 +453,13 @@ fn old_settings(sys: &Sys, r: &mut Report) {
          (the guard's hook and the keys docs/guard-hook.md lists), keeping your own. factoryctl's \
          sessions do not read it; nothing is removed for you."
     );
-    match read_root_file(sys, SERVER_MANAGED_SETTINGS, MAX_SYSTEM_FILE) {
+    let unchecked = |r: &mut Report, why: &str| {
+        r.warn(
+            NAME,
+            &format!("{SERVER_MANAGED_SETTINGS} cannot be checked here: {why}. {look}"),
+        )
+    };
+    match server_settings_text(sys) {
         Ok(None) => r.pass(NAME, ""),
         Ok(Some(text)) => match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(v) if probe::has_guard_hook(&v) => r.warn(
@@ -463,14 +471,44 @@ fn old_settings(sys: &Sys, r: &mut Report) {
             ),
             _ => r.pass(NAME, ""),
         },
-        Err(e) => r.warn(
-            NAME,
-            &format!(
-                "{SERVER_MANAGED_SETTINGS} exists but cannot be read here, so whether it still \
-                 has the guard's hook is not known: {e} {look}"
-            ),
-        ),
+        Err(why) => unchecked(r, &why),
     }
+}
+
+/// The server's managed settings as text: `None` when absent or not text (then it holds no hook
+/// to find); `Err` why it cannot be read.
+fn server_settings_text(sys: &Sys) -> Result<Option<String>, String> {
+    use nix::fcntl::OFlag;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let real = sys.at(SERVER_MANAGED_SETTINGS);
+    let m = match lstat(&real) {
+        Ok(None) => return Ok(None),
+        Ok(Some(m)) => m,
+        Err(e) => return Err(e.to_string()),
+    };
+    if m.file_type().is_symlink() {
+        return Err("it is a link, which is never followed".to_string());
+    }
+    if !m.is_file() {
+        return Err("it is not a regular file".to_string());
+    }
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
+        .open(&real)
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    f.take(MAX_SYSTEM_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_SYSTEM_FILE {
+        return Err(format!(
+            "it is larger than {} MiB",
+            MAX_SYSTEM_FILE / (1024 * 1024)
+        ));
+    }
+    Ok(String::from_utf8(bytes).ok())
 }
 
 fn git_system_config(sys: &Sys, r: &mut Report) {

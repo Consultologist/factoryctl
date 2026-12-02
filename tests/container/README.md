@@ -144,10 +144,11 @@ testing what they did; everything of `m40` is removed at the end of the section.
 - **I5** `init units`, then `daemon-reload`: `doctor m40`'s `units` row is `✓`.
 - **I6** `init credentials`: the folders root `0700`, the output lists every missing file; with
   `m39`'s files copied in, it lists them present and `doctor m40`'s `credential files` row is `✓`.
-- **I7** `init settings`, at a pseudo-terminal (a change to an existing file asks): the container
-  has no managed settings of its own, so one is made by hand with an owner key and a wrong
-  `enabledPlugins`; the owner's key is kept, `managed settings` is `✓` with the fixture's plugin,
-  and `✗` naming it when `enabledPlugins` lacks it. `init settings` itself must exit 0.
+- **I7** `init settings m40` without a terminal (a new file): exit 0, `/etc/factoryctl/claude-code/m40`
+  root `0755` with its file root `0644`, holding `m40`'s plugin; the server's `/etc/claude-code` is
+  not made; `doctor m40`'s `managed settings` and `settings folder` rows are `✓`. With an owner's key
+  added by hand, `init settings m40` at a pseudo-terminal, answered `y`, exits 1 naming the key and
+  writes nothing. With `enabledPlugins` lacking the plugin, `managed settings` is `✗` naming it.
 
 `home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
 the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
@@ -163,10 +164,11 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 
 - **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then,
   filled, the credentials step's first line (`init credentials`), the checkouts step's `setfacl`
-  lines (the checkouts' folders are made by hand first), the units step (the socket enabled) and
-  the managed settings step.
+  lines (the checkouts' folders are made by hand first), the managed settings step (`init settings
+  m41`), then the units step (the socket enabled), in `setup`'s order (0.2.0).
 - **S2** `doctor m41` as root prints `✓` for `git
-  system config`, `units`, `socket`, `managed settings` and `runtime folder`.
+  system config`, `units`, `socket`, `managed settings`, `settings folder`, `old settings` and
+  `runtime folder`.
   Ruling: the driver half cannot see the credentials folder here (`/etc/factoryctl/credentials` is
   root `0700` above it), so its `credentials folder` row is `!` and names the root half, as for
   `m39`; the root half checks the folder in its `credential files` row, which is `✓` once `m39`'s
@@ -228,3 +230,32 @@ IPC and `/dev/shm` (D8).
   so the row prints `SKIP` (to verify on the server, with real Claude Code).
 - **X6** a drop-in's `ExecStartPre=+`, after the root step, records the mounts it sees: the tmpfs
   home and `~/Projects`, and row 9's comparison of the template and `.git` content still holds.
+
+## The managed settings rows (0.2.0, Task 7: M1 to M4, W)
+
+The setup writes `m39`'s own managed settings with `factoryctl init settings m39`, as `setup`'s
+step does; without them no session starts. Before the `init` rows, a section checks them on the
+real units, with the server's own `/etc/claude-code/managed-settings.json` and a drop-in made for
+it. The stub's actions print what the session sees of `/etc/claude-code`.
+
+- **M1** a session sees only `managed-settings.json` there, with the content of
+  `/etc/factoryctl/claude-code/m39`'s file (the server's file and drop-in hidden); `nobody`,
+  outside, sees the server's; the session cannot write to the file or the folder, unmount it, or
+  write the source.
+- **M2** with the source missing, unreadable (`0700`), writable by others, without the hook, with
+  an extra entry (`.hidden`) or owned by another user (`builder`: the owner check, which the unit
+  tests reach only as root), `claude` never runs. What the driver receives is printed. The missing
+  source fails the unit before any step (`226/NAMESPACE`, from the journal); every other case is the
+  root step's refusal naming it and `init settings m39`. Then `run foreground m39`, set up as D7's
+  row is, names the missing source and `init settings m39`, and starts no session.
+- **M3** a 0.1.0 unit (the rendered unit without the mount lines) with a valid file in the server's
+  `/etc/claude-code`: the session is refused by the wrapper's same-file check, naming a stale unit,
+  `init units m39` and `daemon-reload`; `claude` never runs; `doctor m39` shows `✗ units` and
+  `! old settings`. After `init units m39` at a pseudo-terminal (`y`) and `daemon-reload`, the unit
+  is the one rendered before, and the session runs.
+- **M4** a plugin added to `m39`'s config, then `init settings m39` (`y`): the next session sees the
+  new file. Both are put back.
+- **W** the other ways out of the unit (docs/06), each tried from a session: `crontab`, `at`, `ssh`
+  to the server as `builder`, `sudo -n`, the session socket and `systemd-run` on the system
+  manager. Each must be refused, with no crontab or `at` job left. The user manager, lingering and
+  the system bus are the 0.2.0 plan's Task 17.

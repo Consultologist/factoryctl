@@ -657,14 +657,17 @@ fn gh_program(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &m
     }
 }
 
-/// The build's own managed settings pass the sessions' check (`session_settings::check`): a
-/// session would otherwise be refused at the root step or in the wrapper, or worse, so the run
-/// stops before any session, naming `init settings`.
+/// The build's own managed settings pass the sessions' check (`session_settings::check`) and
+/// the root step's and doctor's rule that every folder down to them is searchable by others: a
+/// session would otherwise be refused at the root step or in the wrapper, so the run stops before
+/// any session, naming `init settings`.
 fn session_settings(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let build = &p.cfg.name;
     let dir = crate::session_settings::source_dir(p.settings_root, build);
     let plugins: std::collections::BTreeSet<String> = p.cfg.plugins.iter().cloned().collect();
-    if let Err(e) = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins) {
+    let checked = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins)
+        .and_then(|_| crate::session_settings::searchable_by_others(&dir, p.tool_root));
+    if let Err(e) = checked {
         problems.push(format!(
             "The build's managed settings, which every session of {build} must see, are not \
              right: {e}\nRun sudo factoryctl init settings {build}, then run this again."
