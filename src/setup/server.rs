@@ -1,6 +1,6 @@
 //! The server's own steps, after the build's config (accounts to Claude Code), and the caches.
 
-use super::{Check, Line, Step, Values, shell_quote};
+use super::{Check, Line, Step, Values, doc, shell_quote};
 use crate::doctor::probe::CLAUDE;
 
 fn text(t: &str) -> Line {
@@ -153,9 +153,10 @@ fn ssh_step(v: &Values) -> Step {
     ));
     // The branch for a new server: the three files, written whole.
     lines.extend([
-        text(
-            "A new server: write the three files. sshd keeps the first value it reads, so the file names set the order: 04 before 05. The admin's TOTP uses libpam-oath (docs/07).",
-        ),
+        text(&format!(
+            "A new server: write the three files. sshd keeps the first value it reads, so the file names set the order: 04 before 05. The admin's TOTP uses libpam-oath ({}).",
+            doc("07-build-server.md#ssh")
+        )),
         f04,
         f05,
         text("Replace <admin> with your own login before running the next line."),
@@ -189,9 +190,10 @@ pub fn factoryctl_step() -> Step {
     Step {
         title: "factoryctl itself".to_string(),
         lines: vec![
-            text(
-                "Shown for reference: factoryctl must already be installed to print this, so the same steps are in the README and docs/08-distribution.md, for a server that has no copy yet.",
-            ),
+            text(&format!(
+                "Shown for reference: factoryctl must already be installed to print this, so the same steps are in the README and {}, for a server that has no copy yet.",
+                doc("08-distribution.md")
+            )),
             text(
                 "The package installs the binary, the man pages, the completions, the factoryctl-drivers group and the empty folders under /etc/factoryctl and /var/lib/factoryctl. It depends on gh, which comes from GitHub's own apt repository, so that is added first.",
             ),
@@ -278,9 +280,10 @@ pub fn steps(v: &Values) -> Vec<Step> {
             text(
                 "Its folders must not be writable by group or others, so a session cannot replace it.",
             ),
-            text(
-                "How to install it as root is to verify (docs/10); auto-update goes off in step 10.",
-            ),
+            text(&format!(
+                "How to install it as root is to verify ({}); auto-update goes off in step 10.",
+                doc("10-open-questions.md")
+            )),
         ],
         check: Check::Rows(vec!["tools", "claude version"]),
     };

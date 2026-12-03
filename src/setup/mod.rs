@@ -88,6 +88,16 @@ pub struct Step {
     pub check: Check,
 }
 
+/// Where the printed steps point for the design's docs: this repository's `docs/` on GitHub's
+/// `main` branch, a link that works from any shell (the `.deb` also installs the release's copies
+/// under `/usr/share/doc/factoryctl/docs/`; a bare `docs/…` path would name neither).
+pub const DOCS_URL: &str = "https://github.com/Consultologist/factoryctl/blob/main/docs/";
+
+/// The public URL of `file` (with an optional `#anchor`) in the design's docs ([`DOCS_URL`]).
+pub fn doc(file: &str) -> String {
+    format!("{DOCS_URL}{file}")
+}
+
 const PLACEHOLDER_NOTE: &str = "These are placeholders, for writing the build's config (step 2). Install it, then run factoryctl setup <build>: every step is then filled in from it.";
 
 fn path_text(p: &Path) -> String {
@@ -363,6 +373,22 @@ mod tests {
         }
     }
 
+    /// The printed steps name a doc only by its public URL ([`DOCS_URL`]), never by a bare
+    /// `docs/…` path, in both forms; and they do name some.
+    #[test]
+    fn docs_named_by_public_url() {
+        let by_path = regex::Regex::new(r"(?:^|[^/\w])docs/(?:\d\d-|guard-hook|README)").unwrap();
+        for v in [fixture_values(), Values::placeholders()] {
+            let text = rendered(&v, &steps(&v));
+            if let Some(m) = by_path.find(&text) {
+                panic!("a doc named by path, not by URL: {:?}", &text[m.start()..]);
+            }
+            let named = text.matches(DOCS_URL).count();
+            assert!(named >= 5, "{named}");
+            assert!(text.contains(&doc("07-build-server.md#user-namespaces-stay-restricted")));
+        }
+    }
+
     #[test]
     fn a_failed_write_to_standard_output_is_said_on_standard_error() {
         let mut err = Vec::new();
@@ -402,7 +428,8 @@ mod tests {
     #[test]
     fn placeholders_hold_no_fixture_value() {
         let v = Values::placeholders();
-        let text = rendered(&v, &steps(&v));
+        // The docs' public URL names this repository's owner, not a fixture value.
+        let text = rendered(&v, &steps(&v)).replace(DOCS_URL, "<docs>/");
         for word in [
             "Consultologist",
             "m39",

@@ -1,6 +1,6 @@
 //! Steps 8 to 12 and 14: factoryctl's own steps, from the build's config to the template.
 
-use super::{Check, DeployKey, Line, Step, Values, shell_quote};
+use super::{Check, DeployKey, Line, Step, Values, doc, shell_quote};
 use crate::config::CREDENTIALS_ROOT;
 use crate::doctor::probe::socket_unit;
 use crate::init::credentials::source;
@@ -40,9 +40,10 @@ pub fn config_step(v: &Values) -> Step {
             )),
             text("The wizard writes the root-owned config a session cannot change."),
             cmd(format!("sudo factoryctl init config ask {n}")),
-            text(
-                "Or install a finished config with: sudo factoryctl init config file <build> <file>. docs/05 lists every key, [home] deploy_keys among them.",
-            ),
+            text(&format!(
+                "Or install a finished config with: sudo factoryctl init config file <build> <file>. {} lists every key, [home] deploy_keys among them.",
+                doc("05-configuration.md")
+            )),
         ],
         check: Check::Rows(vec!["config", "one build"]),
     }
@@ -308,9 +309,10 @@ fn units_step(v: &Values) -> Step {
             text(
                 "A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`. No doctor row checks it, and it is one setting for the whole server, not for this build.",
             ),
-            text(
-                "If it is 0, find out what set it, and why, before changing anything (docs/07-build-server.md, \"User namespaces stay restricted\", says how). If it does not exist, this kernel lacks the restriction: find out what else limits user namespaces before running a build.",
-            ),
+            text(&format!(
+                "If it is 0, find out what set it, and why, before changing anything ({}, \"User namespaces stay restricted\", says how). If it does not exist, this kernel lacks the restriction: find out what else limits user namespaces before running a build.",
+                doc("07-build-server.md#user-namespaces-stay-restricted")
+            )),
             text("Never set it to 0 to make a program work: that weakens every account."),
             text(
                 "`= 1` is what is expected, not proof: the restriction can be bypassed where AppArmor allows user namespaces (a profile run with aa-exec, or a container manager such as LXD; to verify against Ubuntu's own wording). Ubuntu's announcement (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces, 9 October 2023, read 2026-12-02) says: \"unprivileged processes will only be able to create user namespaces if they are confined\". The server is not protected by this line alone.",
@@ -399,9 +401,10 @@ pub fn template(v: &Values) -> Step {
     lines.push(text(&format!(".ssh/config: {}.", hosts.join("; "))));
     lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
     lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
-    lines.push(text(
-        ".claude/settings.json: the model alone (\"model\"); the root step refuses any other key and any env name (docs/06, The template and its checks).",
-    ));
+    lines.push(text(&format!(
+        ".claude/settings.json: the model alone (\"model\"); the root step refuses any other key and any env name ({}).",
+        doc("06-safety.md#the-template-and-its-checks")
+    )));
     if !v.plugins.is_empty() {
         lines.push(text(&format!(
             "The plugins named by [guard] plugins, installed: {}.",
@@ -577,7 +580,7 @@ mod tests {
                 "aa-exec",
                 "LXD",
                 "to verify",
-                "docs/07-build-server.md",
+                "https://github.com/Consultologist/factoryctl/blob/main/docs/07-build-server.md#user-namespaces-stay-restricted",
             ] {
                 assert!(has(&s, needle), "missing {needle:?}");
             }
