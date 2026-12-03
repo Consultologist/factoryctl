@@ -428,6 +428,7 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
         | "stop abort" | "stage config" | "grant sessions" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
+        "accept comments" => "(run as the driver user, at a terminal, with no driver running)",
         "init units" | "init credentials" | "init settings" => "(run as root)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
         "status" => "run as the driver user (the GitHub part needs only gh)",

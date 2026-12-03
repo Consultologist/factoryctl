@@ -234,6 +234,13 @@ pub enum AcceptMode {
     Config(BuildArg),
     /// Not available in this release: only the Claude Code versions this factoryctl was tested with run, so it refuses and writes nothing; anyone may run it
     ClaudeVersion(BuildArg),
+    /// Accept a change to your comments on an area's issue that someone else made (an edit, a deletion, a replaced issue), which stopped the run; if you did not expect the change, do not accept it: look at what the session did and put the comment right first (run as the driver user, at a terminal, with no driver running)
+    Comments {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The area whose issue changed
+        area: String,
+    },
 }
 
 #[derive(clap::Args)]

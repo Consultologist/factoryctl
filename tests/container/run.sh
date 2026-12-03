@@ -1198,10 +1198,41 @@ docker exec -i "$NAME" sh -c 'install -d -m 0755 /usr/local/lib/fake-gh && cat >
 # GitHub's stand-in for row D7: `gh api --method <M> <path>`, answered from fixed JSON enough for
 # run's preflight and its loop to reach a session. Every call is logged; any other is a 404.
 F=/usr/local/lib/fake-gh
+R=repos/example/m39
+# The R rows (0.2.0, Task 14): the one GraphQL read, `gh api graphql -f query=… -F number=<n> …`,
+# answered from $F/rulings/c-<stage>.json, <stage> the sessions ended since the row began (the
+# driver's log, which gh run as the driver can read), the highest file not past it.
+if [ "$2" = graphql ]; then
+    n=; for a in "$@"; do case $a in number=*) n=${a#number=} ;; esac; done
+    printf 'GRAPHQL issue %s\n' "$n" >> /tmp/fake-gh.log
+    ended=$(grep -c '"event":"session_ended"' /home/driver/.local/state/factoryctl/m39/driver.log 2>/dev/null || true)
+    stage=$(( ${ended:-0} - $(cat $F/rulings/base 2>/dev/null || echo 0) ))
+    while [ "$stage" -ge 0 ]; do
+        if [ -e "$F/rulings/c-$stage.json" ] && [ "$n" = 50 ]; then cat "$F/rulings/c-$stage.json"; exit 0; fi
+        stage=$((stage - 1))
+    done
+    printf 'MISS GRAPHQL issue %s\n' "$n" >> /tmp/fake-gh.log
+    echo '{"message":"Not Found"}'
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+fi
 m=$3
 p=$4
 printf '%s %s\n' "$m" "$p" >> /tmp/fake-gh.log
-R=repos/example/m39
+if [ -e $F/rulings/on ]; then
+    case "$m $p" in
+    "GET $R/issues?labels=m39-area&state=all&per_page=100&page=1") echo '[{"number":50,"title":"m39, area 00: rulings","labels":[{"name":"m39-area"}],"state":"open"}]'; exit 0 ;;
+    "GET $R/pulls?state=open&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[{"number":12}]'; exit 0 ;;
+    "GET $R/pulls?state=closed&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[]'; exit 0 ;;
+    "GET $R/pulls/12") echo '{"number":12,"draft":false,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"m39-area-00"},"base":{"ref":"m39-build"},"labels":[],"changed_files":1}'; exit 0 ;;
+    "GET $R/pulls/12/files?per_page=100&page=1") echo '[{"filename":"src/x.txt"}]'; exit 0 ;;
+    "GET $R/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&page=1") echo '{"total_count":1,"check_runs":[{"id":1,"name":"test","status":"completed","conclusion":"success"}]}'; exit 0 ;;
+    "GET $R/git/ref/heads/m39-area-00") echo '{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'; exit 0 ;;
+    "PUT $R/pulls/12/merge") echo '{"merged":true,"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'; exit 0 ;;
+    "POST $R/issues/50/labels") echo '[]'; exit 0 ;;
+    "POST $R/issues/50/comments") echo '{"id":900}'; exit 0 ;;
+    esac
+fi
 rules='[{"type":"pull_request","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"required_status_checks","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"non_fast_forward","ruleset_id":ID,"parameters":{}},{"type":"deletion","ruleset_id":ID,"parameters":{}}]'
 case "$m $p" in
 "GET $R") echo '{"full_name":"example/m39"}' ;;
@@ -2133,6 +2164,146 @@ check "L9. a SIGTERM to process 1 alone ends claude and the session within 10 s 
     sh -c '[ "$1" != never ] && awk -v s="$1" "BEGIN { exit !(s <= 10) }" && [ "$2" = "factoryctl: exit 143" ]' _ "$L9_GONE" "$(last l9)"
 check "L9. and no process of builder is left" no_builder_processes
 l_clean
+
+# ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 14: rulings by exact comment and a receipt (R rows). run foreground as in the X rows
+# (the stand-in gh, the driver lingering for its lock, a pending accept request so preflight asks
+# no doctor), with area 00's issue #50 and its PR #12 passing every other rule. The comments are
+# GitHub's stand-in's c-<stage>.json, by the sessions ended since the row began.
+say "== rulings (0.2.0, Task 14)"
+as_root 'loginctl enable-linger driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done
+    install -d -m 0755 /usr/local/lib/fake-gh/rulings; touch /usr/local/lib/fake-gh/rulings/on'
+set_actions <<<'true'
+R_RC=0
+# r_comments <stage> <comments JSON> <deletions JSON>: what GitHub shows of #50 from <stage> on
+r_comments() {
+    printf '{"data":{"repository":{"issue":{"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":%s},"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":%s}}}}}\n' "$2" "$3" |
+        docker exec -i "$NAME" sh -c "cat > /usr/local/lib/fake-gh/rulings/c-$1.json && chmod 0644 /usr/local/lib/fake-gh/rulings/c-$1.json"
+}
+r_user() { printf '{"login":"%s","__typename":"User"}' "$1"; }
+# r_comment <id> <login> <body> [<lastEditedAt> <edits JSON>]
+r_comment() {
+    printf '{"fullDatabaseId":"%s","author":%s,"body":"%s","lastEditedAt":%s,"userContentEdits":{"totalCount":%s,"nodes":%s}}' \
+        "$1" "$(r_user "$2")" "$3" "${4:-null}" "$(printf '%s' "${5:-[]}" | grep -o '"id"' | wc -l)" "${5:-[]}"
+}
+RULING=$(r_comment 101 owner 'Use the second design.')
+RECEIPT=$(r_comment 200 session-bot 'Done.\nfactoryctl receipt: area 00 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa rulings 101')
+# r_reset <used>: a fresh start for a row: no record, no step file, the comments' files gone,
+# area 00's sessions used set (area 01's all used: a run that builds 00 ends there, exit 4), the
+# stage counted from now
+r_reset() {
+    as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop; printf '[areas.\"00\"]\nused = $1\n\n[areas.\"01\"]\nused = 8\n' > $STATE/sessions.toml"
+    as_root 'rm -f /usr/local/lib/fake-gh/rulings/c-*.json /tmp/fake-gh.log
+        grep -c "\"event\":\"session_ended\"" /home/driver/.local/state/factoryctl/m39/driver.log > /usr/local/lib/fake-gh/rulings/base || true'
+}
+# r_record <read true|false>: comments.json with the ruling recorded, read or not
+r_record() {
+    as_driver "printf '{\"format\":1,\"areas\":{\"00\":{\"issue\":50,\"comments\":[{\"id\":101,\"body\":\"Use the second design.\",\"last_edited_at\":null,\"edits\":[],\"read\":$1}],\"accepted_deletions\":[]}}}\n' > $STATE/comments.json && chmod 0600 $STATE/comments.json"
+}
+# r_run <name> [stop-area]: run foreground (the stop area written once a session starts, when
+# asked); its output in $WORK/<name>-run.out, its events in $WORK/<name>-log.out, exit R_RC
+r_run() {
+    local name=$1 stop=${2:-} lines
+    R_RC=0
+    lines=$(as_driver "wc -l < $STATE/driver.log 2>/dev/null || echo 0")
+    as_driver 'factoryctl stop clear m39' >/dev/null
+    accept >/dev/null
+    as_driver "S=$STATE
+        before=\$(grep -cs '\"event\":\"session_started\"' \$S/driver.log)
+        PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 600 factoryctl run foreground m39 > /tmp/r-run.out 2>&1 &
+        pid=\$!
+        if [ -n '$stop' ]; then
+            for _ in \$(seq 1 600); do [ \"\$(grep -cs '\"event\":\"session_started\"' \$S/driver.log)\" -gt \"\$before\" ] && break; sleep 0.1; done
+            factoryctl stop area m39 > /dev/null
+        fi
+        wait \$pid" || R_RC=$?
+    withdraw
+    in_c cat /tmp/r-run.out >"$WORK/$name-run.out" 2>&1 || true
+    # This run's events only.
+    as_driver "tail -n +$((lines + 1)) $STATE/driver.log" >"$WORK/$name-log.out"
+    say "   $name: run foreground (exit $R_RC):"
+    sed 's/^/   | /' "$WORK/$name-run.out"
+    say "   $name: GitHub's stand-in: $(in_c sort /tmp/fake-gh.log | uniq -c | awk '{ print $1"x", $2, $3 }' | tr '\n' ' ')"
+}
+r_merged() { in_c grep -q "^PUT repos/example/m39/pulls/12/merge" /tmp/fake-gh.log; }
+r_events() { grep -c "\"event\":\"$2\"" "$WORK/$1-log.out" || true; }
+# r_accept <name> <answer>: accept comments at a terminal, the answer typed; output in $WORK/<name>.out
+R_ACC=0
+r_accept() {
+    R_ACC=0
+    docker exec -i -u driver -w /home/driver "$NAME" script -qec 'factoryctl accept comments m39 00' /dev/null \
+        <<<"$2" >"$WORK/$1.out" 2>&1 || R_ACC=$?
+    say "   $1: accept comments (exit $R_ACC):"
+    sed 's/^/   | /' "$WORK/$1.out"
+}
+
+# R1: the owner's ruling, one session left; the session exits 0 and leaves no receipt (read again
+# twice, a minute apart): the gate holds the PR (ruling_unread), no merge, sessions used up.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_run r1
+check "R1. a session that left no receipt: the gate holds the PR (ruling_unread), no merge, exit 4" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"reason\":\"ruling_unread\"" "$2"' _ "$R_RC" "$WORK/r1-log.out"
+check "R1. no merge call was made" sh -c '! docker exec "$1" grep -q "^PUT" /tmp/fake-gh.log' _ "$NAME"
+check "R1. the ruling stays unread in comments.json" \
+    sh -c "docker exec -u driver '$NAME' cat $STATE/comments.json | tr -d ' \n' | grep -q '\"id\":101,.*\"read\":false'"
+
+# R2: the same, and after the session the receipt names the ruling and the branch's head: the
+# ruling is read and the area merges (the stop area written during the session then stops).
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_comments 1 "[$RULING,$RECEIPT]" '[]'
+r_run r2 stop-area
+check "R2. a session with a valid receipt: the ruling read, PR #12 merged, area_built, exit 0" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"event\":\"area_built\"" "$2"' _ "$R_RC" "$WORK/r2-log.out"
+check "R2. exactly the merge call was made" r_merged
+
+# R3: the owner's own edit of a read ruling does not stop the run: comments_updated, then the
+# gate holds it (no session left: exit 4).
+r_reset 8
+r_record true
+r_comments 0 "[$(r_comment 101 owner 'Withdrawn: ignore this ruling.' '"2026-12-02T10:00:00Z"' "[{\"id\":\"E1\",\"editor\":$(r_user owner)},{\"id\":\"E2\",\"editor\":$(r_user owner)}]")]" '[]'
+r_run r3
+check "R3. the owner's own edit: comments_updated and ruling_unread, no stop for the owner, exit 4" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"event\":\"comments_updated\"" "$2" && grep -q "\"reason\":\"ruling_unread\"" "$2" && ! grep -q "\"event\":\"stopped_for_owner\"" "$2"' _ "$R_RC" "$WORK/r3-log.out"
+
+# R4: a recorded ruling gone with no event (read again twice, a minute apart): the run stops
+# (comments_changed), no session; accept comments clears it, and the next run goes on.
+r_reset 8
+r_record true
+r_comments 0 '[]' '[]'
+r_run r4
+check "R4. a ruling gone, no event: stopped_for_owner comments_changed, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && grep "\"reason\":\"comments_changed\"" "$2" | grep -q "GitHub keeps none" && ! grep -q "\"event\":\"session_started\"" "$2"' \
+    _ "$R_RC" "$WORK/r4-log.out"
+r_accept r4-accept y
+check "R4. accept comments shows it gone, saves on y (comments_accepted), and the ruling is no longer recorded" \
+    sh -c '[ "$1" = 0 ] && grep -q "comment 101 is gone" "$2" && docker exec -u driver "$3" grep -q "\"event\":\"comments_accepted\"" '"$STATE"'/driver.log && ! docker exec -u driver "$3" grep -qE "\"id\": ?101[,}]" '"$STATE"'/comments.json' \
+    _ "$R_ACC" "$WORK/r4-accept.out" "$NAME"
+r_run r4-after
+check "R4. after accepting, the run no longer stops for it: area 00 merges, then area 01 has no session left (exit 4)" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"event\":\"area_built\"" "$2" && ! grep -q "\"event\":\"stopped_for_owner\"" "$2"' _ "$R_RC" "$WORK/r4-after-log.out"
+
+# R5: a recorded ruling deleted by another account (an event): the run stops at once; accept
+# comments clears it.
+r_reset 8
+r_record true
+r_comments 0 '[]' "[{\"id\":\"CDE_1\",\"actor\":$(r_user driver-bot),\"deletedCommentAuthor\":$(r_user owner)}]"
+r_run r5
+check "R5. a ruling deleted by another account: comments_changed naming driver-bot, exit 3" \
+    sh -c '[ "$1" = 3 ] && grep "\"reason\":\"comments_changed\"" "$2" | grep -q "driver-bot deleted a comment of owner"' _ "$R_RC" "$WORK/r5-log.out"
+r_accept r5-no n
+check "R5. accept comments answered n saves nothing" \
+    sh -c '[ "$1" != 0 ] && docker exec -u driver "$2" grep -qE "\"id\": ?101[,}]" '"$STATE"'/comments.json' _ "$R_ACC" "$NAME"
+r_accept r5-accept y
+r_run r5-after
+check "R5. accepted, the next run no longer stops for it (exit 4)" \
+    sh -c '[ "$1" = 0 ] && [ "$2" = 4 ] && ! grep -q "\"event\":\"stopped_for_owner\"" "$3"' _ "$R_ACC" "$R_RC" "$WORK/r5-after-log.out"
+
+as_root 'rm -rf /usr/local/lib/fake-gh/rulings; loginctl disable-linger driver'
+as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml"
+check "R. after the R rows: no process of builder" no_builder_processes
 # The sessions' mount point, made by the unit, is removed as after the N rows.
 as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"

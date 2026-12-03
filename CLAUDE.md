@@ -70,7 +70,8 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
 - **Subcommands, in the sentence form** (a command with more than one mode names it, no default
   mode; the build after the mode; value options as long flags only): `run background|foreground`,
   `log show|follow`, `watch text|raw`, `stop session|area|abort|clear|status`, `stage config`,
-  `accept config`, `accept claude-version` (root only), `grant sessions`, `list`, `status` (with
+  `accept config`, `accept claude-version` (root only), `accept comments` (the owner confirms a
+  change to their comments by someone else, 0.2.0), `grant sessions`, `list`, `status` (with
   `--json`), `rulings`, `events`, `init config ask|file` (a guided wizard), `init accounts`, `init
   units`, `init credentials`, `init settings` (all root only), `doctor` (checks), `setup`
   (**prints** instructions, never acts), `runbook` (**prints** a runbook skeleton, never acts), and

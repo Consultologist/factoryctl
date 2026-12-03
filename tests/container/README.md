@@ -276,3 +276,27 @@ it. The stub's actions print what the session sees of `/etc/claude-code`.
   to the server as `builder`, `sudo -n`, the session socket and `systemd-run` on the system
   manager. Each must be refused, with no crontab or `at` job left. The user manager, lingering and
   the system bus are the 0.2.0 plan's Task 17.
+
+## The rulings rows (0.2.0, Task 14: R1 to R5)
+
+After the L rows, `run foreground m39` as D7's row runs it (the stand-in `gh`, lingering, a pending
+accept request so preflight asks no doctor), with the stub's actions `true` (the session exits 0).
+GitHub's stand-in then also answers area 00's issue #50, its PR #12 passing every other rule, the
+area branch's head, the merge and the marking, and the one GraphQL read (`gh api graphql`): the
+comments come from `rulings/c-<stage>.json`, `<stage>` the sessions ended since the row began
+(counted in the driver's log). Each row starts with no `comments.json` or `after-session.json`, and
+area 00's sessions used set so the run ends where the row needs it.
+
+- **R1** the owner's ruling, one session left; the session leaves no receipt (read again twice, a
+  minute apart): the gate holds the PR (`ruling_unread`), no merge call, exit 4, and the ruling is
+  still unread in `comments.json`.
+- **R2** the same, and after the session the session account's receipt names the ruling and the
+  branch's head: the PR is merged (`area_built`); the `stop area` written during the session ends
+  the run, exit 0.
+- **R3** a read ruling edited by the owner: `comments_updated` and `ruling_unread`, no stop.
+- **R4** a read ruling gone with no deletion event (read again twice): `comments_changed`, saying
+  GitHub keeps no event for an author's own deletion, exit 3, no session; `accept comments m39 00`
+  at a pseudo-terminal (`y`) removes it (`comments_accepted`), and the next run merges.
+- **R5** a read ruling deleted by another account (a `CommentDeletedEvent`): `comments_changed` at
+  once, naming who; `accept comments` answered `n` saves nothing; `y` accepts it, and the next run
+  no longer stops.

@@ -83,6 +83,7 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl stage config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the staged copy of the template, in the driver's state |
 | `factoryctl accept config <build>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; with a staged copy, at a terminal | the template (a staged copy, installed by the root step) and the baseline, at the next session |
 | `factoryctl accept claude-version <build>` | anyone; **off since 0.2.0**: refuses for everyone, exit 1 | no |
+| `factoryctl accept comments <build> <area>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; at a terminal; refused while a driver runs | the record of the owner's comments (`comments.json`), on confirmation |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
 | `factoryctl list [--json]` | anyone | no |
 | `factoryctl init config ask <build>` | root (`sudo`); needs a terminal | `/etc/factoryctl/builds/<build>.toml` |
@@ -547,6 +548,27 @@ it this way.
 
 Accepting is a safety decision, so it is its own command, never an option of `run`. `accept` is a
 verb that can take more objects.
+
+## `factoryctl accept comments <build> <area>`
+
+**Decided (the owner, 2026-12-01; 0.2.0, Task 14).** The owner confirms a change to their comments
+that stopped the run (`comments_changed`, [06](06-safety.md#rulings)). As the driver user, at a
+terminal only, and refused while a driver runs: it holds the run lock throughout. It shows each
+change that stops: the comment's id and link, who did it if GitHub names them, the recorded text if
+there is one, and the present text or "deleted", with control characters made visible. A missing
+comment is removed once accepted, so its ruling no longer holds a merge, and it says so before it
+asks; a replaced or missing issue is shown with the recorded rulings it drops. It asks `Accept these
+changes? [y/N]`, then reads GitHub again and **saves only if it is exactly what was shown**. An edited
+comment becomes known and **unread** (a session must read it), the accepted deletion events are
+recorded, and a new issue's comments are all unread. It writes `comments_accepted` (ids only).
+Nothing changed: it says so and saves nothing. A comment with 100 edits or more cannot be accepted
+(who edited it can no longer be told): the owner posts the ruling anew, deletes that comment, and
+accepts that it has gone. Several issues for the area, or a closed one, are not settled here: close
+or retitle all but one, or reopen it.
+
+Its help says: if you did not expect the change, do not accept it. Look at what the session did,
+put the comment right, then accept that. Putting it right does not remove the other account's edit
+from GitHub's history, so it still needs accepting.
 
 ## `factoryctl accept claude-version <build>`
 

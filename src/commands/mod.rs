@@ -2,6 +2,7 @@
 //! a writer, and everything it needs from the system is passed in, so tests use fakes.
 
 pub mod accept;
+pub mod accept_comments;
 pub mod accept_version;
 pub mod grant;
 pub mod info;
