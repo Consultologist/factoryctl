@@ -740,6 +740,31 @@ fn claude_not_a_version_fails() {
     }
 }
 
+/// A copy of Claude Code at /usr/local/bin/claude (where 0.1.0's step put it): a `!`, since the
+/// session's `PATH` puts /usr/local/bin first (review R1-17). A link there counts too.
+#[test]
+fn local_bin_claude_warns() {
+    let w = World::new();
+    w.dir("/usr/local/bin", 0o755);
+    w.file("/usr/local/bin/claude", "x", 0o755);
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert_pass(&out, "tools");
+    assert_warn(
+        &out,
+        "tools",
+        &[
+            "/usr/local/bin/claude",
+            "sudo rm /usr/local/bin/claude",
+            "PATH",
+        ],
+    );
+    std::fs::remove_file(w.at("/usr/local/bin/claude")).unwrap();
+    std::os::unix::fs::symlink("/nowhere", w.at("/usr/local/bin/claude")).unwrap();
+    let (out, _) = w.rows();
+    assert_warn(&out, "tools", &["/usr/local/bin/claude"]);
+}
+
 #[test]
 fn claude_cannot_run_fails() {
     let mut w = World::new();

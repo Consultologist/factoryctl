@@ -329,3 +329,29 @@ Claude Code's own wait, `CLAUDE_CODE_RETRY_WATCHDOG=1` (factoryctl does not set 
 
 *To verify* for real: a five-hour limit, a limit with extra usage off, a spend limit with no plan
 limit behind it, `account_on_hold`, and how long a limit session takes through the real service.
+
+## Anthropic's apt repository, and a held `claude-code`, 2026-12-03 (0.2.0, Task 13)
+
+**Checked against the docs** (`code.claude.com/docs/en/setup.md`, "Install with Linux package
+managers", apt tab, 2026-12-03): the key is at `https://downloads.claude.ai/keys/claude-code.asc`;
+"The only fingerprint gpg prints should be `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE`"; the stable
+channel's line is `deb [signed-by=/etc/apt/keyrings/claude-code.asc]
+https://downloads.claude.ai/claude-code/apt/stable stable main`, written to
+`/etc/apt/sources.list.d/claude-code.list`; "Package manager installations do not auto-update
+through Claude Code". `setup`'s step 7 quotes these.
+
+**Tested** in a container from `factoryctl-session-test` (Ubuntu 26.04.1, apt 3.2.1), with
+`--network none`: two fake `claude-code` packages (`2.1.330-1` and `2.1.340-1`) built with
+`dpkg-deb` in a local `file:` repository; `2.1.330-1` installed with `=2.1.330-1`, then
+`apt-mark hold claude-code`.
+
+| Command | What happened |
+|---|---|
+| `apt upgrade`, `apt full-upgrade` (no package named) | kept at `2.1.330-1`, held |
+| `apt install claude-code`, `apt upgrade claude-code` (`apt` and `apt-get`), with `-y` | refused: "Held packages were changed and -y was used without --allow-change-held-packages"; kept |
+| the same without `-y`, answered `y` | "Changing held packages" and `Continue? [Y/n]` (yes by default), then **upgraded to `2.1.340-1`, and the hold was gone** (`apt-mark showhold` empty) |
+| `apt install claude-code=2.1.340-1`, answered `y` | the same: upgraded, the hold gone |
+
+So naming a held package upgrades it after one question, and drops the hold, even with
+`=<version>`: step 7 says never to name it without `=<version>`, and to hold it again after a
+change. Only `dpkg`, `dpkg-deb`, `apt-get`, `apt` and `apt-mark` were used, nothing downloaded.

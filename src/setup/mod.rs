@@ -530,7 +530,7 @@ mod tests {
             + 1;
         let claude = steps
             .iter()
-            .find(|s| s.title == "Claude Code, root-owned")
+            .find(|s| s.title == "Claude Code, from Anthropic's apt package")
             .unwrap();
         let text: Vec<String> = claude
             .lines
@@ -555,7 +555,7 @@ mod tests {
             "The admin's sudo",
             "SSH",
             "Git ignores bare repositories",
-            "Claude Code, root-owned",
+            "Claude Code, from Anthropic's apt package",
             "The credentials: tokens and keys",
             "The checkouts, and the driver user's read access",
             "The managed settings",
@@ -730,6 +730,7 @@ mod tests {
             "email=",
             "(umask ",
             "sysctl ",
+            "k=",
         ];
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {

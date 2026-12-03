@@ -1452,7 +1452,7 @@ signing key); a test pins that every such block has one.
 | 4 | The admin's sudo (the cloud-init rule and `visudo -c`, printed: a mistake locks the admin out) | `sudo`, `cloud-init sudo rule` |
 | 5 | SSH (only the driver user, from `localhost`: looks first, keeps a copy in `/root/ssh-before-<build>/` and prints the line that puts it back; on a server that has SSH settings, guided `sudoedit` edits, never a generated command; on a new server, the three files; both end with `sudo sshd -t && sudo systemctl reload ssh`, the driver's key file and a new login) | `ssh` |
 | 6 | Git ignores bare repositories | `git system config` |
-| 7 | Claude Code, root-owned | `tools`, `claude version` |
+| 7 | Claude Code, from Anthropic's apt package (a look for a line already there first; the key installed only if it is Anthropic's one key; the stable channel's line; the newest tested version pinned with `=<version>` and held; never named in `apt install` or `apt upgrade` without `=<version>`; one program for the whole server) | `tools`, `claude version` |
 | 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
 | 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
 | 10 | The managed settings (before the units, so the socket never opens before the build's settings exist) | `managed settings`, `settings folder`, `session settings` |

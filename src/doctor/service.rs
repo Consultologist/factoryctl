@@ -362,15 +362,32 @@ fn tools(sys: &Sys, r: &mut Report) {
     for (tool, p) in problems {
         let hint = if tool == probe::CLAUDE {
             format!(
-                "Install Claude Code from the package (`sudo apt install claude-code` puts it at \
-                 {tool}), or fix the owner or mode named."
+                "Install Claude Code from Anthropic's package ({} puts it at {tool}; setup's \
+                 step 7), or fix the owner or mode named.",
+                claude_version::install_line()
             )
         } else {
             "Reinstall the tool root-owned, or fix the owner or mode named.".to_string()
         };
         r.fail("tools", &format!("{p}. {hint}"));
     }
+    // A copy where 0.1.0's step put it would run before the package's: the session's PATH puts
+    // /usr/local/bin first (review R1-17). A link counts too.
+    if std::fs::symlink_metadata(sys.at(LOCAL_CLAUDE)).is_ok() {
+        r.warn(
+            "tools",
+            &format!(
+                "{LOCAL_CLAUDE} exists, and a session's PATH puts /usr/local/bin before /usr/bin, \
+                 so a claude run by name is that one, not {}. Once nothing else uses it: sudo rm \
+                 {LOCAL_CLAUDE}",
+                probe::CLAUDE
+            ),
+        );
+    }
 }
+
+/// Where factoryctl 0.1.0's setup put Claude Code; nothing should be there since 0.2.0.
+const LOCAL_CLAUDE: &str = "/usr/local/bin/claude";
 
 fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     claude_version_row(sys, r);

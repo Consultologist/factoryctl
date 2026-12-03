@@ -1021,9 +1021,11 @@ runs ([04](04-commands.md#factoryctl-session)):
   and not writable by group or others; a tool that is a link must be root's, at most 8 hops, each
   target and its folders checked the same way. `PATH` is `/usr/local/bin:/usr/bin`, so nothing in
   the home is ever run by name. **A tool must be a compiled program:** a file starting with `#!` is
-  refused, naming it, since its interpreter would run unchecked (**Decided**, plan 3c build, 2026-11-24). `claude` must be
-  root-owned outside the home (*to verify*: how its
-  native single binary is installed so, [10](10-open-questions.md#still-to-test));
+  refused, naming it, since its interpreter would run unchecked (**Decided**, plan 3c build, 2026-11-24). `claude` is
+  root-owned outside the home: Anthropic's `claude-code` apt package installs it at `/usr/bin/claude`,
+  pinned to a tested version and held (**Decided**, 2026-11-28; tested versions only, 2026-12-01;
+  `setup`'s step 7), and `doctor`'s `tools` row shows a `!` while a copy is left at
+  `/usr/local/bin/claude`, which `PATH` would find first;
 - **checks the home is the unit's tmpfs** (its file system type) and holds only the mount points,
   so a wrongly rendered unit never fills or runs in the real home;
 - **fills the home** from the template, by the link rule (no link into or above a persistent

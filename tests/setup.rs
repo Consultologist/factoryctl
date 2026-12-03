@@ -58,7 +58,7 @@ fn setup_without_build_lists_all_titles() {
         "The admin's sudo",
         "SSH",
         "Git ignores bare repositories",
-        "Claude Code, root-owned",
+        "Claude Code, from Anthropic's apt package",
         "The credentials: tokens and keys",
         "The checkouts, and the driver user's read access",
         "The managed settings",

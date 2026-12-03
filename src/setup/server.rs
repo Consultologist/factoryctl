@@ -270,25 +270,62 @@ pub fn steps(v: &Values) -> Vec<Step> {
         check: Check::Rows(vec!["git system config"]),
     };
 
-    let claude = Step {
-        title: "Claude Code, root-owned".to_string(),
-        lines: vec![
-            text(&format!(
-                "Claude Code's native binary goes at {CLAUDE}, owned by root, at a version this factoryctl was tested with ({}): only those run.",
-                crate::claude_version::tested_list()
-            )),
-            text(
-                "Its folders must not be writable by group or others, so a session cannot replace it.",
-            ),
-            text(&format!(
-                "How to install it as root is to verify ({}); auto-update goes off in step 10.",
-                doc("10-open-questions.md")
-            )),
-        ],
-        check: Check::Rows(vec!["tools", "claude version"]),
-    };
+    let claude = claude_step();
 
     vec![accounts, sudo, ssh, git, claude]
+}
+
+/// Step 7: Claude Code from Anthropic's apt package, at the newest tested version, held there
+/// (review D5). Anthropic's lines are quoted from https://code.claude.com/docs/en/setup.md
+/// ("Install with Linux package managers", apt; checked 2026-12-03): the key's URL, the stable
+/// channel's line and the key's fingerprint, "the only fingerprint gpg prints". What apt does with
+/// a held package named in `apt install` or `apt upgrade` was seen in a container on 2026-12-03
+/// (apt 3.2.1, Ubuntu 26.04; reference/claude-code-notes.md).
+fn claude_step() -> Step {
+    let apt = crate::claude_version::newest().apt;
+    // The key is fetched to a file and installed only when gpg shows exactly one primary key
+    // there, with Anthropic's fingerprint (review R1-10): a second key, another key alone or an
+    // empty file stops the chain before `install`.
+    let key = concat!(
+        "k=$(mktemp) && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$k\"",
+        " && [ \"$(gpg --show-keys --with-colons \"$k\" | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\"",
+        " = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
+        " && sudo install -m 0644 \"$k\" /etc/apt/keyrings/claude-code.asc",
+    );
+    Step {
+        title: "Claude Code, from Anthropic's apt package".to_string(),
+        lines: vec![
+            text(&format!(
+                "Claude Code comes from Anthropic's apt repository, on its stable channel, at a version this factoryctl was tested with ({}): only those run. The package puts one program at {CLAUDE}, owned by root. A package install never updates itself, and auto-update goes off in step 10.",
+                crate::claude_version::tested_list()
+            )),
+            text("A look first: is Anthropic's repository listed already?"),
+            cmd("grep -rn downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/".to_string()),
+            text(
+                "If a line for the stable channel with signed-by=/etc/apt/keyrings/claude-code.asc is there already, keep it and skip the next two commands; any other line for that repository (another channel, or another signed-by) is removed first: a second one with another signed-by stops apt reading its sources.",
+            ),
+            text(
+                "Anthropic's signing key, fetched to a file and installed only if it holds that one key and no other: 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE, the only fingerprint Anthropic's setup page allows. If nothing is installed, the file is not that key: stop there.",
+            ),
+            cmd(key.to_string()),
+            text("The repository, on the stable channel, as Anthropic's setup page gives it."),
+            cmd("echo \"deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main\" | sudo tee /etc/apt/sources.list.d/claude-code.list".to_string()),
+            text("The versions it offers, then the tested one, held there."),
+            cmd("sudo apt update && apt-cache madison claude-code".to_string()),
+            cmd(format!("sudo apt install claude-code={apt}")),
+            cmd("sudo apt-mark hold claude-code".to_string()),
+            text(
+                "Never run apt install claude-code or apt upgrade claude-code without =<version>. Naming a held package changes it after one question (Continue? [Y/n], yes by default) and drops the hold: without =<version>, to the newest the channel offers. After a change to a listed version with =<version>, hold it again. A plain apt upgrade leaves it held. A newer Claude Code runs only with a factoryctl release that lists it.",
+            ),
+            text(
+                "Claude Code is one program for the whole server: anything else that runs claude (another build tool, your own account) gets the same version. Change it only when nothing uses it.",
+            ),
+            text(
+                "A copy placed at /usr/local/bin/claude before (factoryctl 0.1.0's step) would run first, since the session's PATH puts /usr/local/bin first: once nothing else uses it, sudo rm /usr/local/bin/claude. doctor shows a ! while it is there.",
+            ),
+        ],
+        check: Check::Rows(vec!["tools", "claude version"]),
+    }
 }
 
 /// Step 12: `None` when the build has no read-only source to own.
@@ -380,7 +417,7 @@ mod tests {
                 "The admin's sudo",
                 "SSH",
                 "Git ignores bare repositories",
-                "Claude Code, root-owned"
+                "Claude Code, from Anthropic's apt package"
             ]
         );
     }
@@ -823,5 +860,197 @@ mod tests {
     fn caches_placeholder() {
         let step = caches(&Values::placeholders()).unwrap();
         assert!(commands(&step).iter().all(|x| x.contains("<source>")));
+    }
+
+    fn claude_step(v: &Values) -> Step {
+        steps(v)
+            .into_iter()
+            .find(|s| s.title == "Claude Code, from Anthropic's apt package")
+            .expect("the Claude Code step")
+    }
+
+    /// The key's chain, as printed: fetched, checked to be Anthropic's one key, then installed.
+    const KEY_CHAIN: &str = concat!(
+        "k=$(mktemp) && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$k\"",
+        " && [ \"$(gpg --show-keys --with-colons \"$k\" | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\"",
+        " = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
+        " && sudo install -m 0644 \"$k\" /etc/apt/keyrings/claude-code.asc",
+    );
+
+    /// Step 7 (review D5): a look first, Anthropic's key checked before it is installed, the
+    /// stable channel's line, the tested version pinned and held, then the warnings.
+    #[test]
+    fn claude_step_installs_from_apt() {
+        let apt = crate::claude_version::newest().apt;
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = claude_step(&v);
+            assert_eq!(
+                commands(&s),
+                [
+                    "grep -rn downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/",
+                    KEY_CHAIN,
+                    "echo \"deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main\" | sudo tee /etc/apt/sources.list.d/claude-code.list",
+                    "sudo apt update && apt-cache madison claude-code",
+                    &format!("sudo apt install claude-code={apt}"),
+                    "sudo apt-mark hold claude-code",
+                ]
+            );
+            let all: Vec<String> = s
+                .lines
+                .iter()
+                .map(|l| match l {
+                    Line::Command(c) | Line::Text(c) => c.clone(),
+                })
+                .collect();
+            let at = |needle: &str| {
+                all.iter()
+                    .position(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("no line with {needle:?} in {all:?}"))
+            };
+            // The rule for a line already there comes after the look and before the key.
+            let rule = at("keep it and skip the next two commands");
+            assert!(at("grep -rn downloads.claude.ai") < rule && rule < at("k=$(mktemp)"));
+            let r = &all[rule];
+            for n in [
+                "stable",
+                "signed-by=/etc/apt/keyrings/claude-code.asc",
+                "another channel, or another signed-by",
+                "is removed first",
+                "stops apt reading its sources",
+            ] {
+                assert!(r.contains(n), "{n:?} not in {r}");
+            }
+            // The tested versions are named, and the warnings come after the hold.
+            assert!(
+                all[0].contains(&crate::claude_version::tested_list()),
+                "{}",
+                all[0]
+            );
+            let never = at(
+                "Never run apt install claude-code or apt upgrade claude-code without =<version>",
+            );
+            assert!(at("sudo apt-mark hold claude-code") < never);
+            for n in [
+                "A plain apt upgrade leaves it held.",
+                "A newer Claude Code runs only with a factoryctl release that lists it",
+            ] {
+                assert!(all[never].contains(n), "{n:?} not in {}", all[never]);
+            }
+            let one = at("Claude Code is one program for the whole server");
+            assert!(
+                all[one].contains("anything else that runs claude (another build tool, your own account) gets the same version. Change it only when nothing uses it."),
+                "{}",
+                all[one]
+            );
+            assert!(at("/usr/local/bin/claude") > 0);
+            match &s.check {
+                Check::Rows(r) => assert_eq!(r, &["tools", "claude version"]),
+                Check::Not(_) => panic!("doctor checks Claude Code"),
+            }
+        }
+    }
+
+    /// Runs the printed key chain on files made here: the download becomes a copy of a test file,
+    /// the install a copy to a test path. Anthropic's key cannot be made here, so the key made
+    /// for "Anthropic's" has its fingerprint put in the chain's place (after checking the printed
+    /// chain names Anthropic's).
+    #[test]
+    fn key_check_rows() {
+        let printed = commands(&claude_step(&fixture_values()))[1].to_string();
+        assert_eq!(printed, KEY_CHAIN);
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let gnupg = |home: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("gpg")
+                .env("GNUPGHOME", home)
+                .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "gpg {args:?}: {out:?}");
+            out.stdout
+        };
+        // Two keys, each in its own keyring, exported armoured.
+        let mut fprs = Vec::new();
+        for name in ["a", "b"] {
+            let home = d.join(format!("g{name}"));
+            std::fs::create_dir(&home).unwrap();
+            std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+            gnupg(
+                &home,
+                &[
+                    "--quick-gen-key",
+                    &format!("{name} <{name}@example.invalid>"),
+                    "ed25519",
+                    "sign",
+                    "never",
+                ],
+            );
+            let armoured = gnupg(&home, &["--export", "--armor"]);
+            std::fs::write(d.join(format!("{name}.asc")), &armoured).unwrap();
+            let cols = String::from_utf8(gnupg(&home, &["--list-keys", "--with-colons"])).unwrap();
+            let fpr = cols
+                .lines()
+                .find(|l| l.starts_with("fpr:"))
+                .and_then(|l| l.split(':').nth(9))
+                .unwrap()
+                .to_string();
+            fprs.push(fpr);
+            let _ = std::process::Command::new("gpgconf")
+                .env("GNUPGHOME", &home)
+                .args(["--kill", "gpg-agent"])
+                .status();
+        }
+        let both = [
+            std::fs::read(d.join("a.asc")).unwrap(),
+            std::fs::read(d.join("b.asc")).unwrap(),
+        ]
+        .concat();
+        std::fs::write(d.join("both.asc"), both).unwrap();
+        std::fs::write(d.join("empty.asc"), "").unwrap();
+        let check_home = d.join("gcheck");
+        std::fs::create_dir(&check_home).unwrap();
+        std::fs::set_permissions(
+            &check_home,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+
+        let chain = printed
+            .replace(
+                "curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$k\"",
+                "cp \"$SRC\" \"$k\"",
+            )
+            .replace(
+                "sudo install -m 0644 \"$k\" /etc/apt/keyrings/claude-code.asc",
+                "cp \"$k\" \"$DEST\"",
+            )
+            .replace("31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE", &fprs[0]);
+        assert!(
+            !chain.contains("sudo") && !chain.contains("curl"),
+            "{chain}"
+        );
+        for (src, installed) in [
+            ("a.asc", true),
+            ("both.asc", false),
+            ("b.asc", false),
+            ("empty.asc", false),
+        ] {
+            let dest = d.join(format!("installed-{src}"));
+            let st = std::process::Command::new("/usr/bin/sh")
+                .args(["-c", &chain])
+                .env("GNUPGHOME", &check_home)
+                .env("SRC", d.join(src))
+                .env("DEST", &dest)
+                .status()
+                .unwrap();
+            assert_eq!(st.success(), installed, "{src}");
+            assert_eq!(dest.exists(), installed, "{src}");
+        }
+        let _ = std::process::Command::new("gpgconf")
+            .env("GNUPGHOME", &check_home)
+            .args(["--kill", "gpg-agent"])
+            .status();
     }
 }
