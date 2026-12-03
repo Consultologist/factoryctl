@@ -2276,6 +2276,57 @@ fn playwright_browsers_folder_checked_at_every_session() {
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    // Links in it (Fix round 2, I3): one resolving inside passes; out, by an absolute or a `..`
+    // text, through a chain, or dangling: refused, naming the link and its target.
+    let shell = browsers.join("chromium-1/chrome-linux");
+    symlink("chrome", shell.join("inside")).unwrap();
+    symlink("chromium-1", browsers.join("alias")).unwrap();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    let outside = w
+        .tmp
+        .path()
+        .join("home/builder/.cache/ms-playwright/chromium-1140");
+    fs::create_dir_all(&outside).unwrap();
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "an absolute link out",
+            outside.display().to_string(),
+            "outside the folder",
+        ),
+        (
+            "a relative .. link out",
+            "../../home/builder/.cache".to_string(),
+            "outside the folder",
+        ),
+        (
+            "a chain ending outside",
+            "../hop".to_string(),
+            "outside the folder",
+        ),
+        ("a dangling link", "missing".to_string(), "does not resolve"),
+    ];
+    // A chain: the link leads to another link, outside the folder, that leads out.
+    symlink(&outside, w.tmp.path().join("opt/hop")).unwrap();
+    for (name, target, part) in rows {
+        let link = browsers.join("chromium-1140");
+        symlink(&target, &link).unwrap();
+        let got = w.run();
+        assert!(
+            got.0
+                .contains(&format!("chromium-1140 is a link to {target}"))
+                && got.0.contains(part),
+            "{name}: {got:?}"
+        );
+        assert_refused(&got, part);
+        fs::remove_file(&link).unwrap();
+    }
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    // A link loop: refused.
+    symlink("loop-b", browsers.join("loop-a")).unwrap();
+    symlink("loop-a", browsers.join("loop-b")).unwrap();
+    assert_refused(&w.run(), "does not resolve");
+    fs::remove_file(browsers.join("loop-a")).unwrap();
+    fs::remove_file(browsers.join("loop-b")).unwrap();
     // The folder itself a link: refused.
     fs::rename(&browsers, w.tmp.path().join("opt/real")).unwrap();
     symlink("real", &browsers).unwrap();

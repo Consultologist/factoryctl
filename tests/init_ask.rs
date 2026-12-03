@@ -7,7 +7,7 @@ use factoryctl::init::config_ask;
 use factoryctl::init::install::{Installed, Target};
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The M39 answers, keyed by question key. A multi-line answer carries its own terminator.
 fn m39() -> BTreeMap<String, String> {
@@ -61,6 +61,9 @@ fn m39() -> BTreeMap<String, String> {
         ),
         ("home.binds", "/home/builder/Projects\n\n"),
         ("home.read_only_binds", "\n"),
+        ("home.uses_playwright", "no"),
+        // Asked only after `yes`.
+        ("home.playwright_browsers_path", "/opt/ms-playwright"),
         (
             "content_repositories",
             "Consultologist/consultologist-package-format = /home/builder/Projects/consultologist-package-format\n\
@@ -88,12 +91,14 @@ fn m39() -> BTreeMap<String, String> {
 /// answers lack is a test error. `skip` leaves a key out of the script.
 fn script(build: &str, answers: &BTreeMap<String, String>) -> String {
     let mut s = String::new();
-    let asked_ntfy = answers.get("notify.method").map(String::as_str) == Some("ntfy");
     for q in questions(build) {
         if q.fixed {
             continue;
         }
-        if q.key.starts_with("notify.") && q.key != "notify.method" && !asked_ntfy {
+        // Asked only after its answer (the ntfy fields, the Playwright path).
+        if let Some((key, want)) = q.only_if
+            && answers.get(key).map(String::as_str) != Some(want)
+        {
             continue;
         }
         let a = answers
@@ -859,4 +864,59 @@ fn duplicate_and_bad_credential_ids_asked_again() {
             "{want}"
         );
     }
+}
+
+/// The Playwright question (the owner, 2026-12-02): yes/no with no default; `yes` asks the path,
+/// checked by the config loader's rule (a bad one asked again); `no` writes no key.
+#[test]
+fn playwright_asked_only_on_yes() {
+    // No: the key is absent.
+    let text = render_m39();
+    assert!(!text.contains("playwright_browsers_path"), "{text}");
+    let c = parse_build("m39", &text, Path::new("x")).unwrap();
+    assert_eq!(c.home.playwright_browsers_path, None);
+    // Yes and a good path: written, and the config loads with it.
+    let mut a = m39();
+    a.insert("home.uses_playwright".into(), "yes".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    let text = render("m39", &r.unwrap());
+    assert!(
+        text.contains("playwright_browsers_path = \"/opt/ms-playwright\""),
+        "{text}"
+    );
+    let c = parse_build("m39", &text, Path::new("x")).unwrap();
+    assert_eq!(
+        c.home.playwright_browsers_path,
+        Some(PathBuf::from("/opt/ms-playwright"))
+    );
+    // Yes and bad paths: each explained and asked again, then a good one taken.
+    for bad in [
+        "opt/ms-playwright",
+        "/home/builder/.cache/ms-playwright",
+        "/opt/../tmp/x",
+        "/opt/ms playwright",
+    ] {
+        let mut a = m39();
+        a.insert("home.uses_playwright".into(), "yes".into());
+        a.insert(
+            "home.playwright_browsers_path".into(),
+            format!("{bad}\n/opt/ms-playwright"),
+        );
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        let text = render("m39", &r.unwrap_or_else(|e| panic!("{bad}: {e}")));
+        assert!(
+            out.contains("home.playwright_browsers_path"),
+            "{bad}: no reason given:\n{out}"
+        );
+        assert!(
+            text.contains("playwright_browsers_path = \"/opt/ms-playwright\""),
+            "{bad}: {text}"
+        );
+    }
+    // No default: an empty answer to the yes/no question is asked again.
+    let mut a = m39();
+    a.insert("home.uses_playwright".into(), "\nno".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok(), "{out}");
+    assert!(out.contains("An answer is needed."), "{out}");
 }

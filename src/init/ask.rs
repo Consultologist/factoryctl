@@ -438,6 +438,13 @@ fn check_ro_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(),
     config::check_read_only_bind(k, v, &home, &answered_binds(c, &home), &earlier).map(|_| ())
 }
 
+/// `home.playwright_browsers_path`, by the config loader's rule
+/// ([`config::check_playwright_browsers_path`]) against the build user's home answered.
+fn check_playwright_browsers_path(s: &str, c: &Ctx) -> Result<(), String> {
+    let home = build_home(c)?;
+    config::check_playwright_browsers_path(s, &home).map(|_| ())
+}
+
 /// The questions, in docs/04's order, with every required key of docs/05 covered.
 pub fn questions(build: &str) -> Vec<Question> {
     let d = |s: String| Default::Derived(s);
@@ -490,6 +497,21 @@ pub fn questions(build: &str) -> Vec<Question> {
             Default::None,
             Kind::Pairs(check_ro_pair),
         ),
+        q(
+            "home.uses_playwright",
+            "Does the build run Playwright's browsers (a root-owned copy, set as PLAYWRIGHT_BROWSERS_PATH in the session's unit)",
+            Default::None,
+            Kind::Choice(&["yes", "no"]),
+        ),
+        Question {
+            only_if: Some(("home.uses_playwright", "yes")),
+            ..q(
+                "home.playwright_browsers_path",
+                "The folder of Playwright's browsers, absolute, root-owned, outside the build user's home (/opt/ms-playwright)",
+                Default::None,
+                Kind::Text(check_playwright_browsers_path),
+            )
+        },
         q(
             "build.checkout",
             "The main checkout, absolute, in a persistent folder of the build user's home",
@@ -995,7 +1017,13 @@ const LAYOUT: &[(&str, &[&str])] = &[
     ("sessions", &["max_sessions", "wait_minutes", "claude_args"]),
     (
         "home",
-        &["credentials", "deploy_keys", "binds", "read_only_binds"],
+        &[
+            "credentials",
+            "deploy_keys",
+            "binds",
+            "read_only_binds",
+            "playwright_browsers_path",
+        ],
     ),
     ("content_repositories", &[]),
     (

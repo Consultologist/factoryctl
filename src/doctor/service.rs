@@ -274,7 +274,8 @@ fn playwright_browsers(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             NAME,
             &format!(
                 "{}. Make it root's and not writable by group or others: sudo chown -R \
-                 root:root {shown}; sudo chmod -R go-w {shown}.",
+                 root:root {shown}; sudo chmod -R go-w {shown}; and leave no link in it that \
+                 leads outside it (copy the target in).",
                 logical(sys, &e)
             ),
         ),

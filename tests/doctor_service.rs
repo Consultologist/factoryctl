@@ -485,6 +485,27 @@ fn playwright_browsers_row() {
             .any(|l| l == "✓ playwright browsers: /opt/ms-playwright"),
         "{out}"
     );
+    // A link inside passes; a link out (an M39 move) fails, naming it (Fix round 2, I3).
+    symlink("chrome", w.at("/opt/ms-playwright/chromium-1/shell")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    w.dir("/home/builder/.cache/ms-playwright/chromium-1140", 0o755);
+    symlink(
+        w.at("/home/builder/.cache/ms-playwright/chromium-1140"),
+        w.at("/opt/ms-playwright/chromium-1140"),
+    )
+    .unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "playwright browsers",
+        &[
+            "/opt/ms-playwright/chromium-1140 is a link to",
+            "outside the folder",
+        ],
+    );
+    fs::remove_file(w.at("/opt/ms-playwright/chromium-1140")).unwrap();
     w.chmod("/opt/ms-playwright/chromium-1/chrome", 0o757);
     let (out, failed) = w.rows();
     assert!(failed);

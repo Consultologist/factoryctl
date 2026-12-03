@@ -733,7 +733,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     {
         return Refuse(format!(
             "{e}; make it root's and not writable by group or others (sudo chown -R root:root, \
-             sudo chmod -R go-w)"
+             sudo chmod -R go-w), with no link in it leading outside it (copy the target in)"
         ));
     }
     // The template is copied into every session: its path must be root's, all the way up. With
@@ -1215,7 +1215,10 @@ pub fn check_read_only_source(source: &Path, owner: u32, stop: &Path) -> Result<
 /// by `doctor`: it and every folder above it up to `stop` as [`check_read_only_source`] wants
 /// them (root's, not writable by group or others, not links), then everything in it, walked
 /// without following a link: each entry `owner`'s and, but for a link, not writable by group or
-/// others. So the build user can plant no browser binary that a later session runs. At most
+/// others; a link only when its fully resolved target lies inside the (resolved) folder, which
+/// the walk covers (a link out, a dangling link, a loop or any error resolving it is refused,
+/// naming the link and its target). So the build user can plant no browser binary that a later
+/// session runs. At most
 /// [`MAX_ENTRIES`] entries and [`MAX_DEPTH`] levels: more is refused, never checked in part.
 pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(), String> {
     let what = "the Playwright browsers folder (home.playwright_browsers_path)";
@@ -1223,6 +1226,8 @@ pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(),
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{what} {}: not a folder", path.display()));
     }
+    // The folder as the kernel resolves it: every link in it must resolve inside this.
+    let resolved = fs::canonicalize(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
     let mut seen = 0usize;
     let mut stack = vec![(path.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -1246,7 +1251,30 @@ pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(),
                     m.uid()
                 ));
             }
-            if !m.file_type().is_symlink() && m.mode() & 0o022 != 0 {
+            if m.file_type().is_symlink() {
+                // A link passes only if its fully resolved target lies inside the folder
+                // (already walked there); dangling, a loop or any error: refused.
+                let text = fs::read_link(&at)
+                    .map(|t| t.display().to_string())
+                    .unwrap_or_else(|e| format!("(unreadable: {e})"));
+                match fs::canonicalize(&at) {
+                    Ok(t) if t.starts_with(&resolved) => {}
+                    Ok(t) => {
+                        return Err(format!(
+                            "{what}: {} is a link to {text}, which resolves to {}, outside the \
+                             folder: a session could replace what it leads to",
+                            at.display(),
+                            t.display()
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "{what}: {} is a link to {text}, which does not resolve ({e})",
+                            at.display()
+                        ));
+                    }
+                }
+            } else if m.mode() & 0o022 != 0 {
                 return Err(format!(
                     "{what}: {} is writable by group or others (mode {:04o})",
                     at.display(),
