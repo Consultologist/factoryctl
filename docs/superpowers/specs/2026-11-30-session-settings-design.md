@@ -60,7 +60,7 @@ It is per **build**, not per build user: builds that take turns with one build u
 | The model and the user's other Claude settings | the template's `.claude/settings.json` (`/etc/factoryctl/templates/<build>/`) | **yes, already today** |
 | Plugins turned on by the managed settings | `[guard] plugins` | **yes, new:** exactly this build's list, no longer every build's together |
 | Other managed keys | the build's `managed-settings.json` | **none allowed** (changed 2026-12-01, below): only the reviewed keys; `init settings <build>` names any other key and stops |
-| The guard's hook, `allowManagedHooksOnly`, the MCP limits, auto memory and connectors off, no updates | the build's `managed-settings.json` | **no.** They are the same for every build and are checked |
+| The guard's hook, `allowManagedHooksOnly`, `forceRemoteSettingsRefresh`, the MCP limits, auto memory and connectors off, no updates | the build's `managed-settings.json` | **no.** They are the same for every build and are checked |
 
 A managed key overrides the same key in the template, so the model stays in the template. The guard
 still reads **every** build's config, so one build's session cannot change another's files. **For now
@@ -71,7 +71,9 @@ later release, see the plan's Task 8), so "each build" means each build over tim
 
 - **`managed_settings_problems` refuses every key that is not on a reviewed list,** and every `env`
   name not on its own list, naming each. The keys: `hooks` (only `PreToolUse`, whose only entry is
-  the guard's), `allowManagedHooksOnly`, `autoMemoryEnabled`, `syncClaudeAiPlugins`,
+  the guard's), `allowManagedHooksOnly`, `forceRemoteSettingsRefresh` (added before the release,
+  Task 13, 2026-12-03: without it a stored copy of the organisation's settings that the build user
+  wrote is applied while the fetch fails, its `disableAllHooks` included), `autoMemoryEnabled`, `syncClaudeAiPlugins`,
   `disableClaudeAiConnectors`, `allowManagedMcpServersOnly`, `allowedMcpServers`, `enabledPlugins`,
   `env` and `disableAllHooks` (absent or `false`). The `env` names: `DISABLE_AUTOUPDATER` and
   `DISABLE_UPDATES`. Adding one is a factoryctl change, reviewed like any other.

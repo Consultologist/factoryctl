@@ -940,7 +940,7 @@ Only the first line comes from a step the session cannot reach; the final line i
   final exit line is an error.
 - <a id="why-a-session-ended"></a>**Why a session ended** (0.2.0, Task 11; `session_stop`): read
   from Claude Code's own events in the session's log with a bounded reader; **no message text is
-  ever searched**. Exit 0 is `finished`, whatever the log says; a reply that is not an exit line
+  ever searched**, apart from one ending that has no events (below). Exit 0 is `finished`, whatever the log says; a reply that is not an exit line
   (refused, a late refusal, closed) is `failed`, and one the driver ended `aborted`. A non-zero exit
   is `usage_limit`, `service` or `account` only when the log's last `result` object has
   `is_error: true` and a `terminal_reason` that is missing or `api_error`; the error is that of the
@@ -950,12 +950,18 @@ Only the first line comes from a step the session cannot reach; the final line i
   | Reason | When |
   |---|---|
   | `usage_limit` | `rate_limit`, and the event has a valid `rateLimitType` (1 to 32 characters of `[a-z0-9_]`, its `kind`), `status: "rejected"`, `isUsingOverage` not `true`, `overageStatus` neither `allowed` nor `allowed_warning`, and no `errorCode: "credits_required"`; its `resetsAt` (Unix seconds) is the reset when it is a whole number of 0 or more |
-  | `service` | `server_error` or `overloaded`; or `rate_limit` whose event is missing, has no `rateLimitType`, or does not block (servers busy, extra usage in use) |
+  | `service` | `server_error` or `overloaded`; or `rate_limit` whose event is missing, has no `rateLimitType`, or does not block (servers busy, extra usage in use); or the organisation's settings could not load (below) |
   | `account` | `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `model_not_found` or `cloud_credential_error`; or `rate_limit` with `credits_required` |
   | `failed` | everything else: another or unknown error, no error, no `result`, a `rateLimitType` that is not valid, a log that cannot be read |
 
   A line that does not start with `{` is skipped (the log also holds `factoryctl: ready`, stderr and
   the driver's notes); a line that does, but is not JSON or is longer than 1 MiB, makes it `failed`.
+  **One ending has no events** (0.2.0, Task 13): with `forceRemoteSettingsRefresh` in the managed
+  settings, Claude Code will not start when its fetch of the organisation's settings fails, stalls
+  or is refused; it exits 1 before any request, with no stream-json at all and one line on stderr.
+  Exit 1, no line starting with `{`, and a line starting with exactly `Your organization requires
+  remote managed settings to load, but they could not be loaded.` (`SETTINGS_NOT_LOADED`) is
+  `service`; anything else is read as above. No tool can have run to write that line.
   A subagent's `assistant` object never decides, but counts as work when it has no `error`. Checked
   against Claude Code 2.1.330 through a stand-in for the service, `tests/claude-api/`
   ([claude-code-notes](../reference/claude-code-notes.md)).
@@ -1181,7 +1187,8 @@ account's Claude Code keeps its own
   any other entry, hidden ones included (`managed-settings.d/`, `managed-mcp.json`, `CLAUDE.md`),
   is refused, named, with nothing written.
 - It sets the guard's `hooks.PreToolUse` entry ([guard-hook.md](guard-hook.md)),
-  `allowManagedHooksOnly: true`, `autoMemoryEnabled: false`, `syncClaudeAiPlugins: false`,
+  `allowManagedHooksOnly: true`, `forceRemoteSettingsRefresh: true` (0.2.0, Task 13),
+  `autoMemoryEnabled: false`, `syncClaudeAiPlugins: false`,
   `disableClaudeAiConnectors: true`, `allowManagedMcpServersOnly: true`,
   `env.DISABLE_AUTOUPDATER: "1"` and `env.DISABLE_UPDATES: "1"`; `disableAllHooks` removed when it is not `false`;
   `allowedMcpServers` with the entries the guard does not read from removed (`[]` when absent); and
@@ -1189,7 +1196,7 @@ account's Claude Code keeps its own
   every other entry removed.
 - **Only reviewed keys (decision 5, review A7, 2026-12-01):** the merged text is checked before
   anything is written. A top-level key that is not one of `hooks`, `allowManagedHooksOnly`,
-  `autoMemoryEnabled`, `syncClaudeAiPlugins`, `disableClaudeAiConnectors`,
+  `forceRemoteSettingsRefresh`, `autoMemoryEnabled`, `syncClaudeAiPlugins`, `disableClaudeAiConnectors`,
   `allowManagedMcpServersOnly`, `allowedMcpServers`, `enabledPlugins`, `env`, `disableAllHooks`; an
   `env` name other than `DISABLE_AUTOUPDATER` and `DISABLE_UPDATES`; `policyHelper` (named on a
   line of its own: its output would replace these settings, the guard's hook among them); or a
@@ -1328,7 +1335,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `credentials folder` | `/etc/factoryctl/credentials/<build>/` is a root-owned folder, not a link, mode `0710`, group `factoryctl-drivers` (D10); when a folder above it is closed to the driver user (an older parent at `0700`), a warning that the root half checks it |
 | | `tools` | `claude`, `git`, `ssh`, `gh`, `gpg` and `sh` at their fixed paths, root-owned with their folders, binaries and not scripts |
 | | `claude version` | (also a row of the run section below, which `doctor` prints too) passes only when the installed version is, as a string, one this factoryctl was tested with (0.2.0's Task 18; each is 2.1.295 or later, for the hook's `onFailure`); any other, newer or older, fails naming the install line; a `!` when 0.1.0 left an acceptance record for the build, which is ignored |
-| | `managed settings` | the build's own `/etc/factoryctl/claude-code/<build>/managed-settings.json` (0.2.0) exists, is a regular root-owned file readable by others and valid JSON, and every folder from `/` down to it is a real root-owned folder (not a link), not writable by group or others and **searchable by others** (the root step's rule, so `doctor` never passes what a session refuses; being in a folder's group is not enough); only the reviewed keys are there (`init settings` above); `hooks.PreToolUse` has one entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` and `env.DISABLE_UPDATES` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each of this build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25 and 2026-11-30; `init settings <build>` writes it). Each failure names `sudo factoryctl init settings <build>` |
+| | `managed settings` | the build's own `/etc/factoryctl/claude-code/<build>/managed-settings.json` (0.2.0) exists, is a regular root-owned file readable by others and valid JSON, and every folder from `/` down to it is a real root-owned folder (not a link), not writable by group or others and **searchable by others** (the root step's rule, so `doctor` never passes what a session refuses; being in a folder's group is not enough); only the reviewed keys are there (`init settings` above); `hooks.PreToolUse` has one entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `forceRemoteSettingsRefresh` true (0.2.0, Task 13); `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` and `env.DISABLE_UPDATES` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each of this build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25 and 2026-11-30; `init settings <build>` writes it). Each failure names `sudo factoryctl init settings <build>` |
 | | `settings folder` | the build's folder `/etc/factoryctl/claude-code/<build>/` holds `managed-settings.json` alone: any other entry, hidden ones included, fails, naming each (Claude Code may read any file there) |
 | | `old settings` | a `!` while the server's own `/etc/claude-code/managed-settings.json` still has the guard's hook (every other account's Claude Code is then under the guard), or cannot be checked here; it says how to look and what to remove by hand, keeping the admin's own keys, and nothing is removed for the admin. It passes when the file is missing or has no such hook. The file is not factoryctl's: its owner and mode are not judged |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |

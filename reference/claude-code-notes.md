@@ -209,9 +209,9 @@ passes only on `{}` and a time from that run, neither file there before `claude 
 never reads the line ([04](../docs/04-commands.md#factoryctl-session)). When neither file is written
 the row is `unclear` (an outage, waited out; Task 7's fix round 1). What the files hold when an
 organisation *does* have a policy was not seen (*to verify*). What 2.1.330 writes after a failed
-fetch (no network, an invalid token) was not seen either (*to verify*, Task 13's pre-release runs):
-the offline probe above saw only `claude doctor`'s line, not the files. The pass on the server's
-real session is *to verify* (Task 13).
+fetch was seen in Task 13's pre-release checks (2026-12-03, [below](#the-pre-release-checks-on-21330-2026-12-03-020-task-13)):
+neither file, so a failed fetch is `unclear`, never a pass. The row passed with the owner's real
+token in the container (Task 13); the pass on the server is *to verify* (fctest).
 
 ## A hook gets the session's environment, 2026-12-02 (0.2.0, Task 8)
 
@@ -329,6 +329,62 @@ Claude Code's own wait, `CLAUDE_CODE_RETRY_WATCHDOG=1` (factoryctl does not set 
 
 *To verify* for real: a five-hour limit, a limit with extra usage off, a spend limit with no plan
 limit behind it, `account_on_hold`, and how long a limit session takes through the real service.
+
+## The pre-release checks on 2.1.330, 2026-12-03 (0.2.0, Task 13)
+
+**Claude Code 2.1.330** (apt `2.1.330-1`), in containers from `factoryctl-session-test` (Ubuntu
+26.04.1, systemd 259.9), nothing downloaded. A real session used the owner's token (read from a
+file, never printed); the rest ran offline against the stand-in for `api.anthropic.com`
+(`tests/claude-api/`).
+
+- **A real session** (the container suite's row 13): the guard's refusal reaches the model as
+  `PreToolUse:<tool> hook error: <reason>`. `unshare -Urm` gets "Operation not permitted". `loginctl
+  enable-linger` cannot reach the system bus. A signed commit works. Rulings on stdin (7769 bytes)
+  reach the model whole. Outside a session, `/etc/claude-code` holds no factoryctl hook.
+- **The stand-in's rows:** all 38 rows of `tests/claude-api/` pass (2.1.330, apt 2.1.330-1); with
+  the `settings-…` rows below added, 43 of 43.
+- **`COMMENTS_QUERY`** (gh 2.46.0): it read 231 comments in 3 pages, equal to REST; the history
+  test issue read as recorded; no errors; about 1 point per 6 calls. Deletion events and edit
+  histories past 100 could not be tried (*to verify*, fctest).
+- **`claude doctor` after a failed fetch:** it writes neither `remote-settings.json` nor its
+  `.synced-at` on no network, 401, 500, an unparseable body or a hang. It writes `{}` and a time
+  about 180 ms after the start only on a 404 from `/api/claude_code/settings`. It always exits 0
+  and always says "checking…". (An unparseable 200 `{}` wrote `policy-limits.json` as
+  `{"restrictions":{}}` and a `.stamp.json`; `claude doctor` always writes `~/.claude.json`, a
+  backup of it under `~/.claude/backups/`, and on a failed request a file under
+  `~/.claude/telemetry/`.) So the `organisation policy` row never passes a failed fetch.
+- **A stored copy of the organisation's settings** (offline, against a stand-in, a managed hook in
+  `/etc/claude-code` that refuses every tool): a user-written `remote-settings.json` in `~/.claude`,
+  `$CLAUDE_CONFIG_DIR` or another `$HOME` is applied as the organisation's settings until a fetch
+  succeeds (its `.synced-at` is not needed). While the fetch fails or stalls, its
+  `disableAllHooks` turns managed hooks off, its `hooks` run and its `model` is used. A successful
+  fetch, a 404 included, overwrites it before the first tool call. `forceRemoteSettingsRefresh:
+  true` in the managed settings makes Claude Code exit 1 instead. A user-written
+  `~/.claude/settings.json` cannot turn managed hooks off: its `disableAllHooks`,
+  `allowManagedHooksOnly: false` and `hooks` were ignored, only its `model` was used (Task 12's M5).
+  The variables `CLAUDE_CODE_MANAGED_SETTINGS_PATH`, `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and
+  `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` were ignored. With the key, the real session and `doctor`'s
+  `organisation policy` row still pass.
+
+**How it ends with `forceRemoteSettingsRefresh: true`** (`tests/claude-api/`, rows `settings-…`,
+the managed settings holding only that key; evidence in `tests/claude-api/evidence/2.1.330/`):
+
+| The settings fetch (`GET /api/claude_code/settings`) | What Claude Code did |
+|---|---|
+| 404 (no organisation settings: the control) | the session ran as usual, exit 0 |
+| 500 | retried the fetch (6 requests), then exit 1 after about 18 s |
+| never answered | retried (6 requests), then exit 1 after about 80 s |
+| 401 (the token refused) | exit 1 after 0.3 s |
+| not made: no token | the usual ending without a token (`authentication_failed`), exit 1 |
+
+In the three failures it sent **no request for a model**, wrote **nothing to stdout** (no
+stream-json at all, not even the `init` line) and one line to stderr: ``Your organization requires
+remote managed settings to load, but they could not be loaded. Run `claude auth login` to
+re-authenticate, check your network connection, or contact your administrator.`` factoryctl reads
+exit 1, no JSON line and a line starting with that line's first sentence as an outage
+(`SETTINGS_NOT_LOADED`, [04](../docs/04-commands.md#why-a-session-ended)). A refused token ends the
+same way, so with the key a revoked token is read as an outage too; what the real service answers a
+revoked token at that fetch is *to verify*.
 
 ## Anthropic's apt repository, and a held `claude-code`, 2026-12-03 (0.2.0, Task 13)
 

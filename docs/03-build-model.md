@@ -131,6 +131,17 @@ the integration branch into `main`.
    runs: a new run tries at once. Claude Code's own wait (`CLAUDE_CODE_RETRY_WATCHDOG`) is not set
    ([06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
 
+   **The organisation's settings not loaded is an outage (Decided, the owner, 2026-12-03, Task
+   13).** The managed settings require Claude Code to load the organisation's settings
+   (`forceRemoteSettingsRefresh`, [06](06-safety.md#5-the-sessions-read-only-trusted-settings)), so
+   when that fetch fails or stalls a session exits 1 before any request (after about 17 s on a 500,
+   80 s on a fetch that never answers, Claude Code 2.1.330), with no result line. It is read as an
+   outage (`service`): no work, so not counted, and the fallback wait. A token refused at that fetch
+   (a 401 from the stand-in) ends the same way, after under a second, so with the key a revoked
+   token is likely waited out as an outage within the cap, not stopped as `authentication_failed`
+   (what the real service answers a revoked token there is *to verify*)
+   ([04](04-commands.md#why-a-session-ended)).
+
 ## After a session
 
 **Decided (0.2.0, Task 14).** The look just before a session (every unbuilt area's issue and its

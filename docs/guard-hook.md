@@ -44,6 +44,15 @@ reasoning is in [06-safety.md](06-safety.md), layers 4 and 5.
   managed settings force-enable (`enabledPlugins`) run, so a session cannot add or replace a hook in
   user or project settings. The runbook's plugins (M39: superpowers) are force-enabled, so their
   hooks run beside the guard ([06, layer 5](06-safety.md#5-the-sessions-read-only-trusted-settings)).
+- `forceRemoteSettingsRefresh: true` (**Decided**, the owner, 2026-12-03, Task 13; in the full
+  file, not in the entry above): Claude Code will not start unless its fetch of the organisation's
+  settings succeeds (a 404, no settings, counts as success). Without it, Claude Code 2.1.330 applies
+  a stored copy of those settings (`remote-settings.json`) while the fetch fails or stalls, and the
+  build user can write one in any home or `CLAUDE_CONFIG_DIR`: its `disableAllHooks` turned the
+  guard off for a nested `claude` started from a session's Bash. With the key, such a `claude` exits
+  1 before any request instead; so does a session whose fetch fails, which the driver waits out as
+  an outage ([03](03-build-model.md), point 4;
+  [notes](../reference/claude-code-notes.md#the-pre-release-checks-on-21330-2026-12-03-020-task-13)).
 
 ## Requirements for whoever writes the managed settings
 
@@ -61,6 +70,7 @@ and `doctor`'s `managed settings` row and every session require:
 | Key | Value |
 |---|---|
 | `allowManagedHooksOnly` | `true` |
+| `forceRemoteSettingsRefresh` | `true` (0.2.0, Task 13; below) |
 | `autoMemoryEnabled` | `false` |
 | `syncClaudeAiPlugins` | `false` |
 | `disableClaudeAiConnectors` | `true` |

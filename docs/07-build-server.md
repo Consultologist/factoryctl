@@ -660,7 +660,8 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   `/etc/claude-code/managed-settings.json` is untouched and unseen by sessions. A 0.1.0 server
   whose file there still holds the guard's hook: `doctor`'s `old settings` row says so, and the
   admin removes factoryctl's keys by hand, keeping their own. The file holds the guard's hook for
-  every tool, with a short `timeout`, and `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
+  every tool, with a short `timeout`, and `allowManagedHooksOnly`, `forceRemoteSettingsRefresh`
+  (Claude Code does not start without the organisation's settings, Task 13), the runbook's plugins force-enabled in `enabledPlugins`, auto
   memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the claude.ai connectors
   off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
   (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`

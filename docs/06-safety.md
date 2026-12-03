@@ -520,8 +520,8 @@ included, is refused, so no list of the files Claude Code may read there has to 
 date (this replaces D2's empty drop-in folder).
 
 **Only reviewed keys (decision 5, review A7, 2026-12-01).** The file may hold only `hooks` (the
-guard's one `PreToolUse` entry), `allowManagedHooksOnly`, `autoMemoryEnabled`,
-`syncClaudeAiPlugins`, `disableClaudeAiConnectors`, `allowManagedMcpServersOnly`,
+guard's one `PreToolUse` entry), `allowManagedHooksOnly`, `forceRemoteSettingsRefresh`,
+`autoMemoryEnabled`, `syncClaudeAiPlugins`, `disableClaudeAiConnectors`, `allowManagedMcpServersOnly`,
 `allowedMcpServers`, `enabledPlugins`, `env` (`DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`) and
 `disableAllHooks` (absent or `false`). `policyHelper` is refused by name: its output would replace
 the file's settings, the guard's hook among them.
@@ -561,9 +561,35 @@ or tries again, so it never passes on what it could not see. When `claude doctor
 the fetch did not happen (no network, or the service did not answer): the row is `unclear`, and the
 driver treats it as Task 15 treats an outage (waited out within the cap, three in a row a stop).
 Anything written but not exactly `{}` and a fresh time fails, and the run stops for the owner.
-What Claude Code 2.1.330 writes after a fetch that fails (no network, an invalid token) is *to
-verify* before the release (Task 13), so whether such a fetch can leave files that pass is not yet
-known.
+What Claude Code 2.1.330's `claude doctor` writes after a fetch that fails was checked before the
+release (Task 13, 2026-12-03): neither file on no network, a 401, a 500, an unparseable answer or a
+fetch that never answers; `{}` and a fresh time only on a 404 from the settings endpoint (no
+organisation settings). So a failed fetch never passes the row
+([notes](../reference/claude-code-notes.md#the-pre-release-checks-on-21330-2026-12-03-020-task-13)).
+
+**Claude Code must load the organisation's settings, or not start (Decided, the owner, 2026-12-03,
+Task 13, option A).** Checked before the release on 2.1.330, offline against a stand-in: Claude Code
+applies a stored copy of the organisation's settings, `remote-settings.json` in `~/.claude` or
+`$CLAUDE_CONFIG_DIR`, **written by anyone who can write there, until a fetch succeeds**. While the
+fetch fails or stalls, a `disableAllHooks` in it turned the managed hooks off, its `hooks` ran and
+its `model` was used; a fetch that succeeds (a 404 included) overwrites it before the first tool
+call. The top-level session is not exposed (its home is fresh, and the root step refuses any other
+JSON file in the template's `~/.claude/`), but a **nested `claude`** started from a session's Bash
+is: it can be given another `HOME` or `CLAUDE_CONFIG_DIR` holding such a file, so binding read-only
+files over the default paths would not be enough, and it runs without the guard if its fetch can be
+made to fail while its requests for a model still work (a local proxy that stalls the first
+connection, for example; not tried against the real service). So the managed settings set
+**`forceRemoteSettingsRefresh: true`**: Claude Code then exits 1 before any request when the fetch
+fails or stalls, the stored copy never used. `init settings` writes it, and `doctor`'s `managed
+settings` row, the root step and the wrapper require it. **The cost:** an outage of that fetch ends
+every session at once (exit 1, no result line); the driver reads that ending as an outage, waited
+out within the area's cap ([03](03-build-model.md), point 4;
+[04](04-commands.md#why-a-session-ended)). **A session's own `~/.claude/settings.json`** (Task 12's
+M5, a session writing it mid-session) **cannot turn managed hooks off**: checked the same day, its
+`disableAllHooks`, `allowManagedHooksOnly: false` and `hooks` were all ignored, and only its `model`
+was used, which `--setting-sources user` allows anyway. The variables
+`CLAUDE_CODE_MANAGED_SETTINGS_PATH`, `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and
+`CLAUDE_CODE_MOCK_REMOTE_SETTINGS` were ignored too.
 Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
 container with a managed settings file), and they still fired with `disableAllHooks: true` in the
 user's own settings.
@@ -1357,8 +1383,9 @@ exit line included. So:
   session starts (`wait_used_up`, exit 4) and the area's sessions are untouched;
 - **work counts**: one `assistant` object without an `error` (a subagent's included) and the
   session is counted, whatever else the log says; a session gets nothing by claiming work;
-- **no message text is read**, and only the checked kind, error name and times reach an event or a
-  notice;
+- **no message text is read**, apart from the one fixed stderr line of a session that never started
+  because the organisation's settings could not load (Task 13, [04](04-commands.md#why-a-session-ended));
+  only the checked kind, error name and times reach an event or a notice;
 - **nothing here makes a merge easier**: after every wait the loop starts again at its top, the stop
   file and the gate first, and the gate makes every check.
 
