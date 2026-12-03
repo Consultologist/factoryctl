@@ -31,8 +31,13 @@ tests/claude-api/run.sh <path of a claude binary> [row …]
 Each row's raw answer is saved under `evidence/<version>/<row>/`: `stdout.jsonl` (the stream-json
 output), `stderr.txt`, `requests.log` (what the stand-in was asked: time, path, the model, whether
 a token came, never the token), `meta` (the exit code, the seconds, the `claude` processes left)
-and `answer` (`session_end`'s reading of the session's log as the driver keeps it). They hold no
-account's details: there is no account behind the fake token.
+and `answer` (`session_end`'s reading of the session's log as the driver keeps it); for the stdin
+rows also `stdin.txt` and `stdin-block.txt` (only the one text block of the request that holds the
+stdin, with its SHA-256 and length in `stdin-block.sha256`). Nothing else of a request is saved:
+Claude Code's own instructions describe the machine it runs on. They hold no account's details
+(there is no account behind the fake token), and `run.sh` removes any saved file holding the
+attribution text Claude Code puts in its instructions, the host's kernel version or name, or the
+running user's name or home, and fails the run.
 
 ## The files
 
@@ -72,7 +77,7 @@ The first table: how each session ends, with Claude Code's default retries.
 | `after-…` | a turn of work (one Bash call), then the answer, a weekly limit, a 401, a 500, lost connections, a credit refusal | as above, with `worked` |
 | `auth-status-ok`, `auth-status-nonet` | `claude auth status`, the service up; no network at all | logged in (`oauth_token`) both times, exit 0 |
 | `auth-status-notoken` | `claude auth status` with no token | not logged in (`none`), exit 1 |
-| `stdin-small`, `stdin-large` | the answer; the session has a file on its stdin, as factoryctl hands it the owner's rulings (Task 16): a short JSON body with escaped quotes, a `\n` and non-ASCII; one of 131072 bytes | `Finished`; the first request's user message holds the prompt, a newline, then the file whole and unchanged; the file's text is not in the output |
+| `stdin-small`, `stdin-large` | the answer; the session has a file on its stdin, as factoryctl hands it the owner's rulings (Task 16): a short JSON body with escaped quotes, a `\n` and non-ASCII; one of 131072 bytes | `Finished`; a text block of the first request's user message is exactly the prompt, a newline, then the file; the file's text is not in the output |
 
 The second table: Claude Code's own wait, `CLAUDE_CODE_RETRY_WATCHDOG=1` (factoryctl does not set
 it; docs/06).

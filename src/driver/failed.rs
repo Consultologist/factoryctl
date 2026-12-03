@@ -86,6 +86,8 @@ struct Wait {
     minutes: u64,
     /// When Claude Code said the limit resets, for the notice when the cap is used up.
     resets_at: Option<i64>,
+    /// The account error the session ended on, named when the cap is used up (review M4).
+    error: Option<AccountError>,
 }
 
 /// After session `run` ended as `end`, having taken `took` (on the monotonic clock): the
@@ -117,6 +119,7 @@ pub(super) fn after_failure(
                     kind: Some(kind.clone()),
                     minutes,
                     resets_at: *resets_at,
+                    error: None,
                 },
             )
         }
@@ -135,6 +138,7 @@ pub(super) fn after_failure(
                     kind: None,
                     minutes: fallback,
                     resets_at: None,
+                    error: None,
                 },
             )
         }
@@ -158,6 +162,7 @@ pub(super) fn after_failure(
                     kind: None,
                     minutes: fallback,
                     resets_at: None,
+                    error: Some(AccountError::AuthenticationFailed),
                 },
             )
         }
@@ -219,8 +224,19 @@ pub(super) fn used_up<T>(
     needed: Option<u64>,
     left: u64,
     resets_at: Option<i64>,
+    error: Option<AccountError>,
 ) -> Step<T> {
     let cap = d.cfg.sessions.limit_wait_hours;
+    // A sign-in failure whose retry cannot wait is named, so the owner sees the token too.
+    let account = error
+        .map(|e| {
+            format!(
+                "; the session ended on {}: if it lasts, make a new token with `claude \
+                 setup-token` and save it as the build's `claude-token` credential",
+                e.as_str()
+            )
+        })
+        .unwrap_or_default();
     let need = match needed {
         Some(n) => format!("the wait needs {}, ", minutes_text(n)),
         None => String::new(),
@@ -237,7 +253,7 @@ pub(super) fn used_up<T>(
              limit_wait_hours, or `factoryctl grant wait {} {area} --hours <n>`, then run again",
             minutes_text(left),
             d.cfg.name
-        ),
+        ) + &account,
     ))
 }
 
@@ -269,7 +285,7 @@ fn wait_out(d: &Driver, run: &mut Run, status: &mut DriverStatus, w: Wait) -> St
         Err(e) => return refund_failed(d, area, e),
     };
     if !fits {
-        return used_up(d, area, Some(w.minutes), before, w.resets_at);
+        return used_up(d, area, Some(w.minutes), before, w.resets_at, w.error);
     }
     let until = d.clock.now() + time::Duration::minutes(i64::try_from(w.minutes).unwrap_or(0));
     let notify = run.rows.last_why.as_ref() != Some(&w.why);
@@ -312,7 +328,7 @@ fn wait_out(d: &Driver, run: &mut Run, status: &mut DriverStatus, w: Wait) -> St
             Ok((before, _)) if before >= this => {}
             Ok((before, _)) => {
                 waiting_over(d, status);
-                return used_up(d, area, Some(remaining), before, w.resets_at);
+                return used_up(d, area, Some(remaining), before, w.resets_at, w.error);
             }
             Err(e) => {
                 waiting_over(d, status);

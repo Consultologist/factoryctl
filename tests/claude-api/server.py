@@ -5,8 +5,9 @@
 #
 # /tmp/mode: `[after1] <kind> [<reset> [<overage-disabled-reason>]]`. With `after1`, the first
 # request of the row is answered with one Bash tool call (a turn of work), the rest as <kind>.
-# Every request is logged to /tmp/requests.log (time, path, kind, the model asked for), and its
-# messages to /tmp/messages-<n>.json; the token itself is never logged, only whether one came.
+# Every request is logged to /tmp/requests.log (time, path, kind, the model asked for); for the
+# stdin rows the one text block that holds the stdin goes to /tmp/stdin-block-<n>.txt. The token
+# is never logged, only whether one came, and nothing else of a request is kept.
 import json, os, socket, ssl, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -105,9 +106,16 @@ class H(BaseHTTPRequestHandler):
             body, model = {}, '?'
         a = self.headers.get('authorization', '')
         k = count()
-        # The messages asked about (never the token): the stdin rows read the first.
-        with open(f'/tmp/messages-{k}.json', 'w') as f:
-            json.dump(body.get('messages'), f)
+        # Only what a row checks is kept: for the stdin rows, the user message's text block that
+        # holds the stdin's marker. The rest of a request (Claude Code's own instructions, the
+        # machine it describes) is never saved.
+        for m in body.get('messages') or []:
+            c = m.get('content') if m.get('role') == 'user' else None
+            blocks = [c] if isinstance(c, str) else [b.get('text') for b in c or [] if isinstance(b, dict) and b.get('type') == 'text']
+            for t in blocks:
+                if isinstance(t, str) and 'MARKER-STDIN' in t:
+                    with open(f'/tmp/stdin-block-{k}.txt', 'w', encoding='utf-8') as f:
+                        f.write(t)
         log(f'POST /v1/messages #{k} mode={"after1 " if after1 else ""}{kind} model={model} auth={"bearer" if a.startswith("Bearer") else "none"}')
         if after1 and k == 1:
             return self.send(200, TOOL, None, 'text/event-stream')

@@ -1,6 +1,6 @@
 mode: after1 500
 env: 
 exit: 1
-seconds: 185.0
+seconds: 172.4
 limit: 540
 claude processes left: 0

@@ -73,6 +73,20 @@ for p in "${pids[@]}"; do wait "$p" || true; done
 cat "$WORK"/group-*.txt
 cp "$WORK/v/version.txt" "$OUT/version.txt"
 
+# Nothing about this machine or a person is kept: the attribution text Claude Code puts in its own
+# instructions, the host's kernel and name, the running user's name and home. A file holding one
+# is removed and the run fails (the stand-in saves only what each row checks, so none should).
+LEAKED=0
+for p in "Co-Authored-By" "Generated with [Claude Code]" "$(uname -r)" "$(hostname)" "$HOME" "$(id -un)"; do
+    [ -n "$p" ] || continue
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        echo "FAIL  evidence: ${f#"$OUT"/} held something of this machine or a person: removed" >&2
+        rm -f "$f"
+        LEAKED=1
+    done < <(grep -rlF -- "$p" "$OUT" || true)
+done
+
 # factoryctl's reading of a log: a throwaway program over the library, as tests/container builds
 # its own.
 echo "== building factoryctl's reader"
@@ -150,23 +164,13 @@ logged_in() { grep -q '"loggedIn": *true' "$OUT/$1/stdout.jsonl" && grep -q '"au
 # whole and unchanged; and the stdin's text is not in the stream-json output
 stdin_sent() {
     python3 -I - "$OUT/$1" <<'PY2'
-import json, sys
+import sys
 d = sys.argv[1]
 stdin = open(d + '/stdin.txt', encoding='utf-8').read()
-want = 'say hello\n' + stdin
-msgs = json.load(open(d + '/messages-1.json'))
-texts = []
-for m in msgs or []:
-    if m.get('role') != 'user':
-        continue
-    c = m.get('content')
-    if isinstance(c, str):
-        texts.append(c)
-    else:
-        texts += [b.get('text') for b in c if isinstance(b, dict) and b.get('type') == 'text']
+block = open(d + '/stdin-block.txt', encoding='utf-8').read()
 marker = stdin[stdin.index('MARKER'):][:20]
 out = open(d + '/stdout.jsonl', encoding='utf-8', errors='replace').read()
-sys.exit(0 if want in texts and marker not in out else 1)
+sys.exit(0 if block == 'say hello\n' + stdin and marker not in out else 1)
 PY2
 }
 no_token_anywhere() { ! grep -rqF -e sk-ant-oat01-fake-token-for-the-stand-in "$OUT"; }
@@ -225,6 +229,13 @@ if no_token_anywhere; then
 else
     FAILS=$((FAILS + 1))
     echo "FAIL  the fake token is in a saved answer"
+fi
+if [ "$LEAKED" = 0 ]; then
+    PASSES=$((PASSES + 1))
+    echo "PASS  the evidence holds nothing of this machine or a person"
+else
+    FAILS=$((FAILS + 1))
+    echo "FAIL  the evidence held something of this machine or a person (removed, see above)"
 fi
 echo "== claude $VERSION: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

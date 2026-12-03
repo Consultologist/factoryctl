@@ -283,7 +283,7 @@ everything else a session writes there vanishes when it ends
 | `method` | `"ntfy"` or `"none"` | required |
 | `ntfy_topic` | the topic, when `method = "ntfy"` | required then |
 | `ntfy_server` | the ntfy server, when `method = "ntfy"` | required then (`"https://ntfy.sh"` for the public one) |
-| `silent_hours` | a notification when the driver has written no log line for this many hours (**Decided**, 2026-11-23, [04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)); a positive whole number, when `method = "ntfy"` | required then |
+| `silent_hours` | a notification when the driver has written no log line for this many hours (**Decided**, 2026-11-23, [04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)); a positive whole number, when `method = "ntfy"`; not while the driver waits out a failed session it announced (`driver.json`'s `waiting`; 0.2.0, Task 11), the silence counting again from the wait's end | required then |
 
 The topic is a shared secret: anyone who knows it can read the notifications. The file is readable
 by the build user, which is acceptable; notifications carry no secrets.

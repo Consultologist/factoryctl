@@ -491,13 +491,25 @@ fn foreground_inner(
             silent_hours,
         } => {
             let last = Arc::clone(&log);
+            let state = paths.clone();
             Some(SilenceWatch::start(
                 &cfg.name,
                 Arc::new(Ntfy {
                     server: server.clone(),
                     topic: topic.clone(),
                 }) as Arc<dyn Notifier>,
-                Arc::new(move || last.last_time()),
+                // No silence while `driver.json` says the driver is waiting out a failed session.
+                Arc::new(move || {
+                    let waiting = DriverStatus::read(&state)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.waiting.is_some());
+                    crate::notify::silent_since(
+                        last.last_time(),
+                        waiting,
+                        time::OffsetDateTime::now_utc(),
+                    )
+                }),
                 *silent_hours,
                 Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>,
                 Arc::new(|e| eprintln!("factoryctl: the notification failed: {e}")),

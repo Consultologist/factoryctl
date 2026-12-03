@@ -4,4 +4,4 @@
 0.9s GET /api/claude_cli/bootstrap
 0.9s GET /api/directory/server-urls
 1.0s POST /v1/messages #1 mode=fivehour model=claude-sonnet-5-5 auth=bearer
-1.6s POST /api/event_logging/v2/batch
+1.7s POST /api/event_logging/v2/batch

@@ -46,7 +46,7 @@ run_row() {
     mkdir -p "$dir"
     echo "${m[*]}" >/tmp/mode
     : >/tmp/requests.log
-    rm -f /tmp/count /tmp/messages-*.json
+    rm -f /tmp/count /tmp/stdin-block-*.txt
     rm -rf /home/probe/.claude /home/probe/.claude.json /home/probe/work
     install -d -o probe -g probe /home/probe/work
     local token=${TOKEN-$FAKE_TOKEN}
@@ -64,7 +64,10 @@ run_row() {
     cp /tmp/requests.log "$dir/requests.log"
     if [ -n "${STDIN:-}" ]; then
         cp "$STDIN" "$dir/stdin.txt"
-        cp /tmp/messages-1.json "$dir/messages-1.json" 2>/dev/null || true
+        if [ -f /tmp/stdin-block-1.txt ]; then
+            cp /tmp/stdin-block-1.txt "$dir/stdin-block.txt"
+            printf '%s %s\n' "$(sha256sum < /tmp/stdin-block-1.txt | cut -c1-64)" "$(wc -c < /tmp/stdin-block-1.txt)" >"$dir/stdin-block.sha256"
+        fi
     fi
     {
         echo "mode: ${m[*]}"

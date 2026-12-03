@@ -5548,3 +5548,57 @@ fn older_state_files_load() {
     let s = DriverStatus::read(&w.paths).unwrap().unwrap();
     assert_eq!((s.waiting, s.wait_until), (None, None));
 }
+
+/// A sign-in failure whose retry cannot wait (the cap nearly used up): the run ends
+/// `wait_used_up`, and its notice names the account failure, by its error name only (review M4).
+#[test]
+fn a_sign_in_failure_past_the_cap_is_named() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    Counts::update(&w.paths, |c| {
+        c.charge_wait("07", 50);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(used(&w, "07"), 0);
+    match last_event(&w) {
+        Event::RunEnded { detail, .. } => {
+            assert!(
+                detail.contains("the session ended on authentication_failed"),
+                "{detail}"
+            );
+            assert!(detail.contains("claude setup-token"), "{detail}");
+            assert!(!detail.contains("SECRET"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, m)| m.contains("authentication_failed"))
+    );
+    // A limit past the cap names no account error.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    Counts::update(&w.paths, |c| {
+        c.charge_wait("07", 50);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    run(&w, gh, &starter, &Parts::good(), None);
+    match last_event(&w) {
+        Event::RunEnded { detail, .. } => assert!(!detail.contains("ended on"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+}

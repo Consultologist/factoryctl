@@ -498,7 +498,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     };
     let left = counts.wait_left(area, d.cfg.sessions.limit_wait_hours);
     if left == 0 {
-        return failed::used_up(d, area, None, 0, None);
+        return failed::used_up(d, area, None, 0, None, None);
     }
     let next_session = counts.used(area).saturating_add(1);
     let mut after = AfterSession {

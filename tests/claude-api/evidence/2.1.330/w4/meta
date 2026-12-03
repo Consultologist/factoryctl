@@ -1,4 +1,4 @@
-mode: weekly 1796359213 overage_not_provisioned
+mode: weekly 1796361112 overage_not_provisioned
 env: CLAUDE_CODE_RETRY_WATCHDOG=1
 exit: 124
 seconds: 25.0

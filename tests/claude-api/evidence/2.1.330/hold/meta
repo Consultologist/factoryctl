@@ -1,6 +1,6 @@
 mode: hold
 env: 
 exit: 1
-seconds: 1.2
+seconds: 1.0
 limit: 60
 claude processes left: 0

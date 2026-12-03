@@ -385,3 +385,34 @@ fn silence_watch_periodic_path() {
     let sent = rec.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "{sent:?}");
 }
+
+/// No silence while the driver waits out a failed session (0.2.0, Task 11, review M2): the
+/// silence begins now while `driver.json` says `waiting`; once the wait is over it is measured from
+/// the last event again (`session_wait_ended`, written when the wait ends).
+#[test]
+fn no_silence_while_waiting() {
+    use factoryctl::notify::silent_since;
+    let t = |s: &str| factoryctl::github::parse_time(s).unwrap();
+    let last = t("2026-11-23T00:00:00Z");
+    let now = t("2026-11-23T11:00:00Z");
+    assert_eq!(silent_since(last, true, now), now);
+    assert_eq!(silent_since(last, false, now), last);
+    // An 11-hour wait with silent_hours = 6: no notice during it.
+    let mut s = SilenceState::default();
+    for h in 0..11 {
+        let at = last + time::Duration::hours(h);
+        assert!(!s.tick(at, silent_since(last, true, at), 6), "hour {h}");
+    }
+    // The wait ended at 11:00 with `session_wait_ended`: silence counts from there.
+    let ended = now;
+    assert!(!s.tick(
+        t("2026-11-23T16:59:00Z"),
+        silent_since(ended, false, now),
+        6
+    ));
+    assert!(s.tick(
+        t("2026-11-23T17:00:00Z"),
+        silent_since(ended, false, now),
+        6
+    ));
+}
