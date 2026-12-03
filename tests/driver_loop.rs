@@ -25,8 +25,8 @@ use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
 use factoryctl::session::{
-    Accepted, Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun, SessionStarter,
-    StartError,
+    Accepted, DoctorRun, Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun,
+    SessionStarter, StartError,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
 use factoryctl::tamper::TamperFailure;
@@ -1051,6 +1051,9 @@ impl SessionStarter for CopyingConfig<'_> {
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.inner.doctor_watched(build, watch)
+    }
 }
 
 /// E5: a config added while a run is under way stops it before the next session is counted.
@@ -2061,7 +2064,8 @@ fn unreachable_socket_retried_once() {
     assert_eq!(starter.calls().len(), 2);
     assert_eq!(w.clock.sleeps(), [MINUTE]);
     assert_eq!(used(&w, "07"), 1);
-    assert_eq!(parts.probe.0.calls(), 2);
+    // Before each try, and the login check after the session (0.2.0, Task 15).
+    assert_eq!(parts.probe.0.calls(), 3);
     assert_eq!(parts.tamper.0.calls(), 2);
     let ended: Vec<String> = names(&w)
         .into_iter()
@@ -2404,6 +2408,9 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
         }
         fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
             self.inner.doctor(build)
+        }
+        fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+            self.inner.doctor_watched(build, watch)
         }
     }
     let starter = AfterReaderGone {
@@ -2864,6 +2871,9 @@ impl SessionStarter for Marking<'_> {
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.inner.doctor_watched(build, watch)
+    }
 }
 
 fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts: &Parts) -> RunEnd {
@@ -3283,6 +3293,9 @@ fn saved_before_use() {
         }
         fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {
             Err("no".into())
+        }
+        fn doctor_watched(&self, _: &str, _: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+            common::fixture_rows_pass()
         }
     }
     let peek = Peek {
@@ -4285,7 +4298,7 @@ fn session_started_sizes_and_no_text() {
 // ---- failed sessions: limits, outages and sign-in failures (0.2.0, Task 11) ----
 
 use factoryctl::events::WaitWhy;
-use factoryctl::session::{AccountError, DoctorFailure, DoctorRun};
+use factoryctl::session::{AccountError, DoctorFailure};
 
 /// The message text every made-up failure carries: it must never reach an event or a notice.
 const LOG_TEXT: &str = "SECRET-LOG-TEXT usage limit please log in";
@@ -4692,8 +4705,14 @@ fn login_lost() {
     let starter = Timed::new(&w);
     starter.push(3, 1, &failing(false, None, "authentication_failed"));
     starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    // The login check after each session passes (0.2.0, Task 15); then the stop's own doctor.
+    starter.inner.push_doctor_run(common::fixture_rows_pass());
+    starter.inner.push_doctor_run(common::fixture_rows_pass());
     starter.inner.push_doctor(Ok((
-        vec!["✓ gh login".into(), "✗ claude login: fix it".into()],
+        vec![
+            "✓ gh login".into(),
+            "✗ claude login [failed]: fix it".into(),
+        ],
         1,
     )));
     let parts = Parts::good();
@@ -4715,7 +4734,7 @@ fn login_lost() {
     assert!(detail.contains("failed: claude login"), "{detail}");
     // Both slices charged: the wait's, and the second's.
     assert_eq!(waited(&w, "07"), 120);
-    assert_eq!(starter.inner.doctor_watched_count(), 1);
+    assert_eq!(starter.inner.doctor_watched_count(), 3);
 }
 
 /// One sign-in failure, then a session that works: the run goes on. After an hour of work it
@@ -4889,6 +4908,8 @@ fn the_stop_names_failed_checks() {
         never_built(&mut gh, &w.cfg);
         let starter = Timed::new(&w);
         starter.push(2, 1, &failing(false, None, "billing_error"));
+        // The login check after the session passes (0.2.0, Task 15); then the stop's own.
+        starter.inner.push_doctor_run(common::fixture_rows_pass());
         if let Some(a) = answer {
             starter.inner.push_doctor_run(a);
         }
@@ -4906,7 +4927,7 @@ fn the_stop_names_failed_checks() {
         };
         let got = run(&w, gh, &pending_at_doctor, &Parts::good(), None);
         assert_eq!(got, end(3, RunEndReason::Owner));
-        assert_eq!(starter.inner.doctor_watched_count(), 1);
+        assert_eq!(starter.inner.doctor_watched_count(), 2);
         (owner_event(&w).1, w, nonce)
     };
     let lines = vec![
@@ -5032,6 +5053,7 @@ fn stop_during_the_diagnosis() {
         never_built(&mut gh, &w.cfg);
         let starter = Timed::new(&w);
         starter.push(2, 1, &failing(false, None, "model_not_found"));
+        starter.inner.push_doctor_run(common::fixture_rows_pass());
         starter.inner.push_doctor_run(DoctorRun {
             accepted: None,
             result: Err(DoctorFailure::Interrupted(i)),
@@ -6554,5 +6576,466 @@ fn after_session_resumes() {
             "{name}: the ruling is not read"
         );
         assert!(!w.paths.after_session().exists(), "{name}");
+    }
+}
+
+// ---- the sessions' logins, checked after each session (0.2.0, Task 15) ----
+
+/// The build user's answer: the fixture's rows, the named ones failing with their word.
+fn login_answer(changed: &[(&str, &str)]) -> DoctorRun {
+    let lines: Vec<String> = common::FIXTURE_ROWS
+        .iter()
+        .map(|r| match changed.iter().find(|(n, _)| n == r) {
+            Some((n, why)) => format!("✗ {n} [{why}]: SECRET-FIX"),
+            None => format!("✓ {r}"),
+        })
+        .collect();
+    DoctorRun {
+        accepted: None,
+        result: Ok((lines, i32::from(!changed.is_empty()))),
+    }
+}
+
+/// Whether the owner's ruling 101 is marked read.
+fn ruling_read(w: &World) -> bool {
+    Record::load(&w.paths)
+        .unwrap()
+        .area("07")
+        .comments
+        .iter()
+        .any(|k| k.id == RULING && k.read)
+}
+
+/// Area 07 ruled, its session's valid receipt on GitHub after it: everything a finished session
+/// needs to mark the ruling read and the gate to merge.
+fn ruled_with_receipt(w: &World) -> FakeGh {
+    let mut gh = ruled(w);
+    comments_at(
+        &mut gh,
+        1,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    gh
+}
+
+/// A refused token, or a refused key, after a session that exited 0: the run stops for the owner
+/// (`session_login`, naming the row and its word, never a line's text). Nothing is read, and
+/// neither a session nor a merge follows, even with a valid receipt; the step stays owed.
+#[test]
+fn login_check_stops_after_a_finished_session() {
+    for (row, why) in [
+        ("gh login", "rejected"),
+        (
+            "deploy key Consultologist/consultologist-agents",
+            "rejected",
+        ),
+        ("gh login", "failed"),
+        ("signing", "failed"),
+    ] {
+        let w = world(&["07"]);
+        let gh = ruled_with_receipt(&w);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        starter.push_doctor_run(login_answer(&[(row, why)]));
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{row}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::SessionLogin, "{row}");
+        assert!(detail.contains(&format!("{row} {why}")), "{detail}");
+        assert!(!detail.contains("SECRET"), "{detail}");
+        assert!(!ruling_read(&w), "{row}: read");
+        assert!(!merged(&gh.calls()), "{row}: merged");
+        assert_eq!(starter.calls().len(), 1, "{row}");
+        assert!(
+            w.paths.after_session().exists(),
+            "{row}: the step is not owed"
+        );
+    }
+}
+
+/// Every session end that runs the step checks the logins first: a failed exit, a refusal and a
+/// driver that died; only exit 0 can mark.
+#[test]
+fn login_check_after_every_end() {
+    for reply in [
+        SessionReply::Exited(1),
+        SessionReply::Closed,
+        SessionReply::LateRefused("no".into()),
+    ] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let gh = ruled_with_receipt(&w);
+        let starter = FakeStarter::new();
+        starter.push_session(
+            SessionRun {
+                reply: reply.clone(),
+                accepted: None,
+            },
+            &[],
+        );
+        starter.push_doctor_run(login_answer(&[("gh login", "rejected")]));
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(owner_event(&w).0, OwnerReason::SessionLogin, "{reply:?}");
+        assert!(!merged(&gh.calls()), "{reply:?}");
+    }
+    // The driver died after a session: the next run checks first, before any look's merge.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    owed_step(&w, None);
+    let starter = FakeStarter::new();
+    starter.push_doctor_run(login_answer(&[("gh login", "rejected")]));
+    run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(owner_event(&w).0, OwnerReason::SessionLogin);
+    assert!(starter.calls().is_empty());
+    assert!(!merged(&gh.calls()));
+}
+
+/// The step after session 1 of area 07, owed (its file saved with `exit`).
+fn owed_step(w: &World, exit: Option<i32>) {
+    after_file::save(
+        &w.paths,
+        &AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                owner: vec![Known {
+                    id: RULING,
+                    body: "Use the second design.".into(),
+                    last_edited_at: None,
+                    edits: vec![],
+                    read: false,
+                }],
+                all_ids: vec![RULING],
+            },
+            exit,
+        },
+    )
+    .unwrap();
+    let mut c = Counts::default();
+    c.record_session("07");
+    c.save(&w.paths).unwrap();
+}
+
+/// A row that cannot reach its service: the capped wait (`github`), no session, then the check
+/// again, and the ruling is read once it passes. Three `unclear` answers in a row stop.
+#[test]
+fn login_check_network() {
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+    starter.push_doctor_run(login_answer(&[(
+        "deploy key Consultologist/Consultologist-Blazor",
+        "unreachable",
+    )]));
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 2, "{ws:?}");
+    assert!(ws.iter().all(|x| x.1 == WaitWhy::Github));
+    assert!(ruling_read(&w));
+    assert!(merged(&gh.calls()));
+    assert_eq!(github_notices(&parts), 1);
+    assert!(!w.paths.after_session().exists());
+
+    // Unclear: a minute, then again; the third in a row stops.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..3 {
+        starter.push_doctor_run(login_answer(&[("signing", "unclear")]));
+    }
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(
+        detail.contains("3 times in a row: signing unclear"),
+        "{detail}"
+    );
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+    assert!(!ruling_read(&w));
+    // Two unclear, then a pass: it goes on.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..2 {
+        starter.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::TimedOut),
+        });
+    }
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(ruling_read(&w));
+}
+
+/// A restart, `stop abort`, `stop session` or a signal in the login check's wait ends the run
+/// with the rulings unread and the check owed; the next run checks first, then reads them.
+#[test]
+fn login_check_owed_across_a_stop() {
+    for (name, stop, signal, want) in [
+        (
+            "stop session",
+            Some(StopMode::Session),
+            false,
+            end(0, RunEndReason::StopSession),
+        ),
+        (
+            "stop abort",
+            Some(StopMode::Abort),
+            false,
+            end(0, RunEndReason::StopAbort),
+        ),
+        ("a signal", None, true, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let gh = ruled_with_receipt(&w);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+        let paths = w.paths.clone();
+        *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+            if let Some(m) = stop {
+                write_stop(&paths, m).unwrap();
+            }
+        }));
+        if signal {
+            w.clock.interrupt.set(Some(Interrupt::Signal));
+        }
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, want, "{name}: {:?}", names(&w));
+        assert!(!ruling_read(&w), "{name}");
+        assert!(
+            w.paths.after_session().exists(),
+            "{name}: the check is not owed"
+        );
+        assert!(!merged(&gh.calls()), "{name}");
+        // The next run: the check first, then the ruling is read and the area merges, with no
+        // session.
+        w.clock.interrupt.set(None);
+        w.clock.interrupt_now.set(false);
+        let _ = factoryctl::state::clear_stop(&w.paths);
+        let gh = ruled_with_receipt(&w);
+        let mut gh2 = gh;
+        comments_at(
+            &mut gh2,
+            0,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        let next = FakeStarter::new();
+        let got = run_keep(&w, &gh2, &next, &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "{name}: {:?}", names(&w));
+        assert_eq!(next.doctor_watched_count(), 1, "{name}");
+        assert!(next.calls().is_empty(), "{name}");
+        assert!(ruling_read(&w), "{name}");
+    }
+}
+
+/// A pending accept request (decision 16): one written during the check's wait, and one found at
+/// the start of a run with the step owed, is carried by the check's request and applied
+/// (`config_accepted`, the request removed); an `accepted` line for a request the driver did not
+/// give stops for the owner, as for a session.
+#[test]
+fn login_check_carries_an_accept_request() {
+    let accepted = |nonce: &str| DoctorRun {
+        accepted: Some(Accepted {
+            nonce: nonce.to_string(),
+            paths: "~/.claude/settings.json".into(),
+        }),
+        result: login_answer(&[]).result,
+    };
+    // Written during the wait.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+    starter.push_doctor_run(accepted(NONCE));
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || write_accept_request(&paths)));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(!w.paths.accept_config().exists());
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::ConfigAccepted { paths } if paths == "~/.claude/settings.json"
+    )));
+    // Found at the start of a run, the step owed.
+    let w = world(&["07"]);
+    let mut gh = ruled_with_receipt(&w);
+    comments_at(
+        &mut gh,
+        0,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    owed_step(&w, Some(0));
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_doctor_run(accepted(NONCE));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(!w.paths.accept_config().exists());
+    assert!(
+        events(&w)
+            .iter()
+            .any(|e| matches!(&e.event, Event::ConfigAccepted { .. }))
+    );
+    assert!(ruling_read(&w));
+    assert!(starter.calls().is_empty());
+    // DOCTOR_ACCEPTED: the root step accepted a request the driver did not give.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(accepted("ffffffffffffffffffffffffffffffff"));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(
+        detail.contains("for an accept request the driver did not give"),
+        "{detail}"
+    );
+    assert!(!ruling_read(&w));
+}
+
+/// The root step's refusal stops with the reason a session would get, its text passed through
+/// (R4-10, C8): a changed configuration (`config_changed`), a user manager (`user_manager`). The
+/// build user's own `refused` line is not trusted: `unclear`, the third in a row a stop, each
+/// with its own message.
+#[test]
+fn login_check_refusals() {
+    // Refused by the root step.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Refused(
+            "the build user's configuration changed: ~/.claude/settings.json".into(),
+        )),
+    });
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::ConfigChanged);
+    assert!(
+        detail.contains("the root step refused the login check after session 1: the build user's configuration changed: ~/.claude/settings.json"),
+        "{detail}"
+    );
+    assert!(!ruling_read(&w));
+    // Refused while the build user lingers.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Refused(
+            "the build user builder lingers".into(),
+        )),
+    });
+    let mut lingering = common::no_user_manager();
+    lingering.linger = Ok(true);
+    let parts = Parts {
+        probe: FakeProbe(
+            Scripted::new(vec![]),
+            Scripted::new(vec![]),
+            Scripted::new(vec![common::no_user_manager(), lingering]),
+        ),
+        ..Parts::good()
+    };
+    run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(owner_event(&w).0, OwnerReason::UserManager);
+    // The build user's side said refused: unclear, three times, then a stop.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..3 {
+        starter.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::LateRefused("SECRET-REASON".into())),
+        });
+    }
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(
+        detail.contains("refused the doctor request (its own line, unverified)"),
+        "{detail}"
+    );
+    assert!(!detail.contains("SECRET"), "{detail}");
+}
+
+/// The driver killed at each point of the step (after the session, during the login check's
+/// wait, during the look, before the marking was saved): the next run makes the login check
+/// first, before any look, merge or session.
+#[test]
+fn killed_in_the_step_checks_first() {
+    for exit in [None, Some(0), Some(1)] {
+        let w = world(&["07"]);
+        let mut gh = ruled_with_receipt(&w);
+        comments_at(
+            &mut gh,
+            0,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        owed_step(&w, exit);
+        let order = RefCell::new(Vec::new());
+        struct Order<'a> {
+            inner: FakeStarter,
+            order: &'a RefCell<Vec<&'static str>>,
+        }
+        impl SessionStarter for Order<'_> {
+            fn session(
+                &self,
+                build: &str,
+                area: &str,
+                rulings: &[Ruling],
+                log: &Path,
+                watch: &dyn Fn() -> Option<Interrupt>,
+            ) -> Result<SessionRun, StartError> {
+                self.order.borrow_mut().push("session");
+                self.inner.session(build, area, rulings, log, watch)
+            }
+            fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+                self.inner.doctor(build)
+            }
+            fn doctor_watched(
+                &self,
+                build: &str,
+                watch: &dyn Fn() -> Option<Interrupt>,
+            ) -> DoctorRun {
+                self.order.borrow_mut().push("check");
+                self.inner.doctor_watched(build, watch)
+            }
+        }
+        let starter = Order {
+            inner: FakeStarter::new(),
+            order: &order,
+        };
+        starter
+            .inner
+            .push_doctor_run(login_answer(&[("gh login", "rejected")]));
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{exit:?}");
+        assert_eq!(*order.borrow(), ["check"], "{exit:?}");
+        // No look either: nothing of GitHub was read before the check stopped the run.
+        assert!(gh.calls().is_empty(), "{exit:?}: {:?}", gh.calls());
+        assert!(gh.comment_reads().is_empty(), "{exit:?}");
+        assert!(!ruling_read(&w));
+        assert!(w.paths.after_session().exists());
     }
 }

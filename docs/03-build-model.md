@@ -138,15 +138,22 @@ comments, [06](06-safety.md#rulings)) gives a snapshot: the owner's comments on 
 each as seen and whether read, and the ids of every comment there. It is saved in the state folder's
 `after-session.json` before the session is counted, so a restart keeps it. The session's exit is
 saved when its reply comes (`Some(code)` for an exit line; otherwise it stays unknown). Then the step
-after it:
+after it, which since 0.2.0 (Task 15, decision 2) **begins with the check of the sessions' logins**
+([04](04-commands.md#the-login-check)) in every row that runs the look, the driver-died row
+included: a session may have broken a login before the driver died. After exit 0 its order is the
+login check, a fresh look, the receipt and the branch's head, then the marking; after any other end,
+the login check and the look, and nothing is marked:
 
-| The session ended | The look runs | Can mark read | The file is cleared |
+| The session ended | The login check and the look run | Can mark read | The file is cleared |
 |---|---|---|---|
 | exit 0 | yes | yes, by the receipt rule | when the step has finished |
 | another exit, refused, a late refusal, two unreachable sockets, a failure after connecting, closed | yes | no | when the look has finished |
 | ended by the driver (`stop abort`, a signal) | no | no | no: the next run does the step first |
 | the driver died (found at the next start, with no exit saved) | yes | no | when the look has finished |
 | a saved exit of 0 found at the next start | yes | yes, as for exit 0 | when the step has finished |
+
+**Only exit 0 marks (R3-15).** After any other end the login check still runs before the next
+session, but nothing is marked, and the gate decides any merge with every check, as always.
 
 After exit 0 and a look that did not stop, the snapshot's comments that are still the same are marked
 read when none was unread, or when the session left a valid **receipt**: one line of its own in a
@@ -161,8 +168,9 @@ on. Two finished sessions in a row (in one run and area) that left none although
 the run where the next session would start (`no_receipt`). The session's prompt asks for the
 receipt, so no runbook has to change. A stop found in the step ends the run with the file kept.
 
-**The step resumes (0.2.0, Task 15, decision 8).** An outage inside the step (GitHub unreachable or
-busy in its look, the receipt's comments or the branch's head) is waited out within the cap,
+**The step resumes (0.2.0, Task 15, decision 8).** An outage inside the step (a login row
+`unreachable`, GitHub unreachable or busy in its look, the receipt's comments or the branch's head)
+or an `unclear` login check is waited out within the cap (a minute for `unclear`),
 charged to the step's area, and the step is made again from its start, never the loop's top:
 nothing else runs, no merge call and no session, until it is done; only then is the file cleared.
 A `stop session`, `stop abort` or a signal during its wait ends the run with the file kept, so the

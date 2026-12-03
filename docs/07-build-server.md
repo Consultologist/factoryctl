@@ -719,6 +719,7 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   | exit 3, `claude_account`, `model_not_found` | the model is not available to the account | the model named in the template's settings or in `sessions.claude_args` |
   | exit 3, `claude_account`, `cloud_credential_error` | the session tried a cloud provider | remove the provider's settings: a session should not use one at all |
   | exit 3, `github_error` | a GitHub read or write that kept failing and is not an outage: a refused login, an answer that cannot be read, a merge refused as a login (`rejected`), or a PR found merged with a head the gate did not approve | the driver token (`factoryctl doctor <build>`) and GitHub's status; the PR, if one is named; then run again |
+  | exit 3, `session_login` | the check after a session found a login or key of the sessions' refused or failed, or could not tell three times (the detail names the rows) | `factoryctl doctor <build>`; put right what it names (a new token or key in the build's credentials, docs/07's credentials); then run again: the check is made first |
   | exit 3, `merge_refused` | GitHub refused the gate's merge of the same head twice (its message in the detail) | the PR and the branch's rules on GitHub; then run again |
   | exit 3, `session_failing` | three quick failures in a row that named nothing (all counted) | the session logs (`factoryctl watch`) and the `doctor` checks the detail names; the rest of the area's sessions are kept |
 

@@ -920,7 +920,7 @@ fn doctor_lines_and_code() {
         "✓ deploy key Consultologist/consultologist-agents",
         "✓ deploy key Consultologist/consultologist-package-format",
         "✓ deploy key Consultologist/consultologist-provenance",
-        "✓ Playwright browser",
+        "✓ playwright-browser",
     ];
     type Over = &'static [(&'static str, Ans)];
     type Row = (&'static str, Over, i32, Vec<(usize, &'static str)>);
@@ -1065,7 +1065,7 @@ fn doctor_lines_and_code() {
             1,
             vec![(
                 7,
-                "✗ Playwright browser [failed]: copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup",
+                "✗ playwright-browser [failed]: copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup",
             )],
         ),
         (
@@ -1086,7 +1086,7 @@ fn doctor_lines_and_code() {
             1,
             vec![(
                 7,
-                "✗ Playwright browser [unclear]: cannot run /bin/sh: No such file or directory (os error 2)",
+                "✗ playwright-browser [unclear]: cannot run /bin/sh: No such file or directory (os error 2)",
             )],
         ),
         (

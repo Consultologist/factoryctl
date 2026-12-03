@@ -292,7 +292,7 @@ by the build user, which is acceptable; notifications carry no secrets.
 
 | Key | Meaning | Default |
 |---|---|---|
-| `checks` | extra checks for this build: each a `name`, a `command` run as the build user through `/usr/bin/sh -c`, in the session's fresh home, within 15 seconds (exit 0 passes), and a `fix` to print when it fails ([04](04-commands.md#factoryctl-session)) | required (may be empty) |
+| `checks` | extra checks for this build: each a `name`, a `command` run as the build user through `/usr/bin/sh -c`, in the session's fresh home, within 15 seconds (exit 0 passes), and a `fix` to print when it fails ([04](04-commands.md#factoryctl-session)). Since 0.2.0 (Task 15, review C9) the driver reads the names back after each session ([the login check](04-commands.md#the-login-check)), and they reach events and notices, so a `name` is 1 to 40 characters of `a-z`, `0-9` and `-`, unique, and never one of factoryctl's own rows (`signing`, say); a `fix` is one line, with no control character | required (may be empty) |
 
 M39 would list the Playwright browser here: the server cannot download it, so a missing browser
 blocks step 6 of the runbook ([m39-run-lessons](../reference/m39-run-lessons.md#verification-on-the-server)).
@@ -386,7 +386,7 @@ silent_hours = 6
 
 [doctor]
 checks = [
-  { name = "Playwright browser", command = "ls -d /opt/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop into /opt/ms-playwright, root-owned ([home] playwright_browsers_path): scripts/copy-playwright-browsers.sh in vps-setup" },
+  { name = "playwright-browser", command = "ls -d /opt/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop into /opt/ms-playwright, root-owned ([home] playwright_browsers_path): scripts/copy-playwright-browsers.sh in vps-setup" },
 ]
 
 [paths]

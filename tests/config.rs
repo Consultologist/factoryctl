@@ -1573,3 +1573,56 @@ fn overlapping_title_prefixes_refused() {
         "{err:?}"
     );
 }
+
+/// `[doctor] checks` names and fixes (0.2.0, Task 15, review C9): the driver reads the names back
+/// from the build user's answer, and they reach events and notices.
+#[test]
+fn doctor_check_names() {
+    let line = r#"  { name = "playwright-browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },"#;
+    assert!(common::FIXTURE.contains(line));
+    let with = |entries: &str| common::FIXTURE.replace(line, entries);
+    let entry = |name: &str, fix: &str| {
+        format!(
+            "  {{ name = {}, command = \"true\", fix = {} }},",
+            toml::Value::String(name.to_string()),
+            toml::Value::String(fix.to_string())
+        )
+    };
+    let forty = "a".repeat(40);
+    for name in ["a", "playwright-browser", "check-1", "0", forty.as_str()] {
+        let r = load_text(&with(&entry(name, "do this")));
+        assert!(r.is_ok(), "{name}: {r:?}");
+    }
+    let forty_one = "a".repeat(41);
+    for (name, want) in [
+        ("Playwright browser", "must be 1 to 40 characters"),
+        ("", "must be 1 to 40 characters"),
+        (forty_one.as_str(), "must be 1 to 40 characters"),
+        ("a_b", "must be 1 to 40 characters"),
+        ("a.b", "must be 1 to 40 characters"),
+        ("a\nb", "must be 1 to 40 characters"),
+        ("caf\u{e9}", "must be 1 to 40 characters"),
+        ("[failed]", "must be 1 to 40 characters"),
+        ("signing", "one of factoryctl's own rows"),
+    ] {
+        let e = load_text(&with(&entry(name, "do this")))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(want), "{name:?}: {e}");
+    }
+    for fix in ["two\nlines", "a\u{1b}[2J", "tab\there", "\u{85}next line"] {
+        let e = load_text(&with(&entry("x", fix))).unwrap_err().to_string();
+        assert!(
+            e.contains("must be one line, with no control character"),
+            "{fix:?}: {e}"
+        );
+    }
+    let twice = format!("{}\n{}", entry("x", "a"), entry("x", "b"));
+    let e = load_text(&with(&twice)).unwrap_err().to_string();
+    assert!(e.contains("is given twice"), "{e}");
+    // factoryctl's own rows are refused by name, organisation policy (Task 7's) included; its
+    // words have a space, which the form refuses first.
+    for own in factoryctl::config::validate::OWN_DOCTOR_ROWS {
+        assert!(load_text(&with(&entry(own, "x"))).is_err(), "{own}");
+    }
+}

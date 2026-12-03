@@ -64,7 +64,7 @@ silent_hours = 6
 
 [doctor]
 checks = [
-  { name = "Playwright browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
+  { name = "playwright-browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
 ]
 
 [paths]

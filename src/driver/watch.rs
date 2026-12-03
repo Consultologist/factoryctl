@@ -271,8 +271,9 @@ pub(super) enum Marked {
     Missing,
 }
 
-/// The step after a session (or, at a run's start, after the last run's): the look, every area;
-/// after an exit of 0, the marking; then `after-session.json` is cleared. A stop found in the step
+/// The step after a session (or, at a run's start, after the last run's): the login check
+/// ([`super::login::login_check`]), then the look, every area; after an exit of 0, the receipt,
+/// the branch's head and the marking; then `after-session.json` is cleared. A stop found in the step
 /// ends the run with the file kept, so the next run does the step again. One step that resumes
 /// (0.2.0, Task 15, decision 8): an outage anywhere in it is waited out within the cap (charged to
 /// the step's area) and the step made again from its start, never the loop's top; nothing else
@@ -285,6 +286,9 @@ pub(super) fn after_step(
 ) -> Step<Marked> {
     let area = after.area.as_str();
     let marked = loop {
+        // The sessions' logins first, in every row that runs the look (0.2.0, Task 15): a
+        // session may have broken one, even when the driver died after it.
+        super::login::login_check(d, area, after.session, status, last_why)?;
         let record = match look_all(d, area)? {
             Looked::Clean { record, looks } => {
                 if after.exit == Some(0) {

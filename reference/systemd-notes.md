@@ -609,3 +609,19 @@ session come to it, and it reaps them between its waits (`waitid(P_ALL, WNOWAIT)
 pid, never `claude`'s or a running capture's). `systemctl stop` sends `SIGTERM` to every process of
 the unit (`KillMode=control-group`), so `claude` ends either way (L6); a `SIGTERM` to the wrapper
 alone is what needs the handler (L9).
+
+## The login check's rows, 2026-12-03 (0.2.0, Task 15)
+
+Ubuntu 26.04 container, `--network none`, the image's own `gh` 2.46.0 (`2.46.0-4`) and OpenSSH
+10.2p1 (`Ubuntu-2ubuntu3.8`); `tests/container/run.sh`, rows G1 to G4. Run with `LC_ALL=C`.
+
+| Case | What the tool printed | The row |
+|---|---|---|
+| `gh api user`, no network | `error connecting to api.github.com` / `check your internet connection or https://githubstatus.com`, exit 1 | `gh login [unreachable]` |
+| `gh api user`, a closed port (`GH_HOST=127.0.0.1:9`) | `Get "https://127.0.0.1:9/api/v3/user": dial tcp 127.0.0.1:9: connect: connection refused`, exit 1 | (`unreachable` by `gh_kind`) |
+| `ssh -T` to `github.com`, no network | `ssh: Could not resolve hostname github.com: Temporary failure in name resolution`, exit 255 | (`unreachable`) |
+| `ssh -T`, the ssh server stopped | `ssh: connect to host localhost port 22: Connection refused`, exit 255 | `deploy key <repo> [unreachable]` |
+| `ssh -T`, the server refusing the key | `git@localhost: Permission denied (publickey,password).`, exit 255 | `deploy key <repo> [rejected]` |
+
+Each matches the words `gh_kind` and `deploy_key_row` read (seen on 2026-12-01 with the same
+versions). The server's tools are *to verify* ([10](../docs/10-open-questions.md)).

@@ -533,6 +533,31 @@ fn doctor_watched_rows() {
         Err(DoctorFailure::Refused("not yours".to_string()))
     );
 
+    // 0.2.0, Task 15 (C8): a `refused` last line after `ready` is the build user's side's own,
+    // advisory: its own type, never the root step's.
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), &ready(b"factoryctl: refused nope\n"));
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    handle.join().unwrap();
+    assert_eq!(
+        run.result,
+        Err(DoctorFailure::LateRefused("nope".to_string()))
+    );
+    // And `doctor` (run's and doctor's) words the two apart.
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), &ready(b"factoryctl: refused nope\n"));
+    let e = SocketStarter { path }.doctor("m39").unwrap_err();
+    handle.join().unwrap();
+    assert!(
+        e.starts_with(factoryctl::session::DOCTOR_LATE_REFUSED),
+        "{e}"
+    );
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), b"factoryctl: refused not yours\n");
+    let e = SocketStarter { path }.doctor("m39").unwrap_err();
+    handle.join().unwrap();
+    assert!(e.starts_with(factoryctl::session::DOCTOR_REFUSED), "{e}");
+
     // Silent after `ready`: timed out at the limit; and the watch saying `abort`.
     for (watch, want) in [
         (None, DoctorFailure::TimedOut),

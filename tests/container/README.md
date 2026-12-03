@@ -25,7 +25,7 @@ settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 
 and I0, N0 to N3, L1 to L9, and P1 to P3), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-12-03, 368 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
+**Last run: 2026-12-03, 392 rows pass and 1 skipped (X5's Node; Task 15's G1 to G4 included), on Ubuntu 26.04 with systemd
 259.9 and OpenSSH 10.2p1, and the server's `polkitd`, `libpam-systemd` and `dbus-user-session`
 (Task 17 added them to the image; the script's own logins as the build user use `setpriv`, not `su`,
 so no PAM session starts a user manager, and the temporary users' cleanup runs `loginctl
@@ -36,7 +36,7 @@ that rely on it would be SKIPs, never passes. L2 and L7's second session replace
 drop-in that says ready, since the root step refuses a session while a user manager runs, L5; the
 sandbox is unchanged); the 0.2.0 plan's Task 3 added S6, and Task 8 O1 and I0 (one build per
 server: the rows that add a second build, m40's and m41's, move `m39.toml` aside while they run,
-and the driver reads the checkouts through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's `RestrictNamespaces=~user`: N0 is the control, the unit with only that line removed, where `unshare -Urm` covers `/etc/claude-code`; if it did not, N1's cover rows would be SKIPs, never passes), and Task 16 P1 to P3 (only the build's own driver user, or root for `doctor`: another build's driver user, `other-driver`, made for the rows and in `factoryctl-drivers`, is refused by the root step with an accept request pending, and root's `session` request by the wrapper), U1 to U3 (the owner's unread rulings reach the stub `claude` on its stdin, which it hashes, never printing the text: the rulings' JSON byte for byte with a request carrying them, an empty stdin without; another build's driver user's request with rulings is refused) and R6 (through the real driver: the unread ruling's JSON on the session's stdin, and `stop abort` still ends that session). Task 11 added W1 to W3 and W (failed sessions through the real service and driver, the stub `claude` writing one of Claude Code 2.1.330's endings, `/etc/stub-claude-ending`, and exiting 1: a usage limit is not counted, its wait shows in `status`, and `stop session` ends it within a minute; a sign-in failure stops the run on the second, after one fallback wait of 15 minutes, which makes W2 the longest row; the third quick failure stops it, naming a `doctor` check that really fails; in each, `sessions.toml`'s `used` and `waited_minutes` are checked, and the owner's ruling stays unread). C5 runs the root step by hand with a Unix socket from `socat` as its stdin, since the root step now refuses a connection whose peer it cannot tell.** O1 runs
+and the driver reads the checkouts through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's `RestrictNamespaces=~user`: N0 is the control, the unit with only that line removed, where `unshare -Urm` covers `/etc/claude-code`; if it did not, N1's cover rows would be SKIPs, never passes), and Task 16 P1 to P3 (only the build's own driver user, or root for `doctor`: another build's driver user, `other-driver`, made for the rows and in `factoryctl-drivers`, is refused by the root step with an accept request pending, and root's `session` request by the wrapper), U1 to U3 (the owner's unread rulings reach the stub `claude` on its stdin, which it hashes, never printing the text: the rulings' JSON byte for byte with a request carrying them, an empty stdin without; another build's driver user's request with rulings is refused) and R6 (through the real driver: the unread ruling's JSON on the session's stdin, and `stop abort` still ends that session). Task 11 added W1 to W3 and W (failed sessions through the real service and driver, the stub `claude` writing one of Claude Code 2.1.330's endings, `/etc/stub-claude-ending`, and exiting 1: a usage limit is not counted, its wait shows in `status`, and `stop session` ends it within a minute; a sign-in failure stops the run on the second, after one fallback wait of 15 minutes, which makes W2 the longest row; the third quick failure stops it (since Task 15 the notice says the build user's `doctor` checks all passed: the check after each session saw them pass); in each, `sessions.toml`'s `used` and `waited_minutes` are checked, and the owner's ruling stays unread). C5 runs the root step by hand with a Unix socket from `socat` as its stdin, since the root step now refuses a connection whose peer it cannot tell.** O1 runs
 `factoryctl guard` from the stub's actions, not from a real Claude Code, so it shows that the unit
 sets `FACTORYCTL_BUILD` for the session; that Claude Code 2.1.330 hands the variable on to its hooks
 was shown by the Task 8 probe (`task-8-probe.md`, in the build's notes), and the two together carry
@@ -277,6 +277,28 @@ it. The stub's actions print what the session sees of `/etc/claude-code`.
   to the server as `builder`, `sudo -n`, the session socket and `systemd-run` on the system
   manager. Each must be refused, with no crontab or `at` job left. The user manager, lingering and
   the system bus are the 0.2.0 plan's Task 17.
+
+## The login check's rows (0.2.0, Task 15: G1 to G4)
+
+With the image's own `gh` and OpenSSH, no network (nothing is added to the image): their words are
+printed for the record, and the rows check the ones factoryctl reads.
+
+- **G1** `gh api user` with no network: its first line is `error connecting to api.github.com`; at a
+  closed port (`GH_HOST=127.0.0.1:9`), `Get "https://…": dial tcp …: connection refused`; the build
+  user's `doctor` over the socket says `✗ gh login [unreachable]: …`.
+- **G2** `ssh` to `github.com` with no network exits 255, `Could not resolve hostname`; with the
+  local ssh server stopped, 255 and `Connection refused`, and the build user's `doctor` says
+  `✗ deploy key example/m39 [unreachable]: …`.
+- **G3** the local ssh server refusing the key (its `authorized_keys` moved away): `Permission denied
+  (publickey`, and `✗ deploy key example/m39 [rejected]: …`.
+- **G4** (after R6, through the real driver) a session exits 0 and leaves a valid receipt; then the
+  stand-in `gh` refuses the sessions' token (`gh: Bad credentials (HTTP 401)`, once the stub has run):
+  the check after the session stops the run (`session_login`, naming `gh login rejected`), one
+  session, no merge call, the ruling unread and the step still owed.
+
+From the R rows to the end of the W rows, the ssh server's `git` account greets a deploy key as
+GitHub does (`~git/git-shell-commands/no-interactive-login`), and the stand-in `gh` answers `gh api
+user` with the session account, so the check after each session passes.
 
 ## The rulings rows (0.2.0, Task 14: R1 to R5; Task 16: R6)
 

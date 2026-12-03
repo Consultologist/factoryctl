@@ -260,6 +260,11 @@ So:
 1. **Only a session that finished can mark rulings read.** No times are compared: exact comments
    are. A comment is the same only when its id, text, `lastEditedAt` and edit ids all match.
 2. **With a ruling unread, the session must also leave a receipt** ([03](03-build-model.md#after-a-session)).
+   And the sessions' logins must pass the check after the session (0.2.0, Task 15,
+   [04](04-commands.md#the-login-check)): a token or key refused during a session that still
+   exits 0 stops the run (`session_login`) before anything is marked read, merged or started. Only
+   exit 0 marks; after any other end the check still runs before the next session, and nothing is
+   marked.
 3. **GitHub's record of who made a change decides** (one read-only GraphQL query, the one exception
    to REST, [02](02-approaches.md#calling-github)). The owner's own **edit** makes an unread ruling
    and does not stop the run (`comments_updated`, notified once). A change to the owner's comment by
@@ -1348,8 +1353,9 @@ weekly limit stops it at once, as the docs say), it keeps a session open with it
 loaded, outside the driver's cap, and it can hide an outage for hours. Its one advantage is going
 on in the same conversation; with factoryctl's wait the next session starts from what was pushed.
 
-**What this does not catch:** a login or key that fails in a session that still exits 0 (Tasks 14
-and 15). A GitHub outage the driver meets itself is waited out within the same cap (Task 15,
+**What this does not catch:** a login or key that fails and works again within one session (the
+sessions' logins are checked after each session, Task 15, [04](04-commands.md#the-login-check)). A
+GitHub outage the driver meets itself is waited out within the same cap (Task 15,
 [layer 3](#3-the-gate-factoryctl)). `doctor`'s check before a stop
 cannot prove that the Claude token is accepted (`claude auth status` answers the same for a token
 the service refuses, Task 12).

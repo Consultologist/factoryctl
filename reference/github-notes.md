@@ -208,5 +208,6 @@ line `gh: HTTP 502` when it had none (an HTML page, say); both are read (review 
 is read only from stderr's first line, in Go's own wording (`<Method> "https://…": <failure>`), so a
 message inside GitHub's JSON is never taken for one.
 
-*To verify:* the server's `gh` gives the same lines; a real secondary rate limit (its status and
+Seen again in the container test on 2026-12-03 (rows G1, [systemd-notes](systemd-notes.md#the-login-checks-rows-2026-12-03-020-task-15)): the
+no-DNS and closed-port lines, word for word. *To verify:* the server's `gh` gives the same lines; a real secondary rate limit (its status and
 message); and that every failure of a GraphQL call reaches stdout as JSON.

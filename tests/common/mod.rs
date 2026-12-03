@@ -218,6 +218,11 @@ impl SessionStarter for FakeStarter {
         if let Some(run) = self.doctor_runs.lock().unwrap().pop_front() {
             return run;
         }
+        // Nothing scripted at all: every row of the fixture's passes (the driver's login check
+        // after each session, 0.2.0, Task 15).
+        if self.doctors.lock().unwrap().is_empty() {
+            return fixture_rows_pass();
+        }
         factoryctl::session::DoctorRun {
             accepted: None,
             result: self
@@ -236,6 +241,26 @@ impl SessionStarter for FakeStarter {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(format!("FakeStarter: no doctor scripted for {build}")))
+    }
+}
+
+/// The build user's `doctor` rows the M39 fixture makes, in its order.
+pub const FIXTURE_ROWS: [&str; 8] = [
+    "claude login",
+    "gh login",
+    "signing",
+    "deploy key Consultologist/Consultologist-Blazor",
+    "deploy key Consultologist/consultologist-agents",
+    "deploy key Consultologist/consultologist-package-format",
+    "deploy key Consultologist/consultologist-provenance",
+    "playwright-browser",
+];
+
+/// The fixture's rows, each `✓`, exit 0.
+pub fn fixture_rows_pass() -> factoryctl::session::DoctorRun {
+    factoryctl::session::DoctorRun {
+        accepted: None,
+        result: Ok((FIXTURE_ROWS.iter().map(|r| format!("✓ {r}")).collect(), 0)),
     }
 }
 

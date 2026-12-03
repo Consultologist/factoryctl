@@ -863,6 +863,11 @@ fn ask_one(
                 if name.is_empty() {
                     return Ok(toml::Value::Array(list));
                 }
+                // The name reaches events and notices (0.2.0, Task 15): asked again until it fits.
+                if let Err(e) = crate::config::validate::check_doctor_check_name(&name) {
+                    say(out, &format!("{e}.\n"))?;
+                    continue;
+                }
                 let mut t = toml::Table::new();
                 t.insert("name".into(), toml::Value::String(name));
                 for (field, label) in [

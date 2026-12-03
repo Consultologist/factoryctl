@@ -1007,6 +1007,47 @@ check "F3. doctor over the socket: gh login fails with a placeholder token and n
 check "F3. doctor over the socket: claude login passes on 2.1.333's answer with the token set" has doctor "✓ claude login"
 
 # ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 15: why a row of the build user's doctor did not pass (G rows), with the image's own
+# gh and OpenSSH, no network. Their words are recorded for the report; the driver's check after
+# each session reads only the word in square brackets.
+say "== the login check's rows (0.2.0, Task 15)"
+say "   gh: $(in_c gh --version | head -1); ssh: $(in_c sh -c 'ssh -V 2>&1')"
+G_GH=$(in_c sh -c 'GH_TOKEN=placeholder LC_ALL=C gh api user 2>&1 >/dev/null; echo "exit $?"' || true)
+G_GH_PORT=$(in_c sh -c 'GH_TOKEN=placeholder GH_HOST=127.0.0.1:9 LC_ALL=C gh api user 2>&1 >/dev/null; echo "exit $?"' || true)
+G_KEY=/etc/factoryctl/credentials/m39/ssh/github-m39
+G_SSH_DNS=$(in_c sh -c "LC_ALL=C ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i $G_KEY git@github.com 2>&1; echo \"exit \$?\"" || true)
+say "   gh api user, no network: $(printf '%s' "$G_GH" | tr '\n' '|')"
+say "   gh api user, a closed port: $(printf '%s' "$G_GH_PORT" | tr '\n' '|')"
+say "   ssh to github.com, no network: $(printf '%s' "$G_SSH_DNS" | tr '\n' '|')"
+check "G1. the real gh with no network: its first line is the one gh_kind reads as unreachable (error connecting to api.github.com)" \
+    starts_with "$G_GH" "error connecting to api.github.com"
+check "G1. the real gh at a closed port: Get \"https://…\": dial tcp …: connection refused" \
+    sh -c 'case "$1" in "Get \"https://"*"\": dial tcp "*"connection refused"*) ;; *) exit 1 ;; esac' _ "$G_GH_PORT"
+check "G1. doctor over the socket: the real gh with no network is [unreachable]" has doctor "✗ gh login [unreachable]: "
+check "G2. the real ssh with no network: exit 255, Could not resolve hostname" \
+    sh -c 'printf "%s" "$1" | grep -q "Could not resolve hostname" && printf "%s" "$1" | grep -qx "exit 255"' _ "$G_SSH_DNS"
+# The ssh server down: the deploy keys' rows are [unreachable].
+in_c systemctl stop ssh.socket ssh.service
+G_SSH_REFUSED=$(in_c sh -c "LC_ALL=C ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i $G_KEY git@localhost 2>&1; echo \"exit \$?\"" || true)
+say "   ssh to a closed port: $(printf '%s' "$G_SSH_REFUSED" | tr '\n' '|')"
+connect driver 'doctor m39' g2
+in_c systemctl start ssh.socket
+check "G2. the real ssh at a closed port: exit 255, Connection refused" \
+    sh -c 'printf "%s" "$1" | grep -q "Connection refused" && printf "%s" "$1" | grep -qx "exit 255"' _ "$G_SSH_REFUSED"
+check "G2. doctor over the socket, the ssh server down: the deploy key is [unreachable]" \
+    has g2 "✗ deploy key example/m39 [unreachable]: "
+# The local sshd refuses the key: [rejected].
+in_c mv /home/git/.ssh/authorized_keys /root/authorized_keys.away
+G_SSH_DENIED=$(in_c sh -c "LC_ALL=C ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i $G_KEY git@localhost 2>&1; echo \"exit \$?\"" || true)
+say "   ssh with a key the server refuses: $(printf '%s' "$G_SSH_DENIED" | tr '\n' '|')"
+connect driver 'doctor m39' g3
+in_c mv /root/authorized_keys.away /home/git/.ssh/authorized_keys
+check "G3. the real ssh with a refused key: Permission denied (publickey" \
+    sh -c 'printf "%s" "$1" | grep -qF "Permission denied (publickey"' _ "$G_SSH_DENIED"
+check "G3. doctor over the socket, the key refused by the local sshd: the deploy key is [rejected]" \
+    has g3 "✗ deploy key example/m39 [rejected]: "
+
+# ---------------------------------------------------------------------------------------------
 # Plan 4a, Task 9: `doctor` itself (D rows). As root (the root half, then the driver half in a
 # child dropped to the driver user), as the driver user, as another user, with an accept request
 # pending; and `run` after `accept config` (ruling R1). The GitHub rows fail here (no network,
@@ -1021,7 +1062,7 @@ say "   sudo: $(in_c sh -c 'readlink -f /usr/bin/sudo; dpkg-query -W -f "\${Pack
 # A temporary [doctor] checks entry: the build user's side runs it as builder, and its sleep holds
 # the driver half's child on the socket while row D1 reads its /proc entry.
 as_root 'cp /etc/factoryctl/builds/m39.toml /root/m39.toml.saved &&
-    sed -i "s/^checks = \[\]\$/checks = [{ name = \"build user id\", command = \"[ \\\\\"\$(id -un)\\\\\" = builder ] \&\& sleep 3\", fix = \"the build user side must run as builder\" }]/" /etc/factoryctl/builds/m39.toml'
+    sed -i "s/^checks = \[\]\$/checks = [{ name = \"build-user-id\", command = \"[ \\\\\"\$(id -un)\\\\\" = builder ] \&\& sleep 3\", fix = \"the build user side must run as builder\" }]/" /etc/factoryctl/builds/m39.toml'
 say "   [doctor] for the D rows: $(in_c grep '^checks' /etc/factoryctl/builds/m39.toml)"
 
 # D1: doctor started by root at a pseudo-terminal (script), FACTORYCTL_TEST_LEAK=1 in its
@@ -1071,7 +1112,7 @@ check "D1. the child's Gid: is the driver's, all four" [ "$(obs Gid:)" = "Gid: $
 child_groups=$(obs Groups: | cut -d' ' -f2- | tr ' ' '\n' | sort -n | tr '\n' ' ')
 check "D1/D2. the child's Groups: are exactly id -G driver, factoryctl-drivers among them" \
     sh -c "[ '$child_groups' = '$(in_c id -G driver | tr ' ' '\n' | sort -n | tr '\n' ' ')' ] && echo ' $child_groups' | grep -q ' $DRIVERS_GID '"
-check "D1. the [doctor] checks entry ran as the build user (✓ build user id)" grep -qxF "  ✓ build user id" "$WORK/doctor-root.out"
+check "D1. the [doctor] checks entry ran as the build user (✓ build-user-id)" grep -qxF "  ✓ build-user-id" "$WORK/doctor-root.out"
 read -r _ ppid pgrp sid tty <<<"$(obs pid=)"
 cpid=$(obs pid= | sed 's/^pid=\([0-9]*\) .*/\1/')
 check "D1. the child has no controlling terminal (tty_nr 0; the root doctor at the pseudo-terminal: $(obs parent_tty=))" \
@@ -1257,6 +1298,19 @@ docker exec -i "$NAME" sh -c 'install -d -m 0755 /usr/local/lib/fake-gh && cat >
 # run's preflight and its loop to reach a session. Every call is logged; any other is a 404.
 F=/usr/local/lib/fake-gh
 R=repos/example/m39
+# `gh api user` (the build user's doctor's gh login, 0.2.0, Task 15): the session account, as JSON;
+# refused as GitHub refuses a cancelled token (gh 2.46.0's words) once the stub has run more times
+# than $F/refuse-after says.
+if [ "$2" = user ] && [ "$#" = 2 ]; then
+    runs=$(wc -l < /home/builder/Projects/.stub-runs.log 2>/dev/null || echo 0)
+    if [ -e $F/refuse-after ] && [ "$runs" -gt "$(cat $F/refuse-after)" ]; then
+        echo '{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest","status":"401"}'
+        echo 'gh: Bad credentials (HTTP 401)' >&2
+        exit 1
+    fi
+    echo '{"login":"session-bot","id":1}'
+    exit 0
+fi
 # The R rows (0.2.0, Task 14): the one GraphQL read, `gh api graphql -f query=… -F number=<n> …`,
 # answered from $F/rulings/c-<stage>.json, <stage> the sessions ended since the row began (the
 # driver's log, which gh run as the driver can read), the highest file not past it.
@@ -1358,6 +1412,9 @@ check "D7. the driver's log holds config_accepted, after session_started" \
 check "D7. the request was spent and removed; GitHub's stand-in answered every call (no 404)" \
     sh -c "! docker exec '$NAME' test -e $STATE/accept-config && ! docker exec '$NAME' grep -q '^MISS' /tmp/fake-gh.log"
 check "D7. after the run: no process of builder" no_builder_processes
+# Its `stop session` came during the session: the step after it (the login check, which the
+# stand-in ssh server cannot pass here) is left owed, and is not the later rows' to make.
+as_driver "rm -f $STATE/after-session.json"
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4d, Task 7: the driver's hang-up ends the session (D3's service side: the wrapper watches
@@ -1395,6 +1452,9 @@ X_LONG=no
 x_run() {
     local name=$1 what=$2 t0 t1 n
     as_root 'rm -f /tmp/fake-gh.log /tmp/x-run.out /tmp/x-run.rc /tmp/x-run.pid /home/builder/Projects/.x-long'
+    # No step owed from an earlier row (D7's stop, a killed driver): the run goes to its session
+    # at once (0.2.0, Task 15: an owed step checks the sessions' logins first).
+    as_driver "rm -f $STATE/after-session.json"
     # A pending accept request, as in D7: run's preflight then does not ask the build user's
     # doctor (ruling R1), which fails here (placeholder tokens); the session spends it.
     as_driver 'factoryctl stop clear m39' >/dev/null
@@ -2229,6 +2289,16 @@ l_clean
 # no doctor), with area 00's issue #50 and its PR #12 passing every other rule. The comments are
 # GitHub's stand-in's c-<stage>.json, by the sessions ended since the row began.
 say "== rulings (0.2.0, Task 14)"
+# From here to the end of the W rows, the ssh server greets a deploy key as GitHub does, so the
+# check of the sessions' logins after each session (0.2.0, Task 15) passes: git-shell runs this
+# instead of an interactive shell.
+docker exec -i "$NAME" sh -c 'install -d -m 0755 /home/git/git-shell-commands && cat > /home/git/git-shell-commands/no-interactive-login && chmod 0755 /home/git/git-shell-commands/no-interactive-login' <<'EOF'
+#!/bin/sh
+echo "Hi example/m39! You've successfully authenticated, but GitHub does not provide shell access." >&2
+exit 1
+EOF
+G_GREETING=$(in_c sh -c 'LC_ALL=C ssh -T -o BatchMode=yes -o StrictHostKeyChecking=no -i /etc/factoryctl/credentials/m39/ssh/github-m39 git@localhost 2>&1; echo "exit $?"' || true)
+say "   the stand-in's greeting: $(printf '%s' "$G_GREETING" | tr '\n' '|')"
 as_root 'loginctl enable-linger driver
     for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done
     install -d -m 0755 /usr/local/lib/fake-gh/rulings; touch /usr/local/lib/fake-gh/rulings/on'
@@ -2390,6 +2460,25 @@ as_root 'rm -f /home/builder/Projects/.r-long'
 as_driver "factoryctl stop clear m39 >/dev/null"
 set_actions <<<'true'
 
+# G4 (0.2.0, Task 15): a session exits 0 and leaves a valid receipt, then GitHub refuses the
+# sessions' token (the stand-in answers 401 once the stub has run): the check after the session
+# stops the run (session_login, naming gh login rejected). Nothing is marked read, nothing is
+# merged, no other session starts, and the step stays owed.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_comments 1 "[$RULING,$RECEIPT]" '[]'
+as_root 'wc -l < /home/builder/Projects/.stub-runs.log > /usr/local/lib/fake-gh/refuse-after 2>/dev/null || echo 0 > /usr/local/lib/fake-gh/refuse-after
+    chmod 0644 /usr/local/lib/fake-gh/refuse-after'
+r_run g4
+as_root 'rm -f /usr/local/lib/fake-gh/refuse-after'
+check "G4. an exit-0 session, then a refused token: exit 3, stopped_for_owner session_login naming gh login rejected" \
+    sh -c '[ "$1" = 3 ] && grep -q "\"reason\":\"session_login\"" "$2" && grep -q "gh login rejected" "$2"' _ "$R_RC" "$WORK/g4-log.out"
+check "G4. one session, no merge call" \
+    sh -c '[ "$(grep -c "\"event\":\"session_started\"" "$1")" = 1 ] && ! docker exec "$2" grep -q "^PUT" /tmp/fake-gh.log' _ "$WORK/g4-log.out" "$NAME"
+check "G4. the ruling stays unread, and the step stays owed" \
+    sh -c "docker exec -u driver '$NAME' cat $STATE/comments.json | tr -d ' \n' | grep -q '\"id\":101,.*\"read\":false' && docker exec -u driver '$NAME' test -e $STATE/after-session.json"
+as_driver "rm -f $STATE/after-session.json"
+
 # ---------------------------------------------------------------------------------------------
 # 0.2.0, Task 11: failed sessions (W rows), through the real service and driver as the R rows,
 # the stub `claude` ending as Claude Code 2.1.330 did against the stand-in (tests/claude-api/)
@@ -2472,20 +2561,20 @@ check "W2. two sign-in failures: one wait (account), then stopped_for_owner clau
 check "W2. sessions.toml: area 00 used 0, waited 30 minutes (a slice each)" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=0granted=0waited_minutes=30[areas.01]used=8granted=0'
 check "W2. the ruling stays unread" w_unread
 
-# W3: three quick failures that name nothing: all counted, then session_failing, naming a check
-# of the build user's doctor that really fails (root's doctor shows it failing too).
+# W3: three quick failures that name nothing: all counted, then session_failing, saying what else
+# was checked (the build user's doctor, whose rows the check after each session saw pass).
 r_reset 0
 r_record false
 r_comments 0 "[$RULING]" '[]'
 printf '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error"}\n' | w_ending
 w_run w3
-w3_named=$(grep '"event":"stopped_for_owner"' "$WORK/w3-log.out" | sed -n 's/.*checks that failed: \([^".,;]*\).*/\1/p' | cut -d, -f1)
-as_root 'factoryctl doctor m39 2>&1' >"$WORK/w3-doctor.out" || true
-say "   w3: the stop names '$w3_named'; root's doctor says: $(grep -F "✗ $w3_named" "$WORK/w3-doctor.out" | head -1)"
+say "   w3: the stop says: $(grep '"event":"stopped_for_owner"' "$WORK/w3-log.out" | sed -n 's/.*What else was checked: \([^"]*\).*/\1/p')"
 check "W3. three quick failures: three sessions counted, stopped_for_owner session_failing, exit 3" \
     sh -c '[ "$1" = 3 ] && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 3 ] && grep -q "\"reason\":\"session_failing\"" "$2"' _ "$R_RC" "$WORK/w3-log.out"
-check "W3. the stop names a check that really fails ($w3_named)" \
-    sh -c '[ -n "$1" ] && grep -qF "✗ $1" "$2"' _ "$w3_named" "$WORK/w3-doctor.out"
+# Since 0.2.0 (Task 15) the sessions' logins are checked after each session, so the stop's own
+# question to doctor finds every check passing.
+check "W3. the stop's notice says what else was checked: the build user's doctor checks all passed" \
+    grep -q "checks all passed" "$WORK/w3-log.out"
 check "W3. sessions.toml: area 00 used 3, nothing waited" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=3granted=0[areas.01]used=8granted=0'
 check "W3. the ruling stays unread" w_unread
 w_wait_minutes 60
@@ -2493,7 +2582,7 @@ as_root 'rm -f /etc/stub-claude-ending /etc/stub-claude-exit'
 for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
 check "W. after the W rows: no process of builder" no_builder_processes
 
-as_root 'rm -rf /usr/local/lib/fake-gh/rulings; loginctl disable-linger driver'
+as_root 'rm -rf /usr/local/lib/fake-gh/rulings /home/git/git-shell-commands; loginctl disable-linger driver'
 as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml"
 check "R. after the R rows: no process of builder" no_builder_processes
 # The sessions' mount point, made by the unit, is removed as after the N rows.

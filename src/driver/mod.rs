@@ -6,6 +6,7 @@
 
 mod area;
 mod failed;
+mod login;
 mod preflight;
 mod probe;
 pub mod signals;
@@ -13,6 +14,7 @@ mod watch;
 
 pub use area::{Next, area_pass};
 pub use failed::{QUICK, failed_checks, fallback_minutes, reset_wait};
+pub use login::{LoginVerdict, ORGANISATION_POLICY, expected_rows, judge_login};
 pub use preflight::{
     ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
     SystemLstat, SystemMeta, preflight, read_only_checks,

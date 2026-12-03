@@ -78,7 +78,7 @@ fn m39() -> BTreeMap<String, String> {
         ("notify.silent_hours", "6"),
         (
             "doctor.checks",
-            "Playwright browser\nls -d ~/.cache/ms-playwright/chromium_headless_shell-*\n\
+            "playwright-browser\nls -d ~/.cache/ms-playwright/chromium_headless_shell-*\n\
              copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup\n\n",
         ),
         ("paths.state", ""),
@@ -802,12 +802,17 @@ fn hostile_characters_are_stored_as_typed_and_quoted() {
         "home.read_only_binds".into(),
         format!("/home/builder/tools = {source}\n\n"),
     );
+    // A hostile name is asked again (0.2.0, Task 15: a check's name reaches events and notices).
     a.insert(
         "doctor.checks".into(),
-        format!("a \"name\" $(x)\n{command}\n{fix}\n\n"),
+        format!("a \"name\" $(x)\nsafe-name\n{command}\n{fix}\n\n"),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     let r = r.unwrap_or_else(|e| panic!("{e}\n{}", out));
+    assert!(
+        out.contains("must be 1 to 40 characters of a-z, 0-9 and -"),
+        "{out}"
+    );
     let text = render("m39", &r);
     let table: toml::Table = text.parse().unwrap();
     assert_eq!(
@@ -816,7 +821,7 @@ fn hostile_characters_are_stored_as_typed_and_quoted() {
         "{text}"
     );
     let check = &table["doctor"]["checks"][0];
-    assert_eq!(check["name"].as_str(), Some("a \"name\" $(x)"));
+    assert_eq!(check["name"].as_str(), Some("safe-name"));
     assert_eq!(check["command"].as_str(), Some(command));
     assert_eq!(check["fix"].as_str(), Some(fix));
     // The file holds each value inside one TOML string (a literal one here), so no quote ends

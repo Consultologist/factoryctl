@@ -57,6 +57,65 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     claude_args(raw)?;
     notify(raw)?;
     protected_patterns(raw)?;
+    doctor_checks(raw)?;
+    Ok(())
+}
+
+/// The names of the build user's own `doctor` rows, which a `[doctor] checks` entry may not take
+/// (a `deploy key <repo>` row is named by its repository). `organisation policy` is Task 7's.
+pub const OWN_DOCTOR_ROWS: &[&str] =
+    &["claude login", "gh login", "signing", "organisation policy"];
+
+/// The longest name of a `[doctor] checks` entry.
+pub const CHECK_NAME_MAX: usize = 40;
+
+/// A `[doctor] checks` entry's name (0.2.0, Task 15, review C9): one line of `[a-z0-9-]`, 1 to
+/// 40 characters, and never one of factoryctl's own row names. The driver's check after each
+/// session reads it from the build user's answer, and it is shown in events and notices.
+pub fn check_doctor_check_name(name: &str) -> Result<(), String> {
+    let form = !name.is_empty()
+        && name.len() <= CHECK_NAME_MAX
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !form {
+        return Err(format!(
+            "doctor.checks: the name {name:?} must be 1 to {CHECK_NAME_MAX} characters of a-z, \
+             0-9 and -, such as \"playwright-browser\": it is shown in events and notices"
+        ));
+    }
+    if OWN_DOCTOR_ROWS.contains(&name) {
+        return Err(format!(
+            "doctor.checks: the name {name:?} is one of factoryctl's own rows: choose another"
+        ));
+    }
+    Ok(())
+}
+
+/// A `[doctor] checks` entry's fix: one line, with no control character.
+pub fn check_doctor_fix(name: &str, fix: &str) -> Result<(), String> {
+    if fix.chars().any(char::is_control) {
+        return Err(format!(
+            "doctor.checks: the fix of {name:?} must be one line, with no control character"
+        ));
+    }
+    Ok(())
+}
+
+/// Every `[doctor] checks` entry: its name ([`check_doctor_check_name`]), unique, and its fix
+/// ([`check_doctor_fix`]).
+fn doctor_checks(raw: &Raw) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &raw.doctor.checks {
+        check_doctor_check_name(&c.name)?;
+        check_doctor_fix(&c.name, &c.fix)?;
+        if !seen.insert(c.name.as_str()) {
+            return Err(format!(
+                "doctor.checks: the name {:?} is given twice: each check needs its own",
+                c.name
+            ));
+        }
+    }
     Ok(())
 }
 
