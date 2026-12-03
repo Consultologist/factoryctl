@@ -915,12 +915,12 @@ impl Walker {
             return;
         }
         let found = kind(&dir.fd, name);
-        // A place in the template refused whatever it holds (a login's folder; a folder where
-        // Claude Code reads its settings), before it is read. A link there: in `link`, after
-        // the link rules.
+        // A folder in the template where none may be (a login's folder; a folder at a name
+        // Claude Code reads), refused before it is entered. A file there: after its secret
+        // check, below; a link: in `link`, after the link rules.
         if let (Some(path), Ok(k)) = (below_template(&key), &found)
-            && matches!(k, Kind::File | Kind::Dir(_))
-            && let Some(why) = template_entry_refused(path, matches!(k, Kind::File), false)
+            && matches!(k, Kind::Dir(_))
+            && let Some(why) = template_entry_refused(path, false, false)
         {
             return self.fail(why);
         }
@@ -942,8 +942,11 @@ impl Walker {
                              never hold",
                             shown(&key)
                         )),
-                        // Claude Code's settings in the template: only reviewed keys.
-                        Some(path) => match check_template_claude_file(path, &bytes) {
+                        // A file where none may be (after the secret check, whose message
+                        // wins); Claude Code's settings in the template: only reviewed keys.
+                        Some(path) => match template_entry_refused(path, true, false)
+                            .map_or_else(|| check_template_claude_file(path, &bytes), Err)
+                        {
                             Ok(()) => self.record(key, entry),
                             Err(why) => self.fail(why),
                         },

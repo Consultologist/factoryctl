@@ -9,7 +9,7 @@ use super::sys::Sys;
 use crate::claude_version;
 use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP};
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
-use crate::service::root_step::check_read_only_source;
+use crate::service::root_step::{check_browsers_folder, check_read_only_source};
 use crate::session_settings::{
     SETTINGS_ROOT, check_folders, other_entries, other_entries_message, read_file,
     searchable_by_others,
@@ -34,6 +34,7 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
+    playwright_browsers(sys, cfg, r);
     credentials_folder(sys, cfg, r);
     tools(sys, r);
     claude_version(sys, cfg, r);
@@ -252,6 +253,29 @@ fn template(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 "{}. Every folder from / to the template must be root's and not writable by \
                  group or others: fix the owner or mode named.",
                 named(e)
+            ),
+        ),
+    }
+}
+
+/// `playwright browsers`, only when `home.playwright_browsers_path` is set: the folder, every
+/// folder above it and everything in it root's and not writable by group or others
+/// ([`check_browsers_folder`], the root step's rule), so no session can plant a browser binary.
+fn playwright_browsers(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "playwright browsers";
+    let Some(path) = &cfg.home.playwright_browsers_path else {
+        return;
+    };
+    let shown = path.to_string_lossy().into_owned();
+    let real = sys.at(&shown);
+    match check_browsers_folder(&real, sys.owner, sys.root) {
+        Ok(()) => r.pass(NAME, &shown),
+        Err(e) => r.fail(
+            NAME,
+            &format!(
+                "{}. Make it root's and not writable by group or others: sudo chown -R \
+                 root:root {shown}; sudo chmod -R go-w {shown}.",
+                logical(sys, &e)
             ),
         ),
     }

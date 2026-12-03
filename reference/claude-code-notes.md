@@ -218,6 +218,8 @@ is the server's own version's answer, with a fake token and a temporary home onl
 | A settings file's `env` value wins over the process environment (so a template's `env.CLAUDE_CODE_OAUTH_TOKEN` would replace the build's token) | as the plan states it (review R3-5); *to verify* against the settings docs | [settings](https://code.claude.com/docs/en/settings) |
 | `--bare` does not read `CLAUDE_CODE_OAUTH_TOKEN` | as the plan states it; *to verify* | [cli-reference](https://code.claude.com/docs/en/cli-reference) |
 | The template's `.claude.json` trust is `projects.<path>.hasTrustDialogAccepted` | *to verify* (Task 13) | |
+| Claude Code may read the legacy `~/.claude/.config.json` in place of `~/.claude.json` (so it could start an MCP server), and may read `~/.claude/settings.local.json` from the home; the root step refuses both, and any other JSON file directly in `~/.claude/` but `settings.json` | *to verify* on 2.1.330 (Task 12 review, I1) | |
+| A plugin install at user scope writes `enabledPlugins` into `~/.claude/settings.json` | *to verify*; `setup` says to remove it (the managed settings enable the plugins) | |
 
 So `doctor`'s `claude login` passes only `oauth_token` (with `apiProvider` missing or
 `firstParty`), and a pass means a token is set and is the right kind, not that the account accepts

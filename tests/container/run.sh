@@ -794,18 +794,18 @@ check "6. removed: ready again" [ "$(first mount-gone)" = "factoryctl: ready" ]
 
 # Row 6, the final review's additions: a template link into ~/Projects, a staged token, and a
 # staged accept while a hook is planted in a persistent folder's repository.
-as_root "ln -s ../Projects/m39/evil.json $TEMPLATE/.claude/evil.json"
+as_root "ln -s ../../Projects/m39/evil.json $TEMPLATE/.claude/rules/evil.md"
 r0=$(runs)
 session link-bind
 check "6. a template link into ~/Projects put there by root: refused naming it and the bind" \
-    sh -c "head -n1 '$WORK/link-bind.out' | grep -q '^factoryctl: refused.*~/.claude/evil.json: a link in the template that reaches the persistent folder ~/Projects'"
+    sh -c "head -n1 '$WORK/link-bind.out' | grep -q '^factoryctl: refused.*~/.claude/rules/evil.md: a link in the template that reaches the persistent folder ~/Projects'"
 check "6. the link into ~/Projects: no session" [ "$(runs)" = "$r0" ]
-as_root "rm $TEMPLATE/.claude/evil.json"
+as_root "rm $TEMPLATE/.claude/rules/evil.md"
 as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
-as_driver "ln -s ../Projects/m39/evil.json $STATE/home-next/.claude/evil.json"
+as_driver "ln -s ../../Projects/m39/evil.json $STATE/home-next/.claude/rules/evil.md"
 accept_staged y accept-link
 check "6. a staged link into ~/Projects: refused (exit 1), naming it, no request written" \
-    sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/evil.json: a link in the template that reaches the persistent folder ~/Projects' '$WORK/accept-link.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
+    sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/rules/evil.md: a link in the template that reaches the persistent folder ~/Projects' '$WORK/accept-link.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
 unstage
 # A placeholder token of the Claude Code shape, made here (never a real one).
 tok="sk-ant-oat01-$(printf 'Zq7x%.0s' $(seq 12))"

@@ -6,7 +6,8 @@ use std::collections::HashSet;
 
 /// Arguments a session's `claude -p` must never get from the config.
 const FORBIDDEN_ARGS: &[&str] = &[
-    // bare mode does not read CLAUDE_CODE_OAUTH_TOKEN, the token factoryctl places (0.2.0)
+    // bare mode does not read CLAUDE_CODE_OAUTH_TOKEN, the token factoryctl places (0.2.0; as the
+    // plan states it, *to verify* against Claude Code's CLI reference); refused either way
     "--bare",
     "--settings",
     "--setting-sources",

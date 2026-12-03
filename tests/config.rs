@@ -344,6 +344,7 @@ fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
         "--strict-mcp-config",
         "-p",
         "--print",
+        "--bare",
     ];
     let mut forms: Vec<String> = Vec::new();
     for f in valued {
@@ -353,7 +354,7 @@ fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
     for f in bare {
         forms.push(format!("[\"{f}\"]"));
     }
-    assert_eq!(forms.len(), 24);
+    assert_eq!(forms.len(), 25);
     for args in forms {
         let text = edit("claude_args = []", &format!("claude_args = {args}"));
         match load_text(&text) {
@@ -1395,4 +1396,49 @@ fn no_bind_covers_the_settings() {
         bad.push(format!("/var/cache/runner: {e}"));
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// `home.playwright_browsers_path` (the owner, 2026-12-02): optional, absent by default; when set,
+/// absolute, clean, plain (it goes into the unit), outside the build user's home and outside what
+/// the session's unit hides.
+#[test]
+fn playwright_browsers_path_rows() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(c.home.playwright_browsers_path, None);
+    let with = |v: &str| {
+        edit(
+            "read_only_binds = {}\n",
+            &format!("read_only_binds = {{}}\nplaywright_browsers_path = \"{v}\"\n"),
+        )
+    };
+    let c = load_text(&with("/opt/ms-playwright")).unwrap();
+    assert_eq!(
+        c.home.playwright_browsers_path,
+        Some(PathBuf::from("/opt/ms-playwright"))
+    );
+    for (row, v, part) in [
+        (
+            "relative",
+            "opt/ms-playwright",
+            "home.playwright_browsers_path",
+        ),
+        ("dotdot", "/opt/../home/builder/x", "clean"),
+        ("a dot", "/opt/./ms", "clean"),
+        ("trailing /", "/opt/ms-playwright/", "clean"),
+        ("a space", "/opt/ms playwright", "letters, digits"),
+        ("the whole system", "/", "clean"),
+        (
+            "in the home",
+            "/home/builder/.cache/ms-playwright",
+            "inside the build user's home",
+        ),
+        ("hidden by the unit", "/run/user/1000/pw", "hides"),
+        ("empty", "", "home.playwright_browsers_path"),
+    ] {
+        let e = problem(&with(v));
+        assert!(
+            e.contains("home.playwright_browsers_path") && e.contains(part),
+            "{row}: {e}"
+        );
+    }
 }

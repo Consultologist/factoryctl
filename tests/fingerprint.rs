@@ -225,12 +225,8 @@ fn symlink_not_followed() {
         f.template().join(".claude/agents/a.md"),
     )
     .unwrap();
-    // (not at `.claude/settings.json`: a link there is refused, as Claude Code reads it)
-    symlink(
-        "rules/style.md",
-        f.template().join(".claude/keybindings.json"),
-    )
-    .unwrap();
+    // (not at `.claude/settings.json`, nor a JSON file directly in `.claude/`: refused there)
+    symlink("rules/style.md", f.template().join(".claude/agents/b.md")).unwrap();
     symlink(".claude/rules/style.md", f.template().join("top")).unwrap();
     let got = f.collect();
     for (key, target) in [
@@ -241,7 +237,7 @@ fn symlink_not_followed() {
         ("template/.claude/plugins/p/q/l", "../../r"),
         // The template is one item: a link may cross its folders.
         ("template/.claude/agents/a.md", "../rules/style.md"),
-        ("template/.claude/keybindings.json", "rules/style.md"),
+        ("template/.claude/agents/b.md", "rules/style.md"),
         ("template/top", ".claude/rules/style.md"),
     ] {
         assert_eq!(

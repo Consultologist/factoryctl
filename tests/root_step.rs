@@ -1246,11 +1246,11 @@ fn template_instruction_file_refused() {
 #[test]
 fn template_link_into_a_bind_refused() {
     let w = World::new().accepted();
-    let at = w.template().join(".claude/keybindings.json");
-    symlink("../Projects/evil/keybindings.json", &at).unwrap();
+    let at = w.template().join(".claude/rules/evil.md");
+    symlink("../../Projects/evil/evil.md", &at).unwrap();
     assert_refused(
         &w.run(),
-        "~/.claude/keybindings.json: a link in the template that reaches the persistent folder ~/Projects",
+        "~/.claude/rules/evil.md: a link in the template that reaches the persistent folder ~/Projects",
     );
 }
 
@@ -2227,6 +2227,64 @@ fn template_unreviewed_claude_key_refused_at_every_session() {
     assert_refused(&w.run(), "~/.config/anthropic: a login's folder");
 }
 
+/// `home.playwright_browsers_path` (the owner, 2026-12-02): the folder, the folders above it and
+/// everything in it must be root's (the test's owner here) and not writable by group or others,
+/// checked at every session, so no session can plant a browser binary a later one runs.
+#[test]
+fn playwright_browsers_folder_checked_at_every_session() {
+    let w = World::new();
+    let browsers = w.tmp.path().join("opt/ms-playwright");
+    fs::create_dir_all(browsers.join("chromium-1/chrome-linux")).unwrap();
+    fs::write(browsers.join("chromium-1/chrome-linux/chrome"), "x").unwrap();
+    fs::set_permissions(
+        browsers.join("chromium-1/chrome-linux/chrome"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let config = w.tmp.path().join("etc/m39.toml");
+    let text = fs::read_to_string(&config).unwrap().replacen(
+        "read_only_binds = {}\n",
+        &format!(
+            "read_only_binds = {{}}\nplaywright_browsers_path = \"{}\"\n",
+            browsers.display()
+        ),
+        1,
+    );
+    assert!(text.contains("playwright_browsers_path"));
+    fs::write(&config, text).unwrap();
+    let w = w.accepted();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    // A file a session could change: refused.
+    let chrome = browsers.join("chromium-1/chrome-linux/chrome");
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o775)).unwrap();
+    let got = w.run();
+    assert_refused(
+        &got,
+        "the Playwright browsers folder (home.playwright_browsers_path)",
+    );
+    assert_refused(&got, "chrome is writable by group or others (mode 0775)");
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o755)).unwrap();
+    // A folder in it writable by others: refused.
+    fs::set_permissions(
+        browsers.join("chromium-1"),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    assert_refused(&w.run(), "chromium-1 is writable by group or others");
+    fs::set_permissions(
+        browsers.join("chromium-1"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // The folder itself a link: refused.
+    fs::rename(&browsers, w.tmp.path().join("opt/real")).unwrap();
+    symlink("real", &browsers).unwrap();
+    assert_refused(&w.run(), "is a link");
+    fs::remove_file(&browsers).unwrap();
+    // Missing: refused.
+    assert_refused(&w.run(), "does not exist");
+}
+
 /// A staged copy whose Claude Code settings hold a key not reviewed is refused at the root
 /// step's accept, and the template stays as it was.
 #[test]
@@ -2273,10 +2331,10 @@ fn staged_copy_failing_template_checks_refused() {
         (
             "a link into a persistent folder",
             |w| {
-                let at = w.staged().join(".claude/keybindings.json");
-                symlink("../Projects/evil/keybindings.json", &at).unwrap();
+                let at = w.staged().join(".claude/rules/evil.md");
+                symlink("../../Projects/evil/evil.md", &at).unwrap();
             },
-            "~/.claude/keybindings.json: a link in the template that reaches the persistent \
+            "~/.claude/rules/evil.md: a link in the template that reaches the persistent \
              folder ~/Projects",
         ),
         (

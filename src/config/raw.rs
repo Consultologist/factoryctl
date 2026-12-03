@@ -165,4 +165,8 @@ pub struct RawHome {
     pub deploy_keys: BTreeMap<String, String>,
     /// `~/` target in the home -> absolute source.
     pub read_only_binds: BTreeMap<String, String>,
+    /// The root-owned folder of Playwright's browsers, set as `PLAYWRIGHT_BROWSERS_PATH` in the
+    /// session's unit; absent: the variable is not set.
+    #[serde(default)]
+    pub playwright_browsers_path: Option<String>,
 }

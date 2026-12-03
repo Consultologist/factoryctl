@@ -63,8 +63,10 @@ const REFUSED: u8 = 3;
 /// change, reviewed like any other.
 pub const TEMPLATE_ALLOWED_KEYS: &[&str] = &["model"];
 /// The `env` names the template's `.claude/settings.json` may set: none. A settings `env` value
-/// wins over the session's environment, so `env.CLAUDE_CODE_OAUTH_TOKEN` would run sessions under
-/// another account while `claude auth status` still says `oauth_token`. `env` itself passes only
+/// wins over the session's environment (as the 0.2.0 plan states it; *to verify* against Claude
+/// Code's settings docs), so `env.CLAUDE_CODE_OAUTH_TOKEN` would run sessions under another
+/// account while `claude auth status` still says `oauth_token`. Playwright's browsers are not set
+/// here but in the session's unit (`home.playwright_browsers_path`; the owner, 2026-12-02). `env` itself passes only
 /// as an object whose every name is on this list (so, for now, only empty).
 pub const TEMPLATE_ALLOWED_ENV: &[&str] = &[];
 /// The top-level keys the template's `.claude.json` may hold: what Claude Code writes for itself
@@ -104,8 +106,10 @@ pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String
         return Ok(());
     }
     let fix = "only reviewed keys may be there, since a key could choose another login, provider \
-               or server, or what a session may do: remove it, or have it reviewed into \
-               factoryctl";
+               or server, or what a session may do: edit the file in the staged copy (factoryctl \
+               stage config, then accept config) to leave only the allowed keys, or have the key \
+               reviewed into factoryctl. A plugin install adds enabledPlugins: remove it, the \
+               build's managed settings enable the plugins";
     let Ok(Value::Object(top)) = serde_json::from_slice::<Value>(bytes) else {
         return Err(format!(
             "~/{path}: not a JSON object, which Claude Code would read in a way no check saw"
@@ -192,7 +196,10 @@ pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String
 }
 
 /// Why the template's entry at `path` (relative to the template), whatever it holds, is refused
-/// before it is read: one of [`TEMPLATE_CREDENTIAL_FOLDERS`] or below one; or, when it is not a
+/// before it is read: one of [`TEMPLATE_CREDENTIAL_FOLDERS`] or below one; a JSON file directly in
+/// `.claude/` but `settings.json` (Claude Code's legacy `.claude/.config.json`, which it may read
+/// in place of `.claude.json`, and `settings.local.json`: whether it reads either from the home
+/// is *to verify* on 2.1.330; `.credentials.json` is refused by name elsewhere); or, when it is not a
 /// regular file (`file` false: a folder or a link), one of [`TEMPLATE_CLAUDE_FILES`] or the
 /// `.claude` folder as a link, which Claude Code would read through where
 /// [`check_template_claude_file`] does not look.
@@ -203,6 +210,19 @@ pub fn template_entry_refused(path: &str, file: bool, link: bool) -> Option<Stri
     {
         return Some(format!(
             "~/{path}: a login's folder of another tool, which the template must never hold"
+        ));
+    }
+    if let Some(name) = path.strip_prefix(".claude/")
+        && !name.contains('/')
+        && name.ends_with(".json")
+        && !TEMPLATE_CLAUDE_FILES.contains(&path)
+        // Refused by name as Claude Code's stored login, with its own message.
+        && name != ".credentials.json"
+    {
+        return Some(format!(
+            "~/{path}: a JSON file directly in ~/.claude/ other than settings.json, which Claude \
+             Code may read as settings or configuration (the legacy ~/.claude/.config.json, \
+             settings.local.json) and no check reads; remove it from the template"
         ));
     }
     if !file && TEMPLATE_CLAUDE_FILES.contains(&path) {
@@ -707,6 +727,15 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     if !sources.is_empty() {
         return Refuse(named(&sources, "; "));
     }
+    // Playwright's browsers run in every session: root's, all of it (owner, 2026-12-02).
+    if let Some(browsers) = &cfg.home.playwright_browsers_path
+        && let Err(e) = check_browsers_folder(browsers, owner, env.above_stop)
+    {
+        return Refuse(format!(
+            "{e}; make it root's and not writable by group or others (sudo chown -R root:root, \
+             sudo chmod -R go-w)"
+        ));
+    }
     // The template is copied into every session: its path must be root's, all the way up. With
     // no template yet, the nearest folder that exists, where it will be installed.
     let template = template_dir_in(env.templates_root, &cfg.name);
@@ -1180,6 +1209,62 @@ fn staged_entries_owned(
 /// not writable by group or others, and not links. Why not, naming the source, otherwise.
 pub fn check_read_only_source(source: &Path, owner: u32, stop: &Path) -> Result<(), String> {
     check_owned_up_to("the read-only bind source", source, owner, stop)
+}
+
+/// The Playwright browsers folder (`home.playwright_browsers_path`), checked at every session and
+/// by `doctor`: it and every folder above it up to `stop` as [`check_read_only_source`] wants
+/// them (root's, not writable by group or others, not links), then everything in it, walked
+/// without following a link: each entry `owner`'s and, but for a link, not writable by group or
+/// others. So the build user can plant no browser binary that a later session runs. At most
+/// [`MAX_ENTRIES`] entries and [`MAX_DEPTH`] levels: more is refused, never checked in part.
+pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(), String> {
+    let what = "the Playwright browsers folder (home.playwright_browsers_path)";
+    check_owned_up_to(what, path, owner, stop)?;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{what} {}: not a folder", path.display()));
+    }
+    let mut seen = 0usize;
+    let mut stack = vec![(path.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| format!("{what}: {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{what}: {}: {e}", dir.display()))?;
+            let at = entry.path();
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return Err(format!(
+                    "{what} {}: more than {MAX_ENTRIES} entries, not checked",
+                    path.display()
+                ));
+            }
+            let m =
+                fs::symlink_metadata(&at).map_err(|e| format!("{what}: {}: {e}", at.display()))?;
+            if m.uid() != owner {
+                return Err(format!(
+                    "{what}: {} is owned by user id {}, not {owner}: a session could change it",
+                    at.display(),
+                    m.uid()
+                ));
+            }
+            if !m.file_type().is_symlink() && m.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "{what}: {} is writable by group or others (mode {:04o})",
+                    at.display(),
+                    m.mode() & 0o7777
+                ));
+            }
+            if m.is_dir() {
+                if depth + 1 >= MAX_DEPTH {
+                    return Err(format!(
+                        "{what}: {} is deeper than {MAX_DEPTH} levels",
+                        at.display()
+                    ));
+                }
+                stack.push((at, depth + 1));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `path` (absolute, named `what`) exists, and it and every folder above it up to `stop` are

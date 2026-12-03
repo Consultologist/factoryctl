@@ -247,6 +247,7 @@ everything else a session writes there vanishes when it ends
 | `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token`, `gh-token` and `signing-key` (all required) and at least one `ssh-<alias>` (one per content repository's deploy key); each valid, none twice. **Decided** (the owner, 2026-11-26): the config is the one statement of them; `init units` renders the service from it, and `doctor` checks the files against it | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
 | `deploy_keys` | `"<owner>/<repo>" = "<alias>"`: the deploy key of each repository of the build, and the host alias its git remote and the template's `.ssh/config` use. **Decided** (the owner, 2026-11-26): exactly one key per repository (the build's and each `[content_repositories]` one, compared exactly, case included); an alias serves one repository only, since GitHub accepts a deploy key on one repository only; the `ssh-<alias>` entries of `credentials` are exactly these aliases. `setup` fills in every key's commands from it, and `doctor`'s `deploy key <repo>` row connects through the alias named here | required | the four repositories, aliases `blazor`, `package-format`, `agents`, `provenance` |
 | `read_only_binds` | `"<target>" = "<source>"`, the target absolute: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
+| `playwright_browsers_path` | the root-owned folder of Playwright's browsers, set as `PLAYWRIGHT_BROWSERS_PATH` in the session's unit (an `Environment=` line), so every process of the session sees it. **Decided** (the owner, 2026-12-02): it left the template's `env`, which holds no `env` name. Absolute and clean, only letters, digits and `. _ / -`, outside the build user's home and outside what the session's unit hides (`/run`, `/tmp`, …). The root step at every session and `doctor`'s `playwright browsers` row refuse it unless the folder, every folder above it and everything in it are root's and not writable by group or others, so no session can plant a browser binary a later one runs | optional: absent, the variable is not set at all | `"/opt/ms-playwright"` |
 
 - **Each `binds` folder and each `read_only_binds` target must be a folder directly in the build
   user's home** (`/home/builder/Projects`, not `/home/builder/Projects/x` or `/home/builder/.cache/x`), **not starting with `.`**.
@@ -260,11 +261,11 @@ everything else a session writes there vanishes when it ends
 - **No template link may reach a persistent folder** (**Decided**, plan 3c build, 2026-11-24): a link in the template whose
   text leads into a `binds` folder or a read-only target, or to a folder above one, is refused
   ([06](06-safety.md#the-template-and-its-checks)).
-- **Caches and toolchains** are pointed at root-owned folders outside the home through the
-  template's settings, not bound under `~/.cache`: for example `PLAYWRIGHT_BROWSERS_PATH` in the
-  template's `.claude/settings.json` `env` (since 0.2.0 refused until reviewed into
-  `TEMPLATE_ALLOWED_ENV`, **Open**, [06](06-safety.md#the-template-and-its-checks)), or NuGet's fallback folder in its `NuGet.Config` (the
-  setting's name is *to verify*). A session's own cache in its home is writable and vanishes.
+- **Caches and toolchains** are pointed at root-owned folders outside the home, not bound under
+  `~/.cache`: Playwright's browsers through `playwright_browsers_path` above (**Decided** (the owner, 2026-12-02): never in the
+  template's `.claude/settings.json` `env`, which holds no `env` name since 0.2.0,
+  [06](06-safety.md#the-template-and-its-checks)), or NuGet's fallback folder in the template's
+  `NuGet.Config` (the setting's name is *to verify*). A session's own cache in its home is writable and vanishes.
 
 ### `[notify]`
 
@@ -288,10 +289,10 @@ by the build user, which is acceptable; notifications carry no secrets.
 
 M39 would list the Playwright browser here: the server cannot download it, so a missing browser
 blocks step 6 of the runbook ([m39-run-lessons](../reference/m39-run-lessons.md#verification-on-the-server)).
-Since plan 3c the browser is a root-owned folder outside the home (`/opt/ms-playwright` below),
-which the template's `.claude/settings.json` names in `env` as `PLAYWRIGHT_BROWSERS_PATH`; the
-check names the folder itself, since a `[doctor] checks` command runs with the service's
-environment, not the template's settings.
+Since plan 3c the browser is a root-owned folder outside the home (`/opt/ms-playwright` below);
+since 0.2.0 `[home] playwright_browsers_path` names it, and the session's unit sets it as
+`PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02)), so a `[doctor] checks` command, which runs with the
+service's environment, sees it too. The check below names the folder itself.
 
 ### `[paths]`
 
@@ -361,6 +362,7 @@ credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor", "ssh-pac
 deploy_keys = { "Consultologist/Consultologist-Blazor" = "blazor", "Consultologist/consultologist-package-format" = "package-format", "Consultologist/consultologist-agents" = "agents", "Consultologist/consultologist-provenance" = "provenance" }
 binds = ["/home/builder/Projects"]
 read_only_binds = {}
+playwright_browsers_path = "/opt/ms-playwright"
 
 [content_repositories]
 "Consultologist/consultologist-package-format" = "/home/builder/Projects/consultologist-package-format"
@@ -375,7 +377,7 @@ silent_hours = 6
 
 [doctor]
 checks = [
-  { name = "Playwright browser", command = "ls -d /opt/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop into /opt/ms-playwright, root-owned (the template's PLAYWRIGHT_BROWSERS_PATH): scripts/copy-playwright-browsers.sh in vps-setup" },
+  { name = "Playwright browser", command = "ls -d /opt/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop into /opt/ms-playwright, root-owned ([home] playwright_browsers_path): scripts/copy-playwright-browsers.sh in vps-setup" },
 ]
 
 [paths]
@@ -399,8 +401,9 @@ The integration branch, the area branches and the three derived labels take thei
 - `[accounts]` has `build` and `driver` and no other role; the users are valid names, different,
   and neither is root; the homes are absolute, different, neither inside the other, and neither is
   `/` or `/root`.
-- `claude_args` refuses anything that would override the safety flags (B8): `--bare` (it does not
-  read `CLAUDE_CODE_OAUTH_TOKEN`; 0.2.0, Task 12), `--settings`,
+- `claude_args` refuses anything that would override the safety flags (B8): `--bare` (0.2.0, Task
+  12: by the plan, bare mode does not read `CLAUDE_CODE_OAUTH_TOKEN`, *to verify*; refused either
+  way), `--settings`,
   `--setting-sources`, `--permission-mode`, `--dangerously-skip-permissions`,
   `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`
   and `--output-format`, in any spelling (`--x=y` and `--x y`).

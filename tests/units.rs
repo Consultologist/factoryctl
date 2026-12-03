@@ -430,3 +430,24 @@ fn render_refuses_bad_values() {
         failures.join("\n")
     );
 }
+
+/// `home.playwright_browsers_path` (the owner, 2026-12-02): the unit sets
+/// `PLAYWRIGHT_BROWSERS_PATH` when the config names the folder, and nothing otherwise.
+#[test]
+fn playwright_browsers_path_in_the_unit() {
+    let line = "Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright";
+    let mut c = service_cfg();
+    let without = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+    assert!(!without.contains("PLAYWRIGHT"), "{without}");
+    c.home.playwright_browsers_path = Some("/opt/ms-playwright".into());
+    let with = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+    assert_eq!(with.lines().filter(|l| *l == line).count(), 1, "{with}");
+    // Only that line (and its comment) differs.
+    let added: Vec<&str> = with.lines().filter(|l| !without.contains(l)).collect();
+    assert_eq!(added.len(), 2, "{added:?}");
+    for name in ["ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH_TOKEN"] {
+        assert!(!with.contains(name), "{name} in the unit");
+    }
+    c.home.playwright_browsers_path = Some("/opt/ms playwright".into());
+    assert!(render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).is_err());
+}

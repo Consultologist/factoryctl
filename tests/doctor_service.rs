@@ -466,6 +466,42 @@ fn template_writable_fails() {
     assert_fail(&out, "template", &["templates/m39", "writable"]);
 }
 
+/// `playwright browsers` (the owner, 2026-12-02): no row when `home.playwright_browsers_path` is
+/// absent; with it, a pass for a folder all root's and not writable by group or others, and a
+/// failure (with the fix) for anything in it a session could change, or a missing folder.
+#[test]
+fn playwright_browsers_row() {
+    let (out, _) = World::new().rows();
+    assert!(!out.contains("playwright browsers"), "{out}");
+    let mut w = World::new();
+    w.cfg.home.playwright_browsers_path = Some("/opt/ms-playwright".into());
+    w.install_service(&all_ids());
+    w.dir("/opt/ms-playwright/chromium-1", 0o755);
+    w.file("/opt/ms-playwright/chromium-1/chrome", "x", 0o755);
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "✓ playwright browsers: /opt/ms-playwright"),
+        "{out}"
+    );
+    w.chmod("/opt/ms-playwright/chromium-1/chrome", 0o757);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "playwright browsers",
+        &[
+            "/opt/ms-playwright/chromium-1/chrome is writable by group or others",
+            "sudo chown -R root:root /opt/ms-playwright",
+        ],
+    );
+    assert!(!out.contains(&w.root.path().display().to_string()), "{out}");
+    fs::remove_dir_all(w.at("/opt/ms-playwright")).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "playwright browsers", &["does not exist"]);
+}
+
 #[test]
 fn template_missing_fails() {
     let w = World::new();

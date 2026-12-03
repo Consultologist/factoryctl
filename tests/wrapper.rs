@@ -641,6 +641,34 @@ fn no_other_login() {
             None,
         ),
         (
+            "the plugins' own JSON files, in ~/.claude/plugins/",
+            &[
+                (".claude/settings.json", r#"{"model": "opus"}"#),
+                (".claude/plugins/known_marketplaces.json", "{}"),
+                (".claude/plugins/installed_plugins.json", "{}"),
+                (
+                    ".claude/plugins/cache/m/p/1/.claude-plugin/plugin.json",
+                    "{}",
+                ),
+            ],
+            None,
+        ),
+        (
+            "Claude Code's legacy ~/.claude/.config.json",
+            &[(".claude/.config.json", r#"{"mcpServers": {}}"#)],
+            Some("~/.claude/.config.json: a JSON file directly in ~/.claude/"),
+        ),
+        (
+            "~/.claude/settings.local.json",
+            &[(".claude/settings.local.json", r#"{"model": "opus"}"#)],
+            Some("~/.claude/settings.local.json: a JSON file directly in ~/.claude/"),
+        ),
+        (
+            "any other JSON file directly in ~/.claude/",
+            &[(".claude/remote-settings.json", "{}")],
+            Some("~/.claude/remote-settings.json: a JSON file directly in ~/.claude/"),
+        ),
+        (
             "an empty env",
             &[(".claude/settings.json", r#"{"model": "opus", "env": {}}"#)],
             None,
@@ -813,6 +841,24 @@ fn no_other_login() {
     ] {
         if !e.iter().any(|e| e.contains(part)) {
             failures.push(format!("a .claude link: {part} not in {e:?}"));
+        }
+    }
+    for (name, make) in [("a link", true), ("a folder", false)] {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join(".claude/rules")).unwrap();
+        fs::write(t.path().join(".claude/rules/x.md"), "x").unwrap();
+        let at = t.path().join(".claude/.config.json");
+        if make {
+            std::os::unix::fs::symlink("rules/x.md", &at).unwrap();
+        } else {
+            fs::create_dir_all(&at).unwrap();
+        }
+        let e = collect_tree(t.path()).unwrap_err();
+        if !e
+            .iter()
+            .any(|e| e.contains("~/.claude/.config.json: a JSON file directly in ~/.claude/"))
+        {
+            failures.push(format!(".config.json as {name}: {e:?}"));
         }
     }
     let t = tempfile::tempdir().unwrap();

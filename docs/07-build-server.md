@@ -405,7 +405,7 @@ fresh build:
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
 | `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers` `0710` (the driver user opens a file by its name, never lists the folder; **Decided**, D10, the owner, 2026-11-26), files `0600` root | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
 | `/usr/bin/claude` | root, not writable by group or others, its folders too | Claude Code from Anthropic's `claude-code` apt package (`sudo apt install claude-code`), root-owned outside the home; the package's updates come through apt, not the tool itself |
-| toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions | found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
+| toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions; the Playwright folder and everything in it root's and not writable by group or others, checked at every session and by `doctor` | Playwright's browsers named by `[home] playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02)); others found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 
 - **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
   nothing about the login lives in the home. Claude Code's authentication page says the command
@@ -643,10 +643,11 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   `ANTHROPIC_BASE_URL` set, a session used those and `auth status` said the same). The session's
   unit sets none of `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
   `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` (only
-  `FACTORYCTL_BUILD` and `PATH`), and the wrapper gives `claude` only its own variables; the managed
-  settings allow no other `env` name (Task 7); the template's Claude Code settings hold only reviewed
-  keys ([06](06-safety.md#the-template-and-its-checks)); `--bare`, which does not read
-  `CLAUDE_CODE_OAUTH_TOKEN`, is refused in `claude_args`. In `-p` mode `ANTHROPIC_API_KEY` always
+  `FACTORYCTL_BUILD`, `PATH` and, when configured, `PLAYWRIGHT_BROWSERS_PATH`), and the wrapper
+  passes `claude` that environment with its two tokens set; the managed settings allow no other
+  `env` name (Task 7); the template's Claude Code settings hold only reviewed keys
+  ([06](06-safety.md#the-template-and-its-checks)); `--bare`, which by the plan does not read
+  `CLAUDE_CODE_OAUTH_TOKEN` (*to verify*), is refused in `claude_args`. In `-p` mode `ANTHROPIC_API_KEY` always
   takes precedence and moves billing to the API.
 - **The model** is set in the template's `.claude/settings.json`, the only settings file sessions
   read besides the managed settings, and since 0.2.0 the only key that file may hold.
@@ -710,6 +711,9 @@ phone, for stops, blocks and merges; or none, on purpose.
 - **Playwright's browser download is refused** from the server's region. The browser suite runs
   there (the runbook's step 6, through the same `run-e2e.sh` as CI, since Consultologist-Blazor
   #1518), with the browsers copied from the laptop (`copy-playwright-browsers.sh` in `vps-setup`).
-  Since plan 3c the copy is root-owned outside the home (for example `/opt/ms-playwright`), found
-  through `PLAYWRIGHT_BROWSERS_PATH` in the template's settings. A Playwright update needs a new
+  Since plan 3c the copy is root-owned outside the home (for example `/opt/ms-playwright`); since
+  0.2.0 `[home] playwright_browsers_path` names it and the session's unit sets
+  `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02); never the template's settings). The copy must be root's
+  throughout (`sudo chown -R root:root`, `sudo chmod -R go-w`): the root step and `doctor`'s
+  `playwright browsers` row refuse anything in it a session could change. A Playwright update needs a new
   copy; `doctor` checks the browser is present (`[doctor] checks`).

@@ -346,13 +346,13 @@ fn accept_refuses_foreign_or_hard_linked_entries() {
 fn accept_refuses_link_into_a_bind() {
     let fx = Fx::new();
     fx.stage().unwrap();
-    let at = fx.staged().join(".claude/keybindings.json");
-    symlink("../Projects/evil/keybindings.json", &at).unwrap();
+    let at = fx.staged().join(".claude/rules/evil.md");
+    symlink("../../Projects/evil/evil.md", &at).unwrap();
     let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(
         e.contains(
-            "~/.claude/keybindings.json: a link in the template that reaches the persistent \
+            "~/.claude/rules/evil.md: a link in the template that reaches the persistent \
              folder ~/Projects"
         ),
         "{e}"

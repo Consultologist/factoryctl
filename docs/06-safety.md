@@ -606,9 +606,12 @@ This closes the persistence gap (below).
   configuration lives in dot folders.
 - **Toolchains and caches** (.NET and its workloads, the Playwright browser, a pre-filled package
   cache) are root-owned and read-only to sessions, outside the home (for example under `/opt` or
-  `/var/cache/factoryctl/<build>/`), found through the template's settings (for example
-  `PLAYWRIGHT_BROWSERS_PATH`, which since 0.2.0 the template's `env` may hold only once reviewed
-  into `TEMPLATE_ALLOWED_ENV`, **Open**, [below](#the-template-and-its-checks); or NuGet's fallback
+  `/var/cache/factoryctl/<build>/`): Playwright's browsers through `[home]
+  playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02);
+  never the template's `env`, [below](#the-template-and-its-checks)); the root step at every
+  session and `doctor` refuse it unless the folder, the folders above it and everything in it are
+  root's and not writable by group or others, so no session plants a browser binary a later one
+  runs ([05](05-configuration.md#home)). Others through the template's settings (NuGet's fallback
   folder, whose setting's name is *to verify*). A
   session's own downloads go to a fresh writable cache in its home and vanish with it: a persistent
   writable cache would let a session plant a package the next session's build runs. Tools a session
@@ -683,7 +686,8 @@ files the build user, the driver user, or any session controls:
   changes to its copy vanish, so Claude Code's own rewrites never churn the baseline (3b's list of
   skipped keys is gone).
 - **The template's Claude Code settings hold only reviewed keys** (**Decided**, decision 21, review
-  R3-5; 0.2.0, Task 12). A settings `env` value wins over the session's environment, so the template
+  R3-5; 0.2.0, Task 12). A settings `env` value wins over the session's environment (as the plan
+  states it; *to verify* against Claude Code's settings docs), so the template
   could set `CLAUDE_CODE_OAUTH_TOKEN` itself and run sessions under another account while `claude
   auth status` still says `oauth_token`; a deny-list keeps missing new names. So the walk refuses
   `.claude/settings.json` unless it is a JSON object whose every top-level key is on
@@ -694,13 +698,21 @@ files the build user, the driver user, or any session controls:
   provider or server, as a template made by `setup`'s steps holds them. Both lists are in
   `src/service/root_step.rs`; adding to one is a factoryctl change, reviewed like any other. A file
   that is not JSON or not an object is refused, and so is a folder or a link at either name, or
-  `~/.claude` as a link (Claude Code would read where the check does not look). A refusal names the
-  keys, never a value. `~/.config/anthropic`, and anything in it, is refused as a login's folder
+  `~/.claude` as a link (Claude Code would read where the check does not look). Any other JSON file
+  directly in `~/.claude/` (a file, folder or link) is refused too (fix round 1 of Task 12): Claude
+  Code's legacy `~/.claude/.config.json`, which it may read in place of `~/.claude.json` and which
+  could start an MCP server, and `~/.claude/settings.local.json` (whether Claude Code reads either
+  from the home is *to verify* on 2.1.330); files in its folders, such as the plugins' under
+  `~/.claude/plugins/`, are not. A refusal names the file and the keys, never a value, and says to
+  edit the staged copy down to the allowed keys; a plugin install adds `enabledPlugins`, which is
+  not needed (the build's managed settings enable the plugins) and is not allowed (decision 21:
+  additions need review). `~/.config/anthropic`, and anything in it, is refused as a login's folder
   (Claude Code's own `.credentials.json` is refused by name, above). The root step applies it at
   every session, so a template accepted under 0.1.0 whose baseline matches is refused too (R4-9);
   `accept config` and the root step apply it to a staged copy, and `doctor` sees the root step's
-  refusal. **Open:** docs/05 and the toolchain bullet above name `PLAYWRIGHT_BROWSERS_PATH` in the
-  template's `env`, which this refuses until the owner reviews it into `TEMPLATE_ALLOWED_ENV`.
+  refusal. `PLAYWRIGHT_BROWSERS_PATH` is not in the template: **Decided** (the owner, 2026-12-02), it is set in the
+  session's unit from `[home] playwright_browsers_path` ([05](05-configuration.md#home)), and
+  `TEMPLATE_ALLOWED_ENV` stays empty.
 - **Secret-looking files are refused** (the template must never hold one), naming the file, never
   showing it. The patterns are kept narrow: a line holding `-----BEGIN` and then `PRIVATE
   KEY-----` (a PEM private key of any kind); `-----BEGIN PGP PRIVATE KEY BLOCK-----` anywhere; a

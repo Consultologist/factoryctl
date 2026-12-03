@@ -193,6 +193,10 @@ pub struct Home {
     /// (repository, host alias) of each deploy key, in the build's order: `[build] repository`
     /// first, then the content repositories'. The key's credential is `ssh-<alias>`.
     pub deploy_keys: Vec<(String, String)>,
+    /// The root-owned folder of Playwright's browsers (absolute, clean, outside the build user's
+    /// home), set as `PLAYWRIGHT_BROWSERS_PATH` in the session's unit; `None`: not set at all
+    /// (owner, 2026-12-02: it left the template's `env`).
+    pub playwright_browsers_path: Option<PathBuf>,
 }
 
 /// The template of the build `build` under the templates' parent `root`: `<root>/<build>`. The one
@@ -896,6 +900,41 @@ pub fn check_read_only_bind(
     Ok((t, PathBuf::from(source)))
 }
 
+/// `home.playwright_browsers_path`: absolute, with no `.` or `..` part, only `[A-Za-z0-9._/-]`
+/// (it goes into the unit's `Environment=` line; `/` has an empty part), outside the build user's home (a
+/// session could write there) and outside what the session's unit hides. That it is root's and
+/// not writable by the build user is checked on the server, by the root step and `doctor`.
+pub fn check_playwright_browsers_path(value: &str, build_home: &Path) -> Result<PathBuf, String> {
+    let key = "home.playwright_browsers_path";
+    let p = absolute(key, value)?;
+    let plain = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    let parts_ok = value
+        .split('/')
+        .skip(1)
+        .all(|part| !matches!(part, "" | "." | ".."));
+    if !plain || !parts_ok {
+        return Err(format!(
+            "{key}: \"{value}\" must be absolute and clean (no empty, . or .. part, no trailing \
+             /), and use only letters, digits and . _ / -"
+        ));
+    }
+    if clean(&p).starts_with(clean(build_home)) {
+        return Err(format!(
+            "{key}: \"{value}\" is inside the build user's home, where a session could write it; \
+             use a root-owned folder outside it, such as /opt/ms-playwright"
+        ));
+    }
+    if let Some(f) = overlapped(&p, HIDDEN_FROM_SESSIONS) {
+        return Err(format!(
+            "{key}: \"{value}\" is, holds or is inside {f}, which the session's unit hides or \
+             makes its own"
+        ));
+    }
+    Ok(p)
+}
+
 /// A path key (`build.checkout`, `build.worktrees`, a content repository), absolute, and required to lie inside one of `binds`, the only folders that persist.
 pub fn check_path_in_a_bind(key: &str, value: &str, binds: &[PathBuf]) -> Result<PathBuf, String> {
     let p = absolute(key, value)?;
@@ -940,11 +979,18 @@ fn resolve_home(
                 .map(|alias| (r.clone(), alias.clone()))
         })
         .collect();
+    let playwright_browsers_path = raw
+        .home
+        .playwright_browsers_path
+        .as_deref()
+        .map(|p| check_playwright_browsers_path(p, build_home))
+        .transpose()?;
     Ok(Home {
         binds,
         read_only_binds,
         credentials: raw.home.credentials.clone(),
         deploy_keys,
+        playwright_browsers_path,
     })
 }
 
