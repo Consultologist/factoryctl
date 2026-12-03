@@ -311,7 +311,7 @@ fn units_step(v: &Values) -> Step {
             ),
             text(&format!(
                 "If it is 0, find out what set it, and why, before changing anything ({}, \"User namespaces stay restricted\", says how). If it does not exist, this kernel lacks the restriction: find out what else limits user namespaces before running a build.",
-                doc("07-build-server.md#user-namespaces-stay-restricted")
+                doc("07-build-server.md")
             )),
             text("Never set it to 0 to make a program work: that weakens every account."),
             text(
@@ -402,8 +402,8 @@ pub fn template(v: &Values) -> Step {
     lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
     lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
     lines.push(text(&format!(
-        ".claude/settings.json: the model alone (\"model\"); the root step refuses any other key and any env name ({}).",
-        doc("06-safety.md#the-template-and-its-checks")
+        ".claude/settings.json: the model alone (\"model\"); the root step refuses any other key and any env name ({}, \"The template and its checks\").",
+        doc("06-safety.md")
     )));
     if !v.plugins.is_empty() {
         lines.push(text(&format!(
@@ -580,7 +580,7 @@ mod tests {
                 "aa-exec",
                 "LXD",
                 "to verify",
-                "https://github.com/Consultologist/factoryctl/blob/main/docs/07-build-server.md#user-namespaces-stay-restricted",
+                "/usr/share/doc/factoryctl/docs/07-build-server.md",
             ] {
                 assert!(has(&s, needle), "missing {needle:?}");
             }

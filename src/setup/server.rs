@@ -154,8 +154,8 @@ fn ssh_step(v: &Values) -> Step {
     // The branch for a new server: the three files, written whole.
     lines.extend([
         text(&format!(
-            "A new server: write the three files. sshd keeps the first value it reads, so the file names set the order: 04 before 05. The admin's TOTP uses libpam-oath ({}).",
-            doc("07-build-server.md#ssh")
+            "A new server: write the three files. sshd keeps the first value it reads, so the file names set the order: 04 before 05. The admin's TOTP uses libpam-oath ({}, \"SSH\").",
+            doc("07-build-server.md")
         )),
         f04,
         f05,

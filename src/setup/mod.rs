@@ -88,14 +88,14 @@ pub struct Step {
     pub check: Check,
 }
 
-/// Where the printed steps point for the design's docs: this repository's `docs/` on GitHub's
-/// `main` branch, a link that works from any shell (the `.deb` also installs the release's copies
-/// under `/usr/share/doc/factoryctl/docs/`; a bare `docs/…` path would name neither).
-pub const DOCS_URL: &str = "https://github.com/Consultologist/factoryctl/blob/main/docs/";
+/// Where the printed steps point for the design's docs: the copies the `.deb` installs
+/// (`Cargo.toml`'s assets), which match the installed version. A bare `docs/…` path names the
+/// source tree, which a server does not have.
+pub const DOCS_DIR: &str = "/usr/share/doc/factoryctl/docs/";
 
-/// The public URL of `file` (with an optional `#anchor`) in the design's docs ([`DOCS_URL`]).
+/// The installed path of `file` in the design's docs ([`DOCS_DIR`]).
 pub fn doc(file: &str) -> String {
-    format!("{DOCS_URL}{file}")
+    format!("{DOCS_DIR}{file}")
 }
 
 const PLACEHOLDER_NOTE: &str = "These are placeholders, for writing the build's config (step 2). Install it, then run factoryctl setup <build>: every step is then filled in from it.";
@@ -373,19 +373,35 @@ mod tests {
         }
     }
 
-    /// The printed steps name a doc only by its public URL ([`DOCS_URL`]), never by a bare
-    /// `docs/…` path, in both forms; and they do name some.
+    /// The printed steps name a doc only by its installed path ([`DOCS_DIR`]), never by a bare
+    /// `docs/…` path, in both forms; and they do name some, each a file the `.deb` installs.
     #[test]
-    fn docs_named_by_public_url() {
+    fn docs_named_by_installed_path() {
         let by_path = regex::Regex::new(r"(?:^|[^/\w])docs/(?:\d\d-|guard-hook|README)").unwrap();
         for v in [fixture_values(), Values::placeholders()] {
             let text = rendered(&v, &steps(&v));
             if let Some(m) = by_path.find(&text) {
                 panic!("a doc named by path, not by URL: {:?}", &text[m.start()..]);
             }
-            let named = text.matches(DOCS_URL).count();
-            assert!(named >= 5, "{named}");
-            assert!(text.contains(&doc("07-build-server.md#user-namespaces-stay-restricted")));
+            let named: Vec<&str> = text
+                .match_indices(DOCS_DIR)
+                .map(|(i, _)| {
+                    let rest = &text[i + DOCS_DIR.len()..];
+                    let end = rest.find(".md").expect("a .md file after the docs folder");
+                    &rest[..end + 3]
+                })
+                .collect();
+            assert!(named.len() >= 5, "{named:?}");
+            for f in &named {
+                assert!(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("docs")
+                        .join(f)
+                        .is_file(),
+                    "{f} is not one of the docs the .deb installs"
+                );
+            }
+            assert!(text.contains(&doc("07-build-server.md")));
         }
     }
 
@@ -428,8 +444,7 @@ mod tests {
     #[test]
     fn placeholders_hold_no_fixture_value() {
         let v = Values::placeholders();
-        // The docs' public URL names this repository's owner, not a fixture value.
-        let text = rendered(&v, &steps(&v)).replace(DOCS_URL, "<docs>/");
+        let text = rendered(&v, &steps(&v));
         for word in [
             "Consultologist",
             "m39",
