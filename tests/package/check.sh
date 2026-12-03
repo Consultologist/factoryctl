@@ -65,6 +65,121 @@ if [ "$mode" = rmfail ]; then
     exit
 fi
 
+if [ "$mode" = upgrade ]; then
+    # check.sh <deb> upgrade <0.1.0-deb>: the new preinst refuses an upgrade while a factoryctl
+    # driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
+    # (a FIFO); the fake session is a copied bash running a script named "session", started from
+    # a /usr/bin/factoryctl that is then put back, so its executable shows as "(deleted)".
+    old=$(readlink -f "$3")
+    oldver=$(dpkg-deb -f "$old" Version)
+    newver=$(dpkg-deb -f "$deb" Version)
+    # The version, the status and the installed binary's hash: while this branch's version is
+    # still 0.1.0 the versions match, and the binary tells the two packages apart.
+    binsum() { dpkg-deb --fsys-tarfile "$1" | tar -xO ./usr/bin/factoryctl | sha256sum | cut -c1-64; }
+    want_old="$oldver ii  $(binsum "$old")"
+    want_new="$newver ii  $(binsum "$deb")"
+    [ "$want_old" != "$want_new" ] || { fail setup "the two packages hold the same binary"; exit 1; }
+    installed() {
+        echo "$(dpkg-query -W -f '${Version} ${db:Status-Abbrev}' factoryctl 2>/dev/null) $(sha256sum </usr/bin/factoryctl 2>/dev/null | cut -c1-64)"
+    }
+    fifo=/etc/factoryctl/builds/t.toml
+    fake_pid=
+    stop_fake() {
+        [ -n "$fake_pid" ] && kill -9 "$fake_pid" 2>/dev/null && wait "$fake_pid" 2>/dev/null
+        fake_pid=
+        pkill -9 -x factoryctl 2>/dev/null
+        rm -f "$fifo"
+        return 0
+    }
+    # The 0.1.0 driver, blocked opening the build's config.
+    fake_run() {
+        mkdir -p /etc/factoryctl/builds && rm -f "$fifo" && mkfifo "$fifo"
+        /usr/bin/factoryctl "$@" </dev/null >/dev/null 2>&1 &
+        fake_pid=$!
+        sleep 1
+    }
+    # A process whose executable was /usr/bin/factoryctl and whose argument is "session".
+    fake_session() {
+        mkdir -p /tmp/fk && printf 'while :; do sleep 1; done\n' >/tmp/fk/session
+        ln -f /usr/bin/factoryctl /usr/bin/factoryctl.keep
+        cp /usr/bin/bash /usr/bin/factoryctl.fake && mv -f /usr/bin/factoryctl.fake /usr/bin/factoryctl
+        (cd /tmp/fk && exec /usr/bin/factoryctl session) </dev/null >/dev/null 2>&1 &
+        fake_pid=$!
+        sleep 1
+        mv -f /usr/bin/factoryctl.keep /usr/bin/factoryctl
+    }
+    # Exits 0 when the upgrade was refused, naming the process, and 0.1.0 is installed unchanged.
+    refused_naming() {
+        local pid=$1 out rc=0
+        out=$(apt-get install -y --reinstall "$deb" 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || { echo "the upgrade worked: $out"; return 1; }
+        [ "$(installed)" = "$want_old" ] || { echo "installed: $(installed)"; return 1; }
+        dpkg --verify factoryctl || { echo "0.1.0's files changed"; return 1; }
+        if has "$out" "a build is running" && has "$out" "process $pid," && has "$out" "factoryctl stop abort <build>" \
+            && has "$out" "systemctl --user stop factoryctl-driver@<build>"; then return 0; fi
+        echo "message: $out"
+        return 1
+    }
+    # upgrade_case <name> <fake: run|session> [args...]
+    upgrade_case() {
+        local n=$1 kind=$2 why; shift 2
+        if [ "$kind" = run ]; then fake_run "$@"; else fake_session; fi
+        if ! kill -0 "$fake_pid" 2>/dev/null; then fail "$n" "the fake process is not running"
+        elif why=$(refused_naming "$fake_pid"); then pass "$n"
+        else fail "$n" "$why"; fi
+        stop_fake
+    }
+
+    if out=$(apt-get install -y "$old" 2>&1) && [ "$(installed)" = "$want_old" ]; then pass installs_0.1.0
+    else fail installs_0.1.0 "$out"; exit 1; fi
+    upgrade_case upgrade_refused_while_running_run run run foreground t
+    upgrade_case upgrade_refused_while_running_color_separate run --color never run foreground t
+    upgrade_case upgrade_refused_while_running_color_joined run --color=never run foreground t
+    upgrade_case upgrade_refused_while_running_session session
+
+    # upgrade_refused_when_systemctl_fails: systemd seems to run, but systemctl cannot answer.
+    mkdir -p /run/systemd/system
+    out=$(apt-get install -y --reinstall "$deb" 2>&1); rc=$?
+    rmdir /run/systemd/system
+    if [ $rc -ne 0 ] && [ "$(installed)" = "$want_old" ] && has "$out" "cannot tell whether a session runs"; then
+        pass upgrade_refused_when_systemctl_fails
+    else fail upgrade_refused_when_systemctl_fails "status $rc, installed $(installed): $out"; fi
+
+    # upgrade_works_when_none_running: a factoryctl command that is neither run nor session (here
+    # `log follow`, blocked reading the config) does not stop the upgrade.
+    fake_run --color never log follow t
+    if ! kill -0 "$fake_pid" 2>/dev/null; then fail upgrade_works_when_none_running "the fake process is not running"
+    elif out=$(apt-get install -y --reinstall "$deb" 2>&1) && [ "$(installed)" = "$want_new" ]; then pass upgrade_works_when_none_running
+    else fail upgrade_works_when_none_running "$out"; fi
+    stop_fake
+
+    # reinstall_without_systemd: a reinstall runs the check too; with no systemd it skips the units.
+    if [ ! -d /run/systemd/system ] && out=$(apt-get install -y --reinstall "$deb" 2>&1) \
+        && [ "$(installed)" = "$want_new" ]; then pass reinstall_without_systemd
+    else fail reinstall_without_systemd "$out"; fi
+
+    # vanished_pid: factoryctl processes start and end throughout the scan; the reinstall works.
+    ( end=$((SECONDS + 30)); while [ $SECONDS -lt $end ]; do /usr/bin/factoryctl version >/dev/null 2>&1; done ) &
+    churn=$!
+    rc=0
+    for _ in 1 2 3; do apt-get install -y --reinstall "$deb" >/dev/null 2>&1 || rc=1; done
+    kill "$churn" 2>/dev/null; wait "$churn" 2>/dev/null
+    if [ $rc -eq 0 ] && [ "$(installed)" = "$want_new" ]; then pass vanished_pid; else fail vanished_pid "a reinstall failed"; fi
+
+    # install_not_checked: a first install works while a factoryctl run process exists (its
+    # binary deleted by the purge).
+    fake_run run foreground t
+    dpkg -P factoryctl >/dev/null 2>&1
+    if ! kill -0 "$fake_pid" 2>/dev/null; then fail install_not_checked "the fake process is not running"
+    elif out=$(apt-get install -y "$deb" 2>&1) && [ "$(installed)" = "$want_new" ]; then pass install_not_checked
+    else fail install_not_checked "$out"; fi
+    stop_fake
+
+    echo "rows failed: $fails"
+    [ "$fails" -eq 0 ]
+    exit
+fi
+
 # installs
 if out=$(install_apt 2>&1); then pass installs; else fail installs "$out"; exit 1; fi
 

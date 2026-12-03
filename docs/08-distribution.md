@@ -45,9 +45,9 @@ signing key: a project holds no key and no write access to it.
 - `cargo test`, with and without `--features panic-test` (the gate and guard tables of [06](06-safety.md))
 - the `package` job: `scripts/build-deb.sh` builds the `.deb` (cargo-deb 3.8.0), and `tests/package/`
   installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, reinstall, remove,
-  purge, the folders' modes), so packaging breaks show before a release. It does not test an upgrade
-  from an older version: there is none until the second release, so the first real upgrade (0.1.0
-  to 0.1.1) is *to verify*
+  purge, the folders' modes), so packaging breaks show before a release. A third container installs
+  0.1.0, built from the `v0.1.0` tag by `tests/package/build-0.1.0.sh`, and checks that the upgrade
+  is refused while a driver or session runs and works when none does
 
 ## Releases
 
@@ -258,11 +258,31 @@ number; a fix raises the patch number.
   releases change neither format. `factoryctl version --json` and `factoryctl info` show all three
   ([04](04-commands.md#factoryctl-version---json)).
 
-An upgrade replaces `/usr/bin/factoryctl` while a driver may be running. The running driver keeps the
-old binary in memory and is unaffected; the **guard** is started fresh for every tool call, so it
-switches to the new version at once. A release that changes the guard's rules or the config format
-should therefore be installed between builds, or at a planned stop (`factoryctl stop area <build>`). The release
-notes say when that applies.
+### Upgrading: stop every build first
+
+**Decided (2026-12-01).** An upgrade would replace `/usr/bin/factoryctl` under a running build: the
+**guard** is started fresh for every tool call, so it would switch to the new version at once and
+refuse configs the new version no longer reads, while the old driver, still in memory, could start new
+sessions under the old gate. So from 0.2.0 the package's `preinst` refuses an upgrade (and a
+reinstall) while any factoryctl driver or session runs:
+
+- every process whose executable is `/usr/bin/factoryctl` (or that file, since replaced) and whose
+  first argument not starting with `-` is `run` or `session` (`--color`'s separate value is skipped);
+- and, where systemd runs, every active `factoryctl-session-<build>@….service`; if `systemctl`
+  cannot answer, the upgrade is refused.
+
+It prints each one found (process id, user and command, or the unit) and exits 1; apt leaves the
+installed version as it was, and nothing is changed. A first install is not checked. Before
+`apt upgrade`, stop every build, as its driver user:
+
+```
+factoryctl stop abort <build>
+systemctl --user stop factoryctl-driver@<build>    # for a background run
+```
+
+then upgrade, and start the builds again. The 0.1.0 package has no such check: the upgrade *from*
+0.1.0 is checked by the new package's `preinst`, so it applies already. The release's changelog entry
+repeats this.
 
 ### Upgrading from 0.1.0 to 0.2.0: each build's managed settings
 

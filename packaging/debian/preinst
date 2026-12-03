@@ -1,0 +1,89 @@
+#!/bin/sh
+set -e
+
+# On an upgrade (a reinstall is one too), refuse while any factoryctl driver or session runs:
+# the new guard refuses the old configs at once, and an old driver still in memory could start
+# new sessions under the old gate. This script changes nothing; on exit 1 dpkg leaves the
+# installed version as it was. A first install is not checked.
+
+say() { echo "$@" >&2; }
+
+case "$1" in
+    upgrade)
+        found=
+
+        # Every process whose executable is factoryctl's binary (or that binary, since
+        # replaced) and whose first argument that does not start with - is run or session.
+        # --color's value is skipped when it is a separate argument. A process that ends
+        # during the scan is skipped.
+        for dir in /proc/[0-9]*; do
+            pid=${dir#/proc/}
+            exe=$(readlink "$dir/exe" 2>/dev/null) || continue
+            case "$exe" in
+                /usr/bin/factoryctl | "/usr/bin/factoryctl (deleted)") ;;
+                *) continue ;;
+            esac
+            args=$(tr '\0' '\n' <"$dir/cmdline" 2>/dev/null) || continue
+            [ -n "$args" ] || continue
+            first=
+            skip=
+            n=0
+            while IFS= read -r a; do
+                n=$((n + 1))
+                [ "$n" -gt 1 ] || continue
+                if [ -n "$skip" ]; then
+                    skip=
+                    continue
+                fi
+                case "$a" in
+                    --color) skip=1 ;;
+                    -*) ;;
+                    *)
+                        first=$a
+                        break
+                        ;;
+                esac
+            done <<EOF
+$args
+EOF
+            case "$first" in
+                run | session) ;;
+                *) continue ;;
+            esac
+            user=$(stat -c %U "$dir" 2>/dev/null) || continue
+            cmd=$(printf '%s\n' "$args" | tr '\n' ' ')
+            found="${found}  process ${pid}, user ${user}: ${cmd% }
+"
+        done
+
+        # The session units, only where systemd runs (a container may have none). If systemctl
+        # cannot say, the upgrade is refused.
+        if [ -d /run/systemd/system ]; then
+            if ! units=$(systemctl list-units --state=active,activating,deactivating,reloading \
+                --no-legend --plain 'factoryctl-session-*@*.service'); then
+                say "factoryctl: cannot tell whether a session runs (systemctl list-units failed);"
+                say "factoryctl: the upgrade is refused and the installed version is left as it was."
+                exit 1
+            fi
+            while read -r unit _; do
+                [ -n "$unit" ] || continue
+                found="${found}  unit ${unit}
+"
+            done <<EOF
+$units
+EOF
+        fi
+
+        if [ -n "$found" ]; then
+            say "factoryctl: a build is running; the upgrade is refused and the installed version is left as it was."
+            say "factoryctl: running:"
+            printf '%s' "$found" >&2
+            say "factoryctl: stop every build first, as its driver user: factoryctl stop abort <build>"
+            say "factoryctl: and, for a background run: systemctl --user stop factoryctl-driver@<build>"
+            say "factoryctl: then upgrade again."
+            exit 1
+        fi
+        ;;
+esac
+
+exit 0
