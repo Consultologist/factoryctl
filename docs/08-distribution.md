@@ -271,8 +271,11 @@ reinstall) while any factoryctl driver or session runs:
 - and, where systemd runs, every active `factoryctl-session-<build>@….service`; if `systemctl`
   cannot answer, the upgrade is refused.
 
-It prints each one found (process id, user and command, or the unit) and exits 1; apt leaves the
-installed version as it was, and nothing is changed. A first install is not checked. Before
+It prints each one found (process id, user, `run` or `session` and the build name, or the unit)
+and exits 1; apt leaves the installed version as it was, and nothing is changed. Nothing else from a
+command line or from `systemctl` is printed, since anyone can put terminal escapes in a command line:
+a build name, user or unit made of other characters than a build name's (or too long) is shown as
+`?`. A first install is not checked. Before
 `apt upgrade`, stop every build, as its driver user:
 
 ```

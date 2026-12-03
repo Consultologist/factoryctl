@@ -8,14 +8,52 @@ set -e
 
 say() { echo "$@" >&2; }
 
+# Only these characters, from /proc or systemctl, ever reach the terminal: anyone can put
+# terminal escapes in a command line. The rule is config::valid_name's (a letter or digit, then
+# letters, digits and ._-); the length is capped at the longest name whose "<build>.toml" fits
+# a file name (250). Anything else is printed as "?".
+NAMECHARS=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-
+safe_name() {
+    case "$1" in
+        "" | [!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]* | *[!$NAMECHARS]*)
+            echo '?'
+            return
+            ;;
+    esac
+    if [ "${#1}" -le 250 ]; then echo "$1"; else echo '?'; fi
+}
+# A session unit: factoryctl-session-<build>@<instance>.service, the instance in systemd's
+# own characters (letters, digits, :_.-), at most 255 bytes.
+safe_unit() {
+    case "$1" in
+        factoryctl-session-*@*.service) ;;
+        *)
+            echo '?'
+            return
+            ;;
+    esac
+    rest=${1#factoryctl-session-}
+    b=${rest%%@*}
+    inst=${rest#*@}
+    case "$inst" in
+        *[!:$NAMECHARS]*)
+            echo '?'
+            return
+            ;;
+    esac
+    if [ "$(safe_name "$b")" = "$b" ] && [ "${#1}" -le 255 ]; then echo "$1"; else echo '?'; fi
+}
+
 case "$1" in
     upgrade)
         found=
+        builds=
 
         # Every process whose executable is factoryctl's binary (or that binary, since
         # replaced) and whose first argument that does not start with - is run or session.
-        # --color's value is skipped when it is a separate argument. A process that ends
-        # during the scan is skipped.
+        # --color's (and --from's) value is skipped when it is a separate argument. A process
+        # that ends during the scan is skipped. A newline inside an argument becomes \001, so
+        # each line is one argument.
         for dir in /proc/[0-9]*; do
             pid=${dir#/proc/}
             exe=$(readlink "$dir/exe" 2>/dev/null) || continue
@@ -23,9 +61,11 @@ case "$1" in
                 /usr/bin/factoryctl | "/usr/bin/factoryctl (deleted)") ;;
                 *) continue ;;
             esac
-            args=$(tr '\0' '\n' <"$dir/cmdline" 2>/dev/null) || continue
+            args=$(tr '\0\n' '\n\001' <"$dir/cmdline" 2>/dev/null) || continue
             [ -n "$args" ] || continue
-            first=
+            sub=
+            mode=
+            build=
             skip=
             n=0
             while IFS= read -r a; do
@@ -36,39 +76,56 @@ case "$1" in
                     continue
                 fi
                 case "$a" in
-                    --color) skip=1 ;;
+                    --color | --from) skip=1 ;;
                     -*) ;;
                     *)
-                        first=$a
-                        break
+                        if [ -z "$sub" ]; then
+                            sub=$a
+                            if [ "$sub" != run ] && [ "$sub" != session ]; then break; fi
+                        elif [ "$sub" = run ] && [ -z "$mode" ]; then
+                            mode=$a
+                        else
+                            build=$a
+                            break
+                        fi
                         ;;
                 esac
             done <<EOF
 $args
 EOF
-            case "$first" in
+            case "$sub" in
                 run | session) ;;
                 *) continue ;;
             esac
             user=$(stat -c %U "$dir" 2>/dev/null) || continue
-            cmd=$(printf '%s\n' "$args" | tr '\n' ' ')
-            found="${found}  process ${pid}, user ${user}: ${cmd% }
+            user=$(safe_name "$user")
+            build=$(safe_name "$build")
+            found="${found}  process ${pid}, user ${user}: factoryctl ${sub}, build ${build}
 "
+            builds="${builds} ${build}"
         done
 
         # The session units, only where systemd runs (a container may have none). If systemctl
         # cannot say, the upgrade is refused.
         if [ -d /run/systemd/system ]; then
             if ! units=$(systemctl list-units --state=active,activating,deactivating,reloading \
-                --no-legend --plain 'factoryctl-session-*@*.service'); then
+                --no-legend --plain 'factoryctl-session-*@*.service' 2>/dev/null); then
                 say "factoryctl: cannot tell whether a session runs (systemctl list-units failed);"
                 say "factoryctl: the upgrade is refused and the installed version is left as it was."
                 exit 1
             fi
             while read -r unit _; do
                 [ -n "$unit" ] || continue
+                unit=$(safe_unit "$unit")
+                if [ "$unit" = '?' ]; then
+                    build='?'
+                else
+                    build=${unit#factoryctl-session-}
+                    build=${build%%@*}
+                fi
                 found="${found}  unit ${unit}
 "
+                builds="${builds} ${build}"
             done <<EOF
 $units
 EOF
@@ -78,9 +135,16 @@ EOF
             say "factoryctl: a build is running; the upgrade is refused and the installed version is left as it was."
             say "factoryctl: running:"
             printf '%s' "$found" >&2
-            say "factoryctl: stop every build first, as its driver user: factoryctl stop abort <build>"
-            say "factoryctl: and, for a background run: systemctl --user stop factoryctl-driver@<build>"
-            say "factoryctl: then upgrade again."
+            say "factoryctl: stop every build first, as its driver user, then upgrade again:"
+            seen=' '
+            set -f # "?" is not a file pattern here
+            for b in $builds; do
+                [ "$b" != '?' ] || b='<build>'
+                case "$seen" in *" $b "*) continue ;; esac
+                seen="${seen}${b} "
+                say "  factoryctl stop abort ${b}"
+                say "  and, for a background run: systemctl --user stop factoryctl-driver@${b}"
+            done
             exit 1
         fi
         ;;

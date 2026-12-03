@@ -68,8 +68,9 @@ fi
 if [ "$mode" = upgrade ]; then
     # check.sh <deb> upgrade <0.1.0-deb>: the new preinst refuses an upgrade while a factoryctl
     # driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
-    # (a FIFO); the fake session is a copied bash running a script named "session", started from
-    # a /usr/bin/factoryctl that is then put back, so its executable shows as "(deleted)".
+    # (a FIFO); the other fakes are a copied bash running a script named after their first
+    # argument, started from a /usr/bin/factoryctl that is then put back, so their executable
+    # shows as "(deleted)".
     old=$(readlink -f "$3")
     oldver=$(dpkg-deb -f "$old" Version)
     newver=$(dpkg-deb -f "$deb" Version)
@@ -98,44 +99,59 @@ if [ "$mode" = upgrade ]; then
         fake_pid=$!
         sleep 1
     }
-    # A process whose executable was /usr/bin/factoryctl and whose argument is "session".
-    fake_session() {
-        mkdir -p /tmp/fk && printf 'while :; do sleep 1; done\n' >/tmp/fk/session
+    # A process whose executable was /usr/bin/factoryctl, with the given arguments: a copied
+    # bash running a script named after the first one, the real binary then put back.
+    fake_copy() {
+        mkdir -p /tmp/fk && printf 'while :; do sleep 1; done\n' >"/tmp/fk/$1"
         ln -f /usr/bin/factoryctl /usr/bin/factoryctl.keep
         cp /usr/bin/bash /usr/bin/factoryctl.fake && mv -f /usr/bin/factoryctl.fake /usr/bin/factoryctl
-        (cd /tmp/fk && exec /usr/bin/factoryctl session) </dev/null >/dev/null 2>&1 &
+        (cd /tmp/fk && exec /usr/bin/factoryctl "$@") </dev/null >/dev/null 2>&1 &
         fake_pid=$!
         sleep 1
         mv -f /usr/bin/factoryctl.keep /usr/bin/factoryctl
     }
-    # Exits 0 when the upgrade was refused, naming the process, and 0.1.0 is installed unchanged.
+    # Exits 0 when the upgrade was refused, naming the process as "factoryctl <sub>, build <b>"
+    # with the advice for <b> (or <build> when <b> is ?), with no control byte but newline and
+    # tab in the output, and 0.1.0 is installed unchanged. refused_naming <pid> <sub> <b>
     refused_naming() {
-        local pid=$1 out rc=0
+        local pid=$1 sub=$2 b=$3 adv out msg rc=0
+        adv=$b; [ "$b" = '?' ] && adv='<build>'
         out=$(apt-get install -y --reinstall "$deb" 2>&1) || rc=$?
         [ "$rc" -ne 0 ] || { echo "the upgrade worked: $out"; return 1; }
         [ "$(installed)" = "$want_old" ] || { echo "installed: $(installed)"; return 1; }
         dpkg --verify factoryctl || { echo "0.1.0's files changed"; return 1; }
-        if has "$out" "a build is running" && has "$out" "process $pid," && has "$out" "factoryctl stop abort <build>" \
-            && has "$out" "systemctl --user stop factoryctl-driver@<build>"; then return 0; fi
+        # The preinst's lines; apt runs dpkg on a terminal, which ends each line with \r\n.
+        msg=$(sed -n '/factoryctl: a build is running/,/^dpkg/p' <<<"$out")
+        [ -n "$msg" ] || { echo "no message: $out"; return 1; }
+        if tr -d '\n\t\r' <<<"$msg" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+            echo "a control byte in the message: $(printf '%s' "$msg" | od -c | head -40)"; return 1
+        fi
+        if has "$out" "owned" || has "$out" "abort x"; then echo "a piece of the argument was printed: $out"; return 1; fi
+        if has "$out" "a build is running" && has "$out" "process $pid, user root: factoryctl $sub, build $b" \
+            && has "$out" "factoryctl stop abort $adv" \
+            && has "$out" "systemctl --user stop factoryctl-driver@$adv"; then return 0; fi
         echo "message: $out"
         return 1
     }
-    # upgrade_case <name> <fake: run|session> [args...]
+    # upgrade_case <name> <fake: run|copy> <sub> <build shown> [args...]
     upgrade_case() {
-        local n=$1 kind=$2 why; shift 2
-        if [ "$kind" = run ]; then fake_run "$@"; else fake_session; fi
+        local n=$1 kind=$2 sub=$3 b=$4 why; shift 4
+        if [ "$kind" = run ]; then fake_run "$@"; else fake_copy "$@"; fi
         if ! kill -0 "$fake_pid" 2>/dev/null; then fail "$n" "the fake process is not running"
-        elif why=$(refused_naming "$fake_pid"); then pass "$n"
+        elif why=$(refused_naming "$fake_pid" "$sub" "$b"); then pass "$n"
         else fail "$n" "$why"; fi
         stop_fake
     }
 
     if out=$(apt-get install -y "$old" 2>&1) && [ "$(installed)" = "$want_old" ]; then pass installs_0.1.0
     else fail installs_0.1.0 "$out"; exit 1; fi
-    upgrade_case upgrade_refused_while_running_run run run foreground t
-    upgrade_case upgrade_refused_while_running_color_separate run --color never run foreground t
-    upgrade_case upgrade_refused_while_running_color_joined run --color=never run foreground t
-    upgrade_case upgrade_refused_while_running_session session
+    upgrade_case upgrade_refused_while_running_run run run t run foreground t
+    upgrade_case upgrade_refused_while_running_color_separate run run t --color never run foreground t
+    upgrade_case upgrade_refused_while_running_color_joined run run t --color=never run foreground t
+    upgrade_case upgrade_refused_while_running_session copy session '?' session
+    # A build name with an escape sequence, or a newline, is shown as ? and never printed raw.
+    upgrade_case upgrade_refused_escape_in_build copy run '?' run foreground $'t\e]0;owned\a\e[2J'
+    upgrade_case upgrade_refused_newline_in_build copy run '?' run foreground $'t\nfactoryctl stop abort x'
 
     # upgrade_refused_when_systemctl_fails: systemd seems to run, but systemctl cannot answer.
     mkdir -p /run/systemd/system
