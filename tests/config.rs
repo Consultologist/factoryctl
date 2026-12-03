@@ -379,6 +379,24 @@ fn load_all_empty_dir_is_error() {
     ));
 }
 
+/// The owner's unread rulings come on claude's stdin as text (0.2.0, Task 16, B11): a config
+/// cannot change how claude reads it.
+#[test]
+fn input_format_refused() {
+    for args in [
+        r#"["--input-format", "stream-json"]"#,
+        r#"["--input-format=text"]"#,
+    ] {
+        let text = edit("claude_args = []", &format!("claude_args = {args}"));
+        match load_text(&text) {
+            Err(ConfigError::Invalid { problem, .. }) => {
+                assert!(problem.contains("--input-format"), "{args}: {problem}")
+            }
+            other => panic!("{args} should be refused, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
     // Hard-coded on purpose: a typo or deletion in the rule must fail here.
@@ -393,6 +411,7 @@ fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
         "--mcp-config",
         "--add-dir",
         "--output-format",
+        "--input-format",
     ];
     let bare = [
         "--dangerously-skip-permissions",
@@ -409,7 +428,7 @@ fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
     for f in bare {
         forms.push(format!("[\"{f}\"]"));
     }
-    assert_eq!(forms.len(), 25);
+    assert_eq!(forms.len(), 27);
     for args in forms {
         let text = edit("claude_args = []", &format!("claude_args = {args}"));
         match load_text(&text) {

@@ -63,6 +63,7 @@ impl SessionStarter for PanickingStarter {
         &self,
         _: &str,
         _: &str,
+        _: &[factoryctl::session::Ruling],
         _: &Path,
         _: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {

@@ -33,6 +33,8 @@ pub struct Call {
     pub timeout: Option<Duration>,
     pub env: Vec<(String, String)>,
     pub stdin: Option<PathBuf>,
+    /// What that file held when the call was made (the wrapper removes the rulings' file after).
+    pub stdin_bytes: Option<Vec<u8>>,
 }
 
 impl Call {
@@ -80,6 +82,7 @@ impl Runner for Fake {
             timeout: None,
             env: vars_of(env),
             stdin: env.stdin.clone(),
+            stdin_bytes: env.stdin.as_ref().and_then(|p| fs::read(p).ok()),
         });
         match (self.answer)(&argv) {
             Ans::Code(c, _) => Ok(c),
@@ -102,6 +105,7 @@ impl Runner for Fake {
             timeout: Some(timeout),
             env: vars_of(env),
             stdin: env.stdin.clone(),
+            stdin_bytes: env.stdin.as_ref().and_then(|p| fs::read(p).ok()),
         });
         Ok(match (self.answer)(&argv) {
             Ans::Code(code, out) => Captured::Exited {

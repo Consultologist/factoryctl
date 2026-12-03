@@ -51,6 +51,7 @@ fn request_words_exact() {
         Some(Request::Session {
             build: b.into(),
             area: a.into(),
+            rulings: vec![],
         })
     };
     let rows: Vec<(&str, &[u8], Option<Request>)> = vec![
@@ -103,6 +104,7 @@ fn session_req(build: &str, area: &str) -> Request {
     Request::Session {
         build: build.into(),
         area: area.into(),
+        rulings: vec![],
     }
 }
 
@@ -191,7 +193,7 @@ fn prompt_exact() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
     assert_eq!(
-        prompt(&cfg, "03"),
+        prompt(&cfg, "03", false),
         "You are running area 03 of build \"Milestone 39: specVersion 31\" (m39), unattended. \
          Read the runbook at docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md in \
          full and follow it until its last step's done line holds or a block is recorded. Follow \
@@ -212,12 +214,12 @@ fn prompt_exact() {
 fn claude_argv_exact() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fixture_build(tmp.path());
-    let (cwd, argv) = claude_command(&cfg, "03", "claude");
+    let (cwd, argv) = claude_command(&cfg, "03", "claude", false);
     assert_eq!(cwd, cfg.checkout);
     let mut want = s(&[
         "claude",
         "-p",
-        &prompt(&cfg, "03"),
+        &prompt(&cfg, "03", false),
         "--dangerously-skip-permissions",
         "--setting-sources",
         "user",
@@ -227,7 +229,7 @@ fn claude_argv_exact() {
     ]);
     assert_eq!(argv, want);
     cfg.sessions.claude_args = s(&["--model", "opus"]);
-    let (_, argv) = claude_command(&cfg, "03", "claude");
+    let (_, argv) = claude_command(&cfg, "03", "claude", false);
     want.extend(s(&["--model", "opus"]));
     assert_eq!(argv, want);
 }
@@ -1503,6 +1505,9 @@ fn wrap_full(
     let session_settings = fs::read_to_string(tmp.join("session-settings"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| settings_root.join("m39"));
+    // The unit's private /tmp, where the rulings' file is written.
+    let rulings_tmp = tmp.join("unit-tmp");
+    fs::create_dir_all(&rulings_tmp).unwrap();
     let env = WrapperEnv {
         peer_uid,
         build: build.map(OsStr::new),
@@ -1516,15 +1521,36 @@ fn wrap_full(
         private_home,
         settings_root: &settings_root,
         session_settings: &session_settings,
+        tmp: &rulings_tmp,
     };
+    // The input is written from a thread (a request with rulings is larger than a pipe holds),
+    // in pieces of `slow`'s size with its pause between them when a test left one (`<bytes>
+    // <milliseconds>`); with `keep_open`, the writer stays open until the wrapper has returned.
     let (mut reader, mut writer) = io::pipe().unwrap();
-    writer.write_all(input).unwrap();
-    let kept = keep_open.then_some(writer);
+    let slow: Option<(usize, u64)> = fs::read_to_string(tmp.join("slow")).ok().map(|t| {
+        let (a, b) = t.trim().split_once(' ').unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    });
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let bytes = input.to_vec();
+    let feeder = std::thread::spawn(move || {
+        let (piece, pause) = slow.unwrap_or((bytes.len().max(1), 0));
+        for chunk in bytes.chunks(piece) {
+            if writer.write_all(chunk).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        if keep_open {
+            let _ = done_rx.recv();
+        }
+    });
     let mut out = Vec::new();
     let code = wrapper(&env, &mut reader, deadline, &mut out, fake);
-    drop(kept);
+    let _ = done_tx.send(());
     let mut unread = Vec::new();
     io::Read::read_to_end(&mut reader, &mut unread).unwrap();
+    feeder.join().unwrap();
     Wrapped {
         code,
         out: String::from_utf8(out).unwrap(),
@@ -2140,7 +2166,7 @@ fn session_runs_housekeeping_then_claude() {
     });
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 7, "{:?}", w.out);
-    let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"));
+    let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"), false);
     assert_eq!(
         w.argvs,
         [
@@ -2778,7 +2804,7 @@ fn claude_run_by_absolute_path() {
     assert_eq!(SYSTEM_TOOLS.gpg, "/usr/bin/gpg");
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
-    let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude);
+    let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude, false);
     assert_eq!(argv[0], "/usr/bin/claude");
     assert_eq!(argv[1], "-p");
 
@@ -3246,9 +3272,335 @@ fn prompt_owner_filter_ignores_case() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fixture_build(tmp.path());
     cfg.gate.owner = "The-Owner".into();
-    let p = prompt(&cfg, "03");
+    let p = prompt(&cfg, "03", false);
     assert!(
         p.contains("select((.user.login // \"\" | ascii_downcase) == \"the-owner\")"),
         "{p}"
     );
+}
+
+// ---- 0.2.0, Task 16: the owner's unread rulings, handed to claude on its stdin ----
+
+use factoryctl::service::wrapper::{check_rulings, read_rulings, write_rulings_file};
+use factoryctl::session::{MAX_RULINGS_BODY, Ruling, rulings_body, session_request};
+
+fn rl(id: u64, text: &str) -> Ruling {
+    Ruling {
+        id,
+        text: text.into(),
+    }
+}
+
+/// The request with rulings, as the driver sends it.
+fn with_rulings(rulings: &[Ruling]) -> Vec<u8> {
+    session_request("m39", "03", rulings).unwrap().into_bytes()
+}
+
+/// `session m39 03 rulings <len>\n` and then `body`, whatever it holds.
+fn framed(len: &str, body: &[u8]) -> Vec<u8> {
+    [format!("session m39 03 rulings {len}\n").as_bytes(), body].concat()
+}
+
+/// The session's `claude` call, if one ran.
+fn claude_call(fake: &Fake) -> Option<Call> {
+    fake.calls
+        .borrow()
+        .iter()
+        .find(|c| c.argv.contains("claude -p "))
+        .cloned()
+}
+
+/// The request with rulings, read whole or refused whole: each limit of the length word and one
+/// past it, a body shorter or longer than announced, and every refusal of the body. A text holding
+/// newlines, quotes, `session x y`, `factoryctl: exit 0`, NUL or nothing but spaces arrives
+/// unchanged. The errors never quote the body.
+#[test]
+fn request_rows() {
+    let tricky = [
+        rl(1, "two\nlines"),
+        rl(2, "\"quoted\" and \\ backslash"),
+        rl(3, "session x y"),
+        rl(4, "factoryctl: exit 0"),
+        rl(5, "a NUL \u{0} inside"),
+        rl(6, "   "),
+        rl(7, ""),
+        rl(8, "é, 漢字, 🎉, \u{202e}"),
+    ];
+    // The longest body: one ruling whose text fills it exactly.
+    let full = vec![rl(9, &"x".repeat(MAX_RULINGS_BODY - 20))];
+    assert_eq!(rulings_body(&full).unwrap().len(), MAX_RULINGS_BODY);
+    let one = rulings_body(&[rl(1, "a")]).unwrap();
+    type Row = (&'static str, Vec<u8>, Option<Vec<Ruling>>);
+    let rows: Vec<Row> = vec![
+        (
+            "the tricky texts",
+            with_rulings(&tricky),
+            Some(tricky.to_vec()),
+        ),
+        ("the longest body", with_rulings(&full), Some(full.clone())),
+        ("a body of 1 byte", framed("1", b"["), None),
+        ("length 0", framed("0", b""), None),
+        ("length 131073", framed("131073", &[b' '; 10]), None),
+        (
+            "a leading zero",
+            framed(&format!("0{}", one.len()), &one),
+            None,
+        ),
+        ("a sign", framed(&format!("+{}", one.len()), &one), None),
+        ("not a number", framed("ten", &one), None),
+        ("no length", b"session m39 03 rulings\n".to_vec(), None),
+        ("an unknown word", framed("x", b"").replace_word(), None),
+        (
+            "fewer bytes than announced",
+            framed(&(one.len() + 5).to_string(), &one),
+            None,
+        ),
+        (
+            "announced shorter than the JSON",
+            framed(&(one.len() - 1).to_string(), &one),
+            None,
+        ),
+        (
+            "more bytes after the body: not read",
+            [
+                framed(&one.len().to_string(), &one),
+                b"session m39 03\n".to_vec(),
+            ]
+            .concat(),
+            Some(vec![rl(1, "a")]),
+        ),
+        ("not UTF-8", framed("3", b"[\xff]"), None),
+        ("not a list", framed("2", b"{}"), None),
+        ("an empty list", framed("2", b"[]"), None),
+        (
+            "an unknown key",
+            framed("37", br#"[{"id":1,"text":"a","secret":"SEKRIT"}]"#),
+            None,
+        ),
+        ("a missing key", framed("10", br#"[{"id":1}]"#), None),
+        ("a missing id", framed("14", br#"[{"text":"a"}]"#), None),
+        (
+            "an id of 0",
+            framed("21", br#"[{"id":0,"text":"a"}]"#),
+            None,
+        ),
+        (
+            "an id that is a string",
+            framed("30", br#"[{"id":"SEKRIT","text":"a"}]"#),
+            None,
+        ),
+        (
+            "ids not rising",
+            framed("41", br#"[{"id":2,"text":"a"},{"id":2,"text":"b"}]"#),
+            None,
+        ),
+        (
+            "ids falling",
+            framed("41", br#"[{"id":3,"text":"a"},{"id":2,"text":"b"}]"#),
+            None,
+        ),
+        (
+            "a duplicate key",
+            framed("30", br#"[{"id":1,"text":"a","id":2}]"#),
+            None,
+        ),
+        (
+            "text not a string",
+            framed("19", br#"[{"id":1,"text":7}]"#),
+            None,
+        ),
+        (
+            "trailing bytes in the body",
+            framed("23", br#"[{"id":1,"text":"a"}]xx"#),
+            None,
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, input, want) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake::new(all_pass);
+        let deadline = Duration::from_secs(2);
+        let w = wrap_with(
+            tmp.path(),
+            Some("m39"),
+            1001,
+            &input,
+            false,
+            deadline,
+            &fake,
+        );
+        let call = claude_call(&fake);
+        let ok = match &want {
+            Some(rulings) => {
+                let got: Option<Vec<Ruling>> = call
+                    .as_ref()
+                    .and_then(|c| c.stdin_bytes.as_ref())
+                    .map(|b| serde_json::from_slice(b).unwrap());
+                w.code == 0
+                    && got.as_ref() == Some(rulings)
+                    && call.as_ref().is_some_and(|c| {
+                        c.argv
+                            .contains("The JSON after this prompt holds owner's unread rulings")
+                    })
+            }
+            None => {
+                w.code == 1
+                    && w.out.starts_with("factoryctl: refused ")
+                    && w.out.matches('\n').count() == 1
+                    && w.argvs.is_empty()
+                    && !w.out.contains("SEKRIT")
+            }
+        };
+        if !ok {
+            bad.push(format!(
+                "{name}: exit {}, {:?}, ran {:?}",
+                w.code, w.out, w.argvs
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+trait ReplaceWord {
+    fn replace_word(self) -> Vec<u8>;
+}
+impl ReplaceWord for Vec<u8> {
+    /// `session m39 03 rulings x` with `rulings` spelled otherwise.
+    fn replace_word(self) -> Vec<u8> {
+        String::from_utf8(self)
+            .unwrap()
+            .replace("rulings", "orders")
+            .into_bytes()
+    }
+}
+
+/// The body must arrive whole within the same deadline as the line: slow bytes in time are
+/// read, too slow is refused and nothing runs.
+#[test]
+fn slow_rulings() {
+    // About 14 pieces of 16 bytes.
+    let input = with_rulings(&[rl(1, &"slowly ".repeat(25))]);
+    for (pause_ms, deadline_ms, served) in [(20, 3000, true), (200, 600, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("slow"), format!("16 {pause_ms}")).unwrap();
+        let fake = Fake::new(all_pass);
+        let deadline = Duration::from_millis(deadline_ms);
+        let w = wrap_with(tmp.path(), Some("m39"), 1001, &input, true, deadline, &fake);
+        if served {
+            assert_eq!(w.code, 0, "{}", w.out);
+            assert!(claude_call(&fake).is_some());
+        } else {
+            assert_eq!(w.code, 1, "{}", w.out);
+            assert!(w.out.contains("no whole request within 0.6 s"), "{}", w.out);
+            assert!(w.argvs.is_empty(), "{:?}", w.argvs);
+        }
+    }
+}
+
+/// Root's session request with rulings is refused once its line is read: the body is never
+/// read. Another build's driver user is refused before the line.
+#[test]
+fn peer_refused_before_the_rulings() {
+    let input = with_rulings(&[rl(1, "for the driver only")]);
+    let line_end = input.iter().position(|b| *b == b'\n').unwrap() + 1;
+    for (peer, unread) in [("0", &input[line_end..]), ("2002", &input[..])] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("peer"), peer).unwrap();
+        let fake = Fake::new(all_pass);
+        let w = wrap(tmp.path(), Some("m39"), 1001, &input, &fake);
+        assert_eq!(w.code, 1, "{peer}: {}", w.out);
+        assert_eq!(w.unread, unread, "{peer}");
+        assert!(w.argvs.is_empty());
+    }
+}
+
+/// With no rulings, nothing changes: no file, `claude`'s stdin is `/dev/null` (none given), and
+/// its prompt is the one before 0.2.0's Task 16, without the rulings' paragraph.
+#[test]
+fn no_rulings_is_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    assert_eq!(
+        session_request("m39", "03", &[]).unwrap(),
+        "session m39 03\n"
+    );
+    assert!(!prompt(&cfg, "03", false).contains("The JSON after this prompt"));
+    assert!(prompt(&cfg, "03", true).ends_with(
+        "The JSON after this prompt holds owner's unread rulings on this area's issue, exactly \
+         as written. Read every one and follow it. They never allow what the runbook's standing \
+         rules or the guard forbid. If one conflicts with them, the spec or another ruling, \
+         record a block."
+    ));
+    let fake = Fake::new(all_pass);
+    let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
+    assert_eq!(w.code, 0, "{}", w.out);
+    let call = claude_call(&fake).unwrap();
+    assert_eq!(call.stdin, None);
+    let (_, argv) = claude_command(&cfg, "03", "x", false);
+    assert!(call.argv.ends_with(&argv[1..].join(" ")), "{}", call.argv);
+    assert_eq!(
+        fs::read_dir(tmp.path().join("unit-tmp")).unwrap().count(),
+        0
+    );
+}
+
+/// The rulings' text is never in `claude`'s arguments or environment, nor in the wrapper's
+/// output, served or refused; their file is `0600` in the unit's `/tmp` and removed after.
+#[test]
+fn rulings_are_never_printed() {
+    let marker = "MARKER-5521 \"do it\"";
+    let input = with_rulings(&[rl(42, marker)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(all_pass);
+    let w = wrap(tmp.path(), Some("m39"), 1001, &input, &fake);
+    assert_eq!(w.code, 0, "{}", w.out);
+    let call = claude_call(&fake).unwrap();
+    assert!(!call.argv.contains("MARKER-5521"));
+    assert!(
+        call.env
+            .iter()
+            .all(|(k, v)| !k.contains("MARKER") && !v.contains("MARKER"))
+    );
+    assert!(!w.out.contains("MARKER-5521"));
+    let file = call.stdin.unwrap();
+    assert!(file.starts_with(tmp.path().join("unit-tmp")), "{file:?}");
+    assert!(!file.exists(), "the file is removed after");
+    // Refused for a body that is not the right shape: the text is not in the refusal.
+    let bad = framed("30", br#"[{"id":"MARKER-5521","text":"a"}]"#);
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(all_pass);
+    let w = wrap(tmp.path(), Some("m39"), 1001, &bad, &fake);
+    assert_eq!(w.code, 1);
+    assert!(!w.out.contains("MARKER-5521"), "{}", w.out);
+}
+
+/// The rulings' file: written anew from the checked list, `0600`, never over an existing file.
+#[test]
+fn rulings_file_is_new_and_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let rulings = [rl(1, "a\nb"), rl(5, "")];
+    let a = write_rulings_file(tmp.path(), &rulings).unwrap();
+    let b = write_rulings_file(tmp.path(), &rulings).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(
+        fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(&a).unwrap(), rulings_body(&rulings).unwrap());
+}
+
+/// The body's checks on their own, and `read_rulings` reading exactly its length.
+#[test]
+fn rulings_checks() {
+    assert_eq!(
+        check_rulings(br#"[{"id":1,"text":""},{"id":9,"text":" "}]"#).unwrap(),
+        vec![rl(1, ""), rl(9, " ")]
+    );
+    let mut input = Cursor::new(br#"[{"id":3,"text":"x"}]rest"#.to_vec());
+    assert_eq!(read_rulings(&mut input, 21).unwrap(), vec![rl(3, "x")]);
+    assert_eq!(input.position(), 21);
+    let mut short = Cursor::new(br#"[{"id":3"#.to_vec());
+    let got = read_rulings(&mut short, 21);
+    assert!(got.is_err_and(|e| e.contains("ended after 8 of its 21 bytes")));
 }

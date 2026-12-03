@@ -25,7 +25,7 @@ settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 
 and I0, N0 to N3, L1 to L9, and P1 to P3), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-12-02, 339 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
+**Last run: 2026-12-03, 368 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
 259.9 and OpenSSH 10.2p1, and the server's `polkitd`, `libpam-systemd` and `dbus-user-session`
 (Task 17 added them to the image; the script's own logins as the build user use `setpriv`, not `su`,
 so no PAM session starts a user manager, and the temporary users' cleanup runs `loginctl
@@ -36,7 +36,7 @@ that rely on it would be SKIPs, never passes. L2 and L7's second session replace
 drop-in that says ready, since the root step refuses a session while a user manager runs, L5; the
 sandbox is unchanged); the 0.2.0 plan's Task 3 added S6, and Task 8 O1 and I0 (one build per
 server: the rows that add a second build, m40's and m41's, move `m39.toml` aside while they run,
-and the driver reads the checkouts through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's `RestrictNamespaces=~user`: N0 is the control, the unit with only that line removed, where `unshare -Urm` covers `/etc/claude-code`; if it did not, N1's cover rows would be SKIPs, never passes), and Task 16 P1 to P3 (only the build's own driver user, or root for `doctor`: another build's driver user, `other-driver`, made for the rows and in `factoryctl-drivers`, is refused by the root step with an accept request pending, and root's `session` request by the wrapper).** O1 runs
+and the driver reads the checkouts through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's `RestrictNamespaces=~user`: N0 is the control, the unit with only that line removed, where `unshare -Urm` covers `/etc/claude-code`; if it did not, N1's cover rows would be SKIPs, never passes), and Task 16 P1 to P3 (only the build's own driver user, or root for `doctor`: another build's driver user, `other-driver`, made for the rows and in `factoryctl-drivers`, is refused by the root step with an accept request pending, and root's `session` request by the wrapper), U1 to U3 (the owner's unread rulings reach the stub `claude` on its stdin, which it hashes, never printing the text: the rulings' JSON byte for byte with a request carrying them, an empty stdin without; another build's driver user's request with rulings is refused) and R6 (through the real driver: the unread ruling's JSON on the session's stdin, and `stop abort` still ends that session). C5 runs the root step by hand with a Unix socket from `socat` as its stdin, since the root step now refuses a connection whose peer it cannot tell.** O1 runs
 `factoryctl guard` from the stub's actions, not from a real Claude Code, so it shows that the unit
 sets `FACTORYCTL_BUILD` for the session; that Claude Code 2.1.330 hands the variable on to its hooks
 was shown by the Task 8 probe (`task-8-probe.md`, in the build's notes), and the two together carry
@@ -277,7 +277,7 @@ it. The stub's actions print what the session sees of `/etc/claude-code`.
   manager. Each must be refused, with no crontab or `at` job left. The user manager, lingering and
   the system bus are the 0.2.0 plan's Task 17.
 
-## The rulings rows (0.2.0, Task 14: R1 to R5)
+## The rulings rows (0.2.0, Task 14: R1 to R5; Task 16: R6)
 
 After the L rows, `run foreground m39` as D7's row runs it (the stand-in `gh`, lingering, a pending
 accept request so preflight asks no doctor), with the stub's actions `true` (the session exits 0).
@@ -300,3 +300,8 @@ area 00's sessions used set so the run ends where the row needs it.
 - **R5** a read ruling deleted by another account (a `CommentDeletedEvent`): `comments_changed` at
   once, naming who; `accept comments` answered `n` saves nothing; `y` accepts it, and the next run
   no longer stops.
+- **R6** (0.2.0, Task 16) the owner's unread ruling, and a session that sleeps: the stub's `stdin`
+  line in the session's log carries the SHA-256 of `[{"id":101,"text":"Use the second design."}]`
+  (44 bytes) and the prompt's rulings paragraph; `session_started` gives `request_bytes` and
+  `send_buffer`; `stop abort` written once the session's actions began ends it (`aborted`,
+  `stop_abort`, exit 0) and no process of builder is left.

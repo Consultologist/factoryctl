@@ -10,6 +10,9 @@
 //!   the token (2.1.333 gave the same answer for a token the server refused); without it,
 //!   `{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}` and exit 1.
 //! - Otherwise, as a session: prints a stream-json `init` line with its user id, user and folder;
+//!   then a `stdin` line with the SHA-256 and the length of its whole stdin (0.2.0, Task 16: the
+//!   owner's unread rulings, or nothing from `/dev/null`) and whether its prompt (`-p`) holds the
+//!   rulings' paragraph, never the text itself;
 //!   counts the run in `~/Projects/.stub-runs.log` (a persistent folder); runs
 //!   `/etc/stub-claude-actions` (root's, written by `run.sh` before a session) with
 //!   `/usr/bin/sh`, as Claude Code's Bash tool would, its output on the connection; prints a
@@ -18,7 +21,7 @@
 //! It never prints a token: the actions print their hashes only.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -62,6 +65,21 @@ fn main() {
         out,
         "{{\"type\":\"system\",\"subtype\":\"init\",\"uid\":{},\"user\":\"{user}\",\"cwd\":\"{cwd}\"}}",
         uid()
+    );
+    let mut stdin = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut stdin);
+    let hash = factoryctl::fingerprint::sha256_hex(&stdin);
+    let prompt = args
+        .iter()
+        .position(|a| a == "-p")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_default();
+    let paragraph = prompt.contains("The JSON after this prompt holds");
+    let _ = writeln!(
+        out,
+        "{{\"type\":\"system\",\"subtype\":\"stdin\",\"sha256\":\"{hash}\",\"bytes\":{},\"rulings_paragraph\":{paragraph}}}",
+        stdin.len()
     );
     let _ = out.flush();
     if let Ok(mut log) = OpenOptions::new()

@@ -18,12 +18,15 @@
 
 use crate::events::SessionEndReason;
 use crate::state::is_nonce;
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,6 +41,112 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the driver looks at its watch (the stop file, a signal) while a session runs: the
 /// read timeout on the session socket. The longest an `abort` or a signal waits to act.
 pub const WATCH_EVERY: Duration = Duration::from_secs(2);
+
+/// One of the owner's unread rulings, handed to the session with its request (0.2.0, Task 16):
+/// the comment's id on the area's issue and its text exactly as recorded. The text is never put in
+/// an argument, the environment, an event, a notice or factoryctl's messages: only in the request's
+/// body, and then in the file the wrapper gives `claude` as its stdin.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ruling {
+    pub id: u64,
+    pub text: String,
+}
+
+/// Its id and length only: the text is never printed, not even in a test's failure.
+impl std::fmt::Debug for Ruling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ruling")
+            .field("id", &self.id)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
+}
+
+/// The most bytes the rulings' JSON body may hold (review B3, R3-10): nothing reads the
+/// connection until the wrapper does, after the root step, so the whole request must fit in the
+/// socket's buffers (a write stalled after 219,264 bytes on the laptop, 2026-12-01). A longer body
+/// is never cut: the run stops for the owner (`rulings_too_long`).
+pub const MAX_RULINGS_BODY: usize = 131072;
+
+/// The `SO_SNDBUF` the driver asks for before it sends a request with rulings (R3-10): at least
+/// the longest request, with room. The kernel may give less (`net.core.wmem_max`; on the server,
+/// *to verify*); the request is sent anyway, and the answer read after a failed write (B3).
+pub const SEND_BUFFER: usize = 196608;
+
+/// How long writing a request with rulings may take: the service reads it only once the root
+/// step is done, so a request larger than the buffer waits for that.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The rulings' JSON body, as sent: `[{"id":<n>,"text":"<text>"}, …]`, compact, in the order
+/// given (the driver gives them by rising id).
+pub fn rulings_body(rulings: &[Ruling]) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(rulings).map_err(|e| format!("the rulings cannot be written as JSON: {e}"))
+}
+
+/// The whole session request: `session <build> <area>\n` with no rulings (as before 0.2.0), or
+/// `session <build> <area> rulings <bytes>\n` and then exactly `<bytes>` bytes of
+/// [`rulings_body`]. A body over [`MAX_RULINGS_BODY`] is an error, never cut.
+pub fn session_request(build: &str, area: &str, rulings: &[Ruling]) -> Result<String, String> {
+    check_word("build", build)?;
+    check_word("area", area)?;
+    if rulings.is_empty() {
+        return Ok(format!("session {build} {area}\n"));
+    }
+    let body = rulings_body(rulings)?;
+    if body.len() > MAX_RULINGS_BODY {
+        return Err(format!(
+            "session request refused: the rulings' body is {} bytes, over the \
+             {MAX_RULINGS_BODY} a session request takes",
+            body.len()
+        ));
+    }
+    // serde_json writes UTF-8.
+    let body = String::from_utf8(body).map_err(|e| format!("the rulings are not UTF-8: {e}"))?;
+    Ok(format!(
+        "session {build} {area} rulings {}\n{body}",
+        body.len()
+    ))
+}
+
+/// What the kernel gives a Unix stream socket that asks for [`SEND_BUFFER`] as its `SO_SNDBUF`
+/// (Linux doubles the value asked for, up to twice `net.core.wmem_max`). Measured on a socket pair:
+/// the connection asks for the same and gets the same.
+pub fn send_buffer_given() -> Result<usize, String> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+    let (a, _b) = socketpair(
+        AddressFamily::Unix,
+        SockType::Stream,
+        None,
+        SockFlag::SOCK_CLOEXEC,
+    )
+    .map_err(|e| format!("socketpair: {e}"))?;
+    ask_send_buffer(&a, SEND_BUFFER)
+}
+
+/// Asks for `size` as `fd`'s `SO_SNDBUF`, and reads back what the kernel gave.
+fn ask_send_buffer<F: std::os::fd::AsFd>(fd: &F, size: usize) -> Result<usize, String> {
+    use nix::sys::socket::{getsockopt, setsockopt, sockopt::SndBuf};
+    setsockopt(fd, SndBuf, &size).map_err(|e| format!("SO_SNDBUF {size}: {e}"))?;
+    getsockopt(fd, SndBuf).map_err(|e| format!("reading SO_SNDBUF: {e}"))
+}
+
+/// How a request is sent: the `SO_SNDBUF` asked for and the write's time limit. The defaults are
+/// [`SEND_BUFFER`] and [`SEND_TIMEOUT`]; tests make them small.
+#[derive(Debug, Clone, Copy)]
+pub struct SendOptions {
+    pub buffer: usize,
+    pub timeout: Duration,
+}
+
+impl Default for SendOptions {
+    fn default() -> Self {
+        SendOptions {
+            buffer: SEND_BUFFER,
+            timeout: SEND_TIMEOUT,
+        }
+    }
+}
 
 /// Why the driver ends a running session itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,16 +242,23 @@ impl std::fmt::Display for StartError {
 
 /// Starts work as the build user. `SocketStarter` is the real one; tests script a fake.
 pub trait SessionStarter {
-    /// Runs one session of `area`, writing its output to `log` as it arrives. `watch` is called
-    /// at least every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session
-    /// is ended and the call returns `Interrupted`.
+    /// Runs one session of `area`, handing it the owner's unread `rulings` (none: the request is
+    /// as before 0.2.0), writing its output to `log` as it arrives. `watch` is called at least
+    /// every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session is ended
+    /// and the call returns `Interrupted`.
     fn session(
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError>;
+    /// The `SO_SNDBUF` a request with rulings gets ([`send_buffer_given`]), for the
+    /// `session_started` event; `None` when it cannot be told.
+    fn send_buffer(&self) -> Option<usize> {
+        None
+    }
     /// The build user's side of `doctor`: its check lines and its exit code.
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String>;
 }
@@ -168,6 +284,13 @@ impl SocketStarter {
     /// Connects and sends `request`: `NotConnected` until it is sent, `AfterConnect` after
     /// ([`send_request`]).
     fn connect(&self, request: &str) -> Result<UnixStream, StartError> {
+        let mut stream = self.open()?;
+        send_request(&mut stream, request, &self.path.display().to_string())?;
+        Ok(stream)
+    }
+
+    /// Connects, within [`CONNECT_TIMEOUT`]: `NotConnected` on any failure.
+    fn open(&self) -> Result<UnixStream, StartError> {
         let path = self.path.clone();
         let (tx, rx) = mpsc::channel();
         // std has no connect timeout for unix sockets: connect on a thread and stop waiting
@@ -176,7 +299,7 @@ impl SocketStarter {
             let _ = tx.send(UnixStream::connect(&path));
         });
         let shown = self.path.display();
-        let mut stream = match rx.recv_timeout(CONNECT_TIMEOUT) {
+        let stream = match rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 return Err(StartError::NotConnected(format!(
@@ -190,7 +313,6 @@ impl SocketStarter {
                 )));
             }
         };
-        send_request(&mut stream, request, &shown.to_string())?;
         Ok(stream)
     }
 }
@@ -211,8 +333,18 @@ impl Conn for UnixStream {
 /// line. Once it is, every later failure (clearing the write timeout included) is
 /// `AfterConnect`: a session may be starting.
 pub fn send_request(conn: &mut dyn Conn, request: &str, shown: &str) -> Result<(), StartError> {
+    send_request_within(conn, request, shown, CONNECT_TIMEOUT)
+}
+
+/// [`send_request`] with the write's time limit given.
+pub fn send_request_within(
+    conn: &mut dyn Conn,
+    request: &str,
+    shown: &str,
+    timeout: Duration,
+) -> Result<(), StartError> {
     let sent = conn
-        .set_write_timeout(Some(CONNECT_TIMEOUT))
+        .set_write_timeout(Some(timeout))
         .and_then(|_| conn.write_all(request.as_bytes()))
         .and_then(|_| conn.flush());
     sent.map_err(|e| {
@@ -310,49 +442,171 @@ impl SocketStarter {
     }
 }
 
-impl SessionStarter for SocketStarter {
-    fn session(
+impl SocketStarter {
+    /// [`SessionStarter::session`] with how the request is sent given (a seam for tests).
+    ///
+    /// With rulings, it asks for `send.buffer` as the socket's `SO_SNDBUF` and notes in the log
+    /// when the kernel gave less than the request (it is sent anyway). A write that fails or
+    /// times out is not the end (review B3): what the service sent is still read, so a refusal,
+    /// or an accept request the root step acted on, is never lost. Only when the service sent
+    /// nothing at all is it `NotConnected`.
+    pub fn session_with(
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        send: SendOptions,
     ) -> Result<SessionRun, StartError> {
-        check_word("build", build).map_err(StartError::NotConnected)?;
-        check_word("area", area).map_err(StartError::NotConnected)?;
-        let stream = self.connect(&format!("session {build} {area}\n"))?;
-        // From here the request was sent: a session may be running.
-        let shown = self.path.display();
-        // The read wakes every WATCH_EVERY to look at the watch; a second handle shuts the
-        // connection down when it says to stop.
+        let request = session_request(build, area, rulings).map_err(StartError::NotConnected)?;
+        let mut stream = self.open()?;
+        let shown = self.path.display().to_string();
+        let mut notes = Vec::new();
+        if !rulings.is_empty() {
+            match ask_send_buffer(&stream, send.buffer) {
+                Ok(given) if given < request.len() => notes.push(format!(
+                    "factoryctl-driver: the socket's send buffer is {given} bytes, less than the \
+                     request's {}: sent anyway\n",
+                    request.len()
+                )),
+                Ok(_) => {}
+                Err(e) => notes.push(format!(
+                    "factoryctl-driver: the socket's send buffer could not be set: {e}: sent \
+                     anyway\n"
+                )),
+            }
+        }
+        let timeout = if rulings.is_empty() {
+            CONNECT_TIMEOUT
+        } else {
+            send.timeout
+        };
+        let failed_write = match send_request_within(&mut stream, &request, &shown, timeout) {
+            Ok(()) => None,
+            Err(StartError::NotConnected(e)) => Some(e),
+            Err(e) => return Err(e),
+        };
+        // From here the request was sent, or its write failed: the service's answer is read
+        // either way.
         stream.set_read_timeout(Some(WATCH_EVERY)).map_err(|e| {
             StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
         })?;
         let hangup = stream.try_clone().map_err(|e| {
             StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
         })?;
+        let got = Rc::new(Cell::new(0usize));
+        let reader = BufReader::new(Counted {
+            inner: stream,
+            got: Rc::clone(&got),
+        });
+        if let Some(e) = failed_write {
+            return self.after_failed_write(reader, &got, &hangup, &e, notes, log, watch);
+        }
         // Opened only once connected: an unreachable socket leaves no empty log.
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(log)
-            .map_err(|e| {
-                StartError::AfterConnect(format!(
-                    "cannot open the session log {}: {e}",
-                    log.display()
-                ))
-            })?;
+        let mut file = open_log(log)?;
         let mut sink = |bytes: &[u8]| -> io::Result<()> { file.write_all(bytes) };
-        let read = read_reply(BufReader::new(stream), &mut sink, Some(watch));
+        for n in &notes {
+            sink(n.as_bytes()).map_err(|e| log_error(log, e))?;
+        }
+        let read = read_reply(reader, &mut sink, Some(watch));
         // Hang up both ways: after an interrupt (or a log that failed mid-session) the session
         // service sees the driver gone and ends the session. A connection the other side has
         // already closed is fine, so the answer is not looked at.
         let _ = hangup.shutdown(Shutdown::Both);
-        let outcome = read.map_err(|e| {
-            StartError::AfterConnect(format!("writing the session log {}: {e}", log.display()))
-        })?;
+        let outcome = read.map_err(|e| log_error(log, e))?;
         Ok(outcome.run)
+    }
+
+    /// After a write that failed: the answer, read whole (kept to [`FAILED_WRITE_KEPT`] bytes,
+    /// since no session runs on a request that did not arrive whole), then logged with a note.
+    /// Nothing at all from the service: `NotConnected`, as before (no session ran, nothing was
+    /// acted on).
+    #[allow(clippy::too_many_arguments)]
+    fn after_failed_write<R: BufRead>(
+        &self,
+        reader: R,
+        got: &Cell<usize>,
+        hangup: &UnixStream,
+        error: &str,
+        notes: Vec<String>,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        let mut kept = Vec::new();
+        let mut sink = |bytes: &[u8]| -> io::Result<()> {
+            let room = FAILED_WRITE_KEPT.saturating_sub(kept.len());
+            kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
+            Ok(())
+        };
+        let read = read_reply(reader, &mut sink, Some(watch));
+        let _ = hangup.shutdown(Shutdown::Both);
+        if got.get() == 0 {
+            return Err(StartError::NotConnected(error.to_string()));
+        }
+        let outcome = read.map_err(|e| log_error(log, e))?;
+        let mut file = open_log(log)?;
+        let mut text = notes.concat().into_bytes();
+        text.extend_from_slice(
+            format!("factoryctl-driver: {error}; the service's answer was read all the same\n")
+                .as_bytes(),
+        );
+        text.extend_from_slice(&kept);
+        file.write_all(&text).map_err(|e| log_error(log, e))?;
+        Ok(outcome.run)
+    }
+}
+
+/// The most bytes of the answer kept after a failed write.
+const FAILED_WRITE_KEPT: usize = 64 * 1024;
+
+/// A reader that counts the bytes read from the connection.
+struct Counted<R> {
+    inner: R,
+    got: Rc<Cell<usize>>,
+}
+
+impl<R: io::Read> io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.got.set(self.got.get() + n);
+        Ok(n)
+    }
+}
+
+/// The session log, created `0600` if new, opened to append.
+fn open_log(log: &Path) -> Result<File, StartError> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(log)
+        .map_err(|e| {
+            StartError::AfterConnect(format!(
+                "cannot open the session log {}: {e}",
+                log.display()
+            ))
+        })
+}
+
+fn log_error(log: &Path, e: io::Error) -> StartError {
+    StartError::AfterConnect(format!("writing the session log {}: {e}", log.display()))
+}
+
+impl SessionStarter for SocketStarter {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        self.session_with(build, area, rulings, log, watch, SendOptions::default())
+    }
+
+    fn send_buffer(&self) -> Option<usize> {
+        send_buffer_given().ok()
     }
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {

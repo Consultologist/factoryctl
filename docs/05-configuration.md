@@ -414,8 +414,9 @@ The integration branch, the area branches and the three derived labels take thei
   12: by the plan, bare mode does not read `CLAUDE_CODE_OAUTH_TOKEN`, *to verify*; refused either
   way), `--settings`,
   `--setting-sources`, `--permission-mode`, `--dangerously-skip-permissions`,
-  `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`
-  and `--output-format`, in any spelling (`--x=y` and `--x y`).
+  `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`,
+  `--output-format` and `--input-format` (0.2.0, Task 16, B11: the owner's unread rulings come on
+  `claude`'s standard input as text), in any spelling (`--x=y` and `--x y`).
 - `ntfy_topic` and `ntfy_server` are set exactly when `method = "ntfy"`.
 - `silent_hours` at least 1, required with `ntfy`, refused with `none`.
 - `checkout` and `worktrees` not inside one another, either way, nor equal.

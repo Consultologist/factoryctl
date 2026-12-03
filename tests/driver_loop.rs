@@ -25,7 +25,8 @@ use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
 use factoryctl::session::{
-    Accepted, Interrupt, SessionReply, SessionRun, SessionStarter, StartError,
+    Accepted, Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun, SessionStarter,
+    StartError,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
 use factoryctl::tamper::TamperFailure;
@@ -200,6 +201,7 @@ impl SessionStarter for Watching<'_> {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
@@ -221,7 +223,7 @@ impl SessionStarter for Watching<'_> {
                 f(self.paths);
             }
         }
-        self.inner.session(build, area, log, watch)
+        self.inner.session(build, area, rulings, log, watch)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -336,12 +338,16 @@ impl SessionStarter for CountSessions<'_> {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, log, watch);
+        let r = self.inner.session(build, area, rulings, log, watch);
         self.sessions.set(self.sessions.get() + 1);
         r
+    }
+    fn send_buffer(&self) -> Option<usize> {
+        self.inner.send_buffer()
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -621,6 +627,7 @@ fn session_then_merge() {
                 session,
                 log,
                 folder_links,
+                ..
             } => Some((area.clone(), *session, log.clone(), folder_links.clone())),
             _ => None,
         })
@@ -1003,11 +1010,12 @@ impl SessionStarter for CopyingConfig<'_> {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
         std::fs::copy(self.dir.join("m39.toml"), self.dir.join("par.toml")).unwrap();
-        self.inner.session(build, area, log, watch)
+        self.inner.session(build, area, rulings, log, watch)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -2342,6 +2350,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
             &self,
             build: &str,
             area: &str,
+            rulings: &[Ruling],
             log: &Path,
             watch: &dyn Fn() -> Option<Interrupt>,
         ) -> Result<SessionRun, StartError> {
@@ -2350,7 +2359,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
                 .expect("the pipe's reader did not go away in time");
             *self.status_during.borrow_mut() =
                 Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
-            self.inner.session(build, area, log, watch)
+            self.inner.session(build, area, rulings, log, watch)
         }
         fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
             self.inner.doctor(build)
@@ -2801,10 +2810,11 @@ impl SessionStarter for Marking<'_> {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, log, watch);
+        let r = self.inner.session(build, area, rulings, log, watch);
         self.gh.in_session.set(true);
         r
     }
@@ -3215,6 +3225,7 @@ fn saved_before_use() {
             &self,
             _: &str,
             _: &str,
+            _: &[Ruling],
             _: &Path,
             _: &dyn Fn() -> Option<Interrupt>,
         ) -> Result<SessionRun, StartError> {
@@ -3969,4 +3980,258 @@ fn a_stop_wins() {
     );
     assert_eq!(std::fs::read(w.paths.comments()).unwrap(), before);
     assert!(starter.calls().is_empty());
+}
+
+// ---- 0.2.0, Task 16: the owner's unread rulings are handed to the session ----
+
+/// The texts of a call's rulings, by id.
+fn sent(r: &[Ruling]) -> Vec<(u64, String)> {
+    r.iter().map(|r| (r.id, r.text.clone())).collect()
+}
+
+/// Area 07 with the owner's comments `comments` (and the record `record`, when given): what the
+/// first session call was given.
+/// With no unread ruling the gate would merge before any session, so the area's issue is
+/// first missing then (as in `no_unread_ruling_needs_no_receipt`).
+fn first_rulings(comments: Vec<Value>, record: Option<Record>) -> (Vec<Ruling>, World) {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let unread = comments.iter().any(|c| c["author"]["login"] == "owner");
+    if let Some(r) = record {
+        r.save(&w.paths).unwrap();
+    }
+    let mut gh = FakeGh::new();
+    let first = if unread {
+        comments_at(&mut gh, 0, comments, vec![]);
+        vec![vec![issue(&w.cfg, "07", &[])]]
+    } else {
+        gh.on_comments(&first_page(47), Ok(comments_answer(comments, vec![])));
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]]
+    };
+    issues(&mut gh, &w.cfg, first);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    let starter = FakeStarter::new();
+    starter.push_session(exited(1), &[]);
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let all = starter.rulings();
+    assert!(!all.is_empty(), "no session call");
+    (all[0].clone(), w)
+}
+
+/// One recorded comment of the owner's on area 07's issue, read or not.
+fn recorded(id: u64, body: &str, read: bool) -> Record {
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id,
+                body: body.into(),
+                last_edited_at: None,
+                edits: vec![],
+                read,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record
+}
+
+/// The session gets the owner's unread rulings only, by rising id, each with its text as
+/// recorded: none (no request change), one, several (a read one left out, another account's
+/// comment never sent), one the owner edited since it was read (its new text), and one of
+/// spaces only, which is sent too.
+#[test]
+fn the_session_gets_unread_rulings_only() {
+    let (none, _) = first_rulings(vec![gq_comment(5, Some("bot"), "hi")], None);
+    assert!(none.is_empty(), "{none:?}");
+
+    let (one, _) = first_rulings(vec![ruling()], None);
+    assert_eq!(sent(&one), [(RULING, "Use the second design.".to_string())]);
+
+    let (several, _) = first_rulings(
+        vec![
+            gq_comment(90, Some("owner"), "Already read."),
+            ruling(),
+            gq_comment(120, Some("bot"), "Not the owner's."),
+            gq_comment(150, Some("owner"), "Also this.\nWith \"quotes\", é."),
+        ],
+        Some(recorded(90, "Already read.", true)),
+    );
+    assert_eq!(
+        sent(&several),
+        [
+            (RULING, "Use the second design.".to_string()),
+            (150, "Also this.\nWith \"quotes\", é.".to_string())
+        ]
+    );
+
+    let edited = gq_edited(
+        RULING,
+        Some("owner"),
+        "Use the third design.",
+        Some("2026-11-23T13:00:00Z"),
+        &[("e1", Some("owner"))],
+    );
+    let (after_edit, _) = first_rulings(
+        vec![edited],
+        Some(recorded(RULING, "Use the second design.", true)),
+    );
+    assert_eq!(
+        sent(&after_edit),
+        [(RULING, "Use the third design.".to_string())]
+    );
+
+    let (blank, _) = first_rulings(vec![gq_comment(RULING, Some("owner"), "   ")], None);
+    assert_eq!(sent(&blank), [(RULING, "   ".to_string())]);
+}
+
+/// A ruling of spaces only must be named in the receipt like any other: a receipt without it
+/// marks nothing, and the gate holds the PR.
+#[test]
+fn a_blank_ruling_must_be_in_the_receipt() {
+    for (ids, merges) in [("", false), ("101", true)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let blank = gq_comment(RULING, Some("owner"), "  \n ");
+        let mut gh = FakeGh::new();
+        comments_at(&mut gh, 0, vec![blank.clone()], vec![]);
+        let receipts = if ids.is_empty() {
+            vec![blank]
+        } else {
+            vec![blank, receipt(200, HEAD, ids)]
+        };
+        comments_at(&mut gh, 1, receipts, vec![]);
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        branch_head(&mut gh, Some(HEAD));
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(sent(&starter.rulings()[0]).len(), 1);
+        assert_eq!(merged(&gh.calls()), merges, "receipt naming {ids:?}");
+    }
+}
+
+/// Rulings whose JSON body would be over 131072 bytes: nothing is cut, the run stops for the
+/// owner (`rulings_too_long`) before a session is counted or its snapshot saved, naming the ids
+/// and the size but never the text. One byte under the limit is sent whole.
+#[test]
+fn too_long_stops_before_counting() {
+    // `[{"id":101,"text":"…"}]` is 22 bytes around the text.
+    let fits = "x".repeat(MAX_RULINGS_BODY - 22);
+    let (got, _) = first_rulings(vec![gq_comment(RULING, Some("owner"), &fits)], None);
+    assert_eq!(
+        factoryctl::session::rulings_body(&got).unwrap().len(),
+        MAX_RULINGS_BODY
+    );
+
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let long = format!("SECRET-RULING-{}", "y".repeat(MAX_RULINGS_BODY));
+    let mut gh = FakeGh::new();
+    comments_at(
+        &mut gh,
+        0,
+        vec![gq_comment(RULING, Some("owner"), &long)],
+        vec![],
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::RulingsTooLong);
+    assert!(
+        detail.contains("101") && detail.contains("131072"),
+        "{detail}"
+    );
+    assert!(starter.calls().is_empty(), "no session");
+    assert_eq!(used(&w, "07"), 0, "not counted");
+    assert!(!w.paths.after_session().exists(), "no snapshot saved");
+    let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+    assert!(
+        !log.contains("SECRET-RULING"),
+        "the text is in the event log"
+    );
+    for (_, m) in parts.notifier.sent.lock().unwrap().iter() {
+        assert!(!m.contains("SECRET-RULING"), "the text is in a notice: {m}");
+    }
+}
+
+/// The one retry after an unreachable socket sends the rulings of its own look, never the old
+/// snapshot's (B7): a ruling posted between the two calls goes with the second.
+#[test]
+fn retry_looks_again() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    let later = gq_comment(150, Some("owner"), "Also this.");
+    comments_at(&mut gh, 1, vec![ruling(), later], vec![]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket");
+    starter.push_session(exited(1), &[]);
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let calls = starter.rulings();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        sent(&calls[0]),
+        [(RULING, "Use the second design.".to_string())]
+    );
+    assert_eq!(
+        sent(&calls[1]),
+        [
+            (RULING, "Use the second design.".to_string()),
+            (150, "Also this.".to_string())
+        ]
+    );
+}
+
+/// The retry's look finds rulings too long: the run stops for the owner, with no second call.
+#[test]
+fn retry_too_long_stops() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    let long = gq_comment(150, Some("owner"), &"z".repeat(MAX_RULINGS_BODY));
+    comments_at(&mut gh, 1, vec![ruling(), long], vec![]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket");
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::RulingsTooLong);
+    assert_eq!(starter.rulings().len(), 1, "no second call");
+}
+
+/// `session_started` gives the request's size and the send buffer only when rulings go with
+/// it; the rulings' text is never in an event or a notice.
+#[test]
+fn session_started_sizes_and_no_text() {
+    let started = |w: &World| {
+        events(w)
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::SessionStarted {
+                    request_bytes,
+                    send_buffer,
+                    ..
+                } => Some((*request_bytes, *send_buffer)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (_, w) = first_rulings(vec![gq_comment(5, Some("bot"), "hi")], None);
+    assert_eq!(started(&w), (None, None));
+    let text = "MARKER-7731: do it \"this\" way.\nsession m39 07\nfactoryctl: exit 0";
+    let (sent_now, w) = first_rulings(vec![gq_comment(RULING, Some("owner"), text)], None);
+    let request = factoryctl::session::session_request("m39", "07", &sent_now).unwrap();
+    assert_eq!(started(&w), (Some(request.len() as u64), Some(393216)));
+    let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+    assert!(!log.contains("MARKER-7731"), "the text is in the event log");
 }

@@ -34,7 +34,7 @@ fn session_with(reply: &[u8]) -> (SessionRun, Vec<u8>) {
     let (path, handle) = serve(t.path(), reply);
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     let logged = fs::read(&log).unwrap_or_default();
@@ -62,7 +62,7 @@ fn request_line_exact() {
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("log.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     assert_eq!(handle.join().unwrap(), "session m39 a1\n");
 
@@ -87,7 +87,10 @@ fn request_words_checked_before_connecting() {
         ("m39", "a\t1"),
     ] {
         // Refused before anything is sent: no session ran.
-        match starter.session(build, area, &log, &no_watch).unwrap_err() {
+        match starter
+            .session(build, area, &[], &log, &no_watch)
+            .unwrap_err()
+        {
             StartError::NotConnected(err) => {
                 assert!(err.contains("request"), "{build:?} {area:?} gave {err}")
             }
@@ -378,7 +381,7 @@ fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
     });
     let log = t.path().join("log.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     (run, fs::read_to_string(&log).unwrap_or_default())
@@ -417,7 +420,10 @@ fn socket_missing() {
     let path = t.path().join("session-m39.sock");
     let starter = SocketStarter { path: path.clone() };
     let log = t.path().join("log.jsonl");
-    match starter.session("m39", "a1", &log, &no_watch).unwrap_err() {
+    match starter
+        .session("m39", "a1", &[], &log, &no_watch)
+        .unwrap_err()
+    {
         StartError::NotConnected(err) => {
             assert!(err.contains(&path.display().to_string()), "{err}")
         }
@@ -606,10 +612,10 @@ fn fake_starter_scripts_and_records() {
     );
     fake.push_doctor(Ok((vec!["ok".into()], 0)));
     let log = t.path().join("log.jsonl");
-    let run = fake.session("m39", "a1", &log, &no_watch).unwrap();
+    let run = fake.session("m39", "a1", &[], &log, &no_watch).unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(fs::read_to_string(&log).unwrap(), "{\"type\":\"result\"}\n");
-    assert!(fake.session("m39", "a2", &log, &no_watch).is_err());
+    assert!(fake.session("m39", "a2", &[], &log, &no_watch).is_err());
     assert_eq!(fake.doctor("m39").unwrap(), (vec!["ok".to_string()], 0));
     assert_eq!(
         fake.calls(),
@@ -653,7 +659,7 @@ fn failure_after_connect_is_after_connect() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("no-such-folder").join("log.jsonl");
-    match (SocketStarter { path }).session("m39", "a1", &log, &no_watch) {
+    match (SocketStarter { path }).session("m39", "a1", &[], &log, &no_watch) {
         Err(StartError::AfterConnect(e)) => assert!(e.contains("session log"), "{e}"),
         other => panic!("want AfterConnect, got {other:?}"),
     }
@@ -745,7 +751,7 @@ fn session_log_created_0600() {
     let (path, handle) = serve(t.path(), &ready(b"out\nfactoryctl: exit 0\n"));
     let log = t.path().join("area-a1.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     assert_eq!(
@@ -816,7 +822,7 @@ fn watch_ends_a_silent_session() {
     };
     let started = std::time::Instant::now();
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &watch)
+        .session("m39", "a1", &[], &log, &watch)
         .unwrap();
     let took = started.elapsed();
     assert_eq!(run.reply, SessionReply::Interrupted(Interrupt::Abort));
@@ -888,7 +894,7 @@ fn watch_ends_a_chatty_session() {
             Some(Interrupt::Abort)
         };
         let started = Instant::now();
-        let run = SocketStarter { path }.session("m39", "a1", &log, &watch);
+        let run = SocketStarter { path }.session("m39", "a1", &[], &log, &watch);
         let _ = tx.send((run, started.elapsed(), calls.load(Ordering::SeqCst)));
     });
     let (run, took, calls) = rx
@@ -906,4 +912,163 @@ fn watch_ends_a_chatty_session() {
     assert_eq!(request, "session m39 a1\n");
     assert!(write_failed, "the server's writes still succeeded");
     assert_eq!(after, 0, "the server saw the connection shut down");
+}
+
+// ---- 0.2.0, Task 16: the request with the owner's unread rulings ----
+
+fn rl(id: u64, text: &str) -> Ruling {
+    Ruling {
+        id,
+        text: text.into(),
+    }
+}
+
+/// The request with rulings is the line, then exactly the body's bytes: what the service reads
+/// is the JSON of the rulings, by the length the line gives, whatever the text holds.
+#[test]
+fn rulings_request_framed() {
+    let rulings = [
+        rl(3, "a\nsession m39 a1\nfactoryctl: exit 0"),
+        rl(7, "\"é\""),
+    ];
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("session-m39.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let len: usize = line.trim_end().rsplit(' ').next().unwrap().parse().unwrap();
+        let mut body = vec![0; len];
+        std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+        let mut writer = stream;
+        writer
+            .write_all(b"factoryctl: ready\nfactoryctl: exit 0\n")
+            .unwrap();
+        (line, body)
+    });
+    let log = t.path().join("log");
+    let run = SocketStarter { path }
+        .session("m39", "a1", &rulings, &log, &no_watch)
+        .unwrap();
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    let (line, body) = handle.join().unwrap();
+    let want = rulings_body(&rulings).unwrap();
+    assert_eq!(line, format!("session m39 a1 rulings {}\n", want.len()));
+    assert_eq!(body, want);
+    let back: Vec<Ruling> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(back, rulings);
+    // The log never holds the text.
+    assert!(!String::from_utf8_lossy(&fs::read(&log).unwrap()).contains("session m39 a1"));
+}
+
+/// Rulings whose body would be over the limit are never sent, nor cut.
+#[test]
+fn rulings_over_the_limit_never_sent() {
+    let text = "x".repeat(MAX_RULINGS_BODY);
+    let got = session_request("m39", "a1", &[rl(1, &text)]);
+    assert!(got.is_err_and(|e| e.contains("131072") && !e.contains("xxxx")));
+    let t = tempfile::tempdir().unwrap();
+    let starter = SocketStarter {
+        path: t.path().join("none.sock"),
+    };
+    match starter.session(
+        "m39",
+        "a1",
+        &[rl(1, &text)],
+        &t.path().join("log"),
+        &no_watch,
+    ) {
+        Err(StartError::NotConnected(e)) => assert!(e.contains("131072"), "{e}"),
+        other => panic!("want NotConnected, got {other:?}"),
+    }
+}
+
+/// A service that never reads the request (the root step never does): the driver still gets its
+/// answer (B3), whether its write fails or times out, with a send buffer smaller than the
+/// request. A refusal stays a refusal; an accept request the root step acted on is never lost.
+/// A service that closes having sent nothing is `NotConnected`, as before.
+#[test]
+fn a_peer_that_does_not_read() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let accepted = format!("factoryctl: accepted {nonce} first baseline\n");
+    // (name, answer, close after, want)
+    type Want = fn(&Result<SessionRun, StartError>) -> bool;
+    let rows: Vec<(&str, String, u64, Want)> = vec![
+        (
+            "refused, then closed at once",
+            "factoryctl: refused changed\n".to_string(),
+            0,
+            |r| {
+                matches!(
+                    r,
+                    Ok(SessionRun {
+                        reply: SessionReply::Refused(_),
+                        ..
+                    })
+                )
+            },
+        ),
+        (
+            "accepted, then closed at once",
+            accepted.clone(),
+            0,
+            |r| matches!(r, Ok(SessionRun { accepted: Some(a), .. }) if a.paths == "first baseline"),
+        ),
+        (
+            "accepted, held open past the write's time limit, then closed",
+            accepted.clone(),
+            1500,
+            |r| {
+                matches!(
+                    r,
+                    Ok(SessionRun {
+                        accepted: Some(_),
+                        ..
+                    })
+                )
+            },
+        ),
+        ("nothing sent, closed", String::new(), 0, |r| {
+            matches!(r, Err(StartError::NotConnected(_)))
+        }),
+    ];
+    let rulings = [rl(1, &"r".repeat(100_000))];
+    for (name, answer, hold_ms, want) in rows {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("session-m39.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Never reads; a small receive buffer, so the request cannot fit.
+            let _ = nix::sys::socket::setsockopt(&stream, nix::sys::socket::sockopt::RcvBuf, &4096);
+            stream.write_all(answer.as_bytes()).unwrap();
+            thread::sleep(std::time::Duration::from_millis(hold_ms));
+        });
+        let log = t.path().join("log");
+        let send = SendOptions {
+            buffer: 4096,
+            timeout: std::time::Duration::from_millis(500),
+        };
+        let got = SocketStarter { path }.session_with("m39", "a1", &rulings, &log, &no_watch, send);
+        handle.join().unwrap();
+        assert!(want(&got), "{name}: {got:?}");
+        if got.is_ok() {
+            let logged = String::from_utf8_lossy(&fs::read(&log).unwrap()).into_owned();
+            assert!(
+                logged.contains("the service's answer was read all the same"),
+                "{name}: {logged}"
+            );
+            assert!(!logged.contains("rrrr"), "{name}: the text is in the log");
+        }
+    }
+}
+
+/// What the kernel gives for the send buffer asked for: Linux doubles the value, up to twice
+/// `net.core.wmem_max`; never nothing.
+#[test]
+fn send_buffer_is_read_back() {
+    let given = send_buffer_given().unwrap();
+    assert!(given > 0);
 }

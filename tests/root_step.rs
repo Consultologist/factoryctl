@@ -1776,7 +1776,7 @@ fn through_driver(reply: &[u8]) -> SessionRun {
     });
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     run

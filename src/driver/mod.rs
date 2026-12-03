@@ -35,9 +35,10 @@ use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{
-    Interrupt, SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
+    Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun, SessionStarter, StartError,
+    end_reason, session_request, socket_path,
 };
-use crate::state::after::{self, AfterSession};
+use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::{
     AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
     read_accept_request, read_stop,
@@ -475,8 +476,11 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, missing: &mut u32)
         Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => return interrupt(d, i),
     };
-    // Every check that can stop comes before the save below. Task 16 puts its
-    // `rulings_too_long` check here, then Task 11 its cap check.
+    // Every check that can stop comes before the save below: the rulings too long to send
+    // (0.2.0, Task 16), then Task 11 its cap check.
+    if let Err(why) = rulings_fit(&snapshot) {
+        return owner(d, area, OwnerReason::RulingsTooLong, why);
+    }
     let next_session = match Counts::load(d.paths) {
         Ok(c) => c.used(area).saturating_add(1),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
@@ -545,6 +549,41 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, missing: &mut u32)
     out
 }
 
+/// The owner's unread rulings of `snapshot`, by rising id, each with its recorded text, as
+/// handed to the session (0.2.0, Task 16). A blank one is sent too: a ruling blanked as a
+/// withdrawal is still seen, and its id must be in the receipt.
+pub fn rulings_of(snapshot: &Snapshot) -> Vec<Ruling> {
+    let mut rulings: Vec<Ruling> = snapshot
+        .owner
+        .iter()
+        .filter(|k| !k.read)
+        .map(|k| Ruling {
+            id: k.id,
+            text: k.body.clone(),
+        })
+        .collect();
+    rulings.sort_by_key(|r| r.id);
+    rulings
+}
+
+/// The body of `snapshot`'s unread rulings fits a session request (at most
+/// [`MAX_RULINGS_BODY`] bytes): nothing is ever cut. Otherwise why, naming the ids and the size,
+/// never the text.
+fn rulings_fit(snapshot: &Snapshot) -> Result<(), String> {
+    let rulings = rulings_of(snapshot);
+    let body = crate::session::rulings_body(&rulings)?;
+    if body.len() <= MAX_RULINGS_BODY {
+        return Ok(());
+    }
+    let ids: Vec<String> = rulings.iter().map(|r| r.id.to_string()).collect();
+    Err(format!(
+        "the unread rulings on the area's issue (comments {}) make {} bytes of JSON, over the \
+         {MAX_RULINGS_BODY} a session request takes; nothing is cut, so no session starts",
+        ids.join(", "),
+        body.len()
+    ))
+}
+
 /// The snapshot saved for a session that is not counted after all: removed (a failure only
 /// printed: the next run's step then looks, and marks nothing, as the exit is unknown).
 fn unsaved(paths: &StatePaths) {
@@ -575,7 +614,17 @@ fn announced(
         unsaved(d.paths);
         return owner(d, area, OwnerReason::Config, e.to_string());
     }
-    // 6. session_started.
+    // 6. session_started, with the request's size and the send buffer when rulings go with it
+    // (R3-10): a buffer smaller than the request is seen here.
+    let rulings = rulings_of(&run.after.snapshot);
+    let (request_bytes, send_buffer) = if rulings.is_empty() {
+        (None, None)
+    } else {
+        let size = session_request(&d.cfg.name, area, &rulings)
+            .map(|r| r.len() as u64)
+            .ok();
+        (size, d.starter.send_buffer().map(|b| b as u64))
+    };
     emit(
         d,
         Event::SessionStarted {
@@ -583,6 +632,8 @@ fn announced(
             session: n,
             log: log.display().to_string(),
             folder_links,
+            request_bytes,
+            send_buffer,
         },
     )?;
     // 7. the session.
@@ -650,6 +701,8 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
     }
     match look_all(d, &area)? {
         Looked::Clean { record, looks } => {
+            // The new snapshot replaces the old, and so do the rulings sent (B7): never an old
+            // snapshot resent.
             run.after.snapshot = snapshot_of(&record, &looks, &area);
             if let Err(e) = after::save(d.paths, run.after) {
                 return Ok(Retry::Owner((
@@ -657,6 +710,9 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
                     OwnerReason::Config,
                     format!("the snapshot before the session cannot be saved: {e}"),
                 )));
+            }
+            if let Err(why) = rulings_fit(&run.after.snapshot) {
+                return Ok(Retry::Owner((area, OwnerReason::RulingsTooLong, why)));
             }
             Ok(Retry::Go)
         }
@@ -680,7 +736,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         };
     // The session watches the same as every wait: a signal, or the stop file saying `abort`.
     let watch = || d.clock.interrupted();
-    let mut result = d.starter.session(&d.cfg.name, area, log, &watch);
+    // The owner's unread rulings go with the request, from the snapshot just saved.
+    let rulings = rulings_of(&run.after.snapshot);
+    let mut result = d.starter.session(&d.cfg.name, area, &rulings, log, &watch);
     // Any accept request is spent by the call that just returned, before any retry.
     let mut withdrawn = match spend_request(d, log, &result)? {
         Ok(w) => w,
@@ -734,7 +792,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                     return obey(d, reason);
                 }
                 Retry::Go => {
-                    result = d.starter.session(&d.cfg.name, area, log, &watch);
+                    // The rulings of the look just made (B7).
+                    let rulings = rulings_of(&run.after.snapshot);
+                    result = d.starter.session(&d.cfg.name, area, &rulings, log, &watch);
                     match spend_request(d, log, &result)? {
                         Ok(w) if w.is_empty() => {}
                         Ok(w) => withdrawn = w,

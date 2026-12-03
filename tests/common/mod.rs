@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
-use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Interrupt, Ruling, SessionRun, SessionStarter, StartError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -87,6 +87,8 @@ pub struct FakeStarter {
     runs: std::sync::Mutex<std::collections::VecDeque<ScriptedSession>>,
     doctors: std::sync::Mutex<std::collections::VecDeque<DoctorAnswer>>,
     calls: std::sync::Mutex<Vec<(String, String)>>,
+    /// The rulings each `session` call was given, in order.
+    rulings: std::sync::Mutex<Vec<Vec<Ruling>>>,
     /// When set, any `doctor` call panics: a test proving no doctor connection is made.
     doctor_panics: std::sync::atomic::AtomicBool,
 }
@@ -97,6 +99,7 @@ impl FakeStarter {
             runs: Default::default(),
             doctors: Default::default(),
             calls: Default::default(),
+            rulings: Default::default(),
             doctor_panics: Default::default(),
         }
     }
@@ -138,6 +141,11 @@ impl FakeStarter {
     pub fn calls(&self) -> Vec<(String, String)> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// The rulings every session call so far was given, in order.
+    pub fn rulings(&self) -> Vec<Vec<Ruling>> {
+        self.rulings.lock().unwrap().clone()
+    }
 }
 
 impl Default for FakeStarter {
@@ -151,6 +159,7 @@ impl SessionStarter for FakeStarter {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         _watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
@@ -158,6 +167,7 @@ impl SessionStarter for FakeStarter {
             .lock()
             .unwrap()
             .push((build.to_string(), area.to_string()));
+        self.rulings.lock().unwrap().push(rulings.to_vec());
         let Some((run, lines)) = self.runs.lock().unwrap().pop_front() else {
             return Err(StartError::NotConnected(format!(
                 "FakeStarter: no session scripted for {build} {area}"
@@ -175,6 +185,10 @@ impl SessionStarter for FakeStarter {
             }
         }
         run
+    }
+
+    fn send_buffer(&self) -> Option<usize> {
+        Some(393216)
     }
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {

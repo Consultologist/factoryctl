@@ -23,6 +23,8 @@ const FORBIDDEN_ARGS: &[&str] = &[
     "-p",
     "--print",
     "--output-format",
+    // the owner's unread rulings come on claude's stdin as text (0.2.0, Task 16, B11)
+    "--input-format",
 ];
 
 /// Run every rule on the raw config with `{build}` already substituted.

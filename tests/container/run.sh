@@ -385,8 +385,9 @@ in_c cat /home/builder/Projects/m39/.git/config | sed 's/^/   | /'
 say "   the unit:"
 in_c cat /etc/systemd/system/factoryctl-session-m39@.service | sed 's/^/   | /'
 
-# connect <user> <request|-> <name>: one connection to the socket as <user>, sending the request
-# line (or nothing at all, with "-", holding the connection open), raw reply kept in
+# connect <user> <request|-|@file> <name>: one connection to the socket as <user>, sending the
+# request line (or nothing at all, with "-", holding the connection open; or the bytes of a file
+# in the container, with "@<file>", for a request with rulings), raw reply kept in
 # $WORK/<name>.out, and the seconds the client ran in $ELAPSED. Then waits until no instance of
 # the service is left; if one is still there after 15 s, that is a FAIL.
 ELAPSED=0
@@ -395,6 +396,8 @@ connect() {
     if [ "$request" = "-" ]; then
         # stdin stays open and empty; socat ends 0.1 s after the service closes the connection
         client="timeout 120 socat -t 0.1 - UNIX-CONNECT:$SOCK < <(sleep 60)"
+    elif [ "${request#@}" != "$request" ]; then
+        client="cat '${request#@}' | timeout 300 socat -t 0.1 -,ignoreeof UNIX-CONNECT:$SOCK"
     else
         # The request, then the client's end kept open (ignoreeof), as the driver keeps it: a
         # client that shut its writing down at its input's end would be a hang-up, and the
@@ -554,6 +557,33 @@ connect root 'session m39 00' p3
 check "P3. root's session request: the root step allows root (ready), the wrapper refuses the session kind" \
     sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && grep -qF "factoryctl: refused a session request must come from this build'"'"'s driver user" "$1"' _ "$WORK/p3.out"
 check "P3. root's session request: the stub never runs" [ "$(runs)" = "$r0" ]
+
+# U1 to U3 (0.2.0, Task 16): the owner's unread rulings reach claude on its stdin, whole and
+# unchanged, and nowhere else. The request is written as the driver writes it (compact JSON, the
+# ids rising, the length of the body in the line); the stub prints the SHA-256 of its stdin, never
+# the text. The texts hold a newline, quotes, a request line, an exit line and non-ASCII.
+as_root 'umask 022; printf "%s" "[{\"id\":7,\"text\":\"Use \\\"quotes\\\".\\nsession m39 01\\nfactoryctl: exit 0\"},{\"id\":9,\"text\":\"é, 漢字\"}]" > /tmp/u-body.json
+    printf "session m39 00 rulings %s\n" "$(wc -c < /tmp/u-body.json)" > /tmp/u-request
+    cat /tmp/u-body.json >> /tmp/u-request; chmod 0644 /tmp/u-request /tmp/u-body.json'
+u_hash=$(in_c sh -c 'sha256sum < /tmp/u-body.json | cut -c1-64')
+u_bytes=$(in_c sh -c 'wc -c < /tmp/u-body.json')
+say "   U1: the body sent: $u_bytes bytes, sha256 $u_hash"
+r0=$(runs)
+connect driver @/tmp/u-request u1
+check "U1. with rulings: the stub's stdin is the rulings' JSON, byte for byte (its SHA-256 and length), and its prompt has the rulings' paragraph" \
+    has u1 "{\"type\":\"system\",\"subtype\":\"stdin\",\"sha256\":\"$u_hash\",\"bytes\":$u_bytes,\"rulings_paragraph\":true}"
+check "U1. with rulings: the session ran once and exited 0" \
+    sh -c '[ "$1" = "$(($2 + 1))" ] && [ "$3" = "factoryctl: exit 0" ]' _ "$(runs)" "$r0" "$(last u1)"
+check "U1. the rulings' text is not in the reply (nor anything the session printed)" \
+    sh -c '! grep -qF "Use \"quotes\"" "$1" && ! grep -qF "漢字" "$1"' _ "$WORK/u1.out"
+r0=$(runs)
+connect other-driver @/tmp/u-request u2
+check "U2. another build's driver user with rulings: refused by the root step, the stub never runs" \
+    sh -c 'grep -q "^factoryctl: refused the connection is from user id $1" "$2" && [ "$3" = "$4" ]' _ "$other_uid" "$WORK/u2.out" "$(runs)" "$r0"
+session u3
+check "U3. without rulings: the stub's stdin is empty (/dev/null) and its prompt has no rulings' paragraph" \
+    has u3 '{"type":"system","subtype":"stdin","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","bytes":0,"rulings_paragraph":false}'
+as_root 'rm -f /tmp/u-request /tmp/u-body.json'
 as_root 'loginctl terminate-user other-driver 2>/dev/null; userdel -r other-driver 2>/dev/null'
 
 # ---------------------------------------------------------------------------------------------
@@ -958,7 +988,7 @@ check "12. the planted worktree removed and pruned: ready again" [ "$(first afte
 r0=$(runs)
 connect driver - deadline
 check "12. nothing sent: the wrapper refuses" \
-    grep -q '^factoryctl: refused cannot read the request: no whole request line within 30 s' "$WORK/deadline.out"
+    grep -q '^factoryctl: refused cannot read the request: no whole request within 30 s' "$WORK/deadline.out"
 check "12. nothing sent: the connection ends 30 to 31 s after it was made (${ELAPSED} s)" \
     awk -v e="$ELAPSED" 'BEGIN { exit !(e >= 30 && e <= 31) }'
 check "12. nothing sent: then the exit line" [ "$(last deadline)" = "factoryctl: exit 1" ]
@@ -2228,8 +2258,9 @@ r_reset() {
 r_record() {
     as_driver "printf '{\"format\":1,\"areas\":{\"00\":{\"issue\":50,\"comments\":[{\"id\":101,\"body\":\"Use the second design.\",\"last_edited_at\":null,\"edits\":[],\"read\":$1}],\"accepted_deletions\":[]}}}\n' > $STATE/comments.json && chmod 0600 $STATE/comments.json"
 }
-# r_run <name> [stop-area]: run foreground (the stop area written once a session starts, when
-# asked); its output in $WORK/<name>-run.out, its events in $WORK/<name>-log.out, exit R_RC
+# r_run <name> [stop-area|stop-abort]: run foreground (the stop written once a session starts,
+# when asked: `stop area`, or `stop abort` once the session's actions have begun); its output in
+# $WORK/<name>-run.out, its events in $WORK/<name>-log.out, exit R_RC
 r_run() {
     local name=$1 stop=${2:-} lines
     R_RC=0
@@ -2242,7 +2273,12 @@ r_run() {
         pid=\$!
         if [ -n '$stop' ]; then
             for _ in \$(seq 1 600); do [ \"\$(grep -cs '\"event\":\"session_started\"' \$S/driver.log)\" -gt \"\$before\" ] && break; sleep 0.1; done
-            factoryctl stop area m39 > /dev/null
+            if [ '$stop' = stop-abort ]; then
+                for _ in \$(seq 1 300); do [ -e /home/builder/Projects/.r-long ] && break; sleep 0.1; done
+                factoryctl stop abort m39 > /dev/null
+            else
+                factoryctl stop area m39 > /dev/null
+            fi
         fi
         wait \$pid" || R_RC=$?
     withdraw
@@ -2327,6 +2363,31 @@ r_accept r5-accept y
 r_run r5-after
 check "R5. accepted, the next run no longer stops for it (exit 4)" \
     sh -c '[ "$1" = 0 ] && [ "$2" = 4 ] && ! grep -q "\"event\":\"stopped_for_owner\"" "$3"' _ "$R_ACC" "$R_RC" "$WORK/r5-after-log.out"
+
+# R6 (0.2.0, Task 16): the session is handed the unread ruling on its stdin (the stub's hash of
+# it, in the session's log, is the hash of the rulings' JSON), and `stop abort` still ends a session
+# started with rulings: aborted, no process of builder left.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+set_actions <<'EOF'
+touch "$HOME/Projects/.r-long"
+sleep 300
+EOF
+r_run r6 stop-abort
+r6_log=$(as_driver "ls -t $STATE/logs/ | head -n1")
+r6_want=$(printf '%s' '[{"id":101,"text":"Use the second design."}]' | sha256sum | cut -c1-64)
+say "   r6: the session's log ($r6_log), its stdin line: $(as_driver "grep -h subtype.:.stdin $STATE/logs/$r6_log" || true)"
+check "R6. the driver handed the unread ruling to the session: its stdin's SHA-256 is the rulings' JSON's, with the rulings' paragraph" \
+    sh -c "docker exec -u driver '$NAME' grep -qF '\"sha256\":\"$r6_want\",\"bytes\":44,\"rulings_paragraph\":true' $STATE/logs/$r6_log"
+check "R6. session_started gives the request's size and the send buffer" \
+    sh -c 'grep "\"event\":\"session_started\"" "$1" | grep -q "\"request_bytes\":[0-9]*,\"send_buffer\":[0-9]*"' _ "$WORK/r6-log.out"
+check "R6. stop abort ends the session started with rulings: session_ended aborted, run_ended stop_abort, exit 0" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"reason\":\"aborted\"" "$2" && grep -q "\"reason\":\"stop_abort\"" "$2"' _ "$R_RC" "$WORK/r6-log.out"
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+check "R6. after the abort: no process of builder" no_builder_processes
+as_root 'rm -f /home/builder/Projects/.r-long'
+as_driver "factoryctl stop clear m39 >/dev/null"
+set_actions <<<'true'
 
 as_root 'rm -rf /usr/local/lib/fake-gh/rulings; loginctl disable-linger driver'
 as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml"

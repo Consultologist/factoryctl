@@ -201,6 +201,22 @@ container with no network (a placeholder token, a fresh home, no terminal).
 So a single `claude doctor` run cannot yet tell "no organisation policy" from "not fetched". The
 `organisation policy` row (decision 19) waits on the owner's decision about how to judge it.
 
+## `claude -p` with a file as its stdin, 2026-12-01 (0.2.0, Task 16)
+
+Observed on a Claude Code **2.1.333** stand-in on 2026-12-01, with no network and a fake token
+(recorded in the 0.2.0 plan's Task 16; not re-run by the Task 16 implementer, who ran no real
+Claude Code). What **2.1.330**, the version factoryctl is tested with, does is *to verify* (Task 13,
+and Task 11's `tests/claude-api/`, which is to add these rows).
+
+| Fact | Result | Source |
+|---|---|---|
+| `claude -p "<prompt>"` with a file as its stdin sends one user message: the prompt, a newline, then the file's content, whole and unchanged | observed, 2.1.333 (2026-12-01); 2.1.330 *to verify* | |
+| The same for contents from 102 bytes to 360 KB, quotes, newlines and non-ASCII included | observed, 2.1.333 (2026-12-01); 2.1.330 *to verify* | |
+| The stdin's text is not in the `stream-json` output | observed, 2.1.333 (2026-12-01); 2.1.330 *to verify* | |
+
+So the session's rulings go on `claude`'s stdin from a file, never in an argument (whose size is
+limited, and which other users may see), and `--input-format` is refused in `claude_args`.
+
 ## `claude auth status` with a long-lived token, 2026-12-01 (0.2.0, Task 12)
 
 Observed on a Claude Code **2.1.333** stand-in on 2026-12-01 (recorded in the 0.2.0 plan's Task 12;

@@ -26,6 +26,8 @@ fn notifies_table() {
                 session: 1,
                 log: "l".into(),
                 folder_links: vec![],
+                request_bytes: None,
+                send_buffer: None,
             },
             false,
         ),

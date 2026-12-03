@@ -86,6 +86,7 @@ reason_enum!(OwnerReason {
     CommentsChanged => "comments_changed",
     NoReceipt => "no_receipt",
     IssueAmbiguous => "issue_ambiguous",
+    RulingsTooLong => "rulings_too_long",
 });
 
 impl OwnerReason {
@@ -158,6 +159,12 @@ impl OwnerReason {
                 "More than one issue is the area's: close or retitle all but one, then run the \
                  build again."
             }
+            OwnerReason::RulingsTooLong => {
+                "Your unread rulings on the area's issue are too long to hand to a session (the \
+                 detail gives the size): edit them to make them shorter (deleting one stops the \
+                 run too, until `factoryctl accept comments <build> <area>`), then run the build \
+                 again."
+            }
             OwnerReason::Unknown(_) => "",
         }
     }
@@ -189,6 +196,14 @@ pub enum Event {
         /// The folder links the tamper check accepted, by repository path; omitted when none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         folder_links: Vec<String>,
+        /// With the owner's unread rulings (0.2.0, Task 16): the whole request's bytes, line and
+        /// body, of the first try; omitted when none was sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_bytes: Option<u64>,
+        /// With rulings: the `SO_SNDBUF` the kernel gives a socket that asks for 196608
+        /// (R3-10); omitted when none was sent, or it cannot be told.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_buffer: Option<u64>,
     },
     SessionEnded {
         area: String,
@@ -435,13 +450,26 @@ pub fn render_text(e: &Envelope) -> String {
             session,
             log,
             folder_links,
+            request_bytes,
+            send_buffer,
         } => {
             let links = if folder_links.is_empty() {
                 String::new()
             } else {
                 format!(", folder links accepted: {}", folder_links.join(", "))
             };
-            format!("area {area}: session {session} started ({log}){links}")
+            let sent = match (request_bytes, send_buffer) {
+                (Some(r), Some(b)) => {
+                    format!(
+                        ", with the owner's unread rulings (a {r}-byte request, send buffer {b})"
+                    )
+                }
+                (Some(r), None) => format!(
+                    ", with the owner's unread rulings (a {r}-byte request, send buffer unknown)"
+                ),
+                _ => String::new(),
+            };
+            format!("area {area}: session {session} started ({log}){links}{sent}")
         }
         Event::SessionEnded {
             area,

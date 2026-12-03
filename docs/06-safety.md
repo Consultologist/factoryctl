@@ -241,6 +241,27 @@ So:
 6. **One issue per area (decision 17).** More than one issue matching an area, open or closed,
    stops the run (`issue_ambiguous`) at every look and in the gate; the config refuses title
    prefixes where one area's could begin another's ([05](05-configuration.md#validation-proposed)).
+7. **The session is given the exact text of each unread ruling with its prompt** (**Decided**, the
+   owner, 2026-12-01; 0.2.0, Task 16), so it does not depend on fetching them. What is sent is the
+   snapshot of the look just before the session (all the owner's, every edit the owner's or
+   accepted), unread comments only, by rising id, each with its recorded text; a ruling of spaces
+   only (one blanked as a withdrawal) is sent too, and must be named in the receipt like any other.
+   The JSON body is at most 131072 bytes: over that, nothing is cut, and the run stops for the
+   owner before the session is counted (`rulings_too_long`). The one retry after an unreachable
+   socket looks again and sends its own snapshot's rulings, never the old one's (B7). They reach
+   `claude` on its standard input, from a `0600` file in the unit's private `/tmp`, never in an
+   argument, the environment, an event, a notice or factoryctl's messages, and never through a
+   shell ([04](04-commands.md#factoryctl-session)). Nothing is weakened: the guard, the gate and
+   the fixed arguments are the same, and `--input-format` is refused in `claude_args`. This
+   proves **delivery, not understanding**: whether Claude understood or followed a ruling needs a
+   separate review session, which stays in v2 ([`TODO/v2/review-session.md`](../TODO/v2/review-session.md)).
+   In a long session the text may be summarised away, so the prompt still asks for the comments to
+   be read again before finishing. A driver user is trusted with its own build's rulings; another
+   build's driver cannot send them ([only the build's own driver](#1-two-users-the-driver-and-the-sessions)).
+   **The driver never loses the answer (B3):** it asks for a send buffer of 196608 bytes, writes
+   with a 60-second limit, and on a write that fails or times out still reads what the service sent
+   (a refusal, or an accept request acted on) before deciding; only a service that sent nothing at
+   all is a socket not reached.
 
 The record is `comments.json` in the driver's state ([05](05-configuration.md#where-the-files-live)):
 
