@@ -96,23 +96,26 @@ fn first_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
-/// The HTTP status `gh` printed on stderr, in either form it uses (review C2): `… (HTTP 502)`
-/// at the end of its message, or a line `gh: HTTP 502 …` (or `HTTP 502 …`) when the body gave
-/// none.
+/// The HTTP status `gh` printed on stderr, in either form it uses (review C2): a line ending in
+/// gh's suffix ` (HTTP 502)`, when the body had a message, or a line beginning `gh: HTTP 502` (or
+/// `HTTP 502`) when it had none. Only those places are read (review M6): a status-like text inside
+/// GitHub's own message, echoed by gh, is not taken for it.
 pub fn http_status(stderr: &str) -> Option<u16> {
     let digits = |rest: &str| -> Option<u16> {
         let d: String = rest.chars().take_while(char::is_ascii_digit).collect();
         if d.len() == 3 { d.parse().ok() } else { None }
     };
-    if let Some(i) = stderr.find("(HTTP ")
-        && let Some(s) = digits(&stderr[i + "(HTTP ".len()..])
-    {
-        return Some(s);
-    }
-    stderr.lines().find_map(|l| {
-        let l = l.trim();
-        let l = l.strip_prefix("gh: ").unwrap_or(l);
-        digits(l.strip_prefix("HTTP ")?)
+    let suffix = |l: &str| -> Option<u16> {
+        let body = l.strip_suffix(')')?;
+        let i = body.rfind(" (HTTP ")?;
+        let d = &body[i + " (HTTP ".len()..];
+        if d.len() == 3 { digits(d) } else { None }
+    };
+    stderr.lines().map(str::trim).find_map(|l| {
+        suffix(l).or_else(|| {
+            let start = l.strip_prefix("gh: ").unwrap_or(l);
+            digits(start.strip_prefix("HTTP ")?)
+        })
     })
 }
 

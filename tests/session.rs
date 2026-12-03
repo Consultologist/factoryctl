@@ -1430,3 +1430,19 @@ fn send_buffer_is_read_back() {
     let given = send_buffer_given().unwrap();
     assert!(given > 0);
 }
+
+/// The root step's refusal words (0.2.0, Task 15, review M2): `<word>: <text>` for the refusals the
+/// driver stops on with their own reason; any other text has none.
+#[test]
+fn refusal_words() {
+    use factoryctl::session::{refusal_word, worded_refusal};
+    for w in ["several_builds", "user_manager", "groups"] {
+        assert_eq!(refusal_word(&worded_refusal(w, "the text: more")), Some(w));
+    }
+    assert_eq!(
+        refusal_word("the build user's configuration changed: ~/.x"),
+        None
+    );
+    assert_eq!(refusal_word("several build configs: a, b"), None);
+    assert_eq!(refusal_word("user_manager"), None);
+}

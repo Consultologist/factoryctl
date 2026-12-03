@@ -621,6 +621,10 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                     d.clock.sleep(MERGE_RETRY);
                     continue;
                 }
+                // Moved again in the fresh pass (review M1): the head keeps moving, as the
+                // gate's `changed` always did, so the next session follows. No merge is sent
+                // without every check: each pass's gate read the files, the checks and the
+                // comments again for the head it then tried to merge.
                 None
             }
             Next::Session(wait) => wait,
@@ -1075,7 +1079,8 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             session_over(d, status);
             let (code, reason) = result_end(&result, log);
             emit(d, ended_with(code, reason, String::new()))?;
-            after_session(d, run, status, None)?;
+            // A stop already decided (0.2.0, Task 15, review I1): emitted at once, the step
+            // after the session kept owed for the next run.
             return owner(d, area, OwnerReason::Config, e);
         }
     };
@@ -1148,7 +1153,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                             session_over(d, status);
                             let (code, reason) = result_end(&result, log);
                             emit(d, ended_with(code, reason, String::new()))?;
-                            after_session(d, run, status, None)?;
+                            // Decided: the step is kept owed, as above.
                             return owner(d, area, OwnerReason::Config, e);
                         }
                     }
@@ -1193,11 +1198,10 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                 d,
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
             )?;
-            // A signal or `stop abort` while the session call ran: the file is kept, as for an
-            // interrupted session.
-            if d.clock.interrupted().is_none() {
-                after_session(d, run, status, None)?;
-            }
+            // The stop is already decided (0.2.0, Task 15, review I1): emitted at once, with its
+            // own reason, never held by the step after the session (its login check could not
+            // reach a dead socket either, or wait on GitHub). The step's file is kept, so the
+            // next run makes it first.
             let (a, reason, why) = stop.unwrap_or((
                 area.to_string(),
                 OwnerReason::Config,
@@ -1207,10 +1211,11 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         }
     };
     match reply {
+        // Refused by the root step: the stop is decided; the step is kept owed (I1), and the
+        // reason is the refusal's word, or a changed configuration (M2).
         SessionReply::Refused(why) => {
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
-            after_session(d, run, status, None)?;
-            owner(d, area, OwnerReason::ConfigChanged, why)
+            owner(d, area, refusal_reason(&why), why)
         }
         // Only a session that finished can mark rulings read (decision 9: it relies on the
         // exit line, which a session set on cheating could fake).
@@ -1257,6 +1262,18 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             after_session(d, run, status, exit)?;
             failed::after_failure(d, run, status, &end, took)
         }
+    }
+}
+
+/// The reason to stop on for a refusal by the root step (its first line, trusted): its word
+/// ([`crate::session::refusal_word`]: `several_builds`, `user_manager`, `groups`, the last as
+/// `config`), or else a changed configuration, as for a session (0.2.0, Task 15, review M2).
+fn refusal_reason(text: &str) -> OwnerReason {
+    match crate::session::refusal_word(text) {
+        Some("several_builds") => OwnerReason::SeveralBuilds,
+        Some("user_manager") => OwnerReason::UserManager,
+        Some(_) => OwnerReason::Config,
+        None => OwnerReason::ConfigChanged,
     }
 }
 

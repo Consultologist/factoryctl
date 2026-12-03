@@ -869,7 +869,7 @@ fn ask_one(
                     continue;
                 }
                 let mut t = toml::Table::new();
-                t.insert("name".into(), toml::Value::String(name));
+                t.insert("name".into(), toml::Value::String(name.clone()));
                 for (field, label) in [
                     ("command", "Command, run as the build user through sh -c"),
                     ("fix", "What to do when it fails"),
@@ -879,6 +879,14 @@ fn ask_one(
                         let l = read_line(input, out)?;
                         if l.is_empty() {
                             say(out, "An answer is needed.\n")?;
+                            continue;
+                        }
+                        // A fix is one line with no control character (0.2.0, Task 15, review
+                        // M4): asked again until it is.
+                        if field == "fix"
+                            && let Err(e) = crate::config::validate::check_doctor_fix(&name, &l)
+                        {
+                            say(out, &format!("{e}.\n"))?;
                             continue;
                         }
                         break l;

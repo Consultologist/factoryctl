@@ -173,6 +173,23 @@ pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
 
 const CONTROL: &[u8] = b"factoryctl: ";
 
+/// The word a refusal by the root step begins with, `<word>: <text>`, when it is one the driver
+/// stops on with its own reason (0.2.0, Task 15, review M2): one build per server
+/// (`several_builds`), the build user's manager (`user_manager`), and the groups the build user
+/// shares with the driver user (`groups`). Any other refusal has no word.
+pub const REFUSAL_WORDS: [&str; 3] = ["several_builds", "user_manager", "groups"];
+
+/// A refusal's text with its word in front: `<word>: <text>`.
+pub fn worded_refusal(word: &str, text: &str) -> String {
+    format!("{word}: {text}")
+}
+
+/// The word a refusal's text begins with ([`REFUSAL_WORDS`]), if it has one.
+pub fn refusal_word(text: &str) -> Option<&'static str> {
+    let (word, _) = text.split_once(": ")?;
+    REFUSAL_WORDS.iter().copied().find(|w| *w == word)
+}
+
 /// How a `doctor` error refused by the root step begins; the reason, as given, follows.
 pub const DOCTOR_REFUSED: &str = "the doctor request was refused: ";
 

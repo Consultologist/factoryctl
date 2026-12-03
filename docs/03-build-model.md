@@ -147,7 +147,8 @@ the login check and the look, and nothing is marked:
 | The session ended | The login check and the look run | Can mark read | The file is cleared |
 |---|---|---|---|
 | exit 0 | yes | yes, by the receipt rule | when the step has finished |
-| another exit, refused, a late refusal, two unreachable sockets, a failure after connecting, closed | yes | no | when the look has finished |
+| another exit, a late refusal, closed | yes | no | when the look has finished |
+| refused by the root step, two unreachable sockets, a failure after connecting, an `accepted` line the driver did not give (a stop already decided) | no: the stop is emitted at once, with its own reason (0.2.0, Task 15, review I1) | no | no: the next run does the step first |
 | ended by the driver (`stop abort`, a signal) | no | no | no: the next run does the step first |
 | the driver died (found at the next start, with no exit saved) | yes | no | when the look has finished |
 | a saved exit of 0 found at the next start | yes | yes, as for exit 0 | when the step has finished |

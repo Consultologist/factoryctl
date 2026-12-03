@@ -757,7 +757,8 @@ fn one_build_rows() {
         let ok = match want {
             None => got.1 != ExitCode::from(3) || !got.0.contains("several build configs"),
             Some(needles) => {
-                got.0.starts_with("factoryctl: refused ")
+                // With its word for the driver (0.2.0, Task 15, review M2).
+                got.0.starts_with("factoryctl: refused several_builds: ")
                     && got.1 == ExitCode::from(3)
                     && needles.iter().all(|n| got.0.contains(n))
                     // Refused before the request was acted on.
@@ -830,7 +831,7 @@ fn group_overlap_rows() {
         let ok = match want {
             None => !got.0.contains("share the group") && !got.0.contains("gpasswd"),
             Some(needles) => {
-                got.0.starts_with("factoryctl: refused ")
+                got.0.starts_with("factoryctl: refused groups: ")
                     && got.1 == ExitCode::from(3)
                     && needles.iter().all(|n| got.0.contains(n))
             }
@@ -853,7 +854,7 @@ fn user_manager_rows() {
         let w = World::new().accepted();
         *w.manager.borrow_mut() = facts;
         let got = w.run();
-        let ok = got.0.starts_with("factoryctl: refused ")
+        let ok = got.0.starts_with("factoryctl: refused user_manager: ")
             && got.1 == ExitCode::from(3)
             && words.iter().all(|n| got.0.contains(n));
         if !ok {

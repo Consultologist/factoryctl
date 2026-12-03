@@ -10,7 +10,7 @@
 //! ever reach an event or a notice: never a line's text.
 
 use super::failed::{github_wait, pause};
-use super::{Driver, Step, interrupt, obey, only_this_build, owner, spend_request};
+use super::{Driver, Step, interrupt, obey, owner, spend_request};
 use crate::config::BuildConfig;
 use crate::events::{OwnerReason, WaitWhy};
 use crate::session::{DoctorFailure, DoctorRowReason, SessionReply, SessionRun};
@@ -282,25 +282,13 @@ pub(super) fn login_check(
 }
 
 /// The root step refused the login check's request (its first line, trusted): the run stops with
-/// the reason a session would get (R4-10), the root step's own text passed through. One build per
-/// server and the build user's manager are told again here; the groups the build user shares
-/// with the driver user are named by the root step's text; anything else is a changed
-/// configuration, as for a session.
+/// the reason a session would get (R4-10, [`super::refusal_reason`]), the root step's own text
+/// passed through.
 fn refused(d: &Driver, area: &str, session: u32, text: &str) -> Step {
-    let user = &d.cfg.build_user;
-    let reason = if let Err((r, _)) = only_this_build(d) {
-        r
-    } else if !crate::user_manager::problems(user, &d.probe.user_manager(user)).is_empty() {
-        OwnerReason::UserManager
-    } else if text.contains("gpasswd -d") || text.contains(crate::config::DRIVERS_GROUP) {
-        OwnerReason::Config
-    } else {
-        OwnerReason::ConfigChanged
-    };
     owner(
         d,
         area,
-        reason,
+        super::refusal_reason(text),
         format!(
             "the root step refused the login check after session {session}: {text}; nothing was \
              marked read"

@@ -879,6 +879,20 @@ fn gh_forms() {
     );
     assert_eq!(http_status("gh: HTTP 5020\n"), None);
     assert_eq!(http_status("error connecting to api.github.com\n"), None);
+    // Only gh's own places are read (review M6): a status inside GitHub's echoed message is not.
+    assert_eq!(
+        http_status("gh: upstream said (HTTP 503) at the proxy (HTTP 404)\n"),
+        Some(404)
+    );
+    assert_eq!(
+        http_status("gh: upstream said (HTTP 503) at the proxy\n"),
+        None
+    );
+    let e = parse_failure(
+        r#"{"message":"upstream said (HTTP 503) at the proxy"}"#,
+        "gh: upstream said (HTTP 503) at the proxy (HTTP 422)\n",
+    );
+    assert_eq!((e.status, e.kind), (Some(422), GhErrorKind::Other));
     // (HTTP 502) with a readable body: the body's message.
     let e = parse_failure(
         r#"{"message":"Server Error"}"#,

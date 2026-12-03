@@ -956,10 +956,14 @@ Then, in this order:
 3. any `unclear`: again after a minute; the third in a row stops for the owner (`session_login`);
 4. every row passed: the look, then (after exit 0) the receipt and the marking.
 
-A refusal by the root step stops with the reason a session would get: `config_changed` for a changed
-configuration, `several_builds` and `user_manager` for those refusals (the driver tells them again
-itself), `config` for the groups the build user shares with the driver user, the root step's own
-text passed through. A `refused` last line (the build user's side's own, unverified), a request
+A refusal by the root step stops with the reason a session would get, the root step's own text
+passed through: the refusals the driver stops on with their own reason begin with a word,
+`several_builds: `, `user_manager: ` or `groups: ` (the last stops as `config`; review M2), and any
+other refusal is a changed configuration (`config_changed`). A session refused by the root step
+stops the same way. When a stop for the owner is already decided after a session (refused by the
+root step, the socket unreachable twice, a failure after connecting, an `accepted` line for a
+request the driver did not give), it is emitted at once with its own reason: no login check and no
+wait hold it, and the step is left owed for the next run (review I1). A `refused` last line (the build user's side's own, unverified), a request
 that could not be sent, or one that passed its time limit is `unclear`. A signal, `stop abort` or
 `stop session` during the check or its waits ends the run with the step still owed, so the next run
 makes the check first; nothing is marked read. Only row names and the four words ever reach an

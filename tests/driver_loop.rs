@@ -3205,9 +3205,13 @@ fn only_a_finished_session_reads_a_ruling() {
         },
     )
     .unwrap();
+    // Its session was counted before it started: the area's one session is used.
+    let mut c = Counts::default();
+    c.record_session("07");
+    c.save(&w.paths).unwrap();
     run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
     assert!(!merged(&gh.calls()), "driver killed: merged");
-    assert!(!w.paths.after_session().exists());
+    assert!(!w.paths.after_session().exists(), "{:?}", events(&w));
     // Exited(0) with a valid receipt: merged.
     let w = world(&["07"]);
     let mut gh = ruled(&w);
@@ -3936,14 +3940,12 @@ fn failed_connections_mark_nothing() {
         let got = run_keep(&w, &gh, &starter, &Parts::good());
         assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
         assert_eq!(owner_event(&w).0, OwnerReason::Config, "{name}");
+        // The stop was decided: it is emitted at once, and the step after the session is left
+        // owed for the next run (0.2.0, Task 15, review I1): no login check.
+        assert_eq!(starter.doctor_watched_count(), 0, "{name}");
         assert!(
-            gh.comment_reads().iter().any(|k| k.ends_with("#1")),
-            "{name}: no look after the session: {:?}",
-            gh.comment_reads()
-        );
-        assert!(
-            !w.paths.after_session().exists(),
-            "{name}: the file is kept"
+            w.paths.after_session().exists(),
+            "{name}: the step is not owed"
         );
         let read: Vec<bool> = Record::load(&w.paths)
             .unwrap()
@@ -3961,9 +3963,81 @@ fn failed_connections_mark_nothing() {
             vec![ruling(), receipt(200, HEAD, "101")],
             vec![],
         );
-        run_keep(&w, &gh2, &FakeStarter::new(), &Parts::good());
+        let next = FakeStarter::new();
+        run_keep(&w, &gh2, &next, &Parts::good());
         assert!(!merged(&gh2.calls()), "{name}: merged after a restart");
+        // The restart made the step first: the login check, then the look, marking nothing.
+        assert!(next.doctor_watched_count() >= 1, "{name}");
+        assert!(!w.paths.after_session().exists(), "{name}");
+        assert!(!ruling_read(&w), "{name}");
     }
+}
+
+/// A dead session socket (I1): the session and the doctor request both cannot reach it. The stop
+/// already decided (`config`, the socket unreachable twice) is emitted at once, with its own
+/// reason: no login check holds it, no `session_login`, no wait; the step is left owed. And a
+/// stop for an accept request the driver did not give is emitted at once too, never held by
+/// GitHub being down.
+#[test]
+fn a_decided_stop_is_not_held_by_the_login_check() {
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket: refused");
+    starter.push_session_err("cannot connect to the session socket: refused");
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("could not be reached, twice"), "{detail}");
+    assert_eq!(w.clock.sleeps(), [MINUTE], "only the retry's minute");
+    assert!(waits(&w).is_empty());
+    assert_eq!(starter.doctor_watched_count(), 0);
+    assert!(w.paths.after_session().exists());
+    // The next run, the socket still dead: the step's login check cannot be told, three times,
+    // and stops (`session_login`), never marking.
+    let next = FakeStarter::new();
+    next.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Failed("cannot connect".into())),
+    });
+    next.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Failed("cannot connect".into())),
+    });
+    next.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Failed("cannot connect".into())),
+    });
+    let w2_got = run_keep(&w, &gh, &next, &Parts::good());
+    assert_eq!(w2_got, end(3, RunEndReason::Owner));
+    assert!(next.calls().is_empty());
+    assert!(!ruling_read(&w));
+
+    // An `accepted` line for a request the driver did not give, with GitHub down: stopped at
+    // once, as `config`, with no wait.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: accepted(NONCE, "~/.claude/settings.json"),
+        },
+        &[],
+    );
+    starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(
+        detail.contains("for an accept request the driver did not give"),
+        "{detail}"
+    );
+    assert!(waits(&w).is_empty());
+    assert_eq!(starter.doctor_watched_count(), 0);
+    assert!(w.paths.after_session().exists());
 }
 
 /// A stop found in one area wins over everything else in that look: the owner's own edit in
@@ -6942,7 +7016,7 @@ fn login_check_refusals() {
     starter.push_doctor_run(DoctorRun {
         accepted: None,
         result: Err(DoctorFailure::Refused(
-            "the build user builder lingers".into(),
+            "user_manager: the build user builder lingers".into(),
         )),
     });
     let mut lingering = common::no_user_manager();
@@ -7038,4 +7112,45 @@ fn killed_in_the_step_checks_first() {
         assert!(!ruling_read(&w));
         assert!(w.paths.after_session().exists());
     }
+}
+
+/// A `409 Head branch was modified` twice in a row (review M1): `changed` both times; the fresh
+/// pass between them reads the files and the checks again before its merge call, and only then
+/// does a session follow. No merge is ever sent without every check.
+#[test]
+fn moved_at_merge_twice() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    let moved = || {
+        Err(GhError {
+            status: Some(409),
+            message: "Head branch was modified. Review and try the merge again.".into(),
+            kind: GhErrorKind::Other,
+        })
+    };
+    gate_passes(&mut gh, &w.cfg, "07", vec![moved(), moved(), merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built), "{:?}", names(&w));
+    assert_eq!(wait_reasons(&w), ["changed", "changed"]);
+    let calls = gh.calls();
+    let puts: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (m, p, _))| *m == Method::Put && p.ends_with("/merge"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(puts.len(), 3);
+    for pair in puts.windows(2) {
+        let between = &calls[pair[0]..pair[1]];
+        assert!(
+            between.iter().any(|(_, p, _)| p.contains("/files?"))
+                && between.iter().any(|(_, p, _)| p.contains("/check-runs?")),
+            "a merge call without every check"
+        );
+    }
+    // The session came after the second `changed`, before the third merge call.
+    assert_eq!(starter.calls().len(), 1);
 }

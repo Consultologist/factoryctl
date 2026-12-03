@@ -1815,7 +1815,7 @@ as_root "cp -p $B/m39.toml $B/par.toml"
 r0=$(runs)
 session o1-two
 check "O1. with par.toml beside m39.toml: the root step refuses the session, naming both files" \
-    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused several build configs"*) ;; *) exit 1 ;; esac
+    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused several_builds: several build configs"*) ;; *) exit 1 ;; esac
         printf "%s" "$f" | grep -qF "$2/m39.toml" && printf "%s" "$f" | grep -qF "$2/par.toml" &&
         printf "%s" "$f" | grep -qF "one build per server in this release: move the others out of $2"' \
     _ "$WORK/o1-two.out" "$B"
@@ -2142,7 +2142,7 @@ check "L5. the user manager running: doctor ✗ user manager, naming terminate-u
 check "L5. the user manager running: run refuses, naming terminate-user" \
     sh -c '! grep -qx "exit 0" "$1" && grep -qF "sudo loginctl terminate-user builder" "$1"' _ "$WORK/l5-manager-run.out"
 check "L5. the user manager running: the root step refuses the session, naming terminate-user" \
-    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused "*"user@$2.service is active"*"sudo loginctl terminate-user builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-manager-root.out" "$BUID"
+    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused user_manager: "*"user@$2.service is active"*"sudo loginctl terminate-user builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-manager-root.out" "$BUID"
 l_clean
 as_root 'touch /var/lib/systemd/linger/builder'
 l5_run l5-linger
@@ -2151,7 +2151,7 @@ check "L5. the linger file alone: doctor ✗ user manager, naming disable-linger
 check "L5. the linger file alone: run refuses, naming disable-linger" \
     sh -c '! grep -qx "exit 0" "$1" && grep -qF "sudo loginctl disable-linger builder" "$1"' _ "$WORK/l5-linger-run.out"
 check "L5. the linger file alone: the root step refuses the session, naming disable-linger" \
-    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused "*"sudo loginctl disable-linger builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-linger-root.out"
+    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused user_manager: "*"sudo loginctl disable-linger builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-linger-root.out"
 l_clean
 l5_run l5-none
 check "L5. both gone: doctor ✓ user manager" grep -qx "✓ user manager" "$WORK/l5-none-doctor.out"

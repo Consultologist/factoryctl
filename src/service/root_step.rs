@@ -24,6 +24,7 @@ use crate::fingerprint::{
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
 use crate::service::{build_from_env, control_line, peer_allowed, peer_uid_of};
+use crate::session::worded_refusal;
 use crate::session_settings::{
     SETTINGS_ROOT, check as check_settings, searchable_by_others, source_dir,
 };
@@ -699,6 +700,12 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     // else is read or acted on, a pending accept request included.
     let cfg = match load_only(env.config_dir, &build) {
         Ok(c) => c,
+        // One build per server, with its word for the driver (0.2.0, Task 15, review M2).
+        Err(
+            e @ (crate::config::ConfigError::SeveralBuilds { .. }
+            | crate::config::ConfigError::NotThisBuild { .. }
+            | crate::config::ConfigError::NoBuilds { .. }),
+        ) => return Refuse(worded_refusal("several_builds", &e.to_string())),
         Err(e) => return Refuse(e.to_string()),
     };
     // Who connected (0.2.0, Task 16; review B4): only the build's own driver user or root,
@@ -723,13 +730,13 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     }
     let groups = crate::doctor::sys::groups_apart(env.users, &cfg.driver_user, &cfg.build_user);
     if !groups.is_empty() {
-        return Refuse(groups.join("; "));
+        return Refuse(worded_refusal("groups", &groups.join("; ")));
     }
     // No user manager of the build user (0.2.0, Task 17), before anything is acted on.
     let manager =
         crate::user_manager::problems(&cfg.build_user, &(env.user_manager)(&cfg.build_user));
     if !manager.is_empty() {
-        return Refuse(manager.join("; "));
+        return Refuse(worded_refusal("user_manager", &manager.join("; ")));
     }
     let home = cfg.build_home.clone();
     let owner = env.baseline_owner;

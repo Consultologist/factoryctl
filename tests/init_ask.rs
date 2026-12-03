@@ -1011,3 +1011,24 @@ fn limit_wait_hours_asked_within_its_bounds() {
         Some(192)
     );
 }
+
+/// A check's fix with a control character in it (a pasted tab) is asked again (0.2.0, Task 15,
+/// review M4): the config written is one `run` loads.
+#[test]
+fn a_check_fix_with_a_control_character_is_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "doctor.checks".into(),
+        "x-check\ntrue\nfix\tit\nfix it\n\n".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap_or_else(|e| panic!("{e}\n{}", out));
+    assert!(
+        out.contains("must be one line, with no control character"),
+        "{out}"
+    );
+    let text = render("m39", &r);
+    let table: toml::Table = text.parse().unwrap();
+    assert_eq!(table["doctor"]["checks"][0]["fix"].as_str(), Some("fix it"));
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
+}

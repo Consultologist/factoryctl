@@ -95,6 +95,9 @@ pub struct FakeStarter {
     doctor_runs: std::sync::Mutex<std::collections::VecDeque<factoryctl::session::DoctorRun>>,
     /// How many times `doctor_watched` was called.
     pub doctor_watched_calls: std::sync::atomic::AtomicUsize,
+    /// Whether the last session call could not reach the socket: an unscripted doctor request
+    /// cannot reach it either.
+    unreachable: std::sync::atomic::AtomicBool,
 }
 
 impl FakeStarter {
@@ -107,6 +110,7 @@ impl FakeStarter {
             doctor_panics: Default::default(),
             doctor_runs: Default::default(),
             doctor_watched_calls: Default::default(),
+            unreachable: Default::default(),
         }
     }
 
@@ -190,6 +194,10 @@ impl SessionStarter for FakeStarter {
                 "FakeStarter: no session scripted for {build} {area}"
             )));
         };
+        self.unreachable.store(
+            matches!(run, Err(StartError::NotConnected(_))),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         if !lines.is_empty() {
             use std::io::Write;
             let mut f = fs::OpenOptions::new()
@@ -221,6 +229,15 @@ impl SessionStarter for FakeStarter {
         // Nothing scripted at all: every row of the fixture's passes (the driver's login check
         // after each session, 0.2.0, Task 15).
         if self.doctors.lock().unwrap().is_empty() {
+            // ... unless the socket is dead: the doctor request cannot reach it either.
+            if self.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
+                return factoryctl::session::DoctorRun {
+                    accepted: None,
+                    result: Err(factoryctl::session::DoctorFailure::Failed(
+                        "FakeStarter: cannot connect to the session socket".into(),
+                    )),
+                };
+            }
             return fixture_rows_pass();
         }
         factoryctl::session::DoctorRun {
