@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use common::FakeStarter;
-use factoryctl::commands::version::TESTED_CLAUDE_CODE;
+use factoryctl::claude_version::newest;
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::{
     Driver, ProcProbe, ProcessProbe, RunEnd, Tamper, proc_processes, run_driver,
@@ -147,7 +147,7 @@ impl ProcessProbe for FakeProbe {
     fn claude_version(&self) -> Result<Option<String>, String> {
         self.1
             .next()
-            .unwrap_or(Ok(Some(TESTED_CLAUDE_CODE.to_string())))
+            .unwrap_or(Ok(Some(newest().version.to_string())))
     }
     fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
         assert_eq!(user, "builder");
@@ -451,8 +451,6 @@ fn run(
         paths: &w.paths,
         log: &log,
         mode: Mode::Foreground,
-        accepted_root: &w.accepted,
-        accepted_owner: nix::unistd::getuid().as_raw(),
         config_dir: &w.config_dir,
     };
     run_driver(&d, from)
@@ -2334,7 +2332,7 @@ fn claude_updated_mid_build_stops_for_owner() {
         probe: FakeProbe(
             Scripted::new(vec![]),
             Scripted::new(vec![
-                Ok(Some(TESTED_CLAUDE_CODE.to_string())),
+                Ok(Some(newest().version.to_string())),
                 Ok(Some("99.0.0".to_string())),
             ]),
             Scripted::new(vec![]),
@@ -2349,20 +2347,16 @@ fn claude_updated_mid_build_stops_for_owner() {
     assert_eq!(starter.calls().len(), 1, "no second session");
 }
 
-/// The check does not depend on `run`'s preflight: a newer version at the first session stops
-/// it, and an accepted one does not.
+/// The check does not depend on `run`'s preflight: a version not on the tested list at the
+/// first session stops it, a record left by 0.1.0's `accept claude-version` or not, and the
+/// detail names the install line.
 #[test]
 fn claude_version_checked_before_every_session() {
-    for (name, accepted, stops) in [("unaccepted", false, true), ("accepted", true, false)] {
+    for (name, record) in [("no record", false), ("old record", true)] {
         let w = world(&["07"]);
-        if accepted {
-            factoryctl::claude_version::write_accepted(
-                &w.accepted,
-                &w.cfg.name,
-                "99.0.0",
-                nix::unistd::getuid().as_raw(),
-            )
-            .unwrap();
+        if record {
+            std::fs::create_dir_all(&w.accepted).unwrap();
+            std::fs::write(w.accepted.join(&w.cfg.name), "99.0.0\n").unwrap();
         }
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
@@ -2375,8 +2369,16 @@ fn claude_version_checked_before_every_session() {
             ),
             ..Parts::good()
         };
-        let _ = run(&w, gh, &starter, &parts, None);
-        assert_eq!(starter.calls().is_empty(), stops, "row {name}");
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        assert!(starter.calls().is_empty(), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeVersion, "row {name}");
+        assert!(
+            detail.contains(&format!("sudo apt install claude-code={}", newest().apt))
+                && !detail.contains("accept claude-version"),
+            "row {name}: {detail}"
+        );
     }
 }
 
@@ -2429,7 +2431,7 @@ fn claude_version_changes_before_the_retry() {
         probe: FakeProbe(
             Scripted::new(vec![]),
             Scripted::new(vec![
-                Ok(Some(TESTED_CLAUDE_CODE.to_string())),
+                Ok(Some(newest().version.to_string())),
                 Ok(Some("99.0.0".to_string())),
             ]),
             Scripted::new(vec![]),
@@ -2756,8 +2758,6 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         paths: &w.paths,
         log: &log,
         mode: Mode::Foreground,
-        accepted_root: &w.accepted,
-        accepted_owner: nix::unistd::getuid().as_raw(),
         config_dir: &w.config_dir,
     };
     run_driver(&d, None)

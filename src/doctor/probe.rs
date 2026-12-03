@@ -11,8 +11,6 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-/// The oldest Claude Code that understands the hook's `onFailure` (docs/guard-hook.md).
-pub const MIN_CLAUDE_CODE: &str = "2.1.295";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 /// Claude Code from Anthropic's `claude-code` apt package: the one place the path lives.

@@ -73,7 +73,7 @@ pub enum Command {
         #[command(subcommand)]
         mode: StageMode,
     },
-    /// Accept a change the build stopped for, so the next session may use it; run as the driver user for config and as root for claude-version
+    /// Accept a change the build stopped for, so the next session may use it; run as the driver user (claude-version is off in this release)
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Accept {
         #[command(subcommand)]
@@ -232,7 +232,7 @@ pub enum StageMode {
 pub enum AcceptMode {
     /// Accept a change to the build user's Claude Code or git configuration, the staged copy (home-next) if there is one, else the template as it is; takes effect at the next session (run as the driver user, at a terminal when a staged copy exists)
     Config(BuildArg),
-    /// Accept the installed Claude Code for the build when it is newer than the version this factoryctl was tested with; takes effect at the next session's check (run as root)
+    /// Not available in this release: only the Claude Code versions this factoryctl was tested with run, so it refuses and writes nothing; anyone may run it
     ClaudeVersion(BuildArg),
 }
 

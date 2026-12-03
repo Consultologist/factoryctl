@@ -667,9 +667,11 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 - **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
   too. A Claude Code update mid-build can change the hook's event format, so updating is a step
-  between builds, followed by `factoryctl doctor`; a Claude Code newer than the tested version is
-  refused by `run` and `doctor`, and before every session, until the owner accepts it with
-  `sudo factoryctl accept claude-version <build>` ([04](04-commands.md#sudo-factoryctl-accept-claude-version-build)). Managed `requiredMinimumVersion` and
+  between builds, followed by `factoryctl doctor`; since 0.2.0 only the Claude Code versions
+  this factoryctl was tested with run: any other, newer or older, is refused by `run` and
+  `doctor`, and before every session, naming `sudo apt install claude-code=<version>` then
+  `sudo apt-mark hold claude-code` (`accept claude-version` is off,
+  [04](04-commands.md#factoryctl-accept-claude-version-build)). Managed `requiredMinimumVersion` and
   `requiredMaximumVersion` can also pin the version Claude Code agrees to start with (**Proposed**:
   pin to the version factoryctl was tested with). Claude Code installed from a package manager does
   not update itself (*confirmed*).

@@ -210,8 +210,6 @@ pub(crate) fn with_real_preflight<T>(
         lock_dir: &lock_dir,
         files: &crate::driver::SystemLstat,
         settings_root: std::path::Path::new(crate::session_settings::SETTINGS_ROOT),
-        accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
-        accepted_owner: 0,
         gh_program: Path::new("/usr/bin/gh"),
         tool_root: Path::new("/"),
         tool_owner: 0,
@@ -548,8 +546,6 @@ fn foreground_inner(
         } else {
             Mode::Foreground
         },
-        accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
-        accepted_owner: 0,
         config_dir: Path::new(CONFIG_DIR),
     };
     run_with(&d, from.as_deref(), lock)

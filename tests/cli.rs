@@ -79,10 +79,28 @@ fn version_line_shape() {
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     let re = regex::Regex::new(
-        r"^factoryctl 0\.1\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+\)\n$",
+        r"^factoryctl 0\.1\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
     )
     .unwrap();
     assert!(re.is_match(&line), "got {line:?}");
+}
+
+/// The text line names every tested Claude Code, oldest to newest; `--json` keeps
+/// `tested_claude_code` as the newest, a string, and lists them all in `tested_claude_codes`.
+#[test]
+fn version_lines() {
+    use factoryctl::commands::version::TESTED_CLAUDE_CODE;
+    let all: Vec<&str> = TESTED_CLAUDE_CODE.iter().map(|t| t.version).collect();
+    let out = bin().arg("version").output().unwrap();
+    let line = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        line.ends_with(&format!("; tested with Claude Code {})\n", all.join(", "))),
+        "{line:?}"
+    );
+    let out = bin().args(["version", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["tested_claude_code"], all[all.len() - 1]);
+    assert_eq!(v["tested_claude_codes"], serde_json::json!(all));
 }
 
 #[test]
@@ -410,15 +428,15 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
         | "stop abort" | "stage config" | "grant sessions" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
-        "accept claude-version" | "init units" | "init credentials" | "init settings" => {
-            "(run as root)"
-        }
+        "init units" | "init credentials" | "init settings" => "(run as root)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
         "status" => "run as the driver user (the GitHub part needs only gh)",
         "rulings" => "run as the driver user (it needs only gh)",
         "events" => "run as the driver user",
         "doctor" => "run with sudo for the full check, or as the driver user for its part",
-        "list" | "version" | "info" | "setup" | "runbook" => "anyone may run it",
+        "list" | "version" | "info" | "setup" | "runbook" | "accept claude-version" => {
+            "anyone may run it"
+        }
         _ => return None,
     })
 }

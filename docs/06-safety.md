@@ -267,8 +267,9 @@ are non-blocking errors: the call goes ahead (*confirmed*). The default timeout 
   each was blocked. The guard's own measures above stay, as a second line;
 - a deny holds under `--dangerously-skip-permissions`: **tested**, both exit 2 and the JSON deny
   blocked the command (the event's `permission_mode` was `bypassPermissions`);
-- `doctor` checks that the installed Claude Code is at least 2.1.295, and that the hook sets
-  `onFailure: "block"`;
+- `doctor`, `run` and the driver before every session run only a Claude Code this factoryctl was
+  tested with (each listed version is 2.1.295 or later; 0.2.0's Task 18), and `doctor` checks
+  that the hook sets `onFailure: "block"`;
 - each of these failure modes has a test.
 
 **A second layer in managed settings (Proposed):** `permissions.deny` rules for what the guard

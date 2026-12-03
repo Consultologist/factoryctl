@@ -1580,7 +1580,7 @@ impl ProcessProbe for NoProc {
     }
     fn claude_version(&self) -> Result<Option<String>, String> {
         Ok(Some(
-            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+            factoryctl::claude_version::newest().version.to_string(),
         ))
     }
     fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
@@ -1686,8 +1686,6 @@ fn foreground_wiring() {
         paths: &fx.paths,
         log: &log,
         mode: Mode::Background,
-        accepted_root: std::path::Path::new("/nonexistent/claude-version"),
-        accepted_owner: 0,
         config_dir: &fx._tmp.path().join("etc"),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();

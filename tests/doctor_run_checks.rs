@@ -81,7 +81,7 @@ impl ProcessProbe for NoProcesses {
     }
     fn claude_version(&self) -> Result<Option<String>, String> {
         Ok(Some(
-            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+            factoryctl::claude_version::newest().version.to_string(),
         ))
     }
     fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
@@ -222,7 +222,6 @@ struct World {
     lock_dir: PathBuf,
     files: common::FakeFiles,
     settings_root: PathBuf,
-    accepted: PathBuf,
     gh_program: PathBuf,
     tool_root: PathBuf,
     users: common::FakeUsers,
@@ -242,7 +241,6 @@ impl World {
             lock_dir: tmp.path().join("run"),
             files: common::FakeFiles::default(),
             settings_root: settings_in(&tool_root),
-            accepted: tmp.path().join("claude-version"),
             gh_program: PathBuf::from("/usr/bin/gh"),
             tool_root,
             users: common::healthy_users(),
@@ -273,8 +271,6 @@ impl World {
             lock_dir: &self.lock_dir,
             files: &self.files,
             settings_root: &self.settings_root,
-            accepted_root: &self.accepted,
-            accepted_owner: nix::unistd::getuid().as_raw(),
             gh_program: &self.gh_program,
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),

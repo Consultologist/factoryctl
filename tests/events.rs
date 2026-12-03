@@ -344,12 +344,13 @@ fn advice_names_the_full_commands() {
         "{}",
         OwnerReason::ConfigChanged.advice()
     );
+    // Only tested versions run: the advice names the install line, never `accept claude-version`.
+    let advice = OwnerReason::ClaudeVersion.advice();
     assert!(
-        OwnerReason::ClaudeVersion
-            .advice()
-            .contains("`sudo factoryctl accept claude-version <build>`"),
-        "{}",
-        OwnerReason::ClaudeVersion.advice()
+        advice.contains(
+            "`sudo apt install claude-code=<version>` then `sudo apt-mark hold claude-code`"
+        ) && !advice.contains("accept claude-version"),
+        "{advice}"
     );
 }
 

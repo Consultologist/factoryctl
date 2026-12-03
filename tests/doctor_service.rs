@@ -563,43 +563,54 @@ fn tool_group_writable_fails() {
     assert_fail(&out, "tools", &["/usr/bin/git", "writable"]);
 }
 
+/// Only a tested version passes the row, equal as a string; any other, older or newer, fails
+/// with the install line. A record left by 0.1.0's `accept claude-version` is ignored and named
+/// with a `!`.
 #[test]
 fn claude_old_fails() {
+    let install = format!(
+        "sudo apt install claude-code={}",
+        factoryctl::claude_version::newest().apt
+    );
     let mut w = World::new();
     w.claude("2.1.200 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(&out, "claude version", &["2.1.200", "2.1.295"]);
+    assert_fail(&out, "claude version", &["2.1.200", "2.1.330", &install]);
 
     w.claude("2.1.330 (Claude Code)\n");
     let (out, _) = w.rows();
     assert_pass(&out, "claude version");
+    assert!(!out.contains("! claude version"), "{out}");
 
-    // Newer than the tested version and not accepted: a failure, not a warning (D4).
+    // Newer than the tested version: a failure, naming the install line, not acceptance.
     w.claude("2.1.400 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
     assert_fail(
         &out,
         "claude version",
-        &["2.1.400", "2.1.330", "accept claude-version"],
+        &["2.1.400", "2.1.330", &install, "apt-mark hold claude-code"],
     );
+    assert!(!out.contains("accept claude-version <"), "{out}");
 
-    // Accepted for this build: passes; a newer one than accepted fails again.
+    // An old acceptance record for it: still a failure, and a `!` naming the record.
     w.file("/etc/factoryctl/claude-version/m39", "2.1.400\n", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["2.1.400", &install]);
+    assert!(
+        out.lines().any(|l| l.starts_with("! claude version: ")
+            && l.contains("/etc/factoryctl/claude-version/m39")
+            && l.contains("ignored")),
+        "{out}"
+    );
+    // With the tested version the row passes, and the `!` stays until the record goes.
+    w.claude("2.1.330 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
     assert_pass(&out, "claude version");
-    w.claude("2.1.401 (Claude Code)\n");
-    let (out, failed) = w.rows();
-    assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["2.1.401", "2.1.400"]);
-
-    // A record that is there but is not a version fails the row.
-    w.file("/etc/factoryctl/claude-version/m39", "latest\n", 0o644);
-    let (out, failed) = w.rows();
-    assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["not one version line"]);
+    assert!(out.contains("! claude version: "), "{out}");
 
     assert_eq!(compare_versions("2.1.10", "2.1.9"), Some(Ordering::Greater));
     assert_eq!(compare_versions("2.1.9", "2.1.10"), Some(Ordering::Less));

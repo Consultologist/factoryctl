@@ -68,10 +68,6 @@ pub struct Driver<'a> {
     pub log: &'a EventLog,
     /// How the driver was started, for `driver.json`.
     pub mode: Mode,
-    /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
-    pub accepted_root: &'a Path,
-    /// Who must own the record and its folder: 0 in production.
-    pub accepted_owner: u32,
     /// The build configs' folder, `/etc/factoryctl/builds` in production: it must hold this
     /// build's config only, checked at the start of the run and before each session is counted.
     pub config_dir: &'a Path,
@@ -854,17 +850,25 @@ pub fn record_setup_failure(
     }
 }
 
-/// The installed Claude Code is no newer than the tested version or the one accepted for the
-/// build: `Err` is the sentence for the owner. A version or a record that cannot be read fails.
+/// The installed Claude Code is one of the tested versions (docs/04): `Err` is the sentence for
+/// the owner. A version that cannot be read fails too, with the same install line.
 fn claude_version_ok(d: &Driver) -> Result<(), String> {
     let installed = match d.probe.claude_version() {
         Ok(Some(v)) => v,
-        Ok(None) => return Err("Claude Code's --version printed no version.".to_string()),
-        Err(e) => return Err(format!("cannot tell Claude Code's version: {e}")),
+        Ok(None) => {
+            return Err(format!(
+                "Claude Code's --version printed no version. Install a tested one: {}.",
+                crate::claude_version::install_line()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot tell Claude Code's version: {e}. Install a tested one: {}.",
+                crate::claude_version::install_line()
+            ));
+        }
     };
-    crate::claude_version::accepted(d.accepted_root, &d.cfg.name, d.accepted_owner)
-        .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
-        .map_err(|e| e.replace("<build>", &d.cfg.name))
+    crate::claude_version::allowed(&installed)
 }
 
 /// Checks 2 and 3 before a session: no process of the build user (a probe that cannot tell

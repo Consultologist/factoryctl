@@ -3,12 +3,10 @@
 //! template, the credentials folder, the tools, Claude Code's version, the managed settings and
 //! `/etc/gitconfig`. Nothing is followed; every path goes through `Sys::at`.
 
-use super::probe::{
-    self, MAX_SYSTEM_FILE, MIN_CLAUDE_CODE, SERVER_MANAGED_SETTINGS, UNIT_DIR, read_root_file,
-};
+use super::probe::{self, MAX_SYSTEM_FILE, SERVER_MANAGED_SETTINGS, UNIT_DIR, read_root_file};
 use super::report::Report;
 use super::sys::Sys;
-use crate::claude_version::{self, compare};
+use crate::claude_version;
 use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP};
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
 use crate::service::root_step::check_read_only_source;
@@ -17,7 +15,6 @@ use crate::session_settings::{
     searchable_by_others,
 };
 use crate::units::{render_service, render_socket};
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -374,25 +371,15 @@ fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         }
         Ok(Some(v)) => v,
     };
-    let less = |a: &str, b: &str| compare(a, b).unwrap_or(Ordering::Less) == Ordering::Less;
-    if less(&v, MIN_CLAUDE_CODE) {
-        r.fail(
-            "claude version",
-            &format!(
-                "Claude Code {v} is older than {MIN_CLAUDE_CODE}, which the guard's hook needs \
-                 (onFailure). Update {} to {MIN_CLAUDE_CODE} or later.",
-                probe::CLAUDE
-            ),
-        );
-        return;
-    }
-    // Newer than the tested version and not accepted for this build: a failure (docs/04).
-    let verdict =
-        claude_version::accepted(&sys.at(claude_version::ACCEPTED_ROOT), &cfg.name, sys.owner)
-            .and_then(|a| claude_version::allowed(&v, a.as_deref()));
-    match verdict {
+    // Only a tested version passes, equal as a string; any other, newer or older, fails (docs/04).
+    match claude_version::allowed(&v) {
         Ok(()) => r.pass("claude version", &v),
-        Err(e) => r.fail("claude version", &e.replace("<build>", &cfg.name)),
+        Err(e) => r.fail("claude version", &e),
+    }
+    // 0.1.0's acceptance record for this build is ignored now: a warning, so the owner removes it.
+    let records = sys.at(claude_version::ACCEPTED_ROOT);
+    if let Some(w) = claude_version::left_over_record(&records, &cfg.name) {
+        r.warn("claude version", &logical(sys, &w));
     }
 }
 

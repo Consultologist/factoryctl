@@ -1,7 +1,7 @@
 //! The server's own steps, after the build's config (accounts to Claude Code), and the caches.
 
 use super::{Check, Line, Step, Values, shell_quote};
-use crate::doctor::probe::{CLAUDE, MIN_CLAUDE_CODE};
+use crate::doctor::probe::CLAUDE;
 
 fn text(t: &str) -> Line {
     Line::Text(t.to_string())
@@ -272,7 +272,8 @@ pub fn steps(v: &Values) -> Vec<Step> {
         title: "Claude Code, root-owned".to_string(),
         lines: vec![
             text(&format!(
-                "Claude Code's native binary goes at {CLAUDE}, owned by root, at least version {MIN_CLAUDE_CODE}."
+                "Claude Code's native binary goes at {CLAUDE}, owned by root, at a version this factoryctl was tested with ({}): only those run.",
+                crate::claude_version::tested_list()
             )),
             text(
                 "Its folders must not be writable by group or others, so a session cannot replace it.",

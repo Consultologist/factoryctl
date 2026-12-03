@@ -38,8 +38,8 @@ reasoning is in [06-safety.md](06-safety.md), layers 4 and 5.
   refuses by itself and Claude Code's timeout never decides (a timed-out hook lets the call through
   unless `onFailure` is set) ([06, layer 4](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
 - `onFailure: "block"`: a hook that fails to start, exits with a code other than 0 or 2, prints
-  invalid JSON or times out then blocks the call. **Requires Claude Code 2.1.295 or later**;
-  `doctor` checks the version and this field ([06, layer 4](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
+  invalid JSON or times out then blocks the call. **Requires Claude Code 2.1.295 or later**; only
+  tested versions run (each 2.1.295 or later), and `doctor` checks this field ([06, layer 4](06-safety.md#4-the-guard-factoryctl-guard-a-claude-code-hook)).
 - `allowManagedHooksOnly: true` (**Proposed**): only managed hooks and the hooks of plugins the
   managed settings force-enable (`enabledPlugins`) run, so a session cannot add or replace a hook in
   user or project settings. The runbook's plugins (M39: superpowers) are force-enabled, so their
@@ -48,7 +48,8 @@ reasoning is in [06-safety.md](06-safety.md), layers 4 and 5.
 ## Requirements for whoever writes the managed settings
 
 1. Keep `timeout` (30) well above the guard's 5-second deadline.
-2. Claude Code must be 2.1.295 or later, or `onFailure` is not understood.
+2. Claude Code must be 2.1.295 or later, or `onFailure` is not understood. factoryctl runs only the
+   versions it was tested with (`factoryctl version`), each of them 2.1.295 or later.
 
 ## Other managed keys
 
@@ -107,4 +108,7 @@ is made **inside a session** of the build: through `factoryctl run`, or the cont
 sessions (`tests/container/`), never by starting `claude` by hand. That a session's
 `/etc/claude-code/managed-settings.json` is the build's own is checked by the session itself (the
 same-file check); that its hook runs is shown only by a real session refusing a forbidden action,
-one of the checks before each release.
+one of the checks before each release (0.2.0's Task 13). A Claude Code version goes on
+factoryctl's tested list (`factoryctl version`) only once those checks have run on it; no other
+version runs, and there is no check here for the owner to make before accepting one
+(`accept claude-version` is off since 0.2.0, [04](04-commands.md#factoryctl-accept-claude-version-build)).

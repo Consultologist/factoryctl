@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use common::FakeStarter;
-use factoryctl::commands::version::TESTED_CLAUDE_CODE;
+use factoryctl::claude_version::newest;
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, preflight};
 use factoryctl::github::fake::FakeGh;
@@ -346,7 +346,7 @@ impl World {
             probe: FakeProbe {
                 answer: Ok(vec![]),
                 calls: Cell::new(0),
-                version: std::cell::RefCell::new(Ok(Some(TESTED_CLAUDE_CODE.to_string()))),
+                version: std::cell::RefCell::new(Ok(Some(newest().version.to_string()))),
                 manager: std::cell::RefCell::new(common::no_user_manager()),
             },
             tamper: FakeTamper(Ok(vec![])),
@@ -377,8 +377,6 @@ impl World {
             lock_dir: &self.lock_dir,
             files: &self.files,
             settings_root: &self.settings_root,
-            accepted_root: &self.accepted,
-            accepted_owner: nix::unistd::getuid().as_raw(),
             gh_program: &self.gh_program,
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),
@@ -831,8 +829,6 @@ fn gh_row() {
             lock_dir: &other.lock_dir,
             files: &other.files,
             settings_root: &other.settings_root,
-            accepted_root: &other.accepted,
-            accepted_owner: nix::unistd::getuid().as_raw(),
             gh_program: &other.gh_program,
             tool_root: &other.tool_root,
             tool_owner: p_owner,
@@ -1462,44 +1458,48 @@ fn credentials_missing_folder_names_init_credentials() {
     }
 }
 
+/// Only a tested version passes `run`'s check, equal as a string; any other (newer, older, a
+/// pre-release, `2.1` for `2.1.0`) or an answer that cannot be read is refused with the install
+/// line. A record left by 0.1.0's `accept claude-version` changes nothing.
 #[test]
 fn claude_version_row() {
-    use factoryctl::claude_version::write_accepted;
     let w = World::new();
     // The tested version passes (the World's default).
     w.starter.push_doctor(Ok((vec![], 0)));
     let gh = good_gh(&w.cfg, &GhOpts::default());
     w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
-    // A newer one, not accepted: refused, naming the way out.
-    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter()
-            .any(|e| e.contains("Claude Code 99.0.0 is newer than")
-                && e.contains("accept claude-version")),
-        "{errs:#?}"
-    );
-    // Accepted: passes.
-    w.starter.push_doctor(Ok((vec![], 0)));
-    write_accepted(&w.accepted, "m39", "99.0.0", nix::unistd::getuid().as_raw()).unwrap();
-    let gh = good_gh(&w.cfg, &GhOpts::default());
-    w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
-    // A probe that cannot tell, and a record that is not a version: refused.
-    *w.probe.version.borrow_mut() = Err("claude exited 1".into());
-    w.starter.push_doctor(Ok((vec![], 0)));
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter().any(|e| e.contains("claude exited 1")),
-        "{errs:#?}"
-    );
-    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
-    std::fs::write(w.accepted.join("m39"), "latest\n").unwrap();
-    w.starter.push_doctor(Ok((vec![], 0)));
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter().any(|e| e.contains("not one version line")),
-        "{errs:#?}"
-    );
+    let install = format!("sudo apt install claude-code={}", newest().apt);
+    // An old acceptance record for a newer version: still refused.
+    std::fs::create_dir_all(&w.accepted).unwrap();
+    std::fs::write(w.accepted.join("m39"), "99.0.0\n").unwrap();
+    for (row, answer, want) in [
+        ("newer", Ok(Some("99.0.0".to_string())), "99.0.0"),
+        ("older", Ok(Some("2.1.200".to_string())), "2.1.200"),
+        (
+            "pre-release",
+            Ok(Some("2.1.331-beta".to_string())),
+            "2.1.331-beta",
+        ),
+        ("no version", Ok(None), "printed no version"),
+        (
+            "probe error",
+            Err("claude exited 1".to_string()),
+            "claude exited 1",
+        ),
+    ] {
+        *w.probe.version.borrow_mut() = answer;
+        w.starter.push_doctor(Ok((vec![], 0)));
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(want) && e.contains(&install) && e.contains("apt-mark hold")),
+            "row {row}: {errs:#?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("accept claude-version")),
+            "row {row}: {errs:#?}"
+        );
+    }
 }
 
 /// A credential that cannot be reached by name (EACCES) also names the other cause: a driver

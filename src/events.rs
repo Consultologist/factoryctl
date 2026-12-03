@@ -125,8 +125,10 @@ impl OwnerReason {
                  build again."
             }
             OwnerReason::ClaudeVersion => {
-                "Test the installed Claude Code, then run `sudo factoryctl accept claude-version \
-                 <build>` or install the tested version."
+                "Only the Claude Code versions this factoryctl was tested with run (`factoryctl \
+                 version` lists them): install the newest tested one, `sudo apt install \
+                 claude-code=<version>` then `sudo apt-mark hold claude-code`, as the detail \
+                 names, then run the build again."
             }
             OwnerReason::SeveralBuilds => {
                 "Keep only this build's config: one build per server in this release, so move \

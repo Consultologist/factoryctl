@@ -155,10 +155,6 @@ pub struct Preflight<'a> {
     /// The builds' settings folders' parent, `SETTINGS_ROOT` in production: the build's own
     /// managed settings are `<it>/<build>`, checked from `tool_root` with `tool_owner`.
     pub settings_root: &'a Path,
-    /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
-    pub accepted_root: &'a Path,
-    /// Who must own the record and its folder: 0 in production.
-    pub accepted_owner: u32,
     /// The `gh` program the driver runs, checked by the `gh` row: `/usr/bin/gh` in production.
     pub gh_program: &'a Path,
     /// Where `gh_program` is looked for: `/` in production, a test's folder in tests.
@@ -633,26 +629,28 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
     }
 }
 
-/// The installed Claude Code is no newer than the tested version or the one accepted for the
-/// build (D4). A version that cannot be read, or a record that cannot, fails too.
+/// The installed Claude Code is one of the tested versions, equal as a string (0.2.0, decision
+/// 6). A version that cannot be read fails too. 0.1.0's acceptance records are not read.
 fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let installed = match p.probe.claude_version() {
         Ok(Some(v)) => v,
         Ok(None) => {
-            problems.push(
-                "Claude Code's --version printed no version. Reinstall Claude Code.".to_string(),
-            );
+            problems.push(format!(
+                "Claude Code's --version printed no version. Install a tested one: {}.",
+                crate::claude_version::install_line()
+            ));
             return;
         }
         Err(e) => {
-            problems.push(format!("Cannot tell Claude Code's version: {e}."));
+            problems.push(format!(
+                "Cannot tell Claude Code's version: {e}. Install a tested one: {}.",
+                crate::claude_version::install_line()
+            ));
             return;
         }
     };
-    if let Err(e) = crate::claude_version::accepted(p.accepted_root, &p.cfg.name, p.accepted_owner)
-        .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
-    {
-        problems.push(e.replace("<build>", &p.cfg.name));
+    if let Err(e) = crate::claude_version::allowed(&installed) {
+        problems.push(e);
     }
 }
 
