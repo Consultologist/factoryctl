@@ -2390,6 +2390,109 @@ as_root 'rm -f /home/builder/Projects/.r-long'
 as_driver "factoryctl stop clear m39 >/dev/null"
 set_actions <<<'true'
 
+# ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 11: failed sessions (W rows), through the real service and driver as the R rows,
+# the stub `claude` ending as Claude Code 2.1.330 did against the stand-in (tests/claude-api/)
+# and exiting 1. Each row starts with the owner's unread ruling, which no failed session marks read.
+say "== failed sessions (0.2.0, Task 11)"
+w_ending() { docker exec -i "$NAME" sh -c 'cat > /etc/stub-claude-ending && chmod 0644 /etc/stub-claude-ending'; }
+# w_failing <error> [<rate_limit_info>]: an ending on <error>, in 2.1.330's shape
+w_failing() {
+    if [ -n "${2:-}" ]; then printf '{"type":"rate_limit_event","rate_limit_info":%s}\n' "$2"; fi
+    printf '{"type":"assistant","parent_tool_use_id":null,"error":"%s","message":{"content":[{"type":"text","text":"API Error: stand-in"}]}}\n' "$1"
+    printf '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"API Error: stand-in"}\n'
+}
+# w_wait_minutes <n>: the build's wait_minutes, in its root-owned config
+w_wait_minutes() { as_root "sed -i 's/^wait_minutes = .*/wait_minutes = $1/' /etc/factoryctl/builds/m39.toml"; }
+w_counts() { as_driver "cat $STATE/sessions.toml" | tr -d ' \n"'; }
+w_unread() { docker exec -u driver "$NAME" cat "$STATE/comments.json" | tr -d ' \n' | grep -q '"id":101,.*"read":false'; }
+# w_run <name> [stop]: run foreground; with `stop`, once a wait has begun, `status` is saved in
+# $WORK/<name>-status.out and `stop session` given (the seconds from it to the run's end in
+# W_STOP_SECS); output and events as r_run's
+W_STOP_SECS=
+w_run() {
+    local name=$1 stop=${2:-} lines
+    R_RC=0
+    lines=$(as_driver "wc -l < $STATE/driver.log 2>/dev/null || echo 0")
+    as_driver 'factoryctl stop clear m39' >/dev/null
+    accept >/dev/null
+    as_root 'rm -f /tmp/w-status.out /tmp/w-stop-at /tmp/w-end-at'
+    as_driver "S=$STATE
+        before=\$(grep -cs '\"event\":\"session_wait_started\"' \$S/driver.log)
+        PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 1500 factoryctl run foreground m39 > /tmp/w-run.out 2>&1 &
+        pid=\$!
+        if [ -n '$stop' ]; then
+            for _ in \$(seq 1 600); do [ \"\$(grep -cs '\"event\":\"session_wait_started\"' \$S/driver.log)\" -gt \"\$before\" ] && break; sleep 0.1; done
+            PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin factoryctl status m39 > /tmp/w-status.out 2>&1
+            date +%s > /tmp/w-stop-at
+            factoryctl stop session m39 > /dev/null
+        fi
+        wait \$pid; rc=\$?; date +%s > /tmp/w-end-at; exit \$rc" || R_RC=$?
+    withdraw
+    in_c cat /tmp/w-run.out >"$WORK/$name-run.out" 2>&1 || true
+    in_c cat /tmp/w-status.out >"$WORK/$name-status.out" 2>/dev/null || true
+    if [ -n "$stop" ]; then W_STOP_SECS=$(( $(in_c cat /tmp/w-end-at) - $(in_c cat /tmp/w-stop-at) )); fi
+    as_driver "tail -n +$((lines + 1)) $STATE/driver.log" >"$WORK/$name-log.out"
+    say "   $name: run foreground (exit $R_RC):"
+    sed 's/^/   | /' "$WORK/$name-run.out"
+    say "   $name: sessions.toml: $(w_counts)"
+}
+as_root 'echo 1 > /etc/stub-claude-exit'
+set_actions <<<'true'
+
+# W1: a usage limit with no reset time, in a session that did no work: not counted, waited out
+# (`wait_minutes` = 60), the wait in `status`, and `stop session` ends it within a minute.
+r_reset 0
+r_record false
+r_comments 0 "[$RULING]" '[]'
+w_failing rate_limit '{"status":"rejected","rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false}' | w_ending
+w_run w1 stop
+say "   w1: status during the wait:"
+sed 's/^/   | /' "$WORK/w1-status.out"
+check "W1. a limit: session_ended usage_limit, a wait not counted (seven_day), run_ended stop_session, exit 0" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"reason\":\"usage_limit\"" "$2" && grep "\"event\":\"session_wait_started\"" "$2" | grep -q "\"why\":\"usage_limit\",\"counted\":false,\"kind\":\"seven_day\"" && grep -q "\"reason\":\"stop_session\"" "$2"' \
+    _ "$R_RC" "$WORK/w1-log.out"
+check "W1. status shows the wait, and the area's minutes used and left" \
+    sh -c 'grep -q "waiting: after usage_limit until" "$1" && grep -q "limit waits: area 00: 1 h used, 191 h left" "$1"' _ "$WORK/w1-status.out"
+check "W1. stop session ended the wait within a minute ($W_STOP_SECS s)" sh -c '[ "$1" -le 70 ]' _ "$W_STOP_SECS"
+check "W1. sessions.toml: area 00 used 0, waited 60 minutes" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=0granted=0waited_minutes=60[areas.01]used=8granted=0'
+check "W1. the ruling stays unread" w_unread
+
+# W2: a sign-in failure, twice: one wait (the fallback, 15 minutes with wait_minutes = 0), one
+# more try, then the run stops for the owner (claude_account), no session used.
+w_wait_minutes 0
+r_reset 0
+r_record false
+r_comments 0 "[$RULING]" '[]'
+w_failing authentication_failed | w_ending
+w_run w2
+check "W2. two sign-in failures: one wait (account), then stopped_for_owner claude_account, exit 3" \
+    sh -c '[ "$1" = 3 ] && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 2 ] && [ "$(grep -c "\"event\":\"session_wait_started\"" "$2")" = 1 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep -q "\"reason\":\"claude_account\".*authentication_failed twice in a row"' \
+    _ "$R_RC" "$WORK/w2-log.out"
+check "W2. sessions.toml: area 00 used 0, waited 30 minutes (a slice each)" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=0granted=0waited_minutes=30[areas.01]used=8granted=0'
+check "W2. the ruling stays unread" w_unread
+
+# W3: three quick failures that name nothing: all counted, then session_failing, naming a check
+# of the build user's doctor that really fails (root's doctor shows it failing too).
+r_reset 0
+r_record false
+r_comments 0 "[$RULING]" '[]'
+printf '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error"}\n' | w_ending
+w_run w3
+w3_named=$(grep '"event":"stopped_for_owner"' "$WORK/w3-log.out" | sed -n 's/.*checks that failed: \([^".,;]*\).*/\1/p' | cut -d, -f1)
+as_root 'factoryctl doctor m39 2>&1' >"$WORK/w3-doctor.out" || true
+say "   w3: the stop names '$w3_named'; root's doctor says: $(grep -F "✗ $w3_named" "$WORK/w3-doctor.out" | head -1)"
+check "W3. three quick failures: three sessions counted, stopped_for_owner session_failing, exit 3" \
+    sh -c '[ "$1" = 3 ] && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 3 ] && grep -q "\"reason\":\"session_failing\"" "$2"' _ "$R_RC" "$WORK/w3-log.out"
+check "W3. the stop names a check that really fails ($w3_named)" \
+    sh -c '[ -n "$1" ] && grep -qF "✗ $1" "$2"' _ "$w3_named" "$WORK/w3-doctor.out"
+check "W3. sessions.toml: area 00 used 3, nothing waited" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=3granted=0[areas.01]used=8granted=0'
+check "W3. the ruling stays unread" w_unread
+w_wait_minutes 60
+as_root 'rm -f /etc/stub-claude-ending /etc/stub-claude-exit'
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+check "W. after the W rows: no process of builder" no_builder_processes
+
 as_root 'rm -rf /usr/local/lib/fake-gh/rulings; loginctl disable-linger driver'
 as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml"
 check "R. after the R rows: no process of builder" no_builder_processes

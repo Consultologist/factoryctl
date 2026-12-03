@@ -16,7 +16,9 @@
 //!   counts the run in `~/Projects/.stub-runs.log` (a persistent folder); runs
 //!   `/etc/stub-claude-actions` (root's, written by `run.sh` before a session) with
 //!   `/usr/bin/sh`, as Claude Code's Bash tool would, its output on the connection; prints a
-//!   `result` line; and exits with the code in `/etc/stub-claude-exit` (0 when absent).
+//!   `result` line, or instead the lines of `/etc/stub-claude-ending` when there is one (0.2.0,
+//!   Task 11: one of Claude Code's endings, a limit or a sign-in failure, as 2.1.330 writes it);
+//!   and exits with the code in `/etc/stub-claude-exit` (0 when absent).
 //!
 //! It never prints a token: the actions print their hashes only.
 
@@ -95,10 +97,17 @@ fn main() {
             .stdin(Stdio::null())
             .status();
     }
-    let _ = writeln!(
-        out,
-        "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"stub\"}}"
-    );
+    match std::fs::read("/etc/stub-claude-ending") {
+        Ok(ending) => {
+            let _ = out.write_all(&ending);
+        }
+        Err(_) => {
+            let _ = writeln!(
+                out,
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"stub\"}}"
+            );
+        }
+    }
     let _ = out.flush();
     let code = std::fs::read_to_string("/etc/stub-claude-exit")
         .ok()

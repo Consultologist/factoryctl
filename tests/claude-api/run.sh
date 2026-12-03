@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# Claude Code's real endings, against a stand-in for api.anthropic.com (0.2.0, Task 11; see
+# README.md). Runs the given `claude` binary in containers with no network and a fake token
+# only, one session per row (rows.sh, with server.py as the service), saves each raw answer under
+# evidence/<version>/<row>/, and checks every row against factoryctl's own reading of it
+# (`factoryctl::session::session_end`) and against what the row is known to give. Exits 1 on any
+# FAIL. Not part of `cargo test`; never downloads anything (the image is tests/container's).
+#
+#   tests/claude-api/run.sh <path of a claude binary> [row …]
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+IMAGE=factoryctl-session-test
+
+if [ $# -lt 1 ]; then
+    echo "usage: $0 <path of a claude binary> [row …]" >&2
+    exit 2
+fi
+CLAUDE=$(readlink -f "$1")
+shift
+if [ ! -f "$CLAUDE" ] || [ "$(head -c 4 "$CLAUDE" | od -An -c | tr -d ' ')" != '177ELF' ]; then
+    echo "$CLAUDE: give the native claude binary (an ELF file)" >&2
+    exit 2
+fi
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "the image $IMAGE is missing: run tests/container/run.sh once, which builds it" >&2
+    exit 2
+fi
+
+FAST=(ok weekly fivehour weekly-extra-off spend spend-alone 401 revoked notoken orgoff hold credit
+    model after-ok after-weekly after-401 after-credit auth-status-ok auth-status-nonet auth-status-notoken
+    stdin-small stdin-large
+    w1 w2 w3 w4 w5 w6 w7)
+SLOW_A=(busy 500 529)
+SLOW_B=(refused nodns)
+SLOW_C=(after-500 after-drop)
+if [ $# -gt 0 ]; then ROWS=("$@"); else ROWS=("${FAST[@]}" "${SLOW_A[@]}" "${SLOW_B[@]}" "${SLOW_C[@]}"); fi
+
+in_container() { # in_container <evidence folder> <command…>: as root, no network, the binary at /cc/claude
+    local out=$1
+    shift
+    docker run --rm --network none \
+        -v "$CLAUDE:/cc/claude:ro" -v "$HERE:/probe:ro" -v "$out:/evidence" \
+        "$IMAGE" bash -c "$*; chown -R $(id -u):$(id -g) /evidence"
+}
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/v"
+in_container "$WORK/v" '/cc/claude --version > /evidence/version.txt 2>&1'
+VERSION=$(sed -n 's/^\([0-9][0-9.]*[0-9]\) (Claude Code)$/\1/p' "$WORK/v/version.txt")
+if [ -z "$VERSION" ]; then
+    echo "the binary did not print a Claude Code version: $(head -c 200 "$WORK/v/version.txt")" >&2
+    exit 1
+fi
+OUT=$HERE/evidence/$VERSION
+mkdir -p "$OUT"
+echo "== claude $VERSION ($CLAUDE); evidence in $OUT"
+echo "== image: $(docker image inspect --format '{{.Id}}' "$IMAGE")"
+
+# The rows, in parallel groups: the outages take about three minutes each.
+pick() { local r w; for r in "$@"; do for w in "${ROWS[@]}"; do [ "$r" = "$w" ] && printf '%s ' "$r"; done; done; }
+pids=()
+for group in "$(pick "${FAST[@]}")" "$(pick "${SLOW_A[@]}")" "$(pick "${SLOW_B[@]}")" "$(pick "${SLOW_C[@]}")"; do
+    [ -n "${group// /}" ] || continue
+    for r in $group; do rm -rf "${OUT:?}/$r"; done
+    first=${group%% *}
+    in_container "$OUT" "bash /probe/rows.sh $group" >"$WORK/group-$first.txt" 2>&1 &
+    pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p" || true; done
+cat "$WORK"/group-*.txt
+cp "$WORK/v/version.txt" "$OUT/version.txt"
+
+# factoryctl's reading of a log: a throwaway program over the library, as tests/container builds
+# its own.
+echo "== building factoryctl's reader"
+mkdir -p "$WORK/reader/src"
+cat >"$WORK/reader/Cargo.toml" <<EOF
+[package]
+name = "session-stop"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+factoryctl = { path = "$REPO" }
+
+[workspace]
+EOF
+cat >"$WORK/reader/src/main.rs" <<'EOF'
+use factoryctl::session::{SessionReply, session_end};
+use std::path::Path;
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let code: i32 = a[1].parse().expect("an exit code");
+    let end = session_end(&SessionReply::Exited(code), Path::new(&a[2]));
+    println!("stop={:?} worked={}", end.stop, end.worked);
+}
+EOF
+CARGO_TARGET_DIR="$REPO/target/claude-api" \
+    cargo build --quiet --manifest-path "$WORK/reader/Cargo.toml"
+READER=$REPO/target/claude-api/debug/session-stop
+
+FAILS=0
+PASSES=0
+meta() { sed -n "s/^$2: //p" "$OUT/$1/meta"; }
+seconds_within() { awk -v s="$1" -v lo="$2" -v hi="$3" 'BEGIN { exit !(s >= lo && s <= hi) }'; }
+count() { grep -c "$2" "$OUT/$1/stdout.jsonl" || true; }
+# row <row> <what it is> <answer pattern | -> <check…>: the answer is session_end's on the
+# session's log as the driver keeps it (the root step's line, stdout, stderr)
+row() {
+    local r=$1 what=$2 want=$3
+    shift 3
+    if [ ! -f "$OUT/$r/meta" ]; then
+        FAILS=$((FAILS + 1))
+        echo "FAIL  $r ($what): no answer was saved"
+        return
+    fi
+    local answer=-
+    if [ "$want" != - ]; then
+        { echo "factoryctl: ready"; cat "$OUT/$r/stdout.jsonl" "$OUT/$r/stderr.txt"; } >"$WORK/$r.log"
+        answer=$("$READER" "$(meta "$r" exit)" "$WORK/$r.log")
+        echo "$answer" >"$OUT/$r/answer"
+    fi
+    local ok=1
+    if [ "$want" != - ] && ! printf '%s\n' "$answer" | grep -qE "^$want\$"; then ok=0; fi
+    if [ $# -gt 0 ] && ! "$@"; then ok=0; fi
+    if [ $ok = 1 ]; then
+        PASSES=$((PASSES + 1))
+        echo "PASS  $r ($what): exit $(meta "$r" exit), $(meta "$r" seconds) s; $answer"
+    else
+        FAILS=$((FAILS + 1))
+        echo "FAIL  $r ($what): exit $(meta "$r" exit), $(meta "$r" seconds) s; $answer; want $want"
+    fi
+    # The raw answer's lines that decide, each once.
+    python3 -I "$HERE/show.py" "$OUT/$r/stdout.jsonl" | sed 's/^/      | /'
+}
+exit_is() { [ "$(meta "$1" exit)" = "$2" ]; }
+quick() { exit_is "$1" 1 && seconds_within "$(meta "$1" seconds)" 0 10; }
+quick_ok() { exit_is "$1" 0 && seconds_within "$(meta "$1" seconds)" 0 10; }
+outage() { exit_is "$1" 1 && seconds_within "$(meta "$1" seconds)" 120 300 && [ "$(count "$1" '"subtype":"api_retry"')" = 10 ]; }
+none_left() { [ "$(meta "$1" 'claude processes left')" = 0 ]; }
+retrying() { exit_is "$1" 124 && [ "$(count "$1" '"subtype":"api_retry"')" -ge 2 ] && none_left "$1"; }
+logged_out() { exit_is "$1" 1 && grep -q '"loggedIn": *false' "$OUT/$1/stdout.jsonl" && grep -q '"authMethod": *"none"' "$OUT/$1/stdout.jsonl"; }
+logged_in() { grep -q '"loggedIn": *true' "$OUT/$1/stdout.jsonl" && grep -q '"authMethod": *"oauth_token"' "$OUT/$1/stdout.jsonl"; }
+# stdin_sent <row>: the first request's user message holds the prompt, a newline, then the stdin
+# whole and unchanged; and the stdin's text is not in the stream-json output
+stdin_sent() {
+    python3 -I - "$OUT/$1" <<'PY2'
+import json, sys
+d = sys.argv[1]
+stdin = open(d + '/stdin.txt', encoding='utf-8').read()
+want = 'say hello\n' + stdin
+msgs = json.load(open(d + '/messages-1.json'))
+texts = []
+for m in msgs or []:
+    if m.get('role') != 'user':
+        continue
+    c = m.get('content')
+    if isinstance(c, str):
+        texts.append(c)
+    else:
+        texts += [b.get('text') for b in c if isinstance(b, dict) and b.get('type') == 'text']
+marker = stdin[stdin.index('MARKER'):][:20]
+out = open(d + '/stdout.jsonl', encoding='utf-8', errors='replace').read()
+sys.exit(0 if want in texts and marker not in out else 1)
+PY2
+}
+no_token_anywhere() { ! grep -rqF -e sk-ant-oat01-fake-token-for-the-stand-in "$OUT"; }
+
+L='UsageLimit \{ resets_at: Some\([0-9]+\), kind: "seven_day" \}'
+echo "== the endings (the first table)"
+for r in "${ROWS[@]}"; do
+    case $r in
+    ok) row ok "the control: the service answers" 'stop=Finished worked=true' quick_ok ok ;;
+    weekly) row weekly "a weekly limit, 429 with the plan's headers" "stop=$L worked=false" quick weekly ;;
+    fivehour) row fivehour "a five-hour limit" 'stop=UsageLimit \{ resets_at: Some\([0-9]+\), kind: "five_hour" \} worked=false' quick fivehour ;;
+    weekly-extra-off) row weekly-extra-off "a weekly limit, extra usage not set up" "stop=$L worked=false" quick weekly-extra-off ;;
+    spend) row spend "a spend limit with a weekly limit behind it (as a weekly limit)" "stop=$L worked=false" quick spend ;;
+    spend-alone) row spend-alone "made up: extra usage refused, no plan limit behind it" 'stop=Service worked=false' quick spend-alone ;;
+    busy) row busy "servers busy: 429 without the plan's headers" 'stop=Service worked=false' outage busy ;;
+    500) row 500 "500" 'stop=Service worked=false' outage 500 ;;
+    529) row 529 "529" 'stop=Service worked=false' outage 529 ;;
+    refused) row refused "connection refused" 'stop=Service worked=false' outage refused ;;
+    nodns) row nodns "no DNS" 'stop=Service worked=false' outage nodns ;;
+    401) row 401 "401" 'stop=Account \{ error: AuthenticationFailed \} worked=false' quick 401 ;;
+    revoked) row revoked "a revoked token (403)" 'stop=Account \{ error: AuthenticationFailed \} worked=false' quick revoked ;;
+    notoken) row notoken "no token" 'stop=Account \{ error: AuthenticationFailed \} worked=false' quick notoken ;;
+    orgoff) row orgoff "the organisation does not allow subscriptions (403)" 'stop=Account \{ error: OauthOrgNotAllowed \} worked=false' quick orgoff ;;
+    hold) row hold "made up: an account on hold (403); 2.1.330 names it authentication_failed" 'stop=Account \{ error: AuthenticationFailed \} worked=false' quick hold ;;
+    credit) row credit "no credit (400)" 'stop=Account \{ error: BillingError \} worked=false' quick credit ;;
+    model) row model "the model is not available (404)" 'stop=Account \{ error: ModelNotFound \} worked=false' quick model ;;
+    after-ok) row after-ok "a turn of work, then the answer" 'stop=Finished worked=true' quick_ok after-ok ;;
+    after-weekly) row after-weekly "a turn of work, then a weekly limit" "stop=$L worked=true" quick after-weekly ;;
+    after-401) row after-401 "a turn of work, then a 401" 'stop=Account \{ error: AuthenticationFailed \} worked=true' quick after-401 ;;
+    after-500) row after-500 "a turn of work, then an outage (500)" 'stop=Service worked=true' outage after-500 ;;
+    after-drop) row after-drop "a turn of work, then lost connections" 'stop=Service worked=true' outage after-drop ;;
+    after-credit) row after-credit "a turn of work, then a credit refusal" 'stop=Account \{ error: BillingError \} worked=true' quick after-credit ;;
+    auth-status-ok) row auth-status-ok "auth status, the service up" - logged_in auth-status-ok ;;
+    auth-status-nonet) row auth-status-nonet "auth status, no network: still logged in (no request needed)" - logged_in auth-status-nonet ;;
+    auth-status-notoken) row auth-status-notoken "auth status, no token: not logged in, exit 1" - logged_out auth-status-notoken ;;
+    stdin-small) row stdin-small "a file on stdin (Task 16): sent after the prompt and a newline, whole; not in the output" 'stop=Finished worked=true' stdin_sent stdin-small ;;
+    stdin-large) row stdin-large "a 131072-byte file on stdin, the same" 'stop=Finished worked=true' stdin_sent stdin-large ;;
+    esac
+done
+echo "== Claude Code's own wait, CLAUDE_CODE_RETRY_WATCHDOG=1 (the second table)"
+for r in "${ROWS[@]}"; do
+    case $r in
+    w1) row w1 "a weekly limit, reset 30 s away: waited, and went on in the same session" 'stop=Finished worked=true' \
+        sh -c '[ "$1" = 0 ] && [ "$2" = 1 ]' _ "$(meta w1 exit)" "$(count w1 '"subtype":"api_retry"')" ;;
+    w2) row w2 "the same, with extra usage refused (a spend limit): stopped at once" "stop=$L worked=false" quick w2 ;;
+    w3) row w3 "the reset a day away, MAX_USAGE_LIMIT_WAIT_MS=10000: stopped at once" "stop=$L worked=false" quick w3 ;;
+    w4) row w4 "the reset a day away, ended by SIGTERM after 25 s: nothing left running" - sh -c '[ "$1" = 124 ] && [ "$2" = 0 ]' _ "$(meta w4 exit)" "$(meta w4 'claude processes left')" ;;
+    w5) row w5 "servers busy: still retrying when ended after 25 s" - retrying w5 ;;
+    w6) row w6 "401: stopped as without the setting" 'stop=Account \{ error: AuthenticationFailed \} worked=false' quick w6 ;;
+    w7) row w7 "500: still retrying when ended after 40 s" - retrying w7 ;;
+    esac
+done
+if no_token_anywhere; then
+    PASSES=$((PASSES + 1))
+    echo "PASS  the fake token is in no saved answer"
+else
+    FAILS=$((FAILS + 1))
+    echo "FAIL  the fake token is in a saved answer"
+fi
+echo "== claude $VERSION: $PASSES passed, $FAILS failed"
+[ "$FAILS" = 0 ]

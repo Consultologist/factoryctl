@@ -1,0 +1,6 @@
+mode: weekly 1796272806 overage_not_provisioned
+env: CLAUDE_CODE_RETRY_WATCHDOG=1
+exit: 0
+seconds: 30.0
+limit: 100
+claude processes left: 0

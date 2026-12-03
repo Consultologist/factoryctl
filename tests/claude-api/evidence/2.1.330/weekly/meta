@@ -1,0 +1,6 @@
+mode: weekly 1796359112
+env: 
+exit: 1
+seconds: 1.2
+limit: 60
+claude processes left: 0

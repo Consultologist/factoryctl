@@ -1,0 +1,6 @@
+mode: spendalone
+env: 
+exit: 1
+seconds: 1.2
+limit: 60
+claude processes left: 0

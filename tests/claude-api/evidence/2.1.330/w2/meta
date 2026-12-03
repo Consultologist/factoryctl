@@ -1,0 +1,6 @@
+mode: weekly 1796272837 org_level_disabled_until
+env: CLAUDE_CODE_RETRY_WATCHDOG=1
+exit: 1
+seconds: 1.2
+limit: 100
+claude processes left: 0

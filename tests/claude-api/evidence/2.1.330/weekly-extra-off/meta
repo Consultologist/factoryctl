@@ -1,0 +1,6 @@
+mode: weekly 1796359118 overage_not_provisioned
+env: 
+exit: 1
+seconds: 1.2
+limit: 60
+claude processes left: 0
