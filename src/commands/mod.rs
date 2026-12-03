@@ -262,8 +262,11 @@ pub fn current_user() -> String {
 /// Text from outside the process (a session's words, a GitHub title) with every control
 /// character other than newline and tab made visible, so printing it cannot move the cursor,
 /// rewrite the screen or reach the clipboard. A C0 character becomes its Control Pictures
-/// symbol (ESC is U+241B), DEL becomes U+2421, and a C1 character becomes `\xNN`. Every view
-/// that prints such text goes through it.
+/// symbol (ESC is U+241B), DEL becomes U+2421, and a C1 character becomes `\xNN`. A character
+/// that changes how text reads without being seen ([`hidden`]: format characters, bidi controls,
+/// zero-width characters, the line and paragraph separators) becomes `\u{XXXX}`, so two texts that
+/// differ only by one never print alike (0.2.0, Task 14). Every view that prints such text goes
+/// through it.
 pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -272,8 +275,39 @@ pub fn plain(text: &str) -> String {
             '\u{0}'..='\u{1f}' => out.push(char::from_u32(0x2400 + c as u32).unwrap_or('?')),
             '\u{7f}' => out.push('\u{2421}'),
             '\u{80}'..='\u{9f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if hidden(c) => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
             _ => out.push(c),
         }
     }
     out
+}
+
+/// A character that is not seen but changes how text reads or where it breaks: Unicode's format
+/// characters (Cf, bidi controls and isolates, zero-width spaces and joiners, the byte order mark,
+/// tags, ...), and U+2028 and U+2029, the line and paragraph separators.
+pub fn hidden(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }

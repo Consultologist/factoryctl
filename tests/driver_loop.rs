@@ -3840,3 +3840,133 @@ fn the_retry_takes_a_new_snapshot() {
         assert_eq!(merged(&gh.calls()), merges, "receipt naming {ids}");
     }
 }
+
+/// The after-session table's rows for a session call that failed: two unreachable sockets, or a
+/// failure after connecting. The look runs after it, nothing is marked read (though a valid
+/// receipt is there), the step's file is cleared, and a restart marks nothing either.
+#[test]
+fn failed_connections_mark_nothing() {
+    for (name, twice) in [("two NotConnected", true), ("AfterConnect", false)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = ruled(&w);
+        comments_at(
+            &mut gh,
+            1,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        let starter = FakeStarter::new();
+        if twice {
+            starter.push_session_err("cannot connect");
+            starter.push_session_err("cannot connect");
+        } else {
+            starter.push_session_err_after("connection reset");
+        }
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::Config, "{name}");
+        assert!(
+            gh.comment_reads().iter().any(|k| k.ends_with("#1")),
+            "{name}: no look after the session: {:?}",
+            gh.comment_reads()
+        );
+        assert!(
+            !w.paths.after_session().exists(),
+            "{name}: the file is kept"
+        );
+        let read: Vec<bool> = Record::load(&w.paths)
+            .unwrap()
+            .area("07")
+            .comments
+            .iter()
+            .map(|k| k.read)
+            .collect();
+        assert_eq!(read, [false], "{name}");
+        // A restart: the receipt is there, but marks nothing, and nothing merges.
+        let mut gh2 = ruled(&w);
+        comments_at(
+            &mut gh2,
+            0,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        run_keep(&w, &gh2, &FakeStarter::new(), &Parts::good());
+        assert!(!merged(&gh2.calls()), "{name}: merged after a restart");
+    }
+}
+
+/// A stop found in one area wins over everything else in that look: the owner's own edit in
+/// another area is neither saved nor notified (`comments_updated`), and the record is unchanged.
+#[test]
+fn a_stop_wins() {
+    let w = world(&["02", "05"]);
+    let known = |id: u64, body: &str| Known {
+        id,
+        body: body.into(),
+        last_edited_at: None,
+        edits: vec![],
+        read: true,
+    };
+    let mut record = Record::default();
+    for (area, issue, id) in [("02", 42, 201), ("05", 45, 501)] {
+        record.areas.insert(
+            area.into(),
+            AreaRecord {
+                issue: Some(issue),
+                comments: vec![known(id, "ruling")],
+                accepted_deletions: vec![],
+            },
+        );
+    }
+    record.save(&w.paths).unwrap();
+    let before = std::fs::read(w.paths.comments()).unwrap();
+    let mut gh = FakeGh::new();
+    gh.on_comments(
+        &first_page(42),
+        Ok(comments_answer(
+            vec![gq_edited(
+                201,
+                Some("owner"),
+                "my edit",
+                Some("t"),
+                &[("e1", Some("owner"))],
+            )],
+            vec![],
+        )),
+    );
+    gh.on_comments(
+        &first_page(45),
+        Ok(comments_answer(
+            vec![gq_edited(
+                501,
+                Some("owner"),
+                "forged",
+                Some("t"),
+                &[("e2", Some("bot"))],
+            )],
+            vec![],
+        )),
+    );
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "02", &[]), issue(&w.cfg, "05", &[])]],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::CommentsChanged);
+    assert!(
+        detail.contains("area 05") && !detail.contains("area 02"),
+        "{detail}"
+    );
+    assert!(
+        !names(&w).contains(&"comments_updated".to_string()),
+        "{:?}",
+        names(&w)
+    );
+    assert_eq!(std::fs::read(w.paths.comments()).unwrap(), before);
+    assert!(starter.calls().is_empty());
+}

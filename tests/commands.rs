@@ -2953,3 +2953,13 @@ fn watch_keeps_the_old_logs_unterminated_line_at_a_switch() {
         ]
     );
 }
+
+/// `rulings` shows a ruling's hidden characters escaped (a right-to-left override).
+#[test]
+fn rulings_escape_hidden_characters() {
+    let fx = status_fx();
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, "Use \u{202E}this\u{202C}")]);
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("Use \\u{202E}this\\u{202C}"), "{out}");
+    assert!(!out.contains('\u{202E}'), "{out:?}");
+}

@@ -555,7 +555,10 @@ verb that can take more objects.
 that stopped the run (`comments_changed`, [06](06-safety.md#rulings)). As the driver user, at a
 terminal only, and refused while a driver runs: it holds the run lock throughout. It shows each
 change that stops: the comment's id and link, who did it if GitHub names them, the recorded text if
-there is one, and the present text or "deleted", with control characters made visible. A missing
+there is one, and the present text or "deleted", with control characters made visible and
+every character that is not seen (format characters such as bidi overrides, zero-width characters,
+U+2028 and U+2029) shown as `\u{XXXX}`; when the two texts differ only by such characters, it says
+so (`rulings` shows them the same way). A missing
 comment is removed once accepted, so its ruling no longer holds a merge, and it says so before it
 asks; a replaced or missing issue is shown with the recorded rulings it drops. It asks `Accept these
 changes? [y/N]`, then reads GitHub again and **saves only if it is exactly what was shown**. An edited

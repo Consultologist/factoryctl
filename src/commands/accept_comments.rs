@@ -9,7 +9,7 @@
 //! unread.
 
 use super::accept::Confirm;
-use super::{Env, plain};
+use super::{Env, hidden, plain};
 use crate::events::Event;
 use crate::github::Gh;
 use crate::github::area::{AreaIssue, area_issues, numbers};
@@ -186,6 +186,11 @@ fn accepted_ids(changes: &[Change]) -> Vec<String> {
         .collect()
 }
 
+/// `text` without the characters that are not seen ([`hidden`]).
+fn visible(text: &str) -> String {
+    text.chars().filter(|c| !hidden(*c)).collect()
+}
+
 /// Text from GitHub as shown: every control character but newline and tab made visible, each
 /// line indented.
 fn shown_text(text: &str) -> String {
@@ -228,7 +233,19 @@ fn show(
                 None => writeln!(out, "    recorded text: none (not recorded before)")?,
             }
             match now.look.comments.iter().find(|x: &&Comment| x.id == id) {
-                Some(x) => writeln!(out, "    present text:\n{}", shown_text(&x.body))?,
+                Some(x) => {
+                    writeln!(out, "    present text:\n{}", shown_text(&x.body))?;
+                    if let Some(k) = recorded
+                        && k.body != x.body
+                        && visible(&k.body) == visible(&x.body)
+                    {
+                        writeln!(
+                            out,
+                            "    the two texts differ only by characters that are not seen \
+                             (shown above as \\u{{XXXX}}): they can make it read differently"
+                        )?;
+                    }
+                }
                 None => writeln!(
                     out,
                     "    present text: deleted. Once accepted, its ruling no longer holds a merge."

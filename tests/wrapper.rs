@@ -202,7 +202,7 @@ fn prompt_exact() {
          origin refs/heads/m39-area-03`), or none if it does not exist, and <ids> are the ids of \
          every comment by owner on the issue, comma-separated with no spaces (`gh api --paginate \
          repos/Consultologist/Consultologist-Blazor/issues/<number>/comments --jq '.[] | \
-         select(.user.login == \"owner\") | .id'`). Then stop."
+         select(.user.login | ascii_downcase == \"owner\") | .id'`). Then stop."
     );
 }
 
@@ -3061,4 +3061,18 @@ fn only_live_members_count_for_the_group() {
     }
     assert_eq!(live_pgrp_of_stat("4242 (x) S 1"), None);
     assert_eq!(live_pgrp_of_stat("no parenthesis"), None);
+}
+
+/// The prompt's filter for the owner's comment ids compares logins lower-cased, as factoryctl
+/// does: an owner configured in other letters is still found.
+#[test]
+fn prompt_owner_filter_ignores_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = fixture_build(tmp.path());
+    cfg.gate.owner = "The-Owner".into();
+    let p = prompt(&cfg, "03");
+    assert!(
+        p.contains("select(.user.login | ascii_downcase == \"the-owner\")"),
+        "{p}"
+    );
 }

@@ -516,7 +516,17 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, missing: &mut u32)
             return owner(d, area, OwnerReason::Config, e.to_string());
         }
     };
+    // The file holds the session's own number, once it is taken.
     after.session = n;
+    if let Err(e) = after::save(d.paths, &after) {
+        unsaved(d.paths);
+        return owner(
+            d,
+            area,
+            OwnerReason::Config,
+            format!("the snapshot before the session cannot be saved: {e}"),
+        );
+    }
     let started = d.clock.now();
     let log = d.paths.session_log(area, started);
     // 5. driver.json. From here every path out, an event that cannot be written included,
@@ -583,21 +593,27 @@ fn announced(
 /// for an exit line), then the look, and after an exit of 0 the marking; the count of missing
 /// receipts follows a finished session only.
 fn after_session(d: &Driver, run: &mut Run, exit: Option<i32>) -> Step {
+    if exit.is_some() && run.after.exit != exit {
+        save_exit(d, run, exit)?;
+    }
+    match after_step(d, run.after)? {
+        Marked::Missing => *run.missing += 1,
+        Marked::Valid | Marked::NotNeeded => *run.missing = 0,
+        Marked::NotFinished => {}
+    }
+    Ok(())
+}
+
+/// Saves the session's exit (from its exit line) at once, before anything else is done with it.
+fn save_exit(d: &Driver, run: &mut Run, exit: Option<i32>) -> Step {
     run.after.exit = exit;
-    if exit.is_some()
-        && let Err(e) = after::save(d.paths, run.after)
-    {
+    if let Err(e) = after::save(d.paths, run.after) {
         return owner(
             d,
             run.area,
             OwnerReason::Config,
             format!("the session's exit cannot be saved: {e}"),
         );
-    }
-    match after_step(d, run.after)? {
-        Marked::Missing => *run.missing += 1,
-        Marked::Valid | Marked::NotNeeded => *run.missing = 0,
-        Marked::NotFinished => {}
     }
     Ok(())
 }
@@ -793,6 +809,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         // Only a session that finished can mark rulings read (decision 9: it relies on the
         // exit line, which a session set on cheating could fake).
         SessionReply::Exited(0) => {
+            save_exit(d, run, Some(0))?;
             emit(d, ended(0, SessionEndReason::Finished))?;
             after_session(d, run, Some(0))
         }
@@ -816,12 +833,15 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             Ok(())
         }
         other => {
-            let (code, reason) = ended_as(&other, log);
-            emit(d, ended(code, reason))?;
             let exit = match other {
                 SessionReply::Exited(c) => Some(c),
                 _ => None,
             };
+            if exit.is_some() {
+                save_exit(d, run, exit)?;
+            }
+            let (code, reason) = ended_as(&other, log);
+            emit(d, ended(code, reason))?;
             after_session(d, run, exit)?;
             wait(d);
             Ok(())

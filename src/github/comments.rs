@@ -189,6 +189,22 @@ fn read_once(gh: &dyn Gh, cfg: &BuildConfig, issue: u64) -> Result<(IssueLook, b
             vars.events = moved(&vars.events, next, issue, "timelineItems")?;
         }
     }
+    // A comment or an event listed twice (pages that shifted while they were read): a failed
+    // read, never one taken twice.
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(c) = out.comments.iter().find(|c| !ids.insert(c.id)) {
+        return Err(bad(format!(
+            "issue #{issue}: comment {} is listed twice",
+            c.id
+        )));
+    }
+    let mut events = std::collections::BTreeSet::new();
+    if let Some(d) = out.deletions.iter().find(|d| !events.insert(d.id.clone())) {
+        return Err(bad(format!(
+            "issue #{issue}: event {} is listed twice",
+            d.id
+        )));
+    }
     Ok((out, pages > 1))
 }
 

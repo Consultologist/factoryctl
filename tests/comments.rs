@@ -357,16 +357,16 @@ fn compare_rows() {
 /// organisation with the owner's login, or nobody named.
 #[test]
 fn only_the_owners_user_comments_are_rulings() {
-    let typed = |kind: &str| {
-        json!({"fullDatabaseId": "20", "author": {"login": OWNER, "__typename": kind},
+    let typed = |id: &str, kind: &str| {
+        json!({"fullDatabaseId": id, "author": {"login": OWNER, "__typename": kind},
             "body": "x", "lastEditedAt": null, "userContentEdits": {"totalCount": 0, "nodes": []}})
     };
     let seen = now(
         vec![
             comment(21, Some("someone"), "x"),
             comment(22, None, "x"),
-            typed("Bot"),
-            typed("Organization"),
+            typed("20", "Bot"),
+            typed("23", "Organization"),
         ],
         vec![],
     );
@@ -1185,4 +1185,50 @@ fn receipt_rows() {
     );
     assert!(parse_receipt("factoryctl receipt: area 07 head none rulings ").is_none());
     assert!(parse_receipt("factoryctl  receipt: area 07 head none rulings 1").is_none());
+}
+
+/// A comment or an event listed twice across pages is a failed read, never one taken twice.
+#[test]
+fn duplicate_ids_across_pages_fail() {
+    let (_t, cfg) = cfg();
+    let c = |id: u64| comment(id, Some(OWNER), "x");
+    let mut gh = FakeGh::new();
+    gh.on_comments(
+        "issue=5 comments=start events=start",
+        Ok(page(
+            list(vec![c(1)], Some("C1")),
+            list(vec![deletion("D", None, None)], Some("E1")),
+        )),
+    );
+    gh.on_comments(
+        "issue=5 comments=C1 events=E1",
+        Ok(page(list(vec![c(1)], None), list(vec![], None))),
+    );
+    let got = look(&gh, &cfg, 5);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.message.contains("comment 1 is listed twice")),
+        "{got:?}"
+    );
+    let mut gh = FakeGh::new();
+    gh.on_comments(
+        "issue=5 comments=start events=start",
+        Ok(page(
+            list(vec![c(1)], Some("C1")),
+            list(vec![deletion("D", None, None)], Some("E1")),
+        )),
+    );
+    gh.on_comments(
+        "issue=5 comments=C1 events=E1",
+        Ok(page(
+            list(vec![c(2)], None),
+            list(vec![deletion("D", None, None)], None),
+        )),
+    );
+    let got = look(&gh, &cfg, 5);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.message.contains("event D is listed twice")),
+        "{got:?}"
+    );
 }

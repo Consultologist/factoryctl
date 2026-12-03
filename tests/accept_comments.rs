@@ -487,3 +487,66 @@ fn replaced_issue_shows_its_own_changes() {
     let ids = fx.accepted_events();
     assert_eq!(ids, [vec!["#9->#14".to_string(), "31".into(), "D9".into()]]);
 }
+
+/// An edit by another account that only adds a right-to-left override (U+202E) and a pop
+/// (U+202C): the present text shows them as `\u{202E}` and `\u{202C}`, never as they are, and it
+/// says the two texts differ only by characters that are not seen.
+#[test]
+fn an_rlo_edit_is_shown() {
+    let fx = Fx::new();
+    fx.record(9, vec![known(11, "Use the second design.", true)]);
+    let gh = github(
+        9,
+        vec![comments_answer(
+            vec![edited(
+                11,
+                Some("owner"),
+                "Use the \u{202E}second design.\u{202C}",
+                Some("t"),
+                &[("e1", Some("owner")), ("e2", Some("bot"))],
+            )],
+            vec![],
+        )],
+    );
+    let (out, got) = fx.accept(&gh, Some("n\n"));
+    assert!(got.is_err());
+    assert!(
+        !out.contains('\u{202E}') && !out.contains('\u{202C}'),
+        "{out:?}"
+    );
+    assert!(
+        out.contains("Use the \\u{202E}second design.\\u{202C}"),
+        "{out}"
+    );
+    assert!(
+        out.contains("differ only by characters that are not seen"),
+        "{out}"
+    );
+}
+
+/// The hidden characters `plain` escapes: bidi controls and isolates, zero-width ones, the byte
+/// order mark, the line and paragraph separators, a tag.
+#[test]
+fn plain_escapes_hidden_characters() {
+    use factoryctl::commands::plain;
+    for c in [
+        '\u{202A}',
+        '\u{202B}',
+        '\u{202D}',
+        '\u{202E}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{200B}',
+        '\u{200D}',
+        '\u{200E}',
+        '\u{FEFF}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{00AD}',
+        '\u{E0041}',
+    ] {
+        let got = plain(&format!("a{c}b"));
+        assert_eq!(got, format!("a\\u{{{:04X}}}b", c as u32));
+    }
+    assert_eq!(plain("é ü 日本"), "é ü 日本");
+}
