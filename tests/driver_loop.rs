@@ -7213,3 +7213,115 @@ fn moved_at_merge_twice() {
     // The session came after the second `changed`, before the third merge call.
     assert_eq!(starter.calls().len(), 1);
 }
+
+// ---- the organisation's settings not loaded (0.2.0, Task 13, fix round 1) ----
+
+/// Claude Code's whole log when it will not start because the organisation's settings could
+/// not be loaded (2.1.330, `tests/claude-api/` rows `settings-500`, `settings-stall`,
+/// `settings-401`): no stream-json, one stderr line.
+fn settings_not_loaded() -> Vec<String> {
+    vec![
+        "factoryctl: ready".to_string(),
+        format!(
+            "{} Run `claude auth login` to re-authenticate, check your network connection, or \
+             contact your administrator.",
+            factoryctl::session::SETTINGS_NOT_LOADED
+        ),
+    ]
+}
+
+/// (a) That ending skips the login check after its session (the build user's `doctor` would
+/// find the same fetch failing, `organisation policy` unclear, and stop the run in three
+/// minutes): the outage's capped wait starts at once, not counted, and the next session runs.
+/// The login check after the session that worked still runs.
+#[test]
+fn settings_not_loaded_skips_the_login_check() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 2);
+    let starter = Timed::new(&w);
+    starter.push(18, 1, &settings_not_loaded());
+    starter.push(80, 1, &settings_not_loaded());
+    starter.push(600, 0, &worked());
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 3);
+    assert_eq!(used(&w, "07"), 1);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 2, "{ws:?}");
+    assert!(ws.iter().all(|w| w.1 == WaitWhy::Service && !w.2), "{ws:?}");
+    // Only the session that worked was followed by a login check.
+    assert_eq!(starter.inner.doctor_watched_count(), 1);
+}
+
+/// (b) Any other outage keeps the login check: three `unclear` answers stop the run for the
+/// owner (`session_login`), as before.
+#[test]
+fn another_outage_keeps_the_login_check() {
+    let org = factoryctl::driver::ORGANISATION_POLICY;
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(200, 1, &outage(0));
+    for _ in 0..3 {
+        starter
+            .inner
+            .push_doctor_run(login_answer(&[(org, "unclear")]));
+    }
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(detail.contains("3 times in a row"), "{detail}");
+    assert_eq!(starter.calls.get(), 1);
+    assert!(waits(&w).is_empty());
+}
+
+/// (c) That ending again and again: waited out until the area's cap, then the run ends as at
+/// any cap (`wait_used_up`, exit 4), the sessions not counted, and no login check made.
+#[test]
+fn settings_not_loaded_until_the_cap() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    w.cfg.sessions.wait_minutes = 0; // the fallback is 15 minutes
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    for _ in 0..10 {
+        starter.push(18, 1, &settings_not_loaded());
+    }
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(used(&w, "07"), 0);
+    assert_eq!(waited(&w, "07"), 60);
+    assert!(starter.calls.get() <= 4, "{}", starter.calls.get());
+    assert!(waits(&w).iter().all(|w| w.1 == WaitWhy::Service && !w.2));
+    assert_eq!(starter.inner.doctor_watched_count(), 0);
+}
+
+/// That ending still has the login check's process check: a process of the build user left
+/// after the session stops the run for the owner, before any wait.
+#[test]
+fn settings_not_loaded_keeps_the_process_check() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(18, 1, &settings_not_loaded());
+    let parts = Parts {
+        probe: FakeProbe(
+            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![]),
+            Scripted::new(vec![]),
+        ),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::StrayProcess);
+    assert!(detail.contains("after session 1: 4242"), "{detail}");
+    assert!(waits(&w).is_empty());
+    assert_eq!(starter.inner.doctor_watched_count(), 0);
+}

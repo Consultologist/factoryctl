@@ -168,19 +168,31 @@ pub fn judge_login(lines: &[String], code: i32, expected: &[String]) -> LoginVer
     LoginVerdict::Pass
 }
 
+/// What the login check after a session asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Login {
+    /// The process check, then the build user's `doctor`.
+    Full,
+    /// The process check alone: after a session that never started because the organisation's
+    /// settings could not be loaded (0.2.0, Task 13), whose `doctor` would only meet the same
+    /// failing fetch. The capped wait follows.
+    ProcessesOnly,
+}
+
 /// The login check of the step after session `session` of `area`: the build user must have no
 /// process; then its `doctor`, carrying a pending accept request as a session start would (its
 /// `accepted` line spent exactly as a session's, decision 16), read by [`judge_login`]. A `Stop`
 /// or a refusal by the root step stops for the owner; `Unreachable` waits (`github`, charged to
 /// `area`) and checks again; `Unclear` checks again after a minute, the third in a row stops. A
 /// signal, `stop abort` or `stop session` during it ends the run (the step's file is kept, so the
-/// next run checks first).
+/// next run checks first). With [`Login::ProcessesOnly`], the process check alone.
 pub(super) fn login_check(
     d: &Driver,
     area: &str,
     session: u32,
     status: &mut DriverStatus,
     last_why: &mut Option<WaitWhy>,
+    login: Login,
 ) -> Step {
     let expected = expected_rows(d.cfg);
     let log = d.paths.session_log(area, d.clock.now());
@@ -209,6 +221,9 @@ pub(super) fn login_check(
                     format!("cannot tell whether processes of {user} are running: {e}"),
                 );
             }
+        }
+        if login == Login::ProcessesOnly {
+            return Ok(());
         }
         let watch = || d.clock.interrupted();
         let answer = d.starter.doctor_watched(&d.cfg.name, &watch);

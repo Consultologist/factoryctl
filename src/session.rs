@@ -1168,6 +1168,10 @@ pub enum SessionStop {
 pub struct SessionEnd {
     pub stop: SessionStop,
     pub worked: bool,
+    /// Claude Code would not start because the organisation's settings could not be loaded
+    /// ([`SETTINGS_NOT_LOADED`]; then `stop` is `Service`): the driver skips the build user's
+    /// `doctor` after it, which would find the same fetch failing (0.2.0, Task 13).
+    pub settings_not_loaded: bool,
 }
 
 /// The last main-session `assistant` object seen: its `error` (`None` when it has none), and
@@ -1215,6 +1219,7 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
     let other = |worked| SessionEnd {
         stop: SessionStop::Other,
         worked,
+        settings_not_loaded: false,
     };
     // Whether it worked is read whatever the reply, for the driver's count of quick failures.
     let code = match reply {
@@ -1230,6 +1235,7 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
         return SessionEnd {
             stop,
             worked: false,
+            settings_not_loaded: false,
         };
     };
     let mut reader = BufReader::new(file);
@@ -1298,6 +1304,7 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
             return SessionEnd {
                 stop: SessionStop::Finished,
                 worked,
+                settings_not_loaded: false,
             };
         }
         Some(_) => {}
@@ -1310,6 +1317,7 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
         return SessionEnd {
             stop: SessionStop::Service,
             worked,
+            settings_not_loaded: true,
         };
     }
     let Some((result, turn)) = last_result else {
@@ -1339,7 +1347,11 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
         },
         None => SessionStop::Other,
     };
-    SessionEnd { stop, worked }
+    SessionEnd {
+        stop,
+        worked,
+        settings_not_loaded: false,
+    }
 }
 
 /// A `rate_limit` error, by the last `rate_limit_event` before it: `credits_required` is an

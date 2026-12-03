@@ -1033,6 +1033,14 @@ fn session_stop_rows() {
                 got.worked
             ));
         }
+        // The flag is set exactly for that ending: `Service` from a log with no JSON at all.
+        let flag = *want == SessionStop::Service && !log.contains('{');
+        if got.settings_not_loaded != flag {
+            failures.push(format!(
+                "{name}: want settings_not_loaded {flag}, got {}",
+                got.settings_not_loaded
+            ));
+        }
         if session_stop(reply, &path) != got.stop {
             failures.push(format!("{name}: session_stop differs from session_end"));
         }

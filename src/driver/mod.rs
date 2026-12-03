@@ -50,6 +50,7 @@ use crate::state::{
 use crate::tamper::TamperFailure;
 use area::tried;
 use failed::{Rows, github_wait};
+use login::Login;
 use watch::{Looked, Marked, after_step, look_all, rulings_after_merge, snapshot_of};
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
@@ -231,7 +232,7 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             }
             // The count of missing receipts starts again with each run.
             Ok(Some(last)) => {
-                after_step(d, &last, status, &mut last_why)?;
+                after_step(d, &last, status, &mut last_why, Login::Full)?;
             }
             Ok(None) => looked(d, first, status, &mut last_why)?,
         }
@@ -965,12 +966,19 @@ fn announced(
 
 /// The step after session `run` (docs/03, "After a session"): its exit saved at once (`Some`
 /// for an exit line), then the look, and after an exit of 0 the marking; the count of missing
-/// receipts follows a finished session only.
-fn after_session(d: &Driver, run: &mut Run, status: &mut DriverStatus, exit: Option<i32>) -> Step {
+/// receipts follows a finished session only. `login` is whether its login check asks the build
+/// user's `doctor` ([`Login`]).
+fn after_session(
+    d: &Driver,
+    run: &mut Run,
+    status: &mut DriverStatus,
+    exit: Option<i32>,
+    login: Login,
+) -> Step {
     if exit.is_some() && run.after.exit != exit {
         save_exit(d, run, exit)?;
     }
-    match after_step(d, run.after, status, &mut run.rows.last_why)? {
+    match after_step(d, run.after, status, &mut run.rows.last_why, login)? {
         Marked::Missing => run.rows.missing += 1,
         Marked::Valid | Marked::NotNeeded => run.rows.missing = 0,
         Marked::NotFinished => {}
@@ -1123,7 +1131,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                         d,
                         ended_with(NO_EXIT_CODE, SessionEndReason::Failed, withdrawn),
                     )?;
-                    after_session(d, run, status, None)?;
+                    after_session(d, run, status, None, Login::Full)?;
                     return github_wait(d, area, &mut run.rows.last_why, status, detail);
                 }
                 Retry::Stop(reason) => {
@@ -1223,7 +1231,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             save_exit(d, run, Some(0))?;
             emit(d, ended(0, SessionEndReason::Finished))?;
             run.rows.finished();
-            after_session(d, run, status, Some(0))
+            after_session(d, run, status, Some(0), Login::Full)
         }
         // Ended by the driver (`stop abort`, a signal): counted, and no gate pass on its work;
         // the next run does the step after it first, then gates the area as usual.
@@ -1240,11 +1248,12 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                 d,
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
             )?;
-            after_session(d, run, status, None)?;
+            after_session(d, run, status, None, Login::Full)?;
             // `Other`, whatever the log says: its work still tells a quick failure.
             let end = SessionEnd {
                 stop: SessionStop::Other,
                 worked: session_end(&SessionReply::LateRefused(why), log).worked,
+                settings_not_loaded: false,
             };
             failed::after_failure(d, run, status, &end, took)
         }
@@ -1259,7 +1268,16 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             let end = session_end(&other, log);
             let code = exit.unwrap_or(NO_EXIT_CODE);
             emit(d, ended(code, reason_of(&end.stop)))?;
-            after_session(d, run, status, exit)?;
+            // Claude Code would not start without the organisation's settings (0.2.0, Task 13):
+            // the build user's `doctor` would meet the same failing fetch (`organisation
+            // policy` unclear, three times a stop), so only its process check is made, and the
+            // outage is waited out within the cap.
+            let login = if end.settings_not_loaded {
+                Login::ProcessesOnly
+            } else {
+                Login::Full
+            };
+            after_session(d, run, status, exit, login)?;
             failed::after_failure(d, run, status, &end, took)
         }
     }
