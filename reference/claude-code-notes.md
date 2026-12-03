@@ -200,8 +200,16 @@ container with no network (a placeholder token, a fresh home, no terminal).
 | Skipped fetches: `not fetched — no usable credentials for the settings fetch` (no credential), `not fetched — not available with a custom ANTHROPIC_BASE_URL`, `not fetched — not available on Bedrock/Vertex/third-party providers` | tested, 2.1.330 | |
 | With the owner's real token (run by the controller, 2026-12-02): the line stays `checking… (fetch in progress; re-run in a moment)` in a one-shot run even after the fetch has written `~/.claude/remote-settings.json` (`{}`) within about a second | tested, 2.1.330 | |
 
-So a single `claude doctor` run cannot yet tell "no organisation policy" from "not fetched". The
-`organisation policy` row (decision 19) waits on the owner's decision about how to judge it.
+| With the owner's real token (a Max plan), the same runs: the fetch completes about 1 s after start and writes `~/.claude/remote-settings.json` as `{}` and `~/.claude/remote-settings.json.synced-at` as one decimal integer, milliseconds since the epoch; `Organization policy: Loaded from api.anthropic.com` also appeared | tested, 2.1.330 (2026-12-02, run by the controller; the token read from a file, never printed) | |
+
+So a single `claude doctor` run cannot tell "no organisation policy" from "not fetched" by its
+line. The `organisation policy` row (decision 19; **Decided**, the owner, 2026-12-02, option A;
+built in 0.2.0's Task 7) therefore reads the two files instead, in the doctor's own fresh home: it
+passes only on `{}` and a time from that run, neither file there before `claude doctor` ran, and
+never reads the line ([04](../docs/04-commands.md#factoryctl-session)). What the files hold when an
+organisation *does* have a policy, and whether 2.1.330 writes them when the fetch fails, were not
+seen (*to verify*); the row fails on anything but `{}` and a fresh time, so neither can pass it.
+The pass on the server's real session is *to verify* (Task 13).
 
 ## `claude -p` with a file as its stdin, 2026-12-01 (0.2.0, Task 16)
 

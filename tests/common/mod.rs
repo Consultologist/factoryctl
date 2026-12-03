@@ -262,8 +262,9 @@ impl SessionStarter for FakeStarter {
 }
 
 /// The build user's `doctor` rows the M39 fixture makes, in its order.
-pub const FIXTURE_ROWS: [&str; 8] = [
+pub const FIXTURE_ROWS: [&str; 9] = [
     "claude login",
+    "organisation policy",
     "gh login",
     "signing",
     "deploy key Consultologist/Consultologist-Blazor",

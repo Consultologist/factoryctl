@@ -810,7 +810,8 @@ words, which the driver's check after each session reads ([the login check](#the
 `rejected` (a login or key refused: `gh`'s `rejected`, `ssh`'s `Permission denied (publickey`),
 `unreachable` (the service could not be reached: `gh`'s `unreachable` or `busy`, `ssh` exiting 255
 on a connection failure, either's timeout), `failed` (the check's own failure: another login than
-`[gate] session_account`, a failed signing, `claude login`'s answer, a `[doctor] checks` command's
+`[gate] session_account`, a failed signing, `claude login`'s answer, the organisation policy's files
+or `claude doctor`'s exit, a `[doctor] checks` command's
 exit) and `unclear` (anything else: a timeout of another check, one that cannot run, one not run for
 the time, an answer that cannot be read, `ssh`'s other failures such as a changed host key). `ssh`
 runs with `LC_ALL=C`, so its messages are in English. Each check has its own timeout, and all of them
@@ -823,7 +824,25 @@ a token from `claude setup-token`, 2026-12-01, and 2.1.330 with a fake token, 20
 fails: it means a stored login, not the token factoryctl places. **A pass means a token is set and
 is the right kind, not that the account accepts it:** 2.1.333 gave the same answer for a token the
 server refused or had revoked, and `doctor` sends no request of its own, which would use the plan's
-allowance; only a session's own request shows a refused token); `gh api user` 15 s, with the
+allowance; only a session's own request shows a refused token); `organisation policy` (0.2.0, Task
+7, decision 19: **Decided**, the owner, 2026-12-02, option A) right after it: `claude doctor` 30 s,
+with the same token as `CLAUDE_CODE_OAUTH_TOKEN` and the doctor's own fresh home as `HOME`, then the
+two files Claude Code's fetch of the organisation's settings writes there. The row passes only when
+neither `~/.claude/remote-settings.json` nor `~/.claude/remote-settings.json.synced-at` was there
+before `claude doctor` ran (otherwise it fails without running it), `claude doctor` exited 0, and
+afterwards `remote-settings.json` is a regular file (not a link), at most 64 KiB, that is exactly an
+empty JSON object (whitespace around it allowed; `null`, `[]`, an object with any key or invalid JSON
+fail) and `remote-settings.json.synced-at` is a regular file, at most 64 KiB, holding one decimal
+integer (whitespace around it allowed), a time in milliseconds no earlier than 1 s before
+`claude doctor` was started and no later than a minute after the check. Its timeout and a `claude
+doctor` that cannot run are `unclear`; anything else is `failed`, whose fix says a Team or Enterprise
+organisation's policy may be in force for the sessions' token, or the fetch did not finish, and
+names `claude setup-token` for a Max or Pro account's token. `claude doctor`'s own lines are never
+read: its `Managed settings (remote)` line stayed `checking… (fetch in progress; re-run in a
+moment)` in a one-shot run with a Max account's token, although the fetch had written `{}` and its
+time about a second after start (Claude Code 2.1.330, 2026-12-02, [notes](../reference/claude-code-notes.md)).
+Neither file's content is ever printed, beyond "is not an empty object"; that a real session's
+`doctor` passes on the server is *to verify* (Task 13); `gh api user` 15 s, with the
 session token as `GH_TOKEN`, its answer and its error read apart (0.2.0, Task 15, review C2: no
 `--jq`; it passes on exit 0 with the JSON login `[gate] session_account`, and a failure is read as
 the driver reads its own, [06](06-safety.md#3-the-gate-factoryctl); **Decided**, plan 3c build: `gh
@@ -945,7 +964,8 @@ for the owner). Each row's word is read:
 | `organisation policy` (Task 7) | | | anything but its pass | its timeout, cannot run |
 
 A row not run because the time was spent is `unclear`. The driver takes the answer only when it has
-each row the config makes exactly once (and `organisation policy` at most once), an exit code of 0
+each row the config makes exactly once (`organisation policy` among them, since the build user's
+`doctor` always makes it), an exit code of 0
 when every row passed and 1 otherwise, and no other line; otherwise the whole answer is `unclear`.
 Then, in this order:
 1. any `rejected`, or a `failed` `signing`, `claude login`, `gh login` or `organisation policy`:
@@ -1295,7 +1315,6 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `managed settings` | the build's own `/etc/factoryctl/claude-code/<build>/managed-settings.json` (0.2.0) exists, is a regular root-owned file readable by others and valid JSON, and every folder from `/` down to it is a real root-owned folder (not a link), not writable by group or others and **searchable by others** (the root step's rule, so `doctor` never passes what a session refuses; being in a folder's group is not enough); only the reviewed keys are there (`init settings` above); `hooks.PreToolUse` has one entry with matcher `"*"` whose hook is exactly `type`, `command` `/usr/bin/factoryctl guard`, `timeout` (at least 10) and `onFailure` `"block"`; `allowManagedHooksOnly` true; `disableAllHooks` absent or false; `autoMemoryEnabled` false; `syncClaudeAiPlugins` false; `disableClaudeAiConnectors` true; `env.DISABLE_AUTOUPDATER` and `env.DISABLE_UPDATES` `"1"`; `allowManagedMcpServersOnly` true, with `allowedMcpServers` present and each name in the guard's `MCP_READ_SERVERS`; `enabledPlugins` an object in which each of this build's `[guard] plugins` is `true` and no other key has a value but `false` (**Decided**, the owner, 2026-11-25 and 2026-11-30; `init settings <build>` writes it). Each failure names `sudo factoryctl init settings <build>` |
 | | `settings folder` | the build's folder `/etc/factoryctl/claude-code/<build>/` holds `managed-settings.json` alone: any other entry, hidden ones included, fails, naming each (Claude Code may read any file there) |
 | | `old settings` | a `!` while the server's own `/etc/claude-code/managed-settings.json` still has the guard's hook (every other account's Claude Code is then under the guard), or cannot be checked here; it says how to look and what to remove by hand, keeping the admin's own keys, and nothing is removed for the admin. It passes when the file is missing or has no such hook. The file is not factoryctl's: its owner and mode are not judged |
-| | `organisation policy` | *coming:* a row that reads `claude doctor`'s remote-settings line inside the build's unit, so a session's Claude account brings no organisation policy (decision 19). Its rule waits on the owner's decision; until then no such row exists |
 | | `git system config` | `/etc/gitconfig` is a root-owned file setting `safe.bareRepository=explicit` ([07](07-build-server.md#claude-code)) |
 | run | `config`, `api key`, `claude version`, `session settings`, `credentials`, `gh`, `checkout`, `driver token`, `stop file`, `user manager`, `processes`, `rulesets`, `tag ruleset`, `hash algorithm`, `tamper`, `token owner`, `session counts` | `run`'s read-only checks, from the one list `run` uses, with the same texts ([above](#factoryctl-run-backgroundforeground-build---from-area)); `gh` (owner, 2026-11-27) fails unless `/usr/bin/gh` and every folder above it are root's and writable only by root, naming the path (the GitHub rows then fail the same way); `session settings` (0.2.0) fails unless the build's own managed settings pass the sessions' check, naming `sudo factoryctl init settings <build>`; `credentials` (D10) needs each credential the config implies present as a regular file of root's, mode exactly 0600, by `lstat` of its name; `user manager` (0.2.0, Task 17) fails while the build user lingers or `user@<uid>.service` is active (or either cannot be read), naming `sudo loginctl disable-linger <builder>` or the logout and `sudo loginctl terminate-user <builder>`, the same check as `run`'s and the root step's; `token owner` refuses a driver token whose login is `[gate] owner` (question 25) |
 | GitHub | `approving reviews` | warning when a `pull_request` rule on the base or the integration branch requires approving reviews (the driver's merge would wait forever) |
@@ -1306,7 +1325,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `checks: write` | warning when a workflow on the base branch grants `checks: write` or `write-all` (a text match). No `.github/workflows` (a 404) passes only when the base branch itself can be read: GitHub answers 404 for a missing ref too, so otherwise it is a `✗` naming both calls |
 | | `integration branch` | it exists; a warning when it does not: `run` will create it |
 | | `labels` | present; a warning naming those missing: `run` will create them |
-| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias `[home] deploy_keys` names for each repository), and the build's `[doctor] checks` (B9) |
+| build user | `session service`, then the build user's lines, then `build user's side` | a `doctor` request over the socket (its lines appear when the reply ends, not as each check ends: the connection's answer is read whole, within its 120 s without a byte). The root step's `ready` means the template and the persistent folders' repositories match the baseline (ruling R2: the baseline is root's `0600`, so it is checked through the connection, not read); a refusal names the change, a missing baseline, or what else it refused for. Then the build user's own lines, indented, as in [`session`](#factoryctl-session): `claude login`, `organisation policy` (no Team or Enterprise organisation's policy for the sessions' token, read from the files `claude doctor` writes in the build's unit, decision 19), `gh login`, `signing`, `deploy key <repo>` (`ssh -T` through the host alias `[home] deploy_keys` names for each repository), and the build's `[doctor] checks` (B9) |
 
 The root half, before it:
 

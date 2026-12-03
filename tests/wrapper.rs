@@ -895,10 +895,17 @@ fn no_other_login() {
 const GREETING: &str =
     "Hi x! You've successfully authenticated, but GitHub does not provide shell access.\n";
 
+/// What Claude Code 2.1.330's `claude doctor` printed on its remote settings line in a one-shot
+/// run, with the owner's real token, after the fetch had written its files (2026-12-02).
+const CHECKING: &str =
+    "Managed settings (remote): checking… (fetch in progress; re-run in a moment)\n";
+
 /// Every check passes.
 fn all_pass(argv: &str) -> Ans {
     if argv == "claude auth status" {
         Ans::Code(0, LOGGED_IN)
+    } else if argv == "claude doctor" {
+        Ans::Org(Org::Empty, 0, CHECKING)
     } else if argv == "gh api user" {
         Ans::Code(0, "{\"login\":\"session-bot\",\"id\":1}\n")
     } else if argv.starts_with("ssh ") {
@@ -914,6 +921,7 @@ fn doctor_lines_and_code() {
     let cfg = fixture_build(tmp.path());
     let pass = [
         "✓ claude login",
+        "✓ organisation policy",
         "✓ gh login",
         "✓ signing",
         "✓ deploy key Consultologist/Consultologist-Blazor",
@@ -951,38 +959,38 @@ fn doctor_lines_and_code() {
             "gh fails with nothing said",
             &[("gh api user", Ans::Code(1, ""))],
             1,
-            vec![(1, "✗ gh login [unclear]: ")],
+            vec![(2, "✗ gh login [unclear]: ")],
         ),
         (
             "gh exits 0 with no answer",
             &[("gh api user", Ans::Code(0, ""))],
             1,
-            vec![(1, "✗ gh login [unclear]: ")],
+            vec![(2, "✗ gh login [unclear]: ")],
         ),
         (
             "gh exits 0 with a blank login",
             &[("gh api user", Ans::Code(0, r#"{"login": " "}"#))],
             1,
-            vec![(1, "✗ gh login [unclear]: ")],
+            vec![(2, "✗ gh login [unclear]: ")],
         ),
         // 0.2.0, Task 14: the login must be gate.session_account, whose receipts count.
         (
             "gh answers another login",
             &[("gh api user", Ans::Code(0, r#"{"login": "someone-else"}"#))],
             1,
-            vec![(1, "✗ gh login [failed]: ")],
+            vec![(2, "✗ gh login [failed]: ")],
         ),
         (
             "gh answers the owner's login",
             &[("gh api user", Ans::Code(0, r#"{"login": "owner"}"#))],
             1,
-            vec![(1, "✗ gh login [failed]: ")],
+            vec![(2, "✗ gh login [failed]: ")],
         ),
         (
             "gh answers the session account in other letters",
             &[("gh api user", Ans::Code(0, r#"{"login": "Session-Bot"}"#))],
             0,
-            vec![(1, "✓ gh login")],
+            vec![(2, "✓ gh login")],
         ),
         // 0.2.0, Task 15: stdout and stderr apart, read as the driver reads its own.
         (
@@ -996,7 +1004,7 @@ fn doctor_lines_and_code() {
                 ),
             )],
             1,
-            vec![(1, "✗ gh login [rejected]: ")],
+            vec![(2, "✗ gh login [rejected]: ")],
         ),
         (
             "gh: no network (gh 2.46.0, no DNS)",
@@ -1009,13 +1017,13 @@ fn doctor_lines_and_code() {
                 ),
             )],
             1,
-            vec![(1, "✗ gh login [unreachable]: ")],
+            vec![(2, "✗ gh login [unreachable]: ")],
         ),
         (
             "gh: busy",
             &[("gh api user", Ans::Apart(1, "<html>", "gh: HTTP 502\n"))],
             1,
-            vec![(1, "✗ gh login [unreachable]: ")],
+            vec![(2, "✗ gh login [unreachable]: ")],
         ),
         (
             "signing fails",
@@ -1024,13 +1032,13 @@ fn doctor_lines_and_code() {
                 Ans::Code(128, "gpg failed to sign the data"),
             )],
             1,
-            vec![(2, "✗ signing [failed]: ")],
+            vec![(3, "✗ signing [failed]: ")],
         ),
         (
             "a signature that does not verify",
             &[("git verify-commit HEAD", Ans::Code(1, ""))],
             1,
-            vec![(2, "✗ signing [failed]: ")],
+            vec![(3, "✗ signing [failed]: ")],
         ),
         (
             "a key refused",
@@ -1040,7 +1048,7 @@ fn doctor_lines_and_code() {
             )],
             1,
             vec![(
-                4,
+                5,
                 "✗ deploy key Consultologist/consultologist-agents [rejected]: ",
             )],
         ),
@@ -1052,7 +1060,7 @@ fn doctor_lines_and_code() {
             )],
             1,
             vec![(
-                4,
+                5,
                 "✗ deploy key Consultologist/consultologist-agents [unclear]: ",
             )],
         ),
@@ -1064,7 +1072,7 @@ fn doctor_lines_and_code() {
             )],
             1,
             vec![(
-                7,
+                8,
                 "✗ playwright-browser [failed]: copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup",
             )],
         ),
@@ -1085,7 +1093,7 @@ fn doctor_lines_and_code() {
             )],
             1,
             vec![(
-                7,
+                8,
                 "✗ playwright-browser [unclear]: cannot run /bin/sh: No such file or directory (os error 2)",
             )],
         ),
@@ -1093,7 +1101,7 @@ fn doctor_lines_and_code() {
             "a hung gh is timed out: unreachable",
             &[("gh api user", Ans::Hang)],
             1,
-            vec![(1, "✗ gh login [unreachable]: timed out after 15 s")],
+            vec![(2, "✗ gh login [unreachable]: timed out after 15 s")],
         ),
     ];
     let mut bad = Vec::new();
@@ -1104,6 +1112,8 @@ fn doctor_lines_and_code() {
                 .map(|(_, ans)| ans.clone())
                 .unwrap_or_else(|| all_pass(argv))
         });
+        // Each row in a fresh home, as each doctor request gets.
+        let _ = fs::remove_dir_all(&cfg.build_home);
         let mut out = Vec::new();
         let got = doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
         let out = String::from_utf8(out).unwrap();
@@ -1129,6 +1139,288 @@ fn doctor_lines_and_code() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The `organisation policy` row (0.2.0, Task 7, decision 19, the owner's option A of
+/// 2026-12-02): it passes only when `claude doctor`, run in this check with the build's token and
+/// the build's home, leaves `~/.claude/remote-settings.json` a regular file that is exactly an empty
+/// JSON object and `~/.claude/remote-settings.json.synced-at` a regular file holding a time in
+/// milliseconds from just before the run to a minute after it, neither having been there before.
+/// `claude doctor`'s own lines are never read: "Loaded" with no file fails, "checking…" with the
+/// files passes. A timeout or a `claude doctor` that cannot run is `unclear`; anything else that
+/// is not the pass is `failed`.
+#[test]
+fn organisation_policy_rows() {
+    const LOADED: &str =
+        "Managed settings (remote): loaded\nOrganization policy: Loaded from api.anthropic.com\n";
+    let hour = 3_600_000;
+    let rows: Vec<(&str, Ans, Option<&str>)> = vec![
+        (
+            "the files of no policy, the line checking…",
+            Ans::Org(Org::Empty, 0, CHECKING),
+            None,
+        ),
+        (
+            "the files of no policy, nothing printed",
+            Ans::Org(Org::Empty, 0, ""),
+            None,
+        ),
+        (
+            "the files of no policy, the line saying loaded",
+            Ans::Org(Org::Empty, 0, LOADED),
+            None,
+        ),
+        (
+            "whitespace around the empty object",
+            Ans::Org(Org::Settings(" \n{ }\n\t"), 0, ""),
+            None,
+        ),
+        (
+            "a newline after the time",
+            Ans::Org(Org::Synced("TIME\n"), 0, ""),
+            None,
+        ),
+        (
+            "a time 900 ms before the run",
+            Ans::Org(Org::SyncedOffset(-900), 0, ""),
+            None,
+        ),
+        (
+            "a time 50 s ahead",
+            Ans::Org(Org::SyncedOffset(50_000), 0, ""),
+            None,
+        ),
+        (
+            "the line saying loaded, no file",
+            Ans::Org(Org::Nothing, 0, LOADED),
+            Some("[failed]: "),
+        ),
+        (
+            "no file",
+            Ans::Org(Org::Nothing, 0, CHECKING),
+            Some("[failed]: "),
+        ),
+        (
+            "a non-empty object",
+            Ans::Org(Org::Settings(r#"{"x":1}"#), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "an object with a hook",
+            Ans::Org(Org::Settings(r#"{"hooks":{}}"#), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "null",
+            Ans::Org(Org::Settings("null"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "a list",
+            Ans::Org(Org::Settings("[]"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "a string",
+            Ans::Org(Org::Settings(r#""{}""#), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "not JSON",
+            Ans::Org(Org::Settings("{"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "two objects",
+            Ans::Org(Org::Settings("{}{}"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "empty",
+            Ans::Org(Org::Settings(""), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "too large",
+            Ans::Org(Org::SettingsBig, 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "a link",
+            Ans::Org(Org::SettingsLink, 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "a folder",
+            Ans::Org(Org::SettingsDir, 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "only the settings",
+            Ans::Org(Org::OnlySettings, 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "only the time",
+            Ans::Org(Org::OnlySynced, 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "a stale time",
+            Ans::Org(Org::SyncedOffset(-hour), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "a time 2 s before the run",
+            Ans::Org(Org::SyncedOffset(-2_000), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "a time 2 minutes ahead",
+            Ans::Org(Org::SyncedOffset(120_000), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "the time a link",
+            Ans::Org(Org::SyncedLink, 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "the time not a number",
+            Ans::Org(Org::Synced("soon"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "the time negative",
+            Ans::Org(Org::Synced("-1"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "the time in seconds",
+            Ans::Org(Org::Synced("SECONDS"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "the time empty",
+            Ans::Org(Org::Synced(""), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "the time and more",
+            Ans::Org(Org::Synced("TIME 1"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "the time too large",
+            Ans::Org(Org::Synced("99999999999999999999999"), 0, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "claude doctor exits 1",
+            Ans::Org(Org::Empty, 1, ""),
+            Some("[failed]: "),
+        ),
+        (
+            "claude doctor hangs",
+            Ans::Hang,
+            Some("[unclear]: timed out after "),
+        ),
+        (
+            "claude doctor cannot run",
+            Ans::Missing,
+            Some("[unclear]: cannot run claude"),
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, ans, want) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = fixture_build(tmp.path());
+        let ans2 = ans.clone();
+        let fake = Fake::new(move |argv| {
+            if argv == "claude doctor" {
+                ans2.clone()
+            } else {
+                all_pass(argv)
+            }
+        });
+        let mut out = Vec::new();
+        let code = doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
+        let out = String::from_utf8(out).unwrap();
+        let line = out.lines().nth(1).unwrap_or("").to_string();
+        let ok = match want {
+            None => line == "✓ organisation policy" && code == 0,
+            Some(w) => line.starts_with(&format!("✗ organisation policy {w}")) && code == 1,
+        };
+        if !ok {
+            bad.push(format!("{name}: exit {code}, {line:?}"));
+        }
+        // Never the files' contents, never the token.
+        if out.contains("hooks") || out.contains("\"x\"") || out.contains(CLAUDE_TOKEN) {
+            bad.push(format!("{name}: {out}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The failure's fix names the reasons and `claude setup-token`; `claude doctor` runs once, after
+/// `claude auth status`, with the build's Claude token (never the GitHub token), the build's home
+/// as `HOME`, and a timeout.
+#[test]
+fn organisation_policy_fix_and_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let fake = Fake::new(|argv| {
+        if argv == "claude doctor" {
+            Ans::Org(Org::Settings(r#"{"x":1}"#), 0, CHECKING)
+        } else {
+            all_pass(argv)
+        }
+    });
+    let mut out = Vec::new();
+    assert_eq!(doctor(&fake, &cfg, &BARE, &tokens(), &mut out), 1);
+    let out = String::from_utf8(out).unwrap();
+    let line = out.lines().nth(1).unwrap();
+    for part in [
+        "✗ organisation policy [failed]: ",
+        "~/.claude/remote-settings.json is not an empty object",
+        "Team or Enterprise organisation",
+        "did not finish",
+        "claude setup-token",
+    ] {
+        assert!(line.contains(part), "{part:?} not in {line:?}");
+    }
+    let calls = fake.calls.borrow();
+    let argvs: Vec<&str> = calls.iter().map(|c| c.argv.as_str()).collect();
+    assert_eq!(&argvs[..2], ["claude auth status", "claude doctor"]);
+    let c = &calls[1];
+    assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
+    assert_eq!(c.var("GH_TOKEN"), None);
+    assert_eq!(c.var("HOME"), Some(cfg.build_home.to_str().unwrap()));
+    assert!(c.timeout.is_some());
+    assert_eq!(argvs.iter().filter(|a| **a == "claude doctor").count(), 1);
+}
+
+/// Either file there before `claude doctor` runs fails the row, and `claude doctor` is not run.
+#[test]
+fn organisation_policy_files_there_before() {
+    for name in ["remote-settings.json", "remote-settings.json.synced-at"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = fixture_build(tmp.path());
+        let dir = cfg.build_home.join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(name), "{}").unwrap();
+        let fake = Fake::new(all_pass);
+        let mut out = Vec::new();
+        assert_eq!(doctor(&fake, &cfg, &BARE, &tokens(), &mut out), 1);
+        let out = String::from_utf8(out).unwrap();
+        let line = out.lines().nth(1).unwrap();
+        assert!(
+            line.starts_with("✗ organisation policy [failed]: ")
+                && line.contains(&format!("~/.claude/{name} was there before")),
+            "{name}: {line}"
+        );
+        assert!(!fake.argvs().iter().any(|a| a == "claude doctor"), "{name}");
+    }
 }
 
 #[test]
@@ -1213,7 +1505,7 @@ fn doctor_total_bounded() {
     assert!(out.lines().all(|l| l.starts_with("✗ ")), "{out}");
     assert!(out.contains(": timed out after "), "{out}");
     assert!(out.contains(": not run: "), "{out}");
-    assert_eq!(out.lines().count(), 7 + 8, "{out}");
+    assert_eq!(out.lines().count(), 8 + 8, "{out}");
 }
 
 // ---- the real runner ----
@@ -2927,12 +3219,18 @@ fn doctor_gets_the_same_home() {
     let claude = find("claude auth status");
     assert_eq!(claude.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
     assert_eq!(claude.var("GH_TOKEN"), None);
+    // The organisation policy's `claude doctor` (0.2.0, Task 7): the Claude token, in this home.
+    let org = find("claude doctor");
+    assert_eq!(org.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
+    assert_eq!(org.var("GH_TOKEN"), None);
+    assert_eq!(org.var("HOME"), Some(home.to_str().unwrap()));
+    assert!(w.out.contains("✓ organisation policy\n"), "{}", w.out);
     let gh = find("gh api user");
     assert_eq!(gh.var("GH_TOKEN"), Some(GH_TOKEN));
     assert_eq!(gh.var("CLAUDE_CODE_OAUTH_TOKEN"), None);
     for c in calls.iter() {
         let tokened = c.var("GH_TOKEN").is_some() || c.var("CLAUDE_CODE_OAUTH_TOKEN").is_some();
-        let allowed = std::ptr::eq(c, claude) || std::ptr::eq(c, gh);
+        let allowed = std::ptr::eq(c, claude) || std::ptr::eq(c, org) || std::ptr::eq(c, gh);
         assert!(!tokened || allowed, "{} has a token", c.argv);
     }
     assert!(

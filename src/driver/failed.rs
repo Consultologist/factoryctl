@@ -531,19 +531,7 @@ fn stop_with(d: &Driver, run: &mut Run, reason: OwnerReason, detail: String) -> 
 /// The names `doctor`'s build-user side gives its checks, as this config makes them: only these
 /// are ever shown from its lines.
 fn known_checks(d: &Driver) -> Vec<String> {
-    let mut names: Vec<String> = ["claude login", "gh login", "signing"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    names.extend(
-        d.cfg
-            .home
-            .deploy_keys
-            .iter()
-            .map(|(full, _)| format!("deploy key {full}")),
-    );
-    names.extend(d.cfg.doctor_checks.iter().map(|c| c.name.clone()));
-    names
+    super::login::expected_rows(d.cfg)
 }
 
 /// The names of `lines`' failed checks (`✗ <name> [<why>]: …`, or `✗ <name>: …` as before

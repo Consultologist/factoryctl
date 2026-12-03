@@ -16,7 +16,9 @@ use crate::events::{OwnerReason, WaitWhy};
 use crate::session::{DoctorFailure, DoctorRowReason, SessionReply, SessionRun};
 use crate::state::DriverStatus;
 
-/// Task 7's row (built after Task 13): read by its name when it is there, never required.
+/// Task 7's row: the sessions' Claude account brings no organisation policy (decision 19). The
+/// build user's `doctor` always makes it, right after `claude login`, so it is expected like the
+/// others: an answer without it is not read.
 pub const ORGANISATION_POLICY: &str = "organisation policy";
 
 /// How many `unclear` answers in a row stop the run.
@@ -35,10 +37,11 @@ pub enum LoginVerdict {
     Unclear(String),
 }
 
-/// The rows the build user's `doctor` makes for `cfg`, in its order: `claude login`, `gh
-/// login`, `signing`, one `deploy key <repo>` per repository, then the `[doctor] checks`.
+/// The rows the build user's `doctor` makes for `cfg`, in its order: `claude login`,
+/// `organisation policy`, `gh login`, `signing`, one `deploy key <repo>` per repository, then the
+/// `[doctor] checks`.
 pub fn expected_rows(cfg: &BuildConfig) -> Vec<String> {
-    let mut rows: Vec<String> = ["claude login", "gh login", "signing"]
+    let mut rows: Vec<String> = ["claude login", ORGANISATION_POLICY, "gh login", "signing"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -97,7 +100,7 @@ fn parse_line(line: &str) -> Option<(&str, Option<DoctorRowReason>)> {
 }
 
 /// The verdict on the build user's answer `lines`, exit `code`, for the rows `expected` (the
-/// config's, [`expected_rows`]); [`ORGANISATION_POLICY`] is read when it is there. The answer is
+/// config's, [`expected_rows`], [`ORGANISATION_POLICY`] among them). The answer is
 /// taken only when it has each expected row exactly once, no other line, and an exit code of 0
 /// when every row passed and 1 otherwise; else it is `Unclear`. Then, in this order:
 /// 1. any `rejected`, or a `failed` `signing`, `claude login`, `gh login` or `organisation
@@ -119,7 +122,7 @@ pub fn judge_login(lines: &[String], code: i32, expected: &[String]) -> LoginVer
         let Some((name, why)) = parse_line(line) else {
             return malformed();
         };
-        let known = expected.iter().any(|e| e == name) || name == ORGANISATION_POLICY;
+        let known = expected.iter().any(|e| e == name);
         if !known || rows.iter().any(|(n, _)| *n == name) {
             return malformed();
         }

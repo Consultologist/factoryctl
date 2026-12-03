@@ -25,6 +25,92 @@ pub enum Ans {
     Hang,
     /// Cannot be started: no such program.
     Missing,
+    /// `claude doctor` (0.2.0, Task 7): leaves what [`Org`] says in `~/.claude/` of the `HOME`
+    /// it was given, then exits with this code, having printed this.
+    Org(Org, i32, &'static str),
+}
+
+/// What a fake `claude doctor` leaves in `~/.claude/`: `remote-settings.json` and
+/// `remote-settings.json.synced-at`, as Claude Code 2.1.330 wrote them with a Max account's token
+/// (2026-12-02: `{}` and a time in milliseconds), or something else.
+#[derive(Clone, Copy, Debug)]
+pub enum Org {
+    /// `{}` and the time now: no organisation policy.
+    Empty,
+    /// `remote-settings.json` holds this; the time is now.
+    Settings(&'static str),
+    /// `remote-settings.json.synced-at` holds this, with `TIME` the time now in milliseconds and
+    /// `SECONDS` in seconds; the settings are `{}`.
+    Synced(&'static str),
+    /// `{}`, and the time now moved by this many milliseconds.
+    SyncedOffset(i64),
+    /// Neither file.
+    Nothing,
+    /// Only `remote-settings.json` (`{}`).
+    OnlySettings,
+    /// Only the time.
+    OnlySynced,
+    /// `remote-settings.json` a link to a file holding `{}`.
+    SettingsLink,
+    /// The time a link to a file holding it.
+    SyncedLink,
+    /// A folder at `remote-settings.json`.
+    SettingsDir,
+    /// `remote-settings.json` an empty object padded with spaces past 64 KiB.
+    SettingsBig,
+}
+
+/// The milliseconds since the epoch, now.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Leaves what `org` says in `<home>/.claude/`.
+pub fn leave_org(home: &Path, org: Org) {
+    let dir = home.join(".claude");
+    fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("remote-settings.json");
+    let synced = dir.join("remote-settings.json.synced-at");
+    let now = now_ms().to_string();
+    let (s, t): (Option<String>, Option<String>) = match org {
+        Org::Empty => (Some("{}".into()), Some(now)),
+        Org::Settings(text) => (Some(text.into()), Some(now)),
+        Org::Synced(text) => (
+            Some("{}".into()),
+            Some(
+                text.replace("TIME", &now)
+                    .replace("SECONDS", &(now_ms() / 1000).to_string()),
+            ),
+        ),
+        Org::SyncedOffset(ms) => (Some("{}".into()), Some((now_ms() + ms).to_string())),
+        Org::Nothing => (None, None),
+        Org::OnlySettings => (Some("{}".into()), None),
+        Org::OnlySynced => (None, Some(now)),
+        Org::SettingsLink => {
+            fs::write(dir.join("elsewhere.txt"), "{}").unwrap();
+            std::os::unix::fs::symlink("elsewhere.txt", &settings).unwrap();
+            (None, Some(now))
+        }
+        Org::SyncedLink => {
+            fs::write(dir.join("elsewhere.txt"), &now).unwrap();
+            std::os::unix::fs::symlink("elsewhere.txt", &synced).unwrap();
+            (Some("{}".into()), None)
+        }
+        Org::SettingsDir => {
+            fs::create_dir_all(&settings).unwrap();
+            (None, Some(now))
+        }
+        Org::SettingsBig => (Some(format!("{{{}}}", " ".repeat(70 * 1024))), Some(now)),
+    };
+    if let Some(s) = s {
+        fs::write(&settings, s).unwrap();
+    }
+    if let Some(t) = t {
+        fs::write(&synced, t).unwrap();
+    }
 }
 
 /// One call: `run` (inherited output) or `capture` (with its timeout), with the variables it
@@ -89,6 +175,7 @@ impl Runner for Fake {
         });
         match (self.answer)(&argv) {
             Ans::Code(c, _) | Ans::Apart(c, ..) => Ok(c),
+            Ans::Org(_, c, _) => Ok(c),
             Ans::Hang => Err(io::Error::other("a run with no timeout would hang")),
             Ans::Missing => Err(io::Error::from_raw_os_error(2)),
         }
@@ -110,7 +197,22 @@ impl Runner for Fake {
             stdin: env.stdin.clone(),
             stdin_bytes: env.stdin.as_ref().and_then(|p| fs::read(p).ok()),
         });
+        let home = env
+            .vars
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == "HOME")
+            .map(|(_, v)| PathBuf::from(v));
         Ok(match (self.answer)(&argv) {
+            Ans::Org(org, code, out) => {
+                if let Some(home) = home {
+                    leave_org(&home, org);
+                }
+                Captured::Exited {
+                    code,
+                    output: out.as_bytes().to_vec(),
+                }
+            }
             Ans::Code(code, out) => Captured::Exited {
                 code,
                 output: out.as_bytes().to_vec(),

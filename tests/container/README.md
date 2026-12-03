@@ -278,6 +278,23 @@ it. The stub's actions print what the session sees of `/etc/claude-code`.
   manager. Each must be refused, with no crontab or `at` job left. The user manager, lingering and
   the system bus are the 0.2.0 plan's Task 17.
 
+## The organisation policy row (0.2.0, Task 7: OP1 to OP6)
+
+The stub's `claude doctor` writes `~/.claude/remote-settings.json` as `{}` and
+`~/.claude/remote-settings.json.synced-at` as the time in milliseconds, as Claude Code 2.1.330 did
+with a Max account's token (2026-12-02), and prints the `checking…` line; the word in
+`/etc/stub-claude-doctor` changes that. The build user's `doctor` over the socket:
+
+- **OP1** the stub's own answer: `✓ organisation policy`.
+- **OP2** `object` (`{"x":1}`): `✗ organisation policy [failed]: ~/.claude/remote-settings.json is not
+  an empty object`, the content not printed, the fix naming a Team or Enterprise policy, a fetch that
+  did not finish, and `claude setup-token`.
+- **OP3** `none` (no file; the stub prints `Organization policy: Loaded from api.anthropic.com`):
+  `[failed]`, the file missing. The line's wording is not read.
+- **OP4** `stale` (a time an hour old): `[failed]`.
+- **OP5** `link` (`remote-settings.json` a link to a file holding `{}`): `[failed]`.
+- **OP6** the next `doctor` passes again: each unit's home is fresh, so the last run's files are gone.
+
 ## The login check's rows (0.2.0, Task 15: G1 to G4)
 
 With the image's own `gh` and OpenSSH, no network (nothing is added to the image): their words are

@@ -18,6 +18,7 @@ use crate::config::{
     BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_only,
     template_dir_in,
 };
+use crate::driver::ORGANISATION_POLICY;
 use crate::service::home::{
     CLAUDE_TOKEN_ID, GH_TOKEN_ID, SIGNING_KEY_ID, SYSTEM_TOOLS, SessionEnv, Tools,
     check_tool_owned_by, fill_home, home_is_private, place_credentials,
@@ -67,6 +68,8 @@ pub const DOCTOR_BUDGET: Duration = Duration::from_secs(100);
 
 /// Each doctor check's own limit (the signing check's steps share theirs).
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(15);
+/// `claude doctor`'s, for the `organisation policy` row: 2.1.330 took about a second (2026-12-02).
+const ORG_POLICY_TIMEOUT: Duration = Duration::from_secs(30);
 const GH_TIMEOUT: Duration = Duration::from_secs(15);
 const SIGN_INIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGN_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1484,8 +1487,65 @@ fn signing(r: &dyn Runner, git: &str, b: &mut Budget) -> Option<Found> {
     found
 }
 
+/// The `organisation policy` row (0.2.0, Task 7; decision 19, option A): `claude doctor` run once
+/// with the build's Claude token and `home` as `HOME`, then the files its fetch wrote judged by
+/// [`org_policy`](crate::service::org_policy); its output is never read. Either file there before
+/// fails without running it. A run that times out, cannot start or is not run for the budget is
+/// `unclear`; any other result but the pass is `failed`.
+fn organisation_policy(
+    r: &dyn Runner,
+    tools: &Tools,
+    session: &SessionEnv,
+    home: &Path,
+    creds: &str,
+    b: &mut Budget,
+) -> Row {
+    use crate::service::org_policy::{Finding, absent_before, judge_files, now_ms};
+    let fix = format!(
+        "a Team or Enterprise organisation's policy may be in force for the sessions' token (the \
+         credential {CLAUDE_TOKEN_ID}, {creds}/{CLAUDE_TOKEN_ID}), and it would outrank the \
+         build's managed settings; or Claude Code's fetch of it did not finish while `claude \
+         doctor` ran. A Max or Pro account's token from `claude setup-token` brings none"
+    );
+    let found = |f: Finding| match f {
+        Finding::Fails(what) => (DoctorRowReason::Failed, format!("{what}. {fix}")),
+        Finding::CannotCheck(why) => (DoctorRowReason::Unclear, why),
+    };
+    absent_before(home).map_err(found)?;
+    let clock = || {
+        (
+            DoctorRowReason::Unclear,
+            "the clock is before 1970: the fetch's time cannot be judged".to_string(),
+        )
+    };
+    let before = now_ms().ok_or_else(clock)?;
+    let env = ChildEnv::system()
+        .with(CLAUDE_TOKEN_VAR, session.claude_token.as_str())
+        .with("HOME", home.as_os_str());
+    let got = b.capture(
+        r,
+        Path::new("/"),
+        &words(&[tools.claude, "doctor"]),
+        &env,
+        ORG_POLICY_TIMEOUT,
+    );
+    match got {
+        Some(Step::Ran(0, _)) => {}
+        Some(Step::Ran(code, _)) => {
+            return Err((
+                DoctorRowReason::Failed,
+                format!("claude doctor exited {code}. {fix}"),
+            ));
+        }
+        other => return Err(unfinished(other, DoctorRowReason::Unclear)),
+    }
+    let now = now_ms().ok_or_else(clock)?;
+    judge_files(home, before, now).map_err(found)
+}
+
 /// The build user's side of `doctor`, in the same fresh home as a session (the wrapper filled
-/// it and placed the credentials first): Claude Code's login with the long-lived token, `gh`'s
+/// it and placed the credentials first): Claude Code's login with the long-lived token, no
+/// organisation policy for that token ([`organisation_policy`], 0.2.0, Task 7), `gh`'s
 /// with `GH_TOKEN`, signing with the imported key, each repository's deploy key (`ssh -T`
 /// through its configured host alias, from the template's `.ssh/config`), and the build's
 /// `[doctor] checks`. Each tool is run from `tools`, with `PATH` the system's ([`SYSTEM_PATH`]);
@@ -1551,6 +1611,16 @@ pub fn doctor(
          right kind, not that the account accepts it"
     );
     report(out, "claude login", judge(got, &claude_logged_in, &fix));
+
+    let row = organisation_policy(
+        r,
+        tools,
+        session,
+        &cfg.build_home,
+        &creds.to_string(),
+        &mut b,
+    );
+    report(out, ORGANISATION_POLICY, row);
 
     // `gh api user` with the token: it must answer with the account's login. Not `gh auth
     // status`, which gh 2.46.0 (Ubuntu 26.04's) exits 0 on with an invalid token (container

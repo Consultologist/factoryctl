@@ -130,53 +130,49 @@ fn login_check_rows() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// Task 7's `organisation policy` row, read by its name when it is there: any non-pass is
-/// `failed` (a stop), its timeout or a check that cannot run `unclear`; never required, never
-/// twice.
+/// Task 7's `organisation policy` row, required as every row the build user's `doctor` makes:
+/// any non-pass is `failed` (a stop), its timeout or a check that cannot run `unclear`; an answer
+/// without it, or with it twice, is not read.
 #[test]
 fn organisation_policy_row() {
-    let with = |line: &str| {
-        let mut l = answer(&[]);
-        l.push(line.to_string());
-        l
-    };
+    assert!(expected().iter().any(|r| r == ORGANISATION_POLICY));
     assert_eq!(
-        judge_login(&with(&format!("✓ {ORGANISATION_POLICY}")), 0, &expected()),
+        judge_login(&answer(&[]), 0, &expected()),
         LoginVerdict::Pass
     );
     assert_eq!(
-        judge_login(
-            &with(&format!("✗ {ORGANISATION_POLICY} [failed]: x")),
-            1,
-            &expected()
-        ),
+        judge_login(&answer(&[(ORGANISATION_POLICY, "failed")]), 1, &expected()),
         LoginVerdict::Stop("organisation policy failed".into())
     );
     assert_eq!(
-        judge_login(
-            &with(&format!(
-                "✗ {ORGANISATION_POLICY} [unclear]: timed out after 15 s"
-            )),
-            1,
-            &expected()
-        ),
+        judge_login(&answer(&[(ORGANISATION_POLICY, "unclear")]), 1, &expected()),
         LoginVerdict::Unclear("organisation policy unclear".into())
     );
-    let mut twice = with(&format!("✓ {ORGANISATION_POLICY}"));
+    let without: Vec<String> = answer(&[])
+        .into_iter()
+        .filter(|l| l != &format!("✓ {ORGANISATION_POLICY}"))
+        .collect();
+    assert_eq!(without.len(), expected().len() - 1);
+    assert!(matches!(
+        judge_login(&without, 0, &expected()),
+        LoginVerdict::Unclear(_)
+    ));
+    let mut twice = answer(&[]);
     twice.push(format!("✓ {ORGANISATION_POLICY}"));
     assert!(matches!(
         judge_login(&twice, 0, &expected()),
         LoginVerdict::Unclear(_)
     ));
     // Its only words are failed and unclear.
-    assert!(matches!(
-        judge_login(
-            &with(&format!("✗ {ORGANISATION_POLICY} [rejected]: x")),
-            1,
-            &expected()
-        ),
-        LoginVerdict::Unclear(_)
-    ));
+    for word in ["rejected", "unreachable"] {
+        assert!(
+            matches!(
+                judge_login(&answer(&[(ORGANISATION_POLICY, word)]), 1, &expected()),
+                LoginVerdict::Unclear(_)
+            ),
+            "{word}"
+        );
+    }
 }
 
 /// An answer that is not exactly the config's rows is `unclear`, whatever it holds: a missing,
@@ -215,10 +211,10 @@ fn answers_not_read() {
     ));
     cases.push(("an unknown word", answer(&[("gh login", "busy")]), 1));
     let mut old = all.clone();
-    old[1] = format!("✗ gh login: {FIX}");
+    old[2] = format!("✗ gh login: {FIX}");
     cases.push(("the format before 0.2.0", old, 1));
     let mut no_space = all.clone();
-    no_space[1] = "✓gh login".into();
+    no_space[2] = "✓gh login".into();
     cases.push(("no space after the mark", no_space, 0));
     cases.push(("nothing at all", vec![], 0));
     for (name, lines, code) in cases {

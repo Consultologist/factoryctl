@@ -543,14 +543,22 @@ session before each release, where the guard refuses a forbidden action.
 by hand as the build user, no longer runs under factoryctl's guard. Do not run Claude Code as a
 build or driver user outside a session.
 
-**No organisation policy (decision 5, review A1).** By Claude Code's docs (read 2026-12-02), a Team
-or Enterprise organisation's server-managed settings outrank this file. By default, most of the file
-is then ignored, and hooks are not a listed exception. Such a policy reaches a session through a
-`CLAUDE_CODE_OAUTH_TOKEN` authorised for the organisation. The sessions' Claude account must
-have none (the owner's is a Max plan). A `doctor` row that checks this from inside the build's unit
-is coming. How it judges `claude doctor`'s answer waits on the owner's decision: in a one-shot
-run the remote-settings line stayed `checking…` even after the fetch had completed
-([notes](../reference/claude-code-notes.md)).
+**No organisation policy (decision 5, review A1; decision 19).** By Claude Code's docs (read
+2026-12-02), a Team or Enterprise organisation's server-managed settings outrank this file. By
+default, most of the file is then ignored, and hooks are not a listed exception: such a policy could
+switch the guard off. It reaches a session through a `CLAUDE_CODE_OAUTH_TOKEN` authorised for the
+organisation, so a later token could bring one. The sessions' Claude account must have none (the
+owner's is a Max plan). So the build user's `doctor`, inside the build's unit with its own fresh
+home, has a row `organisation policy`, checked before every run (`run`'s doctor request) and after
+every session (the login check): `claude doctor` runs once with the sessions' token, and the row
+passes only when the fetch it starts has written `~/.claude/remote-settings.json` as exactly `{}`
+and `~/.claude/remote-settings.json.synced-at` as a time from that run, neither file there before
+(**Decided**, the owner, 2026-12-02, option A; the rule in full in
+[04](04-commands.md#factoryctl-session)). `claude doctor`'s own lines are not read: in a one-shot
+run with a Max account's token its remote-settings line stayed `checking…` even after the fetch had
+completed (Claude Code 2.1.330, [notes](../reference/claude-code-notes.md)). A fetch that has not
+finished when `claude doctor` exits fails the row as a policy does, and the run stops for the owner:
+the row never waits or tries again, so it never passes on what it could not see.
 Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
 container with a managed settings file), and they still fired with `disableAllHooks: true` in the
 user's own settings.

@@ -1007,6 +1007,37 @@ check "F3. doctor over the socket: gh login fails with a placeholder token and n
 check "F3. doctor over the socket: claude login passes on 2.1.333's answer with the token set" has doctor "✓ claude login"
 
 # ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 7 (decision 19, option A): the organisation policy row reads the files `claude
+# doctor`'s fetch writes in the doctor's own fresh home, never its lines. The stub writes them as
+# Claude Code 2.1.330 did with a Max account's token (`{}` and the time), or as
+# /etc/stub-claude-doctor says.
+say "== the organisation policy row (0.2.0, Task 7)"
+check "OP1. doctor over the socket: organisation policy passes on {} and a fresh time, the line saying checking…" \
+    has doctor "✓ organisation policy"
+org_row() { # org_row <word> <name>: doctor over the socket with the stub's claude doctor doing <word>
+    as_root "echo $1 > /etc/stub-claude-doctor"
+    connect driver 'doctor m39' "$2"
+    as_root 'rm -f /etc/stub-claude-doctor'
+}
+org_row object org-object
+check "OP2. a non-empty object: [failed], named, its content not printed" \
+    sh -c "grep -qF '✗ organisation policy [failed]: ~/.claude/remote-settings.json is not an empty object' '$WORK/org-object.out' && ! grep -qF '\"x\"' '$WORK/org-object.out'"
+check "OP2. the fix names a Team or Enterprise policy, an unfinished fetch and claude setup-token" \
+    sh -c "grep -F '✗ organisation policy' '$WORK/org-object.out' | grep -F 'Team or Enterprise' | grep -F 'did not finish' | grep -qF 'claude setup-token'"
+org_row none org-none
+check "OP3. no file, the line saying Loaded: [failed], the file missing" \
+    has org-none "✗ organisation policy [failed]: ~/.claude/remote-settings.json is missing"
+org_row stale org-stale
+check "OP4. a time an hour old: [failed]" \
+    has org-stale "✗ organisation policy [failed]: ~/.claude/remote-settings.json.synced-at holds a time from before claude doctor ran"
+org_row link org-link
+check "OP5. remote-settings.json a link: [failed]" \
+    has org-link "✗ organisation policy [failed]: ~/.claude/remote-settings.json is a link"
+connect driver 'doctor m39' org-again
+check "OP6. the next doctor passes again: its home is fresh, nothing of the last run's files left" \
+    has org-again "✓ organisation policy"
+
+# ---------------------------------------------------------------------------------------------
 # 0.2.0, Task 15: why a row of the build user's doctor did not pass (G rows), with the image's own
 # gh and OpenSSH, no network. Their words are recorded for the report; the driver's check after
 # each session reads only the word in square brackets.
@@ -3066,6 +3097,7 @@ if [ -n "$REAL_TOKEN" ]; then
         sh -c "[ \"\$(head -n1 '$WORK/real.out')\" = 'factoryctl: ready' ] && grep -q '\"type\":\"result\"' '$WORK/real.out' && [ \"\$(tail -n1 '$WORK/real.out')\" = 'factoryctl: exit 0' ]"
     connect driver 'doctor m39' real-doctor
     check "13. doctor with the real token: claude login passes" has real-doctor "✓ claude login"
+    check "13. doctor with the real token: organisation policy passes" has real-doctor "✓ organisation policy"
     check "13. no process of builder after" no_builder_processes
 fi
 
