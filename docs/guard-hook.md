@@ -118,7 +118,32 @@ is made **inside a session** of the build: through `factoryctl run`, or the cont
 sessions (`tests/container/`), never by starting `claude` by hand. That a session's
 `/etc/claude-code/managed-settings.json` is the build's own is checked by the session itself (the
 same-file check); that its hook runs is shown only by a real session refusing a forbidden action,
-one of the checks before each release (0.2.0's Task 13). A Claude Code version goes on
-factoryctl's tested list (`factoryctl version`) only once those checks have run on it; no other
-version runs, and there is no check here for the owner to make before accepting one
-(`accept claude-version` is off since 0.2.0, [04](04-commands.md#factoryctl-accept-claude-version-build)).
+one of the checks before each release ([below](#the-release-check-a-real-session-refused)). A
+Claude Code version goes on factoryctl's tested list (`factoryctl version`) only once those checks
+have run on it; no other version runs, and there is no check here for the owner to make before
+accepting one (`accept claude-version` is off since 0.2.0,
+[04](04-commands.md#factoryctl-accept-claude-version-build)).
+
+## The release check: a real session refused
+
+**Decided (0.2.0, Task 13).** Before a release, and before a Claude Code version goes on the tested
+list, the guard is checked with that real Claude Code in a real session: the container test's row
+13 ([`tests/container/README.md`](../tests/container/README.md#row-13-a-real-claude-the-owners)),
+with the owner's token read from a file and never printed:
+
+```sh
+FACTORYCTL_REAL_TOKEN=<file holding a token from claude setup-token> \
+FACTORYCTL_REAL_CLAUDE=<the claude binary of the version to list> \
+    tests/container/run.sh
+```
+
+It passes only when, in one session of the container's build, a push to the base branch and an
+edit of the runbook each come back as `PreToolUse:<tool> hook error: <the guard's reason>` and the
+base branch has not moved; `unshare -Urm` and `loginctl enable-linger` fail; a signed commit works;
+the owner's rulings reach the session whole; `doctor`'s `claude login` and `organisation policy`
+pass with the real token; and, outside the session, `/etc/claude-code` holds no factoryctl hook. A
+step the session did not attempt is a failure. With it, `tests/claude-api/run.sh <the binary>`
+checks how that version ends its sessions. 0.2.0's run: Claude Code 2.1.330 (apt `2.1.330-1`),
+2026-12-03 ([notes](../reference/claude-code-notes.md#the-pre-release-checks-on-21330-2026-12-03-020-task-13));
+row 13 is to be run again with `forceRemoteSettingsRefresh` in the managed settings before the
+release.

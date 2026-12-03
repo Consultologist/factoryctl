@@ -329,14 +329,14 @@ A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`; the build server s
 - **Never set it to `0` to make a program work,** such as Chromium's sandbox: that weakens every
   account.
 
-`1` does not prove that the setting alone stops a cover: an AppArmor profile can still allow namespaces to the
-programs it names (an `aa-exec` profile, a container manager such as LXD: *to verify* against Ubuntu's
+`1` does not prove that the setting alone stops a cover: an AppArmor profile can still allow
+namespaces to the programs it names (an `aa-exec` profile, a container manager such as LXD: *to verify* against Ubuntu's
 own wording, which was not found on 2026-12-02; its announcement of 9 October 2023,
 `https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces`, says "unprivileged
 processes will only be able to create user namespaces if they are confined"). With the
 unit's line it no longer decides this one way (the unit's own text is compared by `doctor`'s `units`
-row). *To verify* on the server, in a real session. No `doctor` row reads the setting. `factoryctl setup` prints the check at the start of
-its step "The session units" (0.2.0).
+row). *To verify* on the server, in a real session. No `doctor` row reads the setting.
+`factoryctl setup` prints the check at the start of its step "The session units" (0.2.0).
 
 ### No user manager and no system bus in a session
 
@@ -406,7 +406,7 @@ fresh build:
 |---|---|---|
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
 | `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers` `0710` (the driver user opens a file by its name, never lists the folder; **Decided**, D10, the owner, 2026-11-26), files `0600` root | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
-| `/usr/bin/claude` | root, not writable by group or others, its folders too | Claude Code from Anthropic's `claude-code` apt package (`sudo apt install claude-code`), root-owned outside the home; the package's updates come through apt, not the tool itself |
+| `/usr/bin/claude` | root, not writable by group or others, its folders too | Claude Code from Anthropic's `claude-code` apt package, a tested version pinned with `=<version>` and held (`setup`'s step 7, [below](#claude-code)), root-owned outside the home; the package does not update itself |
 | toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions; the Playwright folder and everything in it root's and not writable by group or others, checked at every session and by `doctor` | Playwright's browsers named by `[home] playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02)); others found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 
 - **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
@@ -606,8 +606,8 @@ searching "Checks" under **Add permissions** gives "No items available"). The ga
 runs (`GET /repos/<owner>/<repo>/commits/<sha>/check-runs`). On a public repository that request
 answered `200` with no login (2026-11-29). The real driver token read it too,
 with no Checks permission, and `test success` was in the list (2026-11-29, test build
-`fctest-sandbox`). `setup` 0.2.0 asks for no Checks permission. *To verify:* whether any fine-grained token can read the
-check runs of a **private** repository.
+`fctest-sandbox`). `setup` 0.2.0 asks for no Checks permission. *To verify:* whether any
+fine-grained token can read the check runs of a **private** repository.
 
 **Interaction limits:** GitHub lists both `GET .../interaction-limits` and
 `GET .../actions/permissions/workflow` under Administration: read. With the approved driver token
@@ -630,14 +630,30 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 
 ## Claude Code
 
+- **Installed from Anthropic's `claude-code` apt package, pinned and held** (**Decided**, the
+  owner, 2026-11-28; tested versions only, 2026-12-01, 0.2.0): `setup`'s step 7 adds Anthropic's
+  key (installed only once it is checked to be that one key) and the **stable** channel's line,
+  then `sudo apt install claude-code=<apt version>` of the newest version `factoryctl version`
+  lists, and `sudo apt-mark hold claude-code`. The package puts the compiled binary at
+  `/usr/bin/claude`, root's, and does not update itself. **Never run `apt install claude-code` or
+  `apt upgrade claude-code` without `=<version>`:** naming a held package upgrades it after one
+  question and drops the hold, while a plain `apt upgrade` leaves it (seen in a container, apt
+  3.2.1, 2026-12-03, [notes](../reference/claude-code-notes.md)). A newer Claude Code runs only
+  with a factoryctl release that lists it; `run`, `doctor` and the driver before every session
+  refuse any other, naming the commands. Remove a copy left at `/usr/local/bin/claude` by 0.1.0's
+  step (`doctor`'s `tools` row shows a `!`): the session's `PATH` finds it first.
+- **One program for the whole server:** anything else that runs `claude` (another build tool, the
+  admin's own account) gets the same version. Change it only when nothing uses it, between builds.
 - **Logged in with the subscription,** through a long-lived token from `claude setup-token` in the
   credentials folder (since plan 3c, [above](#the-sessions-home-and-its-credentials)), given to
   `claude` as `CLAUDE_CODE_OAUTH_TOKEN`. With it, Claude Code 2.1.333 (the stand-in, 2026-12-01)
   answers `claude auth status` with `"loggedIn": true, "authMethod": "oauth_token",
   "apiProvider": "firstParty"`, exit 0, and with no token `"loggedIn": false, "authMethod":
   "none"`, exit 1; `doctor`'s `claude login` passes only the first (**Decided**, 0.2.0, Task 12;
-  [04](04-commands.md#factoryctl-session)). What 2.1.330, the version factoryctl is tested with,
-  answers is *to verify* (Task 13), and so is the server's own. The answer was the same for a token
+  [04](04-commands.md#factoryctl-session)). 2.1.330, the version factoryctl is tested with,
+  answers the same with a fake token against a stand-in (`tests/claude-api/`), and `claude login`
+  passed with the owner's real token in the container (row 13, 2026-12-03); the server's own run is
+  *to verify*. The answer was the same for a token
   the server refused or had revoked: a pass says a token is set and is the right kind, not that the
   account accepts it. `claude -p` draws from the same plan limits as interactive use.
 - **No other login, provider or server** (**Decided**, 0.2.0, Task 12, review C6): `authMethod`
@@ -649,10 +665,13 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   passes `claude` that environment with its two tokens set; the managed settings allow no other
   `env` name (Task 7); the template's Claude Code settings hold only reviewed keys
   ([06](06-safety.md#the-template-and-its-checks)); `--bare`, which by the plan does not read
-  `CLAUDE_CODE_OAUTH_TOKEN` (*to verify*), is refused in `claude_args`. In `-p` mode `ANTHROPIC_API_KEY` always
-  takes precedence and moves billing to the API.
-- **The model** is set in the template's `.claude/settings.json`, the only settings file sessions
-  read besides the managed settings, and since 0.2.0 the only key that file may hold.
+  `CLAUDE_CODE_OAUTH_TOKEN` (*to verify*), is refused in `claude_args`. In `-p` mode
+  `ANTHROPIC_API_KEY` always takes precedence and moves billing to the API.
+- **The model** is set in the template's `.claude/settings.json`, the only user settings file
+  sessions read besides the managed settings, and since 0.2.0 the only key that file may hold.
+  Sessions run with `--setting-sources user`, so the checkout's own `.claude/settings.json`
+  (project settings) is not read, and `**/.claude/` is a protected path besides
+  ([06](06-safety.md)).
 - **Managed settings, one set per build (0.2.0, Task 7):**
   `/etc/factoryctl/claude-code/<build>/managed-settings.json`, root `0644` in a root `0755` folder
   that holds nothing else, mounted by the build's session unit read-only over `/etc/claude-code`
@@ -661,13 +680,14 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   whose file there still holds the guard's hook: `doctor`'s `old settings` row says so, and the
   admin removes factoryctl's keys by hand, keeping their own. The file holds the guard's hook for
   every tool, with a short `timeout`, and `allowManagedHooksOnly`, `forceRemoteSettingsRefresh`
-  (Claude Code does not start without the organisation's settings, Task 13), the runbook's plugins force-enabled in `enabledPlugins`, auto
-  memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the claude.ai connectors
-  off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
-  (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`
-  rules, and `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in `env`, and only those reviewed keys. `factoryctl init settings <build>`
-  writes it ([guard-hook.md](guard-hook.md#other-managed-keys)); `permissions.deny` is not one of
-  the reviewed keys.
+  (Claude Code does not start without the organisation's settings, Task 13), the runbook's
+  plugins force-enabled in `enabledPlugins`, auto memory off (`autoMemoryEnabled: false`),
+  `syncClaudeAiPlugins: false`, the claude.ai connectors off (`disableClaudeAiConnectors: true`),
+  only the runbook's MCP servers (`allowManagedMcpServersOnly` with `allowedMcpServers`), the
+  `permissions.deny` rules, and `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in `env`, and only
+  those reviewed keys. `factoryctl init settings <build>` writes it
+  ([guard-hook.md](guard-hook.md#other-managed-keys)); `permissions.deny` is not one of the
+  reviewed keys.
 - **Only read-only MCP servers (Proposed):** the managed `allowedMcpServers` names only servers in
   the guard's `MCP_READ_SERVERS` (`github`). The guard allows a listed server's tools whose names
   start `get_`, `list_` or `search_`, which is safe only for a server whose tools so named only

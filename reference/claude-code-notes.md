@@ -253,7 +253,8 @@ Observed on a Claude Code **2.1.333** stand-in on 2026-12-01 (recorded in the 0.
 not re-run by the Task 12 implementer, who ran no real Claude Code). **2.1.330**, the version
 factoryctl is tested with, answers the same with a fake token and a temporary home, the stand-in up
 or no network at all, and `"loggedIn": false`, exit 1, with no token (`tests/claude-api/`,
-2026-12-03); the server's own version's answer is *to verify* (Task 13).
+2026-12-03). With the owner's real token, in the container (row 13, 2026-12-03), `doctor`'s
+`claude login` passed on 2.1.330; the server's own run is *to verify* (fctest).
 
 | Fact | Result | Source |
 |---|---|---|
