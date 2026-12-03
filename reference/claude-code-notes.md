@@ -213,6 +213,22 @@ fetch (no network, an invalid token) was not seen either (*to verify*, Task 13's
 the offline probe above saw only `claude doctor`'s line, not the files. The pass on the server's
 real session is *to verify* (Task 13).
 
+## A hook gets the session's environment, 2026-12-02 (0.2.0, Task 8)
+
+Against code.claude.com/docs/en/hooks.md as read on 2026-12-02, and Claude Code **2.1.330** run in a
+throwaway container from the session-test image with no network (a stand-in API on 127.0.0.1, a
+placeholder token, an unprivileged user started through `setpriv` with `env -i`).
+
+| Fact | Result | Source |
+|---|---|---|
+| A hook process inherits Claude Code's environment, apart from the `OTEL_*` exporter variables, the variables `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` strips (credential-like ones) and, under the HIPAA configuration, Anthropic credentials | confirmed | [hooks](https://code.claude.com/docs/en/hooks) |
+| A `PreToolUse` hook (matcher `*`) in `/etc/claude-code/managed-settings.json`, fired by a `Bash` tool call, saw `FACTORYCTL_BUILD=m39` when `claude -p` was started with it, and nothing when it was not (the control) | tested, 2.1.330 | |
+
+So the guard may rely on the `FACTORYCTL_BUILD` the session unit sets: the container suite's O1 shows
+the unit sets it, and this run that Claude Code hands it to the hook. `FACTORYCTL_BUILD` is not a
+credential-like name, and the session unit does not set the scrub variable (*to verify* again if
+either changes).
+
 ## `claude -p` with a file as its stdin, 2026-12-01 (0.2.0, Task 16)
 
 Observed on a Claude Code **2.1.333** stand-in on 2026-12-01, with no network and a fake token
