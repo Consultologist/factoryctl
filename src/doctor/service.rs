@@ -509,7 +509,8 @@ fn old_settings(sys: &Sys, r: &mut Report) {
     const NAME: &str = "old settings";
     let look = format!(
         "Look with: sudo cat {SERVER_MANAGED_SETTINGS}; remove factoryctl's keys from it by hand \
-         (the guard's hook and the keys docs/guard-hook.md lists), keeping your own. factoryctl's \
+         (the guard's hook and the keys /usr/share/doc/factoryctl/docs/guard-hook.md lists), \
+         keeping your own. factoryctl's \
          sessions do not read it; nothing is removed for you."
     );
     let unchecked = |r: &mut Report, why: &str| {

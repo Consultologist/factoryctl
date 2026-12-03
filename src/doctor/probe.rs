@@ -444,7 +444,7 @@ fn guard_hook(v: &Value) -> Result<(), String> {
         return Err(format!(
             "hooks.PreToolUse must hold an entry with matcher \"*\" whose hooks run the command \
              \"{GUARD_COMMAND}\" (type \"command\", onFailure \"block\", timeout 30). Write it as \
-             docs/guard-hook.md shows."
+             /usr/share/doc/factoryctl/docs/guard-hook.md shows."
         ));
     }
     let mut first_problem = None;
@@ -479,7 +479,7 @@ fn guard_hook(v: &Value) -> Result<(), String> {
         {
             problems.push(
                 "its timeout must be a number of at least 10 (seconds, well above the guard's \
-                 own 5 s; docs/guard-hook.md uses 30)"
+                 own 5 s; /usr/share/doc/factoryctl/docs/guard-hook.md uses 30)"
                     .to_string(),
             );
         }
@@ -490,7 +490,7 @@ fn guard_hook(v: &Value) -> Result<(), String> {
     }
     Err(format!(
         "hooks.PreToolUse's entry running \"{GUARD_COMMAND}\": {}. Write it as \
-         docs/guard-hook.md shows.",
+         /usr/share/doc/factoryctl/docs/guard-hook.md shows.",
         first_problem.unwrap_or_default().join("; ")
     ))
 }

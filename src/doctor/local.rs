@@ -218,7 +218,8 @@ fn process_list(sys: &Sys, r: &mut Report) {
             "process list",
             &format!(
                 "process 1 cannot be read ({e}), so /proc hides other users' processes \
-                 (the hidepid mount option). Mount /proc without hidepid: see docs/07-build-server.md."
+                 (the hidepid mount option). Mount /proc without hidepid: see \
+                 /usr/share/doc/factoryctl/docs/07-build-server.md."
             ),
         ),
     }
@@ -329,7 +330,8 @@ fn xdg(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             "XDG_STATE_HOME",
             &format!(
                 "{x} is set, and [paths] state ({}) is not under it, so the driver's state may \
-                 move. Set [paths] state under it, or unset it: see docs/05-configuration.md.",
+                 move. Set [paths] state under it, or unset it: see \
+                 /usr/share/doc/factoryctl/docs/05-configuration.md.",
                 cfg.state.display()
             ),
         ),
@@ -355,7 +357,7 @@ fn checkout_paths(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             if m.file_type().is_symlink() {
                 problems.push(format!(
                     "{} (on the path of {what}) is a link. Use the real path in the config: \
-                     see docs/05-configuration.md.",
+                     see /usr/share/doc/factoryctl/docs/05-configuration.md.",
                     so_far.display()
                 ));
                 break;

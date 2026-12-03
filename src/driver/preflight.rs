@@ -924,7 +924,8 @@ fn driver_token(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: 
         Ok(login) if login.eq_ignore_ascii_case(owner) => problems.push(format!(
             "The driver token belongs to the owner ({login}, gate.owner): the gate would hold \
              every merge on the owner's own comments. It must be a machine account's \
-             (docs/10 question 25): log the driver user's gh in with that account's token."
+             (/usr/share/doc/factoryctl/docs/10-open-questions.md, question 25): log the driver \
+             user's gh in with that account's token."
         )),
         Ok(_) => {}
         Err(e) => problems.push_transient(format!(

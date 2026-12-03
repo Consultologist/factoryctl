@@ -1699,7 +1699,8 @@ pub fn doctor(
     let found = signing(r, tools.git, &mut b);
     let fix = format!(
         "check the credential {SIGNING_KEY_ID} ({creds}/{SIGNING_KEY_ID}, an ASCII-armoured key \
-         with no passphrase) and the template's git signing settings (docs/07, Signing)"
+         with no passphrase) and the template's git signing settings \
+         (/usr/share/doc/factoryctl/docs/07-build-server.md, \"Signing\")"
     );
     let row = match found {
         Some(Found::Pass) => Ok(()),
@@ -1732,7 +1733,8 @@ pub fn doctor(
         let got = b.capture(r, root, &argv, &env, SSH_TIMEOUT);
         let fix = format!(
             "check {full}'s deploy key ({creds}/ssh/{alias}) and the host alias {alias} in the \
-             template's .ssh/config (docs/07, Git over SSH)"
+             template's .ssh/config (/usr/share/doc/factoryctl/docs/07-build-server.md, \
+             \"GitHub access\")"
         );
         // GitHub greets a working key and exits 1: it gives no shell.
         let row = match got {

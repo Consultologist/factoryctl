@@ -286,8 +286,8 @@ fn claude_step() -> Step {
     // The key is fetched into a throwaway gpg home and imported there; only when that home holds
     // exactly one public key, with Anthropic's fingerprint, and no secret key, is gpg's own export
     // of that fingerprint installed, never the download itself (review R1-10; the security
-    // review of Task 13). Each stop says why, once; the folder goes whatever happened, and the line's status is 0
-    // only when the key was installed (the last test, after the cleanup).
+    // review of Task 13). Each stop says why, once; the folder goes whatever happened, and the
+    // line's status is 0 only when the key was installed (the last test, after the cleanup).
     let key = concat!(
         "g= why=\"gpg or curl is missing: sudo apt install curl gnupg\"",
         " && command -v gpg >/dev/null && command -v curl >/dev/null",
