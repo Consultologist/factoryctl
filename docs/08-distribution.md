@@ -287,7 +287,89 @@ then upgrade, and start the builds again. The 0.1.0 package has no such check: t
 0.1.0 is checked by the new package's `preinst`, so it applies already. The release's changelog entry
 repeats this.
 
-### Upgrading from 0.1.0 to 0.2.0: each build's managed settings
+### Upgrading from 0.1.0 to 0.2.0
+
+0.2.0 changes what a build's config, its template and the server must hold. A 0.1.0 server that is
+upgraded without these steps is refused, never unguarded: a config 0.2.0 cannot load stops `run`,
+`doctor` and the guard (which then refuses every tool call), and a session is refused by its unit
+or the root step. Do them in this order. Each was checked against this branch's code; what is
+not yet built (the release's own Task 13) is marked.
+
+**Before `apt upgrade`** (0.1.0 still installed):
+
+1. **Stop every build** ([above](#upgrading-stop-every-build-first)); the new package's `preinst`
+   refuses the upgrade while a `run`, a `session` or an active session unit is found.
+2. **One build's config per server.** 0.2.0 runs only the build whose config is the only file in
+   `/etc/factoryctl/builds` (`several_builds`; `doctor`'s `one build` row): move the others' configs
+   out of the folder (keep them elsewhere).
+3. **Rename `[doctor] checks`.** 0.2.0 refuses a check whose name is not 1 to 40 characters of
+   `a-z`, `0-9` and `-` (`playwright browser` becomes `playwright-browser`), that takes one of
+   factoryctl's own row names (`claude login`, `gh login`, `signing`, `organisation policy`), or that
+   is given twice, and a check whose `fix` is more than one line or holds a control character
+   (`src/config/validate.rs`). 0.1.0 loads the new names too, so do this **before** the upgrade:
+   otherwise the config does not load after it, and the guard refuses every call until it is fixed.
+4. **Check the rest of the config against 0.2.0's new rules**, which 0.1.0 also accepts:
+   `[areas] issue_title_prefix` must follow every `{area}` with a character that is not a letter,
+   digit, `_` or `-` (such as `:`), and no area's expanded prefix may begin another's;
+   `[sessions] claude_args` may not hold `--bare` or `--input-format`; a `[home] read_only_binds`
+   source may not be `/` nor be, hold or lie in `/run`, `/var/run`, `/proc`, `/sys`, `/dev`, `/tmp`,
+   `/etc/factoryctl` or `/etc/claude-code`.
+
+**After `apt upgrade`**, before any build starts again:
+
+5. **The new required keys.** Add to the build's config (0.1.0 refuses them, so only now):
+   - `[gate] session_account`: the GitHub login of the sessions' token (the machine account), never
+     `[gate] owner`. A ruling counts as read only from a receipt this account posted.
+   - `[sessions] limit_wait_hours`: from 1 to 720, the most one area waits in all on usage limits,
+     outages and sign-in retries (fctest uses 192).
+   - `format = 2` (*to verify* when Task 13 sets it: this branch still reads `format = 1`, and
+     Task 13 makes a `format = 1` config refused with a message naming these keys).
+   - `[home] playwright_browsers_path`, only if the build uses Playwright (step 6).
+   Then `sudo factoryctl doctor <build>`'s `config` row must pass.
+6. **`PLAYWRIGHT_BROWSERS_PATH` leaves the template.** 0.1.0's docs set it in the template's
+   `.claude/settings.json` `env`; 0.2.0's root step refuses any `env` name there. Move the browsers to
+   a root-owned folder outside the build user's home (for example `/opt/ms-playwright`, nothing in it
+   writable by group or others), name it in `[home] playwright_browsers_path`, and step 9 writes it
+   into the session's unit as `PLAYWRIGHT_BROWSERS_PATH`. `doctor`'s `playwright browsers` row checks
+   it.
+7. **Trim the template** (setup's template step, 13): as the driver user, `factoryctl stage config
+   <build>`, then in the staged copy leave in `.claude/settings.json` only `model` (a string), with no
+   `env` and no `enabledPlugins` (the build's managed settings enable `[guard] plugins`); in
+   `.claude.json` only `hasCompletedOnboarding` and `projects.<checkout>.hasTrustDialogAccepted`;
+   no other `.json` file directly in `.claude/` and no `.config/anthropic/`. Then `factoryctl accept
+   config <build>` (its root half needs the admin, as before). The root step refuses any other key,
+   naming it, never its value.
+8. **Claude Code from Anthropic's apt package, a tested version, held** (setup's step 7; its new text
+   is Task 13's, *to verify* when built): 0.2.0 starts a session only when the installed `claude`
+   is one of the versions it was tested with (`factoryctl version` lists them; the `claude_version`
+   stop names the `sudo apt install claude-code=<version>` and `sudo apt-mark hold claude-code` to
+   run). Remove `/usr/local/bin/claude` (`sudo rm`) if 0.1.0's step put a copy there and nothing
+   else uses it: the session's `PATH` puts `/usr/local/bin` first.
+9. **Each build's managed settings, then its units**, in that order (below): `sudo factoryctl init
+   settings <build>`, `sudo factoryctl init units <build>` (the units gain the settings' mount,
+   `RestrictNamespaces=~user`, the user-manager lines and `PLAYWRIGHT_BROWSERS_PATH`), then `sudo
+   systemctl daemon-reload`.
+10. **SSH: only the driver user, from `localhost`** (setup's step 5). 0.2.0's `doctor` `ssh` row
+    fails unless sshd provably turns the build user away (`AllowUsers` naming only
+    `<driver>@127.0.0.1`, `<driver>@::1` or `<driver>@localhost`, or sshd not installed); a 0.1.0
+    server needs that step before `doctor` passes. Run `factoryctl setup <build>` and follow step 5:
+    it looks first, keeps a copy and prints the line that puts it back.
+11. **User namespaces** (setup's step 11, the session units): the read-only look `sysctl
+    kernel.apparmor_restrict_unprivileged_userns` applies to a server already set up too. `= 1` is
+    expected; if it is 0 or missing, see [07](07-build-server.md#user-namespaces-stay-restricted)
+    before running a build. No `doctor` row checks it.
+12. **No user manager for the build user.** 0.2.0 stops before a session while the build user
+    lingers or `user@<uid>.service` is active (`user_manager`): `sudo loginctl disable-linger
+    <builder>`, then `sudo loginctl terminate-user <builder>` (`doctor`'s `lingering` row and
+    `run`'s `user manager` check say which).
+13. **`sudo factoryctl doctor <build>`**: every row passes, then start the build again.
+
+In a build already under way, every owner comment on an unbuilt area's issue is unread again under
+0.2.0, so it needs one finished session with a receipt; if someone else ever edited or deleted one
+of those comments, the run stops (`comments_changed`) until `factoryctl accept comments <build>
+<area>`.
+
+#### Each build's managed settings
 
 0.2.0 moves the guard's hook from the server's `/etc/claude-code/managed-settings.json` into each
 build's own file, mounted in its sessions only (0.2.0's Task 7,
