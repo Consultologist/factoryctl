@@ -2296,10 +2296,20 @@ fn playwright_browsers_folder_checked_at_every_session() {
     const LEAVES: &str = "whose text leaves the folder";
     let rows: Vec<(&str, String, Option<&str>)> = vec![
         ("an absolute text inside", format!("{r}/chromium-1"), None),
+        // Fix round 4 (R3-M1): a `..` after another part is refused, even when it resolves
+        // inside (it passed in round 3).
         (
-            "a relative a/../b inside",
+            "a relative a/../b, resolving inside",
             "chromium-1/../alias".to_string(),
-            None,
+            Some(LEAVES),
+        ),
+        // Through `h -> .`: by a count of the text it never climbs above the folder, yet the
+        // kernel climbs from where `h` leads, to the top, and passes `home/builder/x`, a folder
+        // a session could replace with a link; it then resolves inside. Refused.
+        (
+            "h/h/../../ through a folder of the build user's, resolving inside",
+            "h/h/../../home/builder/x/../../../opt/ms-playwright/chromium-1".to_string(),
+            Some(LEAVES),
         ),
         (
             "an absolute link out",
@@ -2338,6 +2348,9 @@ fn playwright_browsers_folder_checked_at_every_session() {
     ];
     // A chain: the link leads to another link, outside the folder, that leads out.
     symlink(&outside, w.tmp.path().join("opt/hop")).unwrap();
+    // An alias of the folder itself, which passes; and the folder the crafted row passes.
+    symlink(".", browsers.join("h")).unwrap();
+    fs::create_dir_all(w.tmp.path().join("home/builder/x")).unwrap();
     for (name, target, part) in rows {
         let link = browsers.join("chromium-1140");
         symlink(&target, &link).unwrap();
@@ -2361,6 +2374,55 @@ fn playwright_browsers_folder_checked_at_every_session() {
         fs::remove_file(&link).unwrap();
     }
     assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    // Fix round 4: leading `..`s, counted from a link in a subfolder (`chromium-1/chrome-linux`,
+    // two levels down), then only descending.
+    let sub: Vec<(&str, &str, Option<&str>)> = vec![
+        (
+            "../sibling from a subfolder, inside",
+            "../chrome-linux/chrome",
+            None,
+        ),
+        (
+            "leading .. then down through the in-folder link alias",
+            "../../alias/chrome-linux/chrome",
+            None,
+        ),
+        (
+            "../../../x climbing out and back in",
+            "../../../ms-playwright/chromium-1",
+            Some(LEAVES),
+        ),
+        (
+            "../../x climbing past a level",
+            "../../../../opt",
+            Some(LEAVES),
+        ),
+        (
+            "a .. after a part",
+            "../chrome-linux/../chrome-linux/chrome",
+            Some(LEAVES),
+        ),
+    ];
+    for (name, target, part) in sub {
+        let link = shell.join("other");
+        symlink(target, &link).unwrap();
+        let got = w.run();
+        match part {
+            None => assert_eq!(
+                got,
+                ("factoryctl: ready\n".into(), ExitCode::SUCCESS),
+                "{name}"
+            ),
+            Some(part) => {
+                assert!(
+                    got.0.contains(&format!("other is a link to {target}")) && got.0.contains(part),
+                    "{name}: {got:?}"
+                );
+                assert_refused(&got, part);
+            }
+        }
+        fs::remove_file(&link).unwrap();
+    }
     // A link loop: refused.
     symlink("loop-b", browsers.join("loop-a")).unwrap();
     symlink("loop-a", browsers.join("loop-b")).unwrap();

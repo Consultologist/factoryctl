@@ -1265,8 +1265,8 @@ pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(),
                     return Err(format!(
                         "{what}: {} is a link to {text}, whose text leaves the folder (an \
                          absolute text must start with {} and hold no . or .., a relative one \
-                         must never climb above the folder): a session could change a path on \
-                         its way",
+                         may hold .. only at its start and must never climb above the folder): \
+                         a session could change a path on its way",
                         at.display(),
                         resolved.display()
                     ));
@@ -1313,22 +1313,19 @@ pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(),
 /// Whether a link's `text`, read in its folder `from` (relative to the browsers folder, whose
 /// resolved path is `root`), stays inside the folder by its text alone, the file system never
 /// touched: an absolute text holds no `.` or `..` part and starts, by whole components, with
-/// `root`; a relative one, applied part by part from `from`, never climbs above the folder.
+/// `root`; a relative one holds `..` only as its leading parts (empty and `.` parts ignored),
+/// and those never climb above the folder from `from`. A `..` after any other part is refused
+/// (R3-M1): that part may be a link (such as `h -> .`) the kernel follows first, so a `..` after
+/// it climbs from where the link leads, which the text cannot tell. The leading `..`s climb
+/// from the link's own real folder (the walk never follows a link), and after them the text
+/// only descends, through links in the folder each held to this same rule.
 fn link_text_inside(text: &str, from: &Path, root: &Path) -> bool {
-    let parts = || text.split('/').filter(|p| !p.is_empty());
+    let parts = || text.split('/').filter(|p| !p.is_empty() && *p != ".");
     if text.starts_with('/') {
-        return parts().all(|p| p != "." && p != "..") && Path::new(text).starts_with(root);
+        return text.split('/').all(|p| p != "." && p != "..") && Path::new(text).starts_with(root);
     }
-    let mut depth = from.components().count();
-    for part in parts() {
-        match part {
-            "." => {}
-            ".." if depth == 0 => return false,
-            ".." => depth -= 1,
-            _ => depth += 1,
-        }
-    }
-    true
+    let up = parts().take_while(|p| *p == "..").count();
+    up <= from.components().count() && parts().skip(up).all(|p| p != "..")
 }
 
 /// `path` (absolute, named `what`) exists, and it and every folder above it up to `stop` are

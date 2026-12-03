@@ -612,8 +612,10 @@ This closes the persistence gap (below).
   session and `doctor` refuse it unless the folder, the folders above it and everything in it are
   root's and not writable by group or others, and every link in it stays inside it by its text,
   read without the file system (an absolute text starts with the folder and holds no `.` or `..`;
-  a relative one never climbs above the folder, part by part), so no hop lies on a path a session
-  could change, and then resolves inside it (a link otherwise, dangling or in a loop is refused,
+  a relative one holds `..` only as its leading parts, which never climb above the folder from
+  the link's own folder, and then only descends: a `..` after another part, such as `a/../b`, is
+  refused even when it resolves inside, because a link before it, such as `h -> .`, would make the
+  kernel climb from where that link leads), so no hop lies on a path a session could change, and then resolves inside it (a link otherwise, dangling or in a loop is refused,
   naming the link and its text), so no session plants a
   browser binary a later one runs ([05](05-configuration.md#home)). Others through the template's settings (NuGet's fallback
   folder, whose setting's name is *to verify*). A
