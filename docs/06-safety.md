@@ -595,9 +595,10 @@ the key was checked against the stand-in the same day: `claude auth status` pass
 fetch answers (it needs no settings), and `claude doctor` writes `{}` and a fresh time on a 404
 (the row passes) and nothing on a 500 (exit 1 after about 17 s; the row is unclear, never a
 pass) ([notes](../reference/claude-code-notes.md#the-pre-release-checks-on-21330-2026-12-03-020-task-13)).
-An older race was found on the way, with or without the key: `claude auth status`, run first in the
-same home, may leave `remote-settings.json` there, which fails the row (open in
-[10](10-open-questions.md)). **A session's own `~/.claude/settings.json`** (Task 12's
+An older race was found on the way, with or without the key: `claude auth status`, then run first in
+the same home, may leave `remote-settings.json` there, which failed the row. Since fix round 2 the
+doctor runs `claude doctor` first and `auth status` after it, the row's rules unchanged (12 of 12
+passes on the stand-in, with and without the key; [10](10-open-questions.md)). **A session's own `~/.claude/settings.json`** (Task 12's
 M5, a session writing it mid-session) **cannot turn managed hooks off**: checked the same day, its
 `disableAllHooks`, `allowManagedHooksOnly: false` and `hooks` were all ignored, and only its `model`
 was used, which `--setting-sources user` allows anyway. The variables

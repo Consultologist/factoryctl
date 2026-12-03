@@ -835,7 +835,10 @@ fails: it means a stored login, not the token factoryctl places. **A pass means 
 is the right kind, not that the account accepts it:** 2.1.333 gave the same answer for a token the
 server refused or had revoked, and `doctor` sends no request of its own, which would use the plan's
 allowance; only a session's own request shows a refused token); `organisation policy` (0.2.0, Task
-7, decision 19: **Decided**, the owner, 2026-12-02, option A) right after it: `claude doctor` 30 s,
+7, decision 19: **Decided**, the owner, 2026-12-02, option A) printed right after it but **run
+before it** (0.2.0, Task 13, fix round 2: `claude auth status` fetches the organisation's settings too
+and may leave `remote-settings.json` in the shared home, which would fail the rule below; both run
+with the doctor's fresh home as `HOME`): `claude doctor` 30 s,
 with the same token as `CLAUDE_CODE_OAUTH_TOKEN` and the doctor's own fresh home as `HOME`, then the
 two files Claude Code's fetch of the organisation's settings writes there. When `claude doctor` ran
 (whatever its exit) and wrote neither file (nor `~/.claude`), the fetch did not happen (no network,

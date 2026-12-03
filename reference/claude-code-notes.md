@@ -342,7 +342,7 @@ file, never printed); the rest ran offline against the stand-in for `api.anthrop
   enable-linger` cannot reach the system bus. A signed commit works. Rulings on stdin (7769 bytes)
   reach the model whole. Outside a session, `/etc/claude-code` holds no factoryctl hook.
 - **The stand-in's rows:** all 38 rows of `tests/claude-api/` pass (2.1.330, apt 2.1.330-1); with
-  the `settings-…` and `doctor-…` rows below added, 48 of 48 (fix round 1).
+  the `settings-…` and `doctor-…` rows below added, 50 of 50 (fix rounds 1 and 2).
 - **`COMMENTS_QUERY`** (gh 2.46.0): it read 231 comments in 3 pages, equal to REST; the history
   test issue read as recorded; no errors; about 1 point per 6 calls. Deletion events and edit
   histories past 100 could not be tried (*to verify*, fctest).
@@ -408,8 +408,11 @@ settings, and in the same home it may leave `~/.claude/remote-settings.json` beh
 `organisation policy` row requires that neither file be there before `claude doctor` runs, so on
 such a run the row **fails** and the login check stops the run (`session_login`). Not seen with
 the real service (row 13 and the checks' doctor runs passed), where the fetch may take longer
-than `auth status`; *to verify*, and a fix is for the owner (open in
-[10](../docs/10-open-questions.md)). `claude doctor`'s line still says nothing reliable ("Managed settings
+than `auth status`. **Fixed (fix round 2):** the doctor now runs `claude doctor` first and `auth
+status` after it, in the same fresh home; rows `doctor-order-nokey` and `doctor-order-404` run that
+order twelve times each: the home was clean before `claude doctor` every time, and `organisation
+policy` and `claude login` passed 12 of 12 without the key and 12 of 12 with it
+([10](../docs/10-open-questions.md)). `claude doctor`'s line still says nothing reliable ("Managed settings
 (remote): none configured for this organization" on a 404).
 
 ## Anthropic's apt repository, and a held `claude-code`, 2026-12-03 (0.2.0, Task 13)
