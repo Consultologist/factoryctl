@@ -263,8 +263,8 @@ pub fn current_user() -> String {
 /// character other than newline and tab made visible, so printing it cannot move the cursor,
 /// rewrite the screen or reach the clipboard. A C0 character becomes its Control Pictures
 /// symbol (ESC is U+241B), DEL becomes U+2421, and a C1 character becomes `\xNN`. A character
-/// that changes how text reads without being seen ([`hidden`]: format characters, bidi controls,
-/// zero-width characters, the line and paragraph separators) becomes `\u{XXXX}`, so two texts that
+/// that changes how text reads without being seen ([`HIDDEN`]: default-ignorable code points,
+/// format characters, the line and paragraph separators, U+2800) becomes `\u{XXXX}`, so two texts that
 /// differ only by one never print alike (0.2.0, Task 14). Every view that prints such text goes
 /// through it.
 pub fn plain(text: &str) -> String {
@@ -282,32 +282,43 @@ pub fn plain(text: &str) -> String {
     out
 }
 
-/// A character that is not seen but changes how text reads or where it breaks: Unicode's format
-/// characters (Cf, bidi controls and isolates, zero-width spaces and joiners, the byte order mark,
-/// tags, ...), and U+2028 and U+2029, the line and paragraph separators.
+/// Characters that are not seen but change how text reads, hide text, or break lines, as closed
+/// ranges of code points: Unicode 16.0's `Default_Ignorable_Code_Point` (DerivedCoreProperties)
+/// and its general categories Cf (format), Zl (line separator) and Zp (paragraph separator), with
+/// U+2800 (the blank Braille pattern) added. Written from the standard as known, not generated;
+/// `accept comments` also shows where two texts first differ, so a character this table misses
+/// still cannot make a change look like none.
+pub const HIDDEN: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),   // soft hyphen
+    (0x034F, 0x034F),   // combining grapheme joiner
+    (0x0600, 0x0605),   // Arabic number signs (Cf)
+    (0x061C, 0x061C),   // Arabic letter mark
+    (0x06DD, 0x06DD),   // Arabic end of ayah (Cf)
+    (0x070F, 0x070F),   // Syriac abbreviation mark (Cf)
+    (0x0890, 0x0891),   // Arabic pound and piastre marks above (Cf)
+    (0x08E2, 0x08E2),   // Arabic disputed end of ayah (Cf)
+    (0x115F, 0x1160),   // Hangul choseong and jungseong fillers
+    (0x17B4, 0x17B5),   // Khmer inherent vowels
+    (0x180B, 0x180F),   // Mongolian variation selectors and vowel separator
+    (0x200B, 0x200F),   // zero-width space, joiners, LRM, RLM
+    (0x2028, 0x202E),   // line and paragraph separators (Zl, Zp), bidi embeddings and overrides
+    (0x2060, 0x206F),   // word joiner, invisible operators, bidi isolates, deprecated formats
+    (0x2800, 0x2800),   // Braille pattern blank
+    (0x3164, 0x3164),   // Hangul filler
+    (0xFE00, 0xFE0F),   // variation selectors
+    (0xFEFF, 0xFEFF),   // zero-width no-break space (byte order mark)
+    (0xFFA0, 0xFFA0),   // halfwidth Hangul filler
+    (0xFFF0, 0xFFFB),   // unassigned specials, interlinear annotation characters (Cf)
+    (0x110BD, 0x110BD), // Kaithi number sign (Cf)
+    (0x110CD, 0x110CD), // Kaithi number sign above (Cf)
+    (0x13430, 0x1343F), // Egyptian hieroglyph format controls (Cf)
+    (0x1BCA0, 0x1BCA3), // shorthand format controls
+    (0x1D173, 0x1D17A), // musical symbol formats
+    (0xE0000, 0xE0FFF), // tags, variation selectors supplement, the rest of the ignorable block
+];
+
+/// A character in [`HIDDEN`].
 pub fn hidden(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
+    let c = c as u32;
+    HIDDEN.iter().any(|(lo, hi)| (*lo..=*hi).contains(&c))
 }

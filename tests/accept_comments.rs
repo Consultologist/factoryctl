@@ -550,3 +550,157 @@ fn plain_escapes_hidden_characters() {
     }
     assert_eq!(plain("é ü 日本"), "é ü 日本");
 }
+
+/// Each range of the hidden-character table (Unicode 16.0's Default_Ignorable_Code_Point, Cf, Zl,
+/// Zp and U+2800), by its two ends, written here apart from the table: escaped as `\u{XXXX}`. The
+/// characters just outside a few ranges print as they are.
+#[test]
+fn every_hidden_range_end_is_escaped() {
+    use factoryctl::commands::plain;
+    let ends: &[(u32, u32)] = &[
+        (0x00AD, 0x00AD),
+        (0x034F, 0x034F),
+        (0x0600, 0x0605),
+        (0x061C, 0x061C),
+        (0x06DD, 0x06DD),
+        (0x070F, 0x070F),
+        (0x0890, 0x0891),
+        (0x08E2, 0x08E2),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x2028, 0x202E),
+        (0x2060, 0x206F),
+        (0x2800, 0x2800),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFFB),
+        (0x110BD, 0x110BD),
+        (0x110CD, 0x110CD),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
+        // ones inside the ranges named by the review: tags, the variation selectors supplement
+        (0xE0041, 0xE0041),
+        (0xE0100, 0xE01EF),
+    ];
+    let mut failures = Vec::new();
+    for (lo, hi) in ends {
+        for cp in [*lo, *hi] {
+            // U+FFF0..FFF8 are unassigned but valid chars; every end here is a char.
+            let Some(c) = char::from_u32(cp) else {
+                failures.push(format!("U+{cp:04X} is no char"));
+                continue;
+            };
+            let got = plain(&format!("a{c}b"));
+            if got != format!("a\\u{{{cp:04X}}}b") {
+                failures.push(format!("U+{cp:04X}: {got:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    for visible in [
+        '\u{00AC}', '\u{00AE}', '\u{2027}', '\u{202F}', '\u{FE10}', 'é', '日', 'а',
+    ] {
+        assert_eq!(plain(&format!("a{visible}b")), format!("a{visible}b"));
+    }
+}
+
+/// An edit that adds a variation selector after a visible letter: escaped, said to differ only by
+/// characters that are not seen, and where it first differs.
+#[test]
+fn a_variation_selector_edit_is_shown() {
+    let fx = Fx::new();
+    fx.record(9, vec![known(11, "Use the second design.", true)]);
+    let gh = github(
+        9,
+        vec![comments_answer(
+            vec![edited(
+                11,
+                Some("owner"),
+                "Use\u{FE0F}\u{E0101} the second design.",
+                Some("t"),
+                &[("e1", Some("owner")), ("e2", Some("bot"))],
+            )],
+            vec![],
+        )],
+    );
+    let (out, _) = fx.accept(&gh, Some("n\n"));
+    assert!(out.contains("Use\\u{FE0F}\\u{E0101} the"), "{out}");
+    assert!(
+        out.contains("differ only by characters that are not seen"),
+        "{out}"
+    );
+    assert!(
+        out.contains("the texts first differ at character 3: recorded U+0055 U+0073 U+0065 U+0020")
+            && out.contains("present U+0055 U+0073 U+0065 U+FE0F U+E0101"),
+        "{out}"
+    );
+}
+
+/// A character no table could call hidden, a Cyrillic look-alike (U+0430 for `a`): the texts
+/// differ, so where they first differ is shown, by code point.
+#[test]
+fn a_look_alike_letter_is_shown() {
+    let fx = Fx::new();
+    fx.record(9, vec![known(11, "Use plan a.", true)]);
+    let gh = github(
+        9,
+        vec![comments_answer(
+            vec![edited(
+                11,
+                Some("owner"),
+                "Use pl\u{0430}n a.",
+                Some("t"),
+                &[("e1", Some("owner")), ("e2", Some("bot"))],
+            )],
+            vec![],
+        )],
+    );
+    let (out, _) = fx.accept(&gh, Some("n\n"));
+    assert!(
+        out.contains("the texts first differ at character 6:")
+            && out.contains("recorded U+0020 U+0070 U+006C U+0061")
+            && out.contains("present U+0020 U+0070 U+006C U+0430"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("differ only by characters that are not seen"),
+        "{out}"
+    );
+}
+
+/// Two texts that differ in bytes but print alike (an ESC, shown as its Control Pictures symbol,
+/// against that symbol itself): said so, with where they first differ.
+#[test]
+fn texts_that_print_alike_are_said_to() {
+    let fx = Fx::new();
+    fx.record(9, vec![known(11, "stop \u{241B} here", true)]);
+    let gh = github(
+        9,
+        vec![comments_answer(
+            vec![edited(
+                11,
+                Some("owner"),
+                "stop \u{1b} here",
+                Some("t"),
+                &[("e1", Some("owner")), ("e2", Some("bot"))],
+            )],
+            vec![],
+        )],
+    );
+    let (out, _) = fx.accept(&gh, Some("n\n"));
+    assert!(
+        out.contains("the two texts differ but print alike"),
+        "{out}"
+    );
+    assert!(
+        out.contains("recorded U+006F U+0070 U+0020 U+241B"),
+        "{out}"
+    );
+    assert!(out.contains("present U+006F U+0070 U+0020 U+001B"), "{out}");
+}

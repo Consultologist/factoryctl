@@ -202,7 +202,7 @@ fn prompt_exact() {
          origin refs/heads/m39-area-03`), or none if it does not exist, and <ids> are the ids of \
          every comment by owner on the issue, comma-separated with no spaces (`gh api --paginate \
          repos/Consultologist/Consultologist-Blazor/issues/<number>/comments --jq '.[] | \
-         select(.user.login | ascii_downcase == \"owner\") | .id'`). Then stop."
+         select((.user.login // \"\" | ascii_downcase) == \"owner\") | .id'`). Then stop."
     );
 }
 
@@ -3072,7 +3072,7 @@ fn prompt_owner_filter_ignores_case() {
     cfg.gate.owner = "The-Owner".into();
     let p = prompt(&cfg, "03");
     assert!(
-        p.contains("select(.user.login | ascii_downcase == \"the-owner\")"),
+        p.contains("select((.user.login // \"\" | ascii_downcase) == \"the-owner\")"),
         "{p}"
     );
 }

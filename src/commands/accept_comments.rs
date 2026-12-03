@@ -186,6 +186,40 @@ fn accepted_ids(changes: &[Change]) -> Vec<String> {
         .collect()
 }
 
+/// Where two different texts first differ: the character index (from 0), and the code points of
+/// a few characters around it in each, as `U+XXXX`. Independent of [`hidden`]'s table, so a
+/// change can never look like none, even made with a character the table misses or a look-alike
+/// letter.
+pub fn first_difference(recorded: &str, present: &str) -> String {
+    let a: Vec<char> = recorded.chars().collect();
+    let b: Vec<char> = present.chars().collect();
+    let at = a
+        .iter()
+        .zip(&b)
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()));
+    let around = |t: &[char]| {
+        let from = at.saturating_sub(3);
+        let to = (at + 4).min(t.len());
+        let shown: Vec<String> = t
+            .get(from..to)
+            .unwrap_or_default()
+            .iter()
+            .map(|c| format!("U+{:04X}", *c as u32))
+            .collect();
+        if shown.is_empty() {
+            "(the text ends)".to_string()
+        } else {
+            shown.join(" ")
+        }
+    };
+    format!(
+        "the texts first differ at character {at}: recorded {}; present {}",
+        around(&a),
+        around(&b)
+    )
+}
+
 /// `text` without the characters that are not seen ([`hidden`]).
 fn visible(text: &str) -> String {
     text.chars().filter(|c| !hidden(*c)).collect()
@@ -237,13 +271,17 @@ fn show(
                     writeln!(out, "    present text:\n{}", shown_text(&x.body))?;
                     if let Some(k) = recorded
                         && k.body != x.body
-                        && visible(&k.body) == visible(&x.body)
                     {
-                        writeln!(
-                            out,
-                            "    the two texts differ only by characters that are not seen \
-                             (shown above as \\u{{XXXX}}): they can make it read differently"
-                        )?;
+                        if visible(&k.body) == visible(&x.body) {
+                            writeln!(
+                                out,
+                                "    the two texts differ only by characters that are not seen \
+                                 (shown above as \\u{{XXXX}}): they can make it read differently"
+                            )?;
+                        } else if plain(&k.body) == plain(&x.body) {
+                            writeln!(out, "    the two texts differ but print alike")?;
+                        }
+                        writeln!(out, "    {}", first_difference(&k.body, &x.body))?;
                     }
                 }
                 None => writeln!(

@@ -289,7 +289,7 @@ pub fn prompt(cfg: &BuildConfig, area: &str) -> String {
          on GitHub (`git ls-remote origin refs/heads/{branch}`), or none if it does not exist, \
          and <ids> are the ids of every comment by {owner} on the issue, comma-separated with \
          no spaces (`gh api --paginate repos/{repository}/issues/<number>/comments --jq '.[] | \
-         select(.user.login | ascii_downcase == \"{owner_lower}\") | .id'`). Then stop.",
+         select((.user.login // \"\" | ascii_downcase) == \"{owner_lower}\") | .id'`). Then stop.",
         title = cfg.title,
         build = cfg.name,
         runbook = cfg.runbook,

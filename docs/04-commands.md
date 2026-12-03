@@ -556,9 +556,13 @@ that stopped the run (`comments_changed`, [06](06-safety.md#rulings)). As the dr
 terminal only, and refused while a driver runs: it holds the run lock throughout. It shows each
 change that stops: the comment's id and link, who did it if GitHub names them, the recorded text if
 there is one, and the present text or "deleted", with control characters made visible and
-every character that is not seen (format characters such as bidi overrides, zero-width characters,
-U+2028 and U+2029) shown as `\u{XXXX}`; when the two texts differ only by such characters, it says
-so (`rulings` shows them the same way). A missing
+every character that is not seen shown as `\u{XXXX}` (a range table in `src/commands/mod.rs`:
+Unicode 16.0's default-ignorable code points, format characters, U+2028, U+2029 and U+2800, so bidi
+overrides, zero-width characters, variation selectors and fillers; `rulings` shows them the same
+way). When the two texts differ only by such characters, or differ but print alike, it says so; and
+whenever they differ at all it shows where they first differ, by character index and the code
+points around it in each, so a change made with a character the table misses, or a look-alike
+letter, never looks like none. A missing
 comment is removed once accepted, so its ruling no longer holds a merge, and it says so before it
 asks; a replaced or missing issue is shown with the recorded rulings it drops. It asks `Accept these
 changes? [y/N]`, then reads GitHub again and **saves only if it is exactly what was shown**. An edited
