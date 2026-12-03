@@ -285,6 +285,8 @@ fn status_round_trip() {
         session: Some(2),
         session_started: Some("2026-11-23T10:15:00Z".into()),
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     };
     s.write(&p).unwrap();
     assert_eq!(DriverStatus::read(&p).unwrap(), Some(s));

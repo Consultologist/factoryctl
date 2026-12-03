@@ -48,6 +48,7 @@ fn m39() -> BTreeMap<String, String> {
         ("guard.plugins", "superpowers@claude-plugins-official\n\n"),
         ("sessions.max_sessions", "8"),
         ("sessions.wait_minutes", "60"),
+        ("sessions.limit_wait_hours", "192"),
         ("sessions.claude_args", "\n"),
         (
             "home.credentials",
@@ -178,7 +179,12 @@ fn required_paths() -> Vec<Vec<&'static str>> {
         ("guard", vec!["forbid_commands", "plugins"]),
         (
             "sessions",
-            vec!["max_sessions", "wait_minutes", "claude_args"],
+            vec![
+                "max_sessions",
+                "wait_minutes",
+                "limit_wait_hours",
+                "claude_args",
+            ],
         ),
         ("home", vec!["credentials", "binds", "read_only_binds"]),
         (
@@ -955,4 +961,48 @@ fn session_account_and_title_prefix_asked_again() {
     ] {
         assert!(out.contains(want), "no {want:?} in {out}");
     }
+}
+
+/// `sessions.limit_wait_hours` (0.2.0, Task 11): no default; 0, 721 and text asked again; 1 and
+/// 720 taken.
+#[test]
+fn limit_wait_hours_asked_within_its_bounds() {
+    let mut a = m39();
+    a.insert(
+        "sessions.limit_wait_hours".into(),
+        "0\n721\neight days\n1".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap()
+            .get("sessions.limit_wait_hours")
+            .and_then(|v| v.as_integer()),
+        Some(1)
+    );
+    assert_eq!(
+        out.matches("The number must be from 1 to 720.").count(),
+        2,
+        "{out}"
+    );
+    assert!(
+        out.contains("\"eight days\" is not a whole number."),
+        "{out}"
+    );
+    a.insert("sessions.limit_wait_hours".into(), "720".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap()
+            .get("sessions.limit_wait_hours")
+            .and_then(|v| v.as_integer()),
+        Some(720)
+    );
+    // No default: Enter alone is asked again.
+    a.insert("sessions.limit_wait_hours".into(), "\n192".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap()
+            .get("sessions.limit_wait_hours")
+            .and_then(|v| v.as_integer()),
+        Some(192)
+    );
 }

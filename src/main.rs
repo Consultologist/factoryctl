@@ -150,6 +150,17 @@ fn main() -> ExitCode {
                 &mut std::io::stderr(),
             )
         }),
+        Some(Command::Grant {
+            mode: GrantMode::Wait { build, area, hours },
+        }) => with_env(&build, |env| {
+            grant::wait(
+                env,
+                &area,
+                hours,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+        }),
         Some(Command::Stage {
             mode: StageMode::Config(b),
         }) => with_env(&b.build, |env| {

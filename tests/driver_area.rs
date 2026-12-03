@@ -49,6 +49,9 @@ impl FakeClock {
 }
 
 impl Clock for FakeClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         self.now.get()
     }

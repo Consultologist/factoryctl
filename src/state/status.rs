@@ -1,6 +1,7 @@
 //! `driver.json`: what the driver is doing now.
 
 use super::{StateError, StatePaths, write_atomic};
+use crate::events::WaitWhy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +21,13 @@ pub struct DriverStatus {
     pub session: Option<u32>,
     pub session_started: Option<String>,
     pub last_exit: Option<i32>,
+    /// Why the driver is waiting out a failed session (0.2.0, Task 11), or `null`; absent in an
+    /// older file.
+    #[serde(default)]
+    pub waiting: Option<WaitWhy>,
+    /// When that wait ends, RFC 3339, or `null`; absent in an older file.
+    #[serde(default)]
+    pub wait_until: Option<String>,
 }
 
 impl DriverStatus {

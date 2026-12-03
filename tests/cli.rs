@@ -426,7 +426,7 @@ fn who_may_run(name: &str) -> Option<&'static str> {
     Some(match name {
         "run background" | "run foreground" | "log show" | "log follow" | "watch text"
         | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
-        | "stop abort" | "stage config" | "grant sessions" => DRIVER,
+        | "stop abort" | "stage config" | "grant sessions" | "grant wait" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
         "accept comments" => "(run as the driver user, at a terminal, with no driver running)",
         "init units" | "init credentials" | "init settings" => "(run as root)",

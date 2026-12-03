@@ -87,6 +87,8 @@ pub fn notifies(e: &Event) -> bool {
             | Event::StoppedForOwner { .. }
             | Event::RunEnded { .. }
             | Event::SessionsGranted { .. }
+            | Event::SessionWaitStarted { .. }
+            | Event::WaitGranted { .. }
             | Event::ConfigAcceptRequested { .. }
             | Event::ConfigAccepted { .. }
             | Event::ConfigAcceptWithdrawn { .. }

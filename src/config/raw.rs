@@ -117,6 +117,7 @@ pub struct RawGuard {
 pub struct RawSessions {
     pub max_sessions: u32,
     pub wait_minutes: u32,
+    pub limit_wait_hours: u32,
     pub claude_args: Vec<String>,
 }
 

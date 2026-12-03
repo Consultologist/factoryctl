@@ -52,6 +52,8 @@ struct FakeClock {
     /// came during the wait), and from the start when `interrupt_now` is set.
     interrupt: Cell<Option<Interrupt>>,
     interrupt_now: Cell<bool>,
+    /// The time sessions took (Task 11): on the monotonic clock as well as the wall clock.
+    ran: Cell<Duration>,
 }
 
 impl FakeClock {
@@ -62,16 +64,30 @@ impl FakeClock {
             on_sleep: RefCell::new(None),
             interrupt: Cell::new(None),
             interrupt_now: Cell::new(false),
+            ran: Cell::new(Duration::ZERO),
         }
     }
     fn sleeps(&self) -> Vec<Duration> {
         self.sleeps.borrow().clone()
+    }
+    /// Time passes, as in a session: both clocks move.
+    fn advance(&self, d: Duration) {
+        self.ran.set(self.ran.get() + d);
+        self.now
+            .set(self.now.get() + time::Duration::try_from(d).unwrap());
+    }
+    /// The wall clock alone jumps by `secs` (either way).
+    fn jump(&self, secs: i64) {
+        self.now.set(self.now.get() + time::Duration::seconds(secs));
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> OffsetDateTime {
         self.now.get()
+    }
+    fn monotonic(&self) -> Duration {
+        self.sleeps.borrow().iter().sum::<Duration>() + self.ran.get()
     }
     fn sleep(&self, d: Duration) {
         self.sleeps.borrow_mut().push(d);
@@ -228,6 +244,13 @@ impl SessionStarter for Watching<'_> {
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> factoryctl::session::DoctorRun {
+        self.inner.doctor_watched(build, watch)
+    }
 }
 
 fn exited(code: i32) -> SessionRun {
@@ -351,6 +374,13 @@ impl SessionStarter for CountSessions<'_> {
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> factoryctl::session::DoctorRun {
+        self.inner.doctor_watched(build, watch)
     }
 }
 
@@ -4234,4 +4264,1287 @@ fn session_started_sizes_and_no_text() {
     assert_eq!(started(&w), (Some(request.len() as u64), Some(393216)));
     let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
     assert!(!log.contains("MARKER-7731"), "the text is in the event log");
+}
+
+// ---- failed sessions: limits, outages and sign-in failures (0.2.0, Task 11) ----
+
+use factoryctl::events::WaitWhy;
+use factoryctl::session::{AccountError, DoctorFailure, DoctorRun};
+
+/// The message text every made-up failure carries: it must never reach an event or a notice.
+const LOG_TEXT: &str = "SECRET-LOG-TEXT usage limit please log in";
+
+/// A starter whose sessions take time (scripted per call: on both clocks, and a jump of the wall
+/// clock alone), recording `sessions.toml`'s `used` during each call, and doing `on_call`'s
+/// actions to the state folder during the given calls (from 1).
+struct Timed<'a> {
+    inner: FakeStarter,
+    clock: &'a FakeClock,
+    paths: &'a StatePaths,
+    took: RefCell<VecDeque<(Duration, i64)>>,
+    on_call: Vec<(usize, StateAction)>,
+    calls: Cell<usize>,
+    used_during: RefCell<Vec<u32>>,
+}
+
+impl<'a> Timed<'a> {
+    fn new(w: &'a World) -> Self {
+        Timed {
+            inner: FakeStarter::new(),
+            clock: &w.clock,
+            paths: &w.paths,
+            took: RefCell::new(VecDeque::new()),
+            on_call: Vec::new(),
+            calls: Cell::new(0),
+            used_during: RefCell::new(Vec::new()),
+        }
+    }
+    /// The next session takes `secs` and writes `lines`, then exits `code`.
+    fn push(&self, secs: u64, code: i32, lines: &[String]) {
+        self.push_jump(secs, 0, code, lines);
+    }
+    /// As `push`, the wall clock also jumping `jump` seconds during it.
+    fn push_jump(&self, secs: u64, jump: i64, code: i32, lines: &[String]) {
+        self.took
+            .borrow_mut()
+            .push_back((Duration::from_secs(secs), jump));
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.inner.push_session(exited(code), &lines);
+    }
+}
+
+impl SessionStarter for Timed<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        self.calls.set(self.calls.get() + 1);
+        self.used_during
+            .borrow_mut()
+            .push(Counts::load(self.paths).unwrap().used(area));
+        for (at, f) in &self.on_call {
+            if *at == self.calls.get() {
+                f(self.paths);
+            }
+        }
+        let (took, jump) = self
+            .took
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or((Duration::ZERO, 0));
+        self.clock.advance(took);
+        self.clock.jump(jump);
+        self.inner.session(build, area, rulings, log, watch)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.inner.doctor_watched(build, watch)
+    }
+}
+
+/// One turn of work: an `assistant` object without an `error`.
+fn work_line() -> String {
+    r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]}}"#.to_string()
+}
+
+/// A subagent's turn of work.
+fn subagent_work_line() -> String {
+    r#"{"type":"assistant","parent_tool_use_id":"t1","message":{"content":[{"type":"text","text":"x"}]}}"#.to_string()
+}
+
+/// A session's log that ends on `error`, after `event` (a `rate_limit_info`) when given, after a
+/// turn of work when `work`. The result's `duration_ms` says a day: it is never read.
+fn failing(work: bool, event: Option<String>, error: &str) -> Vec<String> {
+    let mut lines = vec![
+        "factoryctl: ready".to_string(),
+        r#"{"type":"system","subtype":"init","session_id":"s"}"#.to_string(),
+    ];
+    if work {
+        lines.push(work_line());
+    }
+    if let Some(info) = event {
+        lines.push(format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#
+        ));
+    }
+    lines.push(format!(
+        r#"{{"type":"assistant","parent_tool_use_id":null,"error":"{error}","message":{{"content":[{{"type":"text","text":"API Error: {LOG_TEXT}"}}]}}}}"#
+    ));
+    lines.push(format!(
+        r#"{{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","duration_ms":86400000,"result":"{LOG_TEXT}"}}"#
+    ));
+    lines
+}
+
+/// A plan limit's event, resetting at `reset` when given.
+fn limit_info(reset: Option<i64>) -> String {
+    match reset {
+        Some(t) => format!(
+            r#"{{"status":"rejected","resetsAt":{t},"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false}}"#
+        ),
+        None => r#"{"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false}"#.to_string(),
+    }
+}
+
+fn limit(work: bool, reset: Option<i64>) -> Vec<String> {
+    failing(work, Some(limit_info(reset)), "rate_limit")
+}
+
+/// Each outage the stand-in showed, by its log: 500, 529, servers busy, refused, no DNS.
+fn outage(i: usize) -> Vec<String> {
+    match i % 5 {
+        2 => failing(
+            false,
+            Some(r#"{"status":"rejected","isUsingOverage":false}"#.to_string()),
+            "rate_limit",
+        ),
+        _ => failing(false, None, "server_error"),
+    }
+}
+
+/// A session that worked and finished.
+fn worked() -> Vec<String> {
+    vec![work_line()]
+}
+
+/// A failure the log names nothing of.
+fn plain_failure(work: bool) -> Vec<String> {
+    if work { vec![work_line()] } else { vec![] }
+}
+
+/// A `session_wait_started`: session, why, counted, kind, until, minutes left.
+type WaitSeen = (u32, WaitWhy, bool, Option<String>, Option<String>, u64);
+
+fn waits(w: &World) -> Vec<WaitSeen> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::SessionWaitStarted {
+                session,
+                why,
+                counted,
+                kind,
+                until,
+                left_minutes,
+                ..
+            } => Some((
+                *session,
+                why.clone(),
+                *counted,
+                kind.clone(),
+                until.clone(),
+                *left_minutes,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn waited(w: &World, area: &str) -> u32 {
+    Counts::load(&w.paths).unwrap().waited_minutes(area)
+}
+
+fn slept(w: &World) -> Duration {
+    w.clock.sleeps().iter().sum()
+}
+
+/// No issue for the first `failing` session calls, then the area's issue and a PR the gate
+/// merges: the session after them works.
+fn merges_after(gh: &mut FakeGh, cfg: &BuildConfig, failing: usize) {
+    let mut stages: Vec<Vec<Value>> = (0..failing + 1).map(|_| vec![]).collect();
+    stages.push(vec![issue(cfg, "07", &[])]);
+    issues(gh, cfg, stages);
+    gate_passes(gh, cfg, "07", vec![merged_ok()]);
+}
+
+fn never_built(gh: &mut FakeGh, cfg: &BuildConfig) {
+    issues(gh, cfg, vec![vec![]]);
+}
+
+/// The 2026-12-01 night: a 54-minute session ends on a limit that resets in 11 hours. One wait,
+/// until 2 minutes after the reset, charged to the area's cap; then session 2. Session 1 did
+/// work, so it counts, and the wait did not use a session.
+#[test]
+fn limit_night() {
+    let w = world(&["07"]);
+    let t0 = w.clock.now().unix_timestamp();
+    let reset = t0 + 54 * 60 + 11 * 3600;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(54 * 60, 1, &limit(true, Some(reset)));
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 2);
+    // Each session is counted before it starts: one used before session 2.
+    assert_eq!(*starter.used_during.borrow(), [1, 2]);
+    assert_eq!(used(&w, "07"), 2);
+    assert_eq!(slept(&w), Duration::from_secs((11 * 60 + 2) * 60));
+    assert_eq!(waited(&w, "07"), 11 * 60 + 2);
+    let until = OffsetDateTime::from_unix_timestamp(reset + 120).unwrap();
+    assert_eq!(
+        waits(&w),
+        [(
+            1,
+            WaitWhy::UsageLimit,
+            true,
+            Some("seven_day".to_string()),
+            Some(factoryctl::events::rfc3339(until)),
+            192 * 60 - 60
+        )]
+    );
+    let names = names(&w);
+    assert_eq!(
+        names.iter().filter(|n| *n == "session_wait_ended").count(),
+        1
+    );
+    // The reason word of the session that ended on the limit.
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::SessionEnded {
+            session: 1,
+            reason: SessionEndReason::UsageLimit,
+            ..
+        }
+    )));
+    // driver.json shows no wait once it is over.
+    let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+    assert_eq!((status.waiting, status.wait_until), (None, None));
+}
+
+/// No reset time, `wait_minutes = 60`: seven short sessions on a limit, none counted, each
+/// waited out for an hour; the eighth works. One notice for the seven.
+#[test]
+fn limit_night_without_a_reset() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 7);
+    let starter = Timed::new(&w);
+    for _ in 0..7 {
+        starter.push(5, 1, &limit(false, None));
+    }
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 8);
+    // Each counted as it starts, and given back after.
+    assert_eq!(*starter.used_during.borrow(), [1; 8]);
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(waited(&w, "07"), 7 * 60);
+    assert_eq!(slept(&w), 7 * HOUR);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 7);
+    assert!(ws.iter().all(|w| w.1 == WaitWhy::UsageLimit && !w.2));
+    let notices = parts.notifier.sent.lock().unwrap().clone();
+    let wait_notices: Vec<_> = notices
+        .iter()
+        .filter(|(_, m)| m.contains("waiting"))
+        .collect();
+    assert_eq!(wait_notices.len(), 1, "{notices:?}");
+}
+
+/// Outages for 6 hours, each session failing after 200 s (500, 529, servers busy, refused, no
+/// DNS): none counted, one notice, and the next session works.
+#[test]
+fn outage_night() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    // 200 s and a wait of an hour each: six outages fill six hours.
+    merges_after(&mut gh, &w.cfg, 6);
+    let starter = Timed::new(&w);
+    for i in 0..6 {
+        starter.push(200, 1, &outage(i));
+    }
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(starter.calls.get(), 7);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 6);
+    assert!(ws.iter().all(|w| w.1 == WaitWhy::Service && !w.2));
+    let notices = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|(_, m)| m.contains("ended on service"))
+            .count(),
+        1
+    );
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::SessionEnded {
+            reason: SessionEndReason::Service,
+            ..
+        }
+    )));
+}
+
+/// With `max_sessions = 1`, whether a failed session was counted shows in the calls: counted, no
+/// second session starts (exit 4); given back, a second one runs (it finishes, and the run ends
+/// at the limit after it).
+fn counted_row(lines: Vec<String>, secs: u64, jump: i64) -> (bool, World) {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push_jump(secs, jump, 1, &lines);
+    starter.push(10, 0, &worked());
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    let counted = match starter.calls.get() {
+        1 => true,
+        2 => false,
+        n => panic!("{n} calls"),
+    };
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(used(&w, "07"), 1);
+    (counted, w)
+}
+
+/// Each kind of end with one turn of work counts, however short, a subagent's turn included;
+/// each 3-minute limit is tested a second under it and on it; a `Service` session with no work
+/// is not counted however long; the log's `duration_ms` is never read; a wall clock that jumps
+/// either way changes nothing.
+#[test]
+fn work_counts() {
+    let auth = || failing(false, None, "authentication_failed");
+    let auth_worked = || failing(true, None, "authentication_failed");
+    let mut sub = limit(false, None);
+    sub.insert(2, subagent_work_line());
+    let rows: Vec<(&str, Vec<String>, u64, i64, bool)> = vec![
+        ("limit with work, 5 s", limit(true, None), 5, 0, true),
+        ("limit with a subagent's work", sub, 5, 0, true),
+        (
+            "outage with work",
+            failing(true, None, "server_error"),
+            5,
+            0,
+            true,
+        ),
+        ("sign-in failure with work", auth_worked(), 5, 0, true),
+        ("limit, 179 s", limit(false, None), 179, 0, false),
+        ("limit, 180 s", limit(false, None), 180, 0, true),
+        ("sign-in failure, 179 s", auth(), 179, 0, false),
+        ("sign-in failure, 180 s", auth(), 180, 0, true),
+        ("outage, 2 hours, no work", outage(0), 7200, 0, false),
+        (
+            "limit, the wall clock back 5 hours",
+            limit(false, None),
+            60,
+            -5 * 3600,
+            false,
+        ),
+        (
+            "limit, the wall clock on 5 hours",
+            limit(false, None),
+            60,
+            5 * 3600,
+            false,
+        ),
+        (
+            "limit, 200 s, the wall clock back",
+            limit(false, None),
+            200,
+            -3600,
+            true,
+        ),
+    ];
+    for (name, lines, secs, jump, want) in rows {
+        let (counted, _) = counted_row(lines, secs, jump);
+        assert_eq!(counted, want, "row {name}");
+    }
+}
+
+/// Two sign-in failures in a row: one notice and a wait, one more try, then exit 3
+/// (`claude_account`) with the advice; no session used.
+#[test]
+fn login_lost() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    starter.inner.push_doctor(Ok((
+        vec!["✓ gh login".into(), "✗ claude login: fix it".into()],
+        1,
+    )));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(starter.calls.get(), 2);
+    assert_eq!(used(&w, "07"), 0);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 1);
+    assert_eq!((ws[0].1.clone(), ws[0].2), (WaitWhy::Account, false));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::ClaudeAccount);
+    assert!(
+        detail.contains("authentication_failed twice in a row"),
+        "{detail}"
+    );
+    assert!(detail.contains("claude setup-token"), "{detail}");
+    assert!(detail.contains("claude-token"), "{detail}");
+    assert!(detail.contains("failed: claude login"), "{detail}");
+    // Both slices charged: the wait's, and the second's.
+    assert_eq!(waited(&w, "07"), 120);
+    assert_eq!(starter.inner.doctor_watched_count(), 1);
+}
+
+/// One sign-in failure, then a session that works: the run goes on. After an hour of work it
+/// is counted, and the next one still stops the run.
+#[test]
+fn login_lost_once_goes_on() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    starter.push(600, 0, &worked());
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(used(&w, "07"), 1);
+
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3600, 1, &failing(true, None, "authentication_failed"));
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::ClaudeAccount);
+    assert_eq!(used(&w, "07"), 1, "the hour of work is counted");
+    assert!(waits(&w)[0].2, "counted");
+}
+
+/// A new token saved during the wait is the next try's: the driver keeps nothing of the login
+/// (each session's service loads the credential), so the try after the wait is a new session.
+#[test]
+fn login_replaced() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    starter.push(600, 0, &worked());
+    let replaced = std::rc::Rc::new(Cell::new(false));
+    let r = replaced.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || r.set(true)));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(replaced.get(), "the wait came before the next try");
+    assert_eq!(starter.calls.get(), 2);
+}
+
+/// Every other account error stops at once (exit 3) with its own advice; a short one is not
+/// counted, and is charged a slice.
+#[test]
+fn account_errors_stop() {
+    let credits = failing(
+        false,
+        Some(
+            r#"{"status":"rejected","rateLimitType":"seven_day","errorCode":"credits_required"}"#
+                .to_string(),
+        ),
+        "rate_limit",
+    );
+    let rows: Vec<(&str, Vec<String>, &str)> = vec![
+        (
+            "oauth_org_not_allowed",
+            failing(false, None, "oauth_org_not_allowed"),
+            "the Claude account",
+        ),
+        (
+            "account_on_hold",
+            failing(false, None, "account_on_hold"),
+            "the Claude account",
+        ),
+        (
+            "billing_error",
+            failing(false, None, "billing_error"),
+            "billing or credits",
+        ),
+        ("credits_required", credits, "billing or credits"),
+        (
+            "model_not_found",
+            failing(false, None, "model_not_found"),
+            "sessions.claude_args",
+        ),
+        (
+            "cloud_credential_error",
+            failing(false, None, "cloud_credential_error"),
+            "cloud provider",
+        ),
+    ];
+    for (name, lines, advice) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(2, 1, &lines);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        assert_eq!(starter.calls.get(), 1, "row {name}");
+        assert_eq!(used(&w, "07"), 0, "row {name}");
+        assert_eq!(waited(&w, "07"), 60, "row {name}");
+        assert!(w.clock.sleeps().is_empty(), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeAccount, "row {name}");
+        assert!(detail.contains(name), "row {name}: {detail}");
+        assert!(detail.contains(advice), "row {name}: {detail}");
+        assert!(
+            detail.contains("it was not counted"),
+            "row {name}: {detail}"
+        );
+        assert!(
+            events(&w).iter().any(|e| matches!(
+                &e.event,
+                Event::SessionEnded {
+                    reason: SessionEndReason::Account,
+                    ..
+                }
+            )),
+            "row {name}"
+        );
+    }
+    let _ = AccountError::BillingError;
+}
+
+/// Three short failures in a row that name nothing: all three counted, then exit 3
+/// (`session_failing`), the rest of the sessions kept. A session that worked, or a 4-minute
+/// failure, after the second starts the row again.
+#[test]
+fn quick_failures_stop() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    for _ in 0..3 {
+        starter.push(10, 1, &plain_failure(false));
+    }
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(used(&w, "07"), 3);
+    assert_eq!(owner_event(&w).0, OwnerReason::SessionFailing);
+    // wait_minutes after the first two only, and nothing charged to the cap.
+    assert_eq!(slept(&w), 2 * HOUR);
+    assert_eq!(waited(&w, "07"), 0);
+
+    for (name, third) in [
+        ("one that worked", (10, plain_failure(true))),
+        ("a 4-minute failure", (240, plain_failure(false))),
+    ] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 5;
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(10, 1, &plain_failure(false));
+        starter.push(10, 1, &plain_failure(false));
+        starter.push(third.0, 1, &third.1);
+        starter.push(10, 1, &plain_failure(false));
+        starter.push(10, 1, &plain_failure(false));
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "row {name}");
+        assert_eq!(used(&w, "07"), 5, "row {name}");
+    }
+}
+
+/// Before a stop for the owner, `doctor` is asked once and only the check names this config
+/// makes are shown; a pending accept request goes with it and is applied; a failure, a timeout
+/// or made-up lines change only the notice.
+#[test]
+fn the_stop_names_failed_checks() {
+    let stop_with = |answer: Option<DoctorRun>, pending: bool| {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(2, 1, &failing(false, None, "billing_error"));
+        if let Some(a) = answer {
+            starter.inner.push_doctor_run(a);
+        }
+        let nonce = if pending {
+            "0123456789abcdef0123456789abcdef".to_string()
+        } else {
+            String::new()
+        };
+        // The request is written after the session's call spent the one before it: it is
+        // pending when the doctor request is sent.
+        let pending_at_doctor = PendingAtDoctor {
+            inner: &starter,
+            paths: &w.paths,
+            nonce: nonce.clone(),
+        };
+        let got = run(&w, gh, &pending_at_doctor, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        assert_eq!(starter.inner.doctor_watched_count(), 1);
+        (owner_event(&w).1, w, nonce)
+    };
+    let lines = vec![
+        "✓ claude login".to_string(),
+        "✗ signing: check the key".to_string(),
+        "✗ made-up check: anything".to_string(),
+        "✗ deploy key Consultologist/Consultologist-Blazor: check it".to_string(),
+        format!("✗ {LOG_TEXT}"),
+    ];
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Ok((lines, 1)),
+        }),
+        false,
+    );
+    assert!(
+        detail.contains(
+            "checks that failed: signing, deploy key Consultologist/Consultologist-Blazor"
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("made-up"), "{detail}");
+    assert!(!detail.contains("SECRET"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Ok((vec!["✓ signing".into()], 0)),
+        }),
+        false,
+    );
+    assert!(detail.contains("all passed"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Ok((vec!["✗ invented: x".into()], 1)),
+        }),
+        false,
+    );
+    assert!(detail.contains("on no check this config names"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Failed("no socket".into())),
+        }),
+        false,
+    );
+    assert!(detail.contains("could not be run"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::TimedOut),
+        }),
+        false,
+    );
+    assert!(detail.contains("did not finish in time"), "{detail}");
+    // A pending accept request: carried by the doctor request, accepted, and spent as a
+    // session start spends it.
+    let pending = "0123456789abcdef0123456789abcdef";
+    let (detail, w, nonce) = stop_with(
+        Some(DoctorRun {
+            accepted: Some(Accepted {
+                nonce: pending.to_string(),
+                paths: "~/.claude/settings.json".into(),
+            }),
+            result: Ok((vec![], 0)),
+        }),
+        true,
+    );
+    assert_eq!(nonce, pending);
+    assert!(detail.contains("all passed"), "{detail}");
+    assert!(!w.paths.accept_config().exists());
+    assert!(events(&w).iter().any(|e| e.event
+        == Event::ConfigAccepted {
+            paths: "~/.claude/settings.json".into()
+        }));
+}
+
+/// A starter that writes an accept request (when `nonce` is not empty) just before its doctor
+/// request goes.
+struct PendingAtDoctor<'a> {
+    inner: &'a dyn SessionStarter,
+    paths: &'a StatePaths,
+    nonce: String,
+}
+
+impl SessionStarter for PendingAtDoctor<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        self.inner.session(build, area, rulings, log, watch)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        if !self.nonce.is_empty() {
+            std::fs::write(
+                self.paths.accept_config(),
+                format!("nonce {}\n", self.nonce),
+            )
+            .unwrap();
+        }
+        self.inner.doctor_watched(build, watch)
+    }
+}
+
+/// `stop abort`, or a signal, while the doctor request runs: the notice says the check did not
+/// finish, and the stop is obeyed.
+#[test]
+fn stop_during_the_diagnosis() {
+    for (i, want) in [
+        (Interrupt::Abort, end(0, RunEndReason::StopAbort)),
+        (Interrupt::Signal, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(2, 1, &failing(false, None, "model_not_found"));
+        starter.inner.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Interrupted(i)),
+        });
+        if i == Interrupt::Abort {
+            write_stop(&w.paths, StopMode::Abort).unwrap();
+            // The stop file is read only at the top of the loop: make it appear after.
+            std::fs::remove_file(w.paths.stop()).unwrap();
+        }
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, want, "{i:?}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeAccount);
+        assert!(detail.contains("did not finish"), "{detail}");
+        assert_eq!(used(&w, "07"), 0);
+    }
+}
+
+/// A session that always fakes a limit, or an outage, or both in turn, in one run and over
+/// many, stopped at each point: the sessions not counted and the waiting stay within the cap;
+/// then no session starts, and `run_ended` is `wait_used_up` (exit 4) with `used` unchanged. A
+/// higher cap lets it go on; `grant sessions` alone does not.
+#[test]
+fn the_cap_holds_across_runs() {
+    for kind in ["limit", "outage", "both"] {
+        for stop_after in [None, Some(1usize), Some(3)] {
+            let mut w = world(&["07"]);
+            w.cfg.sessions.limit_wait_hours = 1;
+            w.cfg.sessions.wait_minutes = 0; // the fallback is 15 minutes
+            let mut calls = 0;
+            let mut runs = 0;
+            loop {
+                runs += 1;
+                assert!(runs < 20, "{kind}: the cap never ended it");
+                let mut gh = FakeGh::new();
+                never_built(&mut gh, &w.cfg);
+                let starter = Timed::new(&w);
+                for i in 0..10 {
+                    let lines = match (kind, i % 2) {
+                        ("limit", _) | ("both", 0) => limit(false, None),
+                        _ => outage(0),
+                    };
+                    starter.push(5, 1, &lines);
+                }
+                if let Some(n) = stop_after {
+                    // `stop abort` during the n-th sleep of this run.
+                    let paths = w.paths.clone();
+                    let count = std::rc::Rc::new(Cell::new(0usize));
+                    let c = count.clone();
+                    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+                        c.set(c.get() + 1);
+                        if c.get() >= n {
+                            write_stop(&paths, StopMode::Abort).unwrap();
+                        }
+                    }));
+                }
+                let got = run(&w, gh, &starter, &Parts::good(), None);
+                calls += starter.calls.get();
+                assert_eq!(used(&w, "07"), 0, "{kind}");
+                assert!(waited(&w, "07") <= 60, "{kind}: {}", waited(&w, "07"));
+                if got == end(4, RunEndReason::WaitUsedUp) {
+                    break;
+                }
+                assert_eq!(got, end(0, RunEndReason::StopAbort), "{kind}");
+            }
+            // Each session given back was charged a slice of 15 minutes of the hour.
+            assert!(calls <= 4, "{kind} {stop_after:?}: {calls} sessions");
+            assert_eq!(waited(&w, "07"), 60, "{kind}");
+            match last_event(&w) {
+                Event::RunEnded { reason, detail, .. } => {
+                    assert_eq!(reason, RunEndReason::WaitUsedUp);
+                    assert!(detail.contains("limit_wait_hours"), "{detail}");
+                    assert!(
+                        detail.contains("factoryctl grant wait m39 07 --hours"),
+                        "{detail}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            // Another run: no session starts.
+            let mut gh = FakeGh::new();
+            never_built(&mut gh, &w.cfg);
+            let starter = Timed::new(&w);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+            assert_eq!(starter.calls.get(), 0);
+            // `grant sessions` alone does not change it.
+            Counts::update(&w.paths, |c| {
+                c.grant("07", 3);
+                Ok::<_, factoryctl::state::StateError>(())
+            })
+            .unwrap();
+            let mut gh = FakeGh::new();
+            never_built(&mut gh, &w.cfg);
+            let starter = Timed::new(&w);
+            assert_eq!(
+                run(&w, gh, &starter, &Parts::good(), None),
+                end(4, RunEndReason::WaitUsedUp)
+            );
+            assert_eq!(starter.calls.get(), 0);
+            // A higher cap lets it go on.
+            w.cfg.sessions.limit_wait_hours = 2;
+            let mut gh = FakeGh::new();
+            merges_after(&mut gh, &w.cfg, 0);
+            let starter = Timed::new(&w);
+            starter.push(60, 0, &worked());
+            assert_eq!(
+                run(&w, gh, &starter, &Parts::good(), None),
+                end(0, RunEndReason::Built),
+                "{kind}"
+            );
+        }
+    }
+}
+
+/// A reset further than what is left: the run stops at once (`wait_used_up`), without waiting,
+/// the session given back and charged its slice; the notice names the reset.
+#[test]
+fn a_reset_past_the_cap_stops_at_once() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 24;
+    let reset = w.clock.now().unix_timestamp() + 3 * 24 * 3600;
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert!(w.clock.sleeps().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+    assert_eq!(waited(&w, "07"), 60);
+    match last_event(&w) {
+        Event::RunEnded { detail, .. } => {
+            assert!(detail.contains("resets at"), "{detail}");
+            assert!(detail.contains("area 07"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let notices = parts.notifier.sent.lock().unwrap().clone();
+    assert!(notices.iter().any(|(_, m)| m.contains("wait_used_up")));
+}
+
+/// The reset is believed when it is later than now and at most 8 days ahead; the driver waits
+/// until 2 minutes after it, in whole minutes rounded up. Otherwise the fallback,
+/// `max(wait_minutes, 15)`.
+#[test]
+fn reset_times() {
+    use factoryctl::driver::{fallback_minutes, reset_wait};
+    let now = 1_800_000_000;
+    assert_eq!(reset_wait(now, None), None);
+    assert_eq!(reset_wait(now, Some(now - 1)), None, "past");
+    assert_eq!(reset_wait(now, Some(now)), None, "now");
+    assert_eq!(reset_wait(now, Some(now + 1)), Some(3));
+    assert_eq!(reset_wait(now, Some(now + 600)), Some(12));
+    assert_eq!(
+        reset_wait(now, Some(now + 8 * 24 * 3600)),
+        Some(8 * 24 * 60 + 2),
+        "exactly 8 days"
+    );
+    assert_eq!(reset_wait(now, Some(now + 8 * 24 * 3600 + 1)), None, "more");
+    assert_eq!(fallback_minutes(0), 15);
+    assert_eq!(fallback_minutes(14), 15);
+    assert_eq!(fallback_minutes(60), 60);
+    // Through the driver: a reset in the past is the fallback wait, 15 minutes with
+    // `wait_minutes = 0`.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.wait_minutes = 0;
+    let past = w.clock.now().unix_timestamp() - 60;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(past)));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    assert_eq!(slept(&w), 15 * MINUTE);
+    // Exactly 8 days ahead, with room in the cap: waited out.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 720;
+    let reset = w.clock.now().unix_timestamp() + 3 + 8 * 24 * 3600;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    assert_eq!(slept(&w), Duration::from_secs((8 * 24 * 60 + 2) * 60));
+}
+
+/// Minutes are whole and rounded up: a reset 10 min 30 s away is a wait of 13 minutes, charged
+/// as 13.
+#[test]
+fn minutes_round_up() {
+    let w = world(&["07"]);
+    let reset = w.clock.now().unix_timestamp() + 3 + 630;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    assert_eq!(waited(&w, "07"), 13);
+    assert_eq!(slept(&w), 13 * MINUTE);
+}
+
+/// The update that gives a session back fails: nothing is given back, and the run stops for the
+/// owner.
+#[test]
+fn a_failed_refund_stops() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let mut starter = Timed::new(&w);
+    starter.on_call.push((1, |p: &StatePaths| {
+        std::fs::write(p.counts(), "not = [valid").unwrap();
+    }));
+    starter.push(3, 1, &limit(false, None));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("nothing was given back"), "{detail}");
+    assert!(w.clock.sleeps().is_empty());
+}
+
+/// A `grant sessions` and a `grant wait` written while the session runs are kept by the refund.
+#[test]
+fn a_grant_meanwhile_is_kept() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let mut starter = Timed::new(&w);
+    starter.on_call.push((1, |p: &StatePaths| {
+        Counts::update(p, |c| {
+            c.grant("07", 2);
+            c.grant_wait("07", 600);
+            Ok::<_, factoryctl::state::StateError>(())
+        })
+        .unwrap();
+    }));
+    starter.push(3, 1, &limit(false, None));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    let c = Counts::load(&w.paths).unwrap();
+    assert_eq!(c.granted("07"), 2);
+    assert_eq!(c.wait_granted_minutes("07"), 600);
+    assert_eq!(c.used("07"), 1);
+    assert_eq!(c.waited_minutes("07"), 60);
+}
+
+/// An area at its cap goes on after `grant wait` (the command's change to `sessions.toml`).
+#[test]
+fn a_grant_of_waiting_lets_it_go_on() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    Counts::update(&w.paths, |c| {
+        c.charge_wait("07", 60);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(4, RunEndReason::WaitUsedUp)
+    );
+    assert_eq!(starter.calls.get(), 0);
+    Counts::update(&w.paths, |c| {
+        c.grant_wait("07", 60);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    w.cfg.sessions.limit_wait_hours = 1;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 0);
+    let starter = Timed::new(&w);
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+}
+
+/// A wait's notice that cannot be sent is tried again at each slice; when it never went,
+/// `session_wait_ended` is notified saying so.
+#[test]
+fn notice_retried() {
+    // Sent at the second try: the end is not notified.
+    let w = world(&["07"]);
+    let reset = w.clock.now().unix_timestamp() + 3 + 3 * 3600;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    starter.push(60, 0, &worked());
+    let parts = Parts::good();
+    let notifier = &parts.notifier;
+    let got = {
+        // `run_started` is notified first: the next one, the wait's, fails once.
+        struct FailSecond<'a>(&'a RecordingNotifier, Mutex<usize>);
+        impl Notifier for FailSecond<'_> {
+            fn notify(&self, t: &str, m: &str) -> Result<(), String> {
+                let mut n = self.1.lock().unwrap();
+                *n += 1;
+                if *n == 2 {
+                    self.0.sent.lock().unwrap().push((t.into(), m.into()));
+                    return Err("down".into());
+                }
+                drop(n);
+                self.0.notify(t, m)
+            }
+        }
+        let flaky = FailSecond(notifier, Mutex::new(0));
+        run_notified(&w, gh, &starter, &parts, &flaky)
+    };
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().filter(|(_, m)| m.contains("waiting")).count(),
+        2,
+        "the wait's notice, tried again at the next slice: {sent:?}"
+    );
+    assert!(!sent.iter().any(|(_, m)| m.contains("is over")));
+
+    // Never sent: the end says so.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    starter.push(60, 0, &worked());
+    let parts = Parts::good();
+    struct DownForWaits<'a>(&'a RecordingNotifier);
+    impl Notifier for DownForWaits<'_> {
+        fn notify(&self, t: &str, m: &str) -> Result<(), String> {
+            if m.contains("waiting") {
+                self.0.sent.lock().unwrap().push((t.into(), m.into()));
+                return Err("down".into());
+            }
+            self.0.notify(t, m)
+        }
+    }
+    let got = run_notified(&w, gh, &starter, &parts, &DownForWaits(&parts.notifier));
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, m)| m.contains("is over (its start could not be notified)")),
+        "{sent:?}"
+    );
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::SessionWaitEnded {
+            notice_missed: true,
+            ..
+        }
+    )));
+}
+
+/// `run`, with `notifier` in place of the parts' own.
+fn run_notified(
+    w: &World,
+    gh: FakeGh,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+    notifier: &dyn Notifier,
+) -> RunEnd {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
+        clock: &w.clock,
+        starter: &starter,
+        notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    run_driver(&d, None)
+}
+
+/// `stop session`, `stop abort` and a signal act within a minute of a wait and start no
+/// session; `stop area` does not end the wait.
+#[test]
+fn stop_in_a_wait() {
+    for (name, stop, want) in [
+        (
+            "session",
+            Some(StopMode::Session),
+            end(0, RunEndReason::StopSession),
+        ),
+        (
+            "abort",
+            Some(StopMode::Abort),
+            end(0, RunEndReason::StopAbort),
+        ),
+        ("signal", None, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(3, 1, &limit(false, None));
+        match stop {
+            Some(mode) => {
+                let paths = w.paths.clone();
+                *w.clock.on_sleep.borrow_mut() =
+                    Some(Box::new(move || write_stop(&paths, mode).unwrap()));
+            }
+            None => w.clock.interrupt.set(Some(Interrupt::Signal)),
+        }
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, want, "row {name}");
+        assert_eq!(starter.calls.get(), 1, "row {name}");
+        assert!(slept(&w) <= MINUTE, "row {name}: {:?}", slept(&w));
+        let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+        assert_eq!(status.waiting, None, "row {name}");
+    }
+    // `stop area`: the wait goes on, and the next session of the area runs.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    starter.push(60, 0, &worked());
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        write_stop(&paths, StopMode::Area).unwrap()
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(slept(&w), HOUR);
+    assert_eq!(starter.calls.get(), 2);
+}
+
+/// The first wait is notified; the next with the same `why` is not; after a session that worked
+/// it is again. No message text from the log is in any event or notice.
+#[test]
+fn wait_notices() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 4);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    starter.push(3, 1, &limit(false, None));
+    // Worked, then failed with nothing named: counted, and the row of limits starts again.
+    starter.push(600, 1, &plain_failure(true));
+    starter.push(3, 1, &limit(false, None));
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(waits(&w).len(), 3);
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().filter(|(_, m)| m.contains("waiting")).count(),
+        2,
+        "{sent:?}"
+    );
+    assert!(!sent.iter().any(|(_, m)| m.contains("SECRET")));
+    let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+    assert!(!log.contains("SECRET"), "the log's text is in an event");
+    // Every kind of failure, and the stops, leave no text either.
+    for lines in [
+        failing(false, None, "billing_error"),
+        failing(false, None, "server_error"),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(3, 1, &lines);
+        starter.push(3, 1, &failing(false, None, "billing_error"));
+        let parts = Parts::good();
+        run(&w, gh, &starter, &parts, None);
+        let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+        assert!(!log.contains("SECRET"));
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(!sent.iter().any(|(_, m)| m.contains("SECRET")));
+    }
+}
+
+/// A 0.1.0 `sessions.toml` and `driver.json` still load: no waits, no wait shown.
+#[test]
+fn older_state_files_load() {
+    let w = world(&["07"]);
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 2\ngranted = 1\n").unwrap();
+    let c = Counts::load(&w.paths).unwrap();
+    assert_eq!(
+        (
+            c.used("07"),
+            c.waited_minutes("07"),
+            c.wait_granted_minutes("07")
+        ),
+        (2, 0, 0)
+    );
+    assert_eq!(c.wait_left("07", 192), 192 * 60);
+    std::fs::write(
+        w.paths.status(),
+        r#"{"run":"2026-11-23T10:00:00Z","mode":"background","area":"07","session":null,"session_started":null,"last_exit":0}"#,
+    )
+    .unwrap();
+    let s = DriverStatus::read(&w.paths).unwrap().unwrap();
+    assert_eq!((s.waiting, s.wait_until), (None, None));
 }

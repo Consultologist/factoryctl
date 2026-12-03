@@ -286,6 +286,9 @@ pub enum Submodules {
 pub struct Sessions {
     pub max_sessions: u32,
     pub wait_minutes: u32,
+    /// The most one area may wait on usage limits, outages and sign-in retries, in all, across
+    /// every run (0.2.0, Task 11): 1 to 720.
+    pub limit_wait_hours: u32,
     pub claude_args: Vec<String>,
 }
 
@@ -657,6 +660,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
         sessions: Sessions {
             max_sessions: raw.sessions.max_sessions,
             wait_minutes: raw.sessions.wait_minutes,
+            limit_wait_hours: raw.sessions.limit_wait_hours,
             claude_args: raw.sessions.claude_args.clone(),
         },
         content_repositories,

@@ -42,6 +42,9 @@ impl FakeClock {
 }
 
 impl Clock for FakeClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         self.now.get()
     }
@@ -1115,6 +1118,9 @@ fn one_issue_per_area_in_the_gate() {
 fn interrupted_reread_is_no_stop() {
     struct Interrupting(FakeClock);
     impl Clock for Interrupting {
+        fn monotonic(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
         fn now(&self) -> OffsetDateTime {
             self.0.now()
         }

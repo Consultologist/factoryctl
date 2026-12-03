@@ -220,6 +220,16 @@ pub enum GrantMode {
         #[arg(long)]
         count: u32,
     },
+    /// Give an area more hours of waiting on usage limits, outages and sign-in retries beyond limit_wait_hours; recorded at once, so run the build again to use it (run as the driver user)
+    Wait {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The area
+        area: String,
+        /// How many more hours to give (1 to 720)
+        #[arg(long)]
+        hours: u32,
+    },
 }
 
 #[derive(Subcommand)]

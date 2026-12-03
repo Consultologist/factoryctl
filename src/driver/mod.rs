@@ -5,12 +5,14 @@
 //! cannot tell, a failed tamper check or an event it cannot write stops the run for the owner.
 
 mod area;
+mod failed;
 mod preflight;
 mod probe;
 pub mod signals;
 mod watch;
 
 pub use area::{Next, area_pass};
+pub use failed::{QUICK, failed_checks, fallback_minutes, reset_wait};
 pub use preflight::{
     ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
     SystemLstat, SystemMeta, preflight, read_only_checks,
@@ -35,8 +37,8 @@ use crate::github::Gh;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{
-    Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun, SessionStarter, StartError,
-    end_reason, session_request, socket_path,
+    Interrupt, MAX_RULINGS_BODY, Ruling, SessionEnd, SessionReply, SessionRun, SessionStarter,
+    SessionStop, StartError, reason_of, session_end, session_request, socket_path,
 };
 use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::{
@@ -44,6 +46,7 @@ use crate::state::{
     read_accept_request, read_stop,
 };
 use crate::tamper::TamperFailure;
+use failed::Rows;
 use watch::{Looked, Marked, after_step, look_all, rulings_after_merge, snapshot_of};
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
@@ -86,7 +89,7 @@ pub struct RunEnd {
 
 impl RunEnd {
     /// 0 built or stopped on the stop file, 1 interrupted by a signal, 3 the owner, 4 sessions
-    /// used up, 5 setup.
+    /// or the area's waiting used up, 5 setup.
     fn of(reason: RunEndReason) -> RunEnd {
         let code = match reason {
             RunEndReason::Built
@@ -94,7 +97,7 @@ impl RunEnd {
             | RunEndReason::StopArea
             | RunEndReason::StopAbort => 0,
             RunEndReason::Interrupted => 1,
-            RunEndReason::SessionsUsedUp => 4,
+            RunEndReason::SessionsUsedUp | RunEndReason::WaitUsedUp => 4,
             RunEndReason::Setup => 5,
             // Never written; if it were, the owner.
             RunEndReason::Owner | RunEndReason::Unknown(_) => 3,
@@ -107,6 +110,8 @@ impl RunEnd {
 enum Halt {
     /// With this reason; its `run_ended` is still to be written.
     End(RunEndReason),
+    /// With this reason and the `run_ended` detail (`wait_used_up`'s).
+    Ended(RunEndReason, String),
     /// Setup was wrong (exit 5), as the text says; its `run_ended` is still to be written.
     Setup(String),
     /// An event could not be written (the error is printed): the owner, exit 3.
@@ -127,10 +132,13 @@ pub fn run_driver(d: &Driver, from: Option<&str>) -> RunEnd {
         session: None,
         session_started: None,
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     };
     let (reason, detail) = match drive(d, from, &mut status) {
         Ok(()) => (RunEndReason::Built, String::new()),
         Err(Halt::End(r)) => (r, String::new()),
+        Err(Halt::Ended(r, detail)) => (r, detail),
         Err(Halt::Setup(why)) => (RunEndReason::Setup, why),
         Err(Halt::LogFailed) => (RunEndReason::Owner, String::new()),
     };
@@ -264,9 +272,10 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     status.area = Some(area.to_string());
     let mut starting = true;
     let mut merge_retried = false;
-    // Finished sessions in a row, in this run and area, that left no valid receipt although one
-    // was needed: at two, the run stops where the next session would start.
-    let mut missing = 0u32;
+    // The sessions in a row, in this run and area, that ended the same way: finished without a
+    // valid receipt although one was needed (at two, the run stops where the next session would
+    // start), on a sign-in failure, or quickly without any work (Task 11).
+    let mut rows = Rows::default();
     loop {
         top_of_step(d, area, starting)?;
         starting = false;
@@ -334,7 +343,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             }
         }
         merge_retried = false;
-        session(d, area, status, &mut missing)?;
+        session(d, area, status, &mut rows)?;
     }
 }
 
@@ -417,12 +426,12 @@ fn owner_pr<T>(
     Err(Halt::End(RunEndReason::Owner))
 }
 
-/// One session of `area`, after its checks: `Ok` to go round again. `missing` counts the
-/// finished sessions in a row of this run and area that left no receipt although one was needed.
-fn session(d: &Driver, area: &str, status: &mut DriverStatus, missing: &mut u32) -> Step {
+/// One session of `area`, after its checks: `Ok` to go round again. `rows` counts the sessions
+/// in a row of this run and area that ended the same way.
+fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -> Step {
     // Two in a row: the run stops here, where the next session would start, so a label or a
     // built area is still seen first.
-    if *missing >= 2 {
+    if rows.missing >= 2 {
         return owner(
             d,
             area,
@@ -481,10 +490,17 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, missing: &mut u32)
     if let Err(why) = rulings_fit(&snapshot) {
         return owner(d, area, OwnerReason::RulingsTooLong, why);
     }
-    let next_session = match Counts::load(d.paths) {
-        Ok(c) => c.used(area).saturating_add(1),
+    // The area's waiting on limits, outages and sign-in retries (Task 11): with nothing left, no
+    // session starts, since one that is not counted is charged a slice of it.
+    let counts = match Counts::load(d.paths) {
+        Ok(c) => c,
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
     };
+    let left = counts.wait_left(area, d.cfg.sessions.limit_wait_hours);
+    if left == 0 {
+        return failed::used_up(d, area, None, 0, None);
+    }
+    let next_session = counts.used(area).saturating_add(1);
     let mut after = AfterSession {
         area: area.to_string(),
         session: next_session,
@@ -542,7 +558,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, missing: &mut u32)
         n,
         log: &log,
         after: &mut after,
-        missing,
+        rows,
     };
     let out = announced(d, &mut run, folder_links, status);
     session_over(d, status);
@@ -593,13 +609,13 @@ fn unsaved(paths: &StatePaths) {
 }
 
 /// One counted session: its area and number, its log, its saved state for the step after it,
-/// and the run's count of missing receipts.
+/// and the run's rows of sessions that ended the same way.
 struct Run<'r> {
     area: &'r str,
     n: u32,
     log: &'r Path,
     after: &'r mut AfterSession,
-    missing: &'r mut u32,
+    rows: &'r mut Rows,
 }
 
 /// Steps 5 to 7 of a session: `driver.json` written, `session_started`, the session.
@@ -648,8 +664,8 @@ fn after_session(d: &Driver, run: &mut Run, exit: Option<i32>) -> Step {
         save_exit(d, run, exit)?;
     }
     match after_step(d, run.after)? {
-        Marked::Missing => *run.missing += 1,
-        Marked::Valid | Marked::NotNeeded => *run.missing = 0,
+        Marked::Missing => run.rows.missing += 1,
+        Marked::Valid | Marked::NotNeeded => run.rows.missing = 0,
         Marked::NotFinished => {}
     }
     Ok(())
@@ -738,7 +754,11 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     let watch = || d.clock.interrupted();
     // The owner's unread rulings go with the request, from the snapshot just saved.
     let rulings = rulings_of(&run.after.snapshot);
+    // How long the session took, on the monotonic clock: from just before the call until it
+    // returns (Task 11).
+    let mut t0 = d.clock.monotonic();
     let mut result = d.starter.session(&d.cfg.name, area, &rulings, log, &watch);
+    let mut took = d.clock.monotonic().saturating_sub(t0);
     // Any accept request is spent by the call that just returned, before any retry.
     let mut withdrawn = match spend_request(d, log, &result)? {
         Ok(w) => w,
@@ -794,7 +814,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                 Retry::Go => {
                     // The rulings of the look just made (B7).
                     let rulings = rulings_of(&run.after.snapshot);
+                    t0 = d.clock.monotonic();
                     result = d.starter.session(&d.cfg.name, area, &rulings, log, &watch);
+                    took = d.clock.monotonic().saturating_sub(t0);
                     match spend_request(d, log, &result)? {
                         Ok(w) if w.is_empty() => {}
                         Ok(w) => withdrawn = w,
@@ -871,6 +893,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         SessionReply::Exited(0) => {
             save_exit(d, run, Some(0))?;
             emit(d, ended(0, SessionEndReason::Finished))?;
+            run.rows.finished();
             after_session(d, run, Some(0))
         }
         // Ended by the driver (`stop abort`, a signal): counted, and no gate pass on its work;
@@ -889,8 +912,12 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
             )?;
             after_session(d, run, None)?;
-            wait(d);
-            Ok(())
+            // `Other`, whatever the log says: its work still tells a quick failure.
+            let end = SessionEnd {
+                stop: SessionStop::Other,
+                worked: session_end(&SessionReply::LateRefused(why), log).worked,
+            };
+            failed::after_failure(d, run, status, &end, took)
         }
         other => {
             let exit = match other {
@@ -900,11 +927,11 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             if exit.is_some() {
                 save_exit(d, run, exit)?;
             }
-            let (code, reason) = ended_as(&other, log);
-            emit(d, ended(code, reason))?;
+            let end = session_end(&other, log);
+            let code = exit.unwrap_or(NO_EXIT_CODE);
+            emit(d, ended(code, reason_of(&end.stop)))?;
             after_session(d, run, exit)?;
-            wait(d);
-            Ok(())
+            failed::after_failure(d, run, status, &end, took)
         }
     }
 }
@@ -1005,7 +1032,7 @@ fn ended_as(reply: &SessionReply, log: &Path) -> (i32, SessionEndReason) {
         SessionReply::Exited(c) => *c,
         _ => NO_EXIT_CODE,
     };
-    (code, end_reason(reply, log))
+    (code, crate::session::end_reason(reply, log))
 }
 
 /// Removes the staged copy (`home-next`) after the root step installed it as the template, only
@@ -1108,6 +1135,8 @@ pub fn record_setup_failure(
         session: None,
         session_started: None,
         last_exit: Some(5),
+        waiting: None,
+        wait_until: None,
     };
     if let Err(e) = status.write(paths) {
         eprintln!("factoryctl: {e}");
@@ -1225,8 +1254,14 @@ fn note(log: &Path, line: &str) {
 /// printed and the run goes on; a failed write ends the run, after the notification is still
 /// sent (a run is never silent, even when its log cannot be written).
 fn emit(d: &Driver, event: Event) -> Step {
+    emit_as(d, event, None).map(|_| ())
+}
+
+/// [`emit`], notified when `notify` says (by [`notifies`] when `None`): whether the notification
+/// went, or none was to go.
+fn emit_as(d: &Driver, event: Event, notify: Option<bool>) -> Step<bool> {
     let time = d.clock.now();
-    let message = notifies(&event).then(|| {
+    let message = notify.unwrap_or_else(|| notifies(&event)).then(|| {
         render_text(&Envelope {
             format: FORMAT,
             time: rfc3339(time),
@@ -1242,12 +1277,36 @@ fn emit(d: &Driver, event: Event) -> Step {
             d.paths.driver_log().display()
         );
     }
+    let mut sent = true;
     if let Some(message) = message
         && let Err(e) = d
             .notifier
             .notify(&format!("factoryctl {}", d.cfg.name), &message)
     {
         eprintln!("factoryctl: the notification failed: {e}");
+        sent = false;
     }
-    written.map_err(|_| Halt::LogFailed)
+    written.map_err(|_| Halt::LogFailed)?;
+    Ok(sent)
+}
+
+/// Sends `event`'s notification again, now (it is not written again): whether it went.
+fn notify_only(d: &Driver, event: &Event) -> bool {
+    let message = render_text(&Envelope {
+        format: FORMAT,
+        time: rfc3339(d.clock.now()),
+        build: d.cfg.name.clone(),
+        run: d.log.run().to_string(),
+        event: event.clone(),
+    });
+    match d
+        .notifier
+        .notify(&format!("factoryctl {}", d.cfg.name), &message)
+    {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("factoryctl: the notification failed again: {e}");
+            false
+        }
+    }
 }

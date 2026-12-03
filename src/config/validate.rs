@@ -52,6 +52,7 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     integration_differs(raw, integration_branch)?;
     required_checks_not_empty(raw)?;
     check_minutes_above_zero(raw)?;
+    check_limit_wait_hours(raw)?;
     accounts(raw)?;
     claude_args(raw)?;
     notify(raw)?;
@@ -363,6 +364,18 @@ fn required_checks_not_empty(raw: &Raw) -> Result<(), String> {
             "gate.required_checks must not be empty: a gate requiring no check would merge on an empty list"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// `sessions.limit_wait_hours`: a whole number of hours from 1 to 720 (30 days); no default.
+fn check_limit_wait_hours(raw: &Raw) -> Result<(), String> {
+    let h = raw.sessions.limit_wait_hours;
+    if !(1..=720).contains(&h) {
+        return Err(format!(
+            "sessions.limit_wait_hours must be a whole number of hours from 1 to 720, not {h}: it \
+             is the most one area may wait on usage limits, outages and sign-in retries, in all"
+        ));
     }
     Ok(())
 }

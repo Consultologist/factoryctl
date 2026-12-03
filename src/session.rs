@@ -8,8 +8,9 @@
 //! echoes the accept request's, so the driver can check the request it removes is the one the
 //! root step used; `<paths>` is never blank (it may be `no change`). The last line (`exit <n>`,
 //! or `refused`) is **advisory**: the session runs as the same user as the `factoryctl session`
-//! wrapper and could write it. It decides whether the driver waits `wait_minutes` and the event's
-//! reason word, and, from 0.2.0 (Task 14, decision 9), whether the owner's rulings can be marked
+//! wrapper and could write it. With the log's own events ([`session_stop`], 0.2.0, Task 11) it
+//! decides the event's reason word and how the driver goes on (a wait, a stop for the owner, or
+//! `wait_minutes`), and, from 0.2.0 (Task 14, decision 9), whether the owner's rulings can be marked
 //! read: only `exit 0` (with a receipt when a ruling was unread) marks them. That relies on the
 //! line: a session set on cheating could fake it (and its receipt), so it catches honest failures
 //! (a crash, a limit, a lost login), not cheating, which the gate's other checks and the owner's
@@ -261,6 +262,36 @@ pub trait SessionStarter {
     }
     /// The build user's side of `doctor`: its check lines and its exit code.
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String>;
+    /// `doctor` as the driver sends it before a stop for the owner (0.2.0, Task 11): it carries
+    /// a pending accept request (the root step's `accepted` line comes back, for the driver to
+    /// spend), and `watch` is looked at while it runs: once it gives `Some`, the request is ended
+    /// and the call returns `Interrupted`. By default, [`SessionStarter::doctor`], unwatched.
+    fn doctor_watched(&self, build: &str, _watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        DoctorRun {
+            accepted: None,
+            result: self.doctor(build).map_err(DoctorFailure::Failed),
+        }
+    }
+}
+
+/// A watched `doctor` request: what the root step accepted on the connection, if it did
+/// (whatever came after), and the check lines (the root step's first line left out) with the
+/// exit code, or why there were none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorRun {
+    pub accepted: Option<Accepted>,
+    pub result: Result<(Vec<String>, i32), DoctorFailure>,
+}
+
+/// Why a watched `doctor` request gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoctorFailure {
+    /// It could not be sent, was refused, or ended without an exit line.
+    Failed(String),
+    /// It was silent for [`DOCTOR_TIMEOUT`] in all.
+    TimedOut,
+    /// The driver's watch said to stop.
+    Interrupted(Interrupt),
 }
 
 /// The session socket client.
@@ -593,6 +624,93 @@ fn log_error(log: &Path, e: io::Error) -> StartError {
     StartError::AfterConnect(format!("writing the session log {}: {e}", log.display()))
 }
 
+impl SocketStarter {
+    /// [`SessionStarter::doctor_watched`] with the whole request's time limit given.
+    pub fn doctor_watched_within(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        limit: Duration,
+    ) -> DoctorRun {
+        let failed = |e: String| DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Failed(e)),
+        };
+        if let Err(e) = check_word("build", build) {
+            return failed(e);
+        }
+        let stream = match self.connect(&format!("doctor {build}\n")) {
+            Ok(s) => s,
+            Err(e) => return failed(e.to_string()),
+        };
+        let shown = self.path.display().to_string();
+        if let Err(e) = stream.set_read_timeout(Some(WATCH_EVERY.min(limit))) {
+            return failed(format!("cannot set a read timeout on {shown}: {e}"));
+        }
+        let hangup = match stream.try_clone() {
+            Ok(h) => h,
+            Err(e) => return failed(format!("cannot keep a second handle on {shown}: {e}")),
+        };
+        let started = Instant::now();
+        let timed_out = Cell::new(false);
+        let interrupted = Cell::new(None);
+        // The run's watch first, then the request's own time limit: either ends the reply as
+        // interrupted, and which one it was is kept.
+        let watching = || {
+            if let Some(i) = watch() {
+                interrupted.set(Some(i));
+                return Some(i);
+            }
+            if started.elapsed() >= limit {
+                timed_out.set(true);
+                return Some(Interrupt::Abort);
+            }
+            None
+        };
+        let mut lines = Vec::new();
+        let mut partial = Vec::new();
+        let mut sink = |bytes: &[u8]| -> io::Result<()> {
+            let room = DOCTOR_LINE_BYTES.saturating_sub(partial.len());
+            let ends = bytes.ends_with(b"\n");
+            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            partial.extend_from_slice(&body[..body.len().min(room)]);
+            if ends {
+                let line = std::mem::take(&mut partial);
+                lines.push(String::from_utf8_lossy(&line).into_owned());
+            }
+            Ok(())
+        };
+        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching));
+        let _ = hangup.shutdown(Shutdown::Both);
+        let outcome = match read {
+            Ok(o) => o,
+            Err(e) => return failed(format!("reading the doctor reply from {shown}: {e}")),
+        };
+        let result = match outcome.run.reply {
+            SessionReply::Exited(code) => {
+                if !lines.is_empty() {
+                    lines.remove(0);
+                }
+                Ok((lines, code))
+            }
+            SessionReply::Interrupted(_) => match interrupted.get() {
+                Some(i) => Err(DoctorFailure::Interrupted(i)),
+                None => Err(DoctorFailure::TimedOut),
+            },
+            SessionReply::Refused(reason) | SessionReply::LateRefused(reason) => {
+                Err(DoctorFailure::Failed(format!("{DOCTOR_REFUSED}{reason}")))
+            }
+            SessionReply::Closed => Err(DoctorFailure::Failed(format!(
+                "the build user's doctor ended without an exit line ({shown})"
+            ))),
+        };
+        DoctorRun {
+            accepted: outcome.run.accepted,
+            result,
+        }
+    }
+}
+
 impl SessionStarter for SocketStarter {
     fn session(
         &self,
@@ -611,6 +729,10 @@ impl SessionStarter for SocketStarter {
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.doctor_within(build, DOCTOR_TIMEOUT)
+    }
+
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.doctor_watched_within(build, watch, DOCTOR_TIMEOUT)
     }
 }
 
@@ -991,7 +1113,8 @@ pub fn session_stop(reply: &SessionReply, log: &Path) -> SessionStop {
 /// Why a session ended, and whether it worked, from Claude Code's own events in its `log`
 /// (docs/04, "Why a session ended"). No message text is ever searched.
 ///
-/// `Exited(0)` is `Finished`; every other reply that is not `Exited` is `Other`. A non-zero exit
+/// `Exited(0)` is `Finished`; every other reply that is not `Exited` is `Other` (its log is still
+/// read for `worked`). A non-zero exit
 /// is `UsageLimit`, `Service` or `Account` only when the log's last `result` object has
 /// `is_error: true` and a `terminal_reason` that is missing or `api_error`; the error is that of
 /// the last main-session `assistant` object (its `parent_tool_use_id` missing or null) before
@@ -1006,12 +1129,13 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
         stop: SessionStop::Other,
         worked,
     };
+    // Whether it worked is read whatever the reply, for the driver's count of quick failures.
     let code = match reply {
-        SessionReply::Exited(c) => *c,
-        _ => return other(false),
+        SessionReply::Exited(c) => Some(*c),
+        _ => None,
     };
     let Ok(file) = File::open(log) else {
-        let stop = if code == 0 {
+        let stop = if code == Some(0) {
             SessionStop::Finished
         } else {
             SessionStop::Other
@@ -1074,11 +1198,15 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
             _ => {}
         }
     }
-    if code == 0 {
-        return SessionEnd {
-            stop: SessionStop::Finished,
-            worked,
-        };
+    match code {
+        Some(0) => {
+            return SessionEnd {
+                stop: SessionStop::Finished,
+                worked,
+            };
+        }
+        Some(_) => {}
+        None => return other(worked),
     }
     if broken {
         return other(worked);

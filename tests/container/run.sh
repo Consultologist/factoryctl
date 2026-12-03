@@ -122,6 +122,7 @@ plugins = []
 [sessions]
 max_sessions = 8
 wait_minutes = 60
+limit_wait_hours = 192
 claude_args = []
 
 [home]

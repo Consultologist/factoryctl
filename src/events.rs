@@ -61,6 +61,13 @@ reason_enum!(SessionEndReason {
     Aborted => "aborted",
 });
 
+reason_enum!(WaitWhy {
+    UsageLimit => "usage_limit",
+    Service => "service",
+    Account => "account",
+    Github => "github",
+});
+
 reason_enum!(WaitReason {
     NoPr => "no_pr",
     Draft => "draft",
@@ -89,6 +96,8 @@ reason_enum!(OwnerReason {
     NoReceipt => "no_receipt",
     IssueAmbiguous => "issue_ambiguous",
     RulingsTooLong => "rulings_too_long",
+    ClaudeAccount => "claude_account",
+    SessionFailing => "session_failing",
 });
 
 impl OwnerReason {
@@ -167,6 +176,17 @@ impl OwnerReason {
                  run too, until `factoryctl accept comments <build> <area>`), then run the build \
                  again."
             }
+            OwnerReason::ClaudeAccount => {
+                "Claude Code's account or login refused the sessions (the detail names the error \
+                 and what to do): put it right, then run the build again. No session was used \
+                 for a short failure that did no work."
+            }
+            OwnerReason::SessionFailing => {
+                "Three sessions in a row failed within 3 minutes without doing any work: read \
+                 their logs (`factoryctl watch`, the session logs) and the checks the detail \
+                 names, put the cause right, then run the build again. The rest of the area's \
+                 sessions are kept."
+            }
             OwnerReason::Unknown(_) => "",
         }
     }
@@ -180,6 +200,7 @@ reason_enum!(RunEndReason {
     Interrupted => "interrupted",
     Owner => "owner",
     SessionsUsedUp => "sessions_used_up",
+    WaitUsedUp => "wait_used_up",
     Setup => "setup",
 });
 
@@ -246,6 +267,30 @@ pub enum Event {
     },
     /// `grant sessions` gave an area `count` more sessions.
     SessionsGranted { area: String, count: u32 },
+    /// A failed session is waited out (0.2.0, Task 11): `why` it ended, whether it was
+    /// `counted`, the limit's `kind` and when the wait ends (`until`) when known, and the
+    /// minutes of the area's cap left once the wait's first slice is charged.
+    SessionWaitStarted {
+        area: String,
+        session: u32,
+        why: WaitWhy,
+        counted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        left_minutes: u64,
+    },
+    /// The wait is over: the loop starts again at its top. `notice_missed` when the wait's
+    /// start could not be notified.
+    SessionWaitEnded {
+        area: String,
+        why: WaitWhy,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notice_missed: bool,
+    },
+    /// `grant wait` gave an area `hours` more of waiting on limits, outages and sign-in retries.
+    WaitGranted { area: String, hours: u32 },
     /// `accept config` asked for the build user's configuration to become the new baseline.
     ConfigAcceptRequested {},
     /// The session service's root step accepted the build user's configuration (these paths)
@@ -390,6 +435,15 @@ pub fn read_events(path: &Path) -> io::Result<(Vec<Envelope>, usize)> {
     Ok((events, skipped))
 }
 
+/// `n` minutes as `<h> h <m> min`, or `<m> min` under an hour.
+pub fn minutes_text(n: u64) -> String {
+    match (n / 60, n % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -524,6 +578,44 @@ pub fn render_text(e: &Envelope) -> String {
         ),
         Event::SessionsGranted { area, count } => {
             format!("area {area}: {count} more sessions granted")
+        }
+        Event::SessionWaitStarted {
+            area,
+            session,
+            why,
+            counted,
+            kind,
+            until,
+            left_minutes,
+        } => {
+            let kind = kind.as_ref().map(|k| format!(" ({k})")).unwrap_or_default();
+            let until = until
+                .as_ref()
+                .map(|u| format!(" until {u}"))
+                .unwrap_or_default();
+            format!(
+                "area {area}: session {session} ended on {}{kind}, {}; waiting{until}, {} of the \
+                 area's waiting left",
+                why.as_str(),
+                if *counted { "counted" } else { "not counted" },
+                minutes_text(*left_minutes)
+            )
+        }
+        Event::SessionWaitEnded {
+            area,
+            why,
+            notice_missed,
+        } => format!(
+            "area {area}: the wait after {} is over{}",
+            why.as_str(),
+            if *notice_missed {
+                " (its start could not be notified)"
+            } else {
+                ""
+            }
+        ),
+        Event::WaitGranted { area, hours } => {
+            format!("area {area}: {hours} more hours of waiting on limits granted")
         }
         Event::ConfigAcceptRequested {} => {
             "build user's configuration accepted, applies at the next session".to_string()

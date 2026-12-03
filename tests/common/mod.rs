@@ -91,6 +91,10 @@ pub struct FakeStarter {
     rulings: std::sync::Mutex<Vec<Vec<Ruling>>>,
     /// When set, any `doctor` call panics: a test proving no doctor connection is made.
     doctor_panics: std::sync::atomic::AtomicBool,
+    /// Scripted answers of `doctor_watched`; when none is left, it asks `doctor`.
+    doctor_runs: std::sync::Mutex<std::collections::VecDeque<factoryctl::session::DoctorRun>>,
+    /// How many times `doctor_watched` was called.
+    pub doctor_watched_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeStarter {
@@ -101,7 +105,20 @@ impl FakeStarter {
             calls: Default::default(),
             rulings: Default::default(),
             doctor_panics: Default::default(),
+            doctor_runs: Default::default(),
+            doctor_watched_calls: Default::default(),
         }
+    }
+
+    /// The next `doctor_watched` call answers `run`.
+    pub fn push_doctor_run(&self, run: factoryctl::session::DoctorRun) {
+        self.doctor_runs.lock().unwrap().push_back(run);
+    }
+
+    /// How many times `doctor_watched` was called.
+    pub fn doctor_watched_count(&self) -> usize {
+        self.doctor_watched_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// From now on, a `doctor` call panics.
@@ -189,6 +206,24 @@ impl SessionStarter for FakeStarter {
 
     fn send_buffer(&self) -> Option<usize> {
         Some(393216)
+    }
+
+    fn doctor_watched(
+        &self,
+        build: &str,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> factoryctl::session::DoctorRun {
+        self.doctor_watched_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(run) = self.doctor_runs.lock().unwrap().pop_front() {
+            return run;
+        }
+        factoryctl::session::DoctorRun {
+            accepted: None,
+            result: self
+                .doctor(build)
+                .map_err(factoryctl::session::DoctorFailure::Failed),
+        }
     }
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {

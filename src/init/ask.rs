@@ -47,6 +47,8 @@ pub enum Kind {
     Ids,
     /// A whole number of at least this much.
     Number(u32),
+    /// A whole number from the first to the second, both included.
+    Range(u32, u32),
     /// One of these words.
     Choice(&'static [&'static str]),
     /// `key = value` lines, an empty line ending them; each pair checked.
@@ -700,6 +702,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::Number(0),
         ),
         q(
+            "sessions.limit_wait_hours",
+            "Hours one area may wait on usage limits, outages and sign-in retries, in all, across runs (1 to 720; 192 is 8 days)",
+            Default::None,
+            Kind::Range(1, 720),
+        ),
+        q(
             "sessions.claude_args",
             "Extra arguments for claude -p",
             Default::None,
@@ -914,6 +922,13 @@ fn ask_one(
             Ok(_) => Err(format!("The number must be at least {min}.")),
             Err(_) => Err(format!("\"{line}\" is not a whole number.")),
         }),
+        Kind::Range(min, max) => ask_scalar(&prompt, &default, input, out, &|line| match line
+            .parse::<u32>()
+        {
+            Ok(n) if (*min..=*max).contains(&n) => Ok(toml::Value::Integer(i64::from(n))),
+            Ok(_) => Err(format!("The number must be from {min} to {max}.")),
+            Err(_) => Err(format!("\"{line}\" is not a whole number.")),
+        }),
         Kind::Ids => ask_scalar(&prompt, &default, input, out, &|line| {
             expand_ids(line).map(strings)
         }),
@@ -1040,7 +1055,15 @@ const LAYOUT: &[(&str, &[&str])] = &[
     ("tamper", &["folder_links", "submodules"]),
     ("protected", &["extra"]),
     ("guard", &["forbid_commands", "plugins"]),
-    ("sessions", &["max_sessions", "wait_minutes", "claude_args"]),
+    (
+        "sessions",
+        &[
+            "max_sessions",
+            "wait_minutes",
+            "limit_wait_hours",
+            "claude_args",
+        ],
+    ),
     (
         "home",
         &[

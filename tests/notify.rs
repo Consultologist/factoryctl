@@ -106,6 +106,38 @@ fn notifies_table() {
             Event::ConfigAcceptWithdrawn {},
             true,
         ),
+        // 0.2.0, Task 11: a wait's start is notified (the driver decides each time whether it
+        // goes: not again for the same reason in a row); its end only when the start was missed.
+        (
+            "session_wait_started",
+            Event::SessionWaitStarted {
+                area: "07".into(),
+                session: 1,
+                why: factoryctl::events::WaitWhy::Service,
+                counted: false,
+                kind: None,
+                until: None,
+                left_minutes: 60,
+            },
+            true,
+        ),
+        (
+            "session_wait_ended",
+            Event::SessionWaitEnded {
+                area: "07".into(),
+                why: factoryctl::events::WaitWhy::Service,
+                notice_missed: false,
+            },
+            false,
+        ),
+        (
+            "wait_granted",
+            Event::WaitGranted {
+                area: "07".into(),
+                hours: 2,
+            },
+            true,
+        ),
     ];
     for (name, ev, want) in rows {
         assert_eq!(notifies(&ev), want, "row {name}");
@@ -224,6 +256,9 @@ impl Notifier for Rec {
 }
 struct Fixed(OffsetDateTime);
 impl factoryctl::gate::run::Clock for Fixed {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         self.0
     }
@@ -279,6 +314,9 @@ fn silence_failure_reported() {
 /// A clock the test moves.
 struct Moving(std::sync::Mutex<OffsetDateTime>);
 impl factoryctl::gate::run::Clock for Moving {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         *self.0.lock().unwrap()
     }

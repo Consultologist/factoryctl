@@ -35,6 +35,9 @@ const REREADS: u32 = 2;
 /// The time, and waiting. Tests use a clock whose `sleep` advances `now`.
 pub trait Clock {
     fn now(&self) -> OffsetDateTime;
+    /// Time on a clock that never goes back nor jumps (0.2.0, Task 11): how long a session took
+    /// is told by it, never by `now`, which the wall clock's changes move.
+    fn monotonic(&self) -> Duration;
     fn sleep(&self, d: Duration);
     /// Whether the run is to end now (`stop abort`, a signal). Every waiting loop asks after
     /// each sleep and returns at once when it is `Some`. A clock that is not watched: never.
@@ -54,6 +57,10 @@ pub struct WatchedClock<'a> {
 impl Clock for WatchedClock<'_> {
     fn now(&self) -> OffsetDateTime {
         self.inner.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.inner.monotonic()
     }
 
     fn sleep(&self, d: Duration) {
@@ -79,6 +86,11 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> OffsetDateTime {
         OffsetDateTime::now_utc()
+    }
+
+    fn monotonic(&self) -> Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
     }
 
     fn sleep(&self, d: Duration) {

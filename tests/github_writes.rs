@@ -15,6 +15,9 @@ mod common;
 struct Sleeps(RefCell<Vec<Duration>>);
 
 impl Clock for Sleeps {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> time::OffsetDateTime {
         time::OffsetDateTime::UNIX_EPOCH
     }

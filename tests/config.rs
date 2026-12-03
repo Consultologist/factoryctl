@@ -113,6 +113,24 @@ fn invalid_configs() {
             edit("check_minutes = 120", "check_minutes = 0"),
             "check_minutes",
         ),
+        // 0.2.0, Task 11: the cap on waiting, required, 1 to 720, no default.
+        (edit("limit_wait_hours = 192\n", ""), "limit_wait_hours"),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = 0"),
+            "limit_wait_hours",
+        ),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = 721"),
+            "limit_wait_hours",
+        ),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = \"192\""),
+            "limit_wait_hours",
+        ),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = 1.5"),
+            "limit_wait_hours",
+        ),
         // 0.2.0, Task 14: the sessions' account, required, a login, never the owner's.
         (
             edit("session_account = \"session-bot\"\n", ""),
@@ -329,6 +347,19 @@ fn invalid_configs() {
             }
             other => panic!("expected an error containing {expect:?}, got {other:?}"),
         }
+    }
+}
+
+/// `limit_wait_hours` from 1 to 720 loads.
+#[test]
+fn limit_wait_hours_bounds_load() {
+    for h in [1, 192, 720] {
+        let c = load_text(&edit(
+            "limit_wait_hours = 192",
+            &format!("limit_wait_hours = {h}"),
+        ))
+        .unwrap();
+        assert_eq!(c.sessions.limit_wait_hours, h);
     }
 }
 

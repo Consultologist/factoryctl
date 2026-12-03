@@ -156,6 +156,73 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             "2026-11-23 10:15:00Z  area 07: 3 more sessions granted",
         ),
         (
+            "session_wait_started",
+            Event::SessionWaitStarted {
+                area: "07".into(),
+                session: 3,
+                why: WaitWhy::UsageLimit,
+                counted: false,
+                kind: Some("seven_day".into()),
+                until: Some("2026-11-23T21:02:00Z".into()),
+                left_minutes: 11460,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_started","area":"07","session":3,"why":"usage_limit","counted":false,"kind":"seven_day","until":"2026-11-23T21:02:00Z","left_minutes":11460}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 ended on usage_limit (seven_day), not counted; waiting until 2026-11-23T21:02:00Z, 191 h of the area's waiting left",
+        ),
+        (
+            "session_wait_started_service",
+            Event::SessionWaitStarted {
+                area: "07".into(),
+                session: 4,
+                why: WaitWhy::Service,
+                counted: true,
+                kind: None,
+                until: None,
+                left_minutes: 75,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_started","area":"07","session":4,"why":"service","counted":true,"left_minutes":75}"#,
+            "2026-11-23 10:15:00Z  area 07: session 4 ended on service, counted; waiting, 1 h 15 min of the area's waiting left",
+        ),
+        (
+            "session_wait_ended",
+            Event::SessionWaitEnded {
+                area: "07".into(),
+                why: WaitWhy::Account,
+                notice_missed: false,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_ended","area":"07","why":"account"}"#,
+            "2026-11-23 10:15:00Z  area 07: the wait after account is over",
+        ),
+        (
+            "session_wait_ended_missed",
+            Event::SessionWaitEnded {
+                area: "07".into(),
+                why: WaitWhy::Github,
+                notice_missed: true,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_ended","area":"07","why":"github","notice_missed":true}"#,
+            "2026-11-23 10:15:00Z  area 07: the wait after github is over (its start could not be notified)",
+        ),
+        (
+            "wait_granted",
+            Event::WaitGranted {
+                area: "07".into(),
+                hours: 24,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"wait_granted","area":"07","hours":24}"#,
+            "2026-11-23 10:15:00Z  area 07: 24 more hours of waiting on limits granted",
+        ),
+        (
+            "run_ended_wait_used_up",
+            Event::RunEnded {
+                exit_code: 4,
+                reason: RunEndReason::WaitUsedUp,
+                detail: "area 07: used up".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":4,"reason":"wait_used_up","detail":"area 07: used up"}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 4, wait_used_up: area 07: used up",
+        ),
+        (
             "config_accept_requested",
             Event::ConfigAcceptRequested {},
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accept_requested"}"#,
@@ -214,12 +281,26 @@ fn reason_words() {
         (OwnerReason::CommentsChanged, "comments_changed"),
         (OwnerReason::NoReceipt, "no_receipt"),
         (OwnerReason::IssueAmbiguous, "issue_ambiguous"),
+        (OwnerReason::ClaudeAccount, "claude_account"),
+        (OwnerReason::SessionFailing, "session_failing"),
     ];
     for (r, w) in owner {
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             format!("\"{w}\""),
             "{w}"
+        );
+    }
+    for (r, w) in [
+        (WaitWhy::UsageLimit, "usage_limit"),
+        (WaitWhy::Service, "service"),
+        (WaitWhy::Account, "account"),
+        (WaitWhy::Github, "github"),
+    ] {
+        assert_eq!(serde_json::to_string(&r).unwrap(), format!("\"{w}\""));
+        assert_eq!(
+            serde_json::from_str::<WaitWhy>(&format!("\"{w}\"")).unwrap(),
+            r
         );
     }
     let wait = [
@@ -244,6 +325,7 @@ fn reason_words() {
         (RunEndReason::StopArea, "stop_area"),
         (RunEndReason::Owner, "owner"),
         (RunEndReason::SessionsUsedUp, "sessions_used_up"),
+        (RunEndReason::WaitUsedUp, "wait_used_up"),
         (RunEndReason::Setup, "setup"),
     ];
     for (r, w) in end {
@@ -442,6 +524,8 @@ fn comment_events() {
         OwnerReason::CommentsChanged,
         OwnerReason::NoReceipt,
         OwnerReason::IssueAmbiguous,
+        OwnerReason::ClaudeAccount,
+        OwnerReason::SessionFailing,
     ] {
         assert!(!r.advice().is_empty(), "{r:?}");
     }

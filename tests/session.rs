@@ -492,6 +492,75 @@ fn doctor_times_out() {
     assert!(err.contains("no answer"), "{err}");
 }
 
+/// The driver's watched `doctor` before a stop for the owner (0.2.0, Task 11): its lines and
+/// exit code; the root step's `accepted` line kept for the driver to spend; a silent service
+/// is `TimedOut` at the request's limit; the watch ends it as `Interrupted`.
+#[test]
+fn doctor_watched_rows() {
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(
+        t.path(),
+        &ready(b"\xe2\x9c\x97 signing: x\nfactoryctl: exit 1\n"),
+    );
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    assert_eq!(handle.join().unwrap(), "doctor m39\n");
+    assert_eq!(run.accepted, None);
+    assert_eq!(run.result, Ok((vec!["✗ signing: x".to_string()], 1)));
+
+    let t = tempfile::tempdir().unwrap();
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let (path, handle) = serve(
+        t.path(),
+        format!("factoryctl: accepted {nonce} ~/.claude/x\nfactoryctl: exit 0\n").as_bytes(),
+    );
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    handle.join().unwrap();
+    assert_eq!(
+        run.accepted,
+        Some(Accepted {
+            nonce: nonce.to_string(),
+            paths: "~/.claude/x".to_string()
+        })
+    );
+    assert_eq!(run.result, Ok((vec![], 0)));
+
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), b"factoryctl: refused not yours\n");
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    handle.join().unwrap();
+    assert!(matches!(run.result, Err(DoctorFailure::Failed(e)) if e.contains("not yours")));
+
+    // Silent after `ready`: timed out at the limit; and the watch saying `abort`.
+    for (watch, want) in [
+        (None, DoctorFailure::TimedOut),
+        (
+            Some(Interrupt::Abort),
+            DoctorFailure::Interrupted(Interrupt::Abort),
+        ),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("session-m39.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"factoryctl: ready\n").unwrap();
+            let _ = rx.recv();
+        });
+        let w = move || watch;
+        let started = std::time::Instant::now();
+        let run = SocketStarter { path }.doctor_watched_within(
+            "m39",
+            &w,
+            std::time::Duration::from_millis(300),
+        );
+        tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(run.result, Err(want));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+}
+
 // ---- why a session ended (0.2.0, Task 11): made-up values in the shapes Claude Code 2.1.330
 // wrote against the stand-in (tests/claude-api/evidence/) ----
 
@@ -757,6 +826,12 @@ fn session_stop_rows() {
         ),
         ("closed", SessionReply::Closed, logged(&ev(WEEKLY)), false),
         (
+            "closed after work",
+            SessionReply::Closed,
+            logged(&work(2)),
+            true,
+        ),
+        (
             "interrupted",
             SessionReply::Interrupted(Interrupt::Abort),
             logged(&ev(WEEKLY)),
@@ -798,7 +873,7 @@ fn session_stop_rows() {
         if got.stop != *want {
             failures.push(format!("{name}: want {want:?}, got {:?}", got.stop));
         }
-        let want_worked = *worked && matches!(reply, SessionReply::Exited(_));
+        let want_worked = *worked;
         if got.worked != want_worked {
             failures.push(format!(
                 "{name}: want worked {want_worked}, got {}",

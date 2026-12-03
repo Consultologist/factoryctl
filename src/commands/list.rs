@@ -16,6 +16,8 @@ struct Row {
     /// How the last driver was started (`driver.json`), when there is one.
     mode: Option<Option<String>>,
     last_exit: Option<Option<i32>>,
+    /// Why the driver is waiting out a failed session, and until when (`driver.json`).
+    waiting: Option<Option<(String, Option<String>)>>,
     stop: Option<Option<String>>,
     unreadable: Vec<(&'static str, String)>,
 }
@@ -53,6 +55,13 @@ fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row 
     let last_exit = status
         .as_ref()
         .map(|s| s.as_ref().and_then(|s| s.last_exit));
+    let waiting = status.as_ref().map(|s| {
+        s.as_ref().and_then(|s| {
+            s.waiting
+                .as_ref()
+                .map(|w| (w.as_str().to_string(), s.wait_until.clone()))
+        })
+    });
     let mode = status.map(|s| {
         s.map(|s| match s.mode {
             Mode::Background => "background".to_string(),
@@ -72,6 +81,7 @@ fn row(cfg: &BuildConfig, lock_dir: Result<PathBuf, String>, user: &str) -> Row 
         running,
         mode,
         last_exit,
+        waiting,
         stop,
         unreadable,
     }
@@ -90,6 +100,8 @@ impl Row {
             "driver_running": self.running,
             "mode": self.mode.clone().flatten(),
             "last_exit": self.last_exit.flatten(),
+            "waiting": self.waiting.clone().flatten().map(|w| w.0),
+            "wait_until": self.waiting.clone().flatten().and_then(|w| w.1),
             "stop": self.stop.clone().flatten(),
             "unreadable": unreadable,
         })
@@ -161,6 +173,18 @@ pub fn run(
         );
         writeln!(out, "  driver: {running}").map_err(io)?;
         writeln!(out, "  last exit: {last}").map_err(io)?;
+        if let Some(Some((why, until))) = &r.waiting {
+            let until = until
+                .as_ref()
+                .map(|u| format!(" until {}", super::plain(u)))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "  waiting: {}",
+                style.yellow(&format!("after {}{until}", super::plain(why)))
+            )
+            .map_err(io)?;
+        }
         writeln!(out, "  stop: {stop}").map_err(io)?;
     }
     Ok(())

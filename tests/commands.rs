@@ -234,6 +234,8 @@ fn stop_status_shows_stop_and_lock() {
         session: Some(2),
         session_started: None,
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     }
     .write(&fx.paths)
     .unwrap();
@@ -335,6 +337,71 @@ fn grant_logs_event() {
     );
 }
 
+fn grant_wait_out(fx: &Fx, area: &str, hours: u32) -> (Result<(), String>, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let r = grant::wait(&fx.env(), area, hours, &mut out, &mut err);
+    (
+        r,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// `grant wait` (0.2.0, Task 11): as the driver user, as `grant sessions`; 1 to 720 hours,
+/// added as minutes to the area's `wait_granted_minutes`; it leaves the sessions alone, and
+/// `grant sessions` leaves the waiting alone.
+#[test]
+fn grant_wait_rows() {
+    // The wrong user: refused, naming the command to run, nothing touched.
+    let mut fx = Fx::new();
+    fx.meta.current = 0;
+    let (r, _, _) = grant_wait_out(&fx, "03", 2);
+    assert!(
+        r.unwrap_err()
+            .contains("sudo -u driver factoryctl grant wait m39 03 --hours 2")
+    );
+    assert!(!fx.paths.dir.exists());
+    // The hours' limits and an unknown area.
+    let fx = Fx::new();
+    for h in [0, 721] {
+        let (r, _, _) = grant_wait_out(&fx, "03", h);
+        assert!(r.unwrap_err().contains("1 to 720"), "{h}");
+    }
+    let (r, _, _) = grant_wait_out(&fx, "99", 2);
+    assert!(r.unwrap_err().contains("no area 99"));
+    assert!(!fx.paths.counts().exists());
+    assert!(fx.events().is_empty());
+    // 1 and 720 accepted, added as minutes.
+    let (r, out, _) = grant_wait_out(&fx, "03", 1);
+    r.unwrap();
+    assert!(out.contains("1 more hours"), "{out}");
+    grant_wait_out(&fx, "03", 720).0.unwrap();
+    let c = Counts::load(&fx.paths).unwrap();
+    assert_eq!(c.wait_granted_minutes("03"), 721 * 60);
+    assert_eq!(c.wait_left("03", 192), (192 + 721) * 60);
+    assert_eq!((c.granted("03"), c.used("03")), (0, 0), "no session given");
+    assert_eq!(
+        fx.events().last().unwrap().event,
+        Event::WaitGranted {
+            area: "03".into(),
+            hours: 720
+        }
+    );
+    assert!(
+        fx.notifier
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| m.contains("area 03: 720 more hours of waiting on limits granted"))
+    );
+    // `grant sessions` leaves the waiting as it was.
+    grant_out(&fx, "03", 2).0.unwrap();
+    let c = Counts::load(&fx.paths).unwrap();
+    assert_eq!(c.wait_granted_minutes("03"), 721 * 60);
+    assert_eq!(c.granted("03"), 2);
+}
+
 #[test]
 fn event_run_is_the_running_drivers_run() {
     let fx = Fx::new();
@@ -347,6 +414,8 @@ fn event_run_is_the_running_drivers_run() {
         session: None,
         session_started: None,
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     }
     .write(&fx.paths)
     .unwrap();
@@ -431,6 +500,8 @@ fn status_with_session(fx: &Fx, session: Option<u32>) {
         session,
         session_started: session.map(|_| "2026-11-23T11:30:00Z".to_string()),
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     }
     .write(&fx.paths)
     .unwrap();
@@ -530,6 +601,9 @@ impl ScriptClock {
 }
 
 impl Clock for ScriptClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap()
     }
@@ -999,6 +1073,8 @@ fn driver_status(last_exit: Option<i32>) -> DriverStatus {
         session: Some(2),
         session_started: Some("2026-11-23T11:00:00Z".into()),
         last_exit,
+        waiting: None,
+        wait_until: None,
     }
 }
 
@@ -1039,9 +1115,24 @@ fn list_json_shape() {
             "driver_running": false,
             "mode": "background",
             "last_exit": 0,
+            "waiting": null,
+            "wait_until": null,
             "stop": "session",
             "unreadable": {}
         }])
+    );
+    // A wait in driver.json shows, in JSON and in text (0.2.0, Task 11).
+    let mut s = driver_status(Some(0));
+    s.waiting = Some(factoryctl::events::WaitWhy::UsageLimit);
+    s.wait_until = Some("2026-11-23T23:02:00Z".into());
+    s.write(&fx.paths).unwrap();
+    let got: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(got[0]["waiting"], "usage_limit");
+    assert_eq!(got[0]["wait_until"], "2026-11-23T23:02:00Z");
+    let text = list_out(&fx, false);
+    assert!(
+        text.contains("waiting: after usage_limit until 2026-11-23T23:02:00Z"),
+        "{text}"
     );
 }
 
@@ -1146,11 +1237,16 @@ fn status_json(fx: &Fx, gh: FakeGh) -> Value {
 fn status_json_shape() {
     let fx = status_fx();
     fx.paths.ensure().unwrap();
-    driver_status(Some(3)).write(&fx.paths).unwrap();
+    let mut s = driver_status(Some(3));
+    s.waiting = Some(factoryctl::events::WaitWhy::Service);
+    s.wait_until = Some("2026-11-23T12:00:00Z".into());
+    s.write(&fx.paths).unwrap();
     factoryctl::state::write_stop(&fx.paths, StopMode::Area).unwrap();
     std::fs::write(fx.paths.accept_config(), "").unwrap();
     Counts::update(&fx.paths, |c| {
         c.grant("01", 2);
+        c.charge_wait("01", 30);
+        c.grant_wait("02", 60);
         Ok::<_, factoryctl::state::StateError>(())
     })
     .unwrap();
@@ -1175,6 +1271,12 @@ fn status_json_shape() {
                 "stop": "area",
                 "accept_config_pending": true,
                 "grants": {"01": 2},
+                "waiting": "service",
+                "wait_until": "2026-11-23T12:00:00Z",
+                "waits": {
+                    "01": {"used_minutes": 30, "left_minutes": 192 * 60 - 30},
+                    "02": {"used_minutes": 0, "left_minutes": 192 * 60 + 60}
+                },
                 "last_event": "2026-11-23 09:00:00Z  area 00: built, PR #12 merged as abc1234 (head def5678)",
                 "unreadable": {}
             },
@@ -1208,6 +1310,39 @@ fn status_text_says_what_each_area_is() {
         "02  blocked: issue #7 needs a decision",
         "03  not started",
         "m39-build: 0 behind and 5 ahead of main",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+/// The wait in `driver.json` and the minutes each area waited and has left (0.2.0, Task 11).
+#[test]
+fn status_text_shows_the_wait() {
+    let fx = status_fx();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("limit waits: none used (192 h per area)"),
+        "{text}"
+    );
+    assert!(!text.contains("waiting:"), "{text}");
+    fx.paths.ensure().unwrap();
+    let mut s = driver_status(None);
+    s.waiting = Some(factoryctl::events::WaitWhy::UsageLimit);
+    s.wait_until = Some("2026-11-23T23:02:00Z".into());
+    s.write(&fx.paths).unwrap();
+    Counts::update(&fx.paths, |c| {
+        c.charge_wait("01", 90);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    for want in [
+        "waiting: after usage_limit until 2026-11-23T23:02:00Z",
+        "limit waits: area 01: 1 h 30 min used, 190 h 30 min left",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
@@ -1705,6 +1840,9 @@ fn take_from_reads_then_deletes() {
 
 struct WiringClock;
 impl Clock for WiringClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap()
     }
@@ -2426,6 +2564,9 @@ impl SleepClock {
 }
 
 impl Clock for SleepClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         self.now.get()
     }

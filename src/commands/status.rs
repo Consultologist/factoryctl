@@ -27,9 +27,23 @@ pub struct DriverPart {
     pub accept_config_pending: Option<bool>,
     /// Sessions granted beyond `max_sessions`, per area; only areas with a grant.
     pub grants: Option<BTreeMap<String, u32>>,
+    /// Why the driver is waiting out a failed session (`usage_limit`, `service`, `account`,
+    /// `github`), from `driver.json`; `null` when it is not.
+    pub waiting: Option<String>,
+    /// When that wait ends.
+    pub wait_until: Option<String>,
+    /// The minutes each area has waited on limits, outages and sign-in retries, and has left
+    /// (`limit_wait_hours` and `grant wait` together); only areas that waited or were granted.
+    pub waits: Option<BTreeMap<String, WaitPart>>,
     pub last_event: Option<String>,
     /// Field name to why it could not be read.
     pub unreadable: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WaitPart {
+    pub used_minutes: u32,
+    pub left_minutes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,19 +128,37 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
             Err(e) => Read::from_io(&env.paths.accept_config(), Err(e)),
         },
     );
-    let grants = take(
+    let counts = take(
         &mut unreadable,
         user,
         "grants",
         Read::from_state(Counts::load(env.paths)),
-    )
-    .map(|c| {
+    );
+    let grants = counts.as_ref().map(|c| {
         env.cfg
             .areas
             .ids
             .iter()
             .filter(|a| c.granted(a) > 0)
             .map(|a| (a.clone(), c.granted(a)))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let cap = env.cfg.sessions.limit_wait_hours;
+    let waits = counts.as_ref().map(|c| {
+        env.cfg
+            .areas
+            .ids
+            .iter()
+            .filter(|a| c.waited_minutes(a) > 0 || c.wait_granted_minutes(a) > 0)
+            .map(|a| {
+                (
+                    a.clone(),
+                    WaitPart {
+                        used_minutes: c.waited_minutes(a),
+                        left_minutes: c.wait_left(a, cap),
+                    },
+                )
+            })
             .collect::<BTreeMap<_, _>>()
     });
     let log = env.paths.driver_log();
@@ -160,6 +192,11 @@ fn driver_part(env: &Env, user: &str) -> DriverPart {
         stop: stop.flatten(),
         accept_config_pending: accept,
         grants,
+        waiting: status
+            .as_ref()
+            .and_then(|s| s.waiting.as_ref().map(|w| w.as_str().to_string())),
+        wait_until: status.as_ref().and_then(|s| s.wait_until.clone()),
+        waits,
         last_event,
         unreadable,
     }
@@ -448,6 +485,39 @@ pub fn run(
             writeln!(out, "  grants: {}", list.join(", "))
         }
         _ => writeln!(out, "  grants: none"),
+    }
+    .map_err(io)?;
+    if let Some(why) = &d.waiting {
+        let until = d
+            .wait_until
+            .as_ref()
+            .map(|u| format!(" until {}", plain(u)))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "  waiting: {}",
+            style.yellow(&format!("after {}{until}", plain(why)))
+        )
+        .map_err(io)?;
+    }
+    let cap = env.cfg.sessions.limit_wait_hours;
+    match (&d.waits, d.unreadable.get("grants")) {
+        (_, Some(why)) => writeln!(out, "  limit waits: {}", style.yellow(&plain(why))),
+        (Some(w), None) if !w.is_empty() => {
+            let list: Vec<String> = w
+                .iter()
+                .map(|(a, p)| {
+                    format!(
+                        "area {}: {} used, {} left",
+                        plain(a),
+                        crate::events::minutes_text(u64::from(p.used_minutes)),
+                        crate::events::minutes_text(p.left_minutes)
+                    )
+                })
+                .collect();
+            writeln!(out, "  limit waits: {}", list.join(", "))
+        }
+        _ => writeln!(out, "  limit waits: none used ({cap} h per area)"),
     }
     .map_err(io)?;
     match (&d.last_event, d.unreadable.get("last_event")) {

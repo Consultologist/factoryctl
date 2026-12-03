@@ -474,6 +474,8 @@ fn foreground_inner(
                     session: None,
                     session_started: None,
                     last_exit: Some(5),
+                    waiting: None,
+                    wait_until: None,
                 }
                 .write(&paths);
             }
