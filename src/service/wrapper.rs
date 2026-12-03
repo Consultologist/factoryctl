@@ -1502,21 +1502,9 @@ fn organisation_policy(
     creds: &str,
     b: &mut Budget,
 ) -> Row {
-    use crate::service::org_policy::{Finding, absent_before, judge_files, now_ms, written};
-    let fix = format!(
-        "a Team or Enterprise organisation's policy may be in force for the sessions' token (the \
-         credential {CLAUDE_TOKEN_ID}, {creds}/{CLAUDE_TOKEN_ID}), and it would outrank the \
-         build's managed settings; or Claude Code's fetch of it did not finish while `claude \
-         doctor` ran. A Max or Pro account's token from `claude setup-token` brings none"
-    );
-    let not_fetched = "the organisation policy fetch did not happen while `claude doctor` ran: \
-         neither ~/.claude/remote-settings.json nor its .synced-at was written (no network, or \
-         Claude Code's service did not answer); the check runs again";
-    let found = |f: Finding| match f {
-        Finding::Fails(what) => (DoctorRowReason::Failed, format!("{what}. {fix}")),
-        Finding::CannotCheck(why) => (DoctorRowReason::Unclear, why),
-        Finding::NothingWritten => (DoctorRowReason::Unclear, not_fetched.to_string()),
-    };
+    use crate::service::org_policy::{absent_before, now_ms};
+    let fix = policy_fix(creds);
+    let found = |f| policy_finding(f, &fix);
     absent_before(home).map_err(found)?;
     let clock = || {
         (
@@ -1535,12 +1523,52 @@ fn organisation_policy(
         &env,
         ORG_POLICY_TIMEOUT,
     );
-    // Ran, whatever its exit: nothing written is `unclear` (an outage is waited out, Task 15);
-    // anything written is judged, and a failed exit with files written fails.
     let code = match got {
         Some(Step::Ran(code, _)) => code,
         other => return Err(unfinished(other, DoctorRowReason::Unclear)),
     };
+    let now = now_ms().ok_or_else(clock)?;
+    organisation_policy_after(code, home, before, now, creds)
+}
+
+/// The `organisation policy` row's fix text.
+fn policy_fix(creds: &str) -> String {
+    format!(
+        "a Team or Enterprise organisation's policy may be in force for the sessions' token (the \
+         credential {CLAUDE_TOKEN_ID}, {creds}/{CLAUDE_TOKEN_ID}), and it would outrank the \
+         build's managed settings; or Claude Code's fetch of it did not finish while `claude \
+         doctor` ran. A Max or Pro account's token from `claude setup-token` brings none"
+    )
+}
+
+/// A [`crate::service::org_policy::Finding`] as the row's reason and text.
+fn policy_finding(f: crate::service::org_policy::Finding, fix: &str) -> (DoctorRowReason, String) {
+    use crate::service::org_policy::Finding;
+    let not_fetched = "the organisation policy fetch did not happen while `claude doctor` ran: \
+         neither ~/.claude/remote-settings.json nor its .synced-at was written (no network, or \
+         Claude Code's service did not answer); the check runs again";
+    match f {
+        Finding::Fails(what) => (DoctorRowReason::Failed, format!("{what}. {fix}")),
+        Finding::CannotCheck(why) => (DoctorRowReason::Unclear, why),
+        Finding::NothingWritten => (DoctorRowReason::Unclear, not_fetched.to_string()),
+    }
+}
+
+/// The `organisation policy` row once `claude doctor` ran in `home` with exit `code`, started at
+/// `before_ms` and judged at `now_ms` (milliseconds since the epoch): whatever its exit, nothing
+/// written is `unclear` (an outage is waited out, Task 15); anything written is judged, and a
+/// failed exit with files written fails. Public so `tests/claude-api/` reads a real `claude
+/// doctor`'s files with this very code (0.2.0, Task 13).
+pub fn organisation_policy_after(
+    code: i32,
+    home: &Path,
+    before_ms: u128,
+    now_ms: u128,
+    creds: &str,
+) -> Result<(), (DoctorRowReason, String)> {
+    use crate::service::org_policy::{judge_files, written};
+    let fix = policy_fix(creds);
+    let found = |f| policy_finding(f, &fix);
     written(home).map_err(found)?;
     if code != 0 {
         return Err((
@@ -1548,8 +1576,7 @@ fn organisation_policy(
             format!("claude doctor exited {code}. {fix}"),
         ));
     }
-    let now = now_ms().ok_or_else(clock)?;
-    judge_files(home, before, now).map_err(found)
+    judge_files(home, before_ms, now_ms).map_err(found)
 }
 
 /// The build user's side of `doctor`, in the same fresh home as a session (the wrapper filled

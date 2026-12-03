@@ -81,6 +81,8 @@ The first table: how each session ends, with Claude Code's default retries.
 | `settings-500`, `settings-stall` | the same; the fetch answered 500; it never answered | `Service`: exit 1, no request for a model, nothing on stdout, and the one stderr line starting `Your organization requires remote managed settings to load, but they could not be loaded.` |
 | `settings-401` | the same; the fetch answered 401 (the token refused) | `Service`, the same ending (so a refused token is read as an outage here) |
 | `settings-notoken` | the same, with no token: no fetch | `Account`, `authentication_failed`, as `notoken` |
+| `doctor-auth-404`, `doctor-auth-500` | the build user's `doctor`'s `claude auth status` (as `src/service/wrapper.rs` runs it), with the key; settings 404, 500 | `claude login` passes both times (`claude_logged_in`) |
+| `doctor-org-nokey`, `doctor-org-404`, `doctor-org-500` | its `claude doctor` in an empty home: without the key (the control), with it; settings 404, 500 | `organisation policy` (`organisation_policy_after` on the files written): passes, passes, `Unclear` |
 | `stdin-small`, `stdin-large` | the answer; the session has a file on its stdin, as factoryctl hands it the owner's rulings (Task 16): a short JSON body with escaped quotes, a `\n` and non-ASCII; one of 131072 bytes | `Finished`; a text block of the first request's user message is exactly the prompt, a newline, then the file; the file's text is not in the output |
 
 The second table: Claude Code's own wait, `CLAUDE_CODE_RETRY_WATCHDOG=1` (factoryctl does not set
@@ -101,6 +103,7 @@ it; docs/06).
 |---|---|---|
 | 2026-12-03 | 2.1.330 (`claude-code_2.1.330-1`) | every row passed; see `evidence/2.1.330/` |
 | 2026-12-03 | 2.1.330, with Task 13's `settings-…` rows added | 43 of 43 passed; only the new rows' evidence was kept (the others' differed in times and ids only) |
+| 2026-12-03 | 2.1.330, with the `doctor-…` rows added (fix round 1) | 48 of 48 passed; only the new rows' evidence was kept |
 
 The server's version, 2.1.311, was not run: its package would have to be downloaded, which needs
 the owner's yes.

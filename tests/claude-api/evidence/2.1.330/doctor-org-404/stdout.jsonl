@@ -1,0 +1,2 @@
+Managed settings (remote): none configured for this organization
+Organization policy: Couldn't load · no restrictions applied this session, except that web fetch, design sync and Channels stay off until it loads · The request for /api/claude_code/policy_limits on api.anthropic.com got a 404, which usually means a proxy or gateway between you and the API isn't forwarding that path · Fix: ask your network admin to allow it · Retried hourly while Claude Code runs; restart to retry now

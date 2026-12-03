@@ -31,6 +31,7 @@ fi
 FAST=(ok weekly fivehour weekly-extra-off spend spend-alone 401 revoked notoken orgoff hold credit
     model after-ok after-weekly after-401 after-credit auth-status-ok auth-status-nonet auth-status-notoken
     stdin-small stdin-large settings-ok settings-500 settings-401 settings-notoken
+    doctor-auth-404 doctor-auth-500 doctor-org-nokey doctor-org-404 doctor-org-500
     w1 w2 w3 w4 w5 w6 w7)
 SLOW_A=(busy 500 529)
 SLOW_B=(refused nodns settings-stall)
@@ -104,14 +105,36 @@ factoryctl = { path = "$REPO" }
 [workspace]
 EOF
 cat >"$WORK/reader/src/main.rs" <<'EOF'
+use factoryctl::service::wrapper::{claude_logged_in, organisation_policy_after};
 use factoryctl::session::{SessionReply, session_end};
 use std::path::Path;
 
+// <code> <log>: session_end's reading; `auth <code> <stdout>`: doctor's `claude login` row;
+// `org <code> <home> <start ms> <end ms>`: its `organisation policy` row, after `claude doctor`.
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let code: i32 = a[1].parse().expect("an exit code");
-    let end = session_end(&SessionReply::Exited(code), Path::new(&a[2]));
-    println!("stop={:?} worked={}", end.stop, end.worked);
+    match a[1].as_str() {
+        "auth" => {
+            let code: i32 = a[2].parse().expect("an exit code");
+            let out = std::fs::read(&a[3]).expect("the output");
+            let pass = claude_logged_in(code, &out);
+            println!("claude login: {}", if pass { "pass" } else { "fail" });
+        }
+        "org" => {
+            let code: i32 = a[2].parse().expect("an exit code");
+            let before: u128 = a[4].parse().expect("a time");
+            let now: u128 = a[5].parse().expect("a time");
+            match organisation_policy_after(code, Path::new(&a[3]), before, now, "<creds>") {
+                Ok(()) => println!("organisation policy: pass"),
+                Err((why, _)) => println!("organisation policy: {why:?}"),
+            }
+        }
+        _ => {
+            let code: i32 = a[1].parse().expect("an exit code");
+            let end = session_end(&SessionReply::Exited(code), Path::new(&a[2]));
+            println!("stop={:?} worked={}", end.stop, end.worked);
+        }
+    }
 }
 EOF
 CARGO_TARGET_DIR="$REPO/target/claude-api" \
@@ -181,6 +204,19 @@ settings_refused() {
         grep -q '^Your organization requires remote managed settings to load, but they could not be loaded\.' \
             "$OUT/$1/stderr.txt"
 }
+# doctor_row <row> <want>: doctor's own reading of the saved call (the `claude login` row for an
+# `auth` row, the `organisation policy` row for an `org` row), exactly <want>; saved as `answer`
+doctor_row() {
+    local got
+    if [ "$(sed -n 's/^mode: \([a-z]*\),.*/\1/p' "$OUT/$1/meta")" = auth ]; then
+        got=$("$READER" auth "$(meta "$1" exit)" "$OUT/$1/stdout.jsonl")
+    else
+        got=$("$READER" org "$(meta "$1" exit)" "$OUT/$1/home" "$(meta "$1" start-ms)" "$(meta "$1" end-ms)")
+    fi
+    echo "$got" >"$OUT/$1/answer"
+    echo "      | $got"
+    [ "$got" = "$2" ]
+}
 no_token_anywhere() { ! grep -rqF -e sk-ant-oat01-fake-token-for-the-stand-in "$OUT"; }
 
 L='UsageLimit \{ resets_at: Some\([0-9]+\), kind: "seven_day" \}'
@@ -219,6 +255,11 @@ for r in "${ROWS[@]}"; do
     settings-stall) row settings-stall "the same, their fetch never answered: an outage" 'stop=Service worked=false' settings_refused settings-stall ;;
     settings-401) row settings-401 "the same, the token refused (401) at their fetch: the same ending, so an outage too" 'stop=Service worked=false' settings_refused settings-401 ;;
     settings-notoken) row settings-notoken "the same, no token: no fetch, the usual ending" 'stop=Account \{ error: AuthenticationFailed \} worked=false' quick settings-notoken ;;
+    doctor-auth-404) row doctor-auth-404 "doctor's claude auth status, the key, settings 404 (Task 13): logged in" - doctor_row doctor-auth-404 'claude login: pass' ;;
+    doctor-auth-500) row doctor-auth-500 "the same, settings 500: auth status needs no settings, still logged in" - doctor_row doctor-auth-500 'claude login: pass' ;;
+    doctor-org-nokey) row doctor-org-nokey "doctor's claude doctor without the key (the control), settings 404: {} and a fresh time" - doctor_row doctor-org-nokey 'organisation policy: pass' ;;
+    doctor-org-404) row doctor-org-404 "the same with the key: still {} and a fresh time" - doctor_row doctor-org-404 'organisation policy: pass' ;;
+    doctor-org-500) row doctor-org-500 "the same with the key, settings 500: exit 1, nothing written, never a pass" - doctor_row doctor-org-500 'organisation policy: Unclear' ;;
     stdin-small) row stdin-small "a file on stdin (Task 16): sent after the prompt and a newline, whole; not in the output" 'stop=Finished worked=true' stdin_sent stdin-small ;;
     stdin-large) row stdin-large "a 131072-byte file on stdin, the same" 'stop=Finished worked=true' stdin_sent stdin-large ;;
     esac

@@ -1,0 +1,9 @@
+.
+./.bash_logout
+./.bashrc
+./.claude
+./.claude.json
+./.claude.json.lock
+./.claude/backups
+./.claude/backups/.claude.json.backup.<ms>
+./.profile

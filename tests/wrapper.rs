@@ -4187,3 +4187,82 @@ fn doctor_row_reasons() {
         "{out}"
     );
 }
+
+/// `organisation_policy_after` (0.2.0, Task 13): the half of the `organisation policy` row that
+/// `tests/claude-api/` also runs on a real `claude doctor`'s files.
+#[test]
+fn organisation_policy_after_rows() {
+    use factoryctl::service::wrapper::organisation_policy_after;
+    use factoryctl::session::DoctorRowReason;
+    let before: u128 = 1_796_317_313_000;
+    let now = before + 2_000;
+    // (name, files to write under ~/.claude, exit code, want)
+    type PolicyRow<'a> = (
+        &'a str,
+        Vec<(&'a str, String)>,
+        i32,
+        Option<DoctorRowReason>,
+    );
+    let rows: Vec<PolicyRow> = vec![
+        (
+            "{} and a fresh time, exit 0: a pass",
+            vec![
+                ("remote-settings.json", "{}".into()),
+                ("remote-settings.json.synced-at", (before + 200).to_string()),
+            ],
+            0,
+            None,
+        ),
+        (
+            "nothing written, exit 1 (the key, a failed fetch)",
+            vec![],
+            1,
+            Some(DoctorRowReason::Unclear),
+        ),
+        (
+            "nothing written, exit 0",
+            vec![],
+            0,
+            Some(DoctorRowReason::Unclear),
+        ),
+        (
+            "files written, exit 1",
+            vec![
+                ("remote-settings.json", "{}".into()),
+                ("remote-settings.json.synced-at", (before + 200).to_string()),
+            ],
+            1,
+            Some(DoctorRowReason::Failed),
+        ),
+        (
+            "a policy",
+            vec![
+                ("remote-settings.json", "{\"disableAllHooks\":true}".into()),
+                ("remote-settings.json.synced-at", (before + 200).to_string()),
+            ],
+            0,
+            Some(DoctorRowReason::Failed),
+        ),
+        (
+            "a stale time",
+            vec![
+                ("remote-settings.json", "{}".into()),
+                (
+                    "remote-settings.json.synced-at",
+                    (before - 5_000).to_string(),
+                ),
+            ],
+            0,
+            Some(DoctorRowReason::Failed),
+        ),
+    ];
+    for (name, files, code, want) in rows {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join(".claude")).unwrap();
+        for (f, body) in &files {
+            fs::write(t.path().join(".claude").join(f), body).unwrap();
+        }
+        let got = organisation_policy_after(code, t.path(), before, now, "/creds");
+        assert_eq!(got.as_ref().err().map(|e| e.0), want, "{name}: {got:?}");
+    }
+}

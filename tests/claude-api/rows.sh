@@ -58,7 +58,7 @@ run_row() {
     echo "${m[*]}" >/tmp/mode
     : >/tmp/requests.log
     rm -f /tmp/count /tmp/stdin-block-*.txt
-    rm -rf /home/probe/.claude /home/probe/.claude.json /home/probe/work
+    rm -rf /home/probe/.claude /home/probe/.claude.json /home/probe/.claude.json.* /home/probe/work
     install -d -o probe -g probe /home/probe/work
     local token=${TOKEN-$FAKE_TOKEN}
     local s rc
@@ -104,6 +104,50 @@ auth_status() {
     rc=$?
     cp /tmp/requests.log "$dir/requests.log"
     printf 'mode: auth status\nexit: %s\n' "$rc" >"$dir/meta"
+    echo "## $row: exit $rc"
+}
+
+# doctor_call <row> <auth|org>: one of the build user's doctor calls of `claude`, as
+# src/service/wrapper.rs runs them (0.2.0, Task 13's fix round): `claude auth status`, or `claude
+# doctor` in an empty home, each from `/`, stdin /dev/null, with the token and the system PATH;
+# with the managed settings `forced` by the caller. Saved: stdout and stderr (`claude doctor`'s
+# lines only those naming the managed settings or the organisation's policy: the rest describes
+# the machine), meta (exit, seconds, the start and end in milliseconds), `files` (what is under the home
+# after it, which was emptied first: names only) and, for `org`, the two files the organisation policy row reads,
+# under home/.claude/.
+doctor_call() {
+    local row=$1 what=$2 dir=/evidence/$1 rc s0 s1
+    mkdir -p "$dir"
+    : >/tmp/requests.log
+    # A fresh home, as the doctor's unit has: nothing of an earlier row (a `.claude.json.lock`
+    # left by one made `claude doctor` skip writing the organisation's settings).
+    pkill -u probe 2>/dev/null || true
+    rm -rf /home/probe/.claude /home/probe/.claude.json /home/probe/.claude.json.* /home/probe/work
+    s0=$(date +%s%3N)
+    if [ "$what" = auth ]; then
+        runuser -u probe -- env -i HOME=/home/probe PATH=/usr/bin:/bin \
+            CLAUDE_CODE_OAUTH_TOKEN=$FAKE_TOKEN NODE_EXTRA_CA_CERTS=/tmp/c.pem \
+            sh -c 'cd / && exec timeout 60 /cc/claude auth status' </dev/null >"$dir/stdout.jsonl" 2>"$dir/stderr.txt"
+        rc=$?
+    else
+        runuser -u probe -- env -i HOME=/home/probe PATH=/usr/bin:/bin \
+            CLAUDE_CODE_OAUTH_TOKEN=$FAKE_TOKEN NODE_EXTRA_CA_CERTS=/tmp/c.pem \
+            sh -c 'cd / && exec timeout 60 /cc/claude doctor' </dev/null >/tmp/doctor-out.txt 2>/tmp/doctor-err.txt
+        rc=$?
+        grep -iE 'managed settings|organi[sz]ation policy' /tmp/doctor-out.txt >"$dir/stdout.jsonl" || true
+        grep -iE 'managed settings|organi[sz]ation|remote' /tmp/doctor-err.txt >"$dir/stderr.txt" || true
+    fi
+    s1=$(date +%s%3N)
+    (cd /home/probe && find . -path ./work -prune -o -print 2>/dev/null | sed 's/backup\.[0-9]*$/backup.<ms>/; s/1p_failed_events\..*$/1p_failed_events.<ids>.json/' | sort) >"$dir/files"
+    if [ "$what" = org ]; then
+        mkdir -p "$dir/home/.claude"
+        for f in remote-settings.json remote-settings.json.synced-at; do
+            [ -f "/home/probe/.claude/$f" ] && cp "/home/probe/.claude/$f" "$dir/home/.claude/$f"
+        done
+    fi
+    cp /tmp/requests.log "$dir/requests.log"
+    printf 'mode: %s, settings %s\nexit: %s\nseconds: %s\nstart-ms: %s\nend-ms: %s\n' "$what" "$(cat /tmp/settings-mode 2>/dev/null || echo 404)" \
+        "$rc" "$(awk -v a="$s0" -v b="$s1" 'BEGIN { printf "%.1f", (b - a) / 1000 }')" "$s0" "$s1" >"$dir/meta"
     echo "## $row: exit $rc"
 }
 
@@ -160,6 +204,11 @@ for row in "$@"; do
     settings-notoken) forced 404; TOKEN='' run_row settings-notoken 60 ok --; unforced ;;
     settings-ok) forced 404; run_row settings-ok 60 ok --; unforced ;;
     settings-stall) forced stall; run_row settings-stall 300 ok --; unforced ;;
+    doctor-auth-404) forced 404; doctor_call doctor-auth-404 auth; unforced ;;
+    doctor-auth-500) forced 500; doctor_call doctor-auth-500 auth; unforced ;;
+    doctor-org-404) forced 404; doctor_call doctor-org-404 org; unforced ;;
+    doctor-org-nokey) doctor_call doctor-org-nokey org ;;
+    doctor-org-500) forced 500; doctor_call doctor-org-500 org; unforced ;;
     stdin-small) STDIN=/tmp/stdin-small.txt run_row stdin-small 60 ok -- ;;
     stdin-large) STDIN=/tmp/stdin-large.txt run_row stdin-large 60 ok -- ;;
     w1) run_row w1 100 weekly "$(soon)" overage_not_provisioned -- $W ;;
