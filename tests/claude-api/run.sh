@@ -32,6 +32,7 @@ FAST=(ok weekly fivehour weekly-extra-off spend spend-alone 401 revoked notoken 
     model after-ok after-weekly after-401 after-credit auth-status-ok auth-status-nonet auth-status-notoken
     stdin-small stdin-large settings-ok settings-500 settings-401 settings-notoken
     doctor-auth-404 doctor-auth-500 doctor-org-nokey doctor-org-404 doctor-org-500
+    doctor-order-nokey doctor-order-404
     w1 w2 w3 w4 w5 w6 w7)
 SLOW_A=(busy 500 529)
 SLOW_B=(refused nodns settings-stall)
@@ -217,6 +218,24 @@ doctor_row() {
     echo "      | $got"
     [ "$got" = "$2" ]
 }
+# doctor_order_ok <row>: in each of the twelve runs, neither file was there before `claude
+# doctor`, `organisation policy` passes (organisation_policy_after) and so does `claude login`
+# (claude_logged_in) on `auth status` run after it; the counts saved as `answer`
+doctor_order_ok() {
+    local n m policy login org=0 auth=0 clean=0
+    for n in $(seq 1 12); do
+        m=$OUT/$1/$n/meta
+        [ "$(sed -n 's/^files before: //p' "$m")" = 0 ] && clean=$((clean + 1))
+        policy=$("$READER" org "$(sed -n 's/^doctor exit: //p' "$m")" "$OUT/$1/$n/home" \
+            "$(sed -n 's/^start-ms: //p' "$m")" "$(sed -n 's/^end-ms: //p' "$m")")
+        [ "$policy" = 'organisation policy: pass' ] && org=$((org + 1))
+        login=$("$READER" auth "$(sed -n 's/^auth exit: //p' "$m")" "$OUT/$1/$n/auth.json")
+        [ "$login" = 'claude login: pass' ] && auth=$((auth + 1))
+    done
+    printf 'clean before: %s of 12; organisation policy pass: %s of 12; claude login pass: %s of 12\n' \
+        "$clean" "$org" "$auth" | tee "$OUT/$1/answer" | sed 's/^/      | /'
+    [ "$clean" = 12 ] && [ "$org" = 12 ] && [ "$auth" = 12 ]
+}
 no_token_anywhere() { ! grep -rqF -e sk-ant-oat01-fake-token-for-the-stand-in "$OUT"; }
 
 L='UsageLimit \{ resets_at: Some\([0-9]+\), kind: "seven_day" \}'
@@ -259,6 +278,8 @@ for r in "${ROWS[@]}"; do
     doctor-auth-500) row doctor-auth-500 "the same, settings 500: auth status needs no settings, still logged in" - doctor_row doctor-auth-500 'claude login: pass' ;;
     doctor-org-nokey) row doctor-org-nokey "doctor's claude doctor without the key (the control), settings 404: {} and a fresh time" - doctor_row doctor-org-nokey 'organisation policy: pass' ;;
     doctor-org-404) row doctor-org-404 "the same with the key: still {} and a fresh time" - doctor_row doctor-org-404 'organisation policy: pass' ;;
+    doctor-order-nokey) row doctor-order-nokey "doctor's order (fix round 2): claude doctor, then auth status, 12 runs, no key: every row passes" - doctor_order_ok doctor-order-nokey ;;
+    doctor-order-404) row doctor-order-404 "the same with the key, settings 404" - doctor_order_ok doctor-order-404 ;;
     doctor-org-500) row doctor-org-500 "the same with the key, settings 500: exit 1, nothing written, never a pass" - doctor_row doctor-org-500 'organisation policy: Unclear' ;;
     stdin-small) row stdin-small "a file on stdin (Task 16): sent after the prompt and a newline, whole; not in the output" 'stop=Finished worked=true' stdin_sent stdin-small ;;
     stdin-large) row stdin-large "a 131072-byte file on stdin, the same" 'stop=Finished worked=true' stdin_sent stdin-large ;;

@@ -1395,8 +1395,8 @@ fn organisation_policy_rows() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// The failure's fix names the reasons and `claude setup-token`; `claude doctor` runs once, after
-/// `claude auth status`, with the build's Claude token (never the GitHub token), the build's home
+/// The failure's fix names the reasons and `claude setup-token`; `claude doctor` runs once, before
+/// `claude auth status` (0.2.0, Task 13, fix round 2), with the build's Claude token (never the GitHub token), the build's home
 /// as `HOME`, and a timeout.
 #[test]
 fn organisation_policy_fix_and_call() {
@@ -1424,8 +1424,8 @@ fn organisation_policy_fix_and_call() {
     }
     let calls = fake.calls.borrow();
     let argvs: Vec<&str> = calls.iter().map(|c| c.argv.as_str()).collect();
-    assert_eq!(&argvs[..2], ["claude auth status", "claude doctor"]);
-    let c = &calls[1];
+    assert_eq!(&argvs[..2], ["claude doctor", "claude auth status"]);
+    let c = &calls[0];
     assert_eq!(c.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
     assert_eq!(c.var("GH_TOKEN"), None);
     assert_eq!(c.var("HOME"), Some(cfg.build_home.to_str().unwrap()));
@@ -4265,4 +4265,48 @@ fn organisation_policy_after_rows() {
         let got = organisation_policy_after(code, t.path(), before, now, "/creds");
         assert_eq!(got.as_ref().err().map(|e| e.0), want, "{name}: {got:?}");
     }
+}
+
+/// The `organisation policy` row's `claude doctor` runs before `claude auth status`, in the same
+/// fresh home (0.2.0, Task 13, fix round 2): Claude Code 2.1.330's `auth status` fetches the
+/// organisation's settings too and may leave `~/.claude/remote-settings.json` behind (8 of 12
+/// runs on the stand-in), which the row's rule (neither file there before) would fail. The rows
+/// are still printed `claude login` first.
+#[test]
+fn doctor_runs_claude_doctor_before_auth_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    // `auth status` leaves the settings file behind in the home it is given, as 2.1.330 may.
+    let fake = Fake::new(|argv| {
+        if argv == "claude auth status" {
+            Ans::Org(Org::OnlySettings, 0, LOGGED_IN)
+        } else {
+            all_pass(argv)
+        }
+    });
+    let _ = fs::remove_dir_all(&cfg.build_home);
+    let mut out = Vec::new();
+    let got = doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
+    let out = String::from_utf8(out).unwrap();
+    let argvs = fake.argvs();
+    let at = |a: &str| argvs.iter().position(|x| x == a).unwrap();
+    assert!(at("claude doctor") < at("claude auth status"), "{argvs:#?}");
+    // Both in the same home, the build's.
+    let home_of = |a: &str| {
+        fake.calls
+            .borrow()
+            .iter()
+            .find(|c| c.argv == a)
+            .and_then(|c| c.var("HOME").map(str::to_string))
+    };
+    let home = cfg.build_home.display().to_string();
+    assert_eq!(home_of("claude doctor").as_deref(), Some(home.as_str()));
+    assert_eq!(
+        home_of("claude auth status").as_deref(),
+        Some(home.as_str())
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "✓ claude login", "{out}");
+    assert_eq!(lines[1], "✓ organisation policy", "{out}");
+    assert_eq!(got, 0, "{out}");
 }

@@ -1626,11 +1626,28 @@ pub fn doctor(
     let creds = cfg.credentials_dir();
     let creds = creds.display();
 
-    // `claude auth status` with the build's token alone ([`claude_logged_in`]): it shows the
-    // token is set and of the right kind, not that the account accepts it, which only a
-    // session's own request shows (doctor sends none: it would use the plan's allowance). Seen on
-    // Claude Code 2.1.333 (2026-12-01); what 2.1.330 answers is to verify (Task 13).
-    let env = ChildEnv::system().with(CLAUDE_TOKEN_VAR, session.claude_token.as_str());
+    // The `organisation policy` row's `claude doctor` first, in the fresh home (0.2.0, Task 13,
+    // fix round 2): Claude Code 2.1.330's `claude auth status` fetches the organisation's
+    // settings too, and may leave `~/.claude/remote-settings.json` behind (8 of 12 runs on the
+    // stand-in), which the row's rule (neither file there before) would fail. Its rules are
+    // unchanged; only the order is. The rows are still printed `claude login` first.
+    let policy = organisation_policy(
+        r,
+        tools,
+        session,
+        &cfg.build_home,
+        &creds.to_string(),
+        &mut b,
+    );
+
+    // `claude auth status` with the build's token alone ([`claude_logged_in`]), in the same home
+    // (named, as `claude doctor`'s is): it shows the token is set and of the right kind, not that
+    // the account accepts it, which only a session's own request shows (doctor sends none: it
+    // would use the plan's allowance). 2.1.330 answers as 2.1.333 did, with or without
+    // `forceRemoteSettingsRefresh`, whatever the settings fetch answers (`tests/claude-api/`).
+    let env = ChildEnv::system()
+        .with(CLAUDE_TOKEN_VAR, session.claude_token.as_str())
+        .with("HOME", cfg.build_home.as_os_str());
     let got = b.capture(
         r,
         root,
@@ -1647,16 +1664,7 @@ pub fn doctor(
          right kind, not that the account accepts it"
     );
     report(out, "claude login", judge(got, &claude_logged_in, &fix));
-
-    let row = organisation_policy(
-        r,
-        tools,
-        session,
-        &cfg.build_home,
-        &creds.to_string(),
-        &mut b,
-    );
-    report(out, ORGANISATION_POLICY, row);
+    report(out, ORGANISATION_POLICY, policy);
 
     // `gh api user` with the token: it must answer with the account's login. Not `gh auth
     // status`, which gh 2.46.0 (Ubuntu 26.04's) exits 0 on with an invalid token (container

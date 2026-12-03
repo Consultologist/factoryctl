@@ -151,6 +151,42 @@ doctor_call() {
     echo "## $row: exit $rc"
 }
 
+# doctor_order <row>: the build user's doctor's two `claude` calls in its order since Task 13's
+# fix round 2, twelve times, each time in an emptied home: `claude doctor` first (the
+# `organisation policy` row), then `claude auth status` (`claude login`), as doctor_call runs
+# each. The earlier order left `remote-settings.json` from `auth status` in 8 of 12 runs (4 with
+# the key), which fails the row. Saved per run under <n>/: meta (whether either file was there
+# before `claude doctor`, its exit, start and end in ms; `auth status`'s exit), the two files
+# under home/.claude/, and `auth status`'s answer as auth.json.
+doctor_order() {
+    local row=$1 dir=/evidence/$1 n d0 d1 drc arc before
+    mkdir -p "$dir"
+    : >/tmp/requests.log
+    local E="env -i HOME=/home/probe PATH=/usr/bin:/bin CLAUDE_CODE_OAUTH_TOKEN=$FAKE_TOKEN NODE_EXTRA_CA_CERTS=/tmp/c.pem"
+    for n in $(seq 1 12); do
+        pkill -u probe 2>/dev/null || true
+        rm -rf /home/probe/.claude /home/probe/.claude.json /home/probe/.claude.json.* /home/probe/work
+        mkdir -p "$dir/$n/home/.claude"
+        before=$(ls -A /home/probe/.claude 2>/dev/null | grep -c '^remote-settings' || true)
+        d0=$(date +%s%3N)
+        runuser -u probe -- $E sh -c 'cd / && exec timeout 60 /cc/claude doctor' </dev/null >/dev/null 2>&1
+        drc=$?
+        d1=$(date +%s%3N)
+        for f in remote-settings.json remote-settings.json.synced-at; do
+            [ -f "/home/probe/.claude/$f" ] && cp "/home/probe/.claude/$f" "$dir/$n/home/.claude/$f"
+        done
+        runuser -u probe -- $E sh -c 'cd / && exec timeout 60 /cc/claude auth status' </dev/null >"$dir/$n/auth.json" 2>/dev/null
+        arc=$?
+        printf 'files before: %s\ndoctor exit: %s\nstart-ms: %s\nend-ms: %s\nauth exit: %s\n' \
+            "$before" "$drc" "$d0" "$d1" "$arc" >"$dir/$n/meta"
+        sleep 0.5
+    done
+    cp /tmp/requests.log "$dir/requests.log"
+    : >"$dir/stdout.jsonl"
+    printf 'mode: order, settings %s\nexit: 0\n' "$(cat /tmp/settings-mode 2>/dev/null || echo 404)" >"$dir/meta"
+    echo "## $row: 12 runs"
+}
+
 # The owner's rulings as factoryctl hands them on `claude`'s stdin (Task 16): a JSON body with
 # quotes, newlines and non-ASCII; and one of 131072 bytes, the most a request takes.
 printf '%s' '[{"id":101,"text":"Use the \"second\" design.\nÜber ✓ MARKER-STDIN-4421"}]' >/tmp/stdin-small.txt
@@ -208,6 +244,8 @@ for row in "$@"; do
     doctor-auth-500) forced 500; doctor_call doctor-auth-500 auth; unforced ;;
     doctor-org-404) forced 404; doctor_call doctor-org-404 org; unforced ;;
     doctor-org-nokey) doctor_call doctor-org-nokey org ;;
+    doctor-order-nokey) doctor_order doctor-order-nokey ;;
+    doctor-order-404) forced 404; doctor_order doctor-order-404; unforced ;;
     doctor-org-500) forced 500; doctor_call doctor-org-500 org; unforced ;;
     stdin-small) STDIN=/tmp/stdin-small.txt run_row stdin-small 60 ok -- ;;
     stdin-large) STDIN=/tmp/stdin-large.txt run_row stdin-large 60 ok -- ;;
