@@ -14,7 +14,7 @@ pub use preflight::{
     ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
     SystemLstat, SystemMeta, preflight, read_only_checks,
 };
-pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, proc_processes};
+pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, claude_version_in, proc_processes};
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;

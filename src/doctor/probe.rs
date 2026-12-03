@@ -97,11 +97,13 @@ pub fn tool_version(sys: &Sys, tool: &str) -> Result<String, String> {
     first_line(sys, &[tool, "--version"], &[0])
 }
 
-/// "2.1.330" from `claude --version`'s first line ("2.1.330 (Claude Code)"); None if absent.
+/// The first word of `claude --version`'s first line ("2.1.330" from "2.1.330 (Claude Code)"),
+/// as printed: whether it is a version factoryctl runs is judged by the exact match against the
+/// tested list (`claude_version::allowed`), so a pre-release such as `2.1.331-beta` is named, not
+/// lost. None when the line holds no word.
 pub fn claude_version(sys: &Sys) -> Result<Option<String>, String> {
     let line = tool_version(sys, CLAUDE)?;
-    let word = line.split_whitespace().next().unwrap_or("");
-    Ok(parts(word).map(|_| word.to_string()))
+    Ok(line.split_whitespace().next().map(str::to_string))
 }
 
 /// The numbers of a dotted numeric version; None when it is not one.

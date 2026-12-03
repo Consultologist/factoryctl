@@ -348,14 +348,31 @@ fn tools(sys: &Sys, r: &mut Report) {
 }
 
 fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    claude_version_row(sys, r);
+    // 0.1.0's acceptance record for this build is ignored now: a warning, so the owner removes it,
+    // whatever the row found.
+    let records = sys.at(claude_version::ACCEPTED_ROOT);
+    if let Some(w) = claude_version::left_over_record(&records, &cfg.name) {
+        r.warn("claude version", &logical(sys, &w));
+    }
+}
+
+/// The `claude version` row itself: only a tested version passes, equal as a string; any other,
+/// newer, older or a pre-release, and an answer that cannot be read, fail naming the install line
+/// (docs/04).
+fn claude_version_row(sys: &Sys, r: &mut Report) {
     if let Err(why) = probe::verified(sys, probe::CLAUDE) {
         return r.fail("claude version", &probe::not_run(probe::CLAUDE, &why));
     }
+    let install = claude_version::install_line();
     let v = match probe::claude_version(sys) {
         Err(e) => {
             r.fail(
                 "claude version",
-                &format!("{e}. Install Claude Code at {}.", probe::CLAUDE),
+                &format!(
+                    "{e}. Install a tested Claude Code at {}: {install}.",
+                    probe::CLAUDE
+                ),
             );
             return;
         }
@@ -363,7 +380,7 @@ fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             r.fail(
                 "claude version",
                 &format!(
-                    "{} --version did not print a version. Reinstall Claude Code.",
+                    "{} --version did not print a version. Install a tested one: {install}.",
                     probe::CLAUDE
                 ),
             );
@@ -371,15 +388,9 @@ fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         }
         Ok(Some(v)) => v,
     };
-    // Only a tested version passes, equal as a string; any other, newer or older, fails (docs/04).
     match claude_version::allowed(&v) {
         Ok(()) => r.pass("claude version", &v),
         Err(e) => r.fail("claude version", &e),
-    }
-    // 0.1.0's acceptance record for this build is ignored now: a warning, so the owner removes it.
-    let records = sys.at(claude_version::ACCEPTED_ROOT);
-    if let Some(w) = claude_version::left_over_record(&records, &cfg.name) {
-        r.warn("claude version", &logical(sys, &w));
     }
 }
 

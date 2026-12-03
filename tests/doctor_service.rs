@@ -208,10 +208,27 @@ impl World {
             now: time::OffsetDateTime::now_utc(),
             uid: 1001,
         };
+        self.rows_on(&sys)
+    }
+    /// What the driver's own probe (the one `run` and the driver use) answers on this world.
+    fn driver_probe(&self) -> Result<Option<String>, String> {
+        let env = |_: &str| None;
+        let sys = Sys {
+            root: self.root.path(),
+            owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
+            runner: &self.runner,
+            env: &env,
+            now: time::OffsetDateTime::now_utc(),
+            uid: 1001,
+        };
+        factoryctl::driver::claude_version_in(&sys)
+    }
+    fn rows_on(&self, sys: &Sys) -> (String, bool) {
         let mut buf = Vec::new();
         let failed = {
             let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
-            driver_rows(&sys, &self.cfg, &mut r);
+            driver_rows(sys, &self.cfg, &mut r);
             r.failed()
         };
         (String::from_utf8(buf).unwrap(), failed)
@@ -622,12 +639,48 @@ fn claude_old_fails() {
     assert_eq!(compare_versions("", "2.1.9"), None);
 }
 
+/// A pre-release goes through the real parsing to the exact match: doctor's row, and the
+/// driver's probe (`run`'s and the driver's check), name it, the tested list and the install line.
+#[test]
+fn claude_pre_release_is_named() {
+    let list = factoryctl::claude_version::tested_list();
+    let install = factoryctl::claude_version::install_line();
+    let mut w = World::new();
+    w.claude("2.1.331-beta (Claude Code)\n");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["2.1.331-beta", &list, &install]);
+    let got = w.driver_probe();
+    assert_eq!(got, Ok(Some("2.1.331-beta".to_string())));
+    let e = factoryctl::claude_version::allowed("2.1.331-beta").unwrap_err();
+    assert!(
+        e.contains("2.1.331-beta") && e.contains(&list) && e.contains(&install),
+        "{e}"
+    );
+}
+
+/// An answer that is no version, or nothing at all, still fails, naming the install line; never
+/// a pass.
 #[test]
 fn claude_not_a_version_fails() {
-    let mut w = World::new();
-    w.claude("Claude Code\n");
-    let (out, _) = w.rows();
-    assert_fail(&out, "claude version", &["/usr/bin/claude --version"]);
+    let install = factoryctl::claude_version::install_line();
+    for answer in ["Claude Code\n", "latest\n", "\n", "   \n", ""] {
+        let mut w = World::new();
+        w.claude(answer);
+        // A record left by 0.1.0 is named with a `!` even when the version cannot be read.
+        w.file("/etc/factoryctl/claude-version/m39", "99.0.0\n", 0o644);
+        let (out, failed) = w.rows();
+        assert!(failed, "{answer:?}: {out}");
+        assert_fail(&out, "claude version", &[&install]);
+        assert!(!out.contains("✓ claude version"), "{answer:?}: {out}");
+        assert!(out.contains("! claude version: "), "{answer:?}: {out}");
+        if let Ok(Some(v)) = w.driver_probe() {
+            assert!(
+                factoryctl::claude_version::allowed(&v).is_err(),
+                "{answer:?}"
+            );
+        }
+    }
 }
 
 #[test]
