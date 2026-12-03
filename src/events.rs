@@ -55,6 +55,8 @@ macro_rules! reason_enum {
 reason_enum!(SessionEndReason {
     Finished => "finished",
     UsageLimit => "usage_limit",
+    Service => "service",
+    Account => "account",
     Failed => "failed",
     Aborted => "aborted",
 });

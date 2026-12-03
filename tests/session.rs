@@ -492,110 +492,391 @@ fn doctor_times_out() {
     assert!(err.contains("no answer"), "{err}");
 }
 
+// ---- why a session ended (0.2.0, Task 11): made-up values in the shapes Claude Code 2.1.330
+// wrote against the stand-in (tests/claude-api/evidence/) ----
+
+const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/home/builder/Projects/x","session_id":"s","tools":["Bash"],"model":"claude-x","permissionMode":"bypassPermissions"}"#;
+
+/// `n` turns of work: an `assistant` object with a tool call and no `error`, and its result.
+fn work(n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!(
+            "{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t{i}\",\"name\":\"Bash\",\"input\":{{\"command\":\"true\"}}}}]}}}}\n\
+             {{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"allowed\",\"isUsingOverage\":false}}}}\n\
+             {{\"type\":\"user\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t{i}\"}}]}}}}\n"
+        ));
+    }
+    s
+}
+
+/// A `rate_limit_event` with `info` as its `rate_limit_info`.
+fn event(info: &str) -> String {
+    format!("{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{info}}}\n")
+}
+
+/// The main session's failed turn: an `assistant` object with `error`.
+fn failed(error: &str) -> String {
+    format!(
+        "{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"error\":\"{error}\",\"is_api_error_message\":true,\"api_error_status\":429,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"API Error: it says limit and login\"}}]}}}}\n"
+    )
+}
+
+/// The last `result` of a failure.
+const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"terminal_reason":"api_error","num_turns":1,"duration_ms":1000,"result":"API Error: usage limit, log in again"}"#;
+
+const WEEKLY: &str = r#"{"status":"rejected","resetsAt":1796357013,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled_until","isUsingOverage":false}"#;
+
+/// The session's log as the driver writes it: the root step's first line, stderr, the body, and
+/// a driver's note.
+fn logged(body: &str) -> String {
+    format!(
+        "factoryctl: ready\nsome stderr line\n{INIT}\n{body}{RESULT}\nfactoryctl-driver: a note\n"
+    )
+}
+
+fn limit(at: Option<i64>, kind: &str) -> SessionStop {
+    SessionStop::UsageLimit {
+        resets_at: at,
+        kind: kind.to_string(),
+    }
+}
+
+fn account(error: AccountError) -> SessionStop {
+    SessionStop::Account { error }
+}
+
+/// Every row of the first table, each alone and after 39 turns of work; every documented error
+/// name and one that does not exist; the event's fields; and every way to `Other`. `end_reason`
+/// gives the matching word, and `worked` is whether a turn without an error came.
 #[test]
-fn end_reason_table() {
-    let rows: Vec<(&str, SessionReply, &str, SessionEndReason)> = vec![
+fn session_stop_rows() {
+    use AccountError::*;
+    let busy = event(r#"{"status":"rejected","isUsingOverage":false}"#);
+    let retry = "{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":1,\"max_retries\":10,\"retry_delay_ms\":500,\"error\":\"overloaded\",\"error_status\":529}\n";
+    // (name, the body before the result, want)
+    let mut base: Vec<(String, String, SessionStop)> = vec![
         (
-            "exit 0",
-            SessionReply::Exited(0),
-            "",
-            SessionEndReason::Finished,
+            "weekly limit".into(),
+            event(WEEKLY) + &failed("rate_limit"),
+            limit(Some(1796357013), "seven_day"),
         ),
         (
-            "exit 0 with a limit result",
-            SessionReply::Exited(0),
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit reached"}"#,
-            SessionEndReason::Finished,
+            "five-hour limit".into(),
+            event(&WEEKLY.replace("seven_day", "five_hour")) + &failed("rate_limit"),
+            limit(Some(1796357013), "five_hour"),
         ),
         (
-            "result success",
+            "servers busy: rejected, but no rateLimitType".into(),
+            busy.clone() + &failed("rate_limit"),
+            SessionStop::Service,
+        ),
+        ("500".into(), failed("server_error"), SessionStop::Service),
+        (
+            "529 (overloaded only on api_retry)".into(),
+            retry.to_string() + &failed("server_error"),
+            SessionStop::Service,
+        ),
+        (
+            "overloaded".into(),
+            failed("overloaded"),
+            SessionStop::Service,
+        ),
+        (
+            "rate_limit with no event".into(),
+            failed("rate_limit"),
+            SessionStop::Service,
+        ),
+    ];
+    for (name, error) in [
+        ("authentication_failed", AuthenticationFailed),
+        ("oauth_org_not_allowed", OauthOrgNotAllowed),
+        ("account_on_hold", AccountOnHold),
+        ("billing_error", BillingError),
+        ("model_not_found", ModelNotFound),
+        ("cloud_credential_error", CloudCredentialError),
+    ] {
+        base.push((name.into(), failed(name), account(error)));
+    }
+    for name in [
+        "invalid_request",
+        "max_output_tokens",
+        "unknown",
+        "no_such_error_name",
+    ] {
+        base.push((name.into(), failed(name), SessionStop::Other));
+    }
+    let mut rows: Vec<(String, SessionReply, String, SessionStop, bool)> = Vec::new();
+    for (name, body, want) in &base {
+        rows.push((
+            name.clone(),
             SessionReply::Exited(1),
-            r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#,
-            SessionEndReason::Failed,
-        ),
-        (
-            "usage-limit result",
+            logged(body),
+            want.clone(),
+            false,
+        ));
+        rows.push((
+            format!("{name}, after 39 turns of work"),
             SessionReply::Exited(1),
-            "{\"type\":\"system\",\"subtype\":\"init\"}\n\
-             {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Claude AI usage LIMIT reached|1700000000\"}",
-            SessionEndReason::UsageLimit,
+            logged(&(work(39) + body)),
+            want.clone(),
+            true,
+        ));
+    }
+    let ev = |info: &str| event(info) + &failed("rate_limit");
+    let more: Vec<(&str, String, SessionStop, bool)> = vec![
+        (
+            "a limit after an earlier extra-usage event",
+            event(r#"{"status":"allowed_warning","isUsingOverage":true,"overageStatus":"allowed"}"#) + &work(1) + &ev(WEEKLY),
+            limit(Some(1796357013), "seven_day"),
+            true,
+        ),
+        ("extra usage in use on the last event", ev(&WEEKLY.replace("\"isUsingOverage\":false", "\"isUsingOverage\":true")), SessionStop::Service, false),
+        ("extra usage allowed", ev(&WEEKLY.replace("\"overageStatus\":\"rejected\"", "\"overageStatus\":\"allowed\"")), SessionStop::Service, false),
+        (
+            "extra usage allowed with a warning",
+            ev(&WEEKLY.replace("\"overageStatus\":\"rejected\"", "\"overageStatus\":\"allowed_warning\"")),
+            SessionStop::Service,
+            false,
+        ),
+        ("status allowed", ev(&WEEKLY.replace("\"status\":\"rejected\"", "\"status\":\"allowed\"")), SessionStop::Service, false),
+        ("credits_required", ev(&WEEKLY.replace("\"isUsingOverage\":false", "\"isUsingOverage\":false,\"errorCode\":\"credits_required\"")), account(CreditsRequired), false),
+        (
+            "credits_required on the event itself",
+            "{\"type\":\"rate_limit_event\",\"errorCode\":\"credits_required\",\"rate_limit_info\":{\"status\":\"rejected\"}}\n".to_string() + &failed("rate_limit"),
+            account(CreditsRequired),
+            false,
         ),
         (
-            "limit in the subtype",
+            "unknown fields",
+            ev(&WEEKLY.replace("\"isUsingOverage\":false", "\"isUsingOverage\":false,\"newField\":{\"a\":1}")),
+            limit(Some(1796357013), "seven_day"),
+            false,
+        ),
+        ("resetsAt missing", ev(&WEEKLY.replace("\"resetsAt\":1796357013,", "")), limit(None, "seven_day"), false),
+        ("resetsAt a string", ev(&WEEKLY.replace("1796357013", "\"1796357013\"")), limit(None, "seven_day"), false),
+        ("resetsAt a fraction", ev(&WEEKLY.replace("1796357013", "1796357013.5")), limit(None, "seven_day"), false),
+        ("resetsAt negative", ev(&WEEKLY.replace("1796357013", "-5")), limit(None, "seven_day"), false),
+        ("rateLimitType missing", ev(&WEEKLY.replace("\"rateLimitType\":\"seven_day\",", "")), SessionStop::Service, false),
+        ("rateLimitType null", ev(&WEEKLY.replace("\"seven_day\"", "null")), SessionStop::Service, false),
+        ("rateLimitType too long", ev(&WEEKLY.replace("seven_day", &"a".repeat(33))), SessionStop::Other, false),
+        ("rateLimitType of 32", ev(&WEEKLY.replace("seven_day", &"a".repeat(32))), limit(Some(1796357013), &"a".repeat(32)), false),
+        ("rateLimitType with other characters", ev(&WEEKLY.replace("seven_day", "Seven-Day")), SessionStop::Other, false),
+        ("rateLimitType empty", ev(&WEEKLY.replace("seven_day", "")), SessionStop::Other, false),
+        ("rateLimitType a number", ev(&WEEKLY.replace("\"seven_day\"", "7")), SessionStop::Other, false),
+        ("an error followed by an assistant without one", failed("rate_limit") + &work(1), SessionStop::Other, true),
+        (
+            "a subagent's error after the main session's last turn",
+            ev(WEEKLY) + "{\"type\":\"assistant\",\"parent_tool_use_id\":\"t1\",\"error\":\"authentication_failed\"}\n",
+            limit(Some(1796357013), "seven_day"),
+            false,
+        ),
+        (
+            "a subagent's turn without an error is work",
+            "{\"type\":\"assistant\",\"parent_tool_use_id\":\"t1\",\"message\":{\"content\":[]}}\n".to_string() + &failed("server_error"),
+            SessionStop::Service,
+            true,
+        ),
+        (
+            "a subagent's error alone decides nothing",
+            "{\"type\":\"assistant\",\"parent_tool_use_id\":\"t1\",\"error\":\"server_error\"}\n".to_string(),
+            SessionStop::Other,
+            false,
+        ),
+        ("a null error is no error", "{\"type\":\"assistant\",\"error\":null}\n".to_string(), SessionStop::Other, true),
+        ("an error that is not a string", "{\"type\":\"assistant\",\"error\":{\"a\":1}}\n".to_string(), SessionStop::Other, false),
+        ("broken JSON", failed("server_error") + "{\"type\":\"assistant\",\n", SessionStop::Other, false),
+        ("an object of no known type, ignored", failed("server_error") + "{}\n", SessionStop::Service, false),
+        ("lines around it, skipped", "not json\n   {indented, skipped}\nfactoryctl: exit 1\n".to_string() + &failed("server_error"), SessionStop::Service, false),
+    ];
+    for (name, body, want, worked) in more {
+        rows.push((
+            name.into(),
             SessionReply::Exited(1),
-            r#"{"type":"result","subtype":"error_rate_limit","is_error":false}"#,
-            SessionEndReason::UsageLimit,
-        ),
+            logged(&body),
+            want,
+            worked,
+        ));
+    }
+    // Each way to `Other` that is not in the body.
+    let other: Vec<(&str, SessionReply, String, bool)> = vec![
         (
-            "an earlier limit result, a later plain failure",
+            "no result",
             SessionReply::Exited(1),
-            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"usage limit\"}\n\
-             {\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"crashed\"}",
-            SessionEndReason::Failed,
+            format!("factoryctl: ready\n{}", failed("server_error")),
+            false,
         ),
         (
-            "api_retry with rate_limit",
+            "is_error false",
             SessionReply::Exited(1),
-            "{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":1,\"error\":\"rate_limit\"}\n\
-             not json\n\
-             {\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"crashed\"}",
-            SessionEndReason::UsageLimit,
+            logged(&failed("server_error")).replace("\"is_error\":true", "\"is_error\":false"),
+            false,
         ),
         (
-            "api_retry with another error",
+            "is_error missing",
             SessionReply::Exited(1),
-            r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"server_error"}"#,
-            SessionEndReason::Failed,
+            logged(&failed("server_error")).replace("\"is_error\":true,", ""),
+            false,
         ),
         (
-            "plain failure",
+            "another terminal_reason",
             SessionReply::Exited(1),
-            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"crashed"}"#,
-            SessionEndReason::Failed,
+            logged(&failed("server_error")).replace(
+                "\"terminal_reason\":\"api_error\"",
+                "\"terminal_reason\":\"max_turns\"",
+            ),
+            false,
         ),
         (
-            "empty log",
-            SessionReply::Exited(2),
-            "",
-            SessionEndReason::Failed,
+            "text that only says limit or login",
+            SessionReply::Exited(1),
+            format!(
+                "{INIT}\n{{\"type\":\"assistant\",\"error\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"usage limit reached, please log in\"}}]}}}}\n{RESULT}\n"
+            ),
+            true,
+        ),
+        (
+            "an over-long line starting with {",
+            SessionReply::Exited(1),
+            logged(
+                &(failed("server_error") + "{\"x\":\"" + &"y".repeat(1024 * 1024 + 10) + "\"}\n"),
+            ),
+            false,
         ),
         (
             "refused",
-            SessionReply::Refused("configuration changed".into()),
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
-            SessionEndReason::Failed,
+            SessionReply::Refused("no".into()),
+            logged(&ev(WEEKLY)),
+            false,
         ),
         (
             "late refused",
-            SessionReply::LateRefused("no such area".into()),
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
-            SessionEndReason::Failed,
+            SessionReply::LateRefused("no".into()),
+            logged(&ev(WEEKLY)),
+            false,
         ),
+        ("closed", SessionReply::Closed, logged(&ev(WEEKLY)), false),
         (
-            "closed",
-            SessionReply::Closed,
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
-            SessionEndReason::Failed,
+            "interrupted",
+            SessionReply::Interrupted(Interrupt::Abort),
+            logged(&ev(WEEKLY)),
+            false,
         ),
     ];
+    for (name, reply, log, worked) in other {
+        rows.push((name.into(), reply, log, SessionStop::Other, worked));
+    }
+    // Exit 0 is `Finished` whatever the log says.
+    rows.push((
+        "exit 0 with a limit".into(),
+        SessionReply::Exited(0),
+        logged(&ev(WEEKLY)),
+        SessionStop::Finished,
+        false,
+    ));
+    rows.push((
+        "exit 0 with work".into(),
+        SessionReply::Exited(0),
+        logged(&work(1)),
+        SessionStop::Finished,
+        true,
+    ));
+    // An over-long line that does not start with `{` is skipped.
+    rows.push((
+        "an over-long stderr line, skipped".into(),
+        SessionReply::Exited(1),
+        logged(&("x".repeat(1024 * 1024 + 10) + "\n" + &failed("server_error"))),
+        SessionStop::Service,
+        false,
+    ));
     let t = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
-    for (i, (name, reply, log, want)) in rows.iter().enumerate() {
+    for (i, (name, reply, log, want, worked)) in rows.iter().enumerate() {
         let path = t.path().join(format!("log-{i}.jsonl"));
-        fs::write(&path, format!("{log}\n")).unwrap();
-        let got = end_reason(reply, &path);
-        if got != *want {
-            failures.push(format!("{name}: want {want:?}, got {got:?}"));
+        fs::write(&path, log).unwrap();
+        let got = session_end(reply, &path);
+        if got.stop != *want {
+            failures.push(format!("{name}: want {want:?}, got {:?}", got.stop));
+        }
+        let want_worked = *worked && matches!(reply, SessionReply::Exited(_));
+        if got.worked != want_worked {
+            failures.push(format!(
+                "{name}: want worked {want_worked}, got {}",
+                got.worked
+            ));
+        }
+        if session_stop(reply, &path) != got.stop {
+            failures.push(format!("{name}: session_stop differs from session_end"));
+        }
+        let word = match (reply, want) {
+            (SessionReply::Interrupted(_), _) => SessionEndReason::Aborted,
+            (_, SessionStop::Finished) => SessionEndReason::Finished,
+            (_, SessionStop::UsageLimit { .. }) => SessionEndReason::UsageLimit,
+            (_, SessionStop::Service) => SessionEndReason::Service,
+            (_, SessionStop::Account { .. }) => SessionEndReason::Account,
+            (_, SessionStop::Other) => SessionEndReason::Failed,
+        };
+        if end_reason(reply, &path) != word {
+            failures.push(format!(
+                "{name}: want the word {word:?}, got {:?}",
+                end_reason(reply, &path)
+            ));
         }
     }
+    // A log that cannot be read.
+    let absent = t.path().join("absent.jsonl");
     assert_eq!(
-        end_reason(&SessionReply::Exited(1), &t.path().join("absent.jsonl")),
+        session_stop(&SessionReply::Exited(1), &absent),
+        SessionStop::Other
+    );
+    assert_eq!(
+        session_stop(&SessionReply::Exited(0), &absent),
+        SessionStop::Finished
+    );
+    assert_eq!(
+        end_reason(&SessionReply::Exited(1), &absent),
         SessionEndReason::Failed
+    );
+    let dir = t.path().join("a-folder");
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        session_stop(&SessionReply::Exited(1), &dir),
+        SessionStop::Other
     );
     assert!(
         failures.is_empty(),
         "failing rows:\n{}",
         failures.join("\n")
+    );
+}
+
+/// Each `AccountError`'s name is Claude Code's.
+#[test]
+fn account_error_names() {
+    use AccountError::*;
+    let names: Vec<&str> = [
+        AuthenticationFailed,
+        OauthOrgNotAllowed,
+        AccountOnHold,
+        BillingError,
+        ModelNotFound,
+        CloudCredentialError,
+        CreditsRequired,
+    ]
+    .iter()
+    .map(|e| e.as_str())
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "billing_error",
+            "model_not_found",
+            "cloud_credential_error",
+            "credits_required"
+        ]
     );
 }
 
@@ -623,32 +904,6 @@ fn fake_starter_scripts_and_records() {
             ("m39".to_string(), "a1".to_string()),
             ("m39".to_string(), "a2".to_string())
         ]
-    );
-}
-
-/// `end_reason` reads the log with a bounded reader: a line over 1 MiB is skipped, never held
-/// whole, and the lines after it are still read.
-#[test]
-fn end_reason_skips_huge_lines() {
-    let t = tempfile::tempdir().unwrap();
-    let limit = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"usage limit reached"}"#;
-    // A 3 MiB line (a success result, padded), then the failed one: the failed one is read.
-    let huge = format!(
-        r#"{{"type":"result","subtype":"success","is_error":false,"result":"{}"}}"#,
-        "x".repeat(3 * 1024 * 1024)
-    );
-    let path = t.path().join("a.jsonl");
-    fs::write(&path, format!("{huge}\n{limit}\n")).unwrap();
-    assert_eq!(
-        end_reason(&SessionReply::Exited(1), &path),
-        SessionEndReason::UsageLimit
-    );
-    // The other way round: the huge line is skipped, so it is not the last result read.
-    let path = t.path().join("b.jsonl");
-    fs::write(&path, format!("{limit}\n{huge}\n")).unwrap();
-    assert_eq!(
-        end_reason(&SessionReply::Exited(1), &path),
-        SessionEndReason::UsageLimit
     );
 }
 

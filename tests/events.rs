@@ -256,7 +256,10 @@ fn reason_words() {
     let s = [
         (SessionEndReason::Finished, "finished"),
         (SessionEndReason::UsageLimit, "usage_limit"),
+        (SessionEndReason::Service, "service"),
+        (SessionEndReason::Account, "account"),
         (SessionEndReason::Failed, "failed"),
+        (SessionEndReason::Aborted, "aborted"),
     ];
     for (r, w) in s {
         assert_eq!(

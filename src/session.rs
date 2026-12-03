@@ -840,30 +840,49 @@ fn read_reply<R: BufRead>(
     })
 }
 
-/// The most bytes of one log line `end_reason` reads; a longer line is skipped.
+/// The most bytes of one log line [`session_stop`] reads. A longer line that is Claude Code's
+/// (it starts with `{`) makes the answer [`SessionStop::Other`]; it is never held whole.
 const MAX_LOG_LINE: usize = 1024 * 1024;
 
-/// The next line of `reader` (without its `\n`): `Some(Some(line))`, `Some(None)` for a line
-/// over [`MAX_LOG_LINE`] (skipped without being held), `None` at the end or on a read error.
-fn bounded_line<R: BufRead>(reader: &mut R) -> Option<Option<Vec<u8>>> {
+/// One line of the log, read with a bound.
+enum LogLine {
+    /// A whole line, without its `\n`.
+    Line(Vec<u8>),
+    /// A line over [`MAX_LOG_LINE`]: its first bytes (at most 1), so that whether it starts
+    /// with `{` can be told; the rest was skipped without being held.
+    TooLong(Option<u8>),
+    /// The end of the log.
+    End,
+    /// The log could not be read further.
+    Failed,
+}
+
+/// The next line of `reader`, held to [`MAX_LOG_LINE`] bytes.
+fn bounded_line<R: BufRead>(reader: &mut R) -> LogLine {
     let mut line = Vec::new();
+    let mut first: Option<u8> = None;
     let mut too_long = false;
+    let mut any = false;
     loop {
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(_) => return LogLine::Failed,
         };
         if buf.is_empty() {
-            if line.is_empty() && !too_long {
-                return None;
+            if !any {
+                return LogLine::End;
             }
             break;
         }
+        any = true;
         let (piece, done) = match buf.iter().position(|&b| b == b'\n') {
             Some(i) => (&buf[..i], Some(i + 1)),
             None => (buf, None),
         };
+        if first.is_none() {
+            first = piece.first().copied();
+        }
         if !too_long {
             if line.len() + piece.len() > MAX_LOG_LINE {
                 too_long = true;
@@ -878,73 +897,284 @@ fn bounded_line<R: BufRead>(reader: &mut R) -> Option<Option<Vec<u8>>> {
             break;
         }
     }
-    Some((!too_long).then_some(line))
+    if too_long {
+        LogLine::TooLong(first)
+    } else {
+        LogLine::Line(line)
+    }
 }
 
-/// Why a session ended, for the `session_ended` event.
-///
-/// `Exited(0)` is `Finished`. A non-zero exit is `UsageLimit` when the log's last `result`
-/// object failed (`is_error: true`, or a `subtype` other than `success`) and its `result` or
-/// `subtype` mentions a limit, or when any `system` object with `subtype: "api_retry"` has an
-/// `error` that mentions a limit (`rate_limit` included); otherwise `Failed`. `Refused`,
-/// `LateRefused` and `Closed` are `Failed`, and so is a log that cannot be read.
-///
-/// *To verify:* the field names (`type`, `subtype`, `is_error`, `result`, `error`) and the
-/// words Claude Code uses for a usage limit; its exit code for one is not documented
-/// (`reference/claude-code-notes.md`). A wrong answer only changes the event's reason word:
-/// the driver waits `wait_minutes` after a failed session either way.
-pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
-    match reply {
-        SessionReply::Exited(0) => return SessionEndReason::Finished,
-        SessionReply::Exited(_) => {}
-        SessionReply::Refused(_) | SessionReply::LateRefused(_) | SessionReply::Closed => {
-            return SessionEndReason::Failed;
+/// An account error Claude Code names, or `credits_required` on a limit's event: the session
+/// cannot go on until the owner acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountError {
+    AuthenticationFailed,
+    OauthOrgNotAllowed,
+    AccountOnHold,
+    BillingError,
+    ModelNotFound,
+    CloudCredentialError,
+    /// A `rate_limit` whose event has `errorCode: "credits_required"`.
+    CreditsRequired,
+}
+
+impl AccountError {
+    /// Claude Code's own name for it (`credits_required` is the event's `errorCode`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccountError::AuthenticationFailed => "authentication_failed",
+            AccountError::OauthOrgNotAllowed => "oauth_org_not_allowed",
+            AccountError::AccountOnHold => "account_on_hold",
+            AccountError::BillingError => "billing_error",
+            AccountError::ModelNotFound => "model_not_found",
+            AccountError::CloudCredentialError => "cloud_credential_error",
+            AccountError::CreditsRequired => "credits_required",
         }
-        SessionReply::Interrupted(_) => return SessionEndReason::Aborted,
     }
+
+    fn of(name: &str) -> Option<AccountError> {
+        Some(match name {
+            "authentication_failed" => AccountError::AuthenticationFailed,
+            "oauth_org_not_allowed" => AccountError::OauthOrgNotAllowed,
+            "account_on_hold" => AccountError::AccountOnHold,
+            "billing_error" => AccountError::BillingError,
+            "model_not_found" => AccountError::ModelNotFound,
+            "cloud_credential_error" => AccountError::CloudCredentialError,
+            _ => return None,
+        })
+    }
+}
+
+/// Why a session ended, read from Claude Code's own stream-json events (0.2.0, Task 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStop {
+    /// `Exited(0)`, whatever the log says.
+    Finished,
+    /// The plan's usage limit: `kind` is the event's `rateLimitType` (1 to 32 characters of
+    /// `[a-z0-9_]`), `resets_at` its `resetsAt` (Unix seconds) when that is a whole number of 0
+    /// or more.
+    UsageLimit {
+        resets_at: Option<i64>,
+        kind: String,
+    },
+    /// The service failed or was unreachable (`server_error`, `overloaded`), or refused with a
+    /// `rate_limit` that is not the plan's limit (servers busy, extra usage in use).
+    Service,
+    /// An account error: the owner must act.
+    Account { error: AccountError },
+    /// Everything else: another or unknown error, no error, no `result`, a log that cannot be
+    /// read, a reply that is not `Exited`.
+    Other,
+}
+
+/// What the log of a session says: why it ended, and whether it did any work (an `assistant`
+/// object without an `error`, a subagent's included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub stop: SessionStop,
+    pub worked: bool,
+}
+
+/// The last main-session `assistant` object seen: its `error` (`None` when it has none), and
+/// the last `rate_limit_event` before it.
+#[derive(Clone)]
+struct Turn {
+    error: Option<serde_json::Value>,
+    event: Option<serde_json::Value>,
+}
+
+/// Why session `reply` ended, from its `log` ([`session_end`]'s `stop`).
+pub fn session_stop(reply: &SessionReply, log: &Path) -> SessionStop {
+    session_end(reply, log).stop
+}
+
+/// Why a session ended, and whether it worked, from Claude Code's own events in its `log`
+/// (docs/04, "Why a session ended"). No message text is ever searched.
+///
+/// `Exited(0)` is `Finished`; every other reply that is not `Exited` is `Other`. A non-zero exit
+/// is `UsageLimit`, `Service` or `Account` only when the log's last `result` object has
+/// `is_error: true` and a `terminal_reason` that is missing or `api_error`; the error is that of
+/// the last main-session `assistant` object (its `parent_tool_use_id` missing or null) before
+/// that result, and the event read is the last `rate_limit_event` before that `assistant`.
+///
+/// A line that does not start with `{` is skipped (the log also holds `factoryctl: ready`,
+/// stderr and the exit line). A line that does, but is not a JSON object or is longer than
+/// [`MAX_LOG_LINE`], and a log that cannot be read, make it `Other`. The shapes are those Claude
+/// Code wrote against a stand-in for the service (`tests/claude-api/`, which reruns them).
+pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
+    let other = |worked| SessionEnd {
+        stop: SessionStop::Other,
+        worked,
+    };
+    let code = match reply {
+        SessionReply::Exited(c) => *c,
+        _ => return other(false),
+    };
     let Ok(file) = File::open(log) else {
-        return SessionEndReason::Failed;
+        let stop = if code == 0 {
+            SessionStop::Finished
+        } else {
+            SessionStop::Other
+        };
+        return SessionEnd {
+            stop,
+            worked: false,
+        };
     };
-    let mentions_limit = |v: Option<&serde_json::Value>| -> bool {
-        match v {
-            Some(serde_json::Value::String(s)) => s.to_lowercase().contains("limit"),
-            Some(serde_json::Value::Null) | None => false,
-            Some(other) => other.to_string().to_lowercase().contains("limit"),
-        }
-    };
-    let is = |o: &serde_json::Value, k: &str, want: &str| {
-        o.get(k).and_then(|v| v.as_str()) == Some(want)
-    };
-    // One pass: keep only the last `result` object and whether any retry was on a limit.
-    let mut last_result: Option<serde_json::Value> = None;
-    let mut retried_on_limit = false;
     let mut reader = BufReader::new(file);
-    while let Some(line) = bounded_line(&mut reader) {
-        let Some(line) = line else {
+    let mut worked = false;
+    let mut broken = false;
+    let mut last_event: Option<serde_json::Value> = None;
+    let mut last_turn: Option<Turn> = None;
+    // The last `result`, and the turn that came before it.
+    let mut last_result: Option<(serde_json::Value, Option<Turn>)> = None;
+    loop {
+        let line = match bounded_line(&mut reader) {
+            LogLine::End => break,
+            LogLine::Failed => {
+                broken = true;
+                break;
+            }
+            LogLine::TooLong(first) => {
+                if first == Some(b'{') {
+                    broken = true;
+                }
+                continue;
+            }
+            LogLine::Line(l) => l,
+        };
+        if line.first() != Some(&b'{') {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(object)) = serde_json::from_slice(&line) else {
+            broken = true;
             continue;
         };
-        let Ok(object) = serde_json::from_slice::<serde_json::Value>(&line) else {
-            continue;
+        let kind = object.get("type").and_then(|v| v.as_str());
+        match kind {
+            Some("assistant") => {
+                let error = object.get("error").filter(|e| !e.is_null()).cloned();
+                if error.is_none() {
+                    worked = true;
+                }
+                let main = object
+                    .get("parent_tool_use_id")
+                    .is_none_or(serde_json::Value::is_null);
+                if main {
+                    last_turn = Some(Turn {
+                        error,
+                        event: last_event.clone(),
+                    });
+                }
+            }
+            Some("rate_limit_event") => last_event = Some(serde_json::Value::Object(object)),
+            Some("result") => {
+                last_result = Some((serde_json::Value::Object(object), last_turn.clone()));
+            }
+            _ => {}
+        }
+    }
+    if code == 0 {
+        return SessionEnd {
+            stop: SessionStop::Finished,
+            worked,
         };
-        if is(&object, "type", "result") {
-            last_result = Some(object);
-        } else if is(&object, "type", "system")
-            && is(&object, "subtype", "api_retry")
-            && mentions_limit(object.get("error"))
-        {
-            retried_on_limit = true;
-        }
     }
-    if let Some(result) = last_result {
-        let is_error = result.get("is_error").and_then(|v| v.as_bool()) == Some(true);
-        let failed = is_error || !is(&result, "subtype", "success");
-        if failed && (mentions_limit(result.get("result")) || mentions_limit(result.get("subtype")))
-        {
-            return SessionEndReason::UsageLimit;
-        }
+    if broken {
+        return other(worked);
     }
-    if retried_on_limit {
-        return SessionEndReason::UsageLimit;
+    let Some((result, turn)) = last_result else {
+        return other(worked);
+    };
+    let failed = result.get("is_error").and_then(|v| v.as_bool()) == Some(true);
+    let terminal = match result.get("terminal_reason") {
+        None => true,
+        Some(v) => v.as_str() == Some("api_error"),
+    };
+    if !failed || !terminal {
+        return other(worked);
     }
-    SessionEndReason::Failed
+    let Some(Turn {
+        error: Some(error),
+        event,
+    }) = turn
+    else {
+        return other(worked);
+    };
+    let stop = match error.as_str() {
+        Some("rate_limit") => limit_stop(event.as_ref()),
+        Some("server_error" | "overloaded") => SessionStop::Service,
+        Some(name) => match AccountError::of(name) {
+            Some(error) => SessionStop::Account { error },
+            None => SessionStop::Other,
+        },
+        None => SessionStop::Other,
+    };
+    SessionEnd { stop, worked }
+}
+
+/// A `rate_limit` error, by the last `rate_limit_event` before it: `credits_required` is an
+/// account's; no event, no `rateLimitType`, or one that does not block, is the service's; a
+/// `rateLimitType` that is not valid is `Other`; otherwise the plan's limit.
+fn limit_stop(event: Option<&serde_json::Value>) -> SessionStop {
+    let Some(event) = event else {
+        return SessionStop::Service;
+    };
+    let empty = serde_json::Map::new();
+    let info = event
+        .get("rate_limit_info")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty);
+    let says = |k: &str, want: &str| info.get(k).and_then(|v| v.as_str()) == Some(want);
+    let credits = says("errorCode", "credits_required")
+        || event.get("errorCode").and_then(|v| v.as_str()) == Some("credits_required");
+    if credits {
+        return SessionStop::Account {
+            error: AccountError::CreditsRequired,
+        };
+    }
+    let kind = match info.get("rateLimitType") {
+        None | Some(serde_json::Value::Null) => return SessionStop::Service,
+        Some(serde_json::Value::String(k)) if valid_kind(k) => k.clone(),
+        Some(_) => return SessionStop::Other,
+    };
+    let blocks = says("status", "rejected")
+        && info.get("isUsingOverage").and_then(|v| v.as_bool()) != Some(true)
+        && !says("overageStatus", "allowed")
+        && !says("overageStatus", "allowed_warning");
+    if !blocks {
+        return SessionStop::Service;
+    }
+    let resets_at = info
+        .get("resetsAt")
+        .and_then(|v| v.as_i64())
+        .filter(|t| *t >= 0);
+    SessionStop::UsageLimit { resets_at, kind }
+}
+
+/// A `rateLimitType` factoryctl shows: 1 to 32 characters of `[a-z0-9_]`.
+fn valid_kind(k: &str) -> bool {
+    (1..=32).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Why a session ended, for the `session_ended` event: [`session_stop`]'s answer as a word, and
+/// `aborted` for a session the driver ended.
+pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
+    if let SessionReply::Interrupted(_) = reply {
+        return SessionEndReason::Aborted;
+    }
+    reason_of(&session_stop(reply, log))
+}
+
+/// The `session_ended` word for a [`SessionStop`].
+pub fn reason_of(stop: &SessionStop) -> SessionEndReason {
+    match stop {
+        SessionStop::Finished => SessionEndReason::Finished,
+        SessionStop::UsageLimit { .. } => SessionEndReason::UsageLimit,
+        SessionStop::Service => SessionEndReason::Service,
+        SessionStop::Account { .. } => SessionEndReason::Account,
+        SessionStop::Other => SessionEndReason::Failed,
+    }
 }
