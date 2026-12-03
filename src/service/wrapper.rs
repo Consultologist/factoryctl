@@ -25,7 +25,7 @@ use crate::service::home::{
 use crate::service::{
     MAX_CONTROL_LINE, build_from_env, control_line, escape_into, peer_allowed, peer_uid_of,
 };
-use crate::session::{MAX_RULINGS_BODY, Ruling};
+use crate::session::{DoctorRowReason, MAX_RULINGS_BODY, Ruling, failed_line};
 use crate::session_settings::{
     SESSION_DIR, SETTINGS_FILE, SETTINGS_ROOT, check as check_settings, source_dir,
 };
@@ -505,6 +505,38 @@ pub trait Runner {
         env: &ChildEnv,
         timeout: Duration,
     ) -> io::Result<Captured>;
+    /// [`Runner::capture`], with stdout and stderr read apart (the `gh login` check reads
+    /// `gh`'s answer and its error apart, 0.2.0, Task 15, review C2). By default, `capture`'s
+    /// output as stdout and nothing as stderr.
+    fn capture_apart(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<CapturedApart> {
+        Ok(match self.capture(cwd, argv, env, timeout)? {
+            Captured::Exited { code, output } => CapturedApart::Exited {
+                code,
+                stdout: output,
+                stderr: Vec::new(),
+            },
+            Captured::TimedOut => CapturedApart::TimedOut,
+        })
+    }
+}
+
+/// How a child run by [`Runner::capture_apart`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapturedApart {
+    /// It exited with this code, having printed these (each at most [`MAX_CAPTURE`] bytes).
+    Exited {
+        code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    /// As [`Captured::TimedOut`].
+    TimedOut,
 }
 
 /// The real runner.
@@ -909,68 +941,125 @@ impl Runner for SystemRunner {
         env: &ChildEnv,
         timeout: Duration,
     ) -> io::Result<Captured> {
-        let start = Instant::now();
-        let (mut reader, writer) = io::pipe()?;
-        let mut cmd = command(cwd, argv, env)?;
-        cmd.stdout(writer.try_clone()?)
-            .stderr(writer)
-            .process_group(0);
-        let mut child = cmd.spawn()?;
-        // Our copies of the pipe's write end go with the command: EOF comes when the child's do.
-        drop(cmd);
-        let group = i32::try_from(child.id()).map(Pid::from_raw);
-        let kill_group = || {
-            if let Ok(g) = group {
-                let _ = killpg(g, Signal::SIGKILL);
-            }
-        };
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut kept = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let room = MAX_CAPTURE.saturating_sub(kept.len());
-                        kept.extend_from_slice(&buf[..n.min(room)]);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+        Ok(match capture_pipes(cwd, argv, env, timeout, false)? {
+            Some((code, output, _)) => Captured::Exited { code, output },
+            None => Captured::TimedOut,
+        })
+    }
+
+    fn capture_apart(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<CapturedApart> {
+        Ok(match capture_pipes(cwd, argv, env, timeout, true)? {
+            Some((code, stdout, stderr)) => CapturedApart::Exited {
+                code,
+                stdout,
+                stderr,
+            },
+            None => CapturedApart::TimedOut,
+        })
+    }
+}
+
+/// Reads `reader` to its end on a thread of its own, keeping [`MAX_CAPTURE`] bytes, and sends
+/// what it kept once.
+fn drain_pipe(mut reader: io::PipeReader) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = MAX_CAPTURE.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
                 }
-            }
-            let _ = tx.send(kept);
-        });
-        let status = loop {
-            if let Some(s) = child.try_wait()? {
-                break s;
-            }
-            // Orphans only: the child is tracked, its exit stays for the next `try_wait`.
-            if let Ok(g) = group {
-                reap_orphans(&[g]);
-            }
-            if start.elapsed() >= timeout {
-                // Not reaped yet, so the group is still the child's own.
-                kill_group();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(Captured::TimedOut);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let left = timeout.saturating_sub(start.elapsed());
-        match rx.recv_timeout(left.max(DRAIN_GRACE)) {
-            Ok(output) => Ok(Captured::Exited {
-                code: code_of(status),
-                output,
-            }),
-            Err(_) => {
-                // Something it started still holds the output open (and so its group alive).
-                kill_group();
-                Ok(Captured::TimedOut)
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
         }
-    }
+        let _ = tx.send(kept);
+    });
+    rx
+}
+
+/// A captured child's exit code, its stdout (or both outputs together) and its stderr.
+type Piped = (i32, Vec<u8>, Vec<u8>);
+
+/// [`Runner::capture`]'s work: `argv` run in its own process group, killed with it after
+/// `timeout`; its exit code and output (stdout and stderr together in the first, or apart when
+/// `apart`), or `None` when it timed out. Once it is reaped, its output is drained for what is
+/// left of the timeout or [`DRAIN_GRACE`], whichever is longer.
+fn capture_pipes(
+    cwd: &Path,
+    argv: &[String],
+    env: &ChildEnv,
+    timeout: Duration,
+    apart: bool,
+) -> io::Result<Option<Piped>> {
+    let start = Instant::now();
+    let (reader, writer) = io::pipe()?;
+    let mut cmd = command(cwd, argv, env)?;
+    let err_reader = if apart {
+        let (r, w) = io::pipe()?;
+        cmd.stdout(writer).stderr(w);
+        Some(r)
+    } else {
+        cmd.stdout(writer.try_clone()?).stderr(writer);
+        None
+    };
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    // Our copies of the pipes' write ends go with the command: EOF comes when the child's do.
+    drop(cmd);
+    let group = i32::try_from(child.id()).map(Pid::from_raw);
+    let kill_group = || {
+        if let Ok(g) = group {
+            let _ = killpg(g, Signal::SIGKILL);
+        }
+    };
+    let out_rx = drain_pipe(reader);
+    let err_rx = err_reader.map(drain_pipe);
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        // Orphans only: the child is tracked, its exit stays for the next `try_wait`.
+        if let Ok(g) = group {
+            reap_orphans(&[g]);
+        }
+        if start.elapsed() >= timeout {
+            // Not reaped yet, so the group is still the child's own.
+            kill_group();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let grace = timeout.saturating_sub(start.elapsed()).max(DRAIN_GRACE);
+    let until = Instant::now() + grace;
+    let Ok(stdout) = out_rx.recv_timeout(grace) else {
+        // Something it started still holds the output open (and so its group alive).
+        kill_group();
+        return Ok(None);
+    };
+    let stderr = match err_rx {
+        None => Vec::new(),
+        Some(rx) => match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(e) => e,
+            Err(_) => {
+                kill_group();
+                return Ok(None);
+            }
+        },
+    };
+    Ok(Some((code_of(status), stdout, stderr)))
 }
 
 pub(crate) fn words(argv: &[&str]) -> Vec<String> {
@@ -1160,6 +1249,136 @@ impl Budget {
     }
 }
 
+impl Budget {
+    /// [`Budget::capture`], stdout and stderr apart.
+    fn capture_apart(
+        &mut self,
+        r: &dyn Runner,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        own: Duration,
+    ) -> Option<StepApart> {
+        let timeout = own.min(self.left().saturating_sub(DRAIN_GRACE));
+        if timeout < Duration::from_secs(1) {
+            return None;
+        }
+        let start = Instant::now();
+        let got = r.capture_apart(cwd, argv, env, timeout);
+        let most = timeout + DRAIN_GRACE;
+        self.spent += match got {
+            Ok(CapturedApart::TimedOut) => most,
+            _ => start.elapsed().min(most),
+        };
+        Some(match got {
+            Ok(CapturedApart::Exited {
+                code,
+                stdout,
+                stderr,
+            }) => StepApart::Ran(code, stdout, stderr),
+            Ok(CapturedApart::TimedOut) => StepApart::Other(Step::TimedOut(timeout)),
+            Err(e) => StepApart::Other(Step::CannotRun(format!(
+                "cannot run {}: {e}",
+                argv.first().map(String::as_str).unwrap_or("")
+            ))),
+        })
+    }
+}
+
+/// How a step run with its outputs apart ended.
+enum StepApart {
+    Ran(i32, Vec<u8>, Vec<u8>),
+    /// It timed out or could not run.
+    Other(Step),
+}
+
+/// What one of the build user's checks found (0.2.0, Task 15): `Ok` for a pass, or why it did
+/// not pass and the text after the colon (its fix, or why it could not run).
+type Row = Result<(), (DoctorRowReason, String)>;
+
+/// A check that did not end in a verdict of its own: timed out, could not run, or not run for
+/// the budget. `timeout` is the reason a timeout gives (`unreachable` for a check of a service).
+fn unfinished(step: Option<Step>, timeout: DoctorRowReason) -> (DoctorRowReason, String) {
+    match step {
+        Some(Step::TimedOut(t)) => (timeout, format!("timed out after {} s", t.as_secs_f64())),
+        Some(Step::CannotRun(why)) => (DoctorRowReason::Unclear, why),
+        // A step that ran is judged by its caller; this is only for one that did not.
+        Some(Step::Ran(..)) => (DoctorRowReason::Unclear, "no verdict".to_string()),
+        None => (
+            DoctorRowReason::Unclear,
+            format!(
+                "not run: the doctor's {} s were spent",
+                DOCTOR_BUDGET.as_secs()
+            ),
+        ),
+    }
+}
+
+/// The `gh login` row from `gh api user` (no `--jq`: stdout and stderr read apart, review C2):
+/// a pass when it exits 0 with the JSON login `account` (letters' case aside); `failed` for
+/// another login; for a failed run, [`gh_kind`](crate::github::cli::gh_kind) decides:
+/// `rejected` for `Rejected`, `unreachable` for `Unreachable` or `Busy`, `unclear` for anything
+/// else (an answer that cannot be read too). `fix` follows the reason.
+pub fn gh_login_row(code: i32, stdout: &[u8], stderr: &[u8], account: &str, fix: &str) -> Row {
+    use crate::github::GhErrorKind;
+    use crate::github::cli::{gh_kind, http_status};
+    let out = String::from_utf8_lossy(stdout);
+    let err = String::from_utf8_lossy(stderr);
+    if code == 0 {
+        let login = serde_json::from_str::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|v| {
+                v.get("login")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
+        return match login {
+            Some(l) if l.eq_ignore_ascii_case(account) => Ok(()),
+            Some(l) if !l.trim().is_empty() => Err((DoctorRowReason::Failed, fix.to_string())),
+            _ => Err((DoctorRowReason::Unclear, fix.to_string())),
+        };
+    }
+    let why = match gh_kind(http_status(&err), &out, &err, false) {
+        GhErrorKind::Rejected => DoctorRowReason::Rejected,
+        GhErrorKind::Unreachable | GhErrorKind::Busy => DoctorRowReason::Unreachable,
+        GhErrorKind::Other => DoctorRowReason::Unclear,
+    };
+    Err((why, fix.to_string()))
+}
+
+/// `ssh`'s words (run with `LC_ALL=C`) for a connection that never reached the server: `Could
+/// not resolve hostname` and `Connection refused` seen (OpenSSH, 2026-12-01); the rest as
+/// OpenSSH and the C library word them.
+const SSH_CONNECTION_FAILURES: &[&str] = &[
+    "Could not resolve hostname",
+    "Connection refused",
+    "Connection timed out",
+    "timed out",
+    "Connection reset",
+    "Connection closed",
+    "No route to host",
+    "Network is unreachable",
+];
+
+/// A `deploy key <repo>` row from `ssh -T`'s exit code and output: a pass on GitHub's greeting
+/// (exit 0 or 1); `rejected` on `Permission denied (publickey` (seen); `unreachable` for exit
+/// 255 with a known connection failure ([`SSH_CONNECTION_FAILURES`]); `unclear` for anything
+/// else (a changed host key, say). `fix` follows the reason.
+pub fn deploy_key_row(code: i32, output: &[u8], fix: &str) -> Row {
+    let text = String::from_utf8_lossy(output);
+    if matches!(code, 0 | 1) && text.contains("successfully authenticated") {
+        return Ok(());
+    }
+    let why = if text.contains("Permission denied (publickey") {
+        DoctorRowReason::Rejected
+    } else if code == 255 && SSH_CONNECTION_FAILURES.iter().any(|f| text.contains(f)) {
+        DoctorRowReason::Unreachable
+    } else {
+        DoctorRowReason::Unclear
+    };
+    Err((why, fix.to_string()))
+}
+
 /// `claude auth status` (run with `CLAUDE_CODE_OAUTH_TOKEN` set to the build's token) says the
 /// login is that token's: exit 0, `loggedIn` the JSON `true`, `authMethod` `oauth_token`, and
 /// `apiProvider` missing or `firstParty`. Claude Code 2.1.333 (the stand-in, 2026-12-01) answers
@@ -1270,8 +1489,8 @@ fn signing(r: &dyn Runner, git: &str, b: &mut Budget) -> Option<Found> {
 /// with `GH_TOKEN`, signing with the imported key, each repository's deploy key (`ssh -T`
 /// through its configured host alias, from the template's `.ssh/config`), and the build's
 /// `[doctor] checks`. Each tool is run from `tools`, with `PATH` the system's ([`SYSTEM_PATH`]);
-/// a token goes only to the check that needs it. One line per check, `✓ <name>` or `✗ <name>:
-/// <fix>`, written as each ends; 0 when every check passed, 1 otherwise. Every check is
+/// a token goes only to the check that needs it. One line per check, `✓ <name>` or `✗ <name>
+/// [<why>]: <fix>` ([`DoctorRowReason`], 0.2.0, Task 15), written as each ends; 0 when every check passed, 1 otherwise. Every check is
 /// bounded: each by its own timeout, all together by [`DOCTOR_BUDGET`].
 ///
 /// The `[doctor] checks` commands are the one place a shell runs: each is `<tools.sh> -c
@@ -1289,29 +1508,24 @@ pub fn doctor(
         spent: Duration::ZERO,
     };
     let mut failed = false;
-    let mut report = |out: &mut dyn Write, name: &str, found: Option<Found>, fix: &str| {
-        let line = match found {
-            Some(Found::Pass) => format!("✓ {name}"),
-            Some(Found::Fail) => format!("✗ {name}: {fix}"),
-            Some(Found::TimedOut(t)) => {
-                format!("✗ {name}: timed out after {} s", t.as_secs_f64())
+    let mut report = |out: &mut dyn Write, name: &str, row: Row| {
+        let line = match row {
+            Ok(()) => format!("✓ {name}"),
+            Err((why, text)) => {
+                failed = true;
+                failed_line(name, why, &text)
             }
-            Some(Found::CannotRun(why)) => format!("✗ {name}: {why}"),
-            None => format!(
-                "✗ {name}: not run: the doctor's {} s were spent",
-                DOCTOR_BUDGET.as_secs()
-            ),
         };
-        failed |= !line.starts_with('✓');
         say(out, &line);
     };
-    let judge = |got: Option<Step>, pass: &dyn Fn(i32, &[u8]) -> bool| {
-        got.map(|g| match g {
-            Step::Ran(code, output) if pass(code, &output) => Found::Pass,
-            Step::Ran(..) => Found::Fail,
-            Step::TimedOut(t) => Found::TimedOut(t),
-            Step::CannotRun(why) => Found::CannotRun(why),
-        })
+    // A check with a verdict of its own: `failed` when it ran and did not pass, `unclear` when
+    // it timed out, could not run or was not run.
+    let judge = |got: Option<Step>, pass: &dyn Fn(i32, &[u8]) -> bool, fix: &str| -> Row {
+        match got {
+            Some(Step::Ran(code, output)) if pass(code, &output) => Ok(()),
+            Some(Step::Ran(..)) => Err((DoctorRowReason::Failed, fix.to_string())),
+            other => Err(unfinished(other, DoctorRowReason::Unclear)),
+        }
     };
     let creds = cfg.credentials_dir();
     let creds = creds.display();
@@ -1328,61 +1542,65 @@ pub fn doctor(
         &env,
         CLAUDE_TIMEOUT,
     );
-    report(
-        out,
-        "claude login",
-        judge(got, &claude_logged_in),
-        &format!(
-            "check the credential {CLAUDE_TOKEN_ID} ({creds}/{CLAUDE_TOKEN_ID}, a long-lived \
-             token from `claude setup-token`): `claude auth status` with it as \
-             CLAUDE_CODE_OAUTH_TOKEN must exit 0 and say loggedIn true, authMethod oauth_token \
-             (apiProvider firstParty or none); authMethod claude.ai means a stored login is in \
-             use, not the token: find and remove it (a .credentials.json the session's home \
-             reaches). A pass says a token is set and is the right kind, not that the \
-             account accepts it"
-        ),
+    let fix = format!(
+        "check the credential {CLAUDE_TOKEN_ID} ({creds}/{CLAUDE_TOKEN_ID}, a long-lived token \
+         from `claude setup-token`): `claude auth status` with it as CLAUDE_CODE_OAUTH_TOKEN must \
+         exit 0 and say loggedIn true, authMethod oauth_token (apiProvider firstParty or none); \
+         authMethod claude.ai means a stored login is in use, not the token: find and remove it \
+         (a .credentials.json the session's home reaches). A pass says a token is set and is the \
+         right kind, not that the account accepts it"
     );
+    report(out, "claude login", judge(got, &claude_logged_in, &fix));
 
     // `gh api user` with the token: it must answer with the account's login. Not `gh auth
     // status`, which gh 2.46.0 (Ubuntu 26.04's) exits 0 on with an invalid token (container
-    // test, 2026-11-24). To verify on the server: a valid machine-account token passes.
+    // test, 2026-11-24). Its answer and its error are read apart, with no `--jq` (0.2.0, Task
+    // 15): a failure is read as the driver reads its own ([`gh_login_row`]). To verify on the
+    // server: a valid machine-account token passes.
     let env = ChildEnv::system().with(GH_TOKEN_VAR, session.gh_token.as_str());
-    let got = b.capture(
+    let got = b.capture_apart(
         r,
         root,
-        &words(&[tools.gh, "api", "user", "--jq", ".login"]),
+        &words(&[tools.gh, "api", "user"]),
         &env,
         GH_TIMEOUT,
     );
     // The login must be `[gate] session_account` (0.2.0, Task 14): the account whose receipts
     // count, never the owner's.
     let account = &cfg.gate.session_account;
-    report(
-        out,
-        "gh login",
-        judge(got, &|code, output| {
-            code == 0
-                && String::from_utf8_lossy(output)
-                    .trim()
-                    .eq_ignore_ascii_case(account)
-        }),
-        &format!(
-            "check the credential {GH_TOKEN_ID} ({creds}/{GH_TOKEN_ID}, the machine account's \
-             token): `gh api user` with it as GH_TOKEN must answer with the account's login, \
-             {account} (gate.session_account)"
-        ),
+    let fix = format!(
+        "check the credential {GH_TOKEN_ID} ({creds}/{GH_TOKEN_ID}, the machine account's \
+         token): `gh api user` with it as GH_TOKEN must answer with the account's login, \
+         {account} (gate.session_account)"
     );
+    let row = match got {
+        Some(StepApart::Ran(code, stdout, stderr)) => {
+            gh_login_row(code, &stdout, &stderr, account, &fix)
+        }
+        Some(StepApart::Other(step)) => Err(unfinished(Some(step), DoctorRowReason::Unreachable)),
+        None => Err(unfinished(None, DoctorRowReason::Unreachable)),
+    };
+    report(out, "gh login", row);
 
     let found = signing(r, tools.git, &mut b);
-    report(
-        out,
-        "signing",
-        found,
-        &format!(
-            "check the credential {SIGNING_KEY_ID} ({creds}/{SIGNING_KEY_ID}, an ASCII-armoured \
-             key with no passphrase) and the template's git signing settings (docs/07, Signing)"
-        ),
+    let fix = format!(
+        "check the credential {SIGNING_KEY_ID} ({creds}/{SIGNING_KEY_ID}, an ASCII-armoured key \
+         with no passphrase) and the template's git signing settings (docs/07, Signing)"
     );
+    let row = match found {
+        Some(Found::Pass) => Ok(()),
+        Some(Found::Fail) => Err((DoctorRowReason::Failed, fix)),
+        Some(Found::TimedOut(t)) => Err(unfinished(
+            Some(Step::TimedOut(t)),
+            DoctorRowReason::Unclear,
+        )),
+        Some(Found::CannotRun(why)) => Err(unfinished(
+            Some(Step::CannotRun(why)),
+            DoctorRowReason::Unclear,
+        )),
+        None => Err(unfinished(None, DoctorRowReason::Unclear)),
+    };
+    report(out, "signing", row);
 
     for (full, alias) in &cfg.home.deploy_keys {
         let host = format!("git@{alias}");
@@ -1395,21 +1613,19 @@ pub fn doctor(
             "ConnectTimeout=10",
             &host,
         ]);
-        let got = b.capture(r, root, &argv, &ChildEnv::system(), SSH_TIMEOUT);
-        // GitHub greets a working key and exits 1: it gives no shell.
-        let greeted = |code: i32, output: &[u8]| {
-            matches!(code, 0 | 1)
-                && String::from_utf8_lossy(output).contains("successfully authenticated")
-        };
-        report(
-            out,
-            &format!("deploy key {full}"),
-            judge(got, &greeted),
-            &format!(
-                "check {full}'s deploy key ({creds}/ssh/{alias}) and the host alias {alias} \
-                 in the template's .ssh/config (docs/07, Git over SSH)"
-            ),
+        // `LC_ALL=C`: ssh's messages in English, as [`deploy_key_row`] reads them.
+        let env = ChildEnv::system().with("LC_ALL", "C");
+        let got = b.capture(r, root, &argv, &env, SSH_TIMEOUT);
+        let fix = format!(
+            "check {full}'s deploy key ({creds}/ssh/{alias}) and the host alias {alias} in the \
+             template's .ssh/config (docs/07, Git over SSH)"
         );
+        // GitHub greets a working key and exits 1: it gives no shell.
+        let row = match got {
+            Some(Step::Ran(code, output)) => deploy_key_row(code, &output, &fix),
+            other => Err(unfinished(other, DoctorRowReason::Unreachable)),
+        };
+        report(out, &format!("deploy key {full}"), row);
     }
 
     for check in &cfg.doctor_checks {
@@ -1418,8 +1634,7 @@ pub fn doctor(
         report(
             out,
             &check.name,
-            judge(got, &|code, _| code == 0),
-            &check.fix,
+            judge(got, &|code, _| code == 0, &check.fix),
         );
     }
     i32::from(failed)

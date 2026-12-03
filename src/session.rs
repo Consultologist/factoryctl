@@ -176,10 +176,60 @@ const CONTROL: &[u8] = b"factoryctl: ";
 /// How a `doctor` error refused by the root step begins; the reason, as given, follows.
 pub const DOCTOR_REFUSED: &str = "the doctor request was refused: ";
 
+/// How a `doctor` error begins when the root step answered `ready` and the build user's side
+/// then refused (its last line, advisory: it runs as the build user, review C8).
+pub const DOCTOR_LATE_REFUSED: &str =
+    "the build user's side refused the doctor request (its own line, unverified): ";
+
 /// How a `doctor` error begins when the connection spent a pending accept request (one that
 /// appeared after the caller looked): never a pass, and lasting, not a socket that may answer
 /// later.
 pub const DOCTOR_ACCEPTED: &str = "the doctor connection accepted the pending accept request ";
+
+/// Why one of the build user's `doctor` checks did not pass (0.2.0, Task 15): the word in square
+/// brackets on its line, `✗ <name> [<why>]: <fix>`, which the driver's check after each session
+/// reads (docs/04, "The login check").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorRowReason {
+    /// The login or key was refused (`gh` `Rejected`; `Permission denied (publickey`).
+    Rejected,
+    /// The service could not be reached (`gh` `Unreachable` or `Busy`, `ssh`'s connection
+    /// failures, either's timeout).
+    Unreachable,
+    /// The check ran and failed on its own terms (another login; a check's own failure).
+    Failed,
+    /// Anything else: it timed out, could not run, was not run, or answered something unknown.
+    Unclear,
+}
+
+impl DoctorRowReason {
+    /// The word on the line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DoctorRowReason::Rejected => "rejected",
+            DoctorRowReason::Unreachable => "unreachable",
+            DoctorRowReason::Failed => "failed",
+            DoctorRowReason::Unclear => "unclear",
+        }
+    }
+
+    /// The reason a word names, if it names one.
+    pub fn parse(word: &str) -> Option<DoctorRowReason> {
+        [
+            DoctorRowReason::Rejected,
+            DoctorRowReason::Unreachable,
+            DoctorRowReason::Failed,
+            DoctorRowReason::Unclear,
+        ]
+        .into_iter()
+        .find(|r| r.as_str() == word)
+    }
+}
+
+/// A failed check's line: `✗ <name> [<why>]: <fix>`.
+pub fn failed_line(name: &str, why: DoctorRowReason, fix: &str) -> String {
+    format!("✗ {name} [{}]: {fix}", why.as_str())
+}
 
 /// The most bytes kept of one doctor check line.
 const DOCTOR_LINE_BYTES: usize = 64 * 1024;
@@ -286,8 +336,14 @@ pub struct DoctorRun {
 /// Why a watched `doctor` request gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoctorFailure {
-    /// It could not be sent, was refused, or ended without an exit line.
+    /// It could not be sent, or ended without an exit line.
     Failed(String),
+    /// The root step refused it (its first line, sent before anything of the build user's ran,
+    /// so trusted): the reason as given.
+    Refused(String),
+    /// The root step answered `ready`, then the last line said `refused` (the wrapper's, or the
+    /// build user's: advisory, review C8): the reason as given.
+    LateRefused(String),
     /// It was silent for [`DOCTOR_TIMEOUT`] in all.
     TimedOut,
     /// The driver's watch said to stop.
@@ -462,9 +518,8 @@ impl SocketStarter {
                 }
                 Ok((lines, code))
             }
-            SessionReply::Refused(reason) | SessionReply::LateRefused(reason) => {
-                Err(format!("{DOCTOR_REFUSED}{reason}"))
-            }
+            SessionReply::Refused(reason) => Err(format!("{DOCTOR_REFUSED}{reason}")),
+            SessionReply::LateRefused(reason) => Err(format!("{DOCTOR_LATE_REFUSED}{reason}")),
             SessionReply::Closed | SessionReply::Interrupted(_) => Err(format!(
                 "the build user's doctor ended without an exit line ({})",
                 self.path.display()
@@ -697,9 +752,8 @@ impl SocketStarter {
                 Some(i) => Err(DoctorFailure::Interrupted(i)),
                 None => Err(DoctorFailure::TimedOut),
             },
-            SessionReply::Refused(reason) | SessionReply::LateRefused(reason) => {
-                Err(DoctorFailure::Failed(format!("{DOCTOR_REFUSED}{reason}")))
-            }
+            SessionReply::Refused(reason) => Err(DoctorFailure::Refused(reason)),
+            SessionReply::LateRefused(reason) => Err(DoctorFailure::LateRefused(reason)),
             SessionReply::Closed => Err(DoctorFailure::Failed(format!(
                 "the build user's doctor ended without an exit line ({shown})"
             ))),

@@ -102,6 +102,7 @@ fn branch_missing_fails() {
         Err(GhError {
             status: Some(404),
             message: "Branch not found".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     assert!(
@@ -284,7 +285,9 @@ impl Case {
         )
         .map_err(|f| match f {
             TamperFailure::Problems(p) => p,
-            TamperFailure::Read(e) => panic!("GitHub's tree was not read: {e}"),
+            TamperFailure::Read(e) | TamperFailure::Unreachable(e) => {
+                panic!("GitHub's tree was not read: {e}")
+            }
         })
     }
 

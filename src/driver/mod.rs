@@ -29,7 +29,7 @@ use time::OffsetDateTime;
 use crate::config::BuildConfig;
 use crate::events::{
     Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
-    render_text, rfc3339,
+    WaitWhy, render_text, rfc3339,
 };
 use crate::fingerprint::{collect_tree, content_hash, normalised};
 use crate::gate::run::Clock;
@@ -46,7 +46,8 @@ use crate::state::{
     read_accept_request, read_stop,
 };
 use crate::tamper::TamperFailure;
-use failed::Rows;
+use area::tried;
+use failed::{Rows, github_wait};
 use watch::{Looked, Marked, after_step, look_all, rulings_after_merge, snapshot_of};
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
@@ -215,6 +216,8 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
     // file and an interrupt are obeyed first, as at the top of every step.
     if let Some(first) = todo.first() {
         top_of_step(d, first, true)?;
+        // Why the run's waits so far were made, before its first area's loop has its own.
+        let mut last_why = None;
         match after::load(d.paths) {
             Err(e) => {
                 return owner(
@@ -226,9 +229,9 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
             }
             // The count of missing receipts starts again with each run.
             Ok(Some(last)) => {
-                after_step(d, &last)?;
+                after_step(d, &last, status, &mut last_why)?;
             }
-            Ok(None) => looked(d, first)?,
+            Ok(None) => looked(d, first, status, &mut last_why)?,
         }
     }
     for area in todo {
@@ -253,25 +256,217 @@ fn only_this_build(d: &Driver) -> Result<(), (OwnerReason, String)> {
     }
 }
 
-/// A look at every unbuilt area: the record as saved, or the run ends.
-fn looked(d: &Driver, area: &str) -> Step {
-    look_record(d, area).map(|_| ())
+/// A look at every unbuilt area: the record as saved, or the run ends. An outage is waited out
+/// (charged to `area`) and the look made again, after the stop file.
+fn looked(
+    d: &Driver,
+    area: &str,
+    status: &mut DriverStatus,
+    last_why: &mut Option<WaitWhy>,
+) -> Step {
+    loop {
+        match look_record(d, area)? {
+            Ok(_) => return Ok(()),
+            Err(detail) => {
+                github_wait(d, area, last_why, status, detail)?;
+                top_of_step(d, area, true)?;
+            }
+        }
+    }
 }
 
-/// A look at every unbuilt area: what is recorded of `area`, or the run ends.
-fn look_record(d: &Driver, area: &str) -> Step<crate::state::comments::AreaRecord> {
+/// A look at every unbuilt area: what is recorded of `area`, an outage (`Err`, what failed: the
+/// caller waits it out), or the run ends.
+fn look_record(d: &Driver, area: &str) -> Step<Result<crate::state::comments::AreaRecord, String>> {
     match look_all(d, area)? {
-        Looked::Clean { record, .. } => Ok(record.area(area)),
+        Looked::Clean { record, .. } => Ok(Ok(record.area(area))),
+        Looked::Outage(detail) => Ok(Err(detail)),
         Looked::Stop(a, reason, detail) => owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => interrupt(d, i),
     }
+}
+
+/// What is owed after a write whose result is unknown, kept across the capped wait (0.2.0, Task
+/// 15): the first thing done when the loop comes round again, after the stop file and the look.
+#[derive(Debug, Clone)]
+enum Pending {
+    /// The merge call of PR `pr` at the head the gate approved: read back first.
+    Merge { pr: u64, head_sha: String },
+    /// PR `pr` merged (head `head_sha`, as `merge_sha`); the marking of `issue` is unfinished.
+    Marking {
+        issue: u64,
+        pr: u64,
+        merge_sha: String,
+        head_sha: String,
+    },
+}
+
+/// What came of what was owed.
+enum Owed {
+    /// The area is built: `area_built` is to be written.
+    Built {
+        pr: u64,
+        merge_sha: String,
+        head_sha: String,
+    },
+    /// The PR did not merge: a fresh pass, with every check of the gate.
+    NotMerged,
+    /// GitHub could not be reached again: the same is owed after another wait.
+    Outage(Pending, String),
+}
+
+/// Settles `p` (decision 12, R3-9). A merge read back: merged with the approved head, it is
+/// marked built as a merge the gate made (its checks were made before the call); merged with
+/// another head, the owner (`github_error`: someone else merged); not merged, a fresh pass. A
+/// marking: only what is missing is written.
+fn settle_owed(d: &Driver, area: &str, p: Pending) -> Step<Owed> {
+    use crate::github::writes::{mark_built, mark_missing};
+    let (issue, pr, merge_sha, head_sha, fresh) = match p {
+        Pending::Merge { pr, head_sha } => {
+            match area::merged_back(d.gh, d.clock, d.cfg, pr, &head_sha) {
+                Ok(area::MergedBack::NotMerged) => return Ok(Owed::NotMerged),
+                Ok(area::MergedBack::Another { head_sha: other }) => {
+                    return owner_pr(
+                        d,
+                        area,
+                        OwnerReason::GithubError,
+                        Some(pr),
+                        format!(
+                            "PR #{pr} was merged with head {other}, not with the head the gate \
+                             approved ({head_sha}) before its merge call's answer was lost: \
+                             someone else merged it"
+                        ),
+                    );
+                }
+                Ok(area::MergedBack::Ours { merge_sha }) => {
+                    let issue = match tried(d.clock, || {
+                        crate::github::area::area_issues(d.gh, d.cfg, area)
+                    }) {
+                        Ok(found) if found.len() == 1 => found[0].number,
+                        Ok(found) => {
+                            return owner_pr(
+                                d,
+                                area,
+                                OwnerReason::GithubError,
+                                Some(pr),
+                                format!(
+                                    "PR #{pr} merged as {merge_sha}, but area {area} has {} \
+                                     issues, so none was marked built",
+                                    found.len()
+                                ),
+                            );
+                        }
+                        Err(e) if e.kind.waits() => {
+                            return Ok(Owed::Outage(
+                                Pending::Merge { pr, head_sha },
+                                format!("finding the issue of area {area}: {e}"),
+                            ));
+                        }
+                        Err(e) => {
+                            return owner_pr(
+                                d,
+                                area,
+                                OwnerReason::GithubError,
+                                Some(pr),
+                                format!(
+                                    "PR #{pr} merged as {merge_sha}, but finding the issue of area {area} failed: {e}"
+                                ),
+                            );
+                        }
+                    };
+                    (issue, pr, merge_sha, head_sha, true)
+                }
+                Err(e) if e.kind.waits() => {
+                    return Ok(Owed::Outage(
+                        Pending::Merge {
+                            pr,
+                            head_sha: head_sha.clone(),
+                        },
+                        format!("reading PR #{pr} back after its merge call: {e}"),
+                    ));
+                }
+                Err(e) => {
+                    return owner_pr(
+                        d,
+                        area,
+                        OwnerReason::GithubError,
+                        Some(pr),
+                        format!(
+                            "reading PR #{pr} back after a merge call whose answer was lost: {e}"
+                        ),
+                    );
+                }
+            }
+        }
+        Pending::Marking {
+            issue,
+            pr,
+            merge_sha,
+            head_sha,
+        } => (issue, pr, merge_sha, head_sha, false),
+    };
+    // A merge read back has not been marked at all; an unfinished marking writes only what is
+    // missing.
+    let marked = if fresh {
+        mark_built(d.gh, d.clock, d.cfg, issue, pr, &merge_sha, &head_sha)
+    } else {
+        mark_missing(d.gh, d.clock, d.cfg, issue, pr, &merge_sha, &head_sha)
+    };
+    match marked {
+        Ok(()) => Ok(Owed::Built {
+            pr,
+            merge_sha,
+            head_sha,
+        }),
+        Err(e) if e.kind.waits() => Ok(Owed::Outage(
+            Pending::Marking {
+                issue,
+                pr,
+                merge_sha: merge_sha.clone(),
+                head_sha,
+            },
+            format!("PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}"),
+        )),
+        Err(e) => owner_pr(
+            d,
+            area,
+            OwnerReason::GithubError,
+            Some(pr),
+            format!("PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}"),
+        ),
+    }
+}
+
+/// Writes `area_built` for a merge, then the rulings left unread: the area is done.
+fn built(d: &Driver, area: &str, pr: u64, merge_sha: String, head_sha: String) -> Step {
+    emit(
+        d,
+        Event::AreaBuilt {
+            area: area.to_string(),
+            pr,
+            merge_sha,
+            head_sha,
+        },
+    )?;
+    // The record as the look left it: what was read before the merge.
+    let record = match crate::state::comments::Record::load(d.paths) {
+        Ok(r) => r.area(area),
+        Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
+    };
+    rulings_after_merge(d, area, &record)
 }
 
 /// One area, until it is built (`Ok`) or the run ends.
 fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     status.area = Some(area.to_string());
     let mut starting = true;
-    let mut merge_retried = false;
+    // A head that moved as the gate merged it is given one fresh pass, no session.
+    let mut moved_retried = false;
+    // A write whose result is unknown, owed across the wait (0.2.0, Task 15).
+    let mut pending: Option<Pending> = None;
+    // The head whose merge GitHub refused in the last pass (decision 18): refused again, the
+    // run stops (`merge_refused`).
+    let mut refused: Option<(u64, String)> = None;
     // The sessions in a row, in this run and area, that ended the same way: finished without a
     // valid receipt although one was needed (at two, the run stops where the next session would
     // start), on a sign-in failure, or quickly without any work (Task 11).
@@ -280,12 +475,35 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
         top_of_step(d, area, starting)?;
         starting = false;
         // The look of each pass, every unbuilt area, before anything else.
-        let record = look_record(d, area)?;
+        let record = match look_record(d, area)? {
+            Ok(r) => r,
+            Err(detail) => {
+                github_wait(d, area, &mut rows.last_why, status, detail)?;
+                continue;
+            }
+        };
+        // What a write whose result was lost left owed: settled before any new pass.
+        if let Some(p) = pending.take() {
+            match settle_owed(d, area, p)? {
+                Owed::Built {
+                    pr,
+                    merge_sha,
+                    head_sha,
+                } => return built(d, area, pr, merge_sha, head_sha),
+                Owed::NotMerged => {}
+                Owed::Outage(p, detail) => {
+                    pending = Some(p);
+                    github_wait(d, area, &mut rows.last_why, status, detail)?;
+                    continue;
+                }
+            }
+        }
         let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record);
         // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
         // that might have cleared): the run ends on the interrupt instead. A merge whose marking
         // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
-        if let Next::Session(_) | Next::NeedsOwner(OwnerReason::GithubError, ..) = next
+        if let Next::Session(_) | Next::Outage(_) | Next::NeedsOwner(OwnerReason::GithubError, ..) =
+            next
             && let Some(i) = d.clock.interrupted()
         {
             return interrupt(d, i);
@@ -321,10 +539,92 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             Next::MergedNotMarked { pr, detail } => {
                 return owner_pr(d, area, OwnerReason::GithubError, Some(pr), detail);
             }
+            // GitHub could not be reached: no session, no merge; every read again after the wait.
+            Next::Outage(detail) => {
+                github_wait(d, area, &mut rows.last_why, status, detail)?;
+                continue;
+            }
+            // A merge whose result is unknown: the approved head is kept, and the PR read back
+            // after the wait, before anything else. Never a session because a merge failed.
+            Next::MergeUnknown {
+                pr,
+                head_sha,
+                detail,
+            } => {
+                emit(
+                    d,
+                    Event::GateWaiting {
+                        area: area.to_string(),
+                        pr: Some(pr),
+                        reason: WaitReason::MergeUnknown,
+                        detail: detail.clone(),
+                    },
+                )?;
+                pending = Some(Pending::Merge { pr, head_sha });
+                refused = None;
+                github_wait(d, area, &mut rows.last_why, status, detail)?;
+                continue;
+            }
+            Next::MarkOutage {
+                issue,
+                pr,
+                merge_sha,
+                head_sha,
+                detail,
+            } => {
+                pending = Some(Pending::Marking {
+                    issue,
+                    pr,
+                    merge_sha,
+                    head_sha,
+                });
+                github_wait(d, area, &mut rows.last_why, status, detail)?;
+                continue;
+            }
+            // Refused: one fresh pass, no session; the same head refused again stops.
+            Next::MergeRefused {
+                pr,
+                head_sha,
+                detail,
+            } => {
+                if refused.as_ref() == Some(&(pr, head_sha.clone())) {
+                    return owner_pr(d, area, OwnerReason::MergeRefused, Some(pr), detail);
+                }
+                emit(
+                    d,
+                    Event::GateWaiting {
+                        area: area.to_string(),
+                        pr: Some(pr),
+                        reason: WaitReason::MergeFailed,
+                        detail,
+                    },
+                )?;
+                refused = Some((pr, head_sha));
+                d.clock.sleep(MERGE_RETRY);
+                continue;
+            }
+            // The head moved as it was merged: `changed`, and one fresh pass before a session.
+            Next::MovedAtMerge { pr, detail } => {
+                emit(
+                    d,
+                    Event::GateWaiting {
+                        area: area.to_string(),
+                        pr: Some(pr),
+                        reason: WaitReason::Changed,
+                        detail: detail.clone(),
+                    },
+                )?;
+                if !moved_retried {
+                    moved_retried = true;
+                    d.clock.sleep(MERGE_RETRY);
+                    continue;
+                }
+                None
+            }
             Next::Session(wait) => wait,
         };
+        refused = None;
         if let Some((reason, pr, detail)) = wait {
-            let retry = reason == WaitReason::MergeFailed && !merge_retried;
             emit(
                 d,
                 Event::GateWaiting {
@@ -334,15 +634,8 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                     detail,
                 },
             )?;
-            // A merge that went through but failed in transport is repaired by the next pass,
-            // not given a session.
-            if retry {
-                merge_retried = true;
-                d.clock.sleep(MERGE_RETRY);
-                continue;
-            }
         }
-        merge_retried = false;
+        moved_retried = false;
         session(d, area, status, &mut rows)?;
     }
 }
@@ -465,10 +758,17 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     if let Err(why) = claude_version_ok(d) {
         return owner(d, area, OwnerReason::ClaudeVersion, why);
     }
-    // 2 and 3: no process of the build user, the tamper check.
+    // 2 and 3: no process of the build user, the tamper check. GitHub's tree not read on an
+    // outage: waited out, then the loop starts again at its top.
     let folder_links = match before_session(d) {
         Ok(links) => links,
-        Err((reason, why)) => return owner_or_interrupt(d, area, reason, why),
+        Err(Before::Outage(detail)) => {
+            if let Some(i) = d.clock.interrupted() {
+                return interrupt(d, i);
+            }
+            return github_wait(d, area, &mut rows.last_why, status, detail);
+        }
+        Err(Before::Owner(reason, why)) => return owner_or_interrupt(d, area, reason, why),
     };
     // Not counted, nor started, when the run is to end.
     if let Some(i) = d.clock.interrupted() {
@@ -482,6 +782,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // after the session marks from.
     let snapshot = match look_all(d, area)? {
         Looked::Clean { record, looks } => snapshot_of(&record, &looks, area),
+        Looked::Outage(detail) => return github_wait(d, area, &mut rows.last_why, status, detail),
         Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => return interrupt(d, i),
     };
@@ -659,11 +960,11 @@ fn announced(
 /// The step after session `run` (docs/03, "After a session"): its exit saved at once (`Some`
 /// for an exit line), then the look, and after an exit of 0 the marking; the count of missing
 /// receipts follows a finished session only.
-fn after_session(d: &Driver, run: &mut Run, exit: Option<i32>) -> Step {
+fn after_session(d: &Driver, run: &mut Run, status: &mut DriverStatus, exit: Option<i32>) -> Step {
     if exit.is_some() && run.after.exit != exit {
         save_exit(d, run, exit)?;
     }
-    match after_step(d, run.after)? {
+    match after_step(d, run.after, status, &mut run.rows.last_why)? {
         Marked::Missing => run.rows.missing += 1,
         Marked::Valid | Marked::NotNeeded => run.rows.missing = 0,
         Marked::NotFinished => {}
@@ -693,6 +994,9 @@ enum Retry {
     Stop(RunEndReason),
     /// The owner is needed, for the area named.
     Owner((String, OwnerReason, String)),
+    /// GitHub could not be reached (0.2.0, Task 15): not tried again; waited out after the step
+    /// after the session.
+    Outage(String),
 }
 
 /// Before the retry: an interrupt, then the stop file, exactly as at the top of the loop (an
@@ -712,8 +1016,10 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
     if let Err(why) = claude_version_ok(d) {
         return Ok(Retry::Owner((area, OwnerReason::ClaudeVersion, why)));
     }
-    if let Err((reason, why)) = before_session(d) {
-        return Ok(Retry::Owner((area, reason, why)));
+    match before_session(d) {
+        Ok(_) => {}
+        Err(Before::Owner(reason, why)) => return Ok(Retry::Owner((area, reason, why))),
+        Err(Before::Outage(detail)) => return Ok(Retry::Outage(detail)),
     }
     match look_all(d, &area)? {
         Looked::Clean { record, looks } => {
@@ -732,6 +1038,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
             }
             Ok(Retry::Go)
         }
+        Looked::Outage(detail) => Ok(Retry::Outage(detail)),
         Looked::Stop(a, reason, detail) => Ok(Retry::Owner((a, reason, detail))),
         Looked::Interrupted(i) => Ok(Retry::Stop(interrupt_reason(i))),
     }
@@ -766,7 +1073,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             session_over(d, status);
             let (code, reason) = result_end(&result, log);
             emit(d, ended_with(code, reason, String::new()))?;
-            after_session(d, run, None)?;
+            after_session(d, run, status, None)?;
             return owner(d, area, OwnerReason::Config, e);
         }
     };
@@ -797,6 +1104,21 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             d.clock.sleep(RETRY);
             match before_retry(d, run)? {
                 Retry::Owner(why) => stop = Some(why),
+                Retry::Outage(detail) => {
+                    note(
+                        log,
+                        &format!(
+                            "factoryctl-driver: GitHub could not be reached: not tried again: {detail}"
+                        ),
+                    );
+                    session_over(d, status);
+                    emit(
+                        d,
+                        ended_with(NO_EXIT_CODE, SessionEndReason::Failed, withdrawn),
+                    )?;
+                    after_session(d, run, status, None)?;
+                    return github_wait(d, area, &mut run.rows.last_why, status, detail);
+                }
                 Retry::Stop(reason) => {
                     let why = if reason == RunEndReason::Interrupted {
                         "the driver received a signal"
@@ -824,7 +1146,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                             session_over(d, status);
                             let (code, reason) = result_end(&result, log);
                             emit(d, ended_with(code, reason, String::new()))?;
-                            after_session(d, run, None)?;
+                            after_session(d, run, status, None)?;
                             return owner(d, area, OwnerReason::Config, e);
                         }
                     }
@@ -872,7 +1194,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             // A signal or `stop abort` while the session call ran: the file is kept, as for an
             // interrupted session.
             if d.clock.interrupted().is_none() {
-                after_session(d, run, None)?;
+                after_session(d, run, status, None)?;
             }
             let (a, reason, why) = stop.unwrap_or((
                 area.to_string(),
@@ -885,7 +1207,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     match reply {
         SessionReply::Refused(why) => {
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
-            after_session(d, run, None)?;
+            after_session(d, run, status, None)?;
             owner(d, area, OwnerReason::ConfigChanged, why)
         }
         // Only a session that finished can mark rulings read (decision 9: it relies on the
@@ -894,7 +1216,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             save_exit(d, run, Some(0))?;
             emit(d, ended(0, SessionEndReason::Finished))?;
             run.rows.finished();
-            after_session(d, run, Some(0))
+            after_session(d, run, status, Some(0))
         }
         // Ended by the driver (`stop abort`, a signal): counted, and no gate pass on its work;
         // the next run does the step after it first, then gates the area as usual.
@@ -911,7 +1233,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                 d,
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
             )?;
-            after_session(d, run, None)?;
+            after_session(d, run, status, None)?;
             // `Other`, whatever the log says: its work still tells a quick failure.
             let end = SessionEnd {
                 stop: SessionStop::Other,
@@ -930,7 +1252,7 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
             let end = session_end(&other, log);
             let code = exit.unwrap_or(NO_EXIT_CODE);
             emit(d, ended(code, reason_of(&end.stop)))?;
-            after_session(d, run, exit)?;
+            after_session(d, run, status, exit)?;
             failed::after_failure(d, run, status, &end, took)
         }
     }
@@ -1167,20 +1489,20 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
 /// Checks 2 and 3 before a session: no process of the build user (a probe that cannot tell
 /// fails closed), and the tamper check (GitHub's tree not read is tried three times, a minute
 /// apart, then `github_error`). The folder links accepted, or why the owner is needed.
-fn before_session(d: &Driver) -> Result<Vec<String>, (OwnerReason, String)> {
+fn before_session(d: &Driver) -> Result<Vec<String>, Before> {
     // 2. no process of the build user; a probe that cannot tell fails closed.
     let user = &d.cfg.build_user;
     match d.probe.build_user_processes(user) {
         Ok(pids) if pids.is_empty() => {}
         Ok(pids) => {
             let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-            return Err((
+            return Err(Before::Owner(
                 OwnerReason::StrayProcess,
                 format!("processes of {user} are running: {}", pids.join(", ")),
             ));
         }
         Err(e) => {
-            return Err((
+            return Err(Before::Owner(
                 OwnerReason::StrayProcess,
                 format!("cannot tell whether processes of {user} are running: {e}"),
             ));
@@ -1188,34 +1510,42 @@ fn before_session(d: &Driver) -> Result<Vec<String>, (OwnerReason, String)> {
     }
     // 3. the tamper check.
     // GitHub's tree not read is no tamper: tried three times, a minute apart, then
-    // `github_error` (at once when a wait is interrupted).
+    // `github_error` (at once when a wait is interrupted), or, on an outage, the capped wait.
     let mut tries = 1;
     loop {
-        match d.tamper.check() {
+        let (e, waits) = match d.tamper.check() {
             Ok(links) => return Ok(links),
             Err(TamperFailure::Problems(problems)) => {
-                return Err((OwnerReason::Tamper, problems.join("; ")));
+                return Err(Before::Owner(OwnerReason::Tamper, problems.join("; ")));
             }
-            Err(TamperFailure::Read(e)) if tries >= TAMPER_TRIES => {
-                return Err((
-                    OwnerReason::GithubError,
-                    format!("the tamper check could not read GitHub's tree, {tries} tries: {e}"),
-                ));
+            Err(TamperFailure::Read(e)) => (e, false),
+            Err(TamperFailure::Unreachable(e)) => (e, true),
+        };
+        let failed = || {
+            let why = format!("the tamper check could not read GitHub's tree, {tries} tries: {e}");
+            if waits {
+                Before::Outage(why)
+            } else {
+                Before::Owner(OwnerReason::GithubError, why)
             }
-            Err(TamperFailure::Read(e)) => {
-                d.clock.sleep(RETRY);
-                if d.clock.interrupted().is_some() {
-                    return Err((
-                        OwnerReason::GithubError,
-                        format!(
-                            "the tamper check could not read GitHub's tree, {tries} tries: {e}"
-                        ),
-                    ));
-                }
-                tries += 1;
-            }
+        };
+        if tries >= TAMPER_TRIES {
+            return Err(failed());
         }
+        d.clock.sleep(RETRY);
+        if d.clock.interrupted().is_some() {
+            return Err(failed());
+        }
+        tries += 1;
     }
+}
+
+/// Why checks 2 and 3 before a session did not pass.
+enum Before {
+    /// The owner is needed.
+    Owner(OwnerReason, String),
+    /// GitHub's tree could not be read on an outage: waited out within the cap.
+    Outage(String),
 }
 
 /// Why a session could not be counted.

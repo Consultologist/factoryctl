@@ -206,10 +206,46 @@ factoryctl merges an area's pull request only when **all** of these hold:
   branch into the integration branch exists. A `built` label without one stops the build (exit 3).
 - **GitHub errors:** a read is never taken as "built", "no PR" or "not yet". The gate reads again at
   the next poll within `check_minutes`; the driver's own lookups, the tamper check's tree read and
-  the `built` label are tried three times, a minute apart; an error that lasts stops for the owner
-  (`github_error`). A failed merge call is followed, after one poll, by one more pass, so a merge
-  that went through is found and marked rather than given a session. A PR found merged without the
-  `built` label is labelled then (repaired) and logged as `area_built`.
+  the `built` label are tried three times, a minute apart. A PR found merged without the `built`
+  label is labelled then (repaired) and logged as `area_built`.
+- **GitHub outages (0.2.0, Task 15; decisions 1, 10 and 12 of 2026-12-01).** Each failed `gh` call
+  has a kind, set where the error is made ([github-notes](../reference/github-notes.md#how-gh-fails-2026-12-01)):
+
+  | Kind | When |
+  |---|---|
+  | `unreachable` | no HTTP status, and stderr's first line is `error connecting to <host>` (no DNS, seen), or `<Method> "https://…": ` followed by `dial tcp` (seen), `i/o timeout`, `TLS handshake timeout`, `connection reset` or `EOF`; a read that passed its time limit |
+  | `busy` | HTTP 500, 502, 503, 504 or 429, in either form `gh` prints (`(HTTP 502)`, `gh: HTTP 502`), whether or not the body can be read; a 403 whose message says `rate limit`; an answer cut off before its end (`gh`'s exit not 0) |
+  | `rejected` | HTTP 401 (`Bad credentials`, seen), any other 403 |
+  | (GraphQL) | the answer's `errors` decide, whatever the status: `RATE_LIMITED`, a message saying `rate limit`, or `Something went wrong while executing your query` (seen) are `busy`; `FORBIDDEN`, `NOT_FOUND` (seen) and `INSUFFICIENT_SCOPES` are `rejected`; any other is `other`; with several, the first of `rejected`, `other`, `busy` |
+  | `other` | everything else: a whole HTTP 200 answer that cannot be read or is not the one asked for, `gh` missing, another status, a certificate error, an unknown message |
+
+  Every `gh` call has a time limit (a read 60 s, a write 120 s): `gh` is killed when it passes it.
+  Only `unreachable` and `busy` wait: in the area pass's reads, the looks at the comments (and the
+  receipt's), the tamper check's read of GitHub's tree, and the gate's reads, each first uses its
+  present tries (three, or `check_minutes`), and the last error decides. Then the driver waits the
+  fallback wait (`session_wait_started`, `why` `github`), charged to the area's `limit_wait_hours`
+  like any other, and starts again **at the top of the loop**: the stop file, then every read and
+  check afresh. Nothing read before the wait is used after it, so a PR that changed during an
+  outage is never merged on old facts. A `rejected` or `other` error still stops for the owner
+  (`github_error`). `run`'s own checks at the start are unchanged.
+- **Merges after an outage (decision 12).** A merge call whose error is `unreachable` or `busy`, or
+  that passed its time limit, has an unknown result (`gate_waiting`, `merge_unknown`), and is never
+  sent again as it is. The driver keeps the head the gate approved, waits, then starts at the top
+  and reads the pull request back first: merged with that head, it is marked built as the gate's
+  merge (its checks were made before the call); merged with another head, the run stops
+  (`github_error`: someone else merged it); not merged, the gate makes **every** check again before
+  any new merge call. A merge answer that does not say `"merged": true` stops for the owner
+  (`github_error`): whether it merged is not known.
+- **Refused merges (decision 18).** A `rejected` merge call (a 401, or a 403 that is not a rate
+  limit) stops for the owner at once (`github_error`, naming the merge). Any other refusal (a 405, a
+  409 that is not a moved head) gets one fresh pass with no session; if the gate decides to merge
+  the same head again and it is refused again, the run stops (`merge_refused`, with GitHub's message,
+  escaped). A 409 because the head moved is the gate's `changed`, then one fresh pass. **No session
+  starts because a merge failed.**
+- **Marking built after an outage (R3-9).** The label keeps its three tries (adding it twice changes
+  nothing); the `Built:` comment is never posted again blindly: after a marking outage the driver
+  waits, reads the issue's labels and comments, writes only what is missing, then writes
+  `area_built`.
 
 ### Rulings
 
@@ -1313,7 +1349,8 @@ loaded, outside the driver's cap, and it can hide an outage for hours. Its one a
 on in the same conversation; with factoryctl's wait the next session starts from what was pushed.
 
 **What this does not catch:** a login or key that fails in a session that still exits 0 (Tasks 14
-and 15), and a GitHub outage the driver meets itself (Task 15). `doctor`'s check before a stop
+and 15). A GitHub outage the driver meets itself is waited out within the same cap (Task 15,
+[layer 3](#3-the-gate-factoryctl)). `doctor`'s check before a stop
 cannot prove that the Claude token is accepted (`claude auth status` answers the same for a token
 the service refuses, Task 12).
 

@@ -189,3 +189,24 @@ REST stays the main API ([02](../docs/02-approaches.md#calling-github)).
 
 *To verify* on fctest: factoryctl's own query (`src/github/comments.rs`) as written, with both lists
 paged past 100 entries, the `@include(if:)` switches and the `-F` booleans through `gh api graphql`.
+
+## How `gh` fails, 2026-12-01
+
+`gh` 2.46.0 (Ubuntu 26.04's), with no network, a closed port and a fake token. What factoryctl
+reads from each (`src/github/cli.rs`, `gh_kind`; the kinds are [06](../docs/06-safety.md#3-the-gate-factoryctl)'s):
+
+| Case | stderr's first line | stdout | Kind |
+|---|---|---|---|
+| no DNS | `error connecting to api.github.com` (then `check your internet connection or https://githubstatus.com`) | empty | `unreachable` |
+| a closed port | `Get "https://…": dial tcp …: connect: connection refused` | empty | `unreachable` |
+| a fake token | `gh: Bad credentials (HTTP 401)` | `{"message":"Bad credentials",…,"status":"401"}` | `rejected` |
+| GraphQL, a repository the token cannot see | the error's message | `{"data":{"repository":null},"errors":[{"type":"NOT_FOUND",…}]}` | `rejected` |
+| GraphQL, GitHub's own failure | `Something went wrong while executing your query…` | its `errors` | `busy` |
+
+`gh` prints an HTTP status in two forms: `<message> (HTTP 502)` when the body had a message, and a
+line `gh: HTTP 502` when it had none (an HTML page, say); both are read (review C2). A network failure
+is read only from stderr's first line, in Go's own wording (`<Method> "https://…": <failure>`), so a
+message inside GitHub's JSON is never taken for one.
+
+*To verify:* the server's `gh` gives the same lines; a real secondary rate limit (its status and
+message); and that every failure of a GraphQL call reaches stdout as JSON.

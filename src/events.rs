@@ -76,6 +76,7 @@ reason_enum!(WaitReason {
     Changed => "changed",
     ChecksFailed => "checks_failed",
     MergeFailed => "merge_failed",
+    MergeUnknown => "merge_unknown",
 });
 
 reason_enum!(OwnerReason {
@@ -98,6 +99,8 @@ reason_enum!(OwnerReason {
     RulingsTooLong => "rulings_too_long",
     ClaudeAccount => "claude_account",
     SessionFailing => "session_failing",
+    SessionLogin => "session_login",
+    MergeRefused => "merge_refused",
 });
 
 impl OwnerReason {
@@ -186,6 +189,18 @@ impl OwnerReason {
                  their logs (`factoryctl watch`, the session logs) and the checks the detail \
                  names, put the cause right, then run the build again. The rest of the area's \
                  sessions are kept."
+            }
+            OwnerReason::SessionLogin => {
+                "A login or key the sessions use was refused, failed, or could not be checked \
+                 after a session (the detail names the rows): run `factoryctl doctor <build>` \
+                 and put right what it names (a new token or key in the build's credentials), \
+                 then run the build again. Nothing was marked read, and the check is made again \
+                 first."
+            }
+            OwnerReason::MergeRefused => {
+                "GitHub refused the gate's merge twice for the same head (the detail gives \
+                 GitHub's message): look at the pull request and the branch's rules, put it \
+                 right, then run the build again."
             }
             OwnerReason::Unknown(_) => "",
         }
@@ -280,6 +295,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<String>,
         left_minutes: u64,
+        /// For a `github` wait (0.2.0, Task 15): what could not be read or written; omitted
+        /// when empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     /// The wait is over: the loop starts again at its top. `notice_missed` when the wait's
     /// start could not be notified.
@@ -587,12 +606,21 @@ pub fn render_text(e: &Envelope) -> String {
             kind,
             until,
             left_minutes,
+            detail,
         } => {
             let kind = kind.as_ref().map(|k| format!(" ({k})")).unwrap_or_default();
             let until = until
                 .as_ref()
                 .map(|u| format!(" until {u}"))
                 .unwrap_or_default();
+            if *why == WaitWhy::Github {
+                return format!(
+                    "{when}  area {area}: GitHub could not be reached or was busy{}; waiting{until}, \
+                     {} of the area's waiting left",
+                    detail_text(detail),
+                    minutes_text(*left_minutes)
+                );
+            }
             format!(
                 "area {area}: session {session} ended on {}{kind}, {}; waiting{until}, {} of the \
                  area's waiting left",

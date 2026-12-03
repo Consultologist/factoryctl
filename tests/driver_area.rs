@@ -130,6 +130,7 @@ fn http(status: u16, message: &str) -> Answer {
     Err(GhError {
         status: Some(status),
         message: message.to_string(),
+        kind: factoryctl::github::GhErrorKind::Other,
     })
 }
 

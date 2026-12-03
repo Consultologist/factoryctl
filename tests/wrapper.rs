@@ -899,8 +899,8 @@ const GREETING: &str =
 fn all_pass(argv: &str) -> Ans {
     if argv == "claude auth status" {
         Ans::Code(0, LOGGED_IN)
-    } else if argv == "gh api user --jq .login" {
-        Ans::Code(0, "session-bot\n")
+    } else if argv == "gh api user" {
+        Ans::Code(0, "{\"login\":\"session-bot\",\"id\":1}\n")
     } else if argv.starts_with("ssh ") {
         Ans::Code(1, GREETING)
     } else {
@@ -930,7 +930,7 @@ fn doctor_lines_and_code() {
             "claude logged out",
             &[("claude auth status", Ans::Code(1, r#"{"loggedIn": false}"#))],
             1,
-            vec![(0, "✗ claude login: ")],
+            vec![(0, "✗ claude login [failed]: ")],
         ),
         (
             "claude on the API",
@@ -939,50 +939,83 @@ fn doctor_lines_and_code() {
                 Ans::Code(0, r#"{"loggedIn": true, "authMethod": "api-key"}"#),
             )],
             1,
-            vec![(0, "✗ claude login: ")],
+            vec![(0, "✗ claude login [failed]: ")],
         ),
         (
             "claude says no JSON",
             &[("claude auth status", Ans::Code(0, "logged in"))],
             1,
-            vec![(0, "✗ claude login: ")],
+            vec![(0, "✗ claude login [failed]: ")],
         ),
         (
-            "gh logged out",
-            &[("gh api user --jq .login", Ans::Code(1, ""))],
+            "gh fails with nothing said",
+            &[("gh api user", Ans::Code(1, ""))],
             1,
-            vec![(1, "✗ gh login: ")],
+            vec![(1, "✗ gh login [unclear]: ")],
         ),
         (
-            "gh exits 0 with no login (gh 2.46.0's auth status, with an invalid token)",
-            &[("gh api user --jq .login", Ans::Code(0, ""))],
+            "gh exits 0 with no answer",
+            &[("gh api user", Ans::Code(0, ""))],
             1,
-            vec![(1, "✗ gh login: ")],
+            vec![(1, "✗ gh login [unclear]: ")],
         ),
         (
             "gh exits 0 with a blank login",
-            &[("gh api user --jq .login", Ans::Code(0, " \n"))],
+            &[("gh api user", Ans::Code(0, r#"{"login": " "}"#))],
             1,
-            vec![(1, "✗ gh login: ")],
+            vec![(1, "✗ gh login [unclear]: ")],
         ),
         // 0.2.0, Task 14: the login must be gate.session_account, whose receipts count.
         (
             "gh answers another login",
-            &[("gh api user --jq .login", Ans::Code(0, "someone-else\n"))],
+            &[("gh api user", Ans::Code(0, r#"{"login": "someone-else"}"#))],
             1,
-            vec![(1, "✗ gh login: ")],
+            vec![(1, "✗ gh login [failed]: ")],
         ),
         (
             "gh answers the owner's login",
-            &[("gh api user --jq .login", Ans::Code(0, "owner\n"))],
+            &[("gh api user", Ans::Code(0, r#"{"login": "owner"}"#))],
             1,
-            vec![(1, "✗ gh login: ")],
+            vec![(1, "✗ gh login [failed]: ")],
         ),
         (
             "gh answers the session account in other letters",
-            &[("gh api user --jq .login", Ans::Code(0, "Session-Bot\n"))],
+            &[("gh api user", Ans::Code(0, r#"{"login": "Session-Bot"}"#))],
             0,
             vec![(1, "✓ gh login")],
+        ),
+        // 0.2.0, Task 15: stdout and stderr apart, read as the driver reads its own.
+        (
+            "gh: a refused token (gh 2.46.0, a fake token)",
+            &[(
+                "gh api user",
+                Ans::Apart(
+                    1,
+                    r#"{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest","status":"401"}"#,
+                    "gh: Bad credentials (HTTP 401)\n",
+                ),
+            )],
+            1,
+            vec![(1, "✗ gh login [rejected]: ")],
+        ),
+        (
+            "gh: no network (gh 2.46.0, no DNS)",
+            &[(
+                "gh api user",
+                Ans::Apart(
+                    1,
+                    "",
+                    "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+                ),
+            )],
+            1,
+            vec![(1, "✗ gh login [unreachable]: ")],
+        ),
+        (
+            "gh: busy",
+            &[("gh api user", Ans::Apart(1, "<html>", "gh: HTTP 502\n"))],
+            1,
+            vec![(1, "✗ gh login [unreachable]: ")],
         ),
         (
             "signing fails",
@@ -991,22 +1024,25 @@ fn doctor_lines_and_code() {
                 Ans::Code(128, "gpg failed to sign the data"),
             )],
             1,
-            vec![(2, "✗ signing: ")],
+            vec![(2, "✗ signing [failed]: ")],
         ),
         (
             "a signature that does not verify",
             &[("git verify-commit HEAD", Ans::Code(1, ""))],
             1,
-            vec![(2, "✗ signing: ")],
+            vec![(2, "✗ signing [failed]: ")],
         ),
         (
-            "a key without the greeting",
+            "a key refused",
             &[(
                 "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@agents",
-                Ans::Code(255, "Permission denied (publickey).\n"),
+                Ans::Code(255, "git@github.com: Permission denied (publickey).\n"),
             )],
             1,
-            vec![(4, "✗ deploy key Consultologist/consultologist-agents: ")],
+            vec![(
+                4,
+                "✗ deploy key Consultologist/consultologist-agents [rejected]: ",
+            )],
         ),
         (
             "the greeting with another code",
@@ -1015,7 +1051,10 @@ fn doctor_lines_and_code() {
                 Ans::Code(255, GREETING),
             )],
             1,
-            vec![(4, "✗ deploy key Consultologist/consultologist-agents: ")],
+            vec![(
+                4,
+                "✗ deploy key Consultologist/consultologist-agents [unclear]: ",
+            )],
         ),
         (
             "a build check fails, with its fix",
@@ -1026,7 +1065,7 @@ fn doctor_lines_and_code() {
             1,
             vec![(
                 7,
-                "✗ Playwright browser: copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup",
+                "✗ Playwright browser [failed]: copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup",
             )],
         ),
         (
@@ -1035,7 +1074,7 @@ fn doctor_lines_and_code() {
             1,
             vec![(
                 0,
-                "✗ claude login: cannot run claude: No such file or directory (os error 2)",
+                "✗ claude login [unclear]: cannot run claude: No such file or directory (os error 2)",
             )],
         ),
         (
@@ -1047,14 +1086,14 @@ fn doctor_lines_and_code() {
             1,
             vec![(
                 7,
-                "✗ Playwright browser: cannot run /bin/sh: No such file or directory (os error 2)",
+                "✗ Playwright browser [unclear]: cannot run /bin/sh: No such file or directory (os error 2)",
             )],
         ),
         (
-            "a hung check is timed out",
-            &[("gh api user --jq .login", Ans::Hang)],
+            "a hung gh is timed out: unreachable",
+            &[("gh api user", Ans::Hang)],
             1,
-            vec![(1, "✗ gh login: timed out after 15 s")],
+            vec![(1, "✗ gh login [unreachable]: timed out after 15 s")],
         ),
     ];
     let mut bad = Vec::new();
@@ -2197,7 +2236,7 @@ fn doctor_request_runs_doctor() {
     let pass = pass_in(tmp.path());
     let prefix = tools_prefix(tmp.path());
     let fake = Fake::new(move |argv| {
-        if argv.replace(&prefix, "") == "gh api user --jq .login" {
+        if argv.replace(&prefix, "") == "gh api user" {
             Ans::Code(1, "")
         } else {
             pass(argv)
@@ -2560,21 +2599,21 @@ fn credentials_never_logged() {
             DOCTOR,
             ok,
             Script::AllButGpg(Ans::Code(1, "no")),
-            "✗ claude login: ",
+            "✗ claude login [failed]: ",
         ),
         (
             "a doctor, every check timing out",
             DOCTOR,
             ok,
             Script::AllButGpg(Ans::Hang),
-            "✗ claude login: timed out after ",
+            "✗ claude login [unclear]: timed out after ",
         ),
         (
             "a doctor, no tool can run",
             DOCTOR,
             ok,
             Script::AllButGpg(Ans::Missing),
-            "✗ claude login: cannot run ",
+            "✗ claude login [unclear]: cannot run ",
         ),
         (
             "gpg echoes the key and fails",
@@ -2888,7 +2927,7 @@ fn doctor_gets_the_same_home() {
     let claude = find("claude auth status");
     assert_eq!(claude.var("CLAUDE_CODE_OAUTH_TOKEN"), Some(CLAUDE_TOKEN));
     assert_eq!(claude.var("GH_TOKEN"), None);
-    let gh = find("gh api user --jq .login");
+    let gh = find("gh api user");
     assert_eq!(gh.var("GH_TOKEN"), Some(GH_TOKEN));
     assert_eq!(gh.var("CLAUDE_CODE_OAUTH_TOKEN"), None);
     for c in calls.iter() {
@@ -3603,4 +3642,217 @@ fn rulings_checks() {
     let mut short = Cursor::new(br#"[{"id":3"#.to_vec());
     let got = read_rulings(&mut short, 21);
     assert!(got.is_err_and(|e| e.contains("ended after 8 of its 21 bytes")));
+}
+
+/// Each cell of the login check's rows (0.2.0, Task 15; docs/04, "The login check"): why a `gh
+/// login` or `deploy key` row did not pass, from what `gh` and `ssh` (with `LC_ALL=C`) print.
+/// The messages seen (gh 2.46.0 and OpenSSH, 2026-12-01) are word for word.
+#[test]
+fn doctor_row_reasons() {
+    use factoryctl::service::wrapper::{deploy_key_row, gh_login_row};
+    use factoryctl::session::DoctorRowReason::{self, *};
+    let gh: Vec<(&str, i32, &str, &str, Option<DoctorRowReason>)> = vec![
+        (
+            "the account's login",
+            0,
+            r#"{"login":"session-bot"}"#,
+            "",
+            None,
+        ),
+        (
+            "in other letters",
+            0,
+            r#"{"login":"SESSION-BOT"}"#,
+            "",
+            None,
+        ),
+        ("another login", 0, r#"{"login":"owner"}"#, "", Some(Failed)),
+        (
+            "no login in the answer",
+            0,
+            r#"{"id":1}"#,
+            "",
+            Some(Unclear),
+        ),
+        (
+            "an answer that is not JSON",
+            0,
+            "session-bot\n",
+            "",
+            Some(Unclear),
+        ),
+        (
+            "a fake token (seen)",
+            1,
+            r#"{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest","status":"401"}"#,
+            "gh: Bad credentials (HTTP 401)\n",
+            Some(Rejected),
+        ),
+        (
+            "a 403",
+            1,
+            r#"{"message":"Forbidden"}"#,
+            "gh: Forbidden (HTTP 403)\n",
+            Some(Rejected),
+        ),
+        (
+            "no network (seen)",
+            1,
+            "",
+            "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+            Some(Unreachable),
+        ),
+        (
+            "a closed port (seen)",
+            1,
+            "",
+            "Get \"https://api.github.com/user\": dial tcp 127.0.0.1:443: connect: connection refused\n",
+            Some(Unreachable),
+        ),
+        ("busy", 1, "", "gh: HTTP 503\n", Some(Unreachable)),
+        (
+            "a rate limit",
+            1,
+            r#"{"message":"API rate limit exceeded"}"#,
+            "gh: API rate limit exceeded (HTTP 403)\n",
+            Some(Unreachable),
+        ),
+        (
+            "a 404",
+            1,
+            r#"{"message":"Not Found"}"#,
+            "gh: Not Found (HTTP 404)\n",
+            Some(Unclear),
+        ),
+        ("nothing said", 1, "", "", Some(Unclear)),
+    ];
+    let mut bad = Vec::new();
+    for (name, code, stdout, stderr, want) in gh {
+        let got = gh_login_row(
+            code,
+            stdout.as_bytes(),
+            stderr.as_bytes(),
+            "session-bot",
+            "fix",
+        );
+        let got = got.err().map(|(r, fix)| {
+            assert_eq!(fix, "fix");
+            r
+        });
+        if got != want {
+            bad.push(format!("gh login, {name}: {got:?}, want {want:?}"));
+        }
+    }
+    let ssh: Vec<(&str, i32, &str, Option<DoctorRowReason>)> = vec![
+        ("GitHub's greeting", 1, GREETING, None),
+        (
+            "a refused key (seen)",
+            255,
+            "git@github.com: Permission denied (publickey).\n",
+            Some(Rejected),
+        ),
+        (
+            "no DNS (seen)",
+            255,
+            "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\n",
+            Some(Unreachable),
+        ),
+        (
+            "a refused connection (seen)",
+            255,
+            "ssh: connect to host localhost port 22: Connection refused\n",
+            Some(Unreachable),
+        ),
+        (
+            "a timed-out connection",
+            255,
+            "ssh: connect to host github.com port 22: Connection timed out\n",
+            Some(Unreachable),
+        ),
+        (
+            "a reset connection",
+            255,
+            "kex_exchange_identification: read: Connection reset by peer\n",
+            Some(Unreachable),
+        ),
+        (
+            "a closed connection",
+            255,
+            "Connection closed by 140.82.121.4 port 22\n",
+            Some(Unreachable),
+        ),
+        (
+            "no route",
+            255,
+            "ssh: connect to host github.com port 22: No route to host\n",
+            Some(Unreachable),
+        ),
+        (
+            "no network",
+            255,
+            "ssh: connect to host github.com port 22: Network is unreachable\n",
+            Some(Unreachable),
+        ),
+        (
+            "a changed host key",
+            255,
+            "@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.\n",
+            Some(Unclear),
+        ),
+        (
+            "a connection failure with another exit",
+            1,
+            "ssh: connect to host github.com port 22: Connection refused\n",
+            Some(Unclear),
+        ),
+        ("the greeting with exit 255", 255, GREETING, Some(Unclear)),
+    ];
+    for (name, code, output, want) in ssh {
+        let got = deploy_key_row(code, output.as_bytes(), "fix")
+            .err()
+            .map(|(r, _)| r);
+        if got != want {
+            bad.push(format!("deploy key, {name}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+
+    // Through `doctor`: a timeout is `unreachable` for gh and ssh, `unclear` for the rest; a row
+    // not run for the budget is `unclear`; ssh is run with LC_ALL=C.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let fake = Fake::new(|argv| {
+        if argv == "ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@agents" {
+            Ans::Hang
+        } else {
+            all_pass(argv)
+        }
+    });
+    let mut out = Vec::new();
+    doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains(
+            "✗ deploy key Consultologist/consultologist-agents [unreachable]: timed out after 15 s"
+        ),
+        "{out}"
+    );
+    assert!(
+        fake.calls
+            .borrow()
+            .iter()
+            .filter(|c| c.argv.starts_with("ssh "))
+            .all(|c| c.var("LC_ALL") == Some("C"))
+    );
+    // Everything hangs: the budget runs out, and the rows not run are `unclear`.
+    let mut cfg = cfg;
+    cfg.doctor_checks.push(cfg.doctor_checks[0].clone());
+    let fake = Fake::new(|_| Ans::Hang);
+    let mut out = Vec::new();
+    doctor(&fake, &cfg, &BARE, &tokens(), &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("[unclear]: not run: the doctor's 100 s were spent"),
+        "{out}"
+    );
 }

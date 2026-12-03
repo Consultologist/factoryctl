@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use factoryctl::service::home::{SessionEnv, Tools};
-use factoryctl::service::wrapper::{Captured, ChildEnv, Runner};
+use factoryctl::service::wrapper::{Captured, CapturedApart, ChildEnv, Runner};
 use std::cell::RefCell;
 use std::fs;
 use std::io;
@@ -18,6 +18,9 @@ use std::time::Duration;
 pub enum Ans {
     /// Exits with this code, having printed this output.
     Code(i32, &'static str),
+    /// Exits with this code, having printed this on stdout and this on stderr (read apart by
+    /// `capture_apart`; together, stdout first, by `capture`).
+    Apart(i32, &'static str, &'static str),
     /// Never ends: the runner's timeout ends it.
     Hang,
     /// Cannot be started: no such program.
@@ -85,7 +88,7 @@ impl Runner for Fake {
             stdin_bytes: env.stdin.as_ref().and_then(|p| fs::read(p).ok()),
         });
         match (self.answer)(&argv) {
-            Ans::Code(c, _) => Ok(c),
+            Ans::Code(c, _) | Ans::Apart(c, ..) => Ok(c),
             Ans::Hang => Err(io::Error::other("a run with no timeout would hang")),
             Ans::Missing => Err(io::Error::from_raw_os_error(2)),
         }
@@ -112,8 +115,38 @@ impl Runner for Fake {
                 code,
                 output: out.as_bytes().to_vec(),
             },
+            Ans::Apart(code, out, err) => Captured::Exited {
+                code,
+                output: format!("{out}{err}").into_bytes(),
+            },
             Ans::Hang => Captured::TimedOut,
             Ans::Missing => return Err(io::Error::from_raw_os_error(2)),
+        })
+    }
+
+    fn capture_apart(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<CapturedApart> {
+        let line = argv.join(" ");
+        let answer = (self.answer)(&line);
+        Ok(match self.capture(cwd, argv, env, timeout)? {
+            Captured::TimedOut => CapturedApart::TimedOut,
+            Captured::Exited { code, output } => match answer {
+                Ans::Apart(_, out, err) => CapturedApart::Exited {
+                    code,
+                    stdout: out.as_bytes().to_vec(),
+                    stderr: err.as_bytes().to_vec(),
+                },
+                _ => CapturedApart::Exited {
+                    code,
+                    stdout: output,
+                    stderr: Vec::new(),
+                },
+            },
         })
     }
 }

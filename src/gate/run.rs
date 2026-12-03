@@ -5,8 +5,10 @@
 //! or unreadable answer is read again at the next poll, within the same `check_minutes`; when the
 //! **last** poll's read fails at the end of `check_minutes`, the owner is needed
 //! (`github_error`), even if earlier polls read. A PR that changed between the check and
-//! the merge, or a merge call that fails or answers without `"merged": true`, is `NotYet`. A
-//! merge is attempted at most once per run.
+//! the merge is `NotYet`. A merge call that fails is read by [`merge_failed`] (0.2.0, Task 15):
+//! its result unknown, refused, or a moved head; one that answers without `"merged": true`
+//! needs the owner. A read that failed on an outage at the last poll is `Unreachable`, for the
+//! driver's capped wait. A merge is attempted at most once per pass.
 
 use std::time::Duration;
 
@@ -112,6 +114,51 @@ pub enum GateOutcome {
     NotYet(WaitReason, String),
     /// Stop: the owner is needed.
     NeedsOwner(OwnerReason, String),
+    /// GitHub could not be reached, or was busy, at the last poll of `check_minutes` (0.2.0,
+    /// Task 15): nothing was merged; the driver waits it out within the area's cap.
+    Unreachable(String),
+    /// The merge call of PR `pr` at `head_sha` failed as unreachable or busy, or timed out: its
+    /// result is unknown (the gate_waiting reason `merge_unknown`). Never sent again as it is:
+    /// the driver waits, reads the PR, and the gate makes every check again before any new
+    /// merge call.
+    MergeUnknown {
+        pr: u64,
+        head_sha: String,
+        detail: String,
+    },
+    /// The merge call was refused because the head moved (a 409, `Head branch was modified`):
+    /// the gate's `changed`, and one fresh pass, not a session.
+    MovedAtMerge(String),
+    /// GitHub refused the merge of PR `pr` at `head_sha` (a 405, a 409 that is not a moved
+    /// head, another status): one fresh pass follows; the same head refused again stops the run
+    /// (`merge_refused`).
+    MergeRefused {
+        pr: u64,
+        head_sha: String,
+        detail: String,
+    },
+}
+
+/// A failed read of the gate's facts: what was being read, and whether it is waited out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFail {
+    pub text: String,
+    pub waits: bool,
+}
+
+impl ReadFail {
+    /// `what` failed with `e`.
+    fn of(what: String, e: &crate::github::GhError) -> ReadFail {
+        ReadFail {
+            text: format!("{what}: {e}"),
+            waits: e.kind.waits(),
+        }
+    }
+
+    /// A failure that never waits (an answer that is not the one asked for).
+    fn other(text: String) -> ReadFail {
+        ReadFail { text, waits: false }
+    }
 }
 
 /// Runs the gate for `area`, against `record`, what the driver knows of the owner's comments on
@@ -192,8 +239,9 @@ pub fn run_gate(
 enum Waiting {
     /// The gate's own wait (checks running, a moving head): `NotYet` when the time runs out.
     Gate(WaitReason, String),
-    /// A GitHub read failed (the text names it): the owner is needed when the time runs out.
-    Read(String),
+    /// A GitHub read failed (the text names it): when the time runs out, the owner is needed,
+    /// or, for an outage, the driver's capped wait.
+    Read(ReadFail),
     /// The owner's comments changed in a way read again before it stops (`comments_changed`).
     Changed(String),
 }
@@ -203,7 +251,8 @@ impl Waiting {
     fn outcome(self) -> GateOutcome {
         match self {
             Waiting::Gate(reason, text) => GateOutcome::NotYet(reason, text),
-            Waiting::Read(read) => GateOutcome::NeedsOwner(OwnerReason::GithubError, read),
+            Waiting::Read(read) if read.waits => GateOutcome::Unreachable(read.text),
+            Waiting::Read(read) => GateOutcome::NeedsOwner(OwnerReason::GithubError, read.text),
             Waiting::Changed(text) => GateOutcome::NeedsOwner(OwnerReason::CommentsChanged, text),
         }
     }
@@ -218,13 +267,13 @@ enum Pass {
 }
 
 /// Reads PR `n`'s detail; an answer for another PR is an error.
-fn read_detail(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<PrDetail, String> {
-    let pr = pr_detail(gh, cfg, n).map_err(|e| format!("reading PR #{n}: {e}"))?;
+fn read_detail(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<PrDetail, ReadFail> {
+    let pr = pr_detail(gh, cfg, n).map_err(|e| ReadFail::of(format!("reading PR #{n}"), &e))?;
     if pr.number != n {
-        return Err(format!(
+        return Err(ReadFail::other(format!(
             "reading PR #{n}: GitHub answered PR #{}",
             pr.number
-        ));
+        )));
     }
     Ok(pr)
 }
@@ -233,7 +282,12 @@ fn read_detail(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<PrDetail, Strin
 /// detail is read before and after them: only if both reads agree are the facts one head's. The
 /// expected base and head come from the config, never from the PR. An error names what was being
 /// read.
-fn gather(gh: &dyn Gh, cfg: &BuildConfig, area: &str, record: &AreaRecord) -> Result<Pass, String> {
+fn gather(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    area: &str,
+    record: &AreaRecord,
+) -> Result<Pass, ReadFail> {
     let mut facts = GateFacts {
         pr: None,
         files: Vec::new(),
@@ -243,16 +297,21 @@ fn gather(gh: &dyn Gh, cfg: &BuildConfig, area: &str, record: &AreaRecord) -> Re
         expected_base: cfg.integration_branch.clone(),
         expected_head: area_branch(cfg, area),
     };
-    let Some(found) =
-        area_pr(gh, cfg, area).map_err(|e| format!("finding the PR of area {area}: {e}"))?
+    let Some(found) = area_pr(gh, cfg, area)
+        .map_err(|e| ReadFail::of(format!("finding the PR of area {area}"), &e))?
     else {
         return Ok(Pass::Read(Box::new(facts)));
     };
     let n = found.number;
     let pr = read_detail(gh, cfg, n)?;
-    facts.files = pr_files(gh, cfg, n).map_err(|e| format!("reading the files of PR #{n}: {e}"))?;
-    let runs = check_runs(gh, cfg, &pr.head_sha)
-        .map_err(|e| format!("reading the check runs of PR #{n} at {}: {e}", pr.head_sha))?;
+    facts.files = pr_files(gh, cfg, n)
+        .map_err(|e| ReadFail::of(format!("reading the files of PR #{n}"), &e))?;
+    let runs = check_runs(gh, cfg, &pr.head_sha).map_err(|e| {
+        ReadFail::of(
+            format!("reading the check runs of PR #{n} at {}", pr.head_sha),
+            &e,
+        )
+    })?;
     facts.runs = runs.runs;
     facts.runs_total = runs.total;
     facts.rulings = read_rulings(gh, cfg, area, record)?;
@@ -271,12 +330,13 @@ pub fn read_rulings(
     cfg: &BuildConfig,
     area: &str,
     record: &AreaRecord,
-) -> Result<Rulings, String> {
-    let issues =
-        area_issues(gh, cfg, area).map_err(|e| format!("finding the issue of area {area}: {e}"))?;
+) -> Result<Rulings, ReadFail> {
+    let issues = area_issues(gh, cfg, area)
+        .map_err(|e| ReadFail::of(format!("finding the issue of area {area}"), &e))?;
     let now = match issues.as_slice() {
-        [one] => look(gh, cfg, one.number)
-            .map_err(|e| format!("reading the comments on issue #{}: {e}", one.number))?,
+        [one] => look(gh, cfg, one.number).map_err(|e| {
+            ReadFail::of(format!("reading the comments on issue #{}", one.number), &e)
+        })?,
         _ => IssueLook::default(),
     };
     Ok(rulings_of(record, &issues, &now, &cfg.gate.owner))
@@ -292,7 +352,7 @@ fn merge(
     facts: &GateFacts,
     n: u64,
     sha: &str,
-) -> Result<GateOutcome, String> {
+) -> Result<GateOutcome, ReadFail> {
     // Unreachable: `decide` returns `Merge` only with a PR read. Never merged; the owner looks.
     let Some(approved) = &facts.pr else {
         return Ok(GateOutcome::NeedsOwner(
@@ -357,15 +417,62 @@ fn merge_checked(
                 ),
             }
         }
-        Ok(_) => GateOutcome::NotYet(
-            WaitReason::MergeFailed,
-            format!("merging PR #{n} failed: GitHub's answer did not say \"merged\": true"),
+        // An answer that does not say what happened: whether it merged is not known, and it is
+        // never sent again blindly. The owner looks (a next run finds a merged PR and marks it).
+        Ok(_) => GateOutcome::NeedsOwner(
+            OwnerReason::GithubError,
+            format!(
+                "merging PR #{n} at head {sha}: GitHub's answer did not say \"merged\": true, so \
+                 whether it merged is not known; look at the PR, then run again"
+            ),
         ),
-        Err(e) => GateOutcome::NotYet(
-            WaitReason::MergeFailed,
-            format!("merging PR #{n} failed: {e}"),
-        ),
+        Err(e) => merge_failed(n, sha, &e),
     }
+}
+
+/// The gate's outcome for a merge call of PR `n` at `sha` that failed with `e` (0.2.0, Task 15;
+/// decisions 12 and 18): an outage or a time limit leaves the result unknown (`MergeUnknown`); a
+/// refused login stops at once; a 409 for a moved head is `changed`; anything else is
+/// `MergeRefused`, with GitHub's message escaped.
+pub fn merge_failed(n: u64, sha: &str, e: &crate::github::GhError) -> GateOutcome {
+    use crate::github::GhErrorKind;
+    let said = shown_message(&e.message);
+    let status = e.status.map(|s| format!(" (HTTP {s})")).unwrap_or_default();
+    match e.kind {
+        GhErrorKind::Unreachable | GhErrorKind::Busy => GateOutcome::MergeUnknown {
+            pr: n,
+            head_sha: sha.to_string(),
+            detail: format!(
+                "merging PR #{n} at head {sha} failed on GitHub's side, so whether it merged is \
+                 not known{status}: {said}"
+            ),
+        },
+        GhErrorKind::Rejected => GateOutcome::NeedsOwner(
+            OwnerReason::GithubError,
+            format!("merging PR #{n} at head {sha} was refused{status}: {said}"),
+        ),
+        GhErrorKind::Other
+            if e.status == Some(409) && e.message.contains("Head branch was modified") =>
+        {
+            GateOutcome::MovedAtMerge(format!(
+                "PR #{n} changed as it was being merged at head {sha}{status}: {said}"
+            ))
+        }
+        GhErrorKind::Other => GateOutcome::MergeRefused {
+            pr: n,
+            head_sha: sha.to_string(),
+            detail: format!("GitHub refused to merge PR #{n} at head {sha}{status}: {said}"),
+        },
+    }
+}
+
+/// GitHub's message as it may be shown: every control character escaped, at most 300 bytes.
+fn shown_message(message: &str) -> String {
+    let mut out = String::new();
+    if !crate::service::escape_into(&mut out, message.as_bytes(), 300) {
+        out.push('…');
+    }
+    out
 }
 
 /// Same head SHA (and that is `sha`), same base, same head branch.

@@ -61,6 +61,7 @@ pub(crate) fn err(message: String) -> GhError {
     GhError {
         status: None,
         message,
+        kind: crate::github::GhErrorKind::Other,
     }
 }
 

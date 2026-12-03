@@ -769,6 +769,7 @@ fn comments_page_rows() {
         Err(GhError {
             status: Some(502),
             message: "Bad Gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     assert!(look(&gh, &cfg, 5).is_err());

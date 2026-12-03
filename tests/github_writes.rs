@@ -36,6 +36,7 @@ fn fail(status: u16) -> GhError {
     GhError {
         status: Some(status),
         message: "x".into(),
+        kind: factoryctl::github::GhErrorKind::Other,
     }
 }
 

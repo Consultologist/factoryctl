@@ -1,6 +1,8 @@
-use factoryctl::github::cli::{gh_cli_args, parse_failure};
+use factoryctl::github::cli::{
+    gh_cli_args, gh_kind, graphql_kind, http_status, parse_answer, parse_failure, parse_failure_as,
+};
 use factoryctl::github::fake::FakeGh;
-use factoryctl::github::{GhError, Method, get_all, parse_time};
+use factoryctl::github::{GhError, GhErrorKind, Method, get_all, parse_time};
 use serde_json::{Value, json};
 
 mod common;
@@ -87,11 +89,13 @@ fn error_display() {
     let e = GhError {
         status: Some(403),
         message: "rate limit".into(),
+        kind: factoryctl::github::GhErrorKind::Other,
     };
     assert_eq!(e.to_string(), "GitHub: rate limit (HTTP 403)");
     let e = GhError {
         status: None,
         message: "boom".into(),
+        kind: factoryctl::github::GhErrorKind::Other,
     };
     assert_eq!(e.to_string(), "GitHub: boom");
 }
@@ -168,6 +172,7 @@ fn error_page_propagates() {
         Err(GhError {
             status: Some(502),
             message: "bad".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     assert_eq!(get_all(&gh, "a", None).unwrap_err().status, Some(502));
@@ -577,4 +582,328 @@ fn label_list_over_two_pages() {
     assert!(created.is_empty(), "{created:?}");
     assert!(gh.calls().iter().all(|(m, _, _)| *m == Method::Get));
     assert_eq!(gh.calls().len(), 2);
+}
+
+// ---- why a GitHub call failed (0.2.0, Task 15) ----
+
+/// Each row of docs/06's table, as `gh` prints it: (name, stdout, stderr, graphql, the kind).
+/// The messages seen with gh 2.46.0 on 2026-12-01 are word for word.
+#[test]
+fn gh_error_kinds() {
+    use GhErrorKind::*;
+    let rows: Vec<(&str, &str, &str, bool, GhErrorKind)> = vec![
+        // Unreachable: no HTTP status, and a known network failure on stderr's first line.
+        (
+            "no DNS (seen)",
+            "",
+            "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+            false,
+            Unreachable,
+        ),
+        (
+            "a closed port (seen)",
+            "",
+            "Get \"https://api.github.com/user\": dial tcp 127.0.0.1:443: connect: connection refused\n",
+            false,
+            Unreachable,
+        ),
+        (
+            "a read that timed out",
+            "",
+            "Get \"https://api.github.com/user\": net/http: request canceled (Client.Timeout exceeded while awaiting headers): i/o timeout\n",
+            false,
+            Unreachable,
+        ),
+        (
+            "a TLS handshake that timed out",
+            "",
+            "Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout\n",
+            false,
+            Unreachable,
+        ),
+        (
+            "a reset connection",
+            "",
+            "Get \"https://api.github.com/user\": read tcp 10.0.0.2:51234->140.82.112.6:443: read: connection reset by peer\n",
+            false,
+            Unreachable,
+        ),
+        (
+            "a closed connection",
+            "",
+            "Put \"https://api.github.com/repos/o/r/pulls/5/merge\": EOF\n",
+            false,
+            Unreachable,
+        ),
+        // Busy: a 5xx or a 429 in either form, readable or not; a rate limit; a cut-off answer.
+        (
+            "502, JSON body",
+            r#"{"message":"Server Error"}"#,
+            "gh: Server Error (HTTP 502)\n",
+            false,
+            Busy,
+        ),
+        (
+            "502, HTML body",
+            "<html><body>Bad Gateway</body></html>",
+            "gh: HTTP 502\n",
+            false,
+            Busy,
+        ),
+        ("503, no body", "", "gh: HTTP 503\n", false, Busy),
+        (
+            "500",
+            r#"{"message":"x"}"#,
+            "gh: x (HTTP 500)\n",
+            false,
+            Busy,
+        ),
+        (
+            "504",
+            "",
+            "HTTP 504: Gateway Timeout (https://api.github.com/user)\n",
+            false,
+            Busy,
+        ),
+        (
+            "429",
+            r#"{"message":"Too Many Requests"}"#,
+            "gh: Too Many Requests (HTTP 429)\n",
+            false,
+            Busy,
+        ),
+        (
+            "a 403 rate limit (JSON)",
+            r#"{"message":"API rate limit exceeded for user ID 1."}"#,
+            "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n",
+            false,
+            Busy,
+        ),
+        (
+            "a 403 secondary rate limit (stderr only)",
+            "",
+            "gh: You have exceeded a secondary rate limit. (HTTP 403)\n",
+            false,
+            Busy,
+        ),
+        (
+            "a body cut off",
+            r#"{"total_count":3,"check_runs":[{"id":1,"na"#,
+            "",
+            false,
+            Busy,
+        ),
+        (
+            "an unexpected EOF",
+            "",
+            "Get \"https://api.github.com/repos/o/r\": unexpected EOF\n",
+            false,
+            Busy,
+        ),
+        // Rejected: a 401 (seen), any 403 that is not a rate limit (both ways).
+        (
+            "a fake token (seen)",
+            r#"{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest","status":"401"}"#,
+            "gh: Bad credentials (HTTP 401)\n",
+            false,
+            Rejected,
+        ),
+        (
+            "a 403 (JSON)",
+            r#"{"message":"Resource not accessible by personal access token"}"#,
+            "gh: Resource not accessible by personal access token (HTTP 403)\n",
+            false,
+            Rejected,
+        ),
+        (
+            "a 403 (stderr only)",
+            "",
+            "gh: Must have admin rights to Repository. (HTTP 403)\n",
+            false,
+            Rejected,
+        ),
+        // Other: everything else.
+        (
+            "404",
+            r#"{"message":"Not Found"}"#,
+            "gh: Not Found (HTTP 404)\n",
+            false,
+            Other,
+        ),
+        (
+            "405",
+            r#"{"message":"Pull Request is not mergeable"}"#,
+            "gh: Pull Request is not mergeable (HTTP 405)\n",
+            false,
+            Other,
+        ),
+        (
+            "409",
+            "",
+            "gh: Head branch was modified. Review and try the merge again. (HTTP 409)\n",
+            false,
+            Other,
+        ),
+        (
+            "gh missing",
+            "",
+            "gh: No such file or directory (os error 2)\n",
+            false,
+            Other,
+        ),
+        (
+            "a certificate error",
+            "",
+            "Get \"https://api.github.com/user\": tls: failed to verify certificate: x509: certificate signed by unknown authority\n",
+            false,
+            Other,
+        ),
+        (
+            "an unknown message",
+            "",
+            "something odd happened\n",
+            false,
+            Other,
+        ),
+        (
+            "\"dial tcp\" only inside GitHub's own JSON",
+            r#"{"message":"dial tcp 10.0.0.1:443: connect: connection refused"}"#,
+            "gh: dial tcp 10.0.0.1:443: connect: connection refused (HTTP 400)\n",
+            false,
+            Other,
+        ),
+        (
+            "\"dial tcp\" in JSON with no status",
+            r#"{"message":"dial tcp failed"}"#,
+            "gh: dial tcp failed\n",
+            false,
+            Other,
+        ),
+        ("nothing at all", "", "", false, Other),
+        // GraphQL: the errors decide, whatever the status.
+        (
+            "GraphQL: NOT_FOUND (seen)",
+            r#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository with the name 'o/r'."}]}"#,
+            "gh: Could not resolve to a Repository with the name 'o/r'.\n",
+            true,
+            Rejected,
+        ),
+        (
+            "GraphQL: something went wrong (seen), with a 502",
+            r#"{"data":null,"errors":[{"message":"Something went wrong while executing your query. Please include `ABCD:1234` when reporting this issue."}]}"#,
+            "gh: Something went wrong while executing your query. (HTTP 502)\n",
+            true,
+            Busy,
+        ),
+        (
+            "GraphQL: RATE_LIMITED",
+            r#"{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}"#,
+            "gh: API rate limit exceeded\n",
+            true,
+            Busy,
+        ),
+        (
+            "GraphQL: FORBIDDEN with a 200",
+            r#"{"errors":[{"type":"FORBIDDEN","message":"Resource not accessible"}]}"#,
+            "gh: Resource not accessible\n",
+            true,
+            Rejected,
+        ),
+        (
+            "GraphQL: an unknown error with a 502 is not busy",
+            r#"{"errors":[{"type":"SOMETHING","message":"odd"}]}"#,
+            "gh: odd (HTTP 502)\n",
+            true,
+            Other,
+        ),
+        (
+            "GraphQL: rejected wins over busy",
+            r#"{"errors":[{"type":"RATE_LIMITED","message":"x"},{"type":"INSUFFICIENT_SCOPES","message":"y"}]}"#,
+            "",
+            true,
+            Rejected,
+        ),
+        (
+            "GraphQL: other wins over busy",
+            r#"{"errors":[{"type":"RATE_LIMITED","message":"x"},{"message":"z"}]}"#,
+            "",
+            true,
+            Other,
+        ),
+        (
+            "GraphQL with no errors: the status decides",
+            "",
+            "gh: HTTP 503\n",
+            true,
+            Busy,
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, stdout, stderr, graphql, want) in rows {
+        let got = gh_kind(http_status(stderr), stdout, stderr, graphql);
+        if got != want {
+            bad.push(format!("{name}: {got:?}, want {want:?}"));
+        }
+        let e = parse_failure_as(stdout, stderr, graphql);
+        if e.kind != want {
+            bad.push(format!("{name}: parse_failure_as gave {:?}", e.kind));
+        }
+        // Only the outages wait.
+        if e.kind.waits() != matches!(want, Unreachable | Busy) {
+            bad.push(format!("{name}: waits is wrong"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The GraphQL errors' order of precedence, on its own.
+#[test]
+fn graphql_kinds() {
+    let e = |t: &str, m: &str| json!({"type": t, "message": m});
+    assert_eq!(graphql_kind(&[]), GhErrorKind::Other);
+    assert_eq!(graphql_kind(&[e("", "rate limit hit")]), GhErrorKind::Busy);
+    assert_eq!(
+        graphql_kind(&[e("RATE_LIMITED", "x"), e("NOT_FOUND", "y"), e("X", "z")]),
+        GhErrorKind::Rejected
+    );
+}
+
+/// Both forms of a status gh prints (review C2), and how the message is read with each.
+#[test]
+fn gh_forms() {
+    assert_eq!(http_status("gh: Server Error (HTTP 502)\n"), Some(502));
+    assert_eq!(http_status("gh: HTTP 502\n"), Some(502));
+    assert_eq!(
+        http_status("HTTP 503: Service Unavailable (https://x)\n"),
+        Some(503)
+    );
+    assert_eq!(http_status("gh: HTTP 5020\n"), None);
+    assert_eq!(http_status("error connecting to api.github.com\n"), None);
+    // (HTTP 502) with a readable body: the body's message.
+    let e = parse_failure(
+        r#"{"message":"Server Error"}"#,
+        "gh: Server Error (HTTP 502)\n",
+    );
+    assert_eq!(
+        (e.status, e.kind, e.message.as_str()),
+        (Some(502), GhErrorKind::Busy, "Server Error")
+    );
+    // gh: HTTP 502 with an unreadable body: stderr's line.
+    let e = parse_failure("<html>Bad Gateway</html>", "gh: HTTP 502\n");
+    assert_eq!(
+        (e.status, e.kind, e.message.as_str()),
+        (Some(502), GhErrorKind::Busy, "gh: HTTP 502")
+    );
+    // A cut-off body with no status.
+    let e = parse_failure(r#"{"message":"Ser"#, "");
+    assert_eq!((e.status, e.kind), (None, GhErrorKind::Busy));
+    // A cut-off body with a 502.
+    let e = parse_failure(r#"{"message":"Ser"#, "gh: HTTP 502\n");
+    assert_eq!((e.status, e.kind), (Some(502), GhErrorKind::Busy));
+    // A whole answer (gh exited 0) that cannot be read: Other, and it never waits.
+    let e = parse_answer("<html>200 but not JSON</html>").unwrap_err();
+    assert_eq!(e.kind, GhErrorKind::Other);
+    assert!(!e.kind.waits());
+    assert_eq!(parse_answer("").unwrap(), Value::Null);
+    assert_eq!(parse_answer(r#"{"a":1}"#).unwrap(), json!({"a": 1}));
 }

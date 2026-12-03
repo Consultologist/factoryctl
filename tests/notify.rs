@@ -118,6 +118,7 @@ fn notifies_table() {
                 kind: None,
                 until: None,
                 left_minutes: 60,
+                detail: String::new(),
             },
             true,
         ),

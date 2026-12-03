@@ -85,6 +85,7 @@ fn error_propagates() {
         Err(GhError {
             status: Some(502),
             message: "bad gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     let got = is_built(&gh, &cfg, "00", &issue(&cfg, &[&cfg.labels.built]));

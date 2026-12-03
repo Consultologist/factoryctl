@@ -169,6 +169,7 @@ fn fail(status: u16) -> GhError {
     GhError {
         status: Some(status),
         message: format!("HTTP {status}"),
+        kind: factoryctl::github::GhErrorKind::Other,
     }
 }
 

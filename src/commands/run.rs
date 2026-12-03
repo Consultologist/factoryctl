@@ -517,6 +517,8 @@ fn foreground_inner(
         }
     };
     let starter = SocketStarter::for_build(&cfg.name);
+    // The driver's own GitHub: a read within a minute, a write within two (0.2.0, Task 15).
+    let gh = BoundedGh::for_driver();
     let tamper = RealTamper {
         gh: &gh,
         cfg: &cfg,

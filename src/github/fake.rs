@@ -147,6 +147,7 @@ impl FakeGh {
             return Err(GhError {
                 status: Some(404),
                 message: format!("FakeGh: no answer for {} {}", key.0, key.1),
+                kind: crate::github::GhErrorKind::Other,
             });
         };
         let mut served = self.served.borrow_mut();

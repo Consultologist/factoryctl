@@ -1001,7 +1001,7 @@ check "12. nothing sent: no session" [ "$(runs)" = "$r0" ]
 # GitHub does).
 connect driver 'doctor m39' doctor
 check "C4. doctor over the socket: signing with the imported key passes" has doctor "✓ signing"
-check "F3. doctor over the socket: gh login fails with a placeholder token and no network" has doctor "✗ gh login: "
+check "F3. doctor over the socket: gh login fails with a placeholder token and no network" has doctor "✗ gh login ["
 # The stub answers `claude auth status` as Claude Code 2.1.333 does with a token set (0.2.0,
 # Task 12): a pass says a token is set and is the right kind, not that the account accepts it.
 check "F3. doctor over the socket: claude login passes on 2.1.333's answer with the token set" has doctor "✓ claude login"

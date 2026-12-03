@@ -57,12 +57,14 @@ fn merge_commit(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<(String, Strin
         return Err(GhError {
             status: None,
             message: "GitHub answered another PR".to_string(),
+            kind: crate::github::GhErrorKind::Other,
         });
     }
     let merge = str_of(&v, "merge_commit_sha", "the answer")?.to_string();
     let head = v.get("head").ok_or_else(|| GhError {
         status: None,
         message: format!("PR #{n}'s answer has no head"),
+        kind: crate::github::GhErrorKind::Other,
     })?;
     Ok((merge, str_of(head, "sha", "the answer's head")?.to_string()))
 }
@@ -96,6 +98,62 @@ pub enum Next {
     /// Another session; `Some` with the gate's reason and the PR it read (when there is one)
     /// when it said "not yet" (the `gate_waiting` event), `None` when there is no area issue yet.
     Session(Option<(WaitReason, Option<u64>, String)>),
+    /// GitHub could not be reached, or was busy, past every try (0.2.0, Task 15): no session,
+    /// no merge; the driver waits it out within the area's cap, then starts again at the top.
+    Outage(String),
+    /// The merge call of PR `pr` at `head_sha` has an unknown result (an outage, or its time
+    /// limit): the driver waits, then reads the PR before anything else.
+    MergeUnknown {
+        pr: u64,
+        head_sha: String,
+        detail: String,
+    },
+    /// The head of PR `pr` moved as it was merged (a 409): `changed`, then one fresh pass, no
+    /// session.
+    MovedAtMerge { pr: u64, detail: String },
+    /// GitHub refused the merge of PR `pr` at `head_sha`: one fresh pass, no session.
+    MergeRefused {
+        pr: u64,
+        head_sha: String,
+        detail: String,
+    },
+    /// PR `pr` is merged (head `head_sha`, as `merge_sha`), but marking issue `issue` built
+    /// failed on an outage: the driver waits, then writes only what is missing (R3-9).
+    MarkOutage {
+        issue: u64,
+        pr: u64,
+        merge_sha: String,
+        head_sha: String,
+        detail: String,
+    },
+}
+
+/// A GitHub read that failed past its tries: an outage the driver waits out, or a
+/// `github_error` for the owner (PR `pr`, when one is known).
+fn read_failed(e: &GhError, pr: Option<u64>, what: String) -> Next {
+    if e.kind.waits() {
+        Next::Outage(what)
+    } else {
+        Next::NeedsOwner(OwnerReason::GithubError, pr, what)
+    }
+}
+
+/// The marking of a merged PR that failed with `e`: an outage is waited out and finished later;
+/// anything else is the owner's (`MergedNotMarked`).
+fn marking_failed(e: &GhError, issue: u64, pr: u64, merge_sha: String, head_sha: String) -> Next {
+    let detail =
+        format!("PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}");
+    if e.kind.waits() {
+        Next::MarkOutage {
+            issue,
+            pr,
+            merge_sha,
+            head_sha,
+            detail,
+        }
+    } else {
+        Next::MergedNotMarked { pr, detail }
+    }
 }
 
 /// One pass over `area`. `record` is what the driver knows of the owner's comments on the
@@ -109,8 +167,6 @@ pub fn area_pass(
     area: &str,
     record: &AreaRecord,
 ) -> Next {
-    let github = |what: String| Next::NeedsOwner(OwnerReason::GithubError, None, what);
-
     // 1. no issue yet: the runbook's first session creates it, as in M39. More than one is the
     // owner's to settle (decision 17).
     let issue = match tried(clock, || area_issues(gh, cfg, area)) {
@@ -129,7 +185,7 @@ pub fn area_pass(
             Some(issue) => issue,
             None => return Next::Session(None),
         },
-        Err(e) => return github(format!("finding the issue of area {area}: {e}")),
+        Err(e) => return read_failed(&e, None, format!("finding the issue of area {area}: {e}")),
     };
     let n = issue.number;
 
@@ -149,7 +205,13 @@ pub fn area_pass(
             );
         }
         Ok(Built::No) => {}
-        Err(e) => return github(format!("checking whether area {area} is built: {e}")),
+        Err(e) => {
+            return read_failed(
+                &e,
+                None,
+                format!("checking whether area {area} is built: {e}"),
+            );
+        }
     }
 
     // 3. the owner's decision is asked for on the issue.
@@ -166,7 +228,7 @@ pub fn area_pass(
     let open = match tried(clock, || area_pr(gh, cfg, area)) {
         Ok(Some(pr)) => pr.number,
         Ok(None) => return no_open_pr(gh, clock, cfg, area, n),
-        Err(e) => return github(format!("finding the PR of area {area}: {e}")),
+        Err(e) => return read_failed(&e, None, format!("finding the PR of area {area}: {e}")),
     };
 
     // 5. the gate.
@@ -181,13 +243,8 @@ pub fn area_pass(
                 merge_sha,
                 head_sha,
             },
-            // The merge stands; only the marking is the owner's to finish.
-            Err(e) => Next::MergedNotMarked {
-                pr,
-                detail: format!(
-                    "PR #{pr} merged as {merge_sha}, but marking issue #{n} built failed: {e}"
-                ),
-            },
+            // The merge stands; only the marking is left: waited out, or the owner's.
+            Err(e) => marking_failed(&e, n, pr, merge_sha, head_sha),
         },
         // The gate reads the open PR again: a "no PR" from it names none.
         GateOutcome::NotYet(WaitReason::NoPr, text) => {
@@ -195,6 +252,26 @@ pub fn area_pass(
         }
         GateOutcome::NotYet(r, text) => Next::Session(Some((r, Some(open), text))),
         GateOutcome::NeedsOwner(r, text) => Next::NeedsOwner(r, Some(open), text),
+        GateOutcome::Unreachable(text) => Next::Outage(text),
+        GateOutcome::MovedAtMerge(detail) => Next::MovedAtMerge { pr: open, detail },
+        GateOutcome::MergeUnknown {
+            pr,
+            head_sha,
+            detail,
+        } => Next::MergeUnknown {
+            pr,
+            head_sha,
+            detail,
+        },
+        GateOutcome::MergeRefused {
+            pr,
+            head_sha,
+            detail,
+        } => Next::MergeRefused {
+            pr,
+            head_sha,
+            detail,
+        },
     }
 }
 
@@ -202,18 +279,22 @@ pub fn area_pass(
 /// branch means the area was built but not marked: it is marked now (the label, then the
 /// comment with the merge commit). Without one, another session.
 fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, issue: u64) -> Next {
-    let github =
-        |pr: Option<u64>, what: String| Next::NeedsOwner(OwnerReason::GithubError, pr, what);
     let pr = match tried(clock, || merged_area_pr(gh, cfg, area)) {
         Ok(Some(pr)) => pr,
         Ok(None) => {
             return Next::Session(Some((WaitReason::NoPr, None, "no open PR".to_string())));
         }
-        Err(e) => return github(None, format!("looking for a merged PR of area {area}: {e}")),
+        Err(e) => {
+            return read_failed(
+                &e,
+                None,
+                format!("looking for a merged PR of area {area}: {e}"),
+            );
+        }
     };
     let (merge_sha, head_sha) = match tried(clock, || merge_commit(gh, cfg, pr)) {
         Ok(shas) => shas,
-        Err(e) => return github(Some(pr), format!("reading PR #{pr}: {e}")),
+        Err(e) => return read_failed(&e, Some(pr), format!("reading PR #{pr}: {e}")),
     };
     match mark_built(gh, clock, cfg, issue, pr, &merge_sha, &head_sha) {
         Ok(()) => Next::Repaired {
@@ -221,11 +302,53 @@ fn no_open_pr(gh: &dyn Gh, clock: &dyn Clock, cfg: &BuildConfig, area: &str, iss
             merge_sha,
             head_sha,
         },
-        Err(e) => Next::MergedNotMarked {
-            pr,
-            detail: format!(
-                "PR #{pr} merged as {merge_sha}, but marking issue #{issue} built failed: {e}"
-            ),
-        },
+        Err(e) => marking_failed(&e, issue, pr, merge_sha, head_sha),
     }
+}
+
+/// What reading PR `pr` back after a merge call whose result is unknown found (decision 12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergedBack {
+    /// It merged with the head the gate approved, as `merge_sha`: a merge the gate made.
+    Ours { merge_sha: String },
+    /// It merged with another head: someone else merged it.
+    Another { head_sha: String },
+    /// It has not merged: the gate makes every check again before any new merge call.
+    NotMerged,
+}
+
+/// Reads PR `pr` back (tried as every read is) after a merge call at `head_sha` whose result is
+/// unknown. An answer for another PR, or without the fields needed, is an error.
+pub fn merged_back(
+    gh: &dyn Gh,
+    clock: &dyn Clock,
+    cfg: &BuildConfig,
+    pr: u64,
+    head_sha: &str,
+) -> Result<MergedBack, GhError> {
+    tried(clock, || {
+        let v: Value = gh.call(Method::Get, &format!("{}/pulls/{pr}", repo(cfg)), &[])?;
+        if v.get("number").and_then(Value::as_u64) != Some(pr) {
+            return Err(GhError::other("GitHub answered another PR"));
+        }
+        let merged = v
+            .get("merged")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| GhError::other(format!("PR #{pr}'s answer has no \"merged\"")))?;
+        if !merged {
+            return Ok(MergedBack::NotMerged);
+        }
+        let head = v
+            .get("head")
+            .ok_or_else(|| GhError::other(format!("PR #{pr}'s answer has no head")))?;
+        let head = str_of(head, "sha", "the answer's head")?;
+        if head != head_sha {
+            return Ok(MergedBack::Another {
+                head_sha: head.to_string(),
+            });
+        }
+        Ok(MergedBack::Ours {
+            merge_sha: str_of(&v, "merge_commit_sha", "the answer")?.to_string(),
+        })
+    })
 }

@@ -66,13 +66,15 @@ the integration branch into `main`.
                   │              │ no
                   │         an open, ready PR? ──yes──▶ the gate
                   │              │ no                    │ merged ──▶ label built, comment ──▶ next area
-                  │              │                       │ merge call failed ──▶ wait a poll, check again (once)
+                  │              │                       │ merge refused ──▶ wait a poll, check again (once)
+                  │              │                       │ merge unknown ──▶ capped wait, read the PR back
                   │         a merged PR without the label? ──yes──▶ label built, comment ──▶ next area
                   │              │ no                    │ needs the owner ──▶ exit 3
                   │              ▼                       │
                   │        run a session ◀───────────────┘ not yet (no PR, red checks, …)
                   │              │
                   │   session failed (often a usage limit) ──▶ wait, then loop
+                  │   GitHub unreachable or busy (any read) ──▶ capped wait, then loop
                   │   too many sessions ──▶ exit 4
                   └──────────────┘
 ```
@@ -91,9 +93,15 @@ the integration branch into `main`.
    session](#after-a-session)). A change to the owner's comments by anyone else stops the run
    (`comments_changed`, [06](06-safety.md#rulings)). With no open PR, a merged PR from the area's branch without the
    `built` label (a run that merged but did not mark it, or a merge call that timed out after
-   merging) is labelled built then, and the area is done; with none, another session. After a
-   failed merge call the driver waits one poll and looks at the area once more before giving it a
-   session, so a merge that went through is found and marked.
+   merging) is labelled built then, and the area is done; with none, another session. **No session
+   starts because a merge failed (0.2.0, Task 15):** a merge GitHub refused gets one fresh pass (the
+   same head refused again stops the run, `merge_refused`); a merge call whose result is unknown (an
+   outage, its time limit) is waited out, then the PR is read back before anything else, and the
+   gate makes every check again before any new merge call
+   ([06](06-safety.md#3-the-gate-factoryctl)). **A GitHub outage** (unreachable or busy, past a
+   read's tries) is waited out within the area's cap, like a failed session's wait (point 4), and
+   the loop starts again at its top, every read and check afresh; a refused login or an answer that
+   cannot be read still stops for the owner (`github_error`).
 4. **Sessions count** against `max_sessions`, across runs: restarting the driver does not reset
    the count. A session is counted before it starts. **Decided (the owner, 2026-12-01; 0.2.0,
    Task 11), changing "every session counts" (B2):** why a failed session ended is read from Claude
@@ -152,6 +160,13 @@ wrong receipt is read again twice, a minute apart; then the rulings stay unread 
 on. Two finished sessions in a row (in one run and area) that left none although one was needed stop
 the run where the next session would start (`no_receipt`). The session's prompt asks for the
 receipt, so no runbook has to change. A stop found in the step ends the run with the file kept.
+
+**The step resumes (0.2.0, Task 15, decision 8).** An outage inside the step (GitHub unreachable or
+busy in its look, the receipt's comments or the branch's head) is waited out within the cap,
+charged to the step's area, and the step is made again from its start, never the loop's top:
+nothing else runs, no merge call and no session, until it is done; only then is the file cleared.
+A `stop session`, `stop abort` or a signal during its wait ends the run with the file kept, so the
+next run does the step first; `stop area` is obeyed after it.
 
 ## The runbook's contract
 

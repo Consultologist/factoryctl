@@ -207,13 +207,6 @@ fn run(gh: &FakeGh, clock: &FakeClock, cfg: &BuildConfig, protected: &Protected)
     run_gate(gh, clock, cfg, protected, AREA, &record())
 }
 
-fn not_yet(got: &GateOutcome, reason: WaitReason, want: &str) {
-    match got {
-        GateOutcome::NotYet(r, s) if *r == reason && s.contains(want) => {}
-        other => panic!("want NotYet({reason:?}) containing {want:?}, got {other:?}"),
-    }
-}
-
 /// A GitHub read that failed or could not be understood: the owner is needed, never a merge.
 fn github_error(got: &GateOutcome, want: &str) {
     match got {
@@ -226,6 +219,7 @@ fn http(status: u16, message: &str) -> Answer {
     Err(GhError {
         status: Some(status),
         message: message.to_string(),
+        kind: factoryctl::github::GhErrorKind::Other,
     })
 }
 
@@ -475,11 +469,12 @@ fn head_moved_is_not_yet() {
     ];
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    // 0.2.0, Task 15: a 409 for a moved head is the gate's `changed`, its own outcome (one fresh
+    // pass in the driver, no session).
     assert_eq!(
         got,
-        GateOutcome::NotYet(
-            WaitReason::MergeFailed,
-            "merging PR #12 failed: GitHub: Head branch was modified. Review and try the merge again. (HTTP 409)"
+        GateOutcome::MovedAtMerge(
+            "PR #12 changed as it was being merged at head 0123456789abcdef0123456789abcdef01234567 (HTTP 409): Head branch was modified. Review and try the merge again."
                 .to_string()
         )
     );
@@ -496,7 +491,14 @@ fn merge_answer_not_merged() {
     ];
     let gh = script.fake(&cfg);
     let got = run(&gh, &FakeClock::new(), &cfg, &protected);
-    not_yet(&got, WaitReason::MergeFailed, "merging PR #12 failed");
+    // 0.2.0, Task 15: an answer that does not say what happened leaves the merge unknown: the
+    // owner looks; it is never sent again blindly.
+    match &got {
+        GateOutcome::NeedsOwner(OwnerReason::GithubError, text) => {
+            assert!(text.contains("whether it merged is not known"), "{text}")
+        }
+        other => panic!("want github_error, got {other:?}"),
+    }
     assert_eq!(puts(&gh), [fields("merge", HEAD)]);
 }
 
@@ -1146,4 +1148,142 @@ fn interrupted_reread_is_no_stop() {
         "got {got:?}"
     );
     assert!(puts(&gh).is_empty());
+}
+
+// ---- outages and merges (0.2.0, Task 15) ----
+
+fn kinded(status: Option<u16>, message: &str, kind: factoryctl::github::GhErrorKind) -> Answer {
+    Err(GhError {
+        status,
+        message: message.to_string(),
+        kind,
+    })
+}
+
+/// Every way a merge call can fail, and the gate's outcome (decisions 12 and 18): an outage or a
+/// time limit leaves the merge unknown; a refused login stops at once; a 409 for a moved head is
+/// `changed`; anything else is refused, with GitHub's message escaped. Each makes one merge call.
+#[test]
+fn merge_call_rows() {
+    use factoryctl::github::GhErrorKind::*;
+    let rows: Vec<(&str, Answer, &str)> = vec![
+        (
+            "unreachable",
+            kinded(None, "error connecting to api.github.com", Unreachable),
+            "unknown",
+        ),
+        ("busy", kinded(Some(502), "Server Error", Busy), "unknown"),
+        (
+            "timed out",
+            kinded(
+                None,
+                "gh did not finish in 120 s; whether the write was made is not known",
+                Unreachable,
+            ),
+            "unknown",
+        ),
+        (
+            "401",
+            kinded(Some(401), "Bad credentials", Rejected),
+            "owner",
+        ),
+        (
+            "403",
+            kinded(
+                Some(403),
+                "Resource not accessible by integration",
+                Rejected,
+            ),
+            "owner",
+        ),
+        (
+            "409, the head moved",
+            kinded(
+                Some(409),
+                "Head branch was modified. Review and try the merge again.",
+                Other,
+            ),
+            "moved",
+        ),
+        (
+            "405",
+            kinded(Some(405), "Pull Request is not mergeable", Other),
+            "refused",
+        ),
+        (
+            "409, another reason",
+            kinded(Some(409), "Merge conflict", Other),
+            "refused",
+        ),
+        (
+            "a message with a control character",
+            kinded(Some(422), "bad\u{1b}[2Jthing", Other),
+            "refused",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, answer, want) in rows {
+        let (_t, cfg, protected) = m39();
+        let mut script = Script::good(&cfg);
+        script.merge = vec![answer, Ok(merged())];
+        let gh = script.fake(&cfg);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        let ok = match (&got, want) {
+            (
+                GateOutcome::MergeUnknown {
+                    pr,
+                    head_sha,
+                    detail,
+                },
+                "unknown",
+            ) => *pr == 12 && head_sha == HEAD && detail.contains("whether it merged is not known"),
+            (GateOutcome::NeedsOwner(OwnerReason::GithubError, d), "owner") => {
+                d.contains("was refused")
+            }
+            (GateOutcome::MovedAtMerge(d), "moved") => d.contains("PR #12 changed"),
+            (
+                GateOutcome::MergeRefused {
+                    pr,
+                    head_sha,
+                    detail,
+                },
+                "refused",
+            ) => *pr == 12 && head_sha == HEAD && !detail.contains('\u{1b}'),
+            _ => false,
+        };
+        if !ok {
+            bad.push(format!("{name}: {got:?}"));
+        }
+        if puts(&gh) != [fields("merge", HEAD)] {
+            bad.push(format!("{name}: not exactly one merge call"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A read that fails on an outage at the last poll is the gate's `Unreachable`, for the driver's
+/// capped wait; one that fails otherwise stays the owner's; and nothing is merged either way.
+#[test]
+fn outage_at_the_last_poll() {
+    use factoryctl::github::GhErrorKind::*;
+    for (kind, outage) in [
+        (Busy, true),
+        (Unreachable, true),
+        (Rejected, false),
+        (Other, false),
+    ] {
+        let (_t, cfg, protected) = m39();
+        let mut script = Script::good(&cfg);
+        script.files = kinded(Some(502), "Server Error", kind);
+        let gh = script.fake(&cfg);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match (&got, outage) {
+            (GateOutcome::Unreachable(t), true) => {
+                assert!(t.contains("reading the files of PR #12"), "{t}")
+            }
+            (GateOutcome::NeedsOwner(OwnerReason::GithubError, _), false) => {}
+            _ => panic!("{kind:?}: {got:?}"),
+        }
+        assert!(puts(&gh).is_empty());
+    }
 }

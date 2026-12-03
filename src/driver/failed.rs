@@ -88,6 +88,8 @@ struct Wait {
     resets_at: Option<i64>,
     /// The account error the session ended on, named when the cap is used up (review M4).
     error: Option<AccountError>,
+    /// For a `github` wait: what could not be read or written.
+    detail: String,
 }
 
 /// After session `run` ended as `end`, having taken `took` (on the monotonic clock): the
@@ -111,7 +113,9 @@ pub(super) fn after_failure(
             let minutes = reset_wait(now, *resets_at).unwrap_or(fallback);
             wait_out(
                 d,
-                run,
+                run.area,
+                run.n,
+                &mut run.rows.last_why,
                 status,
                 Wait {
                     why: WaitWhy::UsageLimit,
@@ -120,6 +124,7 @@ pub(super) fn after_failure(
                     minutes,
                     resets_at: *resets_at,
                     error: None,
+                    detail: String::new(),
                 },
             )
         }
@@ -130,7 +135,9 @@ pub(super) fn after_failure(
             run.rows.quick = 0;
             wait_out(
                 d,
-                run,
+                run.area,
+                run.n,
+                &mut run.rows.last_why,
                 status,
                 Wait {
                     why: WaitWhy::Service,
@@ -139,6 +146,7 @@ pub(super) fn after_failure(
                     minutes: fallback,
                     resets_at: None,
                     error: None,
+                    detail: String::new(),
                 },
             )
         }
@@ -154,7 +162,9 @@ pub(super) fn after_failure(
             // Perhaps a brief fault: the owner is told, and one more try follows the wait.
             wait_out(
                 d,
-                run,
+                run.area,
+                run.n,
+                &mut run.rows.last_why,
                 status,
                 Wait {
                     why: WaitWhy::Account,
@@ -163,6 +173,7 @@ pub(super) fn after_failure(
                     minutes: fallback,
                     resets_at: None,
                     error: Some(AccountError::AuthenticationFailed),
+                    detail: String::new(),
                 },
             )
         }
@@ -260,8 +271,14 @@ pub(super) fn used_up<T>(
 /// Waits `w` out, in slices of at most the fallback wait, each charged before it starts: the
 /// session given back first when it is not counted, in the same update as the first slice. A
 /// wait longer than what is left does not start.
-fn wait_out(d: &Driver, run: &mut Run, status: &mut DriverStatus, w: Wait) -> Step {
-    let area = run.area;
+fn wait_out(
+    d: &Driver,
+    area: &str,
+    session: u32,
+    last_why: &mut Option<WaitWhy>,
+    status: &mut DriverStatus,
+    w: Wait,
+) -> Step {
     let slice = fallback_minutes(d.cfg.sessions.wait_minutes);
     let first = slice.min(w.minutes);
     let cap = d.cfg.sessions.limit_wait_hours;
@@ -288,16 +305,17 @@ fn wait_out(d: &Driver, run: &mut Run, status: &mut DriverStatus, w: Wait) -> St
         return used_up(d, area, Some(w.minutes), before, w.resets_at, w.error);
     }
     let until = d.clock.now() + time::Duration::minutes(i64::try_from(w.minutes).unwrap_or(0));
-    let notify = run.rows.last_why.as_ref() != Some(&w.why);
-    run.rows.last_why = Some(w.why.clone());
+    let notify = last_why.as_ref() != Some(&w.why);
+    *last_why = Some(w.why.clone());
     let started = Event::SessionWaitStarted {
         area: area.to_string(),
-        session: run.n,
+        session,
         why: w.why.clone(),
         counted: !w.uncounted,
         kind: w.kind.clone(),
         until: Some(rfc3339(until)),
         left_minutes: left,
+        detail: w.detail.clone(),
     };
     let mut missed = if notify && !emit_as(d, started.clone(), Some(true))? {
         Some(started)
@@ -359,6 +377,42 @@ fn wait_out(d: &Driver, run: &mut Run, status: &mut DriverStatus, w: Wait) -> St
     Ok(())
 }
 
+/// A GitHub outage the driver met itself (0.2.0, Task 15): GitHub could not be reached, or was
+/// busy, past every try of a read (or a write whose result is unknown). The fallback wait,
+/// `why` `github`, charged to `area`'s cap like any other, notified unless the area's previous
+/// wait in this run was GitHub's too; the cap used up ends the run (`wait_used_up`). Nothing
+/// read before the wait is used after it: the caller starts again from the stop file and every
+/// read. `detail` says what failed.
+pub(super) fn github_wait(
+    d: &Driver,
+    area: &str,
+    last_why: &mut Option<WaitWhy>,
+    status: &mut DriverStatus,
+    detail: String,
+) -> Step {
+    // The area's last session, for the event: no session is given back.
+    let session = match Counts::load(d.paths) {
+        Ok(c) => c.used(area),
+        Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
+    };
+    wait_out(
+        d,
+        area,
+        session,
+        last_why,
+        status,
+        Wait {
+            why: WaitWhy::Github,
+            uncounted: false,
+            kind: None,
+            minutes: fallback_minutes(d.cfg.sessions.wait_minutes),
+            resets_at: None,
+            error: None,
+            detail,
+        },
+    )
+}
+
 /// `driver.json` shows no wait.
 fn waiting_over(d: &Driver, status: &mut DriverStatus) {
     status.waiting = None;
@@ -370,7 +424,7 @@ fn waiting_over(d: &Driver, status: &mut DriverStatus) {
 
 /// Sleeps `minutes`, looking at the watch and the stop file at least once a minute: a signal,
 /// `stop abort` or `stop session` ends the wait (and the run); `stop area` does not.
-fn pause(d: &Driver, area: &str, minutes: u64) -> Step<Option<RunEndReason>> {
+pub(super) fn pause(d: &Driver, area: &str, minutes: u64) -> Step<Option<RunEndReason>> {
     let mut left = Duration::from_secs(minutes.saturating_mul(60));
     while !left.is_zero() {
         let step = left.min(WATCH_STEP);
@@ -492,17 +546,19 @@ fn known_checks(d: &Driver) -> Vec<String> {
     names
 }
 
-/// The names of `lines`' failed checks (`✗ <name>: …`) that this config makes, in order.
+/// The names of `lines`' failed checks (`✗ <name> [<why>]: …`, or `✗ <name>: …` as before
+/// 0.2.0) that this config makes, in order.
 pub fn failed_checks(lines: &[String], known: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     for line in lines {
         let Some(rest) = line.strip_prefix("✗ ") else {
             continue;
         };
-        if let Some(k) = known
-            .iter()
-            .find(|k| rest == k.as_str() || rest.starts_with(&format!("{k}: ")))
-            && !found.contains(k)
+        if let Some(k) = known.iter().find(|k| {
+            rest == k.as_str()
+                || rest.starts_with(&format!("{k}: "))
+                || rest.starts_with(&format!("{k} ["))
+        }) && !found.contains(k)
         {
             found.push(k.clone());
         }
@@ -544,7 +600,9 @@ fn diagnose(d: &Driver, log: &std::path::Path) -> Step<(String, Option<Interrupt
                 )
             }
         }
-        Err(DoctorFailure::Failed(_)) => format!(
+        Err(
+            DoctorFailure::Failed(_) | DoctorFailure::Refused(_) | DoctorFailure::LateRefused(_),
+        ) => format!(
             "What else was checked: the build user's `doctor` could not be run: run `factoryctl \
              doctor {b}`"
         ),

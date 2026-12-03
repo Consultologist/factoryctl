@@ -255,6 +255,7 @@ fn behind_integration(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Opti
             .ok_or_else(|| GhError {
                 status: None,
                 message: "the comparison has no number \"behind_by\"".to_string(),
+                kind: crate::github::GhErrorKind::Other,
             }),
         Err(e) if e.status == Some(404) => Ok(None),
         Err(e) => Err(e),
@@ -271,6 +272,7 @@ fn last_commit(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<Comm
     let bad = |what: &str| GhError {
         status: None,
         message: format!("the branch of area {area} has no {what}"),
+        kind: crate::github::GhErrorKind::Other,
     };
     let commit = v.get("commit").ok_or_else(|| bad("commit"))?;
     let sha = str_of(commit, "sha", "a branch's commit")?.to_string();
@@ -352,6 +354,7 @@ fn integration_part(gh: &dyn Gh, cfg: &BuildConfig) -> IntegrationPart {
             .ok_or_else(|| GhError {
                 status: None,
                 message: format!("the comparison has no number \"{key}\""),
+                kind: crate::github::GhErrorKind::Other,
             })
     };
     let result = gh

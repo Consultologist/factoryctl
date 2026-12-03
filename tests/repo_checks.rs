@@ -214,6 +214,7 @@ fn ruleset_read_error_fails() {
         Err(GhError {
             status: Some(502),
             message: "bad gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     assert!(check_branch_rules(&f, &c).is_err());
@@ -369,6 +370,7 @@ fn hash_api_error_fails() {
         Err(GhError {
             status: Some(500),
             message: "boom".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     assert!(check_hash_algorithm(&f, &c).is_err());

@@ -12,12 +12,14 @@
 use std::collections::BTreeMap;
 
 use super::area::tried;
+use super::failed::github_wait;
 use super::{Driver, RETRY, Step, emit, interrupt, owner, owner_or_interrupt};
-use crate::events::{Event, OwnerReason};
+use crate::events::{Event, OwnerReason, WaitWhy};
 use crate::gate::receipt_ok;
 use crate::github::area::{area_head, issues_by_area, merged_area_pr, numbers};
 use crate::github::comments::{IssueLook, is_owner, look};
 use crate::session::Interrupt;
+use crate::state::DriverStatus;
 use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::comments::{AreaRecord, Change, Record, describe};
 
@@ -31,6 +33,9 @@ pub(super) enum Looked {
     },
     /// Stop for the owner, naming the area where it was found.
     Stop(String, OwnerReason, String),
+    /// GitHub could not be reached, or was busy, past every try (0.2.0, Task 15): nothing
+    /// saved; the caller waits it out within the area's cap and looks again.
+    Outage(String),
     /// Interrupted while reading again: nothing saved; the run obeys the interrupt.
     Interrupted(Interrupt),
 }
@@ -75,7 +80,10 @@ pub(super) fn look_all(d: &Driver, area: &str) -> Step<Looked> {
     let mut rereads = 0;
     loop {
         match look_once(d, &record) {
-            Err(e) => return Ok(Looked::Stop(area.to_string(), OwnerReason::GithubError, e)),
+            Err((e, true)) => return Ok(Looked::Outage(e)),
+            Err((e, false)) => {
+                return Ok(Looked::Stop(area.to_string(), OwnerReason::GithubError, e));
+            }
             Ok(Once::Stop { rereads: true, .. }) if rereads < REREADS => {
                 d.clock.sleep(RETRY);
                 if let Some(i) = d.clock.interrupted() {
@@ -118,13 +126,18 @@ pub(super) fn look_all(d: &Driver, area: &str) -> Step<Looked> {
     }
 }
 
+/// A failed GitHub read's text, and whether it is waited out.
+fn failed_read(what: String, e: &crate::github::GhError) -> (String, bool) {
+    (format!("{what}: {e}"), e.kind.waits())
+}
+
 /// One read of every area against `record`. A GitHub read that fails three times, a minute
-/// apart, is the `Err`.
-fn look_once(d: &Driver, record: &Record) -> Result<Once, String> {
+/// apart, is the `Err`, with whether it is an outage to wait out.
+fn look_once(d: &Driver, record: &Record) -> Result<Once, (String, bool)> {
     let (gh, cfg, clock) = (d.gh, d.cfg, d.clock);
     let owner = &cfg.gate.owner;
     let by_area = tried(clock, || issues_by_area(gh, cfg))
-        .map_err(|e| format!("finding the areas' issues: {e}"))?;
+        .map_err(|e| failed_read("finding the areas' issues".to_string(), &e))?;
     let mut next = Record::default();
     let mut looks = BTreeMap::new();
     let mut edited = Vec::new();
@@ -141,7 +154,7 @@ fn look_once(d: &Driver, record: &Record) -> Result<Once, String> {
         if let Some(i) = issue
             && i.labels.contains(&cfg.labels.built)
             && tried(clock, || merged_area_pr(gh, cfg, area))
-                .map_err(|e| format!("looking for a merged PR of area {area}: {e}"))?
+                .map_err(|e| failed_read(format!("looking for a merged PR of area {area}"), &e))?
                 .is_some()
         {
             continue;
@@ -158,8 +171,9 @@ fn look_once(d: &Driver, record: &Record) -> Result<Once, String> {
             continue;
         }
         let now = match issue {
-            Some(i) => tried(clock, || look(gh, cfg, i.number))
-                .map_err(|e| format!("reading the comments on issue #{}: {e}", i.number))?,
+            Some(i) => tried(clock, || look(gh, cfg, i.number)).map_err(|e| {
+                failed_read(format!("reading the comments on issue #{}", i.number), &e)
+            })?,
             None => IssueLook::default(),
         };
         match rec.compare(issue.map(|i| i.number), &now, owner) {
@@ -259,23 +273,40 @@ pub(super) enum Marked {
 
 /// The step after a session (or, at a run's start, after the last run's): the look, every area;
 /// after an exit of 0, the marking; then `after-session.json` is cleared. A stop found in the step
-/// ends the run with the file kept, so the next run does the step again.
-pub(super) fn after_step(d: &Driver, after: &AfterSession) -> Step<Marked> {
+/// ends the run with the file kept, so the next run does the step again. One step that resumes
+/// (0.2.0, Task 15, decision 8): an outage anywhere in it is waited out within the cap (charged to
+/// the step's area) and the step made again from its start, never the loop's top; nothing else
+/// runs until it is done. A stop or a signal during its wait ends the run with the file kept.
+pub(super) fn after_step(
+    d: &Driver,
+    after: &AfterSession,
+    status: &mut DriverStatus,
+    last_why: &mut Option<WaitWhy>,
+) -> Step<Marked> {
     let area = after.area.as_str();
-    let record = match look_all(d, area)? {
-        Looked::Clean { record, looks } => {
-            if after.exit == Some(0) {
-                Some((record, looks))
-            } else {
-                None
+    let marked = loop {
+        let record = match look_all(d, area)? {
+            Looked::Clean { record, looks } => {
+                if after.exit == Some(0) {
+                    Some((record, looks))
+                } else {
+                    None
+                }
             }
+            Looked::Outage(detail) => {
+                github_wait(d, area, last_why, status, detail)?;
+                continue;
+            }
+            Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
+            Looked::Interrupted(i) => return interrupt(d, i),
+        };
+        match record {
+            None => break Marked::NotFinished,
+            Some((record, looks)) => match mark(d, after, record, looks)? {
+                Ok(m) => break m,
+                Err(detail) => github_wait(d, area, last_why, status, detail)?,
+            },
         }
-        Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
-        Looked::Interrupted(i) => return interrupt(d, i),
-    };
-    let marked = match record {
-        None => Marked::NotFinished,
-        Some((record, looks)) => mark(d, after, record, looks)?,
     };
     if let Err(e) = after::clear(d.paths) {
         return owner(
@@ -291,19 +322,20 @@ pub(super) fn after_step(d: &Driver, after: &AfterSession) -> Step<Marked> {
 /// After an exit of 0 and a look that did not stop: the snapshot's comments that are still the
 /// same are marked read, when none was unread or the session left a valid receipt. A missing or
 /// wrong receipt is read again twice, a minute apart (GitHub may be slow to show the comment or
-/// the push), before it counts as missing.
+/// the push), before it counts as missing. A read that failed on an outage is the inner `Err`:
+/// the step waits and is made again.
 fn mark(
     d: &Driver,
     after: &AfterSession,
     mut record: Record,
     looks: BTreeMap<String, (u64, IssueLook)>,
-) -> Step<Marked> {
+) -> Step<Result<Marked, String>> {
     let area = after.area.as_str();
     if after.snapshot.unread().is_empty() {
-        return Ok(Marked::NotNeeded);
+        return Ok(Ok(Marked::NotNeeded));
     }
     let Some(issue) = after.snapshot.issue else {
-        return Ok(Marked::NotNeeded);
+        return Ok(Ok(Marked::NotNeeded));
     };
     let mut seen = looks
         .get(area)
@@ -316,24 +348,23 @@ fn mark(
             None => match tried(d.clock, || look(d.gh, d.cfg, issue)) {
                 Ok(l) => l.comments,
                 Err(e) => {
-                    return owner_or_interrupt(
-                        d,
-                        area,
-                        OwnerReason::GithubError,
-                        format!("reading the comments on issue #{issue} for the receipt: {e}"),
-                    );
+                    let what =
+                        format!("reading the comments on issue #{issue} for the receipt: {e}");
+                    if e.kind.waits() {
+                        return Ok(Err(what));
+                    }
+                    return owner_or_interrupt(d, area, OwnerReason::GithubError, what);
                 }
             },
         };
         let head = match tried(d.clock, || area_head(d.gh, d.cfg, area)) {
             Ok(h) => h,
             Err(e) => {
-                return owner_or_interrupt(
-                    d,
-                    area,
-                    OwnerReason::GithubError,
-                    format!("reading area {area}'s branch for the receipt: {e}"),
-                );
+                let what = format!("reading area {area}'s branch for the receipt: {e}");
+                if e.kind.waits() {
+                    return Ok(Err(what));
+                }
+                return owner_or_interrupt(d, area, OwnerReason::GithubError, what);
             }
         };
         if receipt_ok(
@@ -358,11 +389,11 @@ fn mark(
                     format!("the rulings read cannot be saved: {e}"),
                 );
             }
-            return Ok(Marked::Valid);
+            return Ok(Ok(Marked::Valid));
         }
         tries += 1;
         if tries > REREADS {
-            return Ok(Marked::Missing);
+            return Ok(Ok(Marked::Missing));
         }
         d.clock.sleep(RETRY);
         if let Some(i) = d.clock.interrupted() {

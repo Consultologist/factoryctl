@@ -126,6 +126,7 @@ fn bad(what: impl Into<String>) -> GhError {
     GhError {
         status: None,
         message: format!("the comments' read: {}", what.into()),
+        kind: crate::github::GhErrorKind::Other,
     }
 }
 
@@ -226,7 +227,8 @@ struct Page {
     events: Option<(Vec<Deletion>, Option<String>)>,
 }
 
-/// Reads one answer. Any `errors` is a failed read, whatever else it holds.
+/// Reads one answer. Any `errors` is a failed read, whatever else it holds, of the kind
+/// [`super::cli::graphql_kind`] gives them.
 fn page(answer: &Value, issue: u64) -> Result<Page, GhError> {
     if let Some(errors) = answer.get("errors")
         && !errors.is_null()
@@ -243,7 +245,15 @@ fn page(answer: &Value, issue: u64) -> Result<Page, GhError> {
                 .collect(),
             other => vec![other.to_string()],
         };
-        return Err(bad(format!("GitHub answered errors: {}", text.join("; "))));
+        // The errors decide whether the read is waited out (0.2.0, Task 15), whatever else the
+        // answer holds.
+        let kind = match errors {
+            Value::Array(list) => super::cli::graphql_kind(list),
+            _ => super::GhErrorKind::Other,
+        };
+        let mut e = bad(format!("GitHub answered errors: {}", text.join("; ")));
+        e.kind = kind;
+        return Err(e);
     }
     let found = answer
         .get("data")

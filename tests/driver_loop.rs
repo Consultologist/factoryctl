@@ -719,6 +719,7 @@ fn needs_owner_exits_3() {
                     Err(GhError {
                         status: Some(502),
                         message: "Bad Gateway".into(),
+                        kind: factoryctl::github::GhErrorKind::Other,
                     }),
                 );
             },
@@ -1336,8 +1337,9 @@ fn from_unknown_area_exits_5() {
     );
 }
 
-/// A merge that failed is given one poll and one more pass before a session: a merge that went
-/// through but failed in transport is then repaired, not given a session.
+/// A merge call that failed (here GitHub's own refusal, of kind `Other`) is given one poll and
+/// one fresh pass, never a session (0.2.0, Task 15): a merge that went through after all is then
+/// repaired.
 #[test]
 fn merge_failed_retried_once() {
     let w = world(&["07"]);
@@ -1350,6 +1352,7 @@ fn merge_failed_retried_once() {
         vec![Err(GhError {
             status: None,
             message: "timed out".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         })],
     );
     // The first pass reads the open PRs twice (area_pass, then the gate); the second pass
@@ -1383,9 +1386,10 @@ fn merge_failed_retried_once() {
     );
 }
 
-/// A merge that fails twice gets a session.
+/// A merge refused twice for the same head stops for the owner (0.2.0, Task 15, decision 18):
+/// one fresh pass between, and never a session because a merge failed.
 #[test]
-fn merge_failed_twice_gets_a_session() {
+fn merge_refused_twice_stops() {
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
@@ -1397,14 +1401,21 @@ fn merge_failed_twice_gets_a_session() {
         vec![Err(GhError {
             status: Some(405),
             message: "not mergeable".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         })],
     );
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     let got = run(&w, gh, &starter, &Parts::good(), None);
-    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
-    assert_eq!(starter.calls().len(), 1);
-    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(starter.calls().is_empty());
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::MergeRefused);
+    assert!(
+        detail.contains("not mergeable") && detail.contains("HTTP 405"),
+        "{detail}"
+    );
 }
 
 /// A failed notification is reported, never stops the run.
@@ -2690,6 +2701,7 @@ fn abort_cuts_every_wait_short() {
                 Err(GhError {
                     status: Some(502),
                     message: "Bad Gateway".into(),
+                    kind: factoryctl::github::GhErrorKind::Other,
                 }),
             );
         }),
@@ -2752,6 +2764,7 @@ fn abort_during_merge_retry() {
         vec![Err(GhError {
             status: Some(502),
             message: "Bad Gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         })],
     );
     w.clock.interrupt.set(Some(Interrupt::Abort));
@@ -2920,6 +2933,7 @@ fn abort_never_hides_a_merge() {
                 Err(GhError {
                     status: Some(502),
                     message: "Bad Gateway".into(),
+                    kind: factoryctl::github::GhErrorKind::Other,
                 }),
             );
             gate_passes(gh, cfg, "07", vec![merged_ok()]);
@@ -2943,6 +2957,7 @@ fn abort_never_hides_a_merge() {
                 Err(GhError {
                     status: Some(502),
                     message: "Bad Gateway".into(),
+                    kind: factoryctl::github::GhErrorKind::Other,
                 }),
             );
         }),
@@ -3023,6 +3038,7 @@ fn branch_head(gh: &mut FakeGh, sha: Option<&str>) {
             Err(GhError {
                 status: Some(404),
                 message: "Not Found".into(),
+                kind: factoryctl::github::GhErrorKind::Other,
             }),
         ),
     };
@@ -5600,5 +5616,943 @@ fn a_sign_in_failure_past_the_cap_is_named() {
     match last_event(&w) {
         Event::RunEnded { detail, .. } => assert!(!detail.contains("ended on"), "{detail}"),
         other => panic!("{other:?}"),
+    }
+}
+
+// ---- GitHub outages the driver meets itself (0.2.0, Task 15) ----
+
+use factoryctl::github::GhErrorKind;
+
+/// Which calls an outage hits, by `"<METHOD> <path>"` or `"GRAPHQL issue <n>"`.
+type Hit = fn(&str) -> bool;
+
+/// Another head of area 07's PR, pushed during an outage.
+const HEAD2: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+/// What GitHub answers while it is down, as `kind`.
+fn down_err(kind: GhErrorKind) -> GhError {
+    match kind {
+        GhErrorKind::Busy => GhError {
+            status: Some(502),
+            message: "Server Error".into(),
+            kind,
+        },
+        _ => GhError {
+            status: None,
+            message: "error connecting to api.github.com".into(),
+            kind,
+        },
+    }
+}
+
+/// A call as `Down` saw it: when, the method, and the path (`GRAPHQL issue <n>` for a comments'
+/// read).
+type Seen = (OffsetDateTime, Method, String);
+
+/// GitHub down, as `kind`, for the calls `hit` picks (`"<METHOD> <path>"`, or `"GRAPHQL issue
+/// <n>"`), from `from` until `until` on the fake clock; once it is back, `after` answers first
+/// (a PR that changed during the outage). Every call is logged with its time.
+struct Down<'a> {
+    inner: &'a dyn Gh,
+    clock: &'a FakeClock,
+    from: OffsetDateTime,
+    until: OffsetDateTime,
+    kind: GhErrorKind,
+    hit: Box<dyn Fn(&str) -> bool>,
+    after: Vec<(Method, String, Value)>,
+    seen: RefCell<Vec<Seen>>,
+}
+
+impl Down<'_> {
+    fn down(&self, what: &str) -> bool {
+        let now = self.clock.now();
+        now >= self.from && now < self.until && (self.hit)(what)
+    }
+}
+
+impl Gh for Down<'_> {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.seen
+            .borrow_mut()
+            .push((self.clock.now(), method, path.to_string()));
+        if self.down(&format!("{} {path}", method.as_str())) {
+            return Err(down_err(self.kind));
+        }
+        if self.clock.now() >= self.until
+            && let Some((_, _, v)) = self
+                .after
+                .iter()
+                .find(|(m, p, _)| *m == method && p == path)
+        {
+            return Ok(v.clone());
+        }
+        self.inner.call(method, path, fields)
+    }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        let what = format!("GRAPHQL issue {}", vars.number);
+        self.seen
+            .borrow_mut()
+            .push((self.clock.now(), Method::Get, what.clone()));
+        if self.down(&what) {
+            return Err(down_err(self.kind));
+        }
+        self.inner.comments_page(vars)
+    }
+}
+
+/// A run with GitHub as `gh` scripts it, down as `down` says: its end, and every call seen.
+#[allow(clippy::too_many_arguments)]
+fn run_down(
+    w: &World,
+    gh: &FakeGh,
+    kind: GhErrorKind,
+    hit: impl Fn(&str) -> bool + 'static,
+    hours: u64,
+    after: Vec<(Method, String, Value)>,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+) -> (RunEnd, Vec<Seen>) {
+    run_down_at(w, gh, kind, hit, 0, hours, after, starter, parts)
+}
+
+/// [`run_down`], GitHub going down `from_secs` after the start.
+#[allow(clippy::too_many_arguments)]
+fn run_down_at(
+    w: &World,
+    gh: &FakeGh,
+    kind: GhErrorKind,
+    hit: impl Fn(&str) -> bool + 'static,
+    from_secs: i64,
+    hours: u64,
+    after: Vec<(Method, String, Value)>,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+) -> (RunEnd, Vec<Seen>) {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh,
+        fake: gh,
+        sessions: &sessions,
+    };
+    let from = w.clock.now() + time::Duration::seconds(from_secs);
+    let down = Down {
+        inner: &staged,
+        clock: &w.clock,
+        from,
+        until: from + time::Duration::hours(hours as i64),
+        kind,
+        hit: Box::new(hit),
+        after,
+        seen: RefCell::new(Vec::new()),
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &down,
+        clock: &w.clock,
+        starter: &starter,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    let end = run_driver(&d, None);
+    (end, down.seen.into_inner())
+}
+
+/// PR #17's detail at `head`, as GitHub answers it (`merged` when given).
+fn pr17(cfg: &BuildConfig, head: &str, merged: Option<bool>) -> Value {
+    let mut v = json!({
+        "number": 17,
+        "draft": false,
+        "head": {"sha": head, "ref": "m39-area-07"},
+        "base": {"ref": cfg.integration_branch},
+        "labels": [{"name": cfg.labels.area}],
+        "changed_files": 2,
+        "merge_commit_sha": MERGE_SHA
+    });
+    if let Some(m) = merged {
+        v["merged"] = json!(m);
+    }
+    v
+}
+
+fn green() -> Value {
+    json!({"total_count": 1, "check_runs": [
+        {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+    ]})
+}
+
+/// The merge calls made, each with the head it named.
+fn puts_seen(gh: &FakeGh) -> Vec<String> {
+    gh.calls()
+        .into_iter()
+        .filter(|(m, p, _)| *m == Method::Put && p.ends_with("/merge"))
+        .map(|(_, _, f)| {
+            f.iter()
+                .find(|(k, _)| k == "sha")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn github_notices(parts: &Parts) -> usize {
+    parts
+        .notifier
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m)| m.contains("GitHub could not be reached"))
+        .count()
+}
+
+/// A night with GitHub down for six hours in one read after another, each waiting kind: no
+/// session, no merge, one notice; afterwards every check is made again, so the PR's new head
+/// (pushed during the outage) is the one merged, never the head read before it.
+#[test]
+fn github_outage_night() {
+    let reads: Vec<(&str, Hit)> = vec![
+        ("the look's issue list", |w| {
+            w.starts_with(&format!("GET {R}/issues?labels="))
+        }),
+        ("the open PR's list", |w| {
+            w.starts_with(&format!("GET {R}/pulls?state=open"))
+        }),
+        ("the gate's check runs", |w| {
+            w.starts_with(&format!("GET {R}/commits/"))
+        }),
+        ("the comments' read", |w| w == "GRAPHQL issue 47"),
+        ("the PR's detail", |w| w == format!("GET {R}/pulls/17")),
+    ];
+    let mut bad = Vec::new();
+    for (name, hit) in reads {
+        for kind in [GhErrorKind::Unreachable, GhErrorKind::Busy] {
+            let row = format!("{name}, {kind:?}");
+            let w = world(&["07"]);
+            let mut gh = FakeGh::new();
+            issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+            gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+            gh.on(
+                Method::Get,
+                &format!("{R}/commits/{HEAD2}/check-runs?per_page=100&page=1"),
+                Ok(green()),
+            );
+            let after = vec![(
+                Method::Get,
+                format!("{R}/pulls/17"),
+                pr17(&w.cfg, HEAD2, None),
+            )];
+            let starter = FakeStarter::new();
+            let parts = Parts::good();
+            let (got, seen) = run_down(&w, &gh, kind, hit, 6, after, &starter, &parts);
+            let until = parse_time("2026-11-23T18:00:00Z").unwrap();
+            if got != end(0, RunEndReason::Built) {
+                bad.push(format!("{row}: {got:?} {:?}", names(&w)));
+                continue;
+            }
+            if !starter.calls().is_empty() {
+                bad.push(format!("{row}: a session ran"));
+            }
+            if puts_seen(&gh) != [HEAD2] {
+                bad.push(format!("{row}: merges {:?}", puts_seen(&gh)));
+            }
+            let fresh_runs = seen.iter().any(|(t, m, p)| {
+                *t >= until && *m == Method::Get && p.contains(&format!("commits/{HEAD2}"))
+            });
+            if !fresh_runs {
+                bad.push(format!(
+                    "{row}: the checks were not read again after the outage"
+                ));
+            }
+            let ws = waits(&w);
+            if ws.is_empty() || ws.iter().any(|x| x.1 != WaitWhy::Github || !x.2) {
+                bad.push(format!("{row}: waits {ws:?}"));
+            }
+            if slept(&w) < Duration::from_secs(6 * 3600) {
+                bad.push(format!("{row}: slept only {:?}", slept(&w)));
+            }
+            if github_notices(&parts) != 1 {
+                bad.push(format!("{row}: {} notices", github_notices(&parts)));
+            }
+            if waited(&w, "07") == 0 {
+                bad.push(format!("{row}: nothing charged to the cap"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The tamper check's read of GitHub's tree, down for six hours: waited out the same way, then
+/// the session it was for.
+#[test]
+fn github_outage_in_the_tamper_check() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    // Three tries a pass (two minutes), then an hour: six passes fill six hours.
+    let mut answers: Vec<Result<Vec<String>, TamperFailure>> = (0..18)
+        .map(|_| {
+            Err(TamperFailure::Unreachable(
+                "cannot read branch main: down".into(),
+            ))
+        })
+        .collect();
+    answers.push(Ok(vec![]));
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(answers)),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(used(&w, "07"), 1);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 6, "{ws:?}");
+    assert!(ws.iter().all(|x| x.1 == WaitWhy::Github));
+    assert_eq!(github_notices(&parts), 1);
+}
+
+/// A refused login and an answer that cannot be read still stop the run, at once after their
+/// tries: no wait, no session, no merge.
+#[test]
+fn rejected_and_unreadable_stop() {
+    let rows: Vec<(&str, GhError)> = vec![
+        (
+            "a refused token",
+            GhError {
+                status: Some(401),
+                message: "Bad credentials".into(),
+                kind: GhErrorKind::Rejected,
+            },
+        ),
+        (
+            "a 403",
+            GhError {
+                status: Some(403),
+                message: "Resource not accessible by personal access token".into(),
+                kind: GhErrorKind::Rejected,
+            },
+        ),
+        (
+            "an unreadable answer",
+            GhError {
+                status: None,
+                message: "unparseable answer: expected value".into(),
+                kind: GhErrorKind::Other,
+            },
+        ),
+    ];
+    for (name, e) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &issues_path(&w.cfg), Err(e));
+        let starter = FakeStarter::new();
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::GithubError, "{name}");
+        assert!(waits(&w).is_empty(), "{name}");
+        assert!(starter.calls().is_empty(), "{name}");
+    }
+    // The tamper check's tree that cannot be read (not an outage): `github_error` as before.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Read(
+            "GitHub's tree of main is truncated".into(),
+        ))])),
+        ..Parts::good()
+    };
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::GithubError);
+    assert!(waits(&w).is_empty());
+}
+
+/// GitHub's waits and a failed session's are charged to the same cap: with two hours of it, a
+/// session that ended on an outage (an hour) and GitHub down for six hours leave room for one
+/// GitHub wait; the next does not start, and the run ends (`wait_used_up`, exit 4).
+#[test]
+fn outage_waits_share_the_cap() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = Timed::new(&w);
+    starter.push(200, 1, &failing(false, None, "server_error"));
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    // GitHub goes down for six hours once the session's wait is over.
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let from = w.clock.now() + time::Duration::seconds(200 + 3600);
+    let down = Down {
+        inner: &staged,
+        clock: &w.clock,
+        from,
+        until: from + time::Duration::hours(6),
+        kind: GhErrorKind::Unreachable,
+        hit: Box::new(|_| true),
+        after: vec![],
+        seen: RefCell::new(Vec::new()),
+    };
+    let counting = CountSessions {
+        inner: &starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &down,
+        clock: &w.clock,
+        starter: &counting,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    let got = run_driver(&d, None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(starter.calls.get(), 1);
+    let ws = waits(&w);
+    assert_eq!(
+        ws.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
+        [WaitWhy::Service, WaitWhy::Github]
+    );
+    assert_eq!(waited(&w, "07"), 120);
+}
+
+/// `stop session`, `stop abort` and a signal during a GitHub wait end the run within a minute,
+/// with no session; `stop area` does not.
+#[test]
+fn stop_in_a_github_wait() {
+    for (name, stop, signal, want) in [
+        (
+            "session",
+            Some(StopMode::Session),
+            false,
+            end(0, RunEndReason::StopSession),
+        ),
+        (
+            "abort",
+            Some(StopMode::Abort),
+            false,
+            end(0, RunEndReason::StopAbort),
+        ),
+        ("signal", None, true, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        // Down from the start; the stop comes during the first wait's third minute.
+        let paths = w.paths.clone();
+        let count = std::rc::Rc::new(Cell::new(0));
+        let c = count.clone();
+        let starter = FakeStarter::new();
+        let parts = Parts::good();
+        // Written at the first sleep (a try's minute): the wait that follows sees it within its
+        // first minute.
+        *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+            c.set(c.get() + 1);
+            if let Some(m) = stop {
+                write_stop(&paths, m).unwrap();
+            }
+        }));
+        if signal {
+            w.clock.interrupt.set(Some(Interrupt::Signal));
+        }
+        let (got, _) = run_down(
+            &w,
+            &gh,
+            GhErrorKind::Unreachable,
+            |_| true,
+            6,
+            vec![],
+            &starter,
+            &parts,
+        );
+        assert_eq!(got, want, "{name}: {:?}", names(&w));
+        assert!(starter.calls().is_empty(), "{name}");
+        // Within a minute of the stop: never the whole hour.
+        assert!(
+            slept(&w) < Duration::from_secs(10 * 60),
+            "{name}: {:?}",
+            slept(&w)
+        );
+        assert!(count.get() >= 1);
+    }
+}
+
+/// Task 11's night, with GitHub down too: sessions end on Claude's outage while GitHub cannot
+/// be reached between them. It waits, uses no sessions, and merges only after reading
+/// everything again.
+#[test]
+fn claude_and_github_both_down() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 3);
+    let starter = Timed::new(&w);
+    for i in 0..3 {
+        starter.push(200, 1, &outage(i));
+    }
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    // GitHub down from the first session's end for three hours.
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let from = w.clock.now() + time::Duration::seconds(200);
+    let until = from + time::Duration::hours(3);
+    let down = Down {
+        inner: &staged,
+        clock: &w.clock,
+        from,
+        until,
+        kind: GhErrorKind::Unreachable,
+        hit: Box::new(|_| true),
+        after: vec![],
+        seen: RefCell::new(Vec::new()),
+    };
+    let counting = CountSessions {
+        inner: &starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &down,
+        clock: &w.clock,
+        starter: &counting,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    let got = run_driver(&d, None);
+    let seen = down.seen.into_inner();
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 4);
+    // Every failed session given back: one used, by the session that worked.
+    assert_eq!(used(&w, "07"), 1);
+    let whys: Vec<WaitWhy> = waits(&w).iter().map(|x| x.1.clone()).collect();
+    assert!(
+        whys.contains(&WaitWhy::Service) && whys.contains(&WaitWhy::Github),
+        "{whys:?}"
+    );
+    // The merge only after GitHub was back, with the checks read after it.
+    let put = seen
+        .iter()
+        .find(|(_, m, p)| *m == Method::Put && p.ends_with("/merge"))
+        .expect("a merge call");
+    assert!(put.0 >= until);
+    assert!(seen.iter().any(|(t, m, p)| *t >= until
+        && *t <= put.0
+        && *m == Method::Get
+        && p.contains("/check-runs")));
+    // No session started while GitHub was down.
+    let started: Vec<OffsetDateTime> = events(&w)
+        .iter()
+        .filter(|e| matches!(e.event, Event::SessionStarted { .. }))
+        .map(|e| parse_time(&e.time).unwrap())
+        .collect();
+    assert!(
+        started.iter().all(|t| *t < from || *t >= until),
+        "{started:?}"
+    );
+}
+
+/// A merge call that failed as unreachable, busy or timed out (decision 12): one wait, then the
+/// PR is read back first. Merged with the approved head: marked built, as the gate's merge;
+/// merged with another head: `github_error`; not merged: every check of the gate again before a
+/// second merge call. Never a session.
+#[test]
+fn merge_outage() {
+    let failures: Vec<(&str, GhError)> = vec![
+        ("unreachable", down_err(GhErrorKind::Unreachable)),
+        ("busy", down_err(GhErrorKind::Busy)),
+        (
+            "timed out",
+            GhError {
+                status: None,
+                message: "gh did not finish in 120 s; whether the write was made is not known"
+                    .into(),
+                kind: GhErrorKind::Unreachable,
+            },
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, e) in failures {
+        for back in ["ours", "another", "not merged"] {
+            let row = format!("{name}, {back}");
+            let w = world(&["07"]);
+            let mut gh = FakeGh::new();
+            issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+            gate_passes(&mut gh, &w.cfg, "07", vec![Err(e.clone()), merged_ok()]);
+            // The gate reads the detail three times before its merge call; then the read back.
+            let pr = format!("{R}/pulls/17");
+            for _ in 0..2 {
+                gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+            }
+            let read_back = match back {
+                "ours" => pr17(&w.cfg, HEAD, Some(true)),
+                "another" => pr17(&w.cfg, HEAD2, Some(true)),
+                _ => pr17(&w.cfg, HEAD, Some(false)),
+            };
+            gh.on(Method::Get, &pr, Ok(read_back));
+            let starter = FakeStarter::new();
+            let got = run_keep(&w, &gh, &starter, &Parts::good());
+            let calls = gh.calls();
+            let puts: Vec<usize> = calls
+                .iter()
+                .enumerate()
+                .filter(|(_, (m, p, _))| *m == Method::Put && p.ends_with("/merge"))
+                .map(|(i, _)| i)
+                .collect();
+            if !starter.calls().is_empty() {
+                bad.push(format!("{row}: a session ran"));
+            }
+            let ws = waits(&w);
+            if ws.len() != 1 || ws[0].1 != WaitWhy::Github {
+                bad.push(format!("{row}: waits {ws:?}"));
+            }
+            if !wait_reasons(&w).contains(&"merge_unknown".to_string()) {
+                bad.push(format!("{row}: no merge_unknown"));
+            }
+            match back {
+                "ours" => {
+                    if got != end(0, RunEndReason::Built) || puts.len() != 1 {
+                        bad.push(format!("{row}: {got:?}, {} merges", puts.len()));
+                    }
+                    let built = events(&w).iter().any(|e| {
+                        e.event
+                            == Event::AreaBuilt {
+                                area: "07".into(),
+                                pr: 17,
+                                merge_sha: MERGE_SHA.into(),
+                                head_sha: HEAD.into(),
+                            }
+                    });
+                    let labelled = calls
+                        .iter()
+                        .any(|(m, p, _)| *m == Method::Post && p.ends_with("/issues/47/labels"));
+                    if !built || !labelled {
+                        bad.push(format!("{row}: not marked built"));
+                    }
+                }
+                "another" => {
+                    let (reason, detail) = owner_event(&w);
+                    if got != end(3, RunEndReason::Owner)
+                        || reason != OwnerReason::GithubError
+                        || !detail.contains("someone else merged it")
+                        || puts.len() != 1
+                    {
+                        bad.push(format!("{row}: {got:?} {reason:?} {detail}"));
+                    }
+                }
+                _ => {
+                    // The second merge call only after the files and the checks were read again.
+                    if got != end(0, RunEndReason::Built) || puts.len() != 2 {
+                        bad.push(format!("{row}: {got:?}, {} merges", puts.len()));
+                        continue;
+                    }
+                    let between = &calls[puts[0]..puts[1]];
+                    let reread = between.iter().any(|(_, p, _)| p.contains("/files?"))
+                        && between.iter().any(|(_, p, _)| p.contains("/check-runs?"));
+                    if !reread {
+                        bad.push(format!("{row}: merged again without every check"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Refused merges (decision 18): a 401 stops at once; a 405 twice for the same head stops
+/// (`merge_refused`, GitHub's message escaped); a 405 then a new head goes on; a 409 for a moved
+/// head is `changed`, then one fresh pass. No session in any of them.
+#[test]
+fn merge_refused_rows() {
+    let e = |status: u16, message: &str, kind: GhErrorKind| GhError {
+        status: Some(status),
+        message: message.into(),
+        kind,
+    };
+    // A 401: at once, one merge call.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(e(401, "Bad credentials", GhErrorKind::Rejected))],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::GithubError);
+    assert!(
+        detail.contains("merging PR #17") && detail.contains("refused"),
+        "{detail}"
+    );
+    assert_eq!(puts_seen(&gh).len(), 1);
+    assert!(starter.calls().is_empty());
+    assert!(w.clock.sleeps().is_empty());
+
+    // A 405 twice for the same head, its message holding a control character.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(e(
+            405,
+            "Base branch\u{1b}[31m policy",
+            GhErrorKind::Other,
+        ))],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::MergeRefused);
+    assert!(detail.contains("Base branch\\x1b[31m policy"), "{detail}");
+    assert_eq!(puts_seen(&gh).len(), 2);
+    assert!(starter.calls().is_empty());
+
+    // A 405, then a new head: the fresh pass merges it.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![
+            Err(e(
+                405,
+                "Required status check is expected",
+                GhErrorKind::Other,
+            )),
+            merged_ok(),
+        ],
+    );
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD2, None)));
+    gh.on(
+        Method::Get,
+        &format!("{R}/commits/{HEAD2}/check-runs?per_page=100&page=1"),
+        Ok(green()),
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(puts_seen(&gh), [HEAD, HEAD2]);
+    assert!(starter.calls().is_empty());
+
+    // A 409 for a moved head: `changed`, one fresh pass, merged.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![
+            Err(e(
+                409,
+                "Head branch was modified. Review and try the merge again.",
+                GhErrorKind::Other,
+            )),
+            merged_ok(),
+        ],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(wait_reasons(&w), ["changed"]);
+    assert_eq!(puts_seen(&gh).len(), 2);
+    assert!(starter.calls().is_empty());
+}
+
+/// The marking after an outage (R3-9): the label lands but its answer is lost; after the wait
+/// the issue's labels and comments are read, and only the comment is written, once;
+/// `area_built` is emitted. A comment whose answer was lost is never posted again.
+#[test]
+fn marking_after_an_outage() {
+    for lost in ["label", "comment"] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        let labels = format!("{R}/issues/47/labels");
+        let comments = format!("{R}/issues/47/comments");
+        let body = format!("Built: PR #17 merged as {MERGE_SHA} (head {HEAD}).");
+        // FakeGh repeats its last answer: the failures are scripted before the successes.
+        match lost {
+            "label" => {
+                for _ in 0..3 {
+                    gh.on(
+                        Method::Post,
+                        &labels,
+                        Err(down_err(GhErrorKind::Unreachable)),
+                    );
+                }
+                gh.on(Method::Post, &labels, Ok(json!([])));
+                gh.on(Method::Post, &comments, Ok(json!({"id": 1})));
+            }
+            _ => {
+                gh.on(Method::Post, &labels, Ok(json!([])));
+                gh.on(Method::Post, &comments, Err(down_err(GhErrorKind::Busy)));
+                gh.on(Method::Post, &comments, Ok(json!({"id": 1})));
+            }
+        }
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        // After the wait: the issue (labelled: the label landed) and its comments.
+        gh.on(
+            Method::Get,
+            &format!("{R}/issues/47"),
+            Ok(issue(&w.cfg, "07", &[&w.cfg.labels.built])),
+        );
+        let seen_comments = match lost {
+            "label" => json!([]),
+            _ => json!([{"id": 9, "body": body}]),
+        };
+        gh.on(
+            Method::Get,
+            &format!("{comments}?per_page=100&page=1"),
+            Ok(seen_comments),
+        );
+        let starter = FakeStarter::new();
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "{lost}: {:?}", names(&w));
+        let calls = gh.calls();
+        let count = |path: &str| {
+            calls
+                .iter()
+                .filter(|(m, p, _)| *m == Method::Post && p == path)
+                .count()
+        };
+        match lost {
+            "label" => {
+                assert_eq!(count(&labels), 3, "the label's three tries, none after");
+                assert_eq!(count(&comments), 1);
+            }
+            _ => {
+                assert_eq!(count(&labels), 1);
+                assert_eq!(count(&comments), 1, "never posted twice");
+            }
+        }
+        assert!(
+            events(&w)
+                .iter()
+                .any(|e| matches!(&e.event, Event::AreaBuilt { pr: 17, .. }))
+        );
+        assert_eq!(waits(&w).len(), 1);
+        assert_eq!(puts_seen(&gh).len(), 1);
+        assert!(starter.calls().is_empty());
+    }
+}
+
+/// One step after a session that resumes (decision 8): GitHub down for three hours from the
+/// moment a finished session (with a valid receipt) ends, in the step's look, in its comments'
+/// read, or in the branch's head for the receipt. The step waits and is made again; no merge
+/// call and no session until it is done; then the ruling is read and the area merges.
+#[test]
+fn after_session_resumes() {
+    let reads: Vec<(&str, Hit)> = vec![
+        ("the look's issue list", |w| {
+            w.starts_with(&format!("GET {R}/issues?labels="))
+        }),
+        ("the comments' read", |w| w == "GRAPHQL issue 47"),
+        ("the branch's head", |w| {
+            w == format!("GET {R}/git/ref/heads/m39-area-07")
+        }),
+    ];
+    for (name, hit) in reads {
+        let w = world(&["07"]);
+        let mut gh = ruled(&w);
+        comments_at(
+            &mut gh,
+            1,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        let starter = Timed::new(&w);
+        starter.push(600, 0, &worked());
+        let parts = Parts::good();
+        let (got, seen) = run_down_at(
+            &w,
+            &gh,
+            GhErrorKind::Unreachable,
+            hit,
+            600,
+            3,
+            vec![],
+            &starter,
+            &parts,
+        );
+        let until = parse_time("2026-11-23T15:10:00Z").unwrap();
+        assert_eq!(got, end(0, RunEndReason::Built), "{name}: {:?}", names(&w));
+        assert_eq!(starter.calls.get(), 1, "{name}");
+        let ws = waits(&w);
+        assert!(
+            !ws.is_empty() && ws.iter().all(|x| x.1 == WaitWhy::Github),
+            "{name}: {ws:?}"
+        );
+        let put = seen
+            .iter()
+            .find(|(_, m, p)| *m == Method::Put && p.ends_with("/merge"))
+            .expect("a merge");
+        assert!(put.0 >= until, "{name}: merged during the step");
+        let record = Record::load(&w.paths).unwrap();
+        assert!(
+            record.area("07").comments.iter().all(|k| k.read),
+            "{name}: the ruling is not read"
+        );
+        assert!(!w.paths.after_session().exists(), "{name}");
     }
 }

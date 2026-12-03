@@ -713,11 +713,13 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 
   | The run ended | What it means | What to do |
   |---|---|---|
-  | exit 4, `wait_used_up` | the area waited on limits, outages and sign-in retries for all of `limit_wait_hours`, across runs | look at the account's usage and the service's status; then raise `limit_wait_hours`, or `factoryctl grant wait <build> <area> --hours <n>`, and run again |
+  | exit 4, `wait_used_up` | the area waited on limits, outages (Claude's, and from 0.2.0, Task 15, GitHub's: `session_wait_started` with `why` `github`) and sign-in retries for all of `limit_wait_hours`, across runs | look at the account's usage and the service's status; then raise `limit_wait_hours`, or `factoryctl grant wait <build> <area> --hours <n>`, and run again |
   | exit 3, `claude_account`, `authentication_failed` | two sign-in failures in a row: the token was refused | a new token from `claude setup-token`, saved as the build's `claude-token` credential (each session loads it again), then run again |
   | exit 3, `claude_account`, `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `credits_required` | the Claude account refused the session | the Claude account: its organisation's settings, its standing, its billing or credits |
   | exit 3, `claude_account`, `model_not_found` | the model is not available to the account | the model named in the template's settings or in `sessions.claude_args` |
   | exit 3, `claude_account`, `cloud_credential_error` | the session tried a cloud provider | remove the provider's settings: a session should not use one at all |
+  | exit 3, `github_error` | a GitHub read or write that kept failing and is not an outage: a refused login, an answer that cannot be read, a merge refused as a login (`rejected`), or a PR found merged with a head the gate did not approve | the driver token (`factoryctl doctor <build>`) and GitHub's status; the PR, if one is named; then run again |
+  | exit 3, `merge_refused` | GitHub refused the gate's merge of the same head twice (its message in the detail) | the PR and the branch's rules on GitHub; then run again |
   | exit 3, `session_failing` | three quick failures in a row that named nothing (all counted) | the session logs (`factoryctl watch`) and the `doctor` checks the detail names; the rest of the area's sessions are kept |
 
   A new run tries at once: no reset time is kept between runs, so a limit fixed early (more usage

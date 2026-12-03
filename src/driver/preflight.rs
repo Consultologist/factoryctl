@@ -964,7 +964,7 @@ fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut F
     let cfg = p.cfg;
     match p.tamper.check() {
         Ok(_) => {}
-        Err(TamperFailure::Read(e)) => problems.push_transient(format!(
+        Err(TamperFailure::Read(e) | TamperFailure::Unreachable(e)) => problems.push_transient(format!(
             "The tamper check could not read {} from GitHub: {e}. This is a GitHub error, not a \
              change in the checkout: check GitHub's status and the driver token, then run again.",
             cfg.base_branch

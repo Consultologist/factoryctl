@@ -1389,6 +1389,7 @@ fn status_one_area_failing_does_not_stop_the_others() {
         Err(factoryctl::github::GhError {
             status: Some(502),
             message: "bad gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     let got = status_json(&fx, gh2);
@@ -2225,6 +2226,7 @@ fn text_views_never_print_a_control_character_from_outside() {
         Err(factoryctl::github::GhError {
             status: Some(500),
             message: format!("boom {OSC}"),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
@@ -2248,6 +2250,7 @@ fn text_views_never_print_a_control_character_from_outside() {
         Err(factoryctl::github::GhError {
             status: Some(500),
             message: format!("boom {OSC}"),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     let text = rulings_out(&fx, &gh, Ok(false), Some("03"));
@@ -2962,6 +2965,7 @@ fn compare_error_gh(fx: &Fx) -> FakeGh {
         Err(factoryctl::github::GhError {
             status: Some(500),
             message: "compare boom".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     gh

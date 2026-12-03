@@ -528,7 +528,10 @@ fn doctor_watched_rows() {
     let (path, handle) = serve(t.path(), b"factoryctl: refused not yours\n");
     let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
     handle.join().unwrap();
-    assert!(matches!(run.result, Err(DoctorFailure::Failed(e)) if e.contains("not yours")));
+    assert_eq!(
+        run.result,
+        Err(DoctorFailure::Refused("not yours".to_string()))
+    );
 
     // Silent after `ready`: timed out at the limit; and the watch saying `abort`.
     for (watch, want) in [

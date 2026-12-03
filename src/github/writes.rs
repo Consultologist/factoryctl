@@ -92,7 +92,8 @@ pub fn ensure_integration_branch(gh: &dyn Gh, cfg: &BuildConfig) -> Result<bool,
 /// Labels the area's issue as built, then comments
 /// `Built: PR #<pr> merged as <merge_sha> (head <head_sha>).` The
 /// label is tried up to three times, a minute apart (adding it again changes nothing); the
-/// comment once, since a second try could post it twice.
+/// comment once, since a second try could post it twice: after a failure that is an outage, the
+/// driver finishes it with [`mark_missing`] (0.2.0, Task 15, R3-9).
 pub fn mark_built(
     gh: &dyn Gh,
     clock: &dyn Clock,
@@ -101,6 +102,29 @@ pub fn mark_built(
     pr: u64,
     merge_sha: &str,
     head_sha: &str,
+) -> Result<(), GhError> {
+    add_built_label(gh, clock, cfg, issue)?;
+    let base = format!("{}/issues/{issue}", repo(cfg));
+    let body = built_body(pr, merge_sha, head_sha);
+    gh.call(
+        Method::Post,
+        &format!("{base}/comments"),
+        &[("body", body.as_str())],
+    )?;
+    Ok(())
+}
+
+/// The "Built:" comment's body.
+fn built_body(pr: u64, merge_sha: &str, head_sha: &str) -> String {
+    format!("Built: PR #{pr} merged as {merge_sha} (head {head_sha}).")
+}
+
+/// The built label on issue `issue`, tried up to three times, a minute apart.
+fn add_built_label(
+    gh: &dyn Gh,
+    clock: &dyn Clock,
+    cfg: &BuildConfig,
+    issue: u64,
 ) -> Result<(), GhError> {
     let base = format!("{}/issues/{issue}", repo(cfg));
     let mut tries = 1;
@@ -119,12 +143,53 @@ pub fn mark_built(
         }
         tries += 1;
     }
-    let body = format!("Built: PR #{pr} merged as {merge_sha} (head {head_sha}).");
-    gh.call(
-        Method::Post,
-        &format!("{base}/comments"),
-        &[("body", body.as_str())],
-    )?;
+    Ok(())
+}
+
+/// The marking finished after an outage (0.2.0, Task 15, R3-9): issue `issue`'s labels and
+/// comments are read, and only what is missing is written: the built label (tried as
+/// [`mark_built`] tries it), then the "Built:" comment, unless a comment with exactly its text is
+/// there already. A comment is never posted again blindly.
+pub fn mark_missing(
+    gh: &dyn Gh,
+    clock: &dyn Clock,
+    cfg: &BuildConfig,
+    issue: u64,
+    pr: u64,
+    merge_sha: &str,
+    head_sha: &str,
+) -> Result<(), GhError> {
+    let base = format!("{}/issues/{issue}", repo(cfg));
+    let v: Value = gh.call(Method::Get, &base, &[])?;
+    if v.get("number").and_then(Value::as_u64) != Some(issue) {
+        return Err(err(format!(
+            "reading issue #{issue}: GitHub answered another issue"
+        )));
+    }
+    let labels = v
+        .get("labels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err(format!("issue #{issue}'s answer has no labels")))?;
+    let labelled = labels.iter().any(|l| {
+        l.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case(&cfg.labels.built))
+    });
+    if !labelled {
+        add_built_label(gh, clock, cfg, issue)?;
+    }
+    let body = built_body(pr, merge_sha, head_sha);
+    let comments = get_all(gh, &format!("{base}/comments"), None)?;
+    let posted = comments
+        .iter()
+        .any(|c| c.get("body").and_then(Value::as_str) == Some(body.as_str()));
+    if !posted {
+        gh.call(
+            Method::Post,
+            &format!("{base}/comments"),
+            &[("body", body.as_str())],
+        )?;
+    }
     Ok(())
 }
 
