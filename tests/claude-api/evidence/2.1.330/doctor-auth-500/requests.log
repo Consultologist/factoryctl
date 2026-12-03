@@ -1,0 +1,2 @@
+0.7s GET /api/claude_code/settings settings-mode=500
+0.7s GET /api/claude_code/policy_limits settings-mode=500

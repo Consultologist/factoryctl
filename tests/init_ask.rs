@@ -7,7 +7,7 @@ use factoryctl::init::config_ask;
 use factoryctl::init::install::{Installed, Target};
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The M39 answers, keyed by question key. A multi-line answer carries its own terminator.
 fn m39() -> BTreeMap<String, String> {
@@ -37,6 +37,7 @@ fn m39() -> BTreeMap<String, String> {
         ("labels.built", "m39-built"),
         ("labels.needs_decision", "needs-decision"),
         ("gate.owner", "owner"),
+        ("gate.session_account", "session-bot"),
         ("gate.required_checks", "test\n\n"),
         ("gate.accepted_conclusions", "success\nskipped\nneutral\n\n"),
         ("gate.merge_method", "merge"),
@@ -47,6 +48,7 @@ fn m39() -> BTreeMap<String, String> {
         ("guard.plugins", "superpowers@claude-plugins-official\n\n"),
         ("sessions.max_sessions", "8"),
         ("sessions.wait_minutes", "60"),
+        ("sessions.limit_wait_hours", "192"),
         ("sessions.claude_args", "\n"),
         (
             "home.credentials",
@@ -61,6 +63,9 @@ fn m39() -> BTreeMap<String, String> {
         ),
         ("home.binds", "/home/builder/Projects\n\n"),
         ("home.read_only_binds", "\n"),
+        ("home.uses_playwright", "no"),
+        // Asked only after `yes`.
+        ("home.playwright_browsers_path", "/opt/ms-playwright"),
         (
             "content_repositories",
             "Consultologist/consultologist-package-format = /home/builder/Projects/consultologist-package-format\n\
@@ -73,7 +78,7 @@ fn m39() -> BTreeMap<String, String> {
         ("notify.silent_hours", "6"),
         (
             "doctor.checks",
-            "Playwright browser\nls -d ~/.cache/ms-playwright/chromium_headless_shell-*\n\
+            "playwright-browser\nls -d ~/.cache/ms-playwright/chromium_headless_shell-*\n\
              copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup\n\n",
         ),
         ("paths.state", ""),
@@ -88,12 +93,14 @@ fn m39() -> BTreeMap<String, String> {
 /// answers lack is a test error. `skip` leaves a key out of the script.
 fn script(build: &str, answers: &BTreeMap<String, String>) -> String {
     let mut s = String::new();
-    let asked_ntfy = answers.get("notify.method").map(String::as_str) == Some("ntfy");
     for q in questions(build) {
         if q.fixed {
             continue;
         }
-        if q.key.starts_with("notify.") && q.key != "notify.method" && !asked_ntfy {
+        // Asked only after its answer (the ntfy fields, the Playwright path).
+        if let Some((key, want)) = q.only_if
+            && answers.get(key).map(String::as_str) != Some(want)
+        {
             continue;
         }
         let a = answers
@@ -160,6 +167,7 @@ fn required_paths() -> Vec<Vec<&'static str>> {
             "gate",
             vec![
                 "owner",
+                "session_account",
                 "required_checks",
                 "accepted_conclusions",
                 "merge_method",
@@ -171,7 +179,12 @@ fn required_paths() -> Vec<Vec<&'static str>> {
         ("guard", vec!["forbid_commands", "plugins"]),
         (
             "sessions",
-            vec!["max_sessions", "wait_minutes", "claude_args"],
+            vec![
+                "max_sessions",
+                "wait_minutes",
+                "limit_wait_hours",
+                "claude_args",
+            ],
         ),
         ("home", vec!["credentials", "binds", "read_only_binds"]),
         (
@@ -789,12 +802,17 @@ fn hostile_characters_are_stored_as_typed_and_quoted() {
         "home.read_only_binds".into(),
         format!("/home/builder/tools = {source}\n\n"),
     );
+    // A hostile name is asked again (0.2.0, Task 15: a check's name reaches events and notices).
     a.insert(
         "doctor.checks".into(),
-        format!("a \"name\" $(x)\n{command}\n{fix}\n\n"),
+        format!("a \"name\" $(x)\nsafe-name\n{command}\n{fix}\n\n"),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
     let r = r.unwrap_or_else(|e| panic!("{e}\n{}", out));
+    assert!(
+        out.contains("must be 1 to 40 characters of a-z, 0-9 and -"),
+        "{out}"
+    );
     let text = render("m39", &r);
     let table: toml::Table = text.parse().unwrap();
     assert_eq!(
@@ -803,7 +821,7 @@ fn hostile_characters_are_stored_as_typed_and_quoted() {
         "{text}"
     );
     let check = &table["doctor"]["checks"][0];
-    assert_eq!(check["name"].as_str(), Some("a \"name\" $(x)"));
+    assert_eq!(check["name"].as_str(), Some("safe-name"));
     assert_eq!(check["command"].as_str(), Some(command));
     assert_eq!(check["fix"].as_str(), Some(fix));
     // The file holds each value inside one TOML string (a literal one here), so no quote ends
@@ -859,4 +877,158 @@ fn duplicate_and_bad_credential_ids_asked_again() {
             "{want}"
         );
     }
+}
+
+/// The Playwright question (the owner, 2026-12-02): yes/no with no default; `yes` asks the path,
+/// checked by the config loader's rule (a bad one asked again); `no` writes no key.
+#[test]
+fn playwright_asked_only_on_yes() {
+    // No: the key is absent.
+    let text = render_m39();
+    assert!(!text.contains("playwright_browsers_path"), "{text}");
+    let c = parse_build("m39", &text, Path::new("x")).unwrap();
+    assert_eq!(c.home.playwright_browsers_path, None);
+    // Yes and a good path: written, and the config loads with it.
+    let mut a = m39();
+    a.insert("home.uses_playwright".into(), "yes".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    let text = render("m39", &r.unwrap());
+    assert!(
+        text.contains("playwright_browsers_path = \"/opt/ms-playwright\""),
+        "{text}"
+    );
+    let c = parse_build("m39", &text, Path::new("x")).unwrap();
+    assert_eq!(
+        c.home.playwright_browsers_path,
+        Some(PathBuf::from("/opt/ms-playwright"))
+    );
+    // Yes and bad paths: each explained and asked again, then a good one taken.
+    for bad in [
+        "opt/ms-playwright",
+        "/home/builder/.cache/ms-playwright",
+        "/opt/../tmp/x",
+        "/opt/ms playwright",
+    ] {
+        let mut a = m39();
+        a.insert("home.uses_playwright".into(), "yes".into());
+        a.insert(
+            "home.playwright_browsers_path".into(),
+            format!("{bad}\n/opt/ms-playwright"),
+        );
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        let text = render("m39", &r.unwrap_or_else(|e| panic!("{bad}: {e}")));
+        assert!(
+            out.contains("home.playwright_browsers_path"),
+            "{bad}: no reason given:\n{out}"
+        );
+        assert!(
+            text.contains("playwright_browsers_path = \"/opt/ms-playwright\""),
+            "{bad}: {text}"
+        );
+    }
+    // No default: an empty answer to the yes/no question is asked again.
+    let mut a = m39();
+    a.insert("home.uses_playwright".into(), "\nno".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(r.is_ok(), "{out}");
+    assert!(out.contains("An answer is needed."), "{out}");
+}
+
+/// 0.2.0, Task 14: the sessions' account must be a GitHub login and never the owner's (in any
+/// letters); an issue title prefix must not end with {area} nor follow it with a letter, digit,
+/// `_` or `-`. Each is asked again.
+#[test]
+fn session_account_and_title_prefix_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "gate.session_account".into(),
+        "OWNER\nbad--name\nsession-bot".into(),
+    );
+    a.insert(
+        "areas.issue_title_prefix".into(),
+        "Area {area}\nArea {area}-x\nArea {area}:".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap();
+    assert_eq!(
+        r.get("gate.session_account").and_then(|v| v.as_str()),
+        Some("session-bot")
+    );
+    assert_eq!(
+        r.get("areas.issue_title_prefix").and_then(|v| v.as_str()),
+        Some("Area {area}:")
+    );
+    for want in [
+        "is the owner's account",
+        "is not a GitHub login",
+        "must not end with {area}",
+        "the character after {area}",
+    ] {
+        assert!(out.contains(want), "no {want:?} in {out}");
+    }
+}
+
+/// `sessions.limit_wait_hours` (0.2.0, Task 11): no default; 0, 721 and text asked again; 1 and
+/// 720 taken.
+#[test]
+fn limit_wait_hours_asked_within_its_bounds() {
+    let mut a = m39();
+    a.insert(
+        "sessions.limit_wait_hours".into(),
+        "0\n721\neight days\n1".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap()
+            .get("sessions.limit_wait_hours")
+            .and_then(|v| v.as_integer()),
+        Some(1)
+    );
+    assert_eq!(
+        out.matches("The number must be from 1 to 720.").count(),
+        2,
+        "{out}"
+    );
+    assert!(
+        out.contains("\"eight days\" is not a whole number."),
+        "{out}"
+    );
+    a.insert("sessions.limit_wait_hours".into(), "720".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap()
+            .get("sessions.limit_wait_hours")
+            .and_then(|v| v.as_integer()),
+        Some(720)
+    );
+    // No default: Enter alone is asked again.
+    a.insert("sessions.limit_wait_hours".into(), "\n192".into());
+    let (r, _) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap()
+            .get("sessions.limit_wait_hours")
+            .and_then(|v| v.as_integer()),
+        Some(192)
+    );
+}
+
+/// A check's fix with a control character in it (a pasted tab) is asked again (0.2.0, Task 15,
+/// review M4): the config written is one `run` loads.
+#[test]
+fn a_check_fix_with_a_control_character_is_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "doctor.checks".into(),
+        "x-check\ntrue\nfix\tit\nfix it\n\n".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap_or_else(|e| panic!("{e}\n{}", out));
+    assert!(
+        out.contains("must be one line, with no control character"),
+        "{out}"
+    );
+    let text = render("m39", &r);
+    let table: toml::Table = text.parse().unwrap();
+    assert_eq!(table["doctor"]["checks"][0]["fix"].as_str(), Some("fix it"));
+    assert!(parse_build("m39", &text, Path::new("x")).is_ok());
 }

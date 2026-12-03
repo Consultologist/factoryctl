@@ -33,11 +33,22 @@ itself. The other ways were weighed and not chosen:
 
 A plain account with no sudo is the simplest of the three and gives the least away.
 
+**One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's Task
+8).** `/etc/factoryctl/builds` holds one config: with a second, `run` stops (exit 3), the root
+step refuses every session, the guard refuses every call and `doctor` fails `one build`
+([05](05-configuration.md)). **A config changes only when no build runs.** Across configs (E3), an
+account is never the driver user of one and the build user of another, and no build user is
+shared; and the build user is never in `factoryctl-drivers` nor shares a group with `<driver>`
+(the primary groups included): `run` and the root step refuse it at every session, naming the
+`sudo gpasswd -d` that ends it (R2-8). The driver reads the checkouts through the ACL below, never
+through a group. Several builds on one server are a later release's
+([`TODO/2026-12-01-several-builds.md`](../TODO/2026-12-01-several-builds.md)).
+
 | Account | Purpose | Rights |
 |---|---|---|
 | `<admin>` | you, administering the server | sudo **with a password**; SSH with key + password + TOTP |
-| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `stage`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant`, `stage` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; no SSH from outside; **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (the sessions' configuration, the template, and the repositories' `.git` are read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
-| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; no SSH from outside; **no lingering** (new: herdr moves to `<driver>`, and without a user service manager a session cannot leave a lasting service behind); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
+| `<driver>` (new) | runs the driver (`factoryctl run`, `stop`, `grant`, `stage`, `accept`, `log`, `watch`, `events`, `status`, `rulings`, `doctor`; `stop`, `grant`, `stage` and `accept` refuse any other user) and the terminal multiplexer | **no sudo, no password**; SSH from `localhost` only, with its key (the owner's terminal, see [SSH](#ssh)); **lingering**; in the `factoryctl-drivers` group (may open the session socket); **read** access to `<builder>`'s checkouts and worktrees (the sessions' configuration, the template, and the repositories' `.git` are read by the session service's root step instead); the driver token. No deploy keys, no signing key, no Claude Code login |
+| `<builder>` | runs the sessions (started by the session service) | **no sudo, no password**; **no SSH at all** (maintenance through `machinectl shell <builder>@` from the admin, see [SSH](#ssh)); **no lingering and no user manager** (new: herdr moves to `<driver>`; `doctor`, `run` and the root step refuse while `<builder>` lingers or `user@<uid>.service` runs, and the session unit keeps every session away from any user manager, the system bus and other processes: [06](06-safety.md#no-user-manager-no-system-bus-no-other-process-020-task-17)); its checkouts, in the persistent folders. The deploy keys, the signing key, the Claude Code token and the session token are root's (plan 3c), and reach only its sessions |
 
 ```bash
 sudo factoryctl init accounts <build>             # makes both accounts, locks them, sets the group and lingering
@@ -88,7 +99,19 @@ cannot read a file of a checkout, the tamper check fails and the build stops: it
 `sudo` (polkit asks for `<admin>`'s password). The package is `systemd-container`. Log out of a
 `<builder>` shell before the next session: the driver refuses to start one while any `<builder>`
 process runs ([06](06-safety.md#1-two-users-the-driver-and-the-sessions)). A login of the owner's as
-`<builder>` (or any process of it) stops the build before the next session: log out first.
+`<builder>` (or any process of it) stops the build before the next session: log out first. **A
+login as `<builder>` starts its user manager** (`user@<uid>.service`, through `pam_systemd`), which
+`run` and the root step then refuse (`user_manager`, 0.2.0): never log in as `<builder>` while a
+build runs, and after a login log out and end the manager with `sudo loginctl terminate-user
+<builder>` (`doctor`'s `user manager` row shows when it still runs). Lingering for `<builder>` is
+refused the same way (`sudo loginctl disable-linger <builder>`). *To verify* on the server, by
+reading its PAM file only, never by trying: whether `sudo -u <builder>` (sudo-rs) opens a
+`pam_systemd` session too (`grep -r pam_systemd /etc/pam.d/` and the `include` lines of
+`/etc/pam.d/sudo`). In the test container (Ubuntu 26.04, 2026-12-02), `pam_systemd` is in
+`common-session` (and `runuser-l`); `/etc/pam.d/sudo` includes `common-session-noninteractive`, which
+does not have it, while `/etc/pam.d/sudo-i` and `/etc/pam.d/su` include `common-session`: so there
+`sudo -u <builder>` would open no user manager, and `sudo -i -u <builder>` and `su <builder>` would
+(whether sudo-rs uses `sudo-i` for `-i` is *to verify* too).
 `hidepid` must not hide pid 1 from `<driver>`: the driver reads `/proc` to find `<builder>`'s
 processes, and a check that cannot tell stops the build (`stray_process`).
 
@@ -255,10 +278,12 @@ baseline and prints what changed. It reads no network and runs nothing it reads.
 | What it should give | Tested (2026-11-21, Ubuntu 26.04, systemd 259) |
 |---|---|
 | only `factoryctl-drivers` can connect, so a session (as `<builder>`) cannot start a session | the socket is `srw-rw---- root factoryctl-drivers`; a connection as `<builder>`: `Permission denied`; as `<driver>`: accepted |
+| the owner's unread rulings reach `claude` whole, and only on its stdin (0.2.0, Task 16) | `tests/container/run.sh` (U1 to U3, R6): the stub `claude` prints the SHA-256 and length of its stdin, never its text: with a request carrying rulings (a newline, quotes, a request line, an exit line and non-ASCII among their texts), the hash and length of the rulings' JSON, and the prompt's rulings paragraph; without, an empty stdin and no paragraph; through the real driver (R6), the hash of the unread ruling's JSON, and `stop abort` still ends that session, leaving no process of `<builder>` |
+| only the build's own driver user (or root, for `doctor`) is served (0.2.0, Task 16) | **2026-12-02**, Ubuntu 26.04, systemd 259.9, the unit with all its settings and a probe in place of `factoryctl`: `SO_PEERCRED` on the connection gave the connecting user's id (`<driver>`'s, a second driver user's, root's) in the root step (`ExecStartPre=+`, as root) and in the wrapper (as `<builder>`, its PID namespace's process 1; the peer's pid reads 0 there, being outside the namespace). In `tests/container/run.sh` (P1 to P3): another build's driver user in `factoryctl-drivers` is refused by the root step, with an accept request pending (it stays, the baseline is unchanged) and the stub never runs; root's `session` request is refused by the wrapper |
 | the session starts from the service's environment, never the driver's (no token leaks) | the driver connected with a `DRIVER_TOKEN` in its own environment; the session saw none, and saw `HOME=/home/<builder>`, `USER`, `LOGNAME`, `SHELL` and the `PATH` the unit sets |
 | every process a session leaves (`nohup`, `setsid`, a double fork) is stopped when it ends | the session started three such processes; none was left when it ended, nor its service instance |
 | a session cannot leave its control group | writing its process id to the root cgroup's or `user.slice`'s `cgroup.procs`: `Permission denied` |
-| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` failed, and `user@<uid>.service` stayed inactive |
+| a session cannot start a user service that outlives it | with no lingering and no login, `systemd-run --user` failed, and `user@<uid>.service` stayed inactive. **Not enough** (2026-12-01): a session could turn lingering on itself, or use a manager a login started; closed in 0.2.0 by the unit's three lines ([below](#no-user-manager-and-no-system-bus-in-a-session)) |
 | the sandbox holds, and leaves the home writable | `/etc` and `/usr/local` not writable, `/home/<builder>` writable, `/var/lib/factoryctl/` not writable, a private `/tmp`. *Still to try with a real build*: .NET, Playwright, Claude Code and git under it (add `ReadWritePaths=` where they write) |
 | the root step runs as root, outside the sandbox (`PrivateTmp=`, `ProtectSystem=`; the mounts of plan 3c do apply to it, above), and only it | the `ExecStartPre=+` step ran as `root` (uid 0), read a `0600` file of `<builder>`'s, wrote the baseline under `/var/lib/factoryctl/`, and saw the real `/tmp`; the session itself ran as `<builder>` |
 | a refusing root step stops the session | the root step exited 3: its message reached the driver, the connection closed, and the session never started ("Control process exited, status=3") |
@@ -276,10 +301,20 @@ itself.
 
 ### User namespaces stay restricted
 
-Where an ordinary user can make a user namespace, a session can cover `/etc/claude-code` with an
-empty folder of its own. A second `claude` started there would not see the managed settings, and so
-would run without the guard (the cover was tried in a container with plain commands on 2026-11-30,
-not with Claude Code). Ubuntu can restrict this. Check it on the server, as any user (it only reads):
+From 0.2.0 the session unit has `RestrictNamespaces=~user`: a session, and everything it starts,
+cannot make a user namespace. Without it, where an ordinary user can make one, a session can cover
+`/etc/claude-code` (where its unit shows the build's own managed settings) with an empty folder of
+its own, and a second `claude` started there would not see the managed settings, so it would run
+without the guard (tried in a container with plain commands, 2026-11-30). The line closes this one
+way; any code a session runs could still try another, so the users, the tokens, the gate and the
+rulesets stay the main protection ([06](06-safety.md#the-other-ways-out-of-the-unit-re-checked-2026-12-02-020-task-7)).
+
+**What cannot work in a session because of it:** anything that needs a user namespace, such as
+Chromium's own sandbox (`--no-sandbox` is then needed), rootless containers and `bubblewrap`. There
+is no way to allow them for one build; that would be a separate decision.
+
+The server's own setting is a second layer, and stays. Ubuntu can restrict user namespaces for every
+account. Check it on the server, as any user (it only reads):
 
 ```sh
 sysctl kernel.apparmor_restrict_unprivileged_userns
@@ -294,9 +329,36 @@ A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`; the build server s
 - **Never set it to `0` to make a program work,** such as Chromium's sandbox: that weakens every
   account.
 
-`1` does not prove that the cover fails: an AppArmor profile can still allow namespaces to the
-programs it names. *To verify* from inside a real session. No `doctor` row reads the setting. From
-0.1.1, `factoryctl setup` prints the check in its step "The session units" (0.1.0 does not).
+`1` does not prove that the setting alone stops a cover: an AppArmor profile can still allow
+namespaces to the programs it names (an `aa-exec` profile, a container manager such as LXD: *to verify* against Ubuntu's
+own wording, which was not found on 2026-12-02; its announcement of 9 October 2023,
+`https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces`, says "unprivileged
+processes will only be able to create user namespaces if they are confined"). With the
+unit's line it no longer decides this one way (the unit's own text is compared by `doctor`'s `units`
+row). *To verify* on the server, in a real session. No `doctor` row reads the setting.
+`factoryctl setup` prints the check at the start of its step "The session units" (0.2.0).
+
+### No user manager and no system bus in a session
+
+From 0.2.0 the session unit has `TemporaryFileSystem=/run/user:ro`, `InaccessiblePaths=-/run/dbus` and
+`PrivatePIDs=yes`, always: a session sees no user's runtime folder, no system bus and no process
+outside its unit ([06](06-safety.md#no-user-manager-no-system-bus-no-other-process-020-task-17)).
+Without them a session could turn its own lingering on over the system bus, or reach a user manager
+a login started, and start a process outside its unit that outlives it (tested 2026-12-01).
+`factoryctl session` is the session's process 1: it handles `SIGTERM`, `SIGINT` and `SIGHUP`, and
+reaps the orphans given to it.
+
+**What cannot work in a session because of it:** `loginctl`, `systemctl --user`, `busctl`, desktop
+notifications, and anything else that needs the system bus or a user manager; `ps` shows only the
+session's own processes. git, gh, ssh and gpg do not need them.
+
+**On the server:** never log in as `<builder>` while a build runs, and do not let it linger
+([Accounts](#accounts)); `doctor`'s `user manager` row checks both.
+
+**Abstract sockets** are not files: the unit's lines do not hide them, and a session shares the
+server's network namespace, so it can reach any listening abstract socket. *To verify* on the
+server, read-only, as the admin: `ss -xl | grep ' @'` lists them; none should belong to a service a
+session could use to start a process (a user manager's, or a desktop session's).
 
 ### Why the user is fixed per service
 
@@ -331,8 +393,9 @@ more socket and service per role, written once by `setup` and unchanged during a
 **Decided (plan 3c, 2026-11-24).** Each session starts in an empty home filled from a root-owned
 template, so nothing it writes there outlives it ([06](06-safety.md#the-sessions-home-plan-3c)).
 **Decided (the owner, 2026-11-26, plan 4b):** `init credentials` makes the credentials folders and
-lists the files to put there, never writing a token; `init units` writes the units; `init settings`
-merges the managed settings. `setup` (plan 4c) prints the rest, in order: the template's first
+lists the files to put there, never writing a token; `init settings <build>` writes the build's own
+managed settings, before the units (0.2.0: the socket never opens before the settings exist);
+`init units` writes the units. `setup` (plan 4c) prints the rest, in order: the template's first
 `stage config` and `accept config`, the groups, the driver user's read access and lingering,
 `safe.bareRepository`, denying cron and `at`, the tokens, and `daemon-reload` with enabling the
 socket. **Decided (plan 4c build):** `factoryctl setup <build>` prints them, in order
@@ -343,14 +406,15 @@ fresh build:
 |---|---|---|
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
 | `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers` `0710` (the driver user opens a file by its name, never lists the folder; **Decided**, D10, the owner, 2026-11-26), files `0600` root | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
-| `/usr/local/bin/claude` | root, not writable by group or others, its folders too | Claude Code, root-owned outside the home, auto-update off; how its native single binary is installed so is *to verify* ([10](10-open-questions.md#still-to-test)) |
-| toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions | found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
+| `/usr/bin/claude` | root, not writable by group or others, its folders too | Claude Code from Anthropic's `claude-code` apt package, a tested version pinned with `=<version>` and held (`setup`'s step 7, [below](#claude-code)), root-owned outside the home; the package does not update itself |
+| toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions; the Playwright folder and everything in it root's and not writable by group or others, checked at every session and by `doctor` | Playwright's browsers named by `[home] playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02)); others found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 
 - **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
-  nothing about the login lives in the home. Its validity (about a year) is *to verify*; the owner
-  renews it, and `doctor`'s root half warns when the token file is older than 330 days, its age
-  standing in for its expiry (plan 4a, ruling R8).
-- **The tools are checked on every session:** `/usr/local/bin/claude`, `/usr/bin/git`,
+  nothing about the login lives in the home. Claude Code's authentication page says the command
+  makes "a one-year OAuth token" (read 2026-12-01); the owner renews it, and `doctor`'s root half
+  warns when the token file is older than 330 days, its age standing in for its expiry (plan 4a,
+  ruling R8). `doctor` cannot tell a working token from a cancelled one (below).
+- **The tools are checked on every session:** `/usr/bin/claude`, `/usr/bin/git`,
   `/usr/bin/ssh`, `/usr/bin/gh`, `/usr/bin/gpg` and `/usr/bin/sh`, and every folder up to `/`, are
   root-owned and not writable by group or others (on Ubuntu 26.04 `/usr/local` and `/usr/local/bin`
   are `root:root 0755`, as the container test's C2 check observed in `ubuntu:26.04`,
@@ -368,17 +432,25 @@ fresh build:
 
 ## SSH
 
+**Decided (the owner, 2026-11-28): only `<driver>` has SSH.** This is about logins to the server
+(sshd) only; a session's git over SSH to GitHub, with its deploy keys, does not change.
+
 | Who | From | Needs |
 |---|---|---|
 | `<admin>` | anywhere | key, then password, then TOTP code |
-| `<driver>` | `localhost` only | its own key, listed in a **root-owned** file (the owner's terminal for the driver) |
-| `<builder>` | `localhost` only | its own key, listed in a **root-owned** file (for maintenance: Claude Code login, plugins, keys) |
+| `<driver>` | `localhost` only | its own key, listed in a **root-owned** file under `/etc/ssh/authorized_keys/` (the owner's terminal for the build: herdr, `watch`, `log follow`, `scp`) |
+| `<builder>` | **none** | not in `AllowUsers`, no key file. Maintenance goes through `machinectl shell <builder>@` from the admin, never while a build runs, and log out after: a login starts the build user's user manager, which stops the next session (`user_manager`; end it with `sudo loginctl terminate-user <builder>`). Nothing needs a login: `claude setup-token` runs on any machine, and checkouts and keys are set up with `sudo -u` from the admin |
 
-`/etc/ssh/sshd_config.d/` (sshd keeps the **first** value it reads, so prefixes matter):
+Why the build user has none: a login left open as `<builder>` stops the build (`factoryctl`
+refuses to start a session while any of its processes runs), and nothing needs it. This departs
+from the first design, which gave both accounts SSH from `localhost`.
+
+On a **new server**, `/etc/ssh/sshd_config.d/` holds three files (sshd keeps the **first** value it
+reads, so prefixes matter):
 
 ```
-# 04-builder-local.conf  (must sort before 05)
-Match User <builder>,<driver> Address 127.0.0.1,::1
+# 04-<driver>-local.conf  (must sort before 05)
+Match User <driver> Address 127.0.0.1,::1
     AuthorizedKeysFile /etc/ssh/authorized_keys/%u
     AuthenticationMethods publickey
     KbdInteractiveAuthentication no
@@ -392,19 +464,33 @@ KbdInteractiveAuthentication yes
 AuthenticationMethods publickey,keyboard-interactive
 
 # 10-allow-users.conf
-AllowUsers <admin> <builder>@127.0.0.1 <builder>@::1 <driver>@127.0.0.1 <driver>@::1
+AllowUsers <admin> <driver>@127.0.0.1 <driver>@::1
 ```
+
+**A server that already has SSH settings** (one `vps-setup` set up has the same three files, for its
+own build account, and its `04` file is named after that account, so the names cannot be assumed):
+**edit them as `setup`'s step 5 says, with `sudoedit`**; nothing is written by a generated command
+(**Decided**, the owner, 2026-12-01, decision 3). The step first looks (`ls` of the folder, a `grep`
+for `Match`, `AllowUsers` and `DenyUsers`, and `sshd -T -C` for `<builder>`), keeps a copy in
+`/root/ssh-before-<build>/` (never over an older one) and prints the line that puts it back; then add
+`<driver>` to the local block's `Match User` line, add `<driver>@127.0.0.1 <driver>@::1` to
+`AllowUsers` (or add `AllowUsers <admin> <driver>@127.0.0.1 <driver>@::1`, your own login first, if
+there is none, in `10-allow-users.conf`, never after a `Match` line), and in the same edit remove the build user wherever it is named, and a line or
+block left with no name. Never touch `05-mfa.conf` or the admin's entry. An account still used by
+M39 or an older build keeps its SSH, and its key file, until that build has finished. Check the admin is still let in
+(`sshd -T -C user=<admin>,…`), then `sudo sshd -t && sudo systemctl reload ssh`, and test a new
+login before closing the old one.
 
 - **TOTP:** `libpam-oath` with a root-owned `/etc/users.oath`; in `/etc/pam.d/sshd`, after
   `@include common-auth`: `auth required pam_oath.so usersfile=/etc/users.oath window=2 digits=6`.
   Keep the Base32 secret in a password manager: it is the recovery.
 - **The root-owned key files** mean nothing running as `<builder>` (an agent) can add a key and
-  open a way in, to either account.
-- Check with `sudo sshd -T -C user=<builder>,addr=127.0.0.1,host=localhost`; test from a new
-  terminal before closing the old session.
+  open a way in.
+- Check with `sudo sshd -T -C user=<builder>,addr=127.0.0.1,host=localhost`: no `allowusers` entry
+  may name `<builder>`. `doctor`'s `ssh` row fails unless the build user is provably turned away
+  ([04](04-commands.md#factoryctl-doctor-build)). Test from a new terminal before closing the old session.
 
-**From the laptop:** `<driver>` and `<builder>` are reached by jumping through `<admin>` (a
-`Host <host-alias>-driver` entry like the `-build` one below, with `User <driver>` and its own key):
+**From the laptop:** `<driver>` is reached by jumping through `<admin>`:
 
 ```
 Host <host-alias>
@@ -416,12 +502,12 @@ Host <host-alias>
   ControlPath ~/.ssh/cm-%r@%h:%p
   ControlPersist 4h
 
-Host <host-alias>-build
+Host <host-alias>-driver
   HostName 127.0.0.1
   Port <port>
-  User <builder>
+  User <driver>
   ProxyJump <host-alias>
-  IdentityFile ~/.ssh/<builder-key>
+  IdentityFile ~/.ssh/<driver-key>
   IdentitiesOnly yes
   HostKeyAlias [<host>]:<port>
   AddKeysToAgent 4h
@@ -430,7 +516,7 @@ Host <host-alias>-build
   ControlPersist 4h
 ```
 
-One `ssh <host-alias>-build true` asks for the password, the code and the key's passphrase, and
+One `ssh <host-alias>-driver true` asks for the password, the code and the key's passphrase, and
 then everything (terminals, herdr) reuses the connection for four hours. **Gotcha:** some
 terminals (Warp) define their own `ssh` shell function; use `command ssh` in aliases.
 
@@ -519,16 +605,19 @@ only the build's repositories (its content repositories too), and there is an ex
 searching "Checks" under **Add permissions** gives "No items available"). The gate reads check
 runs (`GET /repos/<owner>/<repo>/commits/<sha>/check-runs`). On a public repository that request
 answered `200` with no login (2026-11-29). The real driver token read it too,
-with no Checks permission (2026-11-29). *To verify:* whether any fine-grained token can read the
-check runs of a **private** repository.
-`factoryctl setup` 0.1.0 still prints Checks in its two token lines: skip it there.
+with no Checks permission, and `test success` was in the list (2026-11-29, test build
+`fctest-sandbox`). `setup` 0.2.0 asks for no Checks permission. *To verify:* whether any
+fine-grained token can read the check runs of a **private** repository.
 
 **Interaction limits:** GitHub lists both `GET .../interaction-limits` and
 `GET .../actions/permissions/workflow` under Administration: read. With the approved driver token
 of an account with the **Write** role, the second answered and the first gave **403** (2026-11-29);
 the owner's login could read it. *To verify:* whether the account's role is the cause. Never give
 the account Admin or Maintain for this: check the limits with the owner's login. `doctor` 0.1.0
-shows the 403 as a `✗`.
+showed the 403 as a `✗`; since 0.2.0 that 403 (its message contains "Resource not accessible by
+personal access token", compared ignoring case) is a `!` naming the owner's login and the request to
+run by hand, and saying that `doctor` cannot warn before the limit ends, so the owner notes the date.
+Every other error stays a `✗`.
 
 ## Signing
 
@@ -541,23 +630,66 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 
 ## Claude Code
 
+- **Installed from Anthropic's `claude-code` apt package, pinned and held** (**Decided**, the
+  owner, 2026-11-28; tested versions only, 2026-12-01, 0.2.0): `setup`'s step 7 adds Anthropic's
+  key (installed only once it is checked to be that one key) and the **stable** channel's line,
+  then `sudo apt install claude-code=<apt version>` of the newest version `factoryctl version`
+  lists, and `sudo apt-mark hold claude-code`. The package puts the compiled binary at
+  `/usr/bin/claude`, root's, and does not update itself. **Never run `apt install claude-code` or
+  `apt upgrade claude-code` without `=<version>`:** naming a held package, with or without
+  `=<version>`, changes it after one question and drops the hold, while a plain `apt upgrade`
+  leaves it (seen in a container, apt 3.2.1, 2026-12-03,
+  [notes](../reference/claude-code-notes.md)); after any deliberate change, hold it again with
+  `sudo apt-mark hold claude-code`. A newer Claude Code runs only
+  with a factoryctl release that lists it; `run`, `doctor` and the driver before every session
+  refuse any other, naming the commands. Remove a copy left at `/usr/local/bin/claude` by 0.1.0's
+  step (`doctor`'s `tools` row shows a `!`): the session's `PATH` finds it first.
+- **One program for the whole server:** anything else that runs `claude` (another build tool, the
+  admin's own account) gets the same version. Change it only when nothing uses it, between builds.
 - **Logged in with the subscription,** through a long-lived token from `claude setup-token` in the
   credentials folder (since plan 3c, [above](#the-sessions-home-and-its-credentials)), given to
-  `claude` as `CLAUDE_CODE_OAUTH_TOKEN`. What `claude auth status` says with it (`loggedIn`,
-  `authMethod`) is *to verify* with a real token. `claude -p` draws from the same plan limits as
-  interactive use.
-- **No `ANTHROPIC_API_KEY`** in `<builder>`'s environment: in `-p` mode it always takes precedence
-  and moves billing to the API.
-- **The model** is set in the template's `.claude/settings.json`, the only settings file sessions
-  read besides the managed settings.
-- **Managed settings** (`/etc/claude-code/managed-settings.json`, root-owned, world-readable, valid
-  JSON; the path is *confirmed*) hold the guard's hook for every tool, with a short `timeout`, and
-  (**Proposed**) `allowManagedHooksOnly`, the runbook's plugins force-enabled in `enabledPlugins`, auto
-  memory off (`autoMemoryEnabled: false`), `syncClaudeAiPlugins: false`, the claude.ai connectors
-  off (`disableClaudeAiConnectors: true`), only the runbook's MCP servers
-  (`allowManagedMcpServersOnly` with `allowedMcpServers`), the `permissions.deny`
-  rules, and `DISABLE_AUTOUPDATER=1` in `env`. `factoryctl init settings` (plan 4b) writes and
-  merges it, apart from `permissions.deny` ([guard-hook.md](guard-hook.md#other-managed-keys)).
+  `claude` as `CLAUDE_CODE_OAUTH_TOKEN`. With it, Claude Code 2.1.333 (the stand-in, 2026-12-01)
+  answers `claude auth status` with `"loggedIn": true, "authMethod": "oauth_token",
+  "apiProvider": "firstParty"`, exit 0, and with no token `"loggedIn": false, "authMethod":
+  "none"`, exit 1; `doctor`'s `claude login` passes only the first (**Decided**, 0.2.0, Task 12;
+  [04](04-commands.md#factoryctl-session)). 2.1.330, the version factoryctl is tested with,
+  answers the same with a fake token against a stand-in (`tests/claude-api/`), and `claude login`
+  passed with the owner's real token in the container (row 13, 2026-12-03); the server's own run is
+  *to verify*. The answer was the same for a token
+  the server refused or had revoked: a pass says a token is set and is the right kind, not that the
+  account accepts it. `claude -p` draws from the same plan limits as interactive use.
+- **No other login, provider or server** (**Decided**, 0.2.0, Task 12, review C6): `authMethod`
+  `oauth_token` alone does not prove the token is factoryctl's (with `ANTHROPIC_AUTH_TOKEN` or
+  `ANTHROPIC_BASE_URL` set, a session used those and `auth status` said the same). The session's
+  unit sets none of `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+  `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` (only
+  `FACTORYCTL_BUILD`, `PATH` and, when configured, `PLAYWRIGHT_BROWSERS_PATH`), and the wrapper
+  passes `claude` that environment with its two tokens set; the managed settings allow no other
+  `env` name (Task 7); the template's Claude Code settings hold only reviewed keys
+  ([06](06-safety.md#the-template-and-its-checks)); `--bare`, which by the plan does not read
+  `CLAUDE_CODE_OAUTH_TOKEN` (*to verify*), is refused in `claude_args`. In `-p` mode
+  `ANTHROPIC_API_KEY` always takes precedence and moves billing to the API.
+- **The model** is set in the template's `.claude/settings.json`, the only user settings file
+  sessions read besides the managed settings, and since 0.2.0 the only key that file may hold.
+  Sessions run with `--setting-sources user`, so the checkout's own `.claude/settings.json`
+  (project settings) is not read, and `**/.claude/` is a protected path besides
+  ([06](06-safety.md)).
+- **Managed settings, one set per build (0.2.0, Task 7):**
+  `/etc/factoryctl/claude-code/<build>/managed-settings.json`, root `0644` in a root `0755` folder
+  that holds nothing else, mounted by the build's session unit read-only over `/etc/claude-code`
+  (the path Claude Code reads, *confirmed*), so only that build's sessions see it. The server's own
+  `/etc/claude-code/managed-settings.json` is untouched and unseen by sessions. A 0.1.0 server
+  whose file there still holds the guard's hook: `doctor`'s `old settings` row says so, and the
+  admin removes factoryctl's keys by hand, keeping their own. The file holds the guard's hook for
+  every tool, with a short `timeout`, and `allowManagedHooksOnly`, `forceRemoteSettingsRefresh`
+  (Claude Code does not start without the organisation's settings, Task 13), the runbook's
+  plugins force-enabled in `enabledPlugins`, auto memory off (`autoMemoryEnabled: false`),
+  `syncClaudeAiPlugins: false`, the claude.ai connectors off (`disableClaudeAiConnectors: true`),
+  only the runbook's MCP servers (`allowManagedMcpServersOnly` with `allowedMcpServers`), the
+  `permissions.deny` rules, and `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in `env`, and only
+  those reviewed keys. `factoryctl init settings <build>` writes it
+  ([guard-hook.md](guard-hook.md#other-managed-keys)); `permissions.deny` is not one of the
+  reviewed keys.
 - **Only read-only MCP servers (Proposed):** the managed `allowedMcpServers` names only servers in
   the guard's `MCP_READ_SERVERS` (`github`). The guard allows a listed server's tools whose names
   start `get_`, `list_` or `search_`, which is safe only for a server whose tools so named only
@@ -575,12 +707,17 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 - **Auto-update off:** `DISABLE_AUTOUPDATER=1` (*confirmed*; an environment variable, not a setting,
   so it goes in the managed settings' `env`) stops Claude Code's background updates, and plugins'
   too. A Claude Code update mid-build can change the hook's event format, so updating is a step
-  between builds, followed by `factoryctl doctor`; a Claude Code newer than the tested version is
-  refused by `run` and `doctor`, and before every session, until the owner accepts it with
-  `sudo factoryctl accept claude-version <build>` ([04](04-commands.md#sudo-factoryctl-accept-claude-version-build)). Managed `requiredMinimumVersion` and
+  between builds, followed by `factoryctl doctor`; since 0.2.0 only the Claude Code versions
+  this factoryctl was tested with run: any other, newer or older, is refused by `run` and
+  `doctor`, and before every session, naming `sudo apt install claude-code=<version>` then
+  `sudo apt-mark hold claude-code` (`accept claude-version` is off,
+  [04](04-commands.md#factoryctl-accept-claude-version-build)). Managed `requiredMinimumVersion` and
   `requiredMaximumVersion` can also pin the version Claude Code agrees to start with (**Proposed**:
   pin to the version factoryctl was tested with). Claude Code installed from a package manager does
-  not update itself (*confirmed*).
+  not update itself (*confirmed*). **Before a version is added to the tested list,** run
+  `tests/claude-api/run.sh <its claude binary>` (0.2.0, Task 11): it checks, against a stand-in for
+  the service with no network and a fake token, that the version still ends its sessions the way
+  factoryctl reads them; a failed row is a change to look at before the version goes on the list.
 - **Plugins:** the runbook's skills must be installed and enabled in the template (M39:
   superpowers). An update is a deliberate step between runs: `factoryctl stage config <build>`, the
   update made in the staged copy, then `factoryctl accept config <build>`
@@ -588,9 +725,29 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 - **Trust:** accepted once in the checkout. Since plan 3c a session's `~/.claude.json` is the
   template's, so the trust must be recorded there; whether a `-p` session needs it is *to verify*
   with a real `claude` (the container test's row 13).
-- **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode).
-  factoryctl waits `wait_minutes` and retries; `wait_minutes = 60` lets `max_sessions` span more than
-  one five-hour window.
+- **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode:
+  factoryctl does not set `CLAUDE_CODE_RETRY_WATCHDOG`, [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
+  **Decided (0.2.0, Task 11):** factoryctl waits until 2 minutes after the reset Claude Code gives
+  (or the fallback, `max(wait_minutes, 15)` minutes) and tries again; a short session that did no
+  work is not counted. Outages are waited out the same way, and sign-in failures once. All of it is
+  charged to the area's cap, `limit_wait_hours` (`192`, 8 days, covers a weekly limit). The owner
+  is told when a wait starts (`session_wait_started`, until when) and `status` shows it; `stop
+  session` and `stop abort` act within a minute. What to do for each stop:
+
+  | The run ended | What it means | What to do |
+  |---|---|---|
+  | exit 4, `wait_used_up` | the area waited on limits, outages (Claude's, and from 0.2.0, Task 15, GitHub's: `session_wait_started` with `why` `github`) and sign-in retries for all of `limit_wait_hours`, across runs | look at the account's usage and the service's status; then raise `limit_wait_hours`, or `factoryctl grant wait <build> <area> --hours <n>`, and run again |
+  | exit 3, `claude_account`, `authentication_failed` | two sign-in failures in a row: the token was refused | a new token from `claude setup-token`, saved as the build's `claude-token` credential (each session loads it again), then run again |
+  | exit 3, `claude_account`, `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `credits_required` | the Claude account refused the session | the Claude account: its organisation's settings, its standing, its billing or credits |
+  | exit 3, `claude_account`, `model_not_found` | the model is not available to the account | the model named in the template's settings or in `sessions.claude_args` |
+  | exit 3, `claude_account`, `cloud_credential_error` | the session tried a cloud provider | remove the provider's settings: a session should not use one at all |
+  | exit 3, `github_error` | a GitHub read or write that kept failing and is not an outage: a refused login, an answer that cannot be read, a merge refused as a login (`rejected`), or a PR found merged with a head the gate did not approve | the driver token (`factoryctl doctor <build>`) and GitHub's status; the PR, if one is named; then run again |
+  | exit 3, `session_login` | the check after a session found a login or key of the sessions' refused or failed, or could not tell three times (the detail names the rows) | `factoryctl doctor <build>`; put right what it names (a new token or key in the build's credentials, docs/07's credentials); then run again: the check is made first |
+  | exit 3, `merge_refused` | GitHub refused the gate's merge of the same head twice (its message in the detail) | the PR and the branch's rules on GitHub; then run again |
+  | exit 3, `session_failing` | three quick failures in a row that named nothing (all counted) | the session logs (`factoryctl watch`) and the `doctor` checks the detail names; the rest of the area's sessions are kept |
+
+  A new run tries at once: no reset time is kept between runs, so a limit fixed early (more usage
+  bought) is used at once, and one still there costs one slice of the cap, not a session.
 
 ## Notifications
 
@@ -602,6 +759,9 @@ phone, for stops, blocks and merges; or none, on purpose.
 - **Playwright's browser download is refused** from the server's region. The browser suite runs
   there (the runbook's step 6, through the same `run-e2e.sh` as CI, since Consultologist-Blazor
   #1518), with the browsers copied from the laptop (`copy-playwright-browsers.sh` in `vps-setup`).
-  Since plan 3c the copy is root-owned outside the home (for example `/opt/ms-playwright`), found
-  through `PLAYWRIGHT_BROWSERS_PATH` in the template's settings. A Playwright update needs a new
+  Since plan 3c the copy is root-owned outside the home (for example `/opt/ms-playwright`); since
+  0.2.0 `[home] playwright_browsers_path` names it and the session's unit sets
+  `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02); never the template's settings). The copy must be root's
+  throughout (`sudo chown -R root:root`, `sudo chmod -R go-w`): the root step and `doctor`'s
+  `playwright browsers` row refuse anything in it a session could change. A Playwright update needs a new
   copy; `doctor` checks the browser is present (`[doctor] checks`).

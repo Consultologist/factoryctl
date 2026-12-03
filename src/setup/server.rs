@@ -1,7 +1,7 @@
 //! The server's own steps, after the build's config (accounts to Claude Code), and the caches.
 
-use super::{Check, Line, Step, Values, shell_quote};
-use crate::doctor::probe::{CLAUDE, MIN_CLAUDE_CODE};
+use super::{Check, Line, Step, Values, doc, shell_quote};
+use crate::doctor::probe::CLAUDE;
 
 fn text(t: &str) -> Line {
     Line::Text(t.to_string())
@@ -19,6 +19,156 @@ fn ssh_file(name: &str, lines: &[String]) -> Line {
         "printf '%s\\n' {} | sudo tee /etc/ssh/sshd_config.d/{name} >/dev/null",
         args.join(" ")
     ))
+}
+
+/// The tail both branches of step 5 end with: the check and reload as one line (no reload after
+/// a failed check), the driver user's key file, the result for the build user, doctor, and a new
+/// login before this one is closed.
+fn ssh_tail(v: &Values, see_builder: &str, after: &str) -> Vec<Line> {
+    let d = v.q(&v.driver);
+    let dn = &v.driver;
+    vec![
+        text("Check the files, and reload sshd only if they pass:"),
+        cmd("sudo sshd -t && sudo systemctl reload ssh".to_string()),
+        text(&format!(
+            "The key file is root-owned, so nothing running as the build user can add a key. Paste {dn}'s public key, then press Ctrl-D."
+        )),
+        cmd("sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys".to_string()),
+        cmd(format!(
+            "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/{d}"
+        )),
+        text(
+            "See the result for the build user: no allowusers entry may name it, or a denyusers entry names it with no host. Then doctor's ssh row must pass.",
+        ),
+        cmd(see_builder.to_string()),
+        cmd(format!("sudo factoryctl doctor {}", v.q(&v.build))),
+        text(&format!(
+            "Test a new login as the admin and as {dn} before closing this one. If one fails, put the copy back with the restore line above.{after}"
+        )),
+    ]
+}
+
+/// Step 5: only the driver user has SSH, from localhost with its key (decided by the owner,
+/// 2026-11-28); the build user has none. The step looks at the server first; on one that has
+/// SSH settings the admin edits the files with sudoedit, guided, and nothing is written by a
+/// generated command (decision 3, 2026-12-01); on a new server it writes the three files.
+fn ssh_step(v: &Values) -> Step {
+    let b = v.q(&v.builder);
+    let (bn, dn) = (&v.builder, &v.driver);
+    let backup = v.q(&format!("/root/ssh-before-{}", v.build));
+    let partial = v.q(&format!("/root/ssh-before-{}.partial", v.build));
+    let admin_check = [
+        text(
+            "Before the reload, check you are still let in. Replace <admin>, <your address> and <your host> with your login, the address you connect from and its name; an allowusers entry must name you:",
+        ),
+        cmd(
+            "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers"
+                .to_string(),
+        ),
+    ];
+    let see_builder = format!(
+        "sudo sshd -T -C user={b},addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'"
+    );
+    let local_block = [
+        format!("Match User {dn} Address 127.0.0.1,::1"),
+        "    AuthorizedKeysFile /etc/ssh/authorized_keys/%u".to_string(),
+        "    AuthenticationMethods publickey".to_string(),
+        "    KbdInteractiveAuthentication no".to_string(),
+        "    PasswordAuthentication no".to_string(),
+        "    AllowTcpForwarding no".to_string(),
+        "    X11Forwarding no".to_string(),
+    ];
+    let f04 = ssh_file(&v.q(&format!("04-{dn}-local.conf")), &local_block);
+    let f05 = ssh_file(
+        "05-mfa.conf",
+        &[
+            "UsePAM yes".to_string(),
+            "KbdInteractiveAuthentication yes".to_string(),
+            "AuthenticationMethods publickey,keyboard-interactive".to_string(),
+        ],
+    );
+    let f10 = ssh_file(
+        "10-allow-users.conf",
+        &[format!("AllowUsers <admin> {dn}@127.0.0.1 {dn}@::1")],
+    );
+
+    let mut lines = vec![
+        text(&format!(
+            "Only {dn} logs in over SSH: from localhost, with its own key, listed in a root-owned file (the owner's terminal for the build: herdr, watch, log follow, scp). The build user {bn} has no SSH at all; maintenance goes through machinectl shell {bn}@ from the admin. This is about logins to this server: a session's git over SSH to GitHub does not change."
+        )),
+        text("First look at what sshd reads:"),
+        cmd("sudo ls -l /etc/ssh/sshd_config.d/".to_string()),
+        cmd(
+            "sudo grep -n -i -E '^[[:space:]]*(Match|AllowUsers|DenyUsers)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*"
+                .to_string(),
+        ),
+        cmd(see_builder.clone()),
+        text(
+            "If any of these files exist, or the grep shows lines, follow *A server that has SSH settings*; otherwise *A new server*.",
+        ),
+        text(
+            "Either way, keep a copy of sshd's settings before any change. An existing copy is kept on purpose: it holds the settings from before the first change, so this line does nothing when it is there. The copy is made beside it and moved into place only when whole, so a half-done copy is never kept.",
+        ),
+        cmd(format!(
+            "sudo test ! -e {backup} && sudo rm -rf {partial} && sudo mkdir -m 0700 {partial} && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d {partial}/ && sudo mv {partial} {backup}"
+        )),
+        text(
+            "To put the copy back at any point (only when the copy holds both, the live folder is removed first, so a file added since goes too), then check and reload; keep this terminal open until a new login works:",
+        ),
+        cmd(format!(
+            "sudo test -d {backup}/sshd_config.d && sudo test -f {backup}/sshd_config && sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a {backup}/sshd_config.d /etc/ssh/ && sudo cp -a {backup}/sshd_config /etc/ssh/sshd_config"
+        )),
+        cmd("sudo sshd -t && sudo systemctl reload ssh".to_string()),
+        // The branch for a server that has SSH settings: guided edits, never a generated one.
+        text(
+            "A server that has SSH settings (vps-setup's, for one: its file names vary, so use the ones the grep named): edit the files yourself with sudoedit; nothing here writes them.",
+        ),
+        text("Replace <file> with each file the grep named, in turn:"),
+        cmd("sudoedit <file>".to_string()),
+        text(&format!(
+            "1. Add {dn} to the Match User line of the local block (the one on Address 127.0.0.1,::1). If there is none, add this block in a file of its own that sorts before the one setting AuthenticationMethods for everyone (05-mfa.conf), such as sudoedit /etc/ssh/sshd_config.d/04-{dn}-local.conf (sudoedit makes it):"
+        )),
+    ];
+    lines.extend(local_block.iter().map(|l| text(l)));
+    lines.extend([
+        text(&format!(
+            "2. Add {dn}@127.0.0.1 {dn}@::1 to the AllowUsers line, or, if there is no AllowUsers line, add AllowUsers <admin> {dn}@127.0.0.1 {dn}@::1, your own login first (in place of <admin>), in /etc/ssh/sshd_config.d/10-allow-users.conf (sudoedit makes it), never after a Match line: everything after one belongs to that block."
+        )),
+        text(
+            "3. In the same edit, if the build user is named on any line, remove it, and remove a line or block that would be left with no name. Never touch 05-mfa.conf or the admin's entry.",
+        ),
+        text(
+            "An account still used by M39 or an older build keeps its SSH until that build has finished.",
+        ),
+        text(
+            "The build user's key file goes too, but run this only once no other build (M39 or an older one) still uses that account:",
+        ),
+        cmd(format!("sudo rm -f /etc/ssh/authorized_keys/{b}")),
+    ]);
+    lines.extend(admin_check.clone());
+    lines.extend(ssh_tail(
+        v,
+        &see_builder,
+        " This server is done: skip *A new server*, below.",
+    ));
+    // The branch for a new server: the three files, written whole.
+    lines.extend([
+        text(&format!(
+            "A new server: write the three files. sshd keeps the first value it reads, so the file names set the order: 04 before 05. The admin's TOTP uses libpam-oath ({}, \"SSH\").",
+            doc("07-build-server.md")
+        )),
+        f04,
+        f05,
+        text("Replace <admin> with your own login before running the next line."),
+        f10,
+    ]);
+    lines.extend(admin_check);
+    lines.extend(ssh_tail(v, &see_builder, ""));
+    Step {
+        title: "SSH".to_string(),
+        lines,
+        check: Check::Rows(vec!["ssh"]),
+    }
 }
 
 /// Step 1: the package. GitHub's own apt repository for `gh` first (the package depends on it),
@@ -40,9 +190,10 @@ pub fn factoryctl_step() -> Step {
     Step {
         title: "factoryctl itself".to_string(),
         lines: vec![
-            text(
-                "Shown for reference: factoryctl must already be installed to print this, so the same steps are in the README and docs/08-distribution.md, for a server that has no copy yet.",
-            ),
+            text(&format!(
+                "Shown for reference: factoryctl must already be installed to print this, so the same steps are in the README and {}, for a server that has no copy yet.",
+                doc("08-distribution.md")
+            )),
             text(
                 "The package installs the binary, the man pages, the completions, the factoryctl-drivers group and the empty folders under /etc/factoryctl and /var/lib/factoryctl. It depends on gh, which comes from GitHub's own apt repository, so that is added first.",
             ),
@@ -65,10 +216,6 @@ pub fn factoryctl_step() -> Step {
 }
 
 pub fn steps(v: &Values) -> Vec<Step> {
-    let b = v.q(&v.builder);
-    let d = v.q(&v.driver);
-    let (bn, dn) = (&v.builder, &v.driver);
-
     let accounts = Step {
         title: "The accounts".to_string(),
         lines: vec![
@@ -110,61 +257,7 @@ pub fn steps(v: &Values) -> Vec<Step> {
         check: Check::Rows(vec!["sudo", "cloud-init sudo rule"]),
     };
 
-    let f04 = ssh_file(
-        "04-builder-local.conf",
-        &[
-            format!("Match User {bn},{dn} Address 127.0.0.1,::1"),
-            "    AuthorizedKeysFile /etc/ssh/authorized_keys/%u".to_string(),
-            "    AuthenticationMethods publickey".to_string(),
-            "    KbdInteractiveAuthentication no".to_string(),
-            "    PasswordAuthentication no".to_string(),
-            "    AllowTcpForwarding no".to_string(),
-            "    X11Forwarding no".to_string(),
-        ],
-    );
-    let f05 = ssh_file(
-        "05-mfa.conf",
-        &[
-            "UsePAM yes".to_string(),
-            "KbdInteractiveAuthentication yes".to_string(),
-            "AuthenticationMethods publickey,keyboard-interactive".to_string(),
-        ],
-    );
-    let f10 = ssh_file(
-        "10-allow-users.conf",
-        &[format!(
-            "AllowUsers <admin> {bn}@127.0.0.1 {bn}@::1 {dn}@127.0.0.1 {dn}@::1"
-        )],
-    );
-    let ssh = Step {
-        title: "SSH".to_string(),
-        lines: vec![
-            text(
-                "sshd keeps the first value it reads, so the file names set the order: 04 before 05.",
-            ),
-            f04,
-            f05,
-            text("Replace <admin> with your own login before running the next line."),
-            f10,
-            text(
-                "The key files are root-owned, so nothing running as the build user can add a key.",
-            ),
-            cmd("sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys".to_string()),
-            text("Paste each account's public key, then press Ctrl-D."),
-            cmd(format!(
-                "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/{b}"
-            )),
-            cmd(format!(
-                "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/{d}"
-            )),
-            cmd("sudo sshd -t".to_string()),
-            cmd("sudo systemctl reload ssh".to_string()),
-            text(
-                "Test a new login before closing this one. The admin's TOTP uses libpam-oath (docs/07).",
-            ),
-        ],
-        check: Check::Rows(vec!["ssh"]),
-    };
+    let ssh = ssh_step(v);
 
     let git = Step {
         title: "Git ignores bare repositories".to_string(),
@@ -177,23 +270,75 @@ pub fn steps(v: &Values) -> Vec<Step> {
         check: Check::Rows(vec!["git system config"]),
     };
 
-    let claude = Step {
-        title: "Claude Code, root-owned".to_string(),
+    let claude = claude_step();
+
+    vec![accounts, sudo, ssh, git, claude]
+}
+
+/// Step 7: Claude Code from Anthropic's apt package, at the newest tested version, held there
+/// (review D5). Anthropic's lines are quoted from https://code.claude.com/docs/en/setup.md
+/// ("Install with Linux package managers", apt; checked 2026-12-03): the key's URL, the stable
+/// channel's line and the key's fingerprint, "the only fingerprint gpg prints". What apt does with
+/// a held package named in `apt install` or `apt upgrade` was seen in a container on 2026-12-03
+/// (apt 3.2.1, Ubuntu 26.04; reference/claude-code-notes.md).
+fn claude_step() -> Step {
+    let apt = crate::claude_version::newest().apt;
+    // The key is fetched into a throwaway gpg home and imported there; only when that home holds
+    // exactly one public key, with Anthropic's fingerprint, and no secret key, is gpg's own export
+    // of that fingerprint installed, never the download itself (review R1-10; the security
+    // review of Task 13). Each stop says why, once; the folder goes whatever happened, and the
+    // line's status is 0 only when the key was installed (the last test, after the cleanup).
+    let key = concat!(
+        "g= why=\"gpg or curl is missing: sudo apt install curl gnupg\"",
+        " && command -v gpg >/dev/null && command -v curl >/dev/null",
+        " && why=\"no temporary folder could be made\" && g=$(mktemp -d)",
+        " && why=\"the download failed\" && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+        " && why=\"not Anthropic's key alone\"",
+        " && gpg --batch --quiet --homedir \"$g\" --import \"$g/download\"",
+        " && [ \"$(gpg --batch --homedir \"$g\" --list-keys --with-colons | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
+        " && [ -z \"$(gpg --batch --homedir \"$g\" --list-secret-keys --with-colons)\" ]",
+        " && why=\"gpg could not export the key\"",
+        " && gpg --batch --homedir \"$g\" --export --armor 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE > \"$g/claude-code.asc\"",
+        " && [ -s \"$g/claude-code.asc\" ]",
+        " && why=\"the install failed\" && sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
+        " && why=; [ -z \"$why\" ] || echo \"nothing installed: $why\" >&2;",
+        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; };",
+        " [ -z \"$why\" ]",
+    );
+    Step {
+        title: "Claude Code, from Anthropic's apt package".to_string(),
         lines: vec![
             text(&format!(
-                "Claude Code's native binary goes at {CLAUDE}, owned by root, at least version {MIN_CLAUDE_CODE}."
+                "Claude Code comes from Anthropic's apt repository, on its stable channel, at a version this factoryctl was tested with ({}): only those run. The package puts one program at {CLAUDE}, owned by root. A package install never updates itself, and auto-update goes off in step 10.",
+                crate::claude_version::tested_list()
             )),
+            text("A look first: is Anthropic's repository listed already?"),
+            cmd("grep -rns downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/".to_string()),
             text(
-                "Its folders must not be writable by group or others, so a session cannot replace it.",
+                "If a line for the stable channel with signed-by=/etc/apt/keyrings/claude-code.asc is there already, keep it and skip the next two commands; any other line for that repository (another channel, or another signed-by) is removed first: a second one with another signed-by stops apt reading its sources.",
             ),
             text(
-                "How to install it as root is to verify (docs/10); auto-update goes off in step 11.",
+                "Anthropic's signing key, fetched into a throwaway gpg folder and checked there: only if it holds that one public key and nothing else (31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE, the only fingerprint Anthropic's setup page allows) is gpg's own export of it installed, never the download. If it stops, it says why (nothing installed: ...): stop there. The folder is removed either way.",
+            ),
+            cmd(key.to_string()),
+            text("The repository, on the stable channel, as Anthropic's setup page gives it."),
+            cmd("echo \"deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main\" | sudo tee /etc/apt/sources.list.d/claude-code.list".to_string()),
+            text("The versions it offers, then the tested one, held there."),
+            cmd("sudo apt update && apt-cache madison claude-code".to_string()),
+            cmd(format!("sudo apt install claude-code={apt}")),
+            cmd("sudo apt-mark hold claude-code".to_string()),
+            text(
+                "Never run apt install claude-code or apt upgrade claude-code without =<version>. Naming a held package changes it after one question (Continue? [Y/n], yes by default) and drops the hold: without =<version>, to the newest the channel offers. After a change to a listed version with =<version>, hold it again. A plain apt upgrade leaves it held. A newer Claude Code runs only with a factoryctl release that lists it.",
+            ),
+            text(
+                "Claude Code is one program for the whole server: anything else that runs claude (another build tool, your own account) gets the same version. Change it only when nothing uses it.",
+            ),
+            text(
+                "A copy placed at /usr/local/bin/claude before (factoryctl 0.1.0's step) would run first, since the session's PATH puts /usr/local/bin first: once nothing else uses it, sudo rm /usr/local/bin/claude. doctor shows a ! while it is there.",
             ),
         ],
         check: Check::Rows(vec!["tools", "claude version"]),
-    };
-
-    vec![accounts, sudo, ssh, git, claude]
+    }
 }
 
 /// Step 12: `None` when the build has no read-only source to own.
@@ -285,7 +430,7 @@ mod tests {
                 "The admin's sudo",
                 "SSH",
                 "Git ignores bare repositories",
-                "Claude Code, root-owned"
+                "Claude Code, from Anthropic's apt package"
             ]
         );
     }
@@ -310,34 +455,377 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ssh_files_filled_in() {
-        let all = steps(&fixture_values());
-        let c = commands(&all[2]).join("\n");
-        assert!(c.contains(
-            "AllowUsers <admin> builder@127.0.0.1 builder@::1 driver@127.0.0.1 driver@::1"
-        ));
-        assert!(c.contains("Match User builder,driver Address 127.0.0.1,::1"));
-        assert!(c.contains("/etc/ssh/authorized_keys/driver"));
+    fn ssh_step(v: &Values) -> Step {
+        steps(v)
+            .into_iter()
+            .find(|s| s.title == "SSH")
+            .expect("an SSH step")
     }
 
-    /// The sshd files are the lines of docs/07's block (the design this step prints), as the
-    /// `printf | sudo tee` form that writes each file from the admin's shell.
+    fn texts(s: &Step) -> Vec<&str> {
+        s.lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The index of the first line holding `needle`, text or command.
+    fn at(s: &Step, needle: &str) -> usize {
+        s.lines
+            .iter()
+            .position(|l| match l {
+                Line::Text(t) | Line::Command(t) => t.contains(needle),
+            })
+            .unwrap_or_else(|| panic!("no line holds {needle:?}"))
+    }
+
+    /// The lines of the branch whose first text line starts with `head`: up to the next branch,
+    /// or the end of the step.
+    fn branch<'a>(s: &'a Step, head: &str) -> &'a [Line] {
+        let start = s
+            .lines
+            .iter()
+            .position(|l| matches!(l, Line::Text(t) if t.starts_with(head)))
+            .unwrap_or_else(|| panic!("no branch {head:?}"));
+        let end = s.lines[start + 1..]
+            .iter()
+            .position(|l| matches!(l, Line::Text(t) if t.starts_with(SET_UP) || t.starts_with(NEW)))
+            .map_or(s.lines.len(), |i| start + 1 + i);
+        &s.lines[start..end]
+    }
+
+    fn branch_commands(lines: &[Line]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Command(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const SET_UP: &str = "A server that has SSH settings";
+    const NEW: &str = "A new server";
+
+    /// Only the driver user has SSH (decided by the owner, 2026-11-28): every line that grants a
+    /// login names the driver user and never the build user, except the one line that removes
+    /// the build user's key file.
+    #[test]
+    fn ssh_step_driver_only() {
+        let s = ssh_step(&fixture_values());
+        let grants =
+            regex::Regex::new(r"Match User |AllowUsers [^|)]|/etc/ssh/authorized_keys/[^%]")
+                .unwrap();
+        let builder = regex::Regex::new(r"\bbuilder\b").unwrap();
+        let rm = "sudo rm -f /etc/ssh/authorized_keys/builder";
+        let mut seen_rm = 0;
+        let mut seen = 0;
+        for l in &s.lines {
+            match l {
+                Line::Command(c) if c == rm => seen_rm += 1,
+                Line::Command(c) if grants.is_match(c) => {
+                    seen += 1;
+                    assert!(c.contains("driver"), "{c}");
+                    assert!(!builder.is_match(c), "{c}");
+                }
+                Line::Text(t) if grants.is_match(t) => {
+                    seen += 1;
+                    assert!(!builder.is_match(t), "{t}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen_rm, 1, "the build user's key file is removed once");
+        assert!(
+            branch_commands(branch(&s, SET_UP)).contains(&rm),
+            "the rm line is in the set-up branch"
+        );
+        assert!(seen >= 6, "only {seen} lines grant a login");
+        let c = commands(&s).join("\n");
+        assert!(c.contains("Match User driver Address 127.0.0.1,::1"), "{c}");
+        assert!(
+            c.contains("AllowUsers <admin> driver@127.0.0.1 driver@::1"),
+            "{c}"
+        );
+        assert!(c.contains("/etc/ssh/authorized_keys/driver"), "{c}");
+        assert!(
+            c.contains("/etc/ssh/sshd_config.d/04-driver-local.conf"),
+            "{c}"
+        );
+        assert!(!c.contains("04-builder-local.conf"), "{c}");
+        // The placeholders' form names the placeholders the same way.
+        let ph = commands(&ssh_step(&Values::placeholders())).join("\n");
+        assert!(
+            ph.contains("Match User <driver> Address 127.0.0.1,::1"),
+            "{ph}"
+        );
+        assert!(
+            ph.contains("/etc/ssh/sshd_config.d/04-<driver>-local.conf"),
+            "{ph}"
+        );
+        assert!(!ph.contains("Match User <builder>"), "{ph}");
+    }
+
+    /// The step looks at what the server holds before it says which branch to follow.
+    #[test]
+    fn ssh_step_looks_first() {
+        let s = ssh_step(&fixture_values());
+        let c = commands(&s);
+        assert_eq!(
+            &c[..3],
+            [
+                "sudo ls -l /etc/ssh/sshd_config.d/",
+                "sudo grep -n -i -E '^[[:space:]]*(Match|AllowUsers|DenyUsers)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*",
+                "sudo sshd -T -C user=builder,addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'",
+            ]
+        );
+        let says = at(
+            &s,
+            "If any of these files exist, or the grep shows lines, follow *A server that has SSH settings*; otherwise *A new server*.",
+        );
+        assert!(says > at(&s, "sudo sshd -T -C user=builder"));
+        let opens = |head: &str| {
+            s.lines
+                .iter()
+                .position(|l| matches!(l, Line::Text(t) if t.starts_with(head)))
+                .unwrap()
+        };
+        assert!(says < opens(SET_UP) && says < opens(NEW));
+        let ph_step = ssh_step(&Values::placeholders());
+        let ph = commands(&ph_step);
+        assert_eq!(
+            ph[2],
+            "sudo sshd -T -C user=<builder>,addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'"
+        );
+    }
+
+    /// A copy of sshd's settings is kept before any change, never over an older one, and the
+    /// line that puts it back is printed with the check and the reload (R1-2, R1-4, R4-6).
+    #[test]
+    fn ssh_step_backup_and_restore() {
+        let s = ssh_step(&fixture_values());
+        // The copy is made in a folder beside it and moved into place only when whole, so a
+        // half-done copy is never kept as the backup.
+        let backup = "sudo test ! -e /root/ssh-before-m39 && sudo rm -rf /root/ssh-before-m39.partial && sudo mkdir -m 0700 /root/ssh-before-m39.partial && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-m39.partial/ && sudo mv /root/ssh-before-m39.partial /root/ssh-before-m39";
+        // The live folder is removed only when the copy holds both.
+        let restore = "sudo test -d /root/ssh-before-m39/sshd_config.d && sudo test -f /root/ssh-before-m39/sshd_config && sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a /root/ssh-before-m39/sshd_config.d /etc/ssh/ && sudo cp -a /root/ssh-before-m39/sshd_config /etc/ssh/sshd_config";
+        let c = commands(&s);
+        let b = c
+            .iter()
+            .position(|x| *x == backup)
+            .expect("the backup line");
+        let r = c
+            .iter()
+            .position(|x| *x == restore)
+            .expect("the restore line");
+        assert_eq!(c[r + 1], "sudo sshd -t && sudo systemctl reload ssh");
+        // Before any change: no sudoedit, tee, rm or install comes before it.
+        let first_change = c
+            .iter()
+            .position(|x| {
+                x.starts_with("sudoedit ")
+                    || x.contains("| sudo tee ")
+                    || x.starts_with("sudo rm -f /etc/ssh/")
+                    || x.starts_with("sudo install ")
+            })
+            .unwrap();
+        assert!(b < first_change && b < r, "{c:?}");
+        let t = texts(&s).join("\n");
+        assert!(
+            t.contains("keep this terminal open until a new login works"),
+            "{t}"
+        );
+        assert!(t.contains("An existing copy is kept on purpose"), "{t}");
+        let ph_step = ssh_step(&Values::placeholders());
+        let ph = commands(&ph_step);
+        assert!(ph.contains(&"sudo test ! -e /root/ssh-before-<build> && sudo rm -rf /root/ssh-before-<build>.partial && sudo mkdir -m 0700 /root/ssh-before-<build>.partial && sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/ssh-before-<build>.partial/ && sudo mv /root/ssh-before-<build>.partial /root/ssh-before-<build>"), "{ph:?}");
+        assert!(ph.contains(&"sudo test -d /root/ssh-before-<build>/sshd_config.d && sudo test -f /root/ssh-before-<build>/sshd_config && sudo rm -rf /etc/ssh/sshd_config.d && sudo cp -a /root/ssh-before-<build>/sshd_config.d /etc/ssh/ && sudo cp -a /root/ssh-before-<build>/sshd_config /etc/ssh/sshd_config"), "{ph:?}");
+    }
+
+    /// On a server that has SSH settings nothing is written by a generated command: the admin
+    /// edits the files with sudoedit, guided in order (decision 3, 2026-12-01).
+    #[test]
+    fn ssh_step_guided_edit() {
+        let s = ssh_step(&fixture_values());
+        let lines = branch(&s, SET_UP);
+        let c = branch_commands(lines);
+        let into_etc_ssh = regex::Regex::new(r">\s*/etc/ssh").unwrap();
+        for x in &c {
+            assert!(!x.contains("sed "), "{x}");
+            assert!(!x.contains("tee "), "{x}");
+            assert!(!into_etc_ssh.is_match(x), "{x}");
+        }
+        assert!(c.contains(&"sudoedit <file>"), "{c:?}");
+        let text: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let pos = |needle: &str| {
+            text.iter()
+                .position(|t| t.contains(needle))
+                .unwrap_or_else(|| panic!("no text holds {needle:?}: {text:#?}"))
+        };
+        let match_line = pos("Add driver to the Match User line of the local block");
+        let block = pos("Match User driver Address 127.0.0.1,::1");
+        let allow = pos("Add driver@127.0.0.1 driver@::1 to the AllowUsers line");
+        let no_allow = pos(
+            "if there is no AllowUsers line, add AllowUsers <admin> driver@127.0.0.1 driver@::1, your own login first",
+        );
+        // Where it goes: a file of its own, never after a Match line.
+        let where_ = pos("in /etc/ssh/sshd_config.d/10-allow-users.conf");
+        assert_eq!(where_, no_allow, "{text:#?}");
+        assert!(
+            text[no_allow]
+                .contains("never after a Match line: everything after one belongs to that block"),
+            "{text:#?}"
+        );
+        let remove = pos(
+            "In the same edit, if the build user is named on any line, remove it, and remove a line or block that would be left with no name",
+        );
+        let never = pos("Never touch 05-mfa.conf or the admin's entry");
+        let m39 = pos(
+            "An account still used by M39 or an older build keeps its SSH until that build has finished",
+        );
+        assert!(
+            match_line < block && block < allow && allow <= no_allow,
+            "{text:#?}"
+        );
+        assert!(
+            no_allow < remove && remove <= never && never <= m39,
+            "{text:#?}"
+        );
+        // The admin is shown still let in, before the reload.
+        let admin = "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers";
+        let a = c
+            .iter()
+            .position(|x| *x == admin)
+            .expect("the admin's check");
+        let reload = c
+            .iter()
+            .position(|x| *x == "sudo sshd -t && sudo systemctl reload ssh")
+            .unwrap();
+        assert!(a < reload, "{c:?}");
+        assert!(
+            c.contains(&"sudo rm -f /etc/ssh/authorized_keys/builder"),
+            "{c:?}"
+        );
+        // The old key file goes only when no other build still uses the account.
+        let rm_at = lines
+            .iter()
+            .position(|l| matches!(l, Line::Command(x) if x == "sudo rm -f /etc/ssh/authorized_keys/builder"))
+            .unwrap();
+        match &lines[rm_at - 1] {
+            Line::Text(t) => assert!(
+                t.contains(
+                    "only once no other build (M39 or an older one) still uses that account"
+                ),
+                "{t}"
+            ),
+            other => panic!("no text before the rm line: {other:?}"),
+        }
+    }
+
+    /// On a new server the three files are written, naming only the driver user.
+    #[test]
+    fn ssh_step_new_server() {
+        let s = ssh_step(&fixture_values());
+        let c = branch_commands(branch(&s, NEW));
+        for file in ["04-driver-local.conf", "05-mfa.conf", "10-allow-users.conf"] {
+            assert!(
+                c.iter().any(|x| x.starts_with("printf '%s\\n' ")
+                    && x.ends_with(&format!(
+                        "| sudo tee /etc/ssh/sshd_config.d/{file} >/dev/null"
+                    ))),
+                "no line writes {file}: {c:?}"
+            );
+        }
+        let files: Vec<&str> = c
+            .iter()
+            .copied()
+            .filter(|x| x.contains("| sudo tee "))
+            .collect();
+        assert_eq!(files.len(), 3, "{c:?}");
+        let builder = regex::Regex::new(r"\bbuilder\b").unwrap();
+        for f in files {
+            assert!(!builder.is_match(f), "{f}");
+        }
+        assert!(!c.join("\n").contains("sudoedit"), "{c:?}");
+        // The admin is shown still let in, after the files are written and before the reload.
+        let admin = "sudo sshd -T -C user=<admin>,addr=<your address>,host=<your host> | grep -i allowusers";
+        let a = c
+            .iter()
+            .position(|x| *x == admin)
+            .expect("the admin's check");
+        let f10 = c
+            .iter()
+            .position(|x| x.contains("10-allow-users.conf"))
+            .unwrap();
+        let reload = c
+            .iter()
+            .position(|x| *x == "sudo sshd -t && sudo systemctl reload ssh")
+            .unwrap();
+        assert!(f10 < a && a < reload, "{c:?}");
+    }
+
+    /// Both branches end the same way: the check and reload as one line, the driver's key file,
+    /// the result for the build user, doctor, and a new login before this one is closed.
+    #[test]
+    fn ssh_step_checks_and_reloads() {
+        let s = ssh_step(&fixture_values());
+        for head in [SET_UP, NEW] {
+            let lines = branch(&s, head);
+            let c = branch_commands(lines);
+            let tail = [
+                "sudo sshd -t && sudo systemctl reload ssh",
+                "sudo install -d -m 0755 -o root -g root /etc/ssh/authorized_keys",
+                "sudo install -m 0644 -o root -g root /dev/stdin /etc/ssh/authorized_keys/driver",
+                "sudo sshd -T -C user=builder,addr=127.0.0.1,host=localhost | grep -i -E '^(allowusers|denyusers)'",
+                "sudo factoryctl doctor m39",
+            ];
+            assert!(c.len() >= tail.len(), "{head}: {c:?}");
+            assert_eq!(&c[c.len() - tail.len()..], tail, "{head}");
+            assert!(
+                !c.contains(&"sudo sshd -t"),
+                "{head}: a check without the reload"
+            );
+            assert!(
+                !c.contains(&"sudo systemctl reload ssh"),
+                "{head}: a reload alone"
+            );
+            let last = match lines.last() {
+                Some(Line::Text(t)) => t.as_str(),
+                other => panic!("{head}: ends with {other:?}"),
+            };
+            assert!(
+                last.contains(
+                    "Test a new login as the admin and as driver before closing this one"
+                ),
+                "{head}: {last}"
+            );
+        }
+    }
+
+    /// The new-server branch's sshd files are the lines of docs/07's block (the design this
+    /// step prints), as the `printf | sudo tee` form that writes each file from the admin's shell.
     #[test]
     fn ssh_files_are_docs_lines_in_the_printf_tee_form() {
         let doc = include_str!("../../docs/07-build-server.md");
-        let start = doc.find("# 04-builder-local.conf").unwrap();
+        let start = doc.find("# 04-<driver>-local.conf").unwrap();
         let block = &doc[start..start + doc[start..].find("```").unwrap()];
-        let all = steps(&fixture_values());
-        let c = commands(&all[2]);
+        let s = ssh_step(&fixture_values());
+        let c = branch_commands(branch(&s, NEW));
         let mut seen = 0;
         for line in block
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
         {
-            let line = line
-                .replace("<builder>", "builder")
-                .replace("<driver>", "driver");
+            let line = line.replace("<driver>", "driver");
             let quoted = shell_quote(&line);
             assert!(
                 c.iter().any(|x| x.contains(&format!(" {quoted} "))),
@@ -347,7 +835,7 @@ mod tests {
         }
         assert_eq!(seen, 7 + 3 + 1, "the block has changed shape");
         for (file, first) in [
-            ("04-builder-local.conf", "Match User builder,driver"),
+            ("04-driver-local.conf", "Match User driver Address"),
             ("05-mfa.conf", "UsePAM yes"),
             ("10-allow-users.conf", "AllowUsers <admin>"),
         ] {
@@ -385,5 +873,293 @@ mod tests {
     fn caches_placeholder() {
         let step = caches(&Values::placeholders()).unwrap();
         assert!(commands(&step).iter().all(|x| x.contains("<source>")));
+    }
+
+    fn claude_step(v: &Values) -> Step {
+        steps(v)
+            .into_iter()
+            .find(|s| s.title == "Claude Code, from Anthropic's apt package")
+            .expect("the Claude Code step")
+    }
+
+    /// The key's chain, as printed: fetched into a throwaway gpg home, checked there to be
+    /// Anthropic's one public key and no secret key, then only gpg's own export of it installed;
+    /// it says why when it stops, and removes the folder whatever happened.
+    const KEY_CHAIN: &str = concat!(
+        "g= why=\"gpg or curl is missing: sudo apt install curl gnupg\"",
+        " && command -v gpg >/dev/null && command -v curl >/dev/null",
+        " && why=\"no temporary folder could be made\" && g=$(mktemp -d)",
+        " && why=\"the download failed\" && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+        " && why=\"not Anthropic's key alone\"",
+        " && gpg --batch --quiet --homedir \"$g\" --import \"$g/download\"",
+        " && [ \"$(gpg --batch --homedir \"$g\" --list-keys --with-colons | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
+        " && [ -z \"$(gpg --batch --homedir \"$g\" --list-secret-keys --with-colons)\" ]",
+        " && why=\"gpg could not export the key\"",
+        " && gpg --batch --homedir \"$g\" --export --armor 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE > \"$g/claude-code.asc\"",
+        " && [ -s \"$g/claude-code.asc\" ]",
+        " && why=\"the install failed\" && sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
+        " && why=; [ -z \"$why\" ] || echo \"nothing installed: $why\" >&2;",
+        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; };",
+        " [ -z \"$why\" ]",
+    );
+
+    /// Step 7 (review D5): a look first, Anthropic's key checked before it is installed, the
+    /// stable channel's line, the tested version pinned and held, then the warnings.
+    #[test]
+    fn claude_step_installs_from_apt() {
+        let apt = crate::claude_version::newest().apt;
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = claude_step(&v);
+            assert_eq!(
+                commands(&s),
+                [
+                    "grep -rns downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/",
+                    KEY_CHAIN,
+                    "echo \"deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main\" | sudo tee /etc/apt/sources.list.d/claude-code.list",
+                    "sudo apt update && apt-cache madison claude-code",
+                    &format!("sudo apt install claude-code={apt}"),
+                    "sudo apt-mark hold claude-code",
+                ]
+            );
+            let all: Vec<String> = s
+                .lines
+                .iter()
+                .map(|l| match l {
+                    Line::Command(c) | Line::Text(c) => c.clone(),
+                })
+                .collect();
+            let at = |needle: &str| {
+                all.iter()
+                    .position(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("no line with {needle:?} in {all:?}"))
+            };
+            // The rule for a line already there comes after the look and before the key.
+            let rule = at("keep it and skip the next two commands");
+            assert!(at("grep -rns downloads.claude.ai") < rule && rule < at("g=$(mktemp -d)"));
+            let r = &all[rule];
+            for n in [
+                "stable",
+                "signed-by=/etc/apt/keyrings/claude-code.asc",
+                "another channel, or another signed-by",
+                "is removed first",
+                "stops apt reading its sources",
+            ] {
+                assert!(r.contains(n), "{n:?} not in {r}");
+            }
+            // The tested versions are named, and the warnings come after the hold.
+            assert!(
+                all[0].contains(&crate::claude_version::tested_list()),
+                "{}",
+                all[0]
+            );
+            let never = at(
+                "Never run apt install claude-code or apt upgrade claude-code without =<version>",
+            );
+            assert!(at("sudo apt-mark hold claude-code") < never);
+            for n in [
+                "A plain apt upgrade leaves it held.",
+                "A newer Claude Code runs only with a factoryctl release that lists it",
+            ] {
+                assert!(all[never].contains(n), "{n:?} not in {}", all[never]);
+            }
+            let one = at("Claude Code is one program for the whole server");
+            assert!(
+                all[one].contains("anything else that runs claude (another build tool, your own account) gets the same version. Change it only when nothing uses it."),
+                "{}",
+                all[one]
+            );
+            assert!(at("/usr/local/bin/claude") > 0);
+            match &s.check {
+                Check::Rows(r) => assert_eq!(r, &["tools", "claude version"]),
+                Check::Not(_) => panic!("doctor checks Claude Code"),
+            }
+        }
+    }
+
+    /// Runs the printed key chain on files made here: the download becomes a copy of a test file,
+    /// the install a copy to a test path. Anthropic's key cannot be made here, so the key made
+    /// for "Anthropic's" has its fingerprint put in the chain's place (after checking the printed
+    /// chain names Anthropic's). The test keys are binary, so an armoured file installed is
+    /// gpg's export, not the download.
+    #[test]
+    fn key_check_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        let printed = commands(&claude_step(&fixture_values()))[1].to_string();
+        assert_eq!(printed, KEY_CHAIN);
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let private_home = |name: &str| {
+            let home = d.join(name);
+            std::fs::create_dir(&home).unwrap();
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+            home
+        };
+        let gnupg = |home: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("gpg")
+                .env("GNUPGHOME", home)
+                .args(["--batch", "--pinentry-mode", "loopback", "--passphrase", ""])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "gpg {args:?}: {out:?}");
+            out.stdout
+        };
+        let show = |file: &std::path::Path| -> Vec<String> {
+            let out = std::process::Command::new("gpg")
+                .env("GNUPGHOME", d.join("gshow"))
+                .args(["--batch", "--show-keys", "--with-colons"])
+                .arg(file)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.starts_with("pub:") || l.starts_with("sec:") || l.starts_with("fpr:"))
+                .map(String::from)
+                .collect()
+        };
+        private_home("gshow");
+        // Two keys, each in its own keyring, exported binary; and the first one's secret key.
+        let mut fprs = Vec::new();
+        for name in ["a", "b"] {
+            let home = private_home(&format!("g{name}"));
+            gnupg(
+                &home,
+                &[
+                    "--quick-gen-key",
+                    &format!("{name} <{name}@example.invalid>"),
+                    "ed25519",
+                    "sign",
+                    "never",
+                ],
+            );
+            std::fs::write(d.join(format!("{name}.gpg")), gnupg(&home, &["--export"])).unwrap();
+            if name == "a" {
+                std::fs::write(
+                    d.join("a-secret.gpg"),
+                    gnupg(&home, &["--export-secret-keys"]),
+                )
+                .unwrap();
+            }
+            let cols = String::from_utf8(gnupg(&home, &["--list-keys", "--with-colons"])).unwrap();
+            let fpr = cols
+                .lines()
+                .find(|l| l.starts_with("fpr:"))
+                .and_then(|l| l.split(':').nth(9))
+                .unwrap()
+                .to_string();
+            fprs.push(fpr);
+            let _ = std::process::Command::new("gpgconf")
+                .env("GNUPGHOME", &home)
+                .args(["--kill", "all"])
+                .status();
+        }
+        let both = [
+            std::fs::read(d.join("a.gpg")).unwrap(),
+            std::fs::read(d.join("b.gpg")).unwrap(),
+        ]
+        .concat();
+        std::fs::write(d.join("both.gpg"), both).unwrap();
+        std::fs::write(d.join("empty.gpg"), "").unwrap();
+
+        let chain = printed
+            .replace("command -v curl >/dev/null", "true")
+            .replace(
+                "curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+                "cp \"$SRC\" \"$g/download\" && echo \"$g\" > \"$DEST.tmp\"",
+            )
+            .replace(
+                "sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
+                "cp \"$g/claude-code.asc\" \"$DEST\"",
+            )
+            .replace("31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE", &fprs[0]);
+        assert!(
+            !chain.contains("sudo install") && !chain.contains("curl -fsSL"),
+            "{chain}"
+        );
+        assert!(!chain.contains("31DDDE24"), "{chain}");
+        // A folder with only `rm` in it: the chain finds no gpg.
+        let no_gpg = d.join("bin");
+        std::fs::create_dir(&no_gpg).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/rm", no_gpg.join("rm")).unwrap();
+        let system_path = std::env::var("PATH").unwrap_or_default();
+        for (src, path, installed, why) in [
+            ("a.gpg", system_path.as_str(), true, ""),
+            (
+                "both.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "b.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "a-secret.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "empty.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "a.gpg",
+                no_gpg.to_str().unwrap(),
+                false,
+                "nothing installed: gpg or curl is missing: sudo apt install curl gnupg",
+            ),
+        ] {
+            let dest = d.join(format!("installed-{src}-{installed}-{}", why.len()));
+            let out = std::process::Command::new("/usr/bin/sh")
+                .args(["-c", &chain])
+                .env("PATH", path)
+                .env("SRC", d.join(src))
+                .env("DEST", &dest)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(dest.exists(), installed, "{src}: {err}");
+            // The line's own status: 0 only when the key was installed, after the cleanup.
+            assert_eq!(out.status.success(), installed, "{src}: {err}");
+            if installed {
+                assert!(!err.contains("nothing installed"), "{src}: {err}");
+                // gpg's armoured export of the one key, not the binary download.
+                let body = std::fs::read_to_string(&dest).unwrap();
+                assert!(
+                    body.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+                    "{body}"
+                );
+                let rows = show(&dest);
+                assert_eq!(
+                    rows.iter().filter(|l| l.starts_with("pub:")).count(),
+                    1,
+                    "{rows:?}"
+                );
+                assert!(!rows.iter().any(|l| l.starts_with("sec:")), "{rows:?}");
+                assert!(rows.iter().any(|l| l.contains(&fprs[0])), "{rows:?}");
+            } else {
+                assert_eq!(err.matches("nothing installed").count(), 1, "{src}: {err}");
+                assert!(err.contains(why), "{src}: {err}");
+            }
+            // The throwaway folder is gone, whatever happened.
+            if let Ok(g) = std::fs::read_to_string(format!("{}.tmp", dest.display())) {
+                assert!(!std::path::Path::new(g.trim()).exists(), "{src}: {g} left");
+            } else {
+                assert!(
+                    !installed && path != system_path,
+                    "{src}: the folder was not recorded"
+                );
+            }
+        }
+        let _ = std::process::Command::new("gpgconf")
+            .env("GNUPGHOME", d.join("gshow"))
+            .args(["--kill", "all"])
+            .status();
     }
 }

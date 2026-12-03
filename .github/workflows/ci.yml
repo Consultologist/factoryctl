@@ -35,12 +35,18 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck packaging/debian/postinst packaging/debian/postrm packaging/debian/config scripts/build-deb.sh tests/package/run.sh
+          shellcheck packaging/debian/preinst packaging/debian/postinst packaging/debian/postrm packaging/debian/config scripts/build-deb.sh tests/package/run.sh tests/package/build-0.1.0.sh
           shellcheck -s bash tests/package/check.sh
       - run: scripts/build-deb.sh
-      # Two fresh containers: the rows, then the one row that needs a mount point.
+      # The 0.1.0 package for the upgrade rows, built once per run from the v0.1.0 tag (the
+      # checkout is shallow and has no tags). No cache action: none is pinned in this workflow.
+      - run: |
+          git fetch --no-tags --depth=1 origin refs/tags/v0.1.0:refs/tags/v0.1.0
+          tests/package/build-0.1.0.sh target/package-0.1.0
+      # Three fresh containers: the rows, the one row that needs a mount point, the upgrade rows.
       - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb main
       - run: docker run --rm -v "$PWD":/work -w /work --mount type=tmpfs,destination=/var/lib/factoryctl/x ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb rmfail
+      - run: docker run --rm -v "$PWD":/work -w /work ubuntu:26.04 bash tests/package/check.sh target/debian/factoryctl_*.deb upgrade target/package-0.1.0/factoryctl_0.1.0-*.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deb

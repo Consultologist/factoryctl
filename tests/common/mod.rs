@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
-use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Interrupt, Ruling, SessionRun, SessionStarter, StartError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -87,8 +87,17 @@ pub struct FakeStarter {
     runs: std::sync::Mutex<std::collections::VecDeque<ScriptedSession>>,
     doctors: std::sync::Mutex<std::collections::VecDeque<DoctorAnswer>>,
     calls: std::sync::Mutex<Vec<(String, String)>>,
+    /// The rulings each `session` call was given, in order.
+    rulings: std::sync::Mutex<Vec<Vec<Ruling>>>,
     /// When set, any `doctor` call panics: a test proving no doctor connection is made.
     doctor_panics: std::sync::atomic::AtomicBool,
+    /// Scripted answers of `doctor_watched`; when none is left, it asks `doctor`.
+    doctor_runs: std::sync::Mutex<std::collections::VecDeque<factoryctl::session::DoctorRun>>,
+    /// How many times `doctor_watched` was called.
+    pub doctor_watched_calls: std::sync::atomic::AtomicUsize,
+    /// Whether the last session call could not reach the socket: an unscripted doctor request
+    /// cannot reach it either.
+    unreachable: std::sync::atomic::AtomicBool,
 }
 
 impl FakeStarter {
@@ -97,8 +106,23 @@ impl FakeStarter {
             runs: Default::default(),
             doctors: Default::default(),
             calls: Default::default(),
+            rulings: Default::default(),
             doctor_panics: Default::default(),
+            doctor_runs: Default::default(),
+            doctor_watched_calls: Default::default(),
+            unreachable: Default::default(),
         }
+    }
+
+    /// The next `doctor_watched` call answers `run`.
+    pub fn push_doctor_run(&self, run: factoryctl::session::DoctorRun) {
+        self.doctor_runs.lock().unwrap().push_back(run);
+    }
+
+    /// How many times `doctor_watched` was called.
+    pub fn doctor_watched_count(&self) -> usize {
+        self.doctor_watched_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// From now on, a `doctor` call panics.
@@ -138,6 +162,11 @@ impl FakeStarter {
     pub fn calls(&self) -> Vec<(String, String)> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// The rulings every session call so far was given, in order.
+    pub fn rulings(&self) -> Vec<Vec<Ruling>> {
+        self.rulings.lock().unwrap().clone()
+    }
 }
 
 impl Default for FakeStarter {
@@ -151,6 +180,7 @@ impl SessionStarter for FakeStarter {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         _watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
@@ -158,11 +188,16 @@ impl SessionStarter for FakeStarter {
             .lock()
             .unwrap()
             .push((build.to_string(), area.to_string()));
+        self.rulings.lock().unwrap().push(rulings.to_vec());
         let Some((run, lines)) = self.runs.lock().unwrap().pop_front() else {
             return Err(StartError::NotConnected(format!(
                 "FakeStarter: no session scripted for {build} {area}"
             )));
         };
+        self.unreachable.store(
+            matches!(run, Err(StartError::NotConnected(_))),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         if !lines.is_empty() {
             use std::io::Write;
             let mut f = fs::OpenOptions::new()
@@ -177,6 +212,42 @@ impl SessionStarter for FakeStarter {
         run
     }
 
+    fn send_buffer(&self) -> Option<usize> {
+        Some(393216)
+    }
+
+    fn doctor_watched(
+        &self,
+        build: &str,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> factoryctl::session::DoctorRun {
+        self.doctor_watched_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(run) = self.doctor_runs.lock().unwrap().pop_front() {
+            return run;
+        }
+        // Nothing scripted at all: every row of the fixture's passes (the driver's login check
+        // after each session, 0.2.0, Task 15).
+        if self.doctors.lock().unwrap().is_empty() {
+            // ... unless the socket is dead: the doctor request cannot reach it either.
+            if self.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
+                return factoryctl::session::DoctorRun {
+                    accepted: None,
+                    result: Err(factoryctl::session::DoctorFailure::Failed(
+                        "FakeStarter: cannot connect to the session socket".into(),
+                    )),
+                };
+            }
+            return fixture_rows_pass();
+        }
+        factoryctl::session::DoctorRun {
+            accepted: None,
+            result: self
+                .doctor(build)
+                .map_err(factoryctl::session::DoctorFailure::Failed),
+        }
+    }
+
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         assert!(
             !self.doctor_panics.load(std::sync::atomic::Ordering::SeqCst),
@@ -187,6 +258,27 @@ impl SessionStarter for FakeStarter {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(format!("FakeStarter: no doctor scripted for {build}")))
+    }
+}
+
+/// The build user's `doctor` rows the M39 fixture makes, in its order.
+pub const FIXTURE_ROWS: [&str; 9] = [
+    "claude login",
+    "organisation policy",
+    "gh login",
+    "signing",
+    "deploy key Consultologist/Consultologist-Blazor",
+    "deploy key Consultologist/consultologist-agents",
+    "deploy key Consultologist/consultologist-package-format",
+    "deploy key Consultologist/consultologist-provenance",
+    "playwright-browser",
+];
+
+/// The fixture's rows, each `✓`, exit 0.
+pub fn fixture_rows_pass() -> factoryctl::session::DoctorRun {
+    factoryctl::session::DoctorRun {
+        accepted: None,
+        result: Ok((FIXTURE_ROWS.iter().map(|r| format!("✓ {r}")).collect(), 0)),
     }
 }
 
@@ -333,4 +425,79 @@ impl factoryctl::driver::Lstat for FakeFiles {
             None => Ok(FakeFiles::healthy()),
         }
     }
+}
+
+/// The build user (`builder`, uid 1002) neither lingering nor with a user manager running.
+pub fn no_user_manager() -> factoryctl::user_manager::Facts {
+    factoryctl::user_manager::Facts {
+        linger: Ok(false),
+        unit_name: "user@1002.service".into(),
+        unit: Ok(factoryctl::user_manager::UnitState {
+            load: "loaded".into(),
+            active: "inactive".into(),
+        }),
+    }
+}
+
+/// The user-manager facts that must stop `doctor`, `run` and the root step (Task 17), each with
+/// words its message must hold; then the ones that pass.
+#[allow(clippy::type_complexity)]
+pub fn user_manager_cases() -> (
+    Vec<(
+        &'static str,
+        factoryctl::user_manager::Facts,
+        &'static [&'static str],
+    )>,
+    Vec<(&'static str, factoryctl::user_manager::Facts)>,
+) {
+    use factoryctl::user_manager::{Facts, UnitState};
+    let unit = |load: &str, active: &str| {
+        Ok(UnitState {
+            load: load.into(),
+            active: active.into(),
+        })
+    };
+    let f = |linger, unit| Facts {
+        linger,
+        unit_name: "user@1002.service".into(),
+        unit,
+    };
+    let fail: Vec<(&'static str, Facts, &'static [&'static str])> = vec![
+        (
+            "linger file",
+            f(Ok(true), unit("loaded", "inactive")),
+            &["builder", "sudo loginctl disable-linger builder"],
+        ),
+        (
+            "active",
+            f(Ok(false), unit("loaded", "active")),
+            &["user@1002.service", "sudo loginctl terminate-user builder"],
+        ),
+        (
+            "activating",
+            f(Ok(false), unit("loaded", "activating")),
+            &["user@1002.service", "sudo loginctl terminate-user builder"],
+        ),
+        (
+            "both",
+            f(Ok(true), unit("loaded", "active")),
+            &["sudo loginctl disable-linger builder"],
+        ),
+        (
+            "linger unreadable",
+            f(Err("Permission denied".into()), unit("loaded", "inactive")),
+            &["builder", "Permission denied"],
+        ),
+        (
+            "unit unreadable",
+            f(Ok(false), Err("systemctl: no bus".into())),
+            &["user@1002.service", "systemctl: no bus"],
+        ),
+    ];
+    let pass = vec![
+        ("neither", f(Ok(false), unit("loaded", "inactive"))),
+        ("failed", f(Ok(false), unit("loaded", "failed"))),
+        ("not loaded", f(Ok(false), unit("not-found", "inactive"))),
+    ];
+    (fail, pass)
 }

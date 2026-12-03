@@ -234,6 +234,8 @@ fn stop_status_shows_stop_and_lock() {
         session: Some(2),
         session_started: None,
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     }
     .write(&fx.paths)
     .unwrap();
@@ -335,6 +337,71 @@ fn grant_logs_event() {
     );
 }
 
+fn grant_wait_out(fx: &Fx, area: &str, hours: u32) -> (Result<(), String>, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let r = grant::wait(&fx.env(), area, hours, &mut out, &mut err);
+    (
+        r,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// `grant wait` (0.2.0, Task 11): as the driver user, as `grant sessions`; 1 to 720 hours,
+/// added as minutes to the area's `wait_granted_minutes`; it leaves the sessions alone, and
+/// `grant sessions` leaves the waiting alone.
+#[test]
+fn grant_wait_rows() {
+    // The wrong user: refused, naming the command to run, nothing touched.
+    let mut fx = Fx::new();
+    fx.meta.current = 0;
+    let (r, _, _) = grant_wait_out(&fx, "03", 2);
+    assert!(
+        r.unwrap_err()
+            .contains("sudo -u driver factoryctl grant wait m39 03 --hours 2")
+    );
+    assert!(!fx.paths.dir.exists());
+    // The hours' limits and an unknown area.
+    let fx = Fx::new();
+    for h in [0, 721] {
+        let (r, _, _) = grant_wait_out(&fx, "03", h);
+        assert!(r.unwrap_err().contains("1 to 720"), "{h}");
+    }
+    let (r, _, _) = grant_wait_out(&fx, "99", 2);
+    assert!(r.unwrap_err().contains("no area 99"));
+    assert!(!fx.paths.counts().exists());
+    assert!(fx.events().is_empty());
+    // 1 and 720 accepted, added as minutes.
+    let (r, out, _) = grant_wait_out(&fx, "03", 1);
+    r.unwrap();
+    assert!(out.contains("1 more hours"), "{out}");
+    grant_wait_out(&fx, "03", 720).0.unwrap();
+    let c = Counts::load(&fx.paths).unwrap();
+    assert_eq!(c.wait_granted_minutes("03"), 721 * 60);
+    assert_eq!(c.wait_left("03", 192), (192 + 721) * 60);
+    assert_eq!((c.granted("03"), c.used("03")), (0, 0), "no session given");
+    assert_eq!(
+        fx.events().last().unwrap().event,
+        Event::WaitGranted {
+            area: "03".into(),
+            hours: 720
+        }
+    );
+    assert!(
+        fx.notifier
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| m.contains("area 03: 720 more hours of waiting on limits granted"))
+    );
+    // `grant sessions` leaves the waiting as it was.
+    grant_out(&fx, "03", 2).0.unwrap();
+    let c = Counts::load(&fx.paths).unwrap();
+    assert_eq!(c.wait_granted_minutes("03"), 721 * 60);
+    assert_eq!(c.granted("03"), 2);
+}
+
 #[test]
 fn event_run_is_the_running_drivers_run() {
     let fx = Fx::new();
@@ -347,6 +414,8 @@ fn event_run_is_the_running_drivers_run() {
         session: None,
         session_started: None,
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     }
     .write(&fx.paths)
     .unwrap();
@@ -431,6 +500,8 @@ fn status_with_session(fx: &Fx, session: Option<u32>) {
         session,
         session_started: session.map(|_| "2026-11-23T11:30:00Z".to_string()),
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     }
     .write(&fx.paths)
     .unwrap();
@@ -530,6 +601,9 @@ impl ScriptClock {
 }
 
 impl Clock for ScriptClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap()
     }
@@ -999,6 +1073,8 @@ fn driver_status(last_exit: Option<i32>) -> DriverStatus {
         session: Some(2),
         session_started: Some("2026-11-23T11:00:00Z".into()),
         last_exit,
+        waiting: None,
+        wait_until: None,
     }
 }
 
@@ -1039,9 +1115,24 @@ fn list_json_shape() {
             "driver_running": false,
             "mode": "background",
             "last_exit": 0,
+            "waiting": null,
+            "wait_until": null,
             "stop": "session",
             "unreadable": {}
         }])
+    );
+    // A wait in driver.json shows, in JSON and in text (0.2.0, Task 11).
+    let mut s = driver_status(Some(0));
+    s.waiting = Some(factoryctl::events::WaitWhy::UsageLimit);
+    s.wait_until = Some("2026-11-23T23:02:00Z".into());
+    s.write(&fx.paths).unwrap();
+    let got: Value = serde_json::from_str(&list_out(&fx, true)).unwrap();
+    assert_eq!(got[0]["waiting"], "usage_limit");
+    assert_eq!(got[0]["wait_until"], "2026-11-23T23:02:00Z");
+    let text = list_out(&fx, false);
+    assert!(
+        text.contains("waiting: after usage_limit until 2026-11-23T23:02:00Z"),
+        "{text}"
     );
 }
 
@@ -1074,7 +1165,8 @@ fn issue_json(fx: &Fx, area: &str, number: u64, labels: &[&str]) -> Value {
     json!({
         "number": number,
         "title": format!("M39 build, area {area}: something"),
-        "labels": all.iter().map(|n| json!({"name": n})).collect::<Vec<_>>()
+        "labels": all.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+        "state": "open"
     })
 }
 
@@ -1145,11 +1237,16 @@ fn status_json(fx: &Fx, gh: FakeGh) -> Value {
 fn status_json_shape() {
     let fx = status_fx();
     fx.paths.ensure().unwrap();
-    driver_status(Some(3)).write(&fx.paths).unwrap();
+    let mut s = driver_status(Some(3));
+    s.waiting = Some(factoryctl::events::WaitWhy::Service);
+    s.wait_until = Some("2026-11-23T12:00:00Z".into());
+    s.write(&fx.paths).unwrap();
     factoryctl::state::write_stop(&fx.paths, StopMode::Area).unwrap();
     std::fs::write(fx.paths.accept_config(), "").unwrap();
     Counts::update(&fx.paths, |c| {
         c.grant("01", 2);
+        c.charge_wait("01", 30);
+        c.grant_wait("02", 60);
         Ok::<_, factoryctl::state::StateError>(())
     })
     .unwrap();
@@ -1174,6 +1271,12 @@ fn status_json_shape() {
                 "stop": "area",
                 "accept_config_pending": true,
                 "grants": {"01": 2},
+                "waiting": "service",
+                "wait_until": "2026-11-23T12:00:00Z",
+                "waits": {
+                    "01": {"used_minutes": 30, "left_minutes": 192 * 60 - 30},
+                    "02": {"used_minutes": 0, "left_minutes": 192 * 60 + 60}
+                },
                 "last_event": "2026-11-23 09:00:00Z  area 00: built, PR #12 merged as abc1234 (head def5678)",
                 "unreadable": {}
             },
@@ -1207,6 +1310,39 @@ fn status_text_says_what_each_area_is() {
         "02  blocked: issue #7 needs a decision",
         "03  not started",
         "m39-build: 0 behind and 5 ahead of main",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}
+
+/// The wait in `driver.json` and the minutes each area waited and has left (0.2.0, Task 11).
+#[test]
+fn status_text_shows_the_wait() {
+    let fx = status_fx();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("limit waits: none used (192 h per area)"),
+        "{text}"
+    );
+    assert!(!text.contains("waiting:"), "{text}");
+    fx.paths.ensure().unwrap();
+    let mut s = driver_status(None);
+    s.waiting = Some(factoryctl::events::WaitWhy::UsageLimit);
+    s.wait_until = Some("2026-11-23T23:02:00Z".into());
+    s.write(&fx.paths).unwrap();
+    Counts::update(&fx.paths, |c| {
+        c.charge_wait("01", 90);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut out = Vec::new();
+    status::run(&fx.env(), &status_gh(&fx), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    for want in [
+        "waiting: after usage_limit until 2026-11-23T23:02:00Z",
+        "limit waits: area 01: 1 h 30 min used, 190 h 30 min left",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
@@ -1253,6 +1389,7 @@ fn status_one_area_failing_does_not_stop_the_others() {
         Err(factoryctl::github::GhError {
             status: Some(502),
             message: "bad gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     let got = status_json(&fx, gh2);
@@ -1341,8 +1478,40 @@ fn status_checks_summary_table() {
 
 // ---- rulings ----
 
-fn comment(user: &str, created: &str, updated: &str, body: &str) -> Value {
-    json!({"user": {"login": user}, "created_at": created, "updated_at": updated, "body": body})
+use factoryctl::github::fake::{
+    comment as gq_comment, comments_answer, deletion as gq_deletion, edited as gq_edited,
+    first_page,
+};
+use factoryctl::state::comments::{AreaRecord, Known, Record};
+
+/// A comment of `user` (a `User`), never edited.
+fn comment(user: &str, id: u64, body: &str) -> Value {
+    gq_comment(id, Some(user), body)
+}
+
+fn known(id: u64, body: &str, read: bool) -> Known {
+    Known {
+        id,
+        body: body.into(),
+        last_edited_at: None,
+        edits: vec![],
+        read,
+    }
+}
+
+/// Saves the record of area 03: issue #9 and these comments.
+fn record_03(fx: &Fx, comments: Vec<Known>) {
+    fx.paths.ensure().unwrap();
+    let mut r = Record::default();
+    r.areas.insert(
+        "03".into(),
+        AreaRecord {
+            issue: Some(9),
+            comments,
+            accepted_deletions: vec![],
+        },
+    );
+    r.save(&fx.paths).unwrap();
 }
 
 fn rulings_out(fx: &Fx, gh: &FakeGh, running: Result<bool, String>, area: Option<&str>) -> String {
@@ -1351,100 +1520,222 @@ fn rulings_out(fx: &Fx, gh: &FakeGh, running: Result<bool, String>, area: Option
     string(out)
 }
 
-fn rulings_gh(fx: &Fx, comments: Vec<Value>) -> FakeGh {
+fn rulings_gh_with(fx: &Fx, comments: Vec<Value>, deletions: Vec<Value>) -> FakeGh {
     let mut gh = FakeGh::new();
     gh.on(
         Method::Get,
         &issues_path(fx),
         Ok(json!([issue_json(fx, "03", 9, &[])])),
     );
-    gh.on(
-        Method::Get,
-        &format!("{REPO}/issues/9/comments?per_page=100&page=1"),
-        Ok(json!(comments)),
-    );
+    gh.on_comments(&first_page(9), Ok(comments_answer(comments, deletions)));
     gh
 }
 
+fn rulings_gh(fx: &Fx, comments: Vec<Value>) -> FakeGh {
+    rulings_gh_with(fx, comments, vec![])
+}
+
+/// Each owner comment by id, with its state by exact comparison with the record: read, not yet
+/// read, edited by you, changed by another account; recorded ones that are gone; others' comments
+/// left out. Never by time.
 #[test]
 fn rulings_marks_unread() {
     let fx = status_fx();
-    write_session_log(&fx, "03", "20261123T100000Z", &[EDIT]);
-    // Another area's later session does not count.
-    write_session_log(&fx, "02", "20261123T110000Z", &[EDIT]);
+    record_03(
+        &fx,
+        vec![
+            known(11, "read one", true),
+            known(12, "unread one", false),
+            known(13, "before your edit", true),
+            known(16, "gone one", true),
+        ],
+    );
     let gh = rulings_gh(
         &fx,
         vec![
-            comment(
-                "someone-else",
-                "2026-11-23T11:00:00Z",
-                "2026-11-23T11:00:00Z",
-                "chatter",
+            comment("someone-else", 10, "chatter"),
+            comment("owner", 11, "read one"),
+            comment("owner", 12, "unread one"),
+            gq_edited(
+                13,
+                Some("Owner"),
+                "after your edit",
+                Some("2026-11-23T10:30:00Z"),
+                &[("e1", Some("owner")), ("e2", Some("OWNER"))],
             ),
-            comment(
-                "owner",
-                "2026-11-23T11:30:00Z",
-                "2026-11-23T11:30:00Z",
-                "after\nsecond line",
-            ),
-            comment(
-                "owner",
-                "2026-11-23T09:00:00Z",
-                "2026-11-23T09:30:00Z",
-                "before the session",
-            ),
-            comment(
-                "Owner",
-                "2026-11-23T08:00:00Z",
-                "2026-11-23T10:30:00Z",
-                "edited after",
-            ),
+            comment("owner", 14, "new\nsecond line"),
         ],
     );
     let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
     let lines: Vec<&str> = out.lines().collect();
     assert!(lines[0].starts_with("Area 03 (issue #9)"), "{out}");
-    // Oldest first, by creation.
-    assert!(
-        lines[1].contains("2026-11-23T08:00:00Z")
-            && lines[1].contains("not yet read")
-            && lines[1].contains("edited after"),
+    assert_eq!(lines[1], "  11  read  read one", "{out}");
+    assert_eq!(lines[2], "  12  not yet read  unread one", "{out}");
+    assert_eq!(
+        lines[3], "  13  edited by you, not yet read  after your edit",
         "{out}"
     );
-    assert!(
-        lines[2].contains("2026-11-23T09:00:00Z")
-            && lines[2].contains("  read  ")
-            && lines[2].contains("before the session"),
-        "{out}"
-    );
-    assert!(
-        lines[3].contains("not yet read") && lines[3].ends_with("after"),
-        "{out}"
-    );
+    assert_eq!(lines[4], "  14  not yet read  new", "{out}");
+    assert_eq!(lines[5], "  16  gone  gone one", "{out}");
     assert!(
         !out.contains("chatter") && !out.contains("second line"),
         "{out}"
     );
-    assert!(out.contains("no driver is running"), "{out}");
+    assert!(out.contains("accept comments m39 03"), "{out}");
 }
 
 #[test]
 fn rulings_without_a_session_are_all_unread() {
     let fx = status_fx();
-    let gh = rulings_gh(
-        &fx,
-        vec![comment(
-            "owner",
-            "2026-11-20T09:00:00Z",
-            "2026-11-20T09:00:00Z",
-            "early",
-        )],
-    );
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, "early")]);
     let out = rulings_out(&fx, &gh, Ok(true), Some("03"));
     assert!(
-        out.contains("not yet read") && out.contains("a driver is running"),
+        out.contains("11  not yet read  early") && out.contains("a driver is running"),
         "{out}"
     );
+}
+
+/// A record that cannot be read: "unknown whether read", never "read".
+#[test]
+fn rulings_unreadable_record_is_unknown() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    std::fs::write(fx.paths.comments(), "not json").unwrap();
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, "early")]);
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("11  unknown whether read ("), "{out}");
+    assert!(!out.contains("  read  "), "{out}");
+}
+
+/// Edits and deletions by other accounts: "changed by <login>", "changed, not known by whom",
+/// and the deletion events that stop on lines of their own.
+#[test]
+fn rulings_names_who_changed() {
+    let fx = status_fx();
+    record_03(&fx, vec![known(11, "one", true), known(12, "two", true)]);
+    let gh = rulings_gh_with(
+        &fx,
+        vec![
+            gq_edited(
+                11,
+                Some("owner"),
+                "forged",
+                Some("t"),
+                &[("e1", Some("owner")), ("e2", Some("bot"))],
+            ),
+            gq_edited(12, Some("owner"), "two", Some("t"), &[("e3", None)]),
+        ],
+        vec![gq_deletion("D1", Some("bot"), Some("owner"))],
+    );
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("  11  changed by bot  forged"), "{out}");
+    assert!(
+        out.contains("  12  changed, not known by whom  two"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  bot deleted a comment of owner (event D1)"),
+        "{out}"
+    );
+    assert!(out.contains("the run stops for the owner"), "{out}");
+}
+
+/// `rulings` gives the gate's answer for every row: it says the merge is held exactly when the
+/// gate's comparison says unread, and that the run stops exactly when it says changed.
+#[test]
+fn rulings_gives_the_gates_answer() {
+    use factoryctl::gate::{Rulings, rulings_of};
+    use factoryctl::github::area::AreaIssue;
+    use factoryctl::github::comments::{Actor, Comment, Edit, IssueLook};
+    let fx = status_fx();
+    let c = |id: u64, by: &str, body: &str, edits: &[(&str, Option<&str>)]| Comment {
+        id,
+        author: Some(Actor {
+            login: by.into(),
+            kind: "User".into(),
+        }),
+        body: body.into(),
+        last_edited_at: (!edits.is_empty()).then(|| "t".to_string()),
+        edits: edits
+            .iter()
+            .map(|(e, w)| Edit {
+                id: e.to_string(),
+                editor: w.map(|w| Actor {
+                    login: w.into(),
+                    kind: "User".into(),
+                }),
+            })
+            .collect(),
+        edits_total: edits.len() as u64,
+    };
+    let rows: Vec<(&str, Vec<Known>, Vec<Comment>)> = vec![
+        (
+            "all read",
+            vec![known(11, "a", true)],
+            vec![c(11, "owner", "a", &[])],
+        ),
+        ("new", vec![], vec![c(11, "owner", "a", &[])]),
+        (
+            "recorded unread",
+            vec![known(11, "a", false)],
+            vec![c(11, "owner", "a", &[])],
+        ),
+        (
+            "edited by you",
+            vec![known(11, "a", true)],
+            vec![c(11, "owner", "b", &[("e1", Some("owner"))])],
+        ),
+        (
+            "edited by another",
+            vec![known(11, "a", true)],
+            vec![c(11, "owner", "b", &[("e1", Some("bot"))])],
+        ),
+        ("gone", vec![known(11, "a", true)], vec![]),
+        ("someone else's", vec![], vec![c(12, "bot", "x", &[])]),
+    ];
+    for (name, recorded, now) in rows {
+        record_03(&fx, recorded.clone());
+        let rec = AreaRecord {
+            issue: Some(9),
+            comments: recorded,
+            accepted_deletions: vec![],
+        };
+        let look = IssueLook {
+            comments: now.clone(),
+            deletions: vec![],
+        };
+        let issue = AreaIssue {
+            number: 9,
+            labels: vec![],
+            open: true,
+        };
+        let gate = rulings_of(&rec, &[issue], &look, "owner");
+        let values: Vec<Value> = now
+            .iter()
+            .map(|x| {
+                gq_edited(
+                    x.id,
+                    x.author.as_ref().map(|a| a.login.as_str()),
+                    &x.body,
+                    x.last_edited_at.as_deref(),
+                    &x.edits
+                        .iter()
+                        .map(|e| (e.id.as_str(), e.editor.as_ref().map(|a| a.login.as_str())))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let gh = rulings_gh(&fx, values);
+        let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+        let held = out.contains("holds this area's merge");
+        let stops = out.contains("the run stops for the owner");
+        match gate {
+            Rulings::Read => assert!(!held && !stops, "{name}: {out}"),
+            Rulings::Unread(_) => assert!(held && !stops, "{name}: {out}"),
+            Rulings::Changed { .. } => assert!(stops && !held, "{name}: {out}"),
+            Rulings::Ambiguous(_) => panic!("{name}"),
+        }
+    }
 }
 
 #[test]
@@ -1468,7 +1759,6 @@ fn rulings_refuses_an_unknown_area() {
 
 use factoryctl::commands::run;
 use factoryctl::driver::{Driver, ProcessProbe, Refusal, Tamper};
-use factoryctl::github::{Gh, GhError};
 use factoryctl::protected::Protected;
 use factoryctl::session::{SessionReply, SessionRun};
 
@@ -1551,26 +1841,13 @@ fn take_from_reads_then_deletes() {
 
 struct WiringClock;
 impl Clock for WiringClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap()
     }
     fn sleep(&self, _: std::time::Duration) {}
-}
-
-struct AnySince(FakeGh);
-impl Gh for AnySince {
-    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
-        let key = "/comments?since=";
-        let path = match path.find(key) {
-            Some(i) => {
-                let rest = &path[i + key.len()..];
-                let tail = rest.find('&').map_or("", |j| &rest[j..]);
-                format!("{}{key}*{tail}", &path[..i])
-            }
-            None => path.to_string(),
-        };
-        self.0.call(method, &path, fields)
-    }
 }
 
 struct NoProc;
@@ -1580,8 +1857,11 @@ impl ProcessProbe for NoProc {
     }
     fn claude_version(&self) -> Result<Option<String>, String> {
         Ok(Some(
-            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+            factoryctl::claude_version::newest().version.to_string(),
         ))
+    }
+    fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
+        common::no_user_manager()
     }
 }
 struct Untouched;
@@ -1605,7 +1885,7 @@ fn foreground_wiring() {
         cfg.labels.area
     );
     let issue = json!({"number": 47, "title": "M39 build, area 07: the thing",
-        "labels": [{"name": cfg.labels.area}]});
+        "labels": [{"name": cfg.labels.area}], "state": "open"});
     gh.on(Method::Get, &issues, Ok(json!([])));
     gh.on(Method::Get, &issues, Ok(json!([issue])));
     gh.on(
@@ -1636,11 +1916,7 @@ fn foreground_wiring() {
         Ok(json!({"total_count": 1, "check_runs": [
             {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}]})),
     );
-    gh.on(
-        Method::Get,
-        &format!("{R}/issues/47/comments?since=*&per_page=100&page=1"),
-        Ok(json!([])),
-    );
+    gh.on_comments(&first_page(47), Ok(comments_answer(vec![], vec![])));
     gh.on(
         Method::Put,
         &format!("{R}/pulls/17/merge"),
@@ -1656,7 +1932,6 @@ fn foreground_wiring() {
         &format!("{R}/issues/47/comments"),
         Ok(json!({"id": 1})),
     );
-    let gh = AnySince(gh);
     let starter = common::FakeStarter::new();
     starter.push_session(
         SessionRun {
@@ -1683,8 +1958,7 @@ fn foreground_wiring() {
         paths: &fx.paths,
         log: &log,
         mode: Mode::Background,
-        accepted_root: std::path::Path::new("/nonexistent/claude-version"),
-        accepted_owner: 0,
+        config_dir: &fx._tmp.path().join("etc"),
     };
     let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
     let disabled = Mutex::new(0);
@@ -1952,6 +2226,7 @@ fn text_views_never_print_a_control_character_from_outside() {
         Err(factoryctl::github::GhError {
             status: Some(500),
             message: format!("boom {OSC}"),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
@@ -1962,15 +2237,7 @@ fn text_views_never_print_a_control_character_from_outside() {
     );
     assert!(text.contains("boom \u{241b}"), "{text:?}");
     // rulings: a comment's first line and a GitHub error.
-    let gh = rulings_gh(
-        &fx,
-        vec![comment(
-            "owner",
-            "2026-11-23T11:30:00Z",
-            "2026-11-23T11:30:00Z",
-            &format!("rule {OSC}"),
-        )],
-    );
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, &format!("rule {OSC}"))]);
     let text = rulings_out(&fx, &gh, Ok(false), Some("03"));
     assert!(
         !text.contains('\u{1b}') && !text.contains('\u{7}') && text.contains("rule \u{241b}"),
@@ -1983,6 +2250,7 @@ fn text_views_never_print_a_control_character_from_outside() {
         Err(factoryctl::github::GhError {
             status: Some(500),
             message: format!("boom {OSC}"),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     let text = rulings_out(&fx, &gh, Ok(false), Some("03"));
@@ -2080,8 +2348,67 @@ fn wiring<'a>(load: TestLoader<'a>, check: TestChecker<'a>) -> run::Wiring<'a> {
     run::Wiring {
         load,
         check,
+        one_build: &|_| Ok(()),
         notifier: &|_| Box::new(factoryctl::notify::NoNotify),
         clock: &WiringClock,
+    }
+}
+
+/// One build per server in this release: with a second config installed, `run foreground` and
+/// `run background` stop before any check that could reach a session (exit 3, naming the files
+/// and what to do), and a background run is notified and disabled.
+#[test]
+fn run_stops_with_several_builds() {
+    for background_cmd in [false, true] {
+        for background in [false, true] {
+            if background_cmd && background {
+                continue;
+            }
+            let fx = Fx::new();
+            let etc = fx._tmp.path().join("etc");
+            std::fs::copy(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+            let keep = format!("Keep {} alone", etc.join("m39.toml").display());
+            let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
+            let check = |_: &BuildConfig,
+                         _: &StatePaths,
+                         _: &dyn factoryctl::github::Gh,
+                         _: &Protected|
+             -> Result<RunLock, Refusal> {
+                panic!("no check may run with several build configs")
+            };
+            let one_build = |b: &str| run::one_build_in(&etc, b);
+            let w = run::Wiring {
+                load: &load,
+                check: &check,
+                one_build: &one_build,
+                notifier: &|_| Box::new(factoryctl::notify::NoNotify),
+                clock: &WiringClock,
+            };
+            let (count, f) = disable_counter();
+            let toggle = || f(&count);
+            let mut err = Vec::new();
+            let code = if background_cmd {
+                run::background_with("m39", None, &w, &toggle, &mut err)
+            } else {
+                run::foreground_with("m39", None, background, &w, &toggle, &mut err)
+            };
+            let err = String::from_utf8(err).unwrap();
+            let case = format!("background_cmd {background_cmd}, background {background}");
+            assert_eq!(code, 3, "{case}: {err}");
+            assert!(err.contains(&keep), "{case}: {err}");
+            for want in [
+                "several build configs",
+                "m39.toml",
+                "par.toml",
+                "one build per server in this release: move the others out of",
+                "only when no build runs",
+            ] {
+                assert!(err.contains(want), "{case}: no {want:?} in {err}");
+            }
+            // Nothing enabled; a background run's service disabled once, as on every path out.
+            let toggled = *count.lock().unwrap();
+            assert_eq!(toggled, u32::from(background), "{case}");
+        }
     }
 }
 
@@ -2240,6 +2567,9 @@ impl SleepClock {
 }
 
 impl Clock for SleepClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         self.now.get()
     }
@@ -2475,6 +2805,7 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
         let w = run::Wiring {
             load: &load,
             check: &check,
+            one_build: &|_| Ok(()),
             notifier: &factory,
             clock: &WiringClock,
         };
@@ -2634,6 +2965,7 @@ fn compare_error_gh(fx: &Fx) -> FakeGh {
         Err(factoryctl::github::GhError {
             status: Some(500),
             message: "compare boom".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     gh
@@ -2765,4 +3097,14 @@ fn watch_keeps_the_old_logs_unterminated_line_at_a_switch() {
             "→ Edit: src/a.rs",
         ]
     );
+}
+
+/// `rulings` shows a ruling's hidden characters escaped (a right-to-left override).
+#[test]
+fn rulings_escape_hidden_characters() {
+    let fx = status_fx();
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, "Use \u{202E}this\u{202C}")]);
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("Use \\u{202E}this\\u{202C}"), "{out}");
+    assert!(!out.contains('\u{202E}'), "{out:?}");
 }

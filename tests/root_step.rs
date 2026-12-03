@@ -506,6 +506,12 @@ fn escapes() {
 /// configuration, the checkout, the driver's state folder and a baseline root.
 struct World {
     tmp: tempfile::TempDir,
+    /// The accounts and groups the root step reads (healthy: no group shared).
+    users: common::FakeUsers,
+    /// The build user's lingering and user manager, as the root step reads them (none).
+    manager: std::cell::RefCell<factoryctl::user_manager::Facts>,
+    /// Who connected, when not the driver user (the id `uid_of` gives it).
+    peer: std::cell::RefCell<Option<Result<u32, String>>>,
 }
 
 impl World {
@@ -513,16 +519,30 @@ impl World {
         // The template must not be writable by group or others: whatever the user's umask, what
         // the tests create is not (process-wide, and the same for every test here).
         nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+        // Outside /tmp: a read-only bind's source may not be in what the session's unit hides
+        // (R2-3), and some rows here use one under this folder.
         let w = World {
-            tmp: tempfile::tempdir().unwrap(),
+            tmp: tempfile::Builder::new()
+                .prefix("root-step")
+                .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+                .unwrap(),
+            users: common::healthy_users(),
+            manager: std::cell::RefCell::new(common::no_user_manager()),
+            peer: std::cell::RefCell::new(None),
         };
+        // Searchable by others, as `/` is: the build user reaches the settings from here.
+        fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let etc = w.tmp.path().join("etc");
         fs::create_dir_all(&etc).unwrap();
         fs::write(etc.join("m39.toml"), common::fixture_text(w.tmp.path())).unwrap();
+        // The build's managed settings, as `init settings m39` writes them.
+        let settings = w.settings_root().join("m39");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("managed-settings.json"), settings_text()).unwrap();
         let template = w.template();
         fs::create_dir_all(template.join(".claude/rules")).unwrap();
         fs::write(template.join(".claude.json"), "{}").unwrap();
-        fs::write(template.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
+        fs::write(template.join(".claude/settings.json"), r#"{"model":"a"}"#).unwrap();
         fs::write(template.join(".gitconfig"), "[user]\n").unwrap();
         let git = w.checkout().join(".git");
         fs::create_dir_all(git.join("hooks")).unwrap();
@@ -537,6 +557,10 @@ impl World {
     }
     fn templates(&self) -> PathBuf {
         self.tmp.path().join("etc/templates")
+    }
+    /// The settings root: the build's own managed settings are `<it>/m39`.
+    fn settings_root(&self) -> PathBuf {
+        self.tmp.path().join("settings")
     }
     /// The build's template, which the root step fingerprints in place of the home.
     fn template(&self) -> PathBuf {
@@ -604,9 +628,17 @@ impl World {
         let etc = self.tmp.path().join("etc");
         let var = self.var();
         let templates = self.templates();
+        let settings_root = self.settings_root();
         let homes = TestHomes(self.tmp.path().to_path_buf());
+        // Who connected: the driver user (as `uid_of` names it), unless the test set another.
+        let peer_uid = self
+            .peer
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| uid_of("driver").ok_or_else(|| "no driver user".to_string()));
         root_step(&RootEnv {
             euid,
+            peer_uid,
             build: build.map(OsStr::new),
             env_api_key: key,
             config_dir: &etc,
@@ -617,6 +649,12 @@ impl World {
             homes: &homes,
             uid_of,
             before_install,
+            settings_root: &settings_root,
+            users: &self.users,
+            user_manager: &|user: &str| {
+                assert_eq!(user, "builder");
+                self.manager.borrow().clone()
+            },
         })
     }
     fn run(&self) -> (String, ExitCode) {
@@ -654,6 +692,302 @@ fn assert_refused(got: &(String, ExitCode), part: &str) {
     );
     one_line(&got.0);
     assert_eq!(got.1, ExitCode::from(3), "{got:?}");
+}
+
+/// One build per server in this release: with a second config of any kind beside the build's,
+/// the root step refuses the session, naming both files, before it acts on a pending accept
+/// request (the request stays and no baseline is made). A `.bak` file and a `README` are not
+/// configs; the build's config replaced by another's is refused too.
+#[test]
+fn one_build_rows() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, Option<&[&str]>)> = vec![
+        ("the one config", |_| {}, None),
+        (
+            "a .bak file and a README",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::write(etc.join("m39.toml.bak"), "x").unwrap();
+                fs::write(etc.join("README"), "x").unwrap();
+            },
+            None,
+        ),
+        (
+            "a second valid config",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::copy(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+            },
+            Some(&[
+                "several build configs",
+                "m39.toml",
+                "par.toml",
+                "one build per server in this release: move the others out of",
+            ]),
+        ),
+        (
+            "a second, invalid config",
+            |w| fs::write(w.tmp.path().join("etc/par.toml"), "[build]\nx = 1\n").unwrap(),
+            Some(&["several build configs", "m39.toml", "par.toml"]),
+        ),
+        (
+            "a second config that cannot be read",
+            |w| {
+                let f = w.tmp.path().join("etc/par.toml");
+                fs::write(&f, "x").unwrap();
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+            },
+            Some(&["several build configs", "m39.toml", "par.toml"]),
+        ),
+        (
+            "the build's config swapped for another",
+            |w| {
+                let etc = w.tmp.path().join("etc");
+                fs::rename(etc.join("m39.toml"), etc.join("par.toml")).unwrap();
+            },
+            Some(&["par.toml", "not m39's"]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil, want) in rows {
+        let w = World::new();
+        w.request(NONCE);
+        spoil(&w);
+        let got = w.run();
+        let ok = match want {
+            None => got.1 != ExitCode::from(3) || !got.0.contains("several build configs"),
+            Some(needles) => {
+                // With its word for the driver (0.2.0, Task 15, review M2).
+                got.0.starts_with("factoryctl: refused several_builds: ")
+                    && got.1 == ExitCode::from(3)
+                    && needles.iter().all(|n| got.0.contains(n))
+                    // Refused before the request was acted on.
+                    && w.state().join("accept-config").exists()
+                    && !w.baseline_dir().exists()
+            }
+        };
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The build user in `factoryctl-drivers`, or sharing a group with the driver user, is refused
+/// at every session, naming `gpasswd -d` (R2-8).
+#[test]
+fn group_overlap_rows() {
+    type Spoil = fn(&mut common::FakeUsers);
+    let rows: Vec<(&str, Spoil, Option<&[&str]>)> = vec![
+        ("no group shared", |_| {}, None),
+        (
+            "the build user in factoryctl-drivers",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "factoryctl-drivers" {
+                        g.2.push("builder".into());
+                    }
+                }
+            },
+            Some(&[
+                "builder",
+                "factoryctl-drivers",
+                "sudo gpasswd -d builder factoryctl-drivers",
+            ]),
+        ),
+        (
+            "a supplementary group shared",
+            |u| {
+                u.groups.push((
+                    "docker".into(),
+                    950,
+                    vec!["driver".into(), "builder".into()],
+                ))
+            },
+            Some(&[
+                "builder",
+                "driver",
+                "docker",
+                "sudo gpasswd -d builder docker",
+            ]),
+        ),
+        (
+            "the build user in the driver's own group",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "driver" {
+                        g.2.push("builder".into());
+                    }
+                }
+            },
+            Some(&["share the group driver", "sudo gpasswd -d builder driver"]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil, want) in rows {
+        let mut w = World::new();
+        spoil(&mut w.users);
+        let got = w.run();
+        let ok = match want {
+            None => !got.0.contains("share the group") && !got.0.contains("gpasswd"),
+            Some(needles) => {
+                got.0.starts_with("factoryctl: refused groups: ")
+                    && got.1 == ExitCode::from(3)
+                    && needles.iter().all(|n| got.0.contains(n))
+            }
+        };
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Task 17: the build user lingering, or with a user manager running, or either that cannot be
+/// told, refuses every session, naming the fix; a manager stopped or not loaded does not. Even
+/// an accepted baseline does not let it start.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    let mut failures = Vec::new();
+    for (name, facts, words) in fail {
+        let w = World::new().accepted();
+        *w.manager.borrow_mut() = facts;
+        let got = w.run();
+        let ok = got.0.starts_with("factoryctl: refused user_manager: ")
+            && got.1 == ExitCode::from(3)
+            && words.iter().all(|n| got.0.contains(n));
+        if !ok {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+        one_line(&got.0);
+    }
+    for (name, facts) in pass {
+        let w = World::new().accepted();
+        *w.manager.borrow_mut() = facts;
+        let got = w.run();
+        if got.0 != "factoryctl: ready\n" {
+            failures.push(format!("{name}: got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A right managed-settings file for the fixture's build (its `[guard] plugins`).
+fn settings_text() -> String {
+    let plugins = ["superpowers@claude-plugins-official".to_string()]
+        .into_iter()
+        .collect();
+    factoryctl::init::settings::merge(None, &plugins).unwrap()
+}
+
+/// Each kind of failure of the build's own managed settings is a refusal naming it, before any
+/// baseline or template work and before a pending accept request is acted on: nothing is made in
+/// the baselines' folder and the request stays.
+#[test]
+fn settings_refused_before_anything_else() {
+    type Spoil = fn(&World);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "the folder missing",
+            |w| fs::remove_dir_all(w.settings_root().join("m39")).unwrap(),
+            "does not exist",
+        ),
+        (
+            "the folder a link",
+            |w| {
+                let d = w.settings_root().join("m39");
+                let real = w.settings_root().join("real");
+                fs::rename(&d, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &d).unwrap();
+            },
+            "is a link",
+        ),
+        (
+            "the folder group-writable",
+            |w| {
+                fs::set_permissions(
+                    w.settings_root().join("m39"),
+                    fs::Permissions::from_mode(0o775),
+                )
+                .unwrap()
+            },
+            "writable by its group or others",
+        ),
+        (
+            "a folder above not searchable by others",
+            |w| fs::set_permissions(w.settings_root(), fs::Permissions::from_mode(0o750)).unwrap(),
+            "cannot be searched",
+        ),
+        (
+            "the file unreadable by others",
+            |w| {
+                fs::set_permissions(
+                    w.settings_root().join("m39/managed-settings.json"),
+                    fs::Permissions::from_mode(0o600),
+                )
+                .unwrap()
+            },
+            "readable by others",
+        ),
+        (
+            "the file not JSON",
+            |w| fs::write(w.settings_root().join("m39/managed-settings.json"), "{").unwrap(),
+            "not JSON",
+        ),
+        (
+            "no guard hook",
+            |w| {
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["hooks"]["PreToolUse"] = serde_json::json!([]);
+                fs::write(
+                    w.settings_root().join("m39/managed-settings.json"),
+                    v.to_string(),
+                )
+                .unwrap();
+            },
+            "/usr/bin/factoryctl guard",
+        ),
+        (
+            "policyHelper",
+            |w| {
+                let mut v: serde_json::Value = serde_json::from_str(&settings_text()).unwrap();
+                v["policyHelper"] = serde_json::json!("/x");
+                fs::write(
+                    w.settings_root().join("m39/managed-settings.json"),
+                    v.to_string(),
+                )
+                .unwrap();
+            },
+            "policyHelper",
+        ),
+        (
+            "an entry beside the file",
+            |w| fs::write(w.settings_root().join("m39/.hidden"), "").unwrap(),
+            ".hidden",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, spoil, has) in rows {
+        let w = World::new();
+        spoil(&w);
+        w.request(NONCE);
+        let got = w.run();
+        if !(got.0.starts_with("factoryctl: refused ")
+            && got.0.contains(has)
+            && got.0.matches('\n').count() == 1
+            && got.1 == ExitCode::from(3))
+        {
+            bad.push(format!("{name}: {got:?}"));
+        }
+        if w.var().exists() {
+            bad.push(format!("{name}: the baselines' folder was made"));
+        }
+        if !w.state().join("accept-config").exists() {
+            bad.push(format!("{name}: the accept request was acted on"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 #[test]
@@ -735,7 +1069,7 @@ fn changed_settings_refused() {
     let w = World::new().accepted();
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     assert_refused(&w.run(), "~/.claude/settings.json (changed)");
@@ -778,7 +1112,7 @@ fn changed_with_request_accepted() {
     let w = World::new().accepted();
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     fs::write(w.template().join(".claude/rules/new.md"), "x").unwrap();
@@ -820,7 +1154,7 @@ fn used_nonce_refused() {
     let w = World::new().accepted();
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     // The request the first baseline was accepted with, left behind.
@@ -880,19 +1214,62 @@ fn accept_request_not_the_drivers_refused() {
         let w = World::new().accepted();
         fs::write(
             w.template().join(".claude/settings.json"),
-            r#"{"hooks":{}}"#,
+            r#"{"model":"h"}"#,
         )
         .unwrap();
         w.request(&NONCE.replace('0', "7"));
         spoil(&w);
         let got = w.run_uid(&move |u: &str| if u == "driver" { uid } else { None });
+        // A driver user with no account is refused first, before the request is looked at:
+        // who connected cannot be checked against it (0.2.0, Task 16).
         assert!(
-            got.0.starts_with("factoryctl: refused ") && got.0.contains("accept request"),
+            got.0.starts_with("factoryctl: refused ")
+                && (got.0.contains("accept request") || uid.is_none()),
             "{name}: {got:?}"
         );
         assert!(got.0.contains(part), "{name}: {got:?} lacks {part:?}");
         let b = read_baseline(&w.baseline_dir(), me).unwrap().unwrap();
         assert_eq!(b.nonce, NONCE, "{name}: nothing recorded");
+    }
+}
+
+/// Who connected (0.2.0, Task 16; review B4): with an accept request pending, the root step
+/// acts on it only for the build's own driver user or root. Another build's driver user, the
+/// build user, anyone else and a peer that cannot be told are refused before anything is acted
+/// on: the request stays where it is and the baseline is unchanged.
+#[test]
+fn peer_rows() {
+    let me = nix::unistd::geteuid().as_raw();
+    let rows: Vec<(&str, Result<u32, String>, bool)> = vec![
+        ("its own driver", Ok(me), true),
+        ("root", Ok(0), true),
+        ("another build's driver", Ok(me + 7), false),
+        ("the build user", Ok(me + 1), false),
+        ("an error", Err("not a Unix socket".to_string()), false),
+    ];
+    for (name, peer, acts) in rows {
+        let w = World::new().accepted();
+        let next = NONCE.replace('0', "7");
+        w.request(&next);
+        *w.peer.borrow_mut() = Some(peer.clone());
+        let got = w.run();
+        let b = read_baseline(&w.baseline_dir(), me).unwrap().unwrap();
+        let pending = w.state().join("accept-config").exists();
+        if acts {
+            assert!(
+                got.0.starts_with(&format!("factoryctl: accepted {next} ")),
+                "{name}: {got:?}"
+            );
+            assert_eq!(b.nonce, next, "{name}: recorded");
+        } else {
+            let part = match &peer {
+                Ok(uid) => format!("the connection is from user id {uid}"),
+                Err(_) => "who connected cannot be told: not a Unix socket".to_string(),
+            };
+            assert_refused(&got, &part);
+            assert_eq!(b.nonce, NONCE, "{name}: nothing recorded");
+            assert!(pending, "{name}: the request stays");
+        }
     }
 }
 
@@ -923,12 +1300,11 @@ fn template_instruction_file_refused() {
 #[test]
 fn template_link_into_a_bind_refused() {
     let w = World::new().accepted();
-    let at = w.template().join(".claude/settings.json");
-    fs::remove_file(&at).unwrap();
-    symlink("../Projects/evil/settings.json", &at).unwrap();
+    let at = w.template().join(".claude/rules/evil.md");
+    symlink("../../Projects/evil/evil.md", &at).unwrap();
     assert_refused(
         &w.run(),
-        "~/.claude/settings.json: a link in the template that reaches the persistent folder ~/Projects",
+        "~/.claude/rules/evil.md: a link in the template that reaches the persistent folder ~/Projects",
     );
 }
 
@@ -991,7 +1367,8 @@ fn bad_build_name_refused() {
         assert_refused(&w.run_as(0, Some(name), false), "not a valid build name");
     }
     assert_refused(&w.run_as(0, None, false), "FACTORYCTL_BUILD");
-    assert_refused(&w.run_as(0, Some("other"), false), "other.toml");
+    // One build per server: the only config is m39's, not the one asked for.
+    assert_refused(&w.run_as(0, Some("other"), false), "not other's");
     assert!(!w.var().exists());
 }
 
@@ -1345,7 +1722,7 @@ fn baseline_leftover_temp_does_not_block() {
     }
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     let nonce = NONCE.replace('0', "4");
@@ -1400,7 +1777,7 @@ fn through_driver(reply: &[u8]) -> SessionRun {
     });
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     run
@@ -1669,7 +2046,7 @@ fn format_1_baseline_refused_with_message() {
 fn staged_install_accepted() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::write(w.staged().join(".claude/rules/new.md"), "rule").unwrap();
     let nonce = NONCE.replace('0', "4");
     w.request_staged(&nonce, &w.staged_hash());
@@ -1684,7 +2061,7 @@ fn staged_install_accepted() {
     assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"b":2}"#
+        r#"{"model":"b"}"#
     );
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/rules/new.md")).unwrap(),
@@ -1744,7 +2121,7 @@ fn accept_config_hash_matches_the_root_step() {
     };
     let template = w.template();
     stage::config(&env, &template, &mut Vec::new()).unwrap();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::write(w.staged().join(".claude/rules/new.md"), "rule").unwrap();
     // The driver user's umask left a group-writable file.
     fs::set_permissions(
@@ -1816,16 +2193,16 @@ fn staged_install_with_no_template_accepted() {
 fn staged_copy_changed_after_accept_refused() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "5");
     w.request_staged(&nonce, &w.staged_hash());
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"h"}"#).unwrap();
     assert_refused(
         &w.run(),
         "the staged copy changed after accept config: run factoryctl accept config m39 again",
     );
     // A mode changed only by the umask is not a change: a mode with an execute bit is.
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::set_permissions(
         w.staged().join(".claude/settings.json"),
         fs::Permissions::from_mode(0o744),
@@ -1834,7 +2211,7 @@ fn staged_copy_changed_after_accept_refused() {
     assert_refused(&w.run(), "the staged copy changed after accept config");
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), NONCE);
     w.assert_no_leftover();
@@ -1863,6 +2240,280 @@ fn staged_copy_with_secret_refused() {
     w.assert_no_leftover();
 }
 
+/// The template's Claude Code settings hold only reviewed keys (0.2.0, Task 12), checked at
+/// every session: a template accepted under 0.1.0 whose baseline matches it is refused too
+/// (R4-9), naming the key, never its value; nothing is recorded.
+#[test]
+fn template_unreviewed_claude_key_refused_at_every_session() {
+    let w = World::new().accepted();
+    let bad = r#"{"model":"a","env":{"CLAUDE_CODE_OAUTH_TOKEN":"not-a-token-value"}}"#;
+    fs::write(w.template().join(".claude/settings.json"), bad).unwrap();
+    // The baseline as 0.1.0 would have recorded it with this template: it matches.
+    let owner = nix::unistd::geteuid().as_raw();
+    let mut b = read_baseline(&w.baseline_dir(), owner).unwrap().unwrap();
+    match b.fingerprint.0.get_mut("template/.claude/settings.json") {
+        Some(Entry::File { sha256, .. }) => *sha256 = sha256_hex(bad.as_bytes()),
+        other => panic!("{other:?}"),
+    }
+    write_baseline(&w.baseline_dir(), &b).unwrap();
+    let got = w.run();
+    assert_refused(
+        &got,
+        "~/.claude/settings.json: holds keys factoryctl has not reviewed, or of the wrong type: \
+         env.\"CLAUDE_CODE_OAUTH_TOKEN\"",
+    );
+    assert!(!got.0.contains("not-a-token-value"), "{got:?}");
+    // With an accept request, the same: nothing is accepted.
+    w.request(&NONCE.replace('0', "8"));
+    assert_refused(&w.run(), "env.\"CLAUDE_CODE_OAUTH_TOKEN\"");
+    assert_eq!(w.baseline_nonce(), NONCE);
+    // .claude.json, and a credential folder, the same.
+    w.unrequest();
+    fs::write(
+        w.template().join(".claude/settings.json"),
+        r#"{"model":"a"}"#,
+    )
+    .unwrap();
+    fs::write(w.template().join(".claude.json"), r#"{"apiKeyHelper":"x"}"#).unwrap();
+    assert_refused(&w.run(), "~/.claude.json: holds keys");
+    fs::write(w.template().join(".claude.json"), "{}").unwrap();
+    fs::create_dir_all(w.template().join(".config/anthropic")).unwrap();
+    assert_refused(&w.run(), "~/.config/anthropic: a login's folder");
+}
+
+/// `home.playwright_browsers_path` (the owner, 2026-12-02): the folder, the folders above it and
+/// everything in it must be root's (the test's owner here) and not writable by group or others,
+/// checked at every session, so no session can plant a browser binary a later one runs.
+#[test]
+fn playwright_browsers_folder_checked_at_every_session() {
+    let w = World::new();
+    let browsers = w.tmp.path().join("opt/ms-playwright");
+    fs::create_dir_all(browsers.join("chromium-1/chrome-linux")).unwrap();
+    fs::write(browsers.join("chromium-1/chrome-linux/chrome"), "x").unwrap();
+    fs::set_permissions(
+        browsers.join("chromium-1/chrome-linux/chrome"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let config = w.tmp.path().join("etc/m39.toml");
+    let text = fs::read_to_string(&config).unwrap().replacen(
+        "read_only_binds = {}\n",
+        &format!(
+            "read_only_binds = {{}}\nplaywright_browsers_path = \"{}\"\n",
+            browsers.display()
+        ),
+        1,
+    );
+    assert!(text.contains("playwright_browsers_path"));
+    fs::write(&config, text).unwrap();
+    let w = w.accepted();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    // A file a session could change: refused.
+    let chrome = browsers.join("chromium-1/chrome-linux/chrome");
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o775)).unwrap();
+    let got = w.run();
+    assert_refused(
+        &got,
+        "the Playwright browsers folder (home.playwright_browsers_path)",
+    );
+    assert_refused(&got, "chrome is writable by group or others (mode 0775)");
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o755)).unwrap();
+    // A folder in it writable by others: refused.
+    fs::set_permissions(
+        browsers.join("chromium-1"),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    assert_refused(&w.run(), "chromium-1 is writable by group or others");
+    fs::set_permissions(
+        browsers.join("chromium-1"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // Links in it (Fix round 2, I3): one resolving inside passes; out, by an absolute or a `..`
+    // text, through a chain, or dangling: refused, naming the link and its target.
+    let shell = browsers.join("chromium-1/chrome-linux");
+    symlink("chrome", shell.join("inside")).unwrap();
+    symlink("chromium-1", browsers.join("alias")).unwrap();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    let outside = w
+        .tmp
+        .path()
+        .join("home/builder/.cache/ms-playwright/chromium-1140");
+    fs::create_dir_all(&outside).unwrap();
+    // Fix round 3 (R2-I1): a link's text is held to the folder too, every hop, so no path a
+    // session could change lies on its route; then it is resolved (the second line).
+    let root = fs::canonicalize(&browsers).unwrap();
+    let r = root.display();
+    // A hop through the build user's home that leads back in: it resolves inside.
+    symlink(&browsers, w.tmp.path().join("home/builder/hop")).unwrap();
+    const LEAVES: &str = "whose text leaves the folder";
+    let rows: Vec<(&str, String, Option<&str>)> = vec![
+        ("an absolute text inside", format!("{r}/chromium-1"), None),
+        // Fix round 4 (R3-M1): a `..` after another part is refused, even when it resolves
+        // inside (it passed in round 3).
+        (
+            "a relative a/../b, resolving inside",
+            "chromium-1/../alias".to_string(),
+            Some(LEAVES),
+        ),
+        // Through `h -> .`: by a count of the text it never climbs above the folder, yet the
+        // kernel climbs from where `h` leads, to the top, and passes `home/builder/x`, a folder
+        // a session could replace with a link; it then resolves inside. Refused.
+        (
+            "h/h/../../ through a folder of the build user's, resolving inside",
+            "h/h/../../home/builder/x/../../../opt/ms-playwright/chromium-1".to_string(),
+            Some(LEAVES),
+        ),
+        (
+            "an absolute link out",
+            outside.display().to_string(),
+            Some(LEAVES),
+        ),
+        (
+            "a relative .. link out",
+            "../../home/builder/.cache".to_string(),
+            Some(LEAVES),
+        ),
+        (
+            "out and back in by ..",
+            "../ms-playwright/chromium-1".to_string(),
+            Some(LEAVES),
+        ),
+        (
+            "an absolute text through the build user's home, resolving inside",
+            format!(
+                "{}/chromium-1",
+                w.tmp.path().join("home/builder/hop").display()
+            ),
+            Some(LEAVES),
+        ),
+        (
+            "an absolute text with .. that resolves inside",
+            format!("{r}/chromium-1/../chromium-1"),
+            Some(LEAVES),
+        ),
+        ("a chain ending outside", "../hop".to_string(), Some(LEAVES)),
+        (
+            "a dangling link",
+            "missing".to_string(),
+            Some("does not resolve"),
+        ),
+    ];
+    // A chain: the link leads to another link, outside the folder, that leads out.
+    symlink(&outside, w.tmp.path().join("opt/hop")).unwrap();
+    // An alias of the folder itself, which passes; and the folder the crafted row passes.
+    symlink(".", browsers.join("h")).unwrap();
+    fs::create_dir_all(w.tmp.path().join("home/builder/x")).unwrap();
+    for (name, target, part) in rows {
+        let link = browsers.join("chromium-1140");
+        symlink(&target, &link).unwrap();
+        let got = w.run();
+        match part {
+            None => assert_eq!(
+                got,
+                ("factoryctl: ready\n".into(), ExitCode::SUCCESS),
+                "{name}"
+            ),
+            Some(part) => {
+                assert!(
+                    got.0
+                        .contains(&format!("chromium-1140 is a link to {target}"))
+                        && got.0.contains(part),
+                    "{name}: {got:?}"
+                );
+                assert_refused(&got, part);
+            }
+        }
+        fs::remove_file(&link).unwrap();
+    }
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+    // Fix round 4: leading `..`s, counted from a link in a subfolder (`chromium-1/chrome-linux`,
+    // two levels down), then only descending.
+    let sub: Vec<(&str, &str, Option<&str>)> = vec![
+        (
+            "../sibling from a subfolder, inside",
+            "../chrome-linux/chrome",
+            None,
+        ),
+        (
+            "leading .. then down through the in-folder link alias",
+            "../../alias/chrome-linux/chrome",
+            None,
+        ),
+        (
+            "../../../x climbing out and back in",
+            "../../../ms-playwright/chromium-1",
+            Some(LEAVES),
+        ),
+        (
+            "../../x climbing past a level",
+            "../../../../opt",
+            Some(LEAVES),
+        ),
+        (
+            "a .. after a part",
+            "../chrome-linux/../chrome-linux/chrome",
+            Some(LEAVES),
+        ),
+    ];
+    for (name, target, part) in sub {
+        let link = shell.join("other");
+        symlink(target, &link).unwrap();
+        let got = w.run();
+        match part {
+            None => assert_eq!(
+                got,
+                ("factoryctl: ready\n".into(), ExitCode::SUCCESS),
+                "{name}"
+            ),
+            Some(part) => {
+                assert!(
+                    got.0.contains(&format!("other is a link to {target}")) && got.0.contains(part),
+                    "{name}: {got:?}"
+                );
+                assert_refused(&got, part);
+            }
+        }
+        fs::remove_file(&link).unwrap();
+    }
+    // A link loop: refused.
+    symlink("loop-b", browsers.join("loop-a")).unwrap();
+    symlink("loop-a", browsers.join("loop-b")).unwrap();
+    assert_refused(&w.run(), "does not resolve");
+    fs::remove_file(browsers.join("loop-a")).unwrap();
+    fs::remove_file(browsers.join("loop-b")).unwrap();
+    // The folder itself a link: refused.
+    fs::rename(&browsers, w.tmp.path().join("opt/real")).unwrap();
+    symlink("real", &browsers).unwrap();
+    assert_refused(&w.run(), "is a link");
+    fs::remove_file(&browsers).unwrap();
+    // Missing: refused.
+    assert_refused(&w.run(), "does not exist");
+}
+
+/// A staged copy whose Claude Code settings hold a key not reviewed is refused at the root
+/// step's accept, and the template stays as it was.
+#[test]
+fn staged_unreviewed_claude_key_refused() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(
+        w.staged().join(".claude/settings.json"),
+        r#"{"forceLoginMethod":"console"}"#,
+    )
+    .unwrap();
+    w.request_staged(&NONCE.replace('0', "9"), STAGED_HEX);
+    let got = w.run();
+    assert_refused(&got, "\"forceLoginMethod\"");
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"model":"a"}"#
+    );
+    assert_eq!(w.baseline_nonce(), NONCE);
+    w.assert_no_leftover();
+}
+
 /// The staged copy passes the template's own checks: a git config outside the allow list, and
 /// anything at a persistent folder's mount point (`~/Projects` in the fixture), are refused.
 #[test]
@@ -1887,12 +2538,11 @@ fn staged_copy_failing_template_checks_refused() {
         (
             "a link into a persistent folder",
             |w| {
-                let at = w.staged().join(".claude/settings.json");
-                fs::remove_file(&at).unwrap();
-                symlink("../Projects/evil/settings.json", &at).unwrap();
+                let at = w.staged().join(".claude/rules/evil.md");
+                symlink("../../Projects/evil/evil.md", &at).unwrap();
             },
-            "~/.claude/settings.json: a link in the template that reaches the persistent folder \
-             ~/Projects",
+            "~/.claude/rules/evil.md: a link in the template that reaches the persistent \
+             folder ~/Projects",
         ),
         (
             "a link to the home itself",
@@ -1953,7 +2603,7 @@ fn staged_copy_failing_template_checks_refused() {
 fn nonce_only_accepts_template_as_is() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "8");
     w.request(&nonce);
     assert_eq!(
@@ -1965,7 +2615,7 @@ fn nonce_only_accepts_template_as_is() {
     );
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), nonce);
 }
@@ -1979,7 +2629,7 @@ fn direct_template_edit_refused_then_named_on_accept() {
     assert_refused(&w.run(), "~/.bashrc (added)");
     // The staged copy, made from the template as it is now, with the owner's own change.
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "9");
     w.request_staged(&nonce, &w.staged_hash());
     assert_eq!(
@@ -1996,11 +2646,11 @@ fn direct_template_edit_refused_then_named_on_accept() {
 fn crash_after_swap_refused_next_time() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     install_unchecked(&w.staged(), &w.templates(), "m39").unwrap();
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"b":2}"#
+        r#"{"model":"b"}"#
     );
     assert_refused(&w.run(), "~/.claude/settings.json (changed)");
     assert_eq!(w.baseline_nonce(), NONCE);
@@ -2392,7 +3042,7 @@ fn decide_staged() {
 fn staged_hard_link_refused() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::hard_link(
         w.staged().join(".claude/settings.json"),
         w.tmp.path().join("elsewhere"),
@@ -2401,10 +3051,10 @@ fn staged_hard_link_refused() {
     w.request_staged(&NONCE.replace('0', "9"), &w.staged_hash());
     let got = w.run();
     assert_refused(&got, "~/.claude/settings.json: a file with 2 hard links");
-    assert!(!got.0.contains(r#"{"b":2}"#), "{got:?}");
+    assert!(!got.0.contains(r#"{"model":"b"}"#), "{got:?}");
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), NONCE);
 }
@@ -2434,7 +3084,7 @@ fn staged_foreign_owner_refused() {
 fn staged_accept_with_a_planted_hook_refused() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::write(w.checkout().join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
     w.request_staged(&NONCE.replace('0', "8"), &w.staged_hash());
     let got = w.run();
@@ -2445,7 +3095,7 @@ fn staged_accept_with_a_planted_hook_refused() {
     assert_refused(&got, ".git/hooks/pre-commit (added)");
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), NONCE);
     w.assert_no_leftover();
@@ -2460,7 +3110,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
     let rows: Vec<(&str, Spoil, &[&str])> = vec![
         (
             "a changed file",
-            |w| fs::write(w.staged().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap(),
+            |w| fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"h"}"#).unwrap(),
             &["the staged copy changed after accept config"],
         ),
         (
@@ -2500,7 +3150,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
     for (name, spoil, parts) in rows {
         let w = World::new().accepted();
         w.stage();
-        fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+        fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
         let nonce = NONCE.replace('0', "a");
         w.request_staged(&nonce, &w.staged_hash());
         let got = w.run_hooked(&|| spoil(&w));
@@ -2508,7 +3158,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
             assert_eq!(got.1, ExitCode::SUCCESS, "{name}: {got:?}");
             assert_eq!(
                 fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-                r#"{"b":2}"#,
+                r#"{"model":"b"}"#,
                 "{name}"
             );
             w.assert_no_leftover();
@@ -2526,7 +3176,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
         assert_eq!(got.1, ExitCode::from(3), "{name}");
         assert_eq!(
             fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-            r#"{"a":1}"#,
+            r#"{"model":"a"}"#,
             "{name}: the template stands"
         );
         assert!(!w.template().join("CLAUDE.md").exists(), "{name}");
@@ -2585,7 +3235,7 @@ fn installed_baseline_not_recorded_names_the_way_to_set_the_staged_copy_aside() 
     fs::create_dir_all(repo.join("hooks")).unwrap();
     let w = w.accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "a");
     w.request_staged(&nonce, &w.staged_hash());
     let got = w.run_hooked(&|| fs::write(repo.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap());

@@ -34,7 +34,7 @@ fn session_with(reply: &[u8]) -> (SessionRun, Vec<u8>) {
     let (path, handle) = serve(t.path(), reply);
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     let logged = fs::read(&log).unwrap_or_default();
@@ -62,7 +62,7 @@ fn request_line_exact() {
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("log.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     assert_eq!(handle.join().unwrap(), "session m39 a1\n");
 
@@ -87,7 +87,10 @@ fn request_words_checked_before_connecting() {
         ("m39", "a\t1"),
     ] {
         // Refused before anything is sent: no session ran.
-        match starter.session(build, area, &log, &no_watch).unwrap_err() {
+        match starter
+            .session(build, area, &[], &log, &no_watch)
+            .unwrap_err()
+        {
             StartError::NotConnected(err) => {
                 assert!(err.contains("request"), "{build:?} {area:?} gave {err}")
             }
@@ -378,7 +381,7 @@ fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
     });
     let log = t.path().join("log.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     (run, fs::read_to_string(&log).unwrap_or_default())
@@ -417,7 +420,10 @@ fn socket_missing() {
     let path = t.path().join("session-m39.sock");
     let starter = SocketStarter { path: path.clone() };
     let log = t.path().join("log.jsonl");
-    match starter.session("m39", "a1", &log, &no_watch).unwrap_err() {
+    match starter
+        .session("m39", "a1", &[], &log, &no_watch)
+        .unwrap_err()
+    {
         StartError::NotConnected(err) => {
             assert!(err.contains(&path.display().to_string()), "{err}")
         }
@@ -486,110 +492,627 @@ fn doctor_times_out() {
     assert!(err.contains("no answer"), "{err}");
 }
 
+/// The driver's watched `doctor` before a stop for the owner (0.2.0, Task 11): its lines and
+/// exit code; the root step's `accepted` line kept for the driver to spend; a silent service
+/// is `TimedOut` at the request's limit; the watch ends it as `Interrupted`.
 #[test]
-fn end_reason_table() {
-    let rows: Vec<(&str, SessionReply, &str, SessionEndReason)> = vec![
+fn doctor_watched_rows() {
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(
+        t.path(),
+        &ready(b"\xe2\x9c\x97 signing: x\nfactoryctl: exit 1\n"),
+    );
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    assert_eq!(handle.join().unwrap(), "doctor m39\n");
+    assert_eq!(run.accepted, None);
+    assert_eq!(run.result, Ok((vec!["✗ signing: x".to_string()], 1)));
+
+    let t = tempfile::tempdir().unwrap();
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let (path, handle) = serve(
+        t.path(),
+        format!("factoryctl: accepted {nonce} ~/.claude/x\nfactoryctl: exit 0\n").as_bytes(),
+    );
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    handle.join().unwrap();
+    assert_eq!(
+        run.accepted,
+        Some(Accepted {
+            nonce: nonce.to_string(),
+            paths: "~/.claude/x".to_string()
+        })
+    );
+    assert_eq!(run.result, Ok((vec![], 0)));
+
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), b"factoryctl: refused not yours\n");
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    handle.join().unwrap();
+    assert_eq!(
+        run.result,
+        Err(DoctorFailure::Refused("not yours".to_string()))
+    );
+
+    // 0.2.0, Task 15 (C8): a `refused` last line after `ready` is the build user's side's own,
+    // advisory: its own type, never the root step's.
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), &ready(b"factoryctl: refused nope\n"));
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    handle.join().unwrap();
+    assert_eq!(
+        run.result,
+        Err(DoctorFailure::LateRefused("nope".to_string()))
+    );
+    // And `doctor` (run's and doctor's) words the two apart.
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), &ready(b"factoryctl: refused nope\n"));
+    let e = SocketStarter { path }.doctor("m39").unwrap_err();
+    handle.join().unwrap();
+    assert!(
+        e.starts_with(factoryctl::session::DOCTOR_LATE_REFUSED),
+        "{e}"
+    );
+    let t = tempfile::tempdir().unwrap();
+    let (path, handle) = serve(t.path(), b"factoryctl: refused not yours\n");
+    let e = SocketStarter { path }.doctor("m39").unwrap_err();
+    handle.join().unwrap();
+    assert!(e.starts_with(factoryctl::session::DOCTOR_REFUSED), "{e}");
+
+    // Silent after `ready`: timed out at the limit; and the watch saying `abort`.
+    for (watch, want) in [
+        (None, DoctorFailure::TimedOut),
         (
-            "exit 0",
-            SessionReply::Exited(0),
-            "",
-            SessionEndReason::Finished,
+            Some(Interrupt::Abort),
+            DoctorFailure::Interrupted(Interrupt::Abort),
+        ),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("session-m39.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"factoryctl: ready\n").unwrap();
+            let _ = rx.recv();
+        });
+        let w = move || watch;
+        let started = std::time::Instant::now();
+        let run = SocketStarter { path }.doctor_watched_within(
+            "m39",
+            &w,
+            std::time::Duration::from_millis(300),
+        );
+        tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(run.result, Err(want));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+}
+
+// ---- why a session ended (0.2.0, Task 11): made-up values in the shapes Claude Code 2.1.330
+// wrote against the stand-in (tests/claude-api/evidence/) ----
+
+const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/home/builder/Projects/x","session_id":"s","tools":["Bash"],"model":"claude-x","permissionMode":"bypassPermissions"}"#;
+
+/// `n` turns of work: an `assistant` object with a tool call and no `error`, and its result.
+fn work(n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!(
+            "{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t{i}\",\"name\":\"Bash\",\"input\":{{\"command\":\"true\"}}}}]}}}}\n\
+             {{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"allowed\",\"isUsingOverage\":false}}}}\n\
+             {{\"type\":\"user\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t{i}\"}}]}}}}\n"
+        ));
+    }
+    s
+}
+
+/// A `rate_limit_event` with `info` as its `rate_limit_info`.
+fn event(info: &str) -> String {
+    format!("{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{info}}}\n")
+}
+
+/// The main session's failed turn: an `assistant` object with `error`.
+fn failed(error: &str) -> String {
+    format!(
+        "{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"error\":\"{error}\",\"is_api_error_message\":true,\"api_error_status\":429,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"API Error: it says limit and login\"}}]}}}}\n"
+    )
+}
+
+/// The last `result` of a failure.
+const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"terminal_reason":"api_error","num_turns":1,"duration_ms":1000,"result":"API Error: usage limit, log in again"}"#;
+
+const WEEKLY: &str = r#"{"status":"rejected","resetsAt":1796357013,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled_until","isUsingOverage":false}"#;
+
+/// The session's log as the driver writes it: the root step's first line, stderr, the body, and
+/// a driver's note.
+fn logged(body: &str) -> String {
+    format!(
+        "factoryctl: ready\nsome stderr line\n{INIT}\n{body}{RESULT}\nfactoryctl-driver: a note\n"
+    )
+}
+
+fn limit(at: Option<i64>, kind: &str) -> SessionStop {
+    SessionStop::UsageLimit {
+        resets_at: at,
+        kind: kind.to_string(),
+    }
+}
+
+fn account(error: AccountError) -> SessionStop {
+    SessionStop::Account { error }
+}
+
+/// Every row of the first table, each alone and after 39 turns of work; every documented error
+/// name and one that does not exist; the event's fields; and every way to `Other`. `end_reason`
+/// gives the matching word, and `worked` is whether a turn without an error came.
+#[test]
+fn session_stop_rows() {
+    use AccountError::*;
+    let busy = event(r#"{"status":"rejected","isUsingOverage":false}"#);
+    let retry = "{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":1,\"max_retries\":10,\"retry_delay_ms\":500,\"error\":\"overloaded\",\"error_status\":529}\n";
+    // (name, the body before the result, want)
+    let mut base: Vec<(String, String, SessionStop)> = vec![
+        (
+            "weekly limit".into(),
+            event(WEEKLY) + &failed("rate_limit"),
+            limit(Some(1796357013), "seven_day"),
         ),
         (
-            "exit 0 with a limit result",
-            SessionReply::Exited(0),
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit reached"}"#,
-            SessionEndReason::Finished,
+            "five-hour limit".into(),
+            event(&WEEKLY.replace("seven_day", "five_hour")) + &failed("rate_limit"),
+            limit(Some(1796357013), "five_hour"),
         ),
         (
-            "result success",
+            "servers busy: rejected, but no rateLimitType".into(),
+            busy.clone() + &failed("rate_limit"),
+            SessionStop::Service,
+        ),
+        ("500".into(), failed("server_error"), SessionStop::Service),
+        (
+            "529 (overloaded only on api_retry)".into(),
+            retry.to_string() + &failed("server_error"),
+            SessionStop::Service,
+        ),
+        (
+            "overloaded".into(),
+            failed("overloaded"),
+            SessionStop::Service,
+        ),
+        (
+            "rate_limit with no event".into(),
+            failed("rate_limit"),
+            SessionStop::Service,
+        ),
+    ];
+    for (name, error) in [
+        ("authentication_failed", AuthenticationFailed),
+        ("oauth_org_not_allowed", OauthOrgNotAllowed),
+        ("account_on_hold", AccountOnHold),
+        ("billing_error", BillingError),
+        ("model_not_found", ModelNotFound),
+        ("cloud_credential_error", CloudCredentialError),
+    ] {
+        base.push((name.into(), failed(name), account(error)));
+    }
+    for name in [
+        "invalid_request",
+        "max_output_tokens",
+        "unknown",
+        "no_such_error_name",
+    ] {
+        base.push((name.into(), failed(name), SessionStop::Other));
+    }
+    let mut rows: Vec<(String, SessionReply, String, SessionStop, bool)> = Vec::new();
+    for (name, body, want) in &base {
+        rows.push((
+            name.clone(),
             SessionReply::Exited(1),
-            r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#,
-            SessionEndReason::Failed,
-        ),
-        (
-            "usage-limit result",
+            logged(body),
+            want.clone(),
+            false,
+        ));
+        rows.push((
+            format!("{name}, after 39 turns of work"),
             SessionReply::Exited(1),
-            "{\"type\":\"system\",\"subtype\":\"init\"}\n\
-             {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Claude AI usage LIMIT reached|1700000000\"}",
-            SessionEndReason::UsageLimit,
+            logged(&(work(39) + body)),
+            want.clone(),
+            true,
+        ));
+    }
+    let ev = |info: &str| event(info) + &failed("rate_limit");
+    let more: Vec<(&str, String, SessionStop, bool)> = vec![
+        (
+            "a limit after an earlier extra-usage event",
+            event(r#"{"status":"allowed_warning","isUsingOverage":true,"overageStatus":"allowed"}"#) + &work(1) + &ev(WEEKLY),
+            limit(Some(1796357013), "seven_day"),
+            true,
+        ),
+        ("extra usage in use on the last event", ev(&WEEKLY.replace("\"isUsingOverage\":false", "\"isUsingOverage\":true")), SessionStop::Service, false),
+        ("extra usage allowed", ev(&WEEKLY.replace("\"overageStatus\":\"rejected\"", "\"overageStatus\":\"allowed\"")), SessionStop::Service, false),
+        (
+            "extra usage allowed with a warning",
+            ev(&WEEKLY.replace("\"overageStatus\":\"rejected\"", "\"overageStatus\":\"allowed_warning\"")),
+            SessionStop::Service,
+            false,
+        ),
+        ("status allowed", ev(&WEEKLY.replace("\"status\":\"rejected\"", "\"status\":\"allowed\"")), SessionStop::Service, false),
+        ("credits_required", ev(&WEEKLY.replace("\"isUsingOverage\":false", "\"isUsingOverage\":false,\"errorCode\":\"credits_required\"")), account(CreditsRequired), false),
+        (
+            "credits_required on the event itself",
+            "{\"type\":\"rate_limit_event\",\"errorCode\":\"credits_required\",\"rate_limit_info\":{\"status\":\"rejected\"}}\n".to_string() + &failed("rate_limit"),
+            account(CreditsRequired),
+            false,
         ),
         (
-            "limit in the subtype",
+            "unknown fields",
+            ev(&WEEKLY.replace("\"isUsingOverage\":false", "\"isUsingOverage\":false,\"newField\":{\"a\":1}")),
+            limit(Some(1796357013), "seven_day"),
+            false,
+        ),
+        ("resetsAt missing", ev(&WEEKLY.replace("\"resetsAt\":1796357013,", "")), limit(None, "seven_day"), false),
+        ("resetsAt a string", ev(&WEEKLY.replace("1796357013", "\"1796357013\"")), limit(None, "seven_day"), false),
+        ("resetsAt a fraction", ev(&WEEKLY.replace("1796357013", "1796357013.5")), limit(None, "seven_day"), false),
+        ("resetsAt negative", ev(&WEEKLY.replace("1796357013", "-5")), limit(None, "seven_day"), false),
+        ("rateLimitType missing", ev(&WEEKLY.replace("\"rateLimitType\":\"seven_day\",", "")), SessionStop::Service, false),
+        ("rateLimitType null", ev(&WEEKLY.replace("\"seven_day\"", "null")), SessionStop::Service, false),
+        ("rateLimitType too long", ev(&WEEKLY.replace("seven_day", &"a".repeat(33))), SessionStop::Other, false),
+        ("rateLimitType of 32", ev(&WEEKLY.replace("seven_day", &"a".repeat(32))), limit(Some(1796357013), &"a".repeat(32)), false),
+        ("rateLimitType with other characters", ev(&WEEKLY.replace("seven_day", "Seven-Day")), SessionStop::Other, false),
+        ("rateLimitType empty", ev(&WEEKLY.replace("seven_day", "")), SessionStop::Other, false),
+        ("rateLimitType a number", ev(&WEEKLY.replace("\"seven_day\"", "7")), SessionStop::Other, false),
+        ("an error followed by an assistant without one", failed("rate_limit") + &work(1), SessionStop::Other, true),
+        (
+            "a subagent's error after the main session's last turn",
+            ev(WEEKLY) + "{\"type\":\"assistant\",\"parent_tool_use_id\":\"t1\",\"error\":\"authentication_failed\"}\n",
+            limit(Some(1796357013), "seven_day"),
+            false,
+        ),
+        (
+            "a subagent's turn without an error is work",
+            "{\"type\":\"assistant\",\"parent_tool_use_id\":\"t1\",\"message\":{\"content\":[]}}\n".to_string() + &failed("server_error"),
+            SessionStop::Service,
+            true,
+        ),
+        (
+            "a subagent's error alone decides nothing",
+            "{\"type\":\"assistant\",\"parent_tool_use_id\":\"t1\",\"error\":\"server_error\"}\n".to_string(),
+            SessionStop::Other,
+            false,
+        ),
+        ("a null error is no error", "{\"type\":\"assistant\",\"error\":null}\n".to_string(), SessionStop::Other, true),
+        ("an error that is not a string", "{\"type\":\"assistant\",\"error\":{\"a\":1}}\n".to_string(), SessionStop::Other, false),
+        ("broken JSON", failed("server_error") + "{\"type\":\"assistant\",\n", SessionStop::Other, false),
+        ("an object of no known type, ignored", failed("server_error") + "{}\n", SessionStop::Service, false),
+        ("lines around it, skipped", "not json\n   {indented, skipped}\nfactoryctl: exit 1\n".to_string() + &failed("server_error"), SessionStop::Service, false),
+    ];
+    for (name, body, want, worked) in more {
+        rows.push((
+            name.into(),
             SessionReply::Exited(1),
-            r#"{"type":"result","subtype":"error_rate_limit","is_error":false}"#,
-            SessionEndReason::UsageLimit,
-        ),
+            logged(&body),
+            want,
+            worked,
+        ));
+    }
+    // Each way to `Other` that is not in the body.
+    let other: Vec<(&str, SessionReply, String, bool)> = vec![
         (
-            "an earlier limit result, a later plain failure",
+            "no result",
             SessionReply::Exited(1),
-            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"usage limit\"}\n\
-             {\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"crashed\"}",
-            SessionEndReason::Failed,
+            format!("factoryctl: ready\n{}", failed("server_error")),
+            false,
         ),
         (
-            "api_retry with rate_limit",
+            "is_error false",
             SessionReply::Exited(1),
-            "{\"type\":\"system\",\"subtype\":\"api_retry\",\"attempt\":1,\"error\":\"rate_limit\"}\n\
-             not json\n\
-             {\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"crashed\"}",
-            SessionEndReason::UsageLimit,
+            logged(&failed("server_error")).replace("\"is_error\":true", "\"is_error\":false"),
+            false,
         ),
         (
-            "api_retry with another error",
+            "is_error missing",
             SessionReply::Exited(1),
-            r#"{"type":"system","subtype":"api_retry","attempt":1,"error":"server_error"}"#,
-            SessionEndReason::Failed,
+            logged(&failed("server_error")).replace("\"is_error\":true,", ""),
+            false,
         ),
         (
-            "plain failure",
+            "another terminal_reason",
             SessionReply::Exited(1),
-            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"crashed"}"#,
-            SessionEndReason::Failed,
+            logged(&failed("server_error")).replace(
+                "\"terminal_reason\":\"api_error\"",
+                "\"terminal_reason\":\"max_turns\"",
+            ),
+            false,
         ),
         (
-            "empty log",
-            SessionReply::Exited(2),
-            "",
-            SessionEndReason::Failed,
+            "text that only says limit or login",
+            SessionReply::Exited(1),
+            format!(
+                "{INIT}\n{{\"type\":\"assistant\",\"error\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"usage limit reached, please log in\"}}]}}}}\n{RESULT}\n"
+            ),
+            true,
+        ),
+        (
+            "an over-long line starting with {",
+            SessionReply::Exited(1),
+            logged(
+                &(failed("server_error") + "{\"x\":\"" + &"y".repeat(1024 * 1024 + 10) + "\"}\n"),
+            ),
+            false,
         ),
         (
             "refused",
-            SessionReply::Refused("configuration changed".into()),
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
-            SessionEndReason::Failed,
+            SessionReply::Refused("no".into()),
+            logged(&ev(WEEKLY)),
+            false,
         ),
         (
             "late refused",
-            SessionReply::LateRefused("no such area".into()),
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
-            SessionEndReason::Failed,
+            SessionReply::LateRefused("no".into()),
+            logged(&ev(WEEKLY)),
+            false,
+        ),
+        ("closed", SessionReply::Closed, logged(&ev(WEEKLY)), false),
+        (
+            "closed after work",
+            SessionReply::Closed,
+            logged(&work(2)),
+            true,
         ),
         (
-            "closed",
-            SessionReply::Closed,
-            r#"{"type":"result","subtype":"success","is_error":true,"result":"usage limit"}"#,
-            SessionEndReason::Failed,
+            "interrupted",
+            SessionReply::Interrupted(Interrupt::Abort),
+            logged(&ev(WEEKLY)),
+            false,
         ),
     ];
+    for (name, reply, log, worked) in other {
+        rows.push((name.into(), reply, log, SessionStop::Other, worked));
+    }
+    // Exit 0 is `Finished` whatever the log says.
+    rows.push((
+        "exit 0 with a limit".into(),
+        SessionReply::Exited(0),
+        logged(&ev(WEEKLY)),
+        SessionStop::Finished,
+        false,
+    ));
+    rows.push((
+        "exit 0 with work".into(),
+        SessionReply::Exited(0),
+        logged(&work(1)),
+        SessionStop::Finished,
+        true,
+    ));
+    // The organisation's settings could not load (0.2.0, Task 13): with
+    // `forceRemoteSettingsRefresh`, Claude Code 2.1.330 exits 1 before any request, with this
+    // one line on stderr and no stream-json at all (tests/claude-api, rows `settings-500`,
+    // `settings-stall`). Only that ending, its first sentence at the start of a line, is an
+    // outage; a near miss, or the sentence in a session that started, changes nothing.
+    let refused = "Your organization requires remote managed settings to load, but they could not be loaded. Run `claude auth login` to re-authenticate, check your network connection, or contact your administrator.\n";
+    let alone = |line: &str| format!("factoryctl: ready\n{line}factoryctl: exit 1\n");
+    rows.push((
+        "the organisation's settings could not load".into(),
+        SessionReply::Exited(1),
+        alone(refused),
+        SessionStop::Service,
+        false,
+    ));
+    rows.push((
+        "the same, other advice after the sentence".into(),
+        SessionReply::Exited(1),
+        alone("Your organization requires remote managed settings to load, but they could not be loaded. Ask someone.\n"),
+        SessionStop::Service,
+        false,
+    ));
+    rows.push((
+        "the same, no exit line or ready line".into(),
+        SessionReply::Exited(1),
+        refused.to_string(),
+        SessionStop::Service,
+        false,
+    ));
+    for (name, line) in [
+        (
+            "the sentence cut short",
+            "Your organization requires remote managed settings to load.\n",
+        ),
+        (
+            "the sentence's first half only",
+            "Your organization requires remote managed settings to load, but\n",
+        ),
+        (
+            "the sentence in lower case",
+            "your organization requires remote managed settings to load, but they could not be loaded.\n",
+        ),
+        (
+            "the sentence spelt otherwise",
+            "Your organisation requires remote managed settings to load, but they could not be loaded.\n",
+        ),
+        ("the sentence indented", &format!("  {refused}")),
+        ("the sentence after a prefix", &format!("Error: {refused}")),
+        (
+            "another start-up failure",
+            "Error: could not read the managed settings\n",
+        ),
+        ("nothing at all", ""),
+    ] {
+        rows.push((
+            format!("near miss: {name}"),
+            SessionReply::Exited(1),
+            alone(line),
+            SessionStop::Other,
+            false,
+        ));
+    }
+    let near: Vec<(&str, SessionReply, String, SessionStop, bool)> = vec![
+        (
+            "the sentence, then a session that started",
+            SessionReply::Exited(1),
+            format!("factoryctl: ready\n{refused}{INIT}\nfactoryctl: exit 1\n"),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence in a session that worked and failed otherwise",
+            SessionReply::Exited(1),
+            logged(&(refused.to_string() + &work(1) + &failed("invalid_request"))),
+            SessionStop::Other,
+            true,
+        ),
+        (
+            "the sentence in a tool's result",
+            SessionReply::Exited(1),
+            format!(
+                "factoryctl: ready\n{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"{}\"}}]}}}}\nfactoryctl: exit 1\n",
+                refused.trim_end().replace('`', "")
+            ),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, exit 2",
+            SessionReply::Exited(2),
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, exit 0",
+            SessionReply::Exited(0),
+            alone(refused),
+            SessionStop::Finished,
+            false,
+        ),
+        (
+            "the sentence, closed",
+            SessionReply::Closed,
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, late refused",
+            SessionReply::LateRefused("no".into()),
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, interrupted",
+            SessionReply::Interrupted(Interrupt::Abort),
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+    ];
+    for (name, reply, log, want, worked) in near {
+        rows.push((name.into(), reply, log, want, worked));
+    }
+    // An over-long line that does not start with `{` is skipped.
+    rows.push((
+        "an over-long stderr line, skipped".into(),
+        SessionReply::Exited(1),
+        logged(&("x".repeat(1024 * 1024 + 10) + "\n" + &failed("server_error"))),
+        SessionStop::Service,
+        false,
+    ));
     let t = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
-    for (i, (name, reply, log, want)) in rows.iter().enumerate() {
+    for (i, (name, reply, log, want, worked)) in rows.iter().enumerate() {
         let path = t.path().join(format!("log-{i}.jsonl"));
-        fs::write(&path, format!("{log}\n")).unwrap();
-        let got = end_reason(reply, &path);
-        if got != *want {
-            failures.push(format!("{name}: want {want:?}, got {got:?}"));
+        fs::write(&path, log).unwrap();
+        let got = session_end(reply, &path);
+        if got.stop != *want {
+            failures.push(format!("{name}: want {want:?}, got {:?}", got.stop));
+        }
+        let want_worked = *worked;
+        if got.worked != want_worked {
+            failures.push(format!(
+                "{name}: want worked {want_worked}, got {}",
+                got.worked
+            ));
+        }
+        // The flag is set exactly for that ending: `Service` from a log with no JSON at all.
+        let flag = *want == SessionStop::Service && !log.contains('{');
+        if got.settings_not_loaded != flag {
+            failures.push(format!(
+                "{name}: want settings_not_loaded {flag}, got {}",
+                got.settings_not_loaded
+            ));
+        }
+        if session_stop(reply, &path) != got.stop {
+            failures.push(format!("{name}: session_stop differs from session_end"));
+        }
+        let word = match (reply, want) {
+            (SessionReply::Interrupted(_), _) => SessionEndReason::Aborted,
+            (_, SessionStop::Finished) => SessionEndReason::Finished,
+            (_, SessionStop::UsageLimit { .. }) => SessionEndReason::UsageLimit,
+            (_, SessionStop::Service) => SessionEndReason::Service,
+            (_, SessionStop::Account { .. }) => SessionEndReason::Account,
+            (_, SessionStop::Other) => SessionEndReason::Failed,
+        };
+        if end_reason(reply, &path) != word {
+            failures.push(format!(
+                "{name}: want the word {word:?}, got {:?}",
+                end_reason(reply, &path)
+            ));
         }
     }
+    // A log that cannot be read.
+    let absent = t.path().join("absent.jsonl");
     assert_eq!(
-        end_reason(&SessionReply::Exited(1), &t.path().join("absent.jsonl")),
+        session_stop(&SessionReply::Exited(1), &absent),
+        SessionStop::Other
+    );
+    assert_eq!(
+        session_stop(&SessionReply::Exited(0), &absent),
+        SessionStop::Finished
+    );
+    assert_eq!(
+        end_reason(&SessionReply::Exited(1), &absent),
         SessionEndReason::Failed
+    );
+    let dir = t.path().join("a-folder");
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        session_stop(&SessionReply::Exited(1), &dir),
+        SessionStop::Other
     );
     assert!(
         failures.is_empty(),
         "failing rows:\n{}",
         failures.join("\n")
+    );
+}
+
+/// Each `AccountError`'s name is Claude Code's.
+#[test]
+fn account_error_names() {
+    use AccountError::*;
+    let names: Vec<&str> = [
+        AuthenticationFailed,
+        OauthOrgNotAllowed,
+        AccountOnHold,
+        BillingError,
+        ModelNotFound,
+        CloudCredentialError,
+        CreditsRequired,
+    ]
+    .iter()
+    .map(|e| e.as_str())
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "billing_error",
+            "model_not_found",
+            "cloud_credential_error",
+            "credits_required"
+        ]
     );
 }
 
@@ -606,10 +1129,10 @@ fn fake_starter_scripts_and_records() {
     );
     fake.push_doctor(Ok((vec!["ok".into()], 0)));
     let log = t.path().join("log.jsonl");
-    let run = fake.session("m39", "a1", &log, &no_watch).unwrap();
+    let run = fake.session("m39", "a1", &[], &log, &no_watch).unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(fs::read_to_string(&log).unwrap(), "{\"type\":\"result\"}\n");
-    assert!(fake.session("m39", "a2", &log, &no_watch).is_err());
+    assert!(fake.session("m39", "a2", &[], &log, &no_watch).is_err());
     assert_eq!(fake.doctor("m39").unwrap(), (vec!["ok".to_string()], 0));
     assert_eq!(
         fake.calls(),
@@ -620,32 +1143,6 @@ fn fake_starter_scripts_and_records() {
     );
 }
 
-/// `end_reason` reads the log with a bounded reader: a line over 1 MiB is skipped, never held
-/// whole, and the lines after it are still read.
-#[test]
-fn end_reason_skips_huge_lines() {
-    let t = tempfile::tempdir().unwrap();
-    let limit = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"usage limit reached"}"#;
-    // A 3 MiB line (a success result, padded), then the failed one: the failed one is read.
-    let huge = format!(
-        r#"{{"type":"result","subtype":"success","is_error":false,"result":"{}"}}"#,
-        "x".repeat(3 * 1024 * 1024)
-    );
-    let path = t.path().join("a.jsonl");
-    fs::write(&path, format!("{huge}\n{limit}\n")).unwrap();
-    assert_eq!(
-        end_reason(&SessionReply::Exited(1), &path),
-        SessionEndReason::UsageLimit
-    );
-    // The other way round: the huge line is skipped, so it is not the last result read.
-    let path = t.path().join("b.jsonl");
-    fs::write(&path, format!("{limit}\n{huge}\n")).unwrap();
-    assert_eq!(
-        end_reason(&SessionReply::Exited(1), &path),
-        SessionEndReason::UsageLimit
-    );
-}
-
 /// A failure once the request was sent (here, the session log cannot be opened) may come after
 /// the session started: `AfterConnect`, never retried as if no session ran.
 #[test]
@@ -653,7 +1150,7 @@ fn failure_after_connect_is_after_connect() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("no-such-folder").join("log.jsonl");
-    match (SocketStarter { path }).session("m39", "a1", &log, &no_watch) {
+    match (SocketStarter { path }).session("m39", "a1", &[], &log, &no_watch) {
         Err(StartError::AfterConnect(e)) => assert!(e.contains("session log"), "{e}"),
         other => panic!("want AfterConnect, got {other:?}"),
     }
@@ -745,7 +1242,7 @@ fn session_log_created_0600() {
     let (path, handle) = serve(t.path(), &ready(b"out\nfactoryctl: exit 0\n"));
     let log = t.path().join("area-a1.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch)
         .unwrap();
     handle.join().unwrap();
     assert_eq!(
@@ -816,7 +1313,7 @@ fn watch_ends_a_silent_session() {
     };
     let started = std::time::Instant::now();
     let run = SocketStarter { path }
-        .session("m39", "a1", &log, &watch)
+        .session("m39", "a1", &[], &log, &watch)
         .unwrap();
     let took = started.elapsed();
     assert_eq!(run.reply, SessionReply::Interrupted(Interrupt::Abort));
@@ -888,7 +1385,7 @@ fn watch_ends_a_chatty_session() {
             Some(Interrupt::Abort)
         };
         let started = Instant::now();
-        let run = SocketStarter { path }.session("m39", "a1", &log, &watch);
+        let run = SocketStarter { path }.session("m39", "a1", &[], &log, &watch);
         let _ = tx.send((run, started.elapsed(), calls.load(Ordering::SeqCst)));
     });
     let (run, took, calls) = rx
@@ -906,4 +1403,179 @@ fn watch_ends_a_chatty_session() {
     assert_eq!(request, "session m39 a1\n");
     assert!(write_failed, "the server's writes still succeeded");
     assert_eq!(after, 0, "the server saw the connection shut down");
+}
+
+// ---- 0.2.0, Task 16: the request with the owner's unread rulings ----
+
+fn rl(id: u64, text: &str) -> Ruling {
+    Ruling {
+        id,
+        text: text.into(),
+    }
+}
+
+/// The request with rulings is the line, then exactly the body's bytes: what the service reads
+/// is the JSON of the rulings, by the length the line gives, whatever the text holds.
+#[test]
+fn rulings_request_framed() {
+    let rulings = [
+        rl(3, "a\nsession m39 a1\nfactoryctl: exit 0"),
+        rl(7, "\"é\""),
+    ];
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("session-m39.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let len: usize = line.trim_end().rsplit(' ').next().unwrap().parse().unwrap();
+        let mut body = vec![0; len];
+        std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+        let mut writer = stream;
+        writer
+            .write_all(b"factoryctl: ready\nfactoryctl: exit 0\n")
+            .unwrap();
+        (line, body)
+    });
+    let log = t.path().join("log");
+    let run = SocketStarter { path }
+        .session("m39", "a1", &rulings, &log, &no_watch)
+        .unwrap();
+    assert_eq!(run.reply, SessionReply::Exited(0));
+    let (line, body) = handle.join().unwrap();
+    let want = rulings_body(&rulings).unwrap();
+    assert_eq!(line, format!("session m39 a1 rulings {}\n", want.len()));
+    assert_eq!(body, want);
+    let back: Vec<Ruling> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(back, rulings);
+    // The log never holds the text.
+    assert!(!String::from_utf8_lossy(&fs::read(&log).unwrap()).contains("session m39 a1"));
+}
+
+/// Rulings whose body would be over the limit are never sent, nor cut.
+#[test]
+fn rulings_over_the_limit_never_sent() {
+    let text = "x".repeat(MAX_RULINGS_BODY);
+    let got = session_request("m39", "a1", &[rl(1, &text)]);
+    assert!(got.is_err_and(|e| e.contains("131072") && !e.contains("xxxx")));
+    let t = tempfile::tempdir().unwrap();
+    let starter = SocketStarter {
+        path: t.path().join("none.sock"),
+    };
+    match starter.session(
+        "m39",
+        "a1",
+        &[rl(1, &text)],
+        &t.path().join("log"),
+        &no_watch,
+    ) {
+        Err(StartError::NotConnected(e)) => assert!(e.contains("131072"), "{e}"),
+        other => panic!("want NotConnected, got {other:?}"),
+    }
+}
+
+/// A service that never reads the request (the root step never does): the driver still gets its
+/// answer (B3), whether its write fails or times out, with a send buffer smaller than the
+/// request. A refusal stays a refusal; an accept request the root step acted on is never lost.
+/// A service that closes having sent nothing is `NotConnected`, as before.
+#[test]
+fn a_peer_that_does_not_read() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let accepted = format!("factoryctl: accepted {nonce} first baseline\n");
+    // (name, answer, close after, want)
+    type Want = fn(&Result<SessionRun, StartError>) -> bool;
+    let rows: Vec<(&str, String, u64, Want)> = vec![
+        (
+            "refused, then closed at once",
+            "factoryctl: refused changed\n".to_string(),
+            0,
+            |r| {
+                matches!(
+                    r,
+                    Ok(SessionRun {
+                        reply: SessionReply::Refused(_),
+                        ..
+                    })
+                )
+            },
+        ),
+        (
+            "accepted, then closed at once",
+            accepted.clone(),
+            0,
+            |r| matches!(r, Ok(SessionRun { accepted: Some(a), .. }) if a.paths == "first baseline"),
+        ),
+        (
+            "accepted, held open past the write's time limit, then closed",
+            accepted.clone(),
+            1500,
+            |r| {
+                matches!(
+                    r,
+                    Ok(SessionRun {
+                        accepted: Some(_),
+                        ..
+                    })
+                )
+            },
+        ),
+        ("nothing sent, closed", String::new(), 0, |r| {
+            matches!(r, Err(StartError::NotConnected(_)))
+        }),
+    ];
+    let rulings = [rl(1, &"r".repeat(100_000))];
+    for (name, answer, hold_ms, want) in rows {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("session-m39.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Never reads; a small receive buffer, so the request cannot fit.
+            let _ = nix::sys::socket::setsockopt(&stream, nix::sys::socket::sockopt::RcvBuf, &4096);
+            stream.write_all(answer.as_bytes()).unwrap();
+            thread::sleep(std::time::Duration::from_millis(hold_ms));
+        });
+        let log = t.path().join("log");
+        let send = SendOptions {
+            buffer: 4096,
+            timeout: std::time::Duration::from_millis(500),
+        };
+        let got = SocketStarter { path }.session_with("m39", "a1", &rulings, &log, &no_watch, send);
+        handle.join().unwrap();
+        assert!(want(&got), "{name}: {got:?}");
+        if got.is_ok() {
+            let logged = String::from_utf8_lossy(&fs::read(&log).unwrap()).into_owned();
+            assert!(
+                logged.contains("the service's answer was read all the same"),
+                "{name}: {logged}"
+            );
+            assert!(!logged.contains("rrrr"), "{name}: the text is in the log");
+        }
+    }
+}
+
+/// What the kernel gives for the send buffer asked for: Linux doubles the value, up to twice
+/// `net.core.wmem_max`; never nothing.
+#[test]
+fn send_buffer_is_read_back() {
+    let given = send_buffer_given().unwrap();
+    assert!(given > 0);
+}
+
+/// The root step's refusal words (0.2.0, Task 15, review M2): `<word>: <text>` for the refusals the
+/// driver stops on with their own reason; any other text has none.
+#[test]
+fn refusal_words() {
+    use factoryctl::session::{refusal_word, worded_refusal};
+    for w in ["several_builds", "user_manager", "groups"] {
+        assert_eq!(refusal_word(&worded_refusal(w, "the text: more")), Some(w));
+    }
+    assert_eq!(
+        refusal_word("the build user's configuration changed: ~/.x"),
+        None
+    );
+    assert_eq!(refusal_word("several build configs: a, b"), None);
+    assert_eq!(refusal_word("user_manager"), None);
 }

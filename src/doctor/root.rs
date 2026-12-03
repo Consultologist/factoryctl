@@ -34,8 +34,10 @@ pub const ROOT_ROWS: &[&str] = &[
     "real home",
 ];
 
-/// A Claude Code token (`claude setup-token`) is valid for about a year (*to verify*): warn
-/// when the file holding it was written longer ago than this (ruling R8).
+/// A Claude Code token from `claude setup-token` is "a one-year OAuth token" (Claude Code's
+/// authentication page, read 2026-12-01): warn when the file holding it was written longer ago
+/// than this (ruling R8). Its age is all `doctor` can tell: `claude auth status` gives the same
+/// answer for a token the server refused or revoked.
 pub const TOKEN_WARN_DAYS: i64 = 330;
 /// Warn when the signing key expires within this many days.
 pub const KEY_WARN_DAYS: i64 = 30;
@@ -45,6 +47,28 @@ const SHADOW: &str = "/etc/shadow";
 const SUDO: &str = "/usr/bin/sudo";
 const CLOUD_INIT_RULE: &str = "/etc/sudoers.d/90-cloud-init-users";
 const SSHD: &str = "/usr/sbin/sshd";
+const SSHD_CONFIG: &str = "/etc/ssh/sshd_config";
+const SSHD_CONFIG_DIR: &str = "/etc/ssh/sshd_config.d";
+/// The `Include` lines followed: Ubuntu's own, absolute or relative to `/etc/ssh`.
+const SSHD_INCLUDES: &[&str] = &["/etc/ssh/sshd_config.d/*.conf", "sshd_config.d/*.conf"];
+/// Where the build user is evaluated from: the two loopback addresses, and one from outside
+/// (TEST-NET-1, RFC 5737, and a name that never resolves) (R1-1).
+const SSH_FROM: &[(&str, &str)] = &[
+    ("127.0.0.1", "localhost"),
+    ("::1", "localhost"),
+    ("192.0.2.1", "example.invalid"),
+];
+/// The `Match` criteria `sshd -T -C user=,addr=,host=,lport=,laddr=` evaluates (`user=` resolves
+/// the user's real groups, R4-6).
+const SSH_MATCH_CRITERIA: &[&str] = &[
+    "user",
+    "group",
+    "address",
+    "host",
+    "localport",
+    "localaddress",
+    "all",
+];
 const AUTH_METHODS: &str = "publickey,keyboard-interactive";
 const KEYS_FILE: &str = "/etc/ssh/authorized_keys/%u";
 const KEYS_DIR: &str = "/etc/ssh/authorized_keys";
@@ -66,7 +90,7 @@ pub fn root_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     passwords(sys, &users, r);
     sudo(sys, &users, r);
     cloud_init_rule(sys, r);
-    ssh(sys, &users, r);
+    ssh(sys, cfg, r);
     credential_files(sys, cfg, r);
     // A credential is looked at (its age, or by gpg) only when nobody but root can have put it
     // there: the folder, its parent and the file itself as `credential files` wants them.
@@ -265,10 +289,315 @@ fn sshd_output(sys: &Sys, argv: &[&str]) -> Result<String, String> {
     })
 }
 
-fn ssh(sys: &Sys, users: &[&str], r: &mut Report) {
+/// `glob`, with the letter case ignored: an `AllowUsers` entry in another case is taken to
+/// name the user, which can only fail a row that would otherwise pass.
+fn glob_any_case(pat: &str, s: &str) -> bool {
+    glob(
+        pat.to_ascii_lowercase().as_bytes(),
+        s.to_ascii_lowercase().as_bytes(),
+    )
+}
+
+/// An `AllowUsers` or `DenyUsers` entry as its user part and its host part, if any.
+fn user_and_host(entry: &str) -> (&str, Option<&str>) {
+    match entry.split_once('@') {
+        Some((u, h)) => (u, Some(h)),
+        None => (entry, None),
+    }
+}
+
+/// The local (address, port) pairs sshd listens on, from `sshd -T`'s `listenaddress` lines
+/// (`[::]:22`, `0.0.0.0:22`), an address with no port paired with each `port`.
+fn listen_pairs(out: &str) -> Vec<(String, String)> {
+    let ports = sshd_values(out, "port");
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for v in sshd_values(out, "listenaddress") {
+        let Some(word) = v.split_whitespace().next() else {
+            continue;
+        };
+        let split = match word.strip_prefix('[') {
+            Some(rest) => rest
+                .split_once("]:")
+                .map(|(a, p)| (a.to_string(), Some(p.to_string())))
+                .or_else(|| rest.strip_suffix(']').map(|a| (a.to_string(), None))),
+            None if word.matches(':').count() == 1 => word
+                .split_once(':')
+                .map(|(a, p)| (a.to_string(), Some(p.to_string()))),
+            None => Some((word.to_string(), None)),
+        };
+        let Some((addr, port)) = split else { continue };
+        let found: Vec<String> = match port {
+            Some(p) => vec![p],
+            None => ports.iter().map(|p| p.to_string()).collect(),
+        };
+        for p in found {
+            let pair = (addr.clone(), p);
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+    }
+    pairs
+}
+
+/// Whether the `sshd -T -C` answer `out` for `user` proves it turned away: a `denyusers` entry
+/// whose user part matches it with no host part or host `*`, or an `allowusers` in which no
+/// entry's user part matches it, whatever the host part. `Err` says why not.
+fn turned_away(out: &str, user: &str) -> Result<(), String> {
+    let allowed: Vec<&str> = sshd_values(out, "allowusers")
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .collect();
+    let denied: Vec<&str> = sshd_values(out, "denyusers")
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .collect();
+    let denies = |e: &&str| {
+        let (u, h) = user_and_host(e);
+        matches!(h, None | Some("*")) && glob(u.as_bytes(), user.as_bytes())
+    };
+    if denied.iter().any(denies) {
+        return Ok(());
+    }
+    let letting: Vec<&str> = allowed
+        .iter()
+        .copied()
+        .filter(|e| glob_any_case(user_and_host(e).0, user))
+        .collect();
+    if !letting.is_empty() {
+        return Err(format!(
+            "sshd's allowusers {} lets {user} in",
+            letting.join(" ")
+        ));
+    }
+    if !allowed.is_empty() {
+        return Ok(());
+    }
+    let partial: Vec<&str> = denied
+        .iter()
+        .copied()
+        .filter(|e| glob(user_and_host(e).0.as_bytes(), user.as_bytes()))
+        .collect();
+    Err(if partial.is_empty() {
+        format!("sshd has neither AllowUsers nor a DenyUsers naming {user}, so it lets {user} in")
+    } else {
+        format!(
+            "sshd has no AllowUsers, and its denyusers {} turns {user} away only from that host",
+            partial.join(" ")
+        )
+    })
+}
+
+/// A configuration line's keyword (lower case) and the rest, as sshd splits them: at the first
+/// blank or `=`. `None` for a blank line or a comment.
+fn sshd_keyword(line: &str) -> Option<(String, &str)> {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    let end = t
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(t.len());
+    let rest = t[end..].trim_start();
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    Some((t[..end].to_ascii_lowercase(), rest))
+}
+
+/// The criteria of a `Match` line's arguments, each (lower case, its value): `User x`,
+/// `User=x`, `All` and `Invalid-User` (no value). Stops at a `#`.
+fn match_criteria(rest: &str) -> Criteria {
+    let mut words = rest
+        .split_whitespace()
+        .map(|w| w.trim_matches('"'))
+        .take_while(|w| !w.starts_with('#'));
+    let mut out = Vec::new();
+    while let Some(w) = words.next() {
+        match w.split_once('=') {
+            Some((k, v)) => out.push((k.to_ascii_lowercase(), Some(v.to_string()))),
+            None => {
+                let k = w.to_ascii_lowercase();
+                let v = if k == "all" || k == "invalid-user" {
+                    None
+                } else {
+                    words.next().map(str::to_string)
+                };
+                out.push((k, v));
+            }
+        }
+    }
+    out
+}
+
+/// A `Match` line's criteria, each (lower case, its value).
+type Criteria = Vec<(String, Option<String>)>;
+
+/// What doctor evaluates sshd at, for the `Match` blocks that set `AllowUsers` or `DenyUsers`.
+struct Evaluated {
+    addrs: Vec<String>,
+    hosts: Vec<String>,
+    laddrs: Vec<String>,
+    lports: Vec<String>,
+}
+
+/// Why a `Match` block with `criteria` that sets `AllowUsers` or `DenyUsers` is not covered by
+/// the evaluations: a value of `Address`, `Host`, `LocalAddress` or `LocalPort` that is not one
+/// evaluated. `None` when it is covered, or when its `User` list cannot name `user`.
+fn unevaluated(
+    criteria: &[(String, Option<String>)],
+    user: &str,
+    ev: &Evaluated,
+) -> Option<String> {
+    for (k, v) in criteria {
+        if k == "user"
+            && let Some(v) = v
+            && v.split(',')
+                .all(|p| !p.starts_with('!') && !glob_any_case(p, user))
+        {
+            return None;
+        }
+    }
+    for (k, v) in criteria {
+        let known = match k.as_str() {
+            "address" => &ev.addrs,
+            "host" => &ev.hosts,
+            "localaddress" => &ev.laddrs,
+            "localport" => &ev.lports,
+            _ => continue,
+        };
+        let v = v.as_deref().unwrap_or("");
+        if !v
+            .split(',')
+            .all(|item| known.iter().any(|x| x.eq_ignore_ascii_case(item)))
+        {
+            return Some(format!("{k} {v}"));
+        }
+    }
+    None
+}
+
+/// The problems sshd's configuration files hold for proving `user` turned away: a `Match` on a
+/// criterion `sshd -T -C` cannot evaluate here, a `Match` block that sets `AllowUsers` or
+/// `DenyUsers` where doctor does not evaluate, or an `Include` other than Ubuntu's own.
+/// sshd ends a `Match` block at the end of its file (OpenSSH 10.2, seen 2026-12-02).
+fn sshd_config_problems(sys: &Sys, user: &str, ev: &Evaluated) -> Vec<String> {
+    let mut problems = Vec::new();
+    let unproved = format!("so whether sshd turns {user} away cannot be proved");
+    let main = match probe::read_root_file(sys, SSHD_CONFIG, MAX_SYSTEM_FILE) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return vec![format!(
+                "{SSHD_CONFIG} does not exist, so its Match blocks cannot be read, {unproved}."
+            )];
+        }
+        Err(e) => return vec![e],
+    };
+    let mut files = vec![(SSHD_CONFIG.to_string(), main)];
+    let mut include_dir = false;
+    {
+        let (_, text) = &files[0];
+        let mut in_match = false;
+        for (n, line) in text.lines().enumerate() {
+            match sshd_keyword(line) {
+                Some((k, _)) if k == "match" => in_match = true,
+                Some((k, rest)) if k == "include" => {
+                    if SSHD_INCLUDES.contains(&rest.trim()) && !in_match {
+                        include_dir = true;
+                    } else {
+                        problems.push(format!(
+                            "{SSHD_CONFIG} line {}: Include {}: doctor reads only {} at the top \
+                             level, {unproved}.",
+                            n + 1,
+                            rest.trim(),
+                            SSHD_INCLUDES[0]
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if include_dir {
+        match fs::read_dir(sys.at(SSHD_CONFIG_DIR)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => problems.push(cannot(SSHD_CONFIG_DIR, &e)),
+            Ok(entries) => {
+                let mut names: Vec<String> = entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with(".conf") && !n.starts_with('.'))
+                    .collect();
+                names.sort();
+                for name in names {
+                    let shown = format!("{SSHD_CONFIG_DIR}/{name}");
+                    match probe::read_root_file(sys, &shown, MAX_SYSTEM_FILE) {
+                        Ok(Some(t)) => files.push((shown, t)),
+                        Ok(None) => {}
+                        Err(e) => problems.push(e),
+                    }
+                }
+            }
+        }
+    }
+    for (i, (shown, text)) in files.iter().enumerate() {
+        // (the criteria, the line it starts on, whether it was reported)
+        let mut block: Option<(Criteria, usize, bool)> = None;
+        for (n, line) in text.lines().enumerate() {
+            let Some((k, rest)) = sshd_keyword(line) else {
+                continue;
+            };
+            match k.as_str() {
+                "match" => {
+                    let criteria = match_criteria(rest);
+                    for (c, _) in &criteria {
+                        if !SSH_MATCH_CRITERIA.contains(&c.as_str()) {
+                            problems.push(format!(
+                                "{shown} line {}: Match on {c}, which doctor cannot evaluate \
+                                 (only User, Group, Address, Host, LocalPort, LocalAddress and \
+                                 All), {unproved}.",
+                                n + 1
+                            ));
+                        }
+                    }
+                    block = Some((criteria, n + 1, false));
+                }
+                "include" if i > 0 => problems.push(format!(
+                    "{shown} line {}: Include {}: doctor follows no Include inside \
+                     {SSHD_CONFIG_DIR}, {unproved}.",
+                    n + 1,
+                    rest.trim()
+                )),
+                "allowusers" | "denyusers" => {
+                    if let Some((criteria, start, reported)) = &mut block
+                        && !*reported
+                        && let Some(what) = unevaluated(criteria, user, ev)
+                    {
+                        *reported = true;
+                        problems.push(format!(
+                            "{shown} line {start}: a Match block on {what} sets AllowUsers or \
+                             DenyUsers, but doctor evaluates sshd only at the addresses {}, the \
+                             host names {} and sshd's own listening addresses and ports, \
+                             {unproved}.",
+                            ev.addrs.join(", "),
+                            ev.hosts.join(", "),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    problems
+}
+
+/// The `ssh` row. Only the driver user has SSH (decided by the owner, 2026-11-28): the build
+/// user must be provably turned away, from `sshd -T -C` at 127.0.0.1, ::1 and an outside
+/// address, for every listening port and address, and from the configuration's `Match` blocks
+/// (decision 3, 2026-12-01); anything less fails. The driver user's checks stay warnings.
+fn ssh(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    let (driver, builder) = (cfg.driver_user.as_str(), cfg.build_user.as_str());
     match lstat(&sys.at(SSHD)) {
         Ok(None) => {
-            r.warn("ssh", "sshd is not installed");
+            r.pass("ssh", "sshd is not installed, so no one logs in over SSH");
             return;
         }
         Ok(Some(_)) => {}
@@ -277,15 +606,29 @@ fn ssh(sys: &Sys, users: &[&str], r: &mut Report) {
             return;
         }
     }
-    // The row's level stays a warning; sshd is not run.
     if let Err(why) = probe::verified(sys, SSHD) {
-        return r.warn("ssh", &probe::not_run(SSHD, &why));
+        return r.fail(
+            "ssh",
+            &format!(
+                "{}, so whether sshd turns {builder} away cannot be proved",
+                probe::not_run(SSHD, &why)
+            ),
+        );
     }
+    let fix = format!(
+        "Only {driver} has SSH: remove {builder} as step 5 of factoryctl setup {} shows.",
+        cfg.name
+    );
+    let mut failures: Vec<String> = Vec::new();
     let mut warnings = Vec::new();
-    match sshd_output(sys, &[SSHD, "-T"]) {
-        Err(e) => warnings.push(format!(
-            "{e}, so sshd's settings cannot be told. Check them: sudo sshd -t"
-        )),
+    let pairs = match sshd_output(sys, &[SSHD, "-T"]) {
+        Err(e) => {
+            failures.push(format!(
+                "{e}, so sshd's settings cannot be told, and whether it turns {builder} away \
+                 cannot be proved. Check them: sudo sshd -t"
+            ));
+            Vec::new()
+        }
         Ok(out) => {
             if !sshd_values(&out, "authenticationmethods").contains(&AUTH_METHODS) {
                 warnings.push(format!(
@@ -298,69 +641,137 @@ fn ssh(sys: &Sys, users: &[&str], r: &mut Report) {
                 .into_iter()
                 .flat_map(str::split_whitespace)
                 .collect();
-            for u in users {
-                let local = format!(
-                    "AllowUsers may name {u} only as {u}@127.0.0.1 or {u}@localhost, so it logs \
-                     in only through the tunnel. Correct AllowUsers in /etc/ssh/sshd_config."
-                );
-                if allowed.is_empty() {
-                    warnings.push(format!(
-                        "sshd has no AllowUsers, so {u} may log in from any host. {local}"
-                    ));
-                    continue;
-                }
-                for entry in &allowed {
-                    let (name, host) = match entry.split_once('@') {
-                        Some((n, h)) => (n, Some(h)),
-                        None => (*entry, None),
-                    };
-                    if !glob(name.as_bytes(), u.as_bytes()) {
-                        continue;
-                    }
-                    if !matches!(host, Some("127.0.0.1" | "localhost")) {
-                        warnings.push(format!(
-                            "sshd's allowusers {entry} lets {u} log in from other hosts. {local}"
-                        ));
-                    }
-                }
+            let local = format!(
+                "AllowUsers may name {driver} only as {driver}@127.0.0.1, {driver}@::1 or \
+                 {driver}@localhost, so it logs in only through the tunnel. Correct AllowUsers \
+                 as step 5 of factoryctl setup {} shows.",
+                cfg.name
+            );
+            if allowed.is_empty() {
+                warnings.push(format!(
+                    "sshd has no AllowUsers, so {driver} may log in from any host. {local}"
+                ));
             }
-        }
-    }
-    for u in users {
-        let spec = format!("user={u},addr=127.0.0.1,host=localhost");
-        match sshd_output(sys, &[SSHD, "-T", "-C", &spec]) {
-            Err(e) => warnings.push(format!(
-                "{e}, so where sshd reads {u}'s keys cannot be told. Check: sudo sshd -t"
-            )),
-            Ok(out) => {
-                if !sshd_values(&out, "authorizedkeysfile").contains(&KEYS_FILE) {
+            for entry in &allowed {
+                let (name, host) = user_and_host(entry);
+                if glob(name.as_bytes(), driver.as_bytes())
+                    && !matches!(host, Some("127.0.0.1" | "::1" | "localhost"))
+                {
                     warnings.push(format!(
-                        "sshd reads {u}'s keys from elsewhere than {KEYS_FILE}, where {u} could \
-                         add its own. Set AuthorizedKeysFile {KEYS_FILE} in \
-                         /etc/ssh/sshd_config."
+                        "sshd's allowusers {entry} lets {driver} log in from other hosts. {local}"
                     ));
                 }
             }
+            let pairs = listen_pairs(&out);
+            if pairs.is_empty() {
+                failures.push(format!(
+                    "sshd -T names no listenaddress, so whether sshd turns {builder} away cannot \
+                     be proved for its ports. Check: sudo sshd -T"
+                ));
+            }
+            pairs
         }
-        let shown = format!("{KEYS_DIR}/{u}");
-        match lstat(&sys.at(&shown)) {
-            Ok(None) => {}
-            Err(e) => warnings.push(cannot(&shown, &e)),
-            Ok(Some(m)) if m.file_type().is_symlink() => warnings.push(format!(
-                "{shown} is a link, which is never followed. Replace it with a root-owned file."
-            )),
-            Ok(Some(m)) if !m.is_file() => warnings.push(format!(
-                "{shown} is not a regular file. Replace it with a root-owned file."
-            )),
-            Ok(Some(m)) => {
-                if let Err(e) = file_meta_ok(sys, &shown, &m) {
-                    warnings.push(e);
-                }
+    };
+
+    // The build user, at every address and listening pair. One line per reason, with the first
+    // evaluation that gave it.
+    let mut reasons: Vec<(String, String, usize)> = Vec::new();
+    let mut evaluations = 0;
+    for (addr, host) in SSH_FROM {
+        for (laddr, lport) in &pairs {
+            let spec =
+                format!("user={builder},addr={addr},host={host},lport={lport},laddr={laddr}");
+            evaluations += 1;
+            let why = match sshd_output(sys, &[SSHD, "-T", "-C", &spec]) {
+                Err(e) => format!("{e}, so whether sshd turns {builder} away cannot be proved"),
+                Ok(out) => match turned_away(&out, builder) {
+                    Ok(()) => continue,
+                    Err(why) => why,
+                },
+            };
+            match reasons.iter_mut().find(|(w, _, _)| *w == why) {
+                Some((_, _, n)) => *n += 1,
+                None => reasons.push((why, spec, 1)),
             }
         }
     }
-    if warnings.is_empty() {
-        r.pass("ssh", "");
+    for (why, spec, n) in reasons {
+        let more = if n > 1 {
+            format!(", and {} other evaluations", n - 1)
+        } else {
+            String::new()
+        };
+        failures.push(format!("{why} (sshd -T -C {spec}{more}). {fix}"));
+    }
+    if !pairs.is_empty() {
+        let mut ev = Evaluated {
+            addrs: SSH_FROM.iter().map(|(a, _)| a.to_string()).collect(),
+            hosts: SSH_FROM.iter().map(|(_, h)| h.to_string()).collect(),
+            laddrs: pairs.iter().map(|(a, _)| a.clone()).collect(),
+            lports: pairs.iter().map(|(_, p)| p.clone()).collect(),
+        };
+        for list in [&mut ev.hosts, &mut ev.laddrs, &mut ev.lports] {
+            let mut seen = Vec::new();
+            list.retain(|x| {
+                let new = !seen.contains(x);
+                seen.push(x.clone());
+                new
+            });
+        }
+        failures.extend(sshd_config_problems(sys, builder, &ev));
+    }
+
+    // The driver user's keys: where sshd reads them, and the root-owned file.
+    let spec = format!("user={driver},addr=127.0.0.1,host=localhost");
+    match sshd_output(sys, &[SSHD, "-T", "-C", &spec]) {
+        Err(e) => warnings.push(format!(
+            "{e}, so where sshd reads {driver}'s keys cannot be told. Check: sudo sshd -t"
+        )),
+        Ok(out) => {
+            if !sshd_values(&out, "authorizedkeysfile").contains(&KEYS_FILE) {
+                warnings.push(format!(
+                    "sshd reads {driver}'s keys from elsewhere than {KEYS_FILE}, where {driver} \
+                     could add its own. Set AuthorizedKeysFile {KEYS_FILE} in \
+                     /etc/ssh/sshd_config."
+                ));
+            }
+        }
+    }
+    let shown = format!("{KEYS_DIR}/{driver}");
+    match lstat(&sys.at(&shown)) {
+        Ok(None) => {}
+        Err(e) => warnings.push(cannot(&shown, &e)),
+        Ok(Some(m)) if m.file_type().is_symlink() => warnings.push(format!(
+            "{shown} is a link, which is never followed. Replace it with a root-owned file."
+        )),
+        Ok(Some(m)) if !m.is_file() => warnings.push(format!(
+            "{shown} is not a regular file. Replace it with a root-owned file."
+        )),
+        Ok(Some(m)) => {
+            if let Err(e) = file_meta_ok(sys, &shown, &m) {
+                warnings.push(e);
+            }
+        }
+    }
+    // The build user's key file is not checked: one left there is removed.
+    let shown = format!("{KEYS_DIR}/{builder}");
+    match lstat(&sys.at(&shown)) {
+        Ok(None) => {}
+        Err(e) => warnings.push(cannot(&shown, &e)),
+        Ok(Some(_)) => warnings.push(format!(
+            "{shown} is left from when {builder} had SSH; it has none now. Remove it: sudo rm -f \
+             {shown}"
+        )),
+    }
+
+    if failures.is_empty() && warnings.is_empty() {
+        r.pass(
+            "ssh",
+            &format!("{builder} is turned away ({evaluations} evaluations of sshd -T -C)"),
+        );
+    }
+    for f in failures {
+        r.fail("ssh", &f);
     }
     for w in warnings {
         r.warn("ssh", &w);

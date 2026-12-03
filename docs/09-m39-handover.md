@@ -41,7 +41,8 @@ Every behaviour of the M39 tooling that factoryctl must keep (or deliberately ch
 - [ ] runs the gate whenever the area issue exists
 - [ ] on a merge: labels the issue built, comments "Built: …", notifies, fetches
 - [ ] counts sessions; exits 4 after `max_sessions`, naming the last gate reason
-- [ ] waits `wait_minutes` after a failed session
+- [ ] waits `wait_minutes` after a failed session (from 0.2.0, Task 11, only after one that named
+  no limit, outage or sign-in failure: see the differences below)
 - [ ] `--from` an unknown area: exit 5
 - [ ] at the end: notifies that every area is built and the owner may merge
 
@@ -85,8 +86,10 @@ the M39 test samples pass.
   config either user can write, and holds a lock.
 - The tamper check also covers the area's worktree and the build user's `~/.claude/`.
 - The gate: required checks must be `success` (M39 accepted `skipped` and `neutral`); a file list
-  shorter than `changed_files` stops the build; a newer owner comment holds the merge; a `built`
-  label needs a merged PR behind it.
+  shorter than `changed_files` stops the build; an owner comment not yet read by a session that
+  finished (and left a receipt, 0.2.0) holds the merge, by exact comment, never by time; a change
+  to the owner's comments by anyone else stops the build; a `built` label needs a merged PR behind
+  it.
 - Sessions follow only the owner's comments.
 - The guard keeps its own deadline inside a short hook `timeout` (a timed-out hook does not block);
   managed `permissions.deny` rules back it up.
@@ -99,5 +102,12 @@ the M39 test samples pass.
   printed only in the driver's terminal. Every command reads as a sentence: modes are words, value
   options are long flags.
 - `max_sessions` counts per area across runs (M39: per run).
+- **A failed session is read from Claude Code's own events** (0.2.0, Task 11; M39 treated any
+  non-zero exit as "probably a limit" and waited `wait_minutes`). A usage limit waits until 2
+  minutes after the reset (M39's 2026-12-01 night: seven sessions, each ending on a limit within 5
+  seconds an hour apart, used up the area); a limit, outage or sign-in failure in a session that did
+  no work is not counted; an account error stops for the owner; three quick failures in a row stop
+  for the owner, keeping the rest of the sessions. All the waiting is within a cap kept across runs,
+  `limit_wait_hours` (exit 4, `wait_used_up`), and `grant wait` gives an area more (docs/03, point 4).
 - Notifications are a required choice (M39: off unless `NTFY_TOPIC` was set).
 - Settings have defaults only where they follow from the build name.

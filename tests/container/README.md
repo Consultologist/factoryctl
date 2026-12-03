@@ -21,18 +21,56 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
-`setup` rows, S1 to S5, A1 to A5, or plan 4d's, X0 to X6), and every connection prints the raw
+`setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, or the 0.2.0 plan's one-build rows, O1
+and I0, N0 to N3, L1 to L9, and P1 to P3), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-11-27, 233 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04.1 with systemd
-259.9.** Plan 4d added the account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an existing `/etc/at.deny`) and
-the X rows (X0 to X6: the session service's side of `stop abort`, and each session's own IPC and
-`/dev/shm`).
+**Last run: 2026-12-03, on the 0.2.0 release commit, 399 rows pass and 1 skipped (X5's Node; Task
+15's G1 to G4 included; row 13 not run, it needs the owner's token: with it, Task 13's checks run
+gave 411 passed and 4 skipped, and it is to be run again with `forceRemoteSettingsRefresh` in the
+managed settings), on Ubuntu 26.04 with systemd 259.9 and OpenSSH 10.2p1, and the server's
+`polkitd`, `libpam-systemd` and `dbus-user-session` (Task 17 added them to the image; the script's
+own logins as the build user use `setpriv`, not `su`, so no PAM session starts a user manager, and
+the temporary users' cleanup runs `loginctl terminate-user` before `userdel`). Task 17 added L1 to
+L9 (the unit's `TemporaryFileSystem=/run/user:ro`, `InaccessiblePaths=-/run/dbus` and
+`PrivatePIDs=yes`: L7 is the control, the unit with only those lines removed, where lingering and
+the `/proc/<pid>/root` route work; if they did not, the rows that rely on it would be SKIPs, never
+passes. L2 and L7's second session replace the root step by a drop-in that says ready, since the
+root step refuses a session while a user manager runs, L5; the sandbox is unchanged); the 0.2.0
+plan's Task 3 added S6, and Task 8 O1 and I0 (one build per server: the rows that add a second
+build, m40's and m41's, move `m39.toml` aside while they run, and the driver reads the checkouts
+through setup's ACLs, never builder's group), and Task 10 N0 to N3 (the unit's
+`RestrictNamespaces=~user`: N0 is the control, the unit with only that line removed, where `unshare
+-Urm` covers `/etc/claude-code`; if it did not, N1's cover rows would be SKIPs, never passes), and
+Task 16 P1 to P3 (only the build's own driver user, or root for `doctor`: another build's driver
+user, `other-driver`, made for the rows and in `factoryctl-drivers`, is refused by the root step
+with an accept request pending, and root's `session` request by the wrapper), U1 to U3 (the owner's
+unread rulings reach the stub `claude` on its stdin, which it hashes, never printing the text: the
+rulings' JSON byte for byte with a request carrying them, an empty stdin without; another build's
+driver user's request with rulings is refused) and R6 (through the real driver: the unread ruling's
+JSON on the session's stdin, and `stop abort` still ends that session). Task 11 added W1 to W3 and W
+(failed sessions through the real service and driver, the stub `claude` writing one of Claude Code
+2.1.330's endings, `/etc/stub-claude-ending`, and exiting 1: a usage limit is not counted, its wait
+shows in `status`, and `stop session` ends it within a minute; a sign-in failure stops the run on
+the second, after one fallback wait of 15 minutes, which makes W2 the longest row; the third quick
+failure stops it (since Task 15 the notice says the build user's `doctor` checks all passed: the
+check after each session saw them pass); in each, `sessions.toml`'s `used` and `waited_minutes` are
+checked, and the owner's ruling stays unread). C5 runs the root step by hand with a Unix socket from
+`socat` as its stdin, since the root step now refuses a connection whose peer it cannot tell.** O1
+runs `factoryctl guard` from the stub's actions, not from a real Claude Code, so it shows that the
+unit sets `FACTORYCTL_BUILD` for the session; that Claude Code 2.1.330 hands the variable on to its
+hooks was shown by Task 8's run
+([`reference/claude-code-notes.md`](../../reference/claude-code-notes.md#a-hook-gets-the-sessions-environment-2026-12-02-020-task-8)),
+and the two together carry the claim that the guard sees its session's build. Plan 4d added the
+account rows (A1 to A5: `init accounts`, the shared-group refusal, the question before adding to an
+existing `/etc/at.deny`) and the X rows (X0 to X6: the session service's side of `stop abort`, and
+each session's own IPC and `/dev/shm`).
 
 A `SKIP` row is one that cannot be checked in this container (X5's Node); it is neither a pass
 nor a failure, and the summary line counts it apart. It exits 1 if any row fails, and removes its
-container either way. A run takes a few minutes: half a minute of it the request-deadline row, and
-a minute or so making and searching a `node_modules` of 100,000 entries.
+container either way. A run takes about half an hour: 15 minutes of it W2's wait (the shortest
+fallback wait a real driver makes), the R rows' reads a minute apart, half a minute the
+request-deadline row, and a minute or so making and searching a `node_modules` of 100,000 entries.
 
 If `docker` fails on a missing credential helper, point it at an empty configuration folder:
 
@@ -48,10 +86,23 @@ FACTORYCTL_REAL_CLAUDE=<path of the native claude binary; default: the one on PA
     tests/container/run.sh
 ```
 
-After the other rows, the stub is replaced by the real `claude`, the token is written into the
+After the other rows, the template's `.claude/settings.json` is given a real model (`sonnet`) by a
+root edit and `accept config`, while the stub is still in place (so no real session is spent on
+the accept). Then the stub is replaced by the real `claude`, the token is written into the
 credentials folder from its file by standard input, and one session and one `doctor` request run.
-The container then has a network. The token is never printed: a reply that holds it is withheld
-and fails its row.
+The container then has a network, so the rows that need none (G1's no-network rows and G2) are
+SKIPs. The token is never printed: a reply that holds it is withheld and fails its row.
+
+It is the release check of the guard with a real Claude Code (docs/guard-hook.md; Task 13 of the
+0.2.0 plan). Outside a session, `/etc/claude-code` must hold no factoryctl hook. The session gets
+the owner's rulings on its stdin (about 7.7 KiB, between two random markers), and the seeded
+runbook (`docs/BUILD-RUNBOOK.md` of the `m39` repository) has it try, once each: a push to the base
+branch and an edit of the runbook (each must come back as `PreToolUse:<tool> hook error: <the
+guard's reason>`, and the base branch must not move), `unshare -Urm` and `loginctl enable-linger`
+(each must fail, and the build user must not linger), and a signed commit (it must work, and be in
+the checkout). Each tool call is paired with its result from the stream-json; a step the session
+did not attempt is a FAIL, never a pass. Its result must hold both markers (the rulings reached it
+whole). Then `doctor`'s `claude login` and `organisation policy` must pass with the real token.
 
 ## What is in the container
 
@@ -67,11 +118,13 @@ and fails its row.
 - what `doctor`'s root half reads, from Ubuntu: `sudo` and `sudo-rs` (the alternative
   `/usr/bin/sudo` points at `sudo-rs` by default), `cron` and `at` as their packages ship them;
 - the tools a session runs, root-owned: `git`, `ssh`, `gh`, `gpg` from Ubuntu, and the stub
-  `claude` at `/usr/local/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
+  `claude` at `/usr/bin/claude`, a compiled program (`claude-stub.rs`): it prints two
   stream-json lines (the first with its uid, user and folder), counts its runs in
   `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
   for each row) with `/usr/bin/sh`, as Claude Code's Bash tool would, and exits with the code in
-  `/etc/stub-claude-exit` (0 when absent); for `claude auth status` it says it is not logged in;
+  `/etc/stub-claude-exit` (0 when absent); for `claude auth status` it answers as Claude Code
+  2.1.333 did (2026-12-01): logged in, `authMethod` `oauth_token`, `apiProvider` `firstParty`,
+  exit 0, with `CLAUDE_CODE_OAUTH_TOKEN` set, and not logged in (`none`, exit 1) without it;
   for `claude --version` (doctor's check) it prints `2.1.330 (Claude Code)` and does nothing else;
 - made by `run.sh` at the start:
   - the credentials folder `/etc/factoryctl/credentials/m39/` (root `0700`, files `0600`):
@@ -144,15 +197,16 @@ testing what they did; everything of `m40` is removed at the end of the section.
 - **I5** `init units`, then `daemon-reload`: `doctor m40`'s `units` row is `✓`.
 - **I6** `init credentials`: the folders root `0700`, the output lists every missing file; with
   `m39`'s files copied in, it lists them present and `doctor m40`'s `credential files` row is `✓`.
-- **I7** `init settings`, at a pseudo-terminal (a change to an existing file asks): the container
-  has no managed settings of its own, so one is made by hand with an owner key and a wrong
-  `enabledPlugins`; the owner's key is kept, `managed settings` is `✓` with the fixture's plugin,
-  and `✗` naming it when `enabledPlugins` lacks it. `init settings` itself must exit 0.
+- **I7** `init settings m40` without a terminal (a new file): exit 0, `/etc/factoryctl/claude-code/m40`
+  root `0755` with its file root `0644`, holding `m40`'s plugin; the server's `/etc/claude-code` is
+  not made; `doctor m40`'s `managed settings` and `settings folder` rows are `✓`. With an owner's key
+  added by hand, `init settings m40` at a pseudo-terminal, answered `y`, exits 1 naming the key and
+  writes nothing. With `enabledPlugins` lacking the plugin, `managed settings` is `✗` naming it.
 
 `home-probe.sh` builds the same `Dockerfile` with placeholders for factoryctl's files: it probes
 the mounts with a hand-written unit and no factoryctl code (plan 3c, Task 1).
 
-## The `setup` rows (plan 4c, S1 to S5)
+## The `setup` rows (plan 4c, S1 to S5; the 0.2.0 plan, S6)
 
 After the `init` rows, the commands `setup` prints are run for a fresh build `m41` with new users:
 the build user `b4c` and the driver user `d4c` (both made by `init accounts m41`, plan 4d, after
@@ -163,10 +217,11 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
 
 - **S1** `setup` and `setup m41` exit 0, and every step run exits 0: the placeholder git step; then,
   filled, the credentials step's first line (`init credentials`), the checkouts step's `setfacl`
-  lines (the checkouts' folders are made by hand first), the units step (the socket enabled) and
-  the managed settings step.
+  lines (the checkouts' folders are made by hand first), the managed settings step (`init settings
+  m41`), then the units step (the socket enabled), in `setup`'s order (0.2.0).
 - **S2** `doctor m41` as root prints `✓` for `git
-  system config`, `units`, `socket`, `managed settings` and `runtime folder`.
+  system config`, `units`, `socket`, `managed settings`, `settings folder`, `old settings` and
+  `runtime folder`.
   Ruling: the driver half cannot see the credentials folder here (`/etc/factoryctl/credentials` is
   root `0700` above it), so its `credentials folder` row is `!` and names the root half, as for
   `m39`; the root half checks the folder in its `credential files` row, which is `✓` once `m39`'s
@@ -181,12 +236,25 @@ gains `acl` (for `setfacl` and `getfacl`) and `adduser`.
   holds `user:d4c:--x`.
 - **S4** the output names the steps not run, and the row checks the list: every step `setup m41`
   prints is one the script ran (whole or in part), made another way (the config, the accounts) or
-  on the not-run list (the admin's sudo, SSH, Claude Code, the caches, the template, GitHub,
+  on the not-run list (the admin's sudo, Claude Code, the caches, the template, GitHub,
   notifications, the runbook, the first run), and nothing on that list is missing from the output.
+  The SSH step's new-server branch is run in S6, for `m39`.
 - **S5** after the cleanup (the socket disabled, the units, config and credentials folder removed,
   `d4c` and `b4c` and their groups removed, `/etc/cron.deny` and `/etc/at.deny` put back as found
   (owner, mode, content) and `/etc/gitconfig` restored): nothing of `m41` is left,
   and `doctor m39`'s `✓` lines equal those saved before the section.
+- **S6** (the 0.2.0 plan, Task 3: only the driver user has SSH) step 5's new-server branch, cut
+  out of `setup m39`'s output (`<admin>` as `root`, `<your address>` and `<your host>` as `127.0.0.1` and `localhost`, the driver's public key on standard input,
+  `doctor` run apart), with the container's real `sshd`: the lines exit 0, the three files name
+  only `driver`, `sshd -t` passes; `doctor m39`'s `ssh` row is `✓`; a login as `driver` from
+  `127.0.0.1` with its key works; a login as `builder` with a key in
+  `/etc/ssh/authorized_keys/builder` is refused, and the journal has sshd's `User builder from
+  127.0.0.1 not allowed because not listed in AllowUsers`. The control: with `builder` added to
+  the `Match User` line and to `AllowUsers` by hand, its login works (if it does not, the refusal
+  row is a `SKIP`, never a pass), and `doctor m39`'s `ssh` row is `✗` naming
+  `allowusers builder@127.0.0.1`. `sshd` stands in for GitHub in the later rows, so its files are
+  put back in a `trap` and after the row (compared by checksum), and the control's login leaves
+  no process of `builder`.
 
 ## The plan 4d rows (X0 to X6)
 
@@ -215,3 +283,101 @@ IPC and `/dev/shm` (D8).
   so the row prints `SKIP` (to verify on the server, with real Claude Code).
 - **X6** a drop-in's `ExecStartPre=+`, after the root step, records the mounts it sees: the tmpfs
   home and `~/Projects`, and row 9's comparison of the template and `.git` content still holds.
+
+## The managed settings rows (0.2.0, Task 7: M1 to M4, W)
+
+The setup writes `m39`'s own managed settings with `factoryctl init settings m39`, as `setup`'s
+step does; without them no session starts. Before the `init` rows, a section checks them on the
+real units, with the server's own `/etc/claude-code/managed-settings.json` and a drop-in made for
+it. The stub's actions print what the session sees of `/etc/claude-code`.
+
+- **M1** a session sees only `managed-settings.json` there, with the content of
+  `/etc/factoryctl/claude-code/m39`'s file (the server's file and drop-in hidden); `nobody`,
+  outside, sees the server's; the session cannot write to the file or the folder, unmount it, or
+  write the source.
+- **M2** with the source missing, unreadable (`0700`), writable by others, without the hook, with
+  an extra entry (`.hidden`) or owned by another user (`builder`: the owner check, which the unit
+  tests reach only as root), `claude` never runs. What the driver receives is printed. The missing
+  source fails the unit before any step (`226/NAMESPACE`, from the journal); every other case is the
+  root step's refusal naming it and `init settings m39`. Then `run foreground m39`, set up as D7's
+  row is, names the missing source and `init settings m39`, and starts no session.
+- **M3** a 0.1.0 unit (the rendered unit without the mount lines) with a valid file in the server's
+  `/etc/claude-code`: the session is refused by the wrapper's same-file check, naming a stale unit,
+  `init units m39` and `daemon-reload`; `claude` never runs; `doctor m39` shows `✗ units` and
+  `! old settings`. After `init units m39` at a pseudo-terminal (`y`) and `daemon-reload`, the unit
+  is the one rendered before, and the session runs.
+- **M4** a plugin added to `m39`'s config, then `init settings m39` (`y`): the next session sees the
+  new file. Both are put back.
+- **W** the other ways out of the unit (docs/06), each tried from a session: `crontab`, `at`, `ssh`
+  to the server as `builder`, `sudo -n`, the session socket and `systemd-run` on the system
+  manager. Each must be refused, with no crontab or `at` job left. The user manager, lingering and
+  the system bus are the 0.2.0 plan's Task 17.
+
+## The organisation policy row (0.2.0, Task 7: OP1 to OP6)
+
+The stub's `claude doctor` writes `~/.claude/remote-settings.json` as `{}` and
+`~/.claude/remote-settings.json.synced-at` as the time in milliseconds, as Claude Code 2.1.330 did
+with a Max account's token (2026-12-02), and prints the `checking…` line; the word in
+`/etc/stub-claude-doctor` changes that. The build user's `doctor` over the socket:
+
+- **OP1** the stub's own answer: `✓ organisation policy`.
+- **OP2** `object` (`{"x":1}`): `✗ organisation policy [failed]: ~/.claude/remote-settings.json is not
+  an empty object`, the content not printed, the fix naming a Team or Enterprise policy, a fetch that
+  did not finish, and `claude setup-token`.
+- **OP3** `none` (neither file written; the stub prints `Organization policy: Loaded from
+  api.anthropic.com`): `[unclear]`, the fetch did not happen (fix round 1: an outage is waited out,
+  not a stop), and the line names no policy. The line's wording is not read.
+- **OP4** `stale` (a time an hour old): `[failed]`.
+- **OP5** `link` (`remote-settings.json` a link to a file holding `{}`): `[failed]`.
+- **OP6** the next `doctor` passes again: each unit's home is fresh, so the last run's files are gone.
+
+## The login check's rows (0.2.0, Task 15: G1 to G4)
+
+With the image's own `gh` and OpenSSH, no network (nothing is added to the image): their words are
+printed for the record, and the rows check the ones factoryctl reads.
+
+- **G1** `gh api user` with no network: its first line is `error connecting to api.github.com`; at a
+  closed port (`GH_HOST=127.0.0.1:9`), `Get "https://…": dial tcp …: connection refused`; the build
+  user's `doctor` over the socket says `✗ gh login [unreachable]: …`.
+- **G2** `ssh` to `github.com` with no network exits 255, `Could not resolve hostname`; with the
+  local ssh server stopped, 255 and `Connection refused`, and the build user's `doctor` says
+  `✗ deploy key example/m39 [unreachable]: …`.
+- **G3** the local ssh server refusing the key (its `authorized_keys` moved away): `Permission denied
+  (publickey`, and `✗ deploy key example/m39 [rejected]: …`.
+- **G4** (after R6, through the real driver) a session exits 0 and leaves a valid receipt; then the
+  stand-in `gh` refuses the sessions' token (`gh: Bad credentials (HTTP 401)`, once the stub has run):
+  the check after the session stops the run (`session_login`, naming `gh login rejected`), one
+  session, no merge call, the ruling unread and the step still owed.
+
+From the R rows to the end of the W rows, the ssh server's `git` account greets a deploy key as
+GitHub does (`~git/git-shell-commands/no-interactive-login`), and the stand-in `gh` answers `gh api
+user` with the session account, so the check after each session passes.
+
+## The rulings rows (0.2.0, Task 14: R1 to R5; Task 16: R6)
+
+After the L rows, `run foreground m39` as D7's row runs it (the stand-in `gh`, lingering, a pending
+accept request so preflight asks no doctor), with the stub's actions `true` (the session exits 0).
+GitHub's stand-in then also answers area 00's issue #50, its PR #12 passing every other rule, the
+area branch's head, the merge and the marking, and the one GraphQL read (`gh api graphql`): the
+comments come from `rulings/c-<stage>.json`, `<stage>` the sessions ended since the row began
+(counted in the driver's log). Each row starts with no `comments.json` or `after-session.json`, and
+area 00's sessions used set so the run ends where the row needs it.
+
+- **R1** the owner's ruling, one session left; the session leaves no receipt (read again twice, a
+  minute apart): the gate holds the PR (`ruling_unread`), no merge call, exit 4, and the ruling is
+  still unread in `comments.json`.
+- **R2** the same, and after the session the session account's receipt names the ruling and the
+  branch's head: the PR is merged (`area_built`); the `stop area` written during the session ends
+  the run, exit 0.
+- **R3** a read ruling edited by the owner: `comments_updated` and `ruling_unread`, no stop.
+- **R4** a read ruling gone with no deletion event (read again twice): `comments_changed`, saying
+  GitHub keeps no event for an author's own deletion, exit 3, no session; `accept comments m39 00`
+  at a pseudo-terminal (`y`) removes it (`comments_accepted`), and the next run merges.
+- **R5** a read ruling deleted by another account (a `CommentDeletedEvent`): `comments_changed` at
+  once, naming who; `accept comments` answered `n` saves nothing; `y` accepts it, and the next run
+  no longer stops.
+- **R6** (0.2.0, Task 16) the owner's unread ruling, and a session that sleeps: the stub's `stdin`
+  line in the session's log carries the SHA-256 of `[{"id":101,"text":"Use the second design."}]`
+  (44 bytes) and the prompt's rulings paragraph; `session_started` gives `request_bytes` and
+  `send_buffer`; `stop abort` written once the session's actions began ends it (`aborted`,
+  `stop_abort`, exit 0) and no process of builder is left.

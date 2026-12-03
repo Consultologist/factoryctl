@@ -87,9 +87,14 @@ pub fn notifies(e: &Event) -> bool {
             | Event::StoppedForOwner { .. }
             | Event::RunEnded { .. }
             | Event::SessionsGranted { .. }
+            | Event::SessionWaitStarted { .. }
+            | Event::WaitGranted { .. }
             | Event::ConfigAcceptRequested { .. }
             | Event::ConfigAccepted { .. }
             | Event::ConfigAcceptWithdrawn { .. }
+            | Event::CommentsUpdated { .. }
+            | Event::CommentsAccepted { .. }
+            | Event::RulingsAfterMerge { .. }
     )
 }
 
@@ -117,6 +122,18 @@ impl SilenceState {
         }
         false
     }
+}
+
+/// When the silence the watch measures began: the last event, or `now` while the driver waits out
+/// a failed session (0.2.0, Task 11: a limit or an outage, announced with its end), so a long
+/// wait the owner was told of is not reported as silence. The wait's end writes
+/// `session_wait_ended`, which starts the silence again from there.
+pub fn silent_since(
+    last_event: OffsetDateTime,
+    waiting: bool,
+    now: OffsetDateTime,
+) -> OffsetDateTime {
+    if waiting { now } else { last_event }
 }
 
 /// The time between two checks of the silence watch.

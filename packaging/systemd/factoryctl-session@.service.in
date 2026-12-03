@@ -18,6 +18,20 @@ StandardError=socket
 # when the session ends, stop every process it started
 KillMode=control-group
 NoNewPrivileges=yes
+# a session cannot make a user namespace: it could cover the managed settings folder with an
+# empty one and start a second claude that does not see them. systemd's filter stops new user
+# namespaces for the session and everything it starts (0.2.0, Task 10)
+RestrictNamespaces=~user
+# no user manager, no system bus and no other process (0.2.0, Task 17): a session could turn its
+# user's lingering on over the system bus, or use a user manager a login started, and leave a
+# process outside this unit that outlives it. /run/user hides every user's runtime folder (the
+# user bus, the agents' sockets); the whole of /run/dbus, so a socket made again is hidden too
+# ("-": a server with no system bus); and a PID namespace of its own, so no process outside the
+# unit is seen, nor its /proc/<pid>/root. factoryctl session is that namespace's process 1: it
+# handles SIGTERM, SIGINT and SIGHUP, and reaps the orphans given to it
+TemporaryFileSystem=/run/user:ro
+InaccessiblePaths=-/run/dbus
+PrivatePIDs=yes
 PrivateTmp=yes
 # System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
 # /dev/shm (plan 4d, D8)
@@ -26,4 +40,7 @@ RemoveIPC=yes
 PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
+# this build's own Claude Code managed settings, read-only over Claude Code's folder; no "-": a
+# missing source stops the session
+BindReadOnlyPaths=/etc/factoryctl/claude-code/@BUILD@:/etc/claude-code
 @HOME_SETTINGS@

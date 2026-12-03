@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use common::FakeStarter;
-use factoryctl::commands::version::TESTED_CLAUDE_CODE;
+use factoryctl::claude_version::newest;
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, preflight};
 use factoryctl::github::fake::FakeGh;
@@ -98,6 +98,7 @@ struct FakeProbe {
     answer: Result<Vec<u32>, String>,
     calls: Cell<usize>,
     version: std::cell::RefCell<Result<Option<String>, String>>,
+    manager: std::cell::RefCell<factoryctl::user_manager::Facts>,
 }
 
 impl ProcessProbe for FakeProbe {
@@ -108,6 +109,10 @@ impl ProcessProbe for FakeProbe {
     }
     fn claude_version(&self) -> Result<Option<String>, String> {
         self.version.borrow().clone()
+    }
+    fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
+        assert_eq!(user, "builder");
+        self.manager.borrow().clone()
     }
 }
 
@@ -164,6 +169,7 @@ fn fail(status: u16) -> GhError {
     GhError {
         status: Some(status),
         message: format!("HTTP {status}"),
+        kind: factoryctl::github::GhErrorKind::Other,
     }
 }
 
@@ -257,6 +263,36 @@ fn good_gh(cfg: &BuildConfig, o: &GhOpts) -> FakeGh {
 
 /// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
 /// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+/// The build's managed settings under `tool_root`, as `init settings m39` writes them: the
+/// settings root is `<tool_root>/etc/factoryctl/claude-code`, every folder `0755`, the file
+/// `0644`, all the test user's (root's, in the table's sense).
+fn settings_in(tool_root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tool_root.join("etc/factoryctl/claude-code");
+    let dir = root.join("m39");
+    std::fs::create_dir_all(&dir).unwrap();
+    for d in [
+        "etc",
+        "etc/factoryctl",
+        "etc/factoryctl/claude-code",
+        "etc/factoryctl/claude-code/m39",
+    ] {
+        std::fs::set_permissions(tool_root.join(d), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let plugins = ["superpowers@claude-plugins-official".to_string()]
+        .into_iter()
+        .collect();
+    let file = dir.join("managed-settings.json");
+    std::fs::write(
+        &file,
+        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    root
+}
+
 fn fake_tools(tmp: &std::path::Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let root = tmp.join("tools");
@@ -284,10 +320,11 @@ struct World {
     probe: FakeProbe,
     tamper: FakeTamper,
     files: common::FakeFiles,
-    drop_ins: PathBuf,
+    settings_root: PathBuf,
     accepted: PathBuf,
     gh_program: PathBuf,
     tool_root: PathBuf,
+    users: common::FakeUsers,
 }
 
 impl World {
@@ -300,6 +337,7 @@ impl World {
         std::fs::write(&runbook, "# runbook\n").unwrap();
         let starter = FakeStarter::new();
         starter.push_doctor(Ok((vec!["claude: ok".to_string()], 0)));
+        let tool_root = fake_tools(tmp.path());
         World {
             paths: StatePaths::for_build(&cfg),
             config_path: tmp.path().join("etc").join("m39.toml"),
@@ -309,14 +347,16 @@ impl World {
             probe: FakeProbe {
                 answer: Ok(vec![]),
                 calls: Cell::new(0),
-                version: std::cell::RefCell::new(Ok(Some(TESTED_CLAUDE_CODE.to_string()))),
+                version: std::cell::RefCell::new(Ok(Some(newest().version.to_string()))),
+                manager: std::cell::RefCell::new(common::no_user_manager()),
             },
             tamper: FakeTamper(Ok(vec![])),
             files: common::FakeFiles::default(),
-            drop_ins: tmp.path().join("managed-settings.d"),
+            settings_root: settings_in(&tool_root),
             accepted: tmp.path().join("claude-version"),
             gh_program: PathBuf::from("/usr/bin/gh"),
-            tool_root: fake_tools(tmp.path()),
+            tool_root,
+            users: common::healthy_users(),
             _tmp: tmp,
         }
     }
@@ -337,12 +377,11 @@ impl World {
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
             files: &self.files,
-            drop_ins: &self.drop_ins,
-            accepted_root: &self.accepted,
-            accepted_owner: nix::unistd::getuid().as_raw(),
+            settings_root: &self.settings_root,
             gh_program: &self.gh_program,
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
         };
         preflight(&p, env, meta)
     }
@@ -664,60 +703,79 @@ fn api_key_refused() {
     }
 }
 
+/// The build's own managed settings pass `check`, or the run stops before any session, naming
+/// the problem and `sudo factoryctl init settings <build>`.
 #[test]
-fn settings_drop_ins_row() {
+fn session_settings_row() {
     use std::os::unix::fs::PermissionsExt;
     let w = World::new();
-    let ok = |w: &World| {
-        w.starter.push_doctor(Ok((vec![], 0)));
-        let gh = good_gh(&w.cfg, &GhOpts::default());
-        w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ())
-    };
-    // Missing: passes (the first run's answer is the World's own).
+    let dir = w.settings_root.join("m39");
+    let file = dir.join("managed-settings.json");
+    let good = std::fs::read_to_string(&file).unwrap();
+    // Right: passes.
     w.starter.push_doctor(Ok((vec![], 0)));
-    ok(&w).unwrap();
-    // Empty: passes.
-    std::fs::create_dir(&w.drop_ins).unwrap();
-    ok(&w).unwrap();
-    // One file, and a hidden one: both named.
-    for (row, name) in [("file", "10-x.json"), ("hidden", ".hidden")] {
-        let f = w.drop_ins.join(name);
-        std::fs::write(&f, "{}").unwrap();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    w.run(&gh, &no_env, &FakeMeta::good()).unwrap();
+    type Spoil = fn(&std::path::Path);
+    let rows: Vec<(&str, Spoil, &str)> = vec![
+        (
+            "the file missing",
+            |d| std::fs::remove_file(d.join("managed-settings.json")).unwrap(),
+            "does not exist",
+        ),
+        (
+            "the folder group-writable",
+            |d| std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o775)).unwrap(),
+            "writable by its group or others",
+        ),
+        (
+            "an entry beside the file",
+            |d| std::fs::write(d.join("managed-mcp.json"), "{}").unwrap(),
+            "managed-mcp.json",
+        ),
+        (
+            "no guard hook",
+            |d| std::fs::write(d.join("managed-settings.json"), "{}").unwrap(),
+            "/usr/bin/factoryctl guard",
+        ),
+        (
+            // The root step's and doctor's rule too: the build user must reach the file.
+            "a folder above not searchable by others",
+            |d| {
+                std::fs::set_permissions(
+                    d.parent().unwrap(),
+                    std::fs::Permissions::from_mode(0o750),
+                )
+                .unwrap()
+            },
+            "cannot be searched by others",
+        ),
+    ];
+    for (row, spoil, has) in rows {
+        w.starter.push_doctor(Ok((vec![], 0)));
+        spoil(&dir);
         let (errs, _) = w.refused();
         assert!(
-            errs.iter()
-                .any(|e| e.contains("holds") && e.contains(name) && e.contains("move them out")),
+            errs.iter().any(|e| e.contains(has)
+                && e.contains("sudo factoryctl init settings m39")
+                && e.contains(&*w.settings_root.to_string_lossy())),
             "row {row}: {errs:#?}"
         );
-        w.starter.push_doctor(Ok((vec![], 0)));
-        std::fs::remove_file(&f).unwrap();
-    }
-    // Unlistable (skipped as root, which lists anything).
-    if nix::unistd::getuid().as_raw() != 0 {
-        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let (errs, _) = w.refused();
         assert!(
-            errs.iter().any(|e| e.contains("cannot be listed")),
-            "{errs:#?}"
+            w.starter.calls().iter().all(|(k, _)| k != "session"),
+            "row {row}"
         );
-        w.starter.push_doctor(Ok((vec![], 0)));
-        std::fs::set_permissions(&w.drop_ins, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Put it right again.
+        let _ = std::fs::remove_file(dir.join("managed-mcp.json"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            dir.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(&file, &good).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    // A file at the folder's path, then a link to an empty folder.
-    std::fs::remove_dir(&w.drop_ins).unwrap();
-    std::fs::write(&w.drop_ins, "").unwrap();
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter().any(|e| e.contains("is not a folder")),
-        "{errs:#?}"
-    );
-    w.starter.push_doctor(Ok((vec![], 0)));
-    std::fs::remove_file(&w.drop_ins).unwrap();
-    let empty = w.drop_ins.with_file_name("elsewhere");
-    std::fs::create_dir(&empty).unwrap();
-    std::os::unix::fs::symlink(&empty, &w.drop_ins).unwrap();
-    let (errs, _) = w.refused();
-    assert!(errs.iter().any(|e| e.contains("is a link")), "{errs:#?}");
 }
 
 #[test]
@@ -771,12 +829,11 @@ fn gh_row() {
             config_path: &other.config_path,
             lock_dir: &other.lock_dir,
             files: &other.files,
-            drop_ins: &other.drop_ins,
-            accepted_root: &other.accepted,
-            accepted_owner: nix::unistd::getuid().as_raw(),
+            settings_root: &other.settings_root,
             gh_program: &other.gh_program,
             tool_root: &other.tool_root,
             tool_owner: p_owner,
+            users: &other.users,
         };
         preflight(&p, &no_env, &FakeMeta::good()).err().unwrap()
     };
@@ -875,6 +932,29 @@ fn corrupt_stop_refused() {
     std::fs::write(w.paths.stop(), "later\n").unwrap();
     let (errs, _) = w.refused();
     named(&errs, &["stop", "factoryctl stop clear m39"]);
+}
+
+/// Task 17: the build user lingering, or with a user manager running, or either that cannot be
+/// told, refuses the run (`user manager`), naming the fix; one stopped or not loaded passes.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    for (row, facts, words) in fail {
+        let w = World::new();
+        *w.probe.manager.borrow_mut() = facts;
+        let (errs, _) = w.refused();
+        named(&errs, words);
+        assert!(!errs.is_empty(), "row {row}");
+    }
+    for (row, facts) in pass {
+        let w = World::new();
+        *w.probe.manager.borrow_mut() = facts;
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        assert!(
+            w.run(&gh, &no_env, &FakeMeta::good()).is_ok(),
+            "row {row}: refused"
+        );
+    }
 }
 
 #[test]
@@ -1379,44 +1459,48 @@ fn credentials_missing_folder_names_init_credentials() {
     }
 }
 
+/// Only a tested version passes `run`'s check, equal as a string; any other (newer, older, a
+/// pre-release, `2.1` for `2.1.0`) or an answer that cannot be read is refused with the install
+/// line. A record left by 0.1.0's `accept claude-version` changes nothing.
 #[test]
 fn claude_version_row() {
-    use factoryctl::claude_version::write_accepted;
     let w = World::new();
     // The tested version passes (the World's default).
     w.starter.push_doctor(Ok((vec![], 0)));
     let gh = good_gh(&w.cfg, &GhOpts::default());
     w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
-    // A newer one, not accepted: refused, naming the way out.
-    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter()
-            .any(|e| e.contains("Claude Code 99.0.0 is newer than")
-                && e.contains("accept claude-version")),
-        "{errs:#?}"
-    );
-    // Accepted: passes.
-    w.starter.push_doctor(Ok((vec![], 0)));
-    write_accepted(&w.accepted, "m39", "99.0.0", nix::unistd::getuid().as_raw()).unwrap();
-    let gh = good_gh(&w.cfg, &GhOpts::default());
-    w.run(&gh, &no_env, &FakeMeta::good()).map(|_| ()).unwrap();
-    // A probe that cannot tell, and a record that is not a version: refused.
-    *w.probe.version.borrow_mut() = Err("claude exited 1".into());
-    w.starter.push_doctor(Ok((vec![], 0)));
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter().any(|e| e.contains("claude exited 1")),
-        "{errs:#?}"
-    );
-    *w.probe.version.borrow_mut() = Ok(Some("99.0.0".into()));
-    std::fs::write(w.accepted.join("m39"), "latest\n").unwrap();
-    w.starter.push_doctor(Ok((vec![], 0)));
-    let (errs, _) = w.refused();
-    assert!(
-        errs.iter().any(|e| e.contains("not one version line")),
-        "{errs:#?}"
-    );
+    let install = format!("sudo apt install claude-code={}", newest().apt);
+    // An old acceptance record for a newer version: still refused.
+    std::fs::create_dir_all(&w.accepted).unwrap();
+    std::fs::write(w.accepted.join("m39"), "99.0.0\n").unwrap();
+    for (row, answer, want) in [
+        ("newer", Ok(Some("99.0.0".to_string())), "99.0.0"),
+        ("older", Ok(Some("2.1.200".to_string())), "2.1.200"),
+        (
+            "pre-release",
+            Ok(Some("2.1.331-beta".to_string())),
+            "2.1.331-beta",
+        ),
+        ("no version", Ok(None), "printed no version"),
+        (
+            "probe error",
+            Err("claude exited 1".to_string()),
+            "claude exited 1",
+        ),
+    ] {
+        *w.probe.version.borrow_mut() = answer;
+        w.starter.push_doctor(Ok((vec![], 0)));
+        let (errs, _) = w.refused();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(want) && e.contains(&install) && e.contains("apt-mark hold")),
+            "row {row}: {errs:#?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("accept claude-version")),
+            "row {row}: {errs:#?}"
+        );
+    }
 }
 
 /// A credential that cannot be reached by name (EACCES) also names the other cause: a driver
@@ -1442,4 +1526,66 @@ fn credentials_closed_names_a_group_not_yet_held() {
         errs.iter().any(|e| wants.iter().all(|x| e.contains(x))),
         "{errs:#?}"
     );
+}
+
+/// The build user in `factoryctl-drivers`, or sharing a group with the driver user, stops `run`
+/// before the lock, naming `gpasswd -d` (R2-8), as the root step refuses it at every session.
+#[test]
+fn group_overlap_rows() {
+    type Spoil = fn(&mut common::FakeUsers);
+    let rows: Vec<(&str, Spoil, &[&str])> = vec![
+        (
+            "the build user in factoryctl-drivers",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "factoryctl-drivers" {
+                        g.2.push("builder".into());
+                    }
+                }
+            },
+            &[
+                "builder is in factoryctl-drivers",
+                "sudo gpasswd -d builder factoryctl-drivers",
+            ],
+        ),
+        (
+            "a supplementary group shared",
+            |u| {
+                u.groups.push((
+                    "docker".into(),
+                    950,
+                    vec!["driver".into(), "builder".into()],
+                ))
+            },
+            &["share the group docker", "sudo gpasswd -d builder docker"],
+        ),
+        (
+            "the driver in the build user's own group",
+            |u| {
+                for g in &mut u.groups {
+                    if g.0 == "builder" {
+                        g.2.push("driver".into());
+                    }
+                }
+            },
+            &["share the group builder", "sudo gpasswd -d driver builder"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, spoil, needles) in rows {
+        let mut w = World::new();
+        spoil(&mut w.users);
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        match w.run(&gh, &no_env, &FakeMeta::good()) {
+            Ok(_) => failures.push(format!("{name}: passed")),
+            Err(r) => {
+                let all = r.problems.join("\n");
+                if r.lock.is_some() || !needles.iter().all(|n| all.contains(n)) {
+                    failures.push(format!("{name}: {all} (lock {})", r.lock.is_some()));
+                }
+                assert_no_writes(&gh);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

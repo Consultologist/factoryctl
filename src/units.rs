@@ -149,6 +149,14 @@ pub fn render_service(
         check_path("a credential path", Path::new(&path))?;
         lines.push(format!("LoadCredential={id}:{path}"));
     }
+    if let Some(browsers) = &cfg.home.playwright_browsers_path {
+        let b = check_path("the Playwright browsers folder", browsers)?;
+        lines.push(
+            "# Playwright's browsers, root's and read-only to the session (home.playwright_browsers_path)"
+                .to_string(),
+        );
+        lines.push(format!("Environment=PLAYWRIGHT_BROWSERS_PATH={b}"));
+    }
     lines.push("# only the binds are writable".to_string());
     lines.extend(writable);
     let settings = lines.join("\n");

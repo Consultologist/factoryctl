@@ -3,18 +3,18 @@
 //! template, the credentials folder, the tools, Claude Code's version, the managed settings and
 //! `/etc/gitconfig`. Nothing is followed; every path goes through `Sys::at`.
 
-use super::probe::{
-    self, MANAGED_SETTINGS, MAX_SYSTEM_FILE, MIN_CLAUDE_CODE, UNIT_DIR, read_root_file,
-};
+use super::probe::{self, MAX_SYSTEM_FILE, SERVER_MANAGED_SETTINGS, UNIT_DIR, read_root_file};
 use super::report::Report;
 use super::sys::Sys;
-use crate::claude_version::{self, compare};
-use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP, load_all};
-use crate::guard::CONFIG_DIR;
+use crate::claude_version;
+use crate::config::{BuildConfig, CREDENTIALS_MODE, DRIVERS_GROUP};
 use crate::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
-use crate::service::root_step::check_read_only_source;
+use crate::service::root_step::{check_browsers_folder, check_read_only_source};
+use crate::session_settings::{
+    SETTINGS_ROOT, check_folders, other_entries, other_entries_message, read_file,
+    searchable_by_others,
+};
 use crate::units::{render_service, render_socket};
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -22,18 +22,38 @@ use std::path::Path;
 
 const GIT: &str = "/usr/bin/git";
 const GITCONFIG: &str = "/etc/gitconfig";
-const REINSTALL: &str = "the installed unit differs from what factoryctl renders for this config: reinstall it \
-     (factoryctl setup prints how)";
+fn reinstall(build: &str) -> String {
+    format!(
+        "the installed unit differs from what factoryctl renders for this config: reinstall it \
+         with sudo factoryctl init units {build} (factoryctl setup prints how)"
+    )
+}
 
 pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    one_build(sys, cfg, r);
     units(sys, cfg, r);
     socket(sys, cfg, r);
     template(sys, cfg, r);
+    playwright_browsers(sys, cfg, r);
     credentials_folder(sys, cfg, r);
     tools(sys, r);
     claude_version(sys, cfg, r);
     managed_settings(sys, cfg, r);
+    settings_folder(sys, cfg, r);
+    old_settings(sys, r);
     git_system_config(sys, r);
+}
+
+/// `one build`: the builds' folder holds this build's config and no other, counted as the guard,
+/// `run` and the root step count them (`config::only_this_build`): one build per server in this
+/// release.
+fn one_build(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "one build";
+    let dir = sys.at(crate::guard::CONFIG_DIR);
+    match crate::config::only_this_build(&dir, &cfg.name) {
+        Ok(()) => r.pass(NAME, ""),
+        Err(e) => r.fail(NAME, &logical(sys, &e.to_string())),
+    }
 }
 
 /// The first line where `installed` and `rendered` differ, of each, numbered from 1.
@@ -81,7 +101,8 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         match render_socket(cfg) {
             Ok(want) if want == *installed => {}
             Ok(want) => problems.push(format!(
-                "{socket_name}: {REINSTALL}.{}",
+                "{socket_name}: {}.{}",
+                reinstall(&cfg.name),
                 first_difference(installed, &want)
             )),
             Err(e) => problems.push(format!(
@@ -102,7 +123,8 @@ fn units(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 match render_service(cfg, &b.home, b.uid, b.gid, &cfg.home.credentials) {
                     Ok(want) if want == *installed => {}
                     Ok(want) => problems.push(format!(
-                        "{service_name}: {REINSTALL}.{}",
+                        "{service_name}: {}.{}",
+                        reinstall(&cfg.name),
                         first_difference(installed, &want)
                     )),
                     Err(e) => problems.push(format!(
@@ -236,6 +258,30 @@ fn template(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     }
 }
 
+/// `playwright browsers`, only when `home.playwright_browsers_path` is set: the folder, every
+/// folder above it and everything in it root's and not writable by group or others
+/// ([`check_browsers_folder`], the root step's rule), so no session can plant a browser binary.
+fn playwright_browsers(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "playwright browsers";
+    let Some(path) = &cfg.home.playwright_browsers_path else {
+        return;
+    };
+    let shown = path.to_string_lossy().into_owned();
+    let real = sys.at(&shown);
+    match check_browsers_folder(&real, sys.owner, sys.root) {
+        Ok(()) => r.pass(NAME, &shown),
+        Err(e) => r.fail(
+            NAME,
+            &format!(
+                "{}. Make it root's and not writable by group or others: sudo chown -R \
+                 root:root {shown}; sudo chmod -R go-w {shown}; and leave no link in it that \
+                 leads outside it (copy the target in).",
+                logical(sys, &e)
+            ),
+        ),
+    }
+}
+
 fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     let shown = cfg.credentials_dir().to_string_lossy().into_owned();
     let problem = match lstat(&sys.at(&shown)) {
@@ -301,31 +347,74 @@ fn credentials_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
 }
 
 fn tools(sys: &Sys, r: &mut Report) {
-    let problems: Vec<String> = SYSTEM_TOOLS
+    let problems: Vec<(&str, String)> = SYSTEM_TOOLS
         .all()
-        .iter()
-        .filter_map(|t| check_tool_owned_by(&sys.at(t), sys.owner, sys.root).err())
+        .into_iter()
+        .filter_map(|t| {
+            check_tool_owned_by(&sys.at(t), sys.owner, sys.root)
+                .err()
+                .map(|e| (t, e))
+        })
         .collect();
     if problems.is_empty() {
         r.pass("tools", "");
     }
-    for p in problems {
-        r.fail(
+    for (tool, p) in problems {
+        let hint = if tool == probe::CLAUDE {
+            format!(
+                "Install Claude Code from Anthropic's package ({} puts it at {tool}; setup's \
+                 step 7), or fix the owner or mode named.",
+                claude_version::install_line()
+            )
+        } else {
+            "Reinstall the tool root-owned, or fix the owner or mode named.".to_string()
+        };
+        r.fail("tools", &format!("{p}. {hint}"));
+    }
+    // A copy where 0.1.0's step put it would run before the package's: the session's PATH puts
+    // /usr/local/bin first (review R1-17). A link counts too.
+    if std::fs::symlink_metadata(sys.at(LOCAL_CLAUDE)).is_ok() {
+        r.warn(
             "tools",
-            &format!("{p}. Reinstall the tool root-owned, or fix the owner or mode named."),
+            &format!(
+                "{LOCAL_CLAUDE} exists, and a session's PATH puts /usr/local/bin before /usr/bin, \
+                 so a claude run by name is that one, not {}. Once nothing else uses it: sudo rm \
+                 {LOCAL_CLAUDE}",
+                probe::CLAUDE
+            ),
         );
     }
 }
 
+/// Where factoryctl 0.1.0's setup put Claude Code; nothing should be there since 0.2.0.
+const LOCAL_CLAUDE: &str = "/usr/local/bin/claude";
+
 fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    claude_version_row(sys, r);
+    // 0.1.0's acceptance record for this build is ignored now: a warning, so the owner removes it,
+    // whatever the row found.
+    let records = sys.at(claude_version::ACCEPTED_ROOT);
+    if let Some(w) = claude_version::left_over_record(&records, &cfg.name) {
+        r.warn("claude version", &logical(sys, &w));
+    }
+}
+
+/// The `claude version` row itself: only a tested version passes, equal as a string; any other,
+/// newer, older or a pre-release, and an answer that cannot be read, fail naming the install line
+/// (docs/04).
+fn claude_version_row(sys: &Sys, r: &mut Report) {
     if let Err(why) = probe::verified(sys, probe::CLAUDE) {
         return r.fail("claude version", &probe::not_run(probe::CLAUDE, &why));
     }
+    let install = claude_version::install_line();
     let v = match probe::claude_version(sys) {
         Err(e) => {
             r.fail(
                 "claude version",
-                &format!("{e}. Install Claude Code at {}.", probe::CLAUDE),
+                &format!(
+                    "{e}. Install a tested Claude Code at {}: {install}.",
+                    probe::CLAUDE
+                ),
             );
             return;
         }
@@ -333,7 +422,7 @@ fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
             r.fail(
                 "claude version",
                 &format!(
-                    "{} --version did not print a version. Reinstall Claude Code.",
+                    "{} --version did not print a version. Install a tested one: {install}.",
                     probe::CLAUDE
                 ),
             );
@@ -341,153 +430,145 @@ fn claude_version(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         }
         Ok(Some(v)) => v,
     };
-    let less = |a: &str, b: &str| compare(a, b).unwrap_or(Ordering::Less) == Ordering::Less;
-    if less(&v, MIN_CLAUDE_CODE) {
-        r.fail(
-            "claude version",
-            &format!(
-                "Claude Code {v} is older than {MIN_CLAUDE_CODE}, which the guard's hook needs \
-                 (onFailure). Update {} to {MIN_CLAUDE_CODE} or later.",
-                probe::CLAUDE
-            ),
-        );
-        return;
-    }
-    // Newer than the tested version and not accepted for this build: a failure (docs/04).
-    let verdict =
-        claude_version::accepted(&sys.at(claude_version::ACCEPTED_ROOT), &cfg.name, sys.owner)
-            .and_then(|a| claude_version::allowed(&v, a.as_deref()));
-    match verdict {
+    match claude_version::allowed(&v) {
         Ok(()) => r.pass("claude version", &v),
-        Err(e) => r.fail("claude version", &e.replace("<build>", &cfg.name)),
+        Err(e) => r.fail("claude version", &e),
     }
 }
 
-/// The build user can reach and read `shown`: every folder from `/` down to the file's folder
-/// (under `sys.root`, read without following a link; a link on the way fails) can be searched by
-/// it, and the file can be read by it. Each is judged as the kernel judges it: the owner's bits
-/// when the build user owns it, else the group's when the build user is in its group (primary or
-/// supplementary), else the others' bits. ACLs are not considered. Claude Code runs as the build
-/// user and skips a managed settings file it cannot read, so the guard would not run.
-fn build_user_reads(sys: &Sys, cfg: &BuildConfig, shown: &str) -> Result<(), String> {
-    let b = sys.users.user(&cfg.build_user);
-    let groups = b
-        .as_ref()
-        .map(|b| sys.users.groups_of(b))
-        .unwrap_or_default();
-    // Whether the build user has `bit` (4 read, 1 search) on `m`. With no build user, only
-    // the others' bits can be relied on.
-    let may = |m: &fs::Metadata, bit: u32| match &b {
-        Some(b) if m.uid() == b.uid => m.mode() & (bit << 6) != 0,
-        Some(_) if groups.contains(&m.gid()) => m.mode() & (bit << 3) != 0,
-        _ => m.mode() & bit != 0,
-    };
-    let who = match &b {
-        Some(b) => format!("the build user {}", b.name),
-        None => format!(
-            "others (the build user {} does not exist, so only the others' bits count)",
-            cfg.build_user
-        ),
-    };
-    let real = sys.at(shown);
-    let mut folders: Vec<&Path> = real
-        .parent()
-        .map(|f| {
-            f.ancestors()
-                .take_while(|a| a.starts_with(sys.root))
-                .collect()
-        })
-        .unwrap_or_default();
-    folders.reverse();
-    for folder in folders {
-        let rel = folder.strip_prefix(sys.root).unwrap_or(folder);
-        let named = format!("/{}", rel.display());
-        let m = fs::symlink_metadata(folder).map_err(|e| cannot(&named, &e))?;
-        if m.file_type().is_symlink() {
-            return Err(format!(
-                "{named}, on the way to {shown}, is a link, which is never followed. Replace it \
-                 with a root-owned folder."
-            ));
-        }
-        if !m.is_dir() {
-            return Err(format!(
-                "{named}, on the way to {shown}, is not a folder. Replace it with a root-owned \
-                 folder."
-            ));
-        }
-        if !may(&m, 1) {
-            return Err(format!(
-                "{named} cannot be searched by {who} (mode {:04o}), so sessions cannot reach \
-                 {shown}: Claude Code skips it and the guard does not run. Run: sudo chmod 755 \
-                 {named}",
-                m.mode() & 0o7777
-            ));
-        }
+/// `e` with the paths under the doctor's root written as on the server (`sys.root` is `/` in
+/// production, a test's folder in tests).
+fn logical(sys: &Sys, e: &str) -> String {
+    let root = sys.root.to_string_lossy();
+    if root == "/" {
+        return e.to_string();
     }
-    let m = fs::symlink_metadata(&real).map_err(|e| cannot(shown, &e))?;
-    if may(&m, 4) {
-        return Ok(());
-    }
-    Err(format!(
-        "{shown} cannot be read by {who} (mode {:04o}), so Claude Code skips it and the guard \
-         does not run. Run: sudo chmod 644 {shown}",
-        m.mode() & 0o7777
-    ))
+    e.replace(&format!("{root}/"), "/")
+        .replace(root.as_ref(), "/")
 }
 
+/// The build's own settings folder, as on the server and under the doctor's root.
+fn settings_dir(sys: &Sys, cfg: &BuildConfig) -> (String, std::path::PathBuf) {
+    let shown = format!("{SETTINGS_ROOT}/{}", cfg.name);
+    let real = sys.at(&shown);
+    (shown, real)
+}
+
+/// `managed settings`: the build's own file, as the sessions check it (`session_settings`):
+/// every folder from / down to it real, root's and not writable by group or others; the file
+/// regular, root's, readable by others and valid JSON; every folder searchable by others (the
+/// root step's rule, so doctor never passes what the root step refuses); and every key right
+/// for this build's `[guard] plugins`.
 fn managed_settings(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
-    let text = match read_root_file(sys, MANAGED_SETTINGS, MAX_SYSTEM_FILE) {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            r.fail(
-                "managed settings",
-                &format!(
-                    "{MANAGED_SETTINGS} does not exist, so nothing installs the guard. Write it \
-                     root-owned, as docs/guard-hook.md shows."
-                ),
-            );
-            return;
-        }
-        Err(e) => {
-            r.fail("managed settings", &e);
-            return;
-        }
-    };
-    let v: serde_json::Value = match serde_json::from_str(&text) {
+    const NAME: &str = "managed settings";
+    let (_, dir) = settings_dir(sys, cfg);
+    let fix = format!("Run: sudo factoryctl init settings {}", cfg.name);
+    let read = check_folders(&dir, sys.owner, sys.root)
+        .and_then(|()| read_file(&dir, sys.owner))
+        .and_then(|(_, v)| searchable_by_others(&dir, sys.root).map(|()| v));
+    let v = match read {
         Ok(v) => v,
-        Err(e) => {
-            r.fail(
-                "managed settings",
-                &format!(
-                    "{MANAGED_SETTINGS} is not JSON ({e}), so Claude Code ignores it. Rewrite \
-                     it, as docs/guard-hook.md shows."
-                ),
-            );
-            return;
-        }
+        Err(e) => return r.fail(NAME, &format!("{} {fix}", logical(sys, &e))),
     };
-    let mut problems = Vec::new();
-    if let Err(e) = build_user_reads(sys, cfg, MANAGED_SETTINGS) {
-        problems.push(e);
-    }
-    match builds_plugins(sys) {
-        Ok(plugins) => problems.extend(probe::managed_settings_problems(&v, &plugins)),
-        Err(e) => problems.push(format!("cannot read the builds' plugins: {e}")),
-    }
+    let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
+    let problems = probe::managed_settings_problems(&v, &plugins);
     if problems.is_empty() {
-        r.pass("managed settings", "");
+        r.pass(NAME, "");
     }
     for p in problems {
-        r.fail("managed settings", &p);
+        r.fail(NAME, &format!("{p} {fix}"));
     }
 }
 
-/// The union of every installed build's `[guard] plugins`; `Err` the sentence when any config
-/// cannot be loaded.
-fn builds_plugins(sys: &Sys) -> Result<BTreeSet<String>, String> {
-    let dir = sys.at(CONFIG_DIR);
-    let builds = load_all(&dir).map_err(|e| e.to_string())?;
-    Ok(builds.into_iter().flat_map(|b| b.plugins).collect())
+/// `settings folder`: the build's folder holds its managed settings alone; Claude Code may read
+/// any other entry there (`managed-settings.d`, `managed-mcp.json`, `CLAUDE.md`, ...).
+fn settings_folder(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "settings folder";
+    let (_, dir) = settings_dir(sys, cfg);
+    let found = check_folders(&dir, sys.owner, sys.root).and_then(|()| other_entries(&dir));
+    match found {
+        Ok(others) if others.is_empty() => r.pass(NAME, ""),
+        Ok(others) => r.fail(NAME, &logical(sys, &other_entries_message(&dir, &others))),
+        Err(e) => r.fail(
+            NAME,
+            &format!(
+                "{} Run: sudo factoryctl init settings {}",
+                logical(sys, &e),
+                cfg.name
+            ),
+        ),
+    }
+}
+
+/// `old settings`: the server's own `/etc/claude-code/managed-settings.json`, which no session
+/// reads any more. A `!` while it still has the guard's hook (every other account's Claude Code
+/// is then under the guard) or cannot be checked here; nothing is removed for the admin. The
+/// file is not factoryctl's: its owner and mode are not judged, only read (never through a link,
+/// never blocking on a FIFO).
+fn old_settings(sys: &Sys, r: &mut Report) {
+    const NAME: &str = "old settings";
+    let look = format!(
+        "Look with: sudo cat {SERVER_MANAGED_SETTINGS}; remove factoryctl's keys from it by hand \
+         (the guard's hook and the keys /usr/share/doc/factoryctl/docs/guard-hook.md lists), \
+         keeping your own. factoryctl's \
+         sessions do not read it; nothing is removed for you."
+    );
+    let unchecked = |r: &mut Report, why: &str| {
+        r.warn(
+            NAME,
+            &format!("{SERVER_MANAGED_SETTINGS} cannot be checked here: {why}. {look}"),
+        )
+    };
+    match server_settings_text(sys) {
+        Ok(None) => r.pass(NAME, ""),
+        Ok(Some(text)) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) if probe::has_guard_hook(&v) => r.warn(
+                NAME,
+                &format!(
+                    "{SERVER_MANAGED_SETTINGS} still has the guard's hook, so every other \
+                     account's Claude Code on this server runs under it. {look}"
+                ),
+            ),
+            _ => r.pass(NAME, ""),
+        },
+        Err(why) => unchecked(r, &why),
+    }
+}
+
+/// The server's managed settings as text: `None` when absent or not text (then it holds no hook
+/// to find); `Err` why it cannot be read.
+fn server_settings_text(sys: &Sys) -> Result<Option<String>, String> {
+    use nix::fcntl::OFlag;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let real = sys.at(SERVER_MANAGED_SETTINGS);
+    let m = match lstat(&real) {
+        Ok(None) => return Ok(None),
+        Ok(Some(m)) => m,
+        Err(e) => return Err(e.to_string()),
+    };
+    if m.file_type().is_symlink() {
+        return Err("it is a link, which is never followed".to_string());
+    }
+    if !m.is_file() {
+        return Err("it is not a regular file".to_string());
+    }
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
+        .open(&real)
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    f.take(MAX_SYSTEM_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_SYSTEM_FILE {
+        return Err(format!(
+            "it is larger than {} MiB",
+            MAX_SYSTEM_FILE / (1024 * 1024)
+        ));
+    }
+    Ok(String::from_utf8(bytes).ok())
 }
 
 fn git_system_config(sys: &Sys, r: &mut Report) {

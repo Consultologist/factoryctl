@@ -60,7 +60,7 @@ It is per **build**, not per build user: builds that take turns with one build u
 | The model and the user's other Claude settings | the template's `.claude/settings.json` (`/etc/factoryctl/templates/<build>/`) | **yes, already today** |
 | Plugins turned on by the managed settings | `[guard] plugins` | **yes, new:** exactly this build's list, no longer every build's together |
 | Other managed keys | the build's `managed-settings.json` | **none allowed** (changed 2026-12-01, below): only the reviewed keys; `init settings <build>` names any other key and stops |
-| The guard's hook, `allowManagedHooksOnly`, the MCP limits, auto memory and connectors off, no updates | the build's `managed-settings.json` | **no.** They are the same for every build and are checked |
+| The guard's hook, `allowManagedHooksOnly`, `forceRemoteSettingsRefresh`, the MCP limits, auto memory and connectors off, no updates | the build's `managed-settings.json` | **no.** They are the same for every build and are checked |
 
 A managed key overrides the same key in the template, so the model stays in the template. The guard
 still reads **every** build's config, so one build's session cannot change another's files. **For now
@@ -71,7 +71,9 @@ later release, see the plan's Task 8), so "each build" means each build over tim
 
 - **`managed_settings_problems` refuses every key that is not on a reviewed list,** and every `env`
   name not on its own list, naming each. The keys: `hooks` (only `PreToolUse`, whose only entry is
-  the guard's), `allowManagedHooksOnly`, `autoMemoryEnabled`, `syncClaudeAiPlugins`,
+  the guard's), `allowManagedHooksOnly`, `forceRemoteSettingsRefresh` (added before the release,
+  Task 13, 2026-12-03: without it a stored copy of the organisation's settings that the build user
+  wrote is applied while the fetch fails, its `disableAllHooks` included), `autoMemoryEnabled`, `syncClaudeAiPlugins`,
   `disableClaudeAiConnectors`, `allowManagedMcpServersOnly`, `allowedMcpServers`, `enabledPlugins`,
   `env` and `disableAllHooks` (absent or `false`). The `env` names: `DISABLE_AUTOUPDATER` and
   `DISABLE_UPDATES`. Adding one is a factoryctl change, reviewed like any other.
@@ -215,7 +217,8 @@ Until steps 1 and 2 are done, sessions are refused, never unguarded. The changel
   1234) still worked with `--no-sandbox`, and stopped with "No usable sandbox" when using its own
   sandbox. docs/06 records the
   weakness, docs/07 has the check of the server's setting, and `setup` prints it (the 0.1.1 plan's
-  Task 9).
+  Task 9). **Built and tested 2026-12-02 (Task 10, rows N0 to N3):** the line is in the unit; the cover worked
+  without it and failed with it, and git and a signed commit still worked.
 
 ## Tested so far
 
@@ -247,7 +250,7 @@ stub `claude`, privileged, no network:
 | the same, with a job in the build user's manager (the second review, a probe unit) | **open:** through that process's `/proc/<pid>/root`, `systemd-run --user` escaped and `enable-linger` worked |
 | the same, with the socket made again mid-session (the second review) | **open:** the socket's hiding was lost, and `enable-linger` worked |
 | **the three lines** (`/run/user`, the whole `/run/dbus`, `PrivatePIDs=yes`), as a drop-in on the real unit, the whole container suite | **closed:** the session saw only its own processes and no bus, with a job outside and with the socket made again; nothing outlived it; the stop, abort and hang-up rows passed |
-| systemd's other sockets (`/run/systemd/io.systemd.*`) | still visible; in the second review's probe, `io.systemd.Login`'s two methods and `io.systemd.Manager`'s changes were refused. Checked again on the real unit (Task 17) |
+| systemd's other sockets (`/run/systemd/io.systemd.*`) | still visible; in the second review's probe, `io.systemd.Login`'s two methods and `io.systemd.Manager`'s changes were refused. Checked again on the real unit (Task 17, row L8, 2026-12-02): `CreateSession` with pam_systemd's parameters `Permission denied`, `Manager.Reload` `InteractiveAuthenticationRequired`, `systemctl --machine=<builder>@.host --user` refused; no linger file, user manager or logind session after |
 
 ## Tests to add (the steps come with the plan)
 

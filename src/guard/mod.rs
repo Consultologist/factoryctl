@@ -10,8 +10,9 @@ pub mod paths;
 pub mod shell;
 pub mod tools;
 
-use crate::config::{HomeLookup, SystemHomes, load_all};
+use crate::config::{HomeLookup, SystemHomes, load_only};
 use event::HookEvent;
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
@@ -23,28 +24,51 @@ use tools::{Decision, decide};
 /// or flag may change it, or a session could point the guard at a config of its own.
 pub const CONFIG_DIR: &str = "/etc/factoryctl/builds";
 
+/// The variable naming the session's build, which the session unit sets. The guard applies that
+/// build's rules only, and only when its config is the one installed (decision 20).
+pub const BUILD_VAR: &str = "FACTORYCTL_BUILD";
+
 /// The guard decides within this time from its start, or refuses.
 pub const DEADLINE: Duration = Duration::from_secs(5);
 
 /// The largest hook event read; a larger one is refused.
 const MAX_EVENT_BYTES: u64 = 4 * 1024 * 1024;
 
-/// The guard's decision on the raw hook event, against every build config in `config_dir`.
-/// Any config that cannot be loaded refuses everything.
-pub fn evaluate(stdin: &[u8], config_dir: &Path, homes: &dyn HomeLookup) -> Decision {
+/// The guard's decision on the raw hook event, against the session's own build's config:
+/// `build` is `FACTORYCTL_BUILD`, and `config_dir` must hold exactly one config, that build's
+/// (one build per server in this release). Anything else refuses every call: the variable
+/// missing, not UTF-8 or naming another build, a second config, or a config that cannot be
+/// loaded. So a config moved out or swapped while a session runs never leaves that session
+/// guarded by another build's rules.
+pub fn evaluate(
+    stdin: &[u8],
+    config_dir: &Path,
+    build: Option<&OsStr>,
+    homes: &dyn HomeLookup,
+) -> Decision {
     #[cfg(feature = "panic-test")]
     if HookEvent::parse(stdin).is_ok_and(|e| e.tool_name == "__panic__") {
         panic!("panic-test: a panic asked for by the event");
     }
-    let builds = match load_all(config_dir) {
-        Ok(b) => b,
-        Err(e) => return Decision::Refuse(format!("cannot load the build configs: {e}")),
+    let build = match build.map(OsStr::to_str) {
+        None => {
+            return Decision::Refuse(format!(
+                "{BUILD_VAR} is not set: the guard runs only in a factoryctl session, whose unit \
+                 names its build"
+            ));
+        }
+        Some(None) => return Decision::Refuse(format!("{BUILD_VAR} is not UTF-8")),
+        Some(Some(b)) => b,
+    };
+    let cfg = match load_only(config_dir, build) {
+        Ok(c) => c,
+        Err(e) => return Decision::Refuse(format!("cannot load the build config: {e}")),
     };
     let event = match HookEvent::parse(stdin) {
         Ok(e) => e,
         Err(e) => return Decision::Refuse(format!("cannot read the hook event: {e}")),
     };
-    decide(&event, &builds, homes)
+    decide(&event, std::slice::from_ref(&cfg), homes)
 }
 
 /// Write the refusal: one JSON deny line to `out`, the reason to `err`. Write errors are
@@ -105,7 +129,13 @@ fn read_and_decide() -> Decision {
     if bytes.len() as u64 > MAX_EVENT_BYTES {
         return Decision::Refuse("the hook event is too large".to_string());
     }
-    evaluate(&bytes, Path::new(CONFIG_DIR), &SystemHomes)
+    let build = std::env::var_os(BUILD_VAR);
+    evaluate(
+        &bytes,
+        Path::new(CONFIG_DIR),
+        build.as_deref(),
+        &SystemHomes,
+    )
 }
 
 /// `factoryctl guard`: decide on the event on stdin and exit 0 (allow, nothing printed) or 2

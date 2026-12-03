@@ -237,11 +237,14 @@ fn lock_freed_when_dropped() {
     let _again = RunLock::acquire_in(&dir, "m39").unwrap();
 }
 
+/// The newest session log of an area, by the start its name holds (no longer what marks a
+/// ruling read: 0.2.0, Task 14).
 #[test]
-fn last_session_start_from_logs() {
+fn newest_session_log_by_name() {
     let t = tempfile::tempdir().unwrap();
     let p = paths(t.path());
-    assert_eq!(p.last_session_start("07"), None);
+    let newest = |a: &str| p.session_logs(Some(a)).unwrap().last().map(|(t, _)| *t);
+    assert_eq!(newest("07"), None);
     for n in [
         "area-07-20261123T101500Z.jsonl",
         "area-07-20261123T120000Z.jsonl",
@@ -253,23 +256,13 @@ fn last_session_start_from_logs() {
     ] {
         fs::write(p.logs().join(n), "").unwrap();
     }
-    let want = ymdhms(2026, 11, 23, 12, 0, 0);
-    assert_eq!(p.last_session_start("07"), Some(want));
-    assert_eq!(
-        p.last_session_start("1"),
-        Some(ymdhms(2026, 11, 23, 15, 0, 0))
-    );
-    assert_eq!(
-        p.last_session_start("17"),
-        Some(ymdhms(2026, 11, 23, 16, 0, 0))
-    );
-    assert_eq!(
-        p.last_session_start("07-b"),
-        Some(ymdhms(2026, 11, 23, 17, 0, 0))
-    );
-    assert_eq!(p.last_session_start("0"), None);
+    assert_eq!(newest("07"), Some(ymdhms(2026, 11, 23, 12, 0, 0)));
+    assert_eq!(newest("1"), Some(ymdhms(2026, 11, 23, 15, 0, 0)));
+    assert_eq!(newest("17"), Some(ymdhms(2026, 11, 23, 16, 0, 0)));
+    assert_eq!(newest("07-b"), Some(ymdhms(2026, 11, 23, 17, 0, 0)));
+    assert_eq!(newest("0"), None);
     fs::remove_dir_all(p.logs()).unwrap();
-    assert_eq!(p.last_session_start("07"), None);
+    assert_eq!(newest("07"), None);
 }
 
 fn ymdhms(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> OffsetDateTime {
@@ -292,6 +285,8 @@ fn status_round_trip() {
         session: Some(2),
         session_started: Some("2026-11-23T10:15:00Z".into()),
         last_exit: None,
+        waiting: None,
+        wait_until: None,
     };
     s.write(&p).unwrap();
     assert_eq!(DriverStatus::read(&p).unwrap(), Some(s));

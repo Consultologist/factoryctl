@@ -1,0 +1,20 @@
+0.6s GET /api/claude_code/settings
+0.6s GET /api/claude_code/policy_limits
+0.7s POST /api/eval/sdk-zAZezfDKGoZuXXKe
+0.8s GET /api/claude_cli/bootstrap
+0.8s GET /api/directory/server-urls
+0.9s POST /v1/messages #1 mode=500 model=claude-sonnet-5-5 auth=bearer
+1.5s POST /v1/messages #2 mode=500 model=claude-sonnet-5-5 auth=bearer
+2.5s POST /v1/messages #3 mode=500 model=claude-sonnet-5-5 auth=bearer
+4.8s POST /v1/messages #4 mode=500 model=claude-sonnet-5-5 auth=bearer
+9.5s POST /v1/messages #5 mode=500 model=claude-sonnet-5-5 auth=bearer
+10.6s POST /api/event_logging/v2/batch
+11.2s POST /api/event_logging/v2/batch
+13.2s POST /api/event_logging/v2/batch
+17.7s POST /api/event_logging/v2/batch
+19.2s POST /v1/messages #6 mode=500 model=claude-sonnet-5-5 auth=bearer
+25.7s POST /api/event_logging/v2/batch
+29.2s POST /api/event_logging/v2/batch
+37.1s POST /v1/messages #7 mode=500 model=claude-sonnet-5-5 auth=bearer
+38.2s POST /api/event_logging/v2/batch
+40.5s POST /api/event_logging/v2/batch

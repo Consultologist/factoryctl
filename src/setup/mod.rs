@@ -61,6 +61,8 @@ pub struct Values {
     pub labels: [String; 4],
     pub required_checks: Vec<String>,
     pub owner: String,
+    /// `[gate] session_account`: the sessions' machine account, whose receipts count.
+    pub session_account: String,
     pub plugins: Vec<String>,
     pub notify: Notice,
 }
@@ -84,6 +86,16 @@ pub struct Step {
     pub title: String,
     pub lines: Vec<Line>,
     pub check: Check,
+}
+
+/// Where the printed steps point for the design's docs: the copies the `.deb` installs
+/// (`Cargo.toml`'s assets), which match the installed version. A bare `docs/…` path names the
+/// source tree, which a server does not have.
+pub const DOCS_DIR: &str = "/usr/share/doc/factoryctl/docs/";
+
+/// The installed path of `file` in the design's docs ([`DOCS_DIR`]).
+pub fn doc(file: &str) -> String {
+    format!("{DOCS_DIR}{file}")
 }
 
 const PLACEHOLDER_NOTE: &str = "These are placeholders, for writing the build's config (step 2). Install it, then run factoryctl setup <build>: every step is then filled in from it.";
@@ -135,6 +147,7 @@ impl Values {
             ],
             required_checks: vec![s("<check>")],
             owner: s("<owner-login>"),
+            session_account: s("<session-account-login>"),
             plugins: vec![s("<plugin>@<marketplace>")],
             notify: Notice::Placeholder,
         }
@@ -196,6 +209,7 @@ impl Values {
             ],
             required_checks: cfg.gate.required_checks.clone(),
             owner: cfg.gate.owner.clone(),
+            session_account: cfg.gate.session_account.clone(),
             plugins: cfg.plugins.clone(),
             notify: match &cfg.notify {
                 Notify::None => Notice::None,
@@ -359,6 +373,38 @@ mod tests {
         }
     }
 
+    /// The printed steps name a doc only by its installed path ([`DOCS_DIR`]), never by a bare
+    /// `docs/…` path, in both forms; and they do name some, each a file the `.deb` installs.
+    #[test]
+    fn docs_named_by_installed_path() {
+        let by_path = regex::Regex::new(r"(?:^|[^/\w])docs/(?:\d\d-|guard-hook|README)").unwrap();
+        for v in [fixture_values(), Values::placeholders()] {
+            let text = rendered(&v, &steps(&v));
+            if let Some(m) = by_path.find(&text) {
+                panic!("a doc named by path, not by URL: {:?}", &text[m.start()..]);
+            }
+            let named: Vec<&str> = text
+                .match_indices(DOCS_DIR)
+                .map(|(i, _)| {
+                    let rest = &text[i + DOCS_DIR.len()..];
+                    let end = rest.find(".md").expect("a .md file after the docs folder");
+                    &rest[..end + 3]
+                })
+                .collect();
+            assert!(named.len() >= 5, "{named:?}");
+            for f in &named {
+                assert!(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("docs")
+                        .join(f)
+                        .is_file(),
+                    "{f} is not one of the docs the .deb installs"
+                );
+            }
+            assert!(text.contains(&doc("07-build-server.md")));
+        }
+    }
+
     #[test]
     fn a_failed_write_to_standard_output_is_said_on_standard_error() {
         let mut err = Vec::new();
@@ -473,6 +519,33 @@ mod tests {
             .collect()
     }
 
+    /// "auto-update goes off in step N" names the managed settings step, wherever it sits.
+    #[test]
+    fn auto_update_step_is_the_settings_step() {
+        let steps = steps(&fixture_values());
+        let n = steps
+            .iter()
+            .position(|s| s.title == "The managed settings")
+            .unwrap()
+            + 1;
+        let claude = steps
+            .iter()
+            .find(|s| s.title == "Claude Code, from Anthropic's apt package")
+            .unwrap();
+        let text: Vec<String> = claude
+            .lines
+            .iter()
+            .map(|l| match l {
+                Line::Command(c) | Line::Text(c) => c.clone(),
+            })
+            .collect();
+        assert!(
+            text.iter()
+                .any(|l| l.contains(&format!("auto-update goes off in step {n}."))),
+            "{text:?}"
+        );
+    }
+
     #[test]
     fn all_titles_in_order() {
         let want = [
@@ -482,11 +555,11 @@ mod tests {
             "The admin's sudo",
             "SSH",
             "Git ignores bare repositories",
-            "Claude Code, root-owned",
+            "Claude Code, from Anthropic's apt package",
             "The credentials: tokens and keys",
             "The checkouts, and the driver user's read access",
-            "The session units",
             "The managed settings",
+            "The session units",
             "The template, and its first baseline",
             "GitHub: Consultologist/Consultologist-Blazor",
             "GitHub: Consultologist/consultologist-agents",
@@ -531,6 +604,39 @@ mod tests {
         names
     }
 
+    /// One build per server in this release: before step 2's commands (the config), the text
+    /// says so, names the one file the builds' folder keeps, and says a config changes only when
+    /// no build is running; `doctor`'s `one build` row checks it.
+    #[test]
+    fn setup_says_one_build_per_server() {
+        for (v, file) in [
+            (fixture_values(), "/etc/factoryctl/builds/m39.toml"),
+            (
+                Values::placeholders(),
+                "/etc/factoryctl/builds/<build>.toml",
+            ),
+        ] {
+            let all = steps(&v);
+            let config = &all[1];
+            assert_eq!(config.title, "The build's config");
+            let Some(Line::Text(first)) = config.lines.first() else {
+                panic!("step 2 starts with no text: {:?}", config.lines);
+            };
+            for want in [
+                "One build per server in this release",
+                file,
+                "change a config only when no build is running",
+            ] {
+                assert!(first.contains(want), "{want:?} not in {first:?}");
+            }
+            assert!(
+                matches!(&config.check, Check::Rows(r) if r.contains(&"one build")),
+                "{:?}",
+                config.check
+            );
+        }
+    }
+
     #[test]
     fn rows_are_doctors_rows() {
         let known = doctor_row_names();
@@ -571,11 +677,16 @@ mod tests {
             }
             flush(&mut cur);
         }
-        if placeholder {
-            let re = regex::Regex::new("<[^>]*>").unwrap();
-            for (_, b) in &mut out {
-                *b = re.replace_all(b, "x").into_owned();
-            }
+        // A placeholder: every `<…>` in the placeholders' form; in a filled-in one, only the
+        // ones the admin is told to replace (`<admin>`, `<your address>`, `<file>`).
+        let re = regex::Regex::new(if placeholder {
+            "<[^>]*>"
+        } else {
+            "<[A-Za-z][A-Za-z -]*>"
+        })
+        .unwrap();
+        for (_, b) in &mut out {
+            *b = re.replace_all(b, "x").into_owned();
         }
         out
     }
@@ -612,6 +723,14 @@ mod tests {
             "key=",
             "rm ",
             "factoryctl ",
+            "sudoedit ",
+            "grep ",
+            "test ",
+            "name=",
+            "email=",
+            "(umask ",
+            "sysctl ",
+            "g= ",
         ];
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {
@@ -722,7 +841,7 @@ mod tests {
 
     #[test]
     fn a_placeholder_left_in_a_command_is_told_to_be_replaced() {
-        let re = regex::Regex::new("<[A-Za-z][A-Za-z-]*>").unwrap();
+        let re = regex::Regex::new("<[A-Za-z][A-Za-z -]*>").unwrap();
         let v = fixture_values();
         for step in steps(&v) {
             let mut last_text = String::new();

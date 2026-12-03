@@ -1,7 +1,7 @@
 //! A build's configuration: loaded from TOML, validated, paths resolved.
 
 mod raw;
-mod validate;
+pub mod validate;
 
 pub use validate::{
     check_claude_arg, check_deploy_key_entry, check_deploy_keys, check_deploy_keys_cover,
@@ -69,6 +69,32 @@ pub const DRIVERS_GROUP: &str = "factoryctl-drivers";
 pub const CREDENTIALS_MODE: u32 = 0o710;
 /// Where the root-only credentials live: `<root>/<build>`.
 pub const CREDENTIALS_ROOT: &str = "/etc/factoryctl/credentials";
+/// The folders holding factoryctl's configuration and Claude Code's managed settings: a build
+/// home, a bind or a read-only bind target that is, holds or is inside one is refused, since a
+/// session must never cover or reach them.
+pub const SETTINGS_FOLDERS: &[&str] = &["/etc/factoryctl", crate::session_settings::SESSION_DIR];
+/// What the session's unit hides or makes its own, with the settings folders: a read-only bind's
+/// source that is `/`, or is, holds or is inside one of these, would bring it back (R2-3).
+pub const HIDDEN_FROM_SESSIONS: &[&str] = &[
+    "/run",
+    "/var/run",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/tmp",
+    "/etc/factoryctl",
+    crate::session_settings::SESSION_DIR,
+];
+
+/// Whether the cleaned paths `a` and `b` are equal or one holds the other.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The first of `folders` that `p` (cleaned) is, holds or is inside.
+fn overlapped<'a>(p: &Path, folders: &[&'a str]) -> Option<&'a str> {
+    folders.iter().copied().find(|f| overlaps(p, Path::new(f)))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -84,6 +110,43 @@ pub enum ConfigError {
     BadName { name: String },
     #[error("no build configurations (*.toml) in {}", dir.display())]
     NoBuilds { dir: PathBuf },
+    #[error(
+        "several build configs in {} ({}): one build per server in this release: move the others out of {}",
+        dir.display(),
+        shown(files),
+        dir.display()
+    )]
+    SeveralBuilds { dir: PathBuf, files: Vec<PathBuf> },
+    #[error(
+        "the only build config in {} is {}, not {build}'s: one build per server in this release, and only the build whose config is installed runs",
+        dir.display(),
+        file.display()
+    )]
+    NotThisBuild {
+        dir: PathBuf,
+        file: PathBuf,
+        build: String,
+    },
+}
+
+/// Paths, comma-separated, for a message.
+fn shown(files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The message for configs of other builds found where a command for one build allows none:
+/// names every file and what to do.
+pub fn other_configs_message(dir: &Path, others: &[PathBuf]) -> String {
+    format!(
+        "another build's config is installed ({}): one build per server in this release: move \
+         the others out of {}",
+        shown(others),
+        dir.display()
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +193,10 @@ pub struct Home {
     /// (repository, host alias) of each deploy key, in the build's order: `[build] repository`
     /// first, then the content repositories'. The key's credential is `ssh-<alias>`.
     pub deploy_keys: Vec<(String, String)>,
+    /// The root-owned folder of Playwright's browsers (absolute, clean, outside the build user's
+    /// home), set as `PLAYWRIGHT_BROWSERS_PATH` in the session's unit; `None`: not set at all
+    /// (owner, 2026-12-02: it left the template's `env`).
+    pub playwright_browsers_path: Option<PathBuf>,
 }
 
 /// The template of the build `build` under the templates' parent `root`: `<root>/<build>`. The one
@@ -171,6 +238,9 @@ pub struct Labels {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gate {
     pub owner: String,
+    /// The GitHub account of the sessions' token (`[gate] session_account`): a receipt counts
+    /// only when this account posted it. Never the owner's.
+    pub session_account: String,
     pub required_checks: Vec<String>,
     pub accepted_conclusions: Vec<String>,
     pub merge_method: MergeMethod,
@@ -216,6 +286,9 @@ pub enum Submodules {
 pub struct Sessions {
     pub max_sessions: u32,
     pub wait_minutes: u32,
+    /// The most one area may wait on usage limits, outages and sign-in retries, in all, across
+    /// every run (0.2.0, Task 11): 1 to 720.
+    pub limit_wait_hours: u32,
     pub claude_args: Vec<String>,
 }
 
@@ -323,10 +396,12 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
         });
     }
     let path = shown.to_path_buf();
-    refuse_old_user_keys(text).map_err(|problem| ConfigError::Invalid {
-        path: path.clone(),
-        problem,
-    })?;
+    refuse_old_user_keys(text)
+        .and_then(|()| refuse_format_1(text))
+        .map_err(|problem| ConfigError::Invalid {
+            path: path.clone(),
+            problem,
+        })?;
     let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.clone(),
         message: e.to_string(),
@@ -334,8 +409,12 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
     build(raw, name).map_err(|problem| ConfigError::Invalid { path, problem })
 }
 
-/// Every `*.toml` in `dir`, sorted by name. Any error fails the whole load.
-pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
+/// The build configs in `dir`, as `(build, path)` sorted by name: every `*.toml`, nothing else
+/// (a `.bak` file, a `README` and the like are not configs). A `*.toml` whose name is not a valid
+/// build name (a hidden one among them) fails the listing. [`load_all`], [`load_only`] and
+/// [`other_configs`] all count with this, so the guard, `run`, the root step, `doctor` and `init`
+/// count the same files.
+pub fn config_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, ConfigError> {
     let read_err = |source| ConfigError::Read {
         path: dir.to_path_buf(),
         source,
@@ -345,7 +424,7 @@ pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
         let path = entry.map_err(read_err)?.path();
         if path.extension().is_some_and(|e| e == "toml") {
             match path.file_stem().and_then(|s| s.to_str()) {
-                Some(stem) if valid_name(stem) => names.push(stem.to_string()),
+                Some(stem) if valid_name(stem) => names.push((stem.to_string(), path.clone())),
                 Some(stem) => {
                     return Err(ConfigError::Invalid {
                         path: path.clone(),
@@ -364,13 +443,102 @@ pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
             }
         }
     }
+    names.sort();
+    Ok(names)
+}
+
+/// Every `*.toml` in `dir`, sorted by name. Any error fails the whole load.
+pub fn load_all(dir: &Path) -> Result<Vec<BuildConfig>, ConfigError> {
+    let names = config_files(dir)?;
     if names.is_empty() {
         return Err(ConfigError::NoBuilds {
             dir: dir.to_path_buf(),
         });
     }
-    names.sort();
-    names.iter().map(|name| load_build(dir, name)).collect()
+    names
+        .iter()
+        .map(|(name, _)| load_build(dir, name))
+        .collect()
+}
+
+/// The one config in `dir`, which must be `build`'s: one build per server in this release
+/// (decision 2, 2026-12-01). Two or more configs (valid or not, readable or not) are
+/// [`ConfigError::SeveralBuilds`], naming every file; one of another build is
+/// [`ConfigError::NotThisBuild`]; none is [`ConfigError::NoBuilds`].
+pub fn load_only(dir: &Path, build: &str) -> Result<BuildConfig, ConfigError> {
+    only_this_build(dir, build)?;
+    load_build(dir, build)
+}
+
+/// [`load_only`]'s count alone: `dir` holds exactly one config, `build`'s (not read). For the
+/// checks made again while a run is under way.
+pub fn only_this_build(dir: &Path, build: &str) -> Result<(), ConfigError> {
+    if !valid_name(build) {
+        return Err(ConfigError::BadName {
+            name: build.to_string(),
+        });
+    }
+    let files = config_files(dir)?;
+    match files.as_slice() {
+        [] => Err(ConfigError::NoBuilds {
+            dir: dir.to_path_buf(),
+        }),
+        [(name, _)] if name == build => Ok(()),
+        [(_, file)] => Err(ConfigError::NotThisBuild {
+            dir: dir.to_path_buf(),
+            file: file.clone(),
+            build: build.to_string(),
+        }),
+        _ => Err(ConfigError::SeveralBuilds {
+            dir: dir.to_path_buf(),
+            files: files.into_iter().map(|(_, f)| f).collect(),
+        }),
+    }
+}
+
+/// The configs in `dir` that are not `build`'s, by path: what `init` refuses to work beside. A
+/// missing folder holds none.
+pub fn other_configs(dir: &Path, build: &str) -> Result<Vec<PathBuf>, ConfigError> {
+    if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(Vec::new());
+    }
+    Ok(config_files(dir)?
+        .into_iter()
+        .filter(|(name, _)| name != build)
+        .map(|(_, f)| f)
+        .collect())
+}
+
+/// The accounts of `cfg` against every other config's (E3): an account that is the driver user
+/// of one and the build user of another, or a build user shared by two, is refused, since a
+/// session of one build would then hold the other's driver groups or reach its files. A shared
+/// driver user is not refused here. `Err` names the account, the other build and the roles.
+pub fn check_roles_across(cfg: &BuildConfig, others: &[BuildConfig]) -> Result<(), String> {
+    for o in others.iter().filter(|o| o.name != cfg.name) {
+        let (b, d) = (&cfg.name, &o.name);
+        if o.build_user == cfg.driver_user {
+            return Err(format!(
+                "{} is the driver user of {b} and the build user of {d}: an account is the driver \
+                 user or a build user, never both",
+                cfg.driver_user
+            ));
+        }
+        if o.driver_user == cfg.build_user {
+            return Err(format!(
+                "{} is the build user of {b} and the driver user of {d}: an account is the driver \
+                 user or a build user, never both",
+                cfg.build_user
+            ));
+        }
+        if o.build_user == cfg.build_user {
+            return Err(format!(
+                "{} is the build user of both {b} and {d}: a build user belongs to one build \
+                 only",
+                cfg.build_user
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `[build] build_user` and `driver_user` were replaced by `[accounts]`: say so, rather than
@@ -388,6 +556,26 @@ fn refuse_old_user_keys(text: &str) -> Result<(), String> {
                 "build.{key} is no longer a setting: [accounts] replaces it, with build = {{ user = \"<user>\", home = \"/home/<user>\" }} and driver = {{ … }}"
             ));
         }
+    }
+    Ok(())
+}
+
+/// A 0.1.0 config (`format = 1`) is refused with what to change, before the keys it lacks are
+/// reported one at a time as missing fields (0.2.0, Task 13, R1-29).
+fn refuse_format_1(text: &str) -> Result<(), String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    if table.get("format").and_then(|f| f.as_integer()) == Some(1) {
+        let current = crate::commands::version::CONFIG_FORMAT;
+        return Err(format!(
+            "format = 1 is factoryctl 0.1.0's config, and this factoryctl reads format = \
+             {current}: add [sessions] limit_wait_hours (1 to 720, the most one area waits in \
+             all) and [gate] session_account (the GitHub login of the sessions' token, never the \
+             owner), then set `format = {current}` \
+             (/usr/share/doc/factoryctl/docs/08-distribution.md, \"Upgrading from 0.1.0 to \
+             0.2.0\")"
+        ));
     }
     Ok(())
 }
@@ -466,6 +654,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
         },
         gate: Gate {
             owner: raw.gate.owner.clone(),
+            session_account: raw.gate.session_account.clone(),
             required_checks: raw.gate.required_checks.clone(),
             accepted_conclusions: raw.gate.accepted_conclusions.clone(),
             merge_method: match raw.gate.merge_method {
@@ -493,6 +682,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
         sessions: Sessions {
             max_sessions: raw.sessions.max_sessions,
             wait_minutes: raw.sessions.wait_minutes,
+            limit_wait_hours: raw.sessions.limit_wait_hours,
             claude_args: raw.sessions.claude_args.clone(),
         },
         content_repositories,
@@ -640,6 +830,12 @@ pub fn check_bind(value: &str, build_home: &Path, earlier: &[PathBuf]) -> Result
             build_home.display()
         ));
     }
+    if let Some(f) = overlapped(&bind, SETTINGS_FOLDERS) {
+        return Err(format!(
+            "home.binds: {} is, holds or is inside {f}, which a session must never cover",
+            bind.display()
+        ));
+    }
     if let Some(a) = earlier
         .iter()
         .find(|a| a.starts_with(&bind) || bind.starts_with(a))
@@ -697,6 +893,23 @@ pub fn check_read_only_bind(
             "{key}: the source \"{source}\" of {target} is inside the build user's home, where a session could write it"
         ));
     }
+    if let Some(f) = overlapped(&t, SETTINGS_FOLDERS) {
+        return Err(format!(
+            "{key}: the target {} is, holds or is inside {f}, which a session must never cover",
+            t.display()
+        ));
+    }
+    let cleaned = clean(src);
+    if cleaned == Path::new("/") {
+        return Err(format!(
+            "{key}: the source \"{source}\" of {target} is the whole system, which would bring back what the session's unit hides"
+        ));
+    }
+    if let Some(f) = overlapped(&cleaned, HIDDEN_FROM_SESSIONS) {
+        return Err(format!(
+            "{key}: the source \"{source}\" of {target} is, holds or is inside {f}, which the session's unit hides or makes its own; a bind from it would bring that back"
+        ));
+    }
     if let Some(b) = binds.iter().find(|b| t.starts_with(b) || b.starts_with(&t)) {
         return Err(format!(
             "{key}: the target {} overlaps the bind {} in home.binds",
@@ -715,6 +928,41 @@ pub fn check_read_only_bind(
         ));
     }
     Ok((t, PathBuf::from(source)))
+}
+
+/// `home.playwright_browsers_path`: absolute, with no `.` or `..` part, only `[A-Za-z0-9._/-]`
+/// (it goes into the unit's `Environment=` line; `/` has an empty part), outside the build user's home (a
+/// session could write there) and outside what the session's unit hides. That it is root's and
+/// not writable by the build user is checked on the server, by the root step and `doctor`.
+pub fn check_playwright_browsers_path(value: &str, build_home: &Path) -> Result<PathBuf, String> {
+    let key = "home.playwright_browsers_path";
+    let p = absolute(key, value)?;
+    let plain = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    let parts_ok = value
+        .split('/')
+        .skip(1)
+        .all(|part| !matches!(part, "" | "." | ".."));
+    if !plain || !parts_ok {
+        return Err(format!(
+            "{key}: \"{value}\" must be absolute and clean (no empty, . or .. part, no trailing \
+             /), and use only letters, digits and . _ / -"
+        ));
+    }
+    if clean(&p).starts_with(clean(build_home)) {
+        return Err(format!(
+            "{key}: \"{value}\" is inside the build user's home, where a session could write it; \
+             use a root-owned folder outside it, such as /opt/ms-playwright"
+        ));
+    }
+    if let Some(f) = overlapped(&p, HIDDEN_FROM_SESSIONS) {
+        return Err(format!(
+            "{key}: \"{value}\" is, holds or is inside {f}, which the session's unit hides or \
+             makes its own"
+        ));
+    }
+    Ok(p)
 }
 
 /// A path key (`build.checkout`, `build.worktrees`, a content repository), absolute, and required to lie inside one of `binds`, the only folders that persist.
@@ -761,11 +1009,18 @@ fn resolve_home(
                 .map(|alias| (r.clone(), alias.clone()))
         })
         .collect();
+    let playwright_browsers_path = raw
+        .home
+        .playwright_browsers_path
+        .as_deref()
+        .map(|p| check_playwright_browsers_path(p, build_home))
+        .transpose()?;
     Ok(Home {
         binds,
         read_only_binds,
         credentials: raw.home.credentials.clone(),
         deploy_keys,
+        playwright_browsers_path,
     })
 }
 

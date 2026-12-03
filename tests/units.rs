@@ -42,6 +42,20 @@ StandardError=socket
 # when the session ends, stop every process it started
 KillMode=control-group
 NoNewPrivileges=yes
+# a session cannot make a user namespace: it could cover the managed settings folder with an
+# empty one and start a second claude that does not see them. systemd's filter stops new user
+# namespaces for the session and everything it starts (0.2.0, Task 10)
+RestrictNamespaces=~user
+# no user manager, no system bus and no other process (0.2.0, Task 17): a session could turn its
+# user's lingering on over the system bus, or use a user manager a login started, and leave a
+# process outside this unit that outlives it. /run/user hides every user's runtime folder (the
+# user bus, the agents' sockets); the whole of /run/dbus, so a socket made again is hidden too
+# (\"-\": a server with no system bus); and a PID namespace of its own, so no process outside the
+# unit is seen, nor its /proc/<pid>/root. factoryctl session is that namespace's process 1: it
+# handles SIGTERM, SIGINT and SIGHUP, and reaps the orphans given to it
+TemporaryFileSystem=/run/user:ro
+InaccessiblePaths=-/run/dbus
+PrivatePIDs=yes
 PrivateTmp=yes
 # System V and POSIX IPC of the session's own, removed when it ends; a private /dev, so its own
 # /dev/shm (plan 4d, D8)
@@ -50,6 +64,9 @@ RemoveIPC=yes
 PrivateDevices=yes
 # the whole system read-only, /home included; the session's home is its own empty tmpfs
 ProtectSystem=strict
+# this build's own Claude Code managed settings, read-only over Claude Code's folder; no \"-\": a
+# missing source stops the session
+BindReadOnlyPaths=/etc/factoryctl/claude-code/m39:/etc/claude-code
 TemporaryFileSystem=/home/builder:mode=0700,uid=1001,gid=1002
 BindPaths=/home/builder/Projects
 BindReadOnlyPaths=/opt/m39-ro:/home/builder/.cache/ro
@@ -122,6 +139,75 @@ fn service_unit_exact() {
     assert!(!got.contains('@'), "an unreplaced placeholder");
     // no secret in the unit: credential paths only
     assert!(!got.contains("ANTHROPIC_API_KEY"));
+}
+
+/// Each build's service shows that build's own settings folder as `/etc/claude-code`, exactly
+/// once, with no `-`: a missing source must stop the session.
+#[test]
+fn service_mounts_the_builds_settings() {
+    for build in ["m39", "fctest"] {
+        let mut c = service_cfg();
+        c.name = build.into();
+        let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+        let want =
+            format!("BindReadOnlyPaths=/etc/factoryctl/claude-code/{build}:/etc/claude-code");
+        let mounts: Vec<&str> = got
+            .lines()
+            .filter(|l| l.contains("/etc/claude-code"))
+            .collect();
+        assert_eq!(mounts, [want.as_str()], "{build}");
+        assert!(!got.contains("BindReadOnlyPaths=-"), "{build}");
+    }
+}
+
+/// Task 10: no session can make a user namespace, whatever the build's config.
+#[test]
+fn service_blocks_user_namespaces() {
+    for build in ["m39", "fctest"] {
+        let mut c = service_cfg();
+        c.name = build.into();
+        let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+        let lines: Vec<&str> = got
+            .lines()
+            .filter(|l| l.starts_with("RestrictNamespaces="))
+            .collect();
+        assert_eq!(lines, ["RestrictNamespaces=~user"], "{build}");
+    }
+}
+
+/// Task 17: no session reaches a user manager, the system bus or a process outside its unit,
+/// whatever the build's config: every rendered service has exactly these three lines.
+#[test]
+fn service_hides_user_managers() {
+    for build in ["m39", "fctest"] {
+        let mut c = service_cfg();
+        c.name = build.into();
+        with_home(
+            &mut c,
+            &["/home/builder/Projects"],
+            &[("/home/builder/x", "/opt/x")],
+        );
+        let got = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+        let lines = |prefix: &str| -> Vec<String> {
+            got.lines()
+                .filter(|l| l.starts_with(prefix))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(
+            lines("TemporaryFileSystem=/run"),
+            ["TemporaryFileSystem=/run/user:ro"],
+            "{build}"
+        );
+        assert_eq!(
+            lines("InaccessiblePaths="),
+            ["InaccessiblePaths=-/run/dbus"],
+            "{build}"
+        );
+        assert_eq!(lines("PrivatePIDs="), ["PrivatePIDs=yes"], "{build}");
+        // The home's own tmpfs is still there, beside them.
+        assert_eq!(lines("TemporaryFileSystem=").len(), 2, "{build}");
+    }
 }
 
 #[test]
@@ -343,4 +429,25 @@ fn render_refuses_bad_values() {
         "failing rows:\n{}",
         failures.join("\n")
     );
+}
+
+/// `home.playwright_browsers_path` (the owner, 2026-12-02): the unit sets
+/// `PLAYWRIGHT_BROWSERS_PATH` when the config names the folder, and nothing otherwise.
+#[test]
+fn playwright_browsers_path_in_the_unit() {
+    let line = "Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright";
+    let mut c = service_cfg();
+    let without = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+    assert!(!without.contains("PLAYWRIGHT"), "{without}");
+    c.home.playwright_browsers_path = Some("/opt/ms-playwright".into());
+    let with = render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).unwrap();
+    assert_eq!(with.lines().filter(|l| *l == line).count(), 1, "{with}");
+    // Only that line (and its comment) differs.
+    let added: Vec<&str> = with.lines().filter(|l| !without.contains(l)).collect();
+    assert_eq!(added.len(), 2, "{added:?}");
+    for name in ["ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH_TOKEN"] {
+        assert!(!with.contains(name), "{name} in the unit");
+    }
+    c.home.playwright_browsers_path = Some("/opt/ms playwright".into());
+    assert!(render_service(&c, Path::new("/home/builder"), 1001, 1002, &ids()).is_err());
 }

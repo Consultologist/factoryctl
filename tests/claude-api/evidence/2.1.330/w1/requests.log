@@ -1,0 +1,13 @@
+0.6s GET /api/claude_code/settings
+0.6s GET /api/claude_code/policy_limits
+0.7s POST /api/eval/sdk-zAZezfDKGoZuXXKe
+0.8s GET /api/claude_cli/bootstrap
+0.8s GET /api/directory/server-urls
+0.9s POST /v1/messages #1 mode=weekly model=claude-sonnet-5-5 auth=bearer
+10.6s POST /api/event_logging/v2/batch
+11.2s POST /api/event_logging/v2/batch
+13.2s POST /api/event_logging/v2/batch
+17.7s POST /api/event_logging/v2/batch
+25.7s POST /api/event_logging/v2/batch
+30.1s POST /v1/messages #2 mode=weekly model=claude-sonnet-5-5 auth=bearer
+30.2s POST /api/event_logging/v2/batch

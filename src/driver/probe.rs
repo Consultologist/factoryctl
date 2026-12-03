@@ -14,9 +14,11 @@ pub trait ProcessProbe {
     /// The pids of `user`'s processes (by real uid). An error means "cannot tell", which the
     /// driver counts as stray processes.
     fn build_user_processes(&self, user: &str) -> Result<Vec<u32>, String>;
-    /// The installed Claude Code's version (`/usr/local/bin/claude --version`, run only if it
+    /// The installed Claude Code's version (`/usr/bin/claude --version`, run only if it
     /// is root-owned and not writable by others); `Ok(None)` when it printed no version.
     fn claude_version(&self) -> Result<Option<String>, String>;
+    /// The build user's lingering and user manager.
+    fn user_manager(&self, user: &str) -> crate::user_manager::Facts;
 }
 
 /// The real probe: `/proc/<pid>/status`.
@@ -33,7 +35,6 @@ impl ProcessProbe for ProcProbe {
     }
 
     fn claude_version(&self) -> Result<Option<String>, String> {
-        use crate::doctor::probe;
         use crate::doctor::sys::{CHILD_TIMEOUT, Sys, SystemRunner, SystemUsers};
         let runner = SystemRunner {
             timeout: CHILD_TIMEOUT,
@@ -48,9 +49,21 @@ impl ProcessProbe for ProcProbe {
             now: time::OffsetDateTime::now_utc(),
             uid: nix::unistd::getuid().as_raw(),
         };
-        probe::verified(&sys, probe::CLAUDE).map_err(|why| probe::not_run(probe::CLAUDE, &why))?;
-        probe::claude_version(&sys)
+        claude_version_in(&sys)
     }
+
+    fn user_manager(&self, user: &str) -> crate::user_manager::Facts {
+        crate::user_manager::read_system(user)
+    }
+}
+
+/// What the driver's probe answers for Claude Code's version, on `sys`: the program checked
+/// root-owned first, then the first word `claude --version` prints, as printed (a pre-release
+/// such as `2.1.331-beta` included), for the exact match against the tested list to judge.
+pub fn claude_version_in(sys: &crate::doctor::sys::Sys) -> Result<Option<String>, String> {
+    use crate::doctor::probe;
+    probe::verified(sys, probe::CLAUDE).map_err(|why| probe::not_run(probe::CLAUDE, &why))?;
+    probe::claude_version(sys)
 }
 
 /// The pids under `proc` (a `/proc`) whose `status` gives `uid` as the real uid (the first

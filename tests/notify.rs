@@ -26,6 +26,8 @@ fn notifies_table() {
                 session: 1,
                 log: "l".into(),
                 folder_links: vec![],
+                request_bytes: None,
+                send_buffer: None,
             },
             false,
         ),
@@ -102,6 +104,39 @@ fn notifies_table() {
         (
             "config_accept_withdrawn",
             Event::ConfigAcceptWithdrawn {},
+            true,
+        ),
+        // 0.2.0, Task 11: a wait's start is notified (the driver decides each time whether it
+        // goes: not again for the same reason in a row); its end only when the start was missed.
+        (
+            "session_wait_started",
+            Event::SessionWaitStarted {
+                area: "07".into(),
+                session: 1,
+                why: factoryctl::events::WaitWhy::Service,
+                counted: false,
+                kind: None,
+                until: None,
+                left_minutes: 60,
+                detail: String::new(),
+            },
+            true,
+        ),
+        (
+            "session_wait_ended",
+            Event::SessionWaitEnded {
+                area: "07".into(),
+                why: factoryctl::events::WaitWhy::Service,
+                notice_missed: false,
+            },
+            false,
+        ),
+        (
+            "wait_granted",
+            Event::WaitGranted {
+                area: "07".into(),
+                hours: 2,
+            },
             true,
         ),
     ];
@@ -222,6 +257,9 @@ impl Notifier for Rec {
 }
 struct Fixed(OffsetDateTime);
 impl factoryctl::gate::run::Clock for Fixed {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         self.0
     }
@@ -277,6 +315,9 @@ fn silence_failure_reported() {
 /// A clock the test moves.
 struct Moving(std::sync::Mutex<OffsetDateTime>);
 impl factoryctl::gate::run::Clock for Moving {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn now(&self) -> OffsetDateTime {
         *self.0.lock().unwrap()
     }
@@ -344,4 +385,35 @@ fn silence_watch_periodic_path() {
     drop(watch);
     let sent = rec.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "{sent:?}");
+}
+
+/// No silence while the driver waits out a failed session (0.2.0, Task 11, review M2): the
+/// silence begins now while `driver.json` says `waiting`; once the wait is over it is measured from
+/// the last event again (`session_wait_ended`, written when the wait ends).
+#[test]
+fn no_silence_while_waiting() {
+    use factoryctl::notify::silent_since;
+    let t = |s: &str| factoryctl::github::parse_time(s).unwrap();
+    let last = t("2026-11-23T00:00:00Z");
+    let now = t("2026-11-23T11:00:00Z");
+    assert_eq!(silent_since(last, true, now), now);
+    assert_eq!(silent_since(last, false, now), last);
+    // An 11-hour wait with silent_hours = 6: no notice during it.
+    let mut s = SilenceState::default();
+    for h in 0..11 {
+        let at = last + time::Duration::hours(h);
+        assert!(!s.tick(at, silent_since(last, true, at), 6), "hour {h}");
+    }
+    // The wait ended at 11:00 with `session_wait_ended`: silence counts from there.
+    let ended = now;
+    assert!(!s.tick(
+        t("2026-11-23T16:59:00Z"),
+        silent_since(ended, false, now),
+        6
+    ));
+    assert!(s.tick(
+        t("2026-11-23T17:00:00Z"),
+        silent_since(ended, false, now),
+        6
+    ));
 }

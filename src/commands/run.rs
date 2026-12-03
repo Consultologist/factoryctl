@@ -209,12 +209,11 @@ pub(crate) fn with_real_preflight<T>(
         config_path: &config_path,
         lock_dir: &lock_dir,
         files: &crate::driver::SystemLstat,
-        drop_ins: std::path::Path::new(crate::doctor::probe::MANAGED_DROP_INS),
-        accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
-        accepted_owner: 0,
+        settings_root: std::path::Path::new(crate::session_settings::SETTINGS_ROOT),
         gh_program: Path::new("/usr/bin/gh"),
         tool_root: Path::new("/"),
         tool_owner: 0,
+        users: &crate::doctor::sys::SystemUsers,
     };
     f(&p)
 }
@@ -334,6 +333,8 @@ pub fn foreground(build: &str, from_arg: Option<&str>) -> u8 {
 pub struct Wiring<'a> {
     pub load: Loader<'a>,
     pub check: Checker<'a>,
+    /// One build per server in this release: `Err` names every config and what to do.
+    pub one_build: &'a dyn Fn(&str) -> Result<(), String>,
     /// The build's notifier.
     pub notifier: &'a dyn Fn(&BuildConfig) -> Box<dyn Notifier>,
     /// The clock of the checks' retries.
@@ -344,10 +345,27 @@ fn real_wiring() -> Wiring<'static> {
     Wiring {
         load: &|b| super::load(b),
         check: &real_preflight,
+        one_build: &|b| one_build_in(Path::new(CONFIG_DIR), b),
         notifier: &notifier_for,
         clock: &SystemClock,
     }
 }
+
+/// `dir` holds `build`'s config and no other (one build per server in this release). `Err` is
+/// the problem and what to do, naming the file to keep (`several_builds`).
+pub fn one_build_in(dir: &Path, build: &str) -> Result<(), String> {
+    crate::config::only_this_build(dir, build).map_err(|e| {
+        format!(
+            "{e}.\nKeep {} alone in {} (change a config only when no build runs), then run the \
+             build again.",
+            dir.join(format!("{build}.toml")).display(),
+            dir.display()
+        )
+    })
+}
+
+/// Exit 3 for the owner: the run stops before any check that could reach a session.
+const SEVERAL_BUILDS_EXIT: u8 = 3;
 
 /// `run foreground` with its system parts passed in. In a background run the service is
 /// disabled (`disable`) on every path out, including every early one.
@@ -402,6 +420,14 @@ fn foreground_inner(
         notify_early(&setup, &problems, err);
         5
     };
+    // One build per server in this release: before any check, so no session (not even
+    // preflight's doctor session) is asked for beside another build's config.
+    if let Err(e) = (w.one_build)(build) {
+        let problems = [e];
+        print_problems(err, &problems);
+        notify_early(&setup, &problems, err);
+        return SEVERAL_BUILDS_EXIT;
+    }
     let from = match (from_arg, background) {
         (Some(a), _) => Some(a.to_string()),
         (None, true) => match take_from(&paths) {
@@ -448,6 +474,8 @@ fn foreground_inner(
                     session: None,
                     session_started: None,
                     last_exit: Some(5),
+                    waiting: None,
+                    wait_until: None,
                 }
                 .write(&paths);
             }
@@ -463,13 +491,25 @@ fn foreground_inner(
             silent_hours,
         } => {
             let last = Arc::clone(&log);
+            let state = paths.clone();
             Some(SilenceWatch::start(
                 &cfg.name,
                 Arc::new(Ntfy {
                     server: server.clone(),
                     topic: topic.clone(),
                 }) as Arc<dyn Notifier>,
-                Arc::new(move || last.last_time()),
+                // No silence while `driver.json` says the driver is waiting out a failed session.
+                Arc::new(move || {
+                    let waiting = DriverStatus::read(&state)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.waiting.is_some());
+                    crate::notify::silent_since(
+                        last.last_time(),
+                        waiting,
+                        time::OffsetDateTime::now_utc(),
+                    )
+                }),
                 *silent_hours,
                 Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>,
                 Arc::new(|e| eprintln!("factoryctl: the notification failed: {e}")),
@@ -477,6 +517,8 @@ fn foreground_inner(
         }
     };
     let starter = SocketStarter::for_build(&cfg.name);
+    // The driver's own GitHub: a read within a minute, a write within two (0.2.0, Task 15).
+    let gh = BoundedGh::for_driver();
     let tamper = RealTamper {
         gh: &gh,
         cfg: &cfg,
@@ -520,8 +562,7 @@ fn foreground_inner(
         } else {
             Mode::Foreground
         },
-        accepted_root: Path::new(crate::claude_version::ACCEPTED_ROOT),
-        accepted_owner: 0,
+        config_dir: Path::new(CONFIG_DIR),
     };
     run_with(&d, from.as_deref(), lock)
 }
@@ -557,6 +598,10 @@ pub fn background_with(
     if let Err(e) = check_from(&cfg, from_arg) {
         let _ = writeln!(err, "{e}");
         return 2;
+    }
+    if let Err(e) = (w.one_build)(build) {
+        print_problems(err, &[e]);
+        return SEVERAL_BUILDS_EXIT;
     }
     let protected = match Protected::for_build(&cfg) {
         Ok(p) => p,

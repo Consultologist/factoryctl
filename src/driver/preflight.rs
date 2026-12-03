@@ -152,18 +152,18 @@ pub struct Preflight<'a> {
     pub lock_dir: &'a Path,
     /// How the `credentials` check looks at the credential files: `lstat` by name.
     pub files: &'a dyn Lstat,
-    /// Claude Code's managed-settings drop-in folder, `MANAGED_DROP_INS` in production.
-    pub drop_ins: &'a Path,
-    /// The accepted Claude Code versions' folder, `ACCEPTED_ROOT` in production.
-    pub accepted_root: &'a Path,
-    /// Who must own the record and its folder: 0 in production.
-    pub accepted_owner: u32,
+    /// The builds' settings folders' parent, `SETTINGS_ROOT` in production: the build's own
+    /// managed settings are `<it>/<build>`, checked from `tool_root` with `tool_owner`.
+    pub settings_root: &'a Path,
     /// The `gh` program the driver runs, checked by the `gh` row: `/usr/bin/gh` in production.
     pub gh_program: &'a Path,
     /// Where `gh_program` is looked for: `/` in production, a test's folder in tests.
     pub tool_root: &'a Path,
     /// Who `gh` and its folders must belong to: 0 in production.
     pub tool_owner: u32,
+    /// The accounts and their groups: the build user must share no group with the driver user
+    /// and not be in `factoryctl-drivers` (R2-8).
+    pub users: &'a dyn crate::doctor::sys::Users,
 }
 
 /// Why the checks refused the run.
@@ -273,8 +273,8 @@ const CHECKS: &[Check] = &[
         read_only: true,
     },
     Check {
-        name: "settings drop-ins",
-        run: settings_drop_ins,
+        name: "session settings",
+        run: session_settings,
         read_only: true,
     },
     Check {
@@ -305,6 +305,11 @@ const CHECKS: &[Check] = &[
     Check {
         name: "stop file",
         run: stop_file,
+        read_only: true,
+    },
+    Check {
+        name: "user manager",
+        run: user_manager,
         read_only: true,
     },
     Check {
@@ -353,12 +358,13 @@ pub const READ_ONLY_CHECKS: &[&str] = &[
     "config",
     "api key",
     "claude version",
-    "settings drop-ins",
+    "session settings",
     "credentials",
     "gh",
     "checkout",
     "driver token",
     "stop file",
+    "user manager",
     "processes",
     "rulesets",
     "tag ruleset",
@@ -435,6 +441,17 @@ impl Gh for Watched<'_> {
         }
         answer
     }
+
+    fn comments_page(
+        &self,
+        vars: &crate::github::comments::CommentsVars,
+    ) -> Result<serde_json::Value, GhError> {
+        let answer = self.gh.comments_page(vars);
+        if answer.is_err() {
+            self.failed.set(true);
+        }
+        answer
+    }
 }
 
 /// Runs the checks. `Ok` with the run lock held when every check passed (and the integration
@@ -451,6 +468,12 @@ pub fn preflight(
     let problems = config_and_user(p, meta);
     if !problems.is_empty() {
         return Err(Refusal::before_lock(problems));
+    }
+    // The build user apart from the driver user's groups, as the root step checks it at every
+    // session: refused here before anything else, naming `gpasswd -d`.
+    let groups = crate::doctor::sys::groups_apart(p.users, &cfg.driver_user, &cfg.build_user);
+    if !groups.is_empty() {
+        return Err(Refusal::before_lock(groups));
     }
     // 2. Held elsewhere (or not to be taken): one message, nothing else read or changed.
     let lock = RunLock::acquire_in(p.lock_dir, &cfg.name).map_err(|e| {
@@ -617,26 +640,28 @@ fn api_key(_p: &Preflight, env: &dyn Fn(&str) -> Option<String>, problems: &mut 
     }
 }
 
-/// The installed Claude Code is no newer than the tested version or the one accepted for the
-/// build (D4). A version that cannot be read, or a record that cannot, fails too.
+/// The installed Claude Code is one of the tested versions, equal as a string (0.2.0, decision
+/// 6). A version that cannot be read fails too. 0.1.0's acceptance records are not read.
 fn claude_version(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let installed = match p.probe.claude_version() {
         Ok(Some(v)) => v,
         Ok(None) => {
-            problems.push(
-                "Claude Code's --version printed no version. Reinstall Claude Code.".to_string(),
-            );
+            problems.push(format!(
+                "Claude Code's --version printed no version. Install a tested one: {}.",
+                crate::claude_version::install_line()
+            ));
             return;
         }
         Err(e) => {
-            problems.push(format!("Cannot tell Claude Code's version: {e}."));
+            problems.push(format!(
+                "Cannot tell Claude Code's version: {e}. Install a tested one: {}.",
+                crate::claude_version::install_line()
+            ));
             return;
         }
     };
-    if let Err(e) = crate::claude_version::accepted(p.accepted_root, &p.cfg.name, p.accepted_owner)
-        .and_then(|a| crate::claude_version::allowed(&installed, a.as_deref()))
-    {
-        problems.push(e.replace("<build>", &p.cfg.name));
+    if let Err(e) = crate::claude_version::allowed(&installed) {
+        problems.push(e);
     }
 }
 
@@ -656,19 +681,21 @@ fn gh_program(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &m
     }
 }
 
-/// The managed-settings drop-in folder is absent or empty (D2): Claude Code merges its files after
-/// the managed settings, so one could weaken them. A folder that cannot be listed fails too.
-fn settings_drop_ins(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
-    match crate::doctor::probe::drop_ins(p.drop_ins) {
-        Ok(names) if names.is_empty() => {}
-        Ok(names) => problems.push(crate::doctor::probe::drop_ins_message(
-            &p.drop_ins.display().to_string(),
-            &names,
-        )),
-        Err(e) => problems.push(format!(
-            "{e} Claude Code reads drop-ins there, so the folder must be absent or an empty \
-             folder."
-        )),
+/// The build's own managed settings pass the sessions' check (`session_settings::check`) and
+/// the root step's and doctor's rule that every folder down to them is searchable by others: a
+/// session would otherwise be refused at the root step or in the wrapper, so the run stops before
+/// any session, naming `init settings`.
+fn session_settings(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let build = &p.cfg.name;
+    let dir = crate::session_settings::source_dir(p.settings_root, build);
+    let plugins: std::collections::BTreeSet<String> = p.cfg.plugins.iter().cloned().collect();
+    let checked = crate::session_settings::check(&dir, p.tool_owner, p.tool_root, &plugins)
+        .and_then(|_| crate::session_settings::searchable_by_others(&dir, p.tool_root));
+    if let Err(e) = checked {
+        problems.push(format!(
+            "The build's managed settings, which every session of {build} must see, are not \
+             right: {e}\nRun sudo factoryctl init settings {build}, then run this again."
+        ));
     }
 }
 
@@ -861,6 +888,14 @@ fn stop_file(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mu
     }
 }
 
+/// The build user neither lingers nor has a user manager running (0.2.0, Task 17); what cannot
+/// be told fails. The same check as before each session and in the root step.
+fn user_manager(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    let user = &p.cfg.build_user;
+    let found = crate::user_manager::problems(user, &p.probe.user_manager(user));
+    problems.extend(found, false);
+}
+
 /// Check 8: no process of the build user; a probe that cannot tell fails.
 fn processes(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     let user = &p.cfg.build_user;
@@ -889,7 +924,8 @@ fn driver_token(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: 
         Ok(login) if login.eq_ignore_ascii_case(owner) => problems.push(format!(
             "The driver token belongs to the owner ({login}, gate.owner): the gate would hold \
              every merge on the owner's own comments. It must be a machine account's \
-             (docs/10 question 25): log the driver user's gh in with that account's token."
+             (/usr/share/doc/factoryctl/docs/10-open-questions.md, question 25): log the driver \
+             user's gh in with that account's token."
         )),
         Ok(_) => {}
         Err(e) => problems.push_transient(format!(
@@ -929,7 +965,7 @@ fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut F
     let cfg = p.cfg;
     match p.tamper.check() {
         Ok(_) => {}
-        Err(TamperFailure::Read(e)) => problems.push_transient(format!(
+        Err(TamperFailure::Read(e) | TamperFailure::Unreachable(e)) => problems.push_transient(format!(
             "The tamper check could not read {} from GitHub: {e}. This is a GitHub error, not a \
              change in the checkout: check GitHub's status and the driver token, then run again.",
             cfg.base_branch

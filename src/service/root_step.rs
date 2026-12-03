@@ -12,7 +12,7 @@
 //! network call and runs nothing it reads.
 
 use crate::config::{
-    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_build,
+    BuildConfig, HomeLookup, SystemHomes, TEMPLATES_ROOT, check_accounts, load_only,
     template_dir_in,
 };
 use crate::fingerprint::{
@@ -23,7 +23,11 @@ use crate::fingerprint::{
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
-use crate::service::{build_from_env, control_line};
+use crate::service::{build_from_env, control_line, peer_allowed, peer_uid_of};
+use crate::session::worded_refusal;
+use crate::session_settings::{
+    SETTINGS_ROOT, check as check_settings, searchable_by_others, source_dir,
+};
 use crate::state::{AcceptRequest, StatePaths, is_nonce, random_hex, read_accept_request};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -52,6 +56,191 @@ const MAX_BASELINE: u64 = MAX_ENTRIES as u64 * MAX_BASELINE_ENTRY + 4096;
 const MAX_NAMED: usize = 20;
 /// The exit code of a refusal: the session does not start.
 const REFUSED: u8 = 3;
+
+/// The top-level keys the template's `.claude/settings.json` may hold (decision 21; review
+/// R3-5): `model` alone, a string. A settings key can choose what a session may do or which login,
+/// provider or server it uses (`apiKeyHelper`, `forceLoginMethod`, `permissions`, …), and a
+/// deny-list keeps missing new names, so only reviewed keys pass. Adding one is a factoryctl
+/// change, reviewed like any other.
+pub const TEMPLATE_ALLOWED_KEYS: &[&str] = &["model"];
+/// The `env` names the template's `.claude/settings.json` may set: none. A settings `env` value
+/// wins over the session's environment (as the 0.2.0 plan states it; *to verify* against Claude
+/// Code's settings docs), so `env.CLAUDE_CODE_OAUTH_TOKEN` would run sessions under another
+/// account while `claude auth status` still says `oauth_token`. Playwright's browsers are not set
+/// here but in the session's unit (`home.playwright_browsers_path`; the owner, 2026-12-02). `env` itself passes only
+/// as an object whose every name is on this list (so, for now, only empty).
+pub const TEMPLATE_ALLOWED_ENV: &[&str] = &[];
+/// The top-level keys the template's `.claude.json` may hold: what Claude Code writes for itself
+/// that names no login, provider or server, and that a template made by `setup`'s steps holds:
+/// `hasCompletedOnboarding` (a boolean; the container suite's template) and `projects` (the
+/// checkout trusted, `setup`'s step; each entry holds only [`TEMPLATE_PROJECT_KEYS`]).
+pub const TEMPLATE_CLAUDE_JSON_KEYS: &[&str] = &["hasCompletedOnboarding", "projects"];
+/// The keys of one entry of the template's `.claude.json` `projects`: the trust alone
+/// (`hasTrustDialogAccepted`, a boolean; the key's name is to verify against a real Claude Code,
+/// Task 13). A project's own `mcpServers`, `allowedTools` or `env` is refused.
+pub const TEMPLATE_PROJECT_KEYS: &[&str] = &["hasTrustDialogAccepted"];
+/// The template's files whose JSON is checked ([`check_template_claude_file`]), relative to the
+/// template (the session's home).
+pub const TEMPLATE_CLAUDE_FILES: &[&str] = &[".claude/settings.json", ".claude.json"];
+/// Folders of the template that hold a login of another tool's own and are refused whatever
+/// they hold (Claude Code's stored login, `.credentials.json`, is refused by name anywhere).
+pub const TEMPLATE_CREDENTIAL_FOLDERS: &[&str] = &[".config/anthropic"];
+/// The most characters of a key's name shown in a refusal.
+const MAX_KEY_SHOWN: usize = 64;
+
+/// A key's name as shown in a refusal: quoted, escaped, at most [`MAX_KEY_SHOWN`] characters.
+fn key_shown(k: &str) -> String {
+    let cut: String = k.chars().take(MAX_KEY_SHOWN).collect();
+    let more = if cut.len() < k.len() { "…" } else { "" };
+    format!("\"{}{more}\"", cut.escape_debug())
+}
+
+/// The template's file at `path` (relative to the template, as `.claude/settings.json`) holding
+/// `bytes`: for one of [`TEMPLATE_CLAUDE_FILES`], whether it is a JSON object holding only the
+/// reviewed keys ([`TEMPLATE_ALLOWED_KEYS`] and [`TEMPLATE_ALLOWED_ENV`]; [`TEMPLATE_CLAUDE_JSON_KEYS`]
+/// and [`TEMPLATE_PROJECT_KEYS`]), each of its type. Any other path passes. The error names the
+/// keys, never a value. Text that is not JSON, or JSON that is not an object, is refused.
+pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    use serde_json::Value;
+    let settings = path == TEMPLATE_CLAUDE_FILES[0];
+    if !TEMPLATE_CLAUDE_FILES.contains(&path) {
+        return Ok(());
+    }
+    let fix = "only reviewed keys may be there, since a key could choose another login, provider \
+               or server, or what a session may do: edit the file in the staged copy (factoryctl \
+               stage config, then accept config) to leave only the allowed keys, or have the key \
+               reviewed into factoryctl. A plugin install adds enabledPlugins: remove it, the \
+               build's managed settings enable the plugins";
+    let Ok(Value::Object(top)) = serde_json::from_slice::<Value>(bytes) else {
+        return Err(format!(
+            "~/{path}: not a JSON object, which Claude Code would read in a way no check saw"
+        ));
+    };
+    let mut refused = Vec::new();
+    for (k, v) in &top {
+        let ok = if settings {
+            match k.as_str() {
+                "env" => match v {
+                    Value::Object(env) => {
+                        for name in env.keys() {
+                            if !TEMPLATE_ALLOWED_ENV.contains(&name.as_str()) {
+                                refused.push(format!("env.{}", key_shown(name)));
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                k if TEMPLATE_ALLOWED_KEYS.contains(&k) => k != "model" || v.is_string(),
+                _ => false,
+            }
+        } else {
+            match k.as_str() {
+                k if !TEMPLATE_CLAUDE_JSON_KEYS.contains(&k) => false,
+                "hasCompletedOnboarding" => v.is_boolean(),
+                "projects" => match v {
+                    Value::Object(projects) => {
+                        for (dir, entry) in projects {
+                            match entry {
+                                Value::Object(entry) => {
+                                    for (pk, pv) in entry {
+                                        let ok = TEMPLATE_PROJECT_KEYS.contains(&pk.as_str())
+                                            && pv.is_boolean();
+                                        if !ok {
+                                            refused.push(format!(
+                                                "projects.{}.{}",
+                                                key_shown(dir),
+                                                key_shown(pk)
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => refused.push(format!("projects.{}", key_shown(dir))),
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
+        if !ok {
+            refused.push(key_shown(k));
+        }
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let allowed = if settings {
+        format!(
+            "{} (a string), and env with only these names: {}",
+            TEMPLATE_ALLOWED_KEYS.join(", "),
+            if TEMPLATE_ALLOWED_ENV.is_empty() {
+                "none".to_string()
+            } else {
+                TEMPLATE_ALLOWED_ENV.join(", ")
+            }
+        )
+    } else {
+        format!(
+            "{} (hasCompletedOnboarding a boolean; projects, each with only {}, a boolean)",
+            TEMPLATE_CLAUDE_JSON_KEYS.join(", "),
+            TEMPLATE_PROJECT_KEYS.join(", ")
+        )
+    };
+    Err(format!(
+        "~/{path}: holds keys factoryctl has not reviewed, or of the wrong type: {} (allowed: \
+         {allowed}); {fix}",
+        named(&refused, ", ")
+    ))
+}
+
+/// Why the template's entry at `path` (relative to the template), whatever it holds, is refused
+/// before it is read: one of [`TEMPLATE_CREDENTIAL_FOLDERS`] or below one; a JSON file directly in
+/// `.claude/` but `settings.json` (Claude Code's legacy `.claude/.config.json`, which it may read
+/// in place of `.claude.json`, and `settings.local.json`: whether it reads either from the home
+/// is *to verify* on 2.1.330; `.credentials.json` is refused by name elsewhere); or, when it is not a
+/// regular file (`file` false: a folder or a link), one of [`TEMPLATE_CLAUDE_FILES`] or the
+/// `.claude` folder as a link, which Claude Code would read through where
+/// [`check_template_claude_file`] does not look.
+pub fn template_entry_refused(path: &str, file: bool, link: bool) -> Option<String> {
+    if TEMPLATE_CREDENTIAL_FOLDERS
+        .iter()
+        .any(|f| path == *f || path.strip_prefix(f).is_some_and(|r| r.starts_with('/')))
+    {
+        return Some(format!(
+            "~/{path}: a login's folder of another tool, which the template must never hold"
+        ));
+    }
+    if let Some(name) = path.strip_prefix(".claude/")
+        && !name.contains('/')
+        && name.ends_with(".json")
+        && !TEMPLATE_CLAUDE_FILES.contains(&path)
+        // Refused by name as Claude Code's stored login, with its own message.
+        && name != ".credentials.json"
+    {
+        return Some(format!(
+            "~/{path}: a JSON file directly in ~/.claude/ other than settings.json, which Claude \
+             Code may read as settings or configuration (the legacy ~/.claude/.config.json, \
+             settings.local.json) and no check reads; remove it from the template"
+        ));
+    }
+    if !file && TEMPLATE_CLAUDE_FILES.contains(&path) {
+        return Some(format!(
+            "~/{path}: not a regular file where Claude Code reads its settings, which the check \
+             would not have read"
+        ));
+    }
+    if link && path == ".claude" {
+        return Some(
+            "~/.claude: a link where Claude Code reads its settings, which the check would not \
+             have read"
+                .to_string(),
+        );
+    }
+    None
+}
 
 /// The baseline the owner accepted, and the accept request's nonce it was accepted with (so a
 /// request left behind is never accepted twice).
@@ -432,6 +621,10 @@ fn exit_code(d: &RootDecision) -> ExitCode {
 pub struct RootEnv<'a> {
     /// The effective user id (it must be 0).
     pub euid: u32,
+    /// The user id of the process that connected ([`peer_uid_of`] on the connection), read
+    /// once, first: it must be the build's driver user or root ([`peer_allowed`]), before
+    /// anything is acted on.
+    pub peer_uid: Result<u32, String>,
     /// `FACTORYCTL_BUILD`.
     pub build: Option<&'a OsStr>,
     /// `ANTHROPIC_API_KEY` is set.
@@ -454,6 +647,33 @@ pub struct RootEnv<'a> {
     /// Called after the staged copy was read for the decision and before it is copied: a test's
     /// change in that window. `None` in [`root_main`].
     pub before_install: Option<&'a dyn Fn()>,
+    /// The builds' settings folders' parent ([`SETTINGS_ROOT`]): the build's own managed
+    /// settings are `<it>/<build>`, mounted over `/etc/claude-code` in its sessions.
+    pub settings_root: &'a Path,
+    /// The accounts and their groups: the build user must share no group with the driver user
+    /// and not be in `factoryctl-drivers`.
+    pub users: &'a dyn crate::doctor::sys::Users,
+    /// The build user's lingering and user manager, read by name.
+    pub user_manager: &'a dyn Fn(&str) -> crate::user_manager::Facts,
+}
+
+/// The build's own managed settings: [`check_settings`] from `stop` with `owner`, then
+/// [`searchable_by_others`], so the build user (not their owner) can reach them. Claude Code
+/// skips a managed file it cannot read. doctor applies the same rule.
+fn check_builds_settings(
+    settings_root: &Path,
+    cfg: &BuildConfig,
+    owner: u32,
+    stop: &Path,
+) -> Result<(), String> {
+    let dir = source_dir(settings_root, &cfg.name);
+    let fix = format!("run sudo factoryctl init settings {}", cfg.name);
+    let plugins: BTreeSet<String> = cfg.plugins.iter().cloned().collect();
+    check_settings(&dir, owner, stop, &plugins).map_err(|e| {
+        format!("the build's managed settings are not right ({fix}): {e}").replace('\n', " ")
+    })?;
+    searchable_by_others(&dir, stop)?;
+    Ok(())
 }
 
 /// The root step: its control line and exit code. On `Accept` the new baseline is recorded
@@ -476,15 +696,55 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(b) => b,
         Err(e) => return Refuse(e),
     };
-    let cfg = match load_build(env.config_dir, &build) {
+    // One build per server in this release: exactly one config, this build's. Before anything
+    // else is read or acted on, a pending accept request included.
+    let cfg = match load_only(env.config_dir, &build) {
         Ok(c) => c,
+        // One build per server, with its word for the driver (0.2.0, Task 15, review M2).
+        Err(
+            e @ (crate::config::ConfigError::SeveralBuilds { .. }
+            | crate::config::ConfigError::NotThisBuild { .. }
+            | crate::config::ConfigError::NoBuilds { .. }),
+        ) => return Refuse(worded_refusal("several_builds", &e.to_string())),
         Err(e) => return Refuse(e.to_string()),
     };
+    // Who connected (0.2.0, Task 16; review B4): only the build's own driver user or root,
+    // checked before anything else is read or acted on, a pending accept request included. The
+    // socket is open to every build's driver user; another's could otherwise spend this build's
+    // accept request.
+    let Some(driver_uid) = (env.uid_of)(&cfg.driver_user) else {
+        return Refuse(format!(
+            "the driver user {} is not a user on this system",
+            cfg.driver_user
+        ));
+    };
+    let peer = match &env.peer_uid {
+        Ok(uid) => *uid,
+        Err(e) => return Refuse(format!("who connected cannot be told: {e}")),
+    };
+    if let Err(e) = peer_allowed(peer, driver_uid) {
+        return Refuse(e);
+    }
     if let Err(e) = check_accounts(&cfg, env.homes) {
         return Refuse(e);
     }
+    let groups = crate::doctor::sys::groups_apart(env.users, &cfg.driver_user, &cfg.build_user);
+    if !groups.is_empty() {
+        return Refuse(worded_refusal("groups", &groups.join("; ")));
+    }
+    // No user manager of the build user (0.2.0, Task 17), before anything is acted on.
+    let manager =
+        crate::user_manager::problems(&cfg.build_user, &(env.user_manager)(&cfg.build_user));
+    if !manager.is_empty() {
+        return Refuse(worded_refusal("user_manager", &manager.join("; ")));
+    }
     let home = cfg.build_home.clone();
     let owner = env.baseline_owner;
+    // The guard's hook comes from the build's own managed settings: checked before any baseline
+    // or template work, and before an accept request is acted on.
+    if let Err(e) = check_builds_settings(env.settings_root, &cfg, owner, env.above_stop) {
+        return Refuse(e);
+    }
     // A read-only bind's source is bound into every session: it must be root's, all the way up.
     let sources: Vec<String> = cfg
         .home
@@ -494,6 +754,15 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         .collect();
     if !sources.is_empty() {
         return Refuse(named(&sources, "; "));
+    }
+    // Playwright's browsers run in every session: root's, all of it (owner, 2026-12-02).
+    if let Some(browsers) = &cfg.home.playwright_browsers_path
+        && let Err(e) = check_browsers_folder(browsers, owner, env.above_stop)
+    {
+        return Refuse(format!(
+            "{e}; make it root's and not writable by group or others (sudo chown -R root:root, \
+             sudo chmod -R go-w), with no link in it leading outside it (copy the target in)"
+        ));
     }
     // The template is copied into every session: its path must be root's, all the way up. With
     // no template yet, the nearest folder that exists, where it will be installed.
@@ -970,6 +1239,123 @@ pub fn check_read_only_source(source: &Path, owner: u32, stop: &Path) -> Result<
     check_owned_up_to("the read-only bind source", source, owner, stop)
 }
 
+/// The Playwright browsers folder (`home.playwright_browsers_path`), checked at every session and
+/// by `doctor`: it and every folder above it up to `stop` as [`check_read_only_source`] wants
+/// them (root's, not writable by group or others, not links), then everything in it, walked
+/// without following a link: each entry `owner`'s and, but for a link, not writable by group or
+/// others; a link only when its text stays inside the folder ([`link_text_inside`]: no hop a
+/// session could change) and its fully resolved target lies inside the (resolved) folder, which
+/// the walk covers (a link out, a dangling link, a loop or any error resolving it is refused,
+/// naming the link and its target). So the build user can plant no browser binary that a later
+/// session runs. At most
+/// [`MAX_ENTRIES`] entries and [`MAX_DEPTH`] levels: more is refused, never checked in part.
+pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(), String> {
+    let what = "the Playwright browsers folder (home.playwright_browsers_path)";
+    check_owned_up_to(what, path, owner, stop)?;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{what} {}: not a folder", path.display()));
+    }
+    // The folder as the kernel resolves it: every link in it must resolve inside this.
+    let resolved = fs::canonicalize(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    let mut seen = 0usize;
+    let mut stack = vec![(path.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| format!("{what}: {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{what}: {}: {e}", dir.display()))?;
+            let at = entry.path();
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return Err(format!(
+                    "{what} {}: more than {MAX_ENTRIES} entries, not checked",
+                    path.display()
+                ));
+            }
+            let m =
+                fs::symlink_metadata(&at).map_err(|e| format!("{what}: {}: {e}", at.display()))?;
+            if m.uid() != owner {
+                return Err(format!(
+                    "{what}: {} is owned by user id {}, not {owner}: a session could change it",
+                    at.display(),
+                    m.uid()
+                ));
+            }
+            if m.file_type().is_symlink() {
+                // A link passes only if its fully resolved target lies inside the folder
+                // (already walked there); dangling, a loop or any error: refused.
+                let text = fs::read_link(&at)
+                    .map(|t| t.display().to_string())
+                    .unwrap_or_else(|e| format!("(unreadable: {e})"));
+                // First, by its text alone: every hop stays inside the folder, so no path a
+                // session could change lies on its route.
+                let from = at.parent().and_then(|d| d.strip_prefix(path).ok());
+                if !from.is_some_and(|from| link_text_inside(&text, from, &resolved)) {
+                    return Err(format!(
+                        "{what}: {} is a link to {text}, whose text leaves the folder (an \
+                         absolute text must start with {} and hold no . or .., a relative one \
+                         may hold .. only at its start and must never climb above the folder): \
+                         a session could change a path on its way",
+                        at.display(),
+                        resolved.display()
+                    ));
+                }
+                // Then, as the kernel resolves it.
+                match fs::canonicalize(&at) {
+                    Ok(t) if t.starts_with(&resolved) => {}
+                    Ok(t) => {
+                        return Err(format!(
+                            "{what}: {} is a link to {text}, which resolves to {}, outside the \
+                             folder: a session could replace what it leads to",
+                            at.display(),
+                            t.display()
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "{what}: {} is a link to {text}, which does not resolve ({e})",
+                            at.display()
+                        ));
+                    }
+                }
+            } else if m.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "{what}: {} is writable by group or others (mode {:04o})",
+                    at.display(),
+                    m.mode() & 0o7777
+                ));
+            }
+            if m.is_dir() {
+                if depth + 1 >= MAX_DEPTH {
+                    return Err(format!(
+                        "{what}: {} is deeper than {MAX_DEPTH} levels",
+                        at.display()
+                    ));
+                }
+                stack.push((at, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a link's `text`, read in its folder `from` (relative to the browsers folder, whose
+/// resolved path is `root`), stays inside the folder by its text alone, the file system never
+/// touched: an absolute text holds no `.` or `..` part and starts, by whole components, with
+/// `root`; a relative one holds `..` only as its leading parts (empty and `.` parts ignored),
+/// and those never climb above the folder from `from`. A `..` after any other part is refused
+/// (R3-M1): that part may be a link (such as `h -> .`) the kernel follows first, so a `..` after
+/// it climbs from where the link leads, which the text cannot tell. The leading `..`s climb
+/// from the link's own real folder (the walk never follows a link), and after them the text
+/// only descends, through links in the folder each held to this same rule.
+fn link_text_inside(text: &str, from: &Path, root: &Path) -> bool {
+    let parts = || text.split('/').filter(|p| !p.is_empty() && *p != ".");
+    if text.starts_with('/') {
+        return text.split('/').all(|p| p != "." && p != "..") && Path::new(text).starts_with(root);
+    }
+    let up = parts().take_while(|p| *p == "..").count();
+    up <= from.components().count() && parts().skip(up).all(|p| p != "..")
+}
+
 /// `path` (absolute, named `what`) exists, and it and every folder above it up to `stop` are
 /// owned by `owner`, not writable by group or others, and not links; every one but `path` a
 /// folder. Why not, naming `what` and the path, otherwise: the rule for a read-only bind's
@@ -1212,8 +1598,14 @@ fn copy_file(
 /// `factoryctl session --fingerprint`: the root step with the real system, its line on stdout.
 pub fn root_main() -> ExitCode {
     let build = std::env::var_os("FACTORYCTL_BUILD");
+    // Who connected, first: the connection is the root step's stdin (`StandardInput=socket`).
+    let peer_uid = {
+        use std::os::fd::AsFd;
+        peer_uid_of(io::stdin().as_fd())
+    };
     let (line, code) = root_step(&RootEnv {
         euid: nix::unistd::geteuid().as_raw(),
+        peer_uid,
         build: build.as_deref(),
         env_api_key: std::env::var_os("ANTHROPIC_API_KEY").is_some(),
         config_dir: Path::new(crate::guard::CONFIG_DIR),
@@ -1229,6 +1621,9 @@ pub fn root_main() -> ExitCode {
                 .map(|u| u.uid.as_raw())
         },
         before_install: None,
+        settings_root: Path::new(SETTINGS_ROOT),
+        users: &crate::doctor::sys::SystemUsers,
+        user_manager: &crate::user_manager::read_system,
     });
     let mut out = io::stdout().lock();
     if out

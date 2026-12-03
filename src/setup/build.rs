@@ -1,9 +1,10 @@
 //! Steps 8 to 12 and 14: factoryctl's own steps, from the build's config to the template.
 
-use super::{Check, DeployKey, Line, Step, Values, shell_quote};
+use super::{Check, DeployKey, Line, Step, Values, doc, shell_quote};
 use crate::config::CREDENTIALS_ROOT;
-use crate::doctor::probe::{MANAGED_DROP_INS, MANAGED_SETTINGS, socket_unit};
+use crate::doctor::probe::socket_unit;
 use crate::init::credentials::source;
+use crate::session_settings::{SESSION_DIR, SETTINGS_FILE, SETTINGS_ROOT};
 use crate::units::credential_file;
 use std::path::Path;
 
@@ -31,13 +32,20 @@ pub fn config_step(v: &Values) -> Step {
     Step {
         title: "The build's config".to_string(),
         lines: vec![
+            text(&format!(
+                "One build per server in this release: /etc/factoryctl/builds holds \
+                 /etc/factoryctl/builds/{}.toml and no other config (doctor's one build row \
+                 fails otherwise); change a config only when no build is running.",
+                v.build
+            )),
             text("The wizard writes the root-owned config a session cannot change."),
             cmd(format!("sudo factoryctl init config ask {n}")),
-            text(
-                "Or install a finished config with: sudo factoryctl init config file <build> <file>. docs/05 lists every key, [home] deploy_keys among them.",
-            ),
+            text(&format!(
+                "Or install a finished config with: sudo factoryctl init config file <build> <file>. {} lists every key, [home] deploy_keys among them.",
+                doc("05-configuration.md")
+            )),
         ],
-        check: Check::Rows(vec!["config"]),
+        check: Check::Rows(vec!["config", "one build"]),
     }
 }
 
@@ -100,17 +108,30 @@ fn credentials_step(v: &Values) -> Step {
         if id == "signing-key" {
             lines.push(text(&format!("{id}: {src}.")));
             lines.push(text(
-                "Replace <name> <email> with the machine account's name and its verified email.",
+                "Replace <name> and <email> below, the angle brackets included, with the machine account's name (no ' in it) and its verified email. The brackets around the email in the next command stay: GPG needs them in the user ID.",
             ));
+            lines.push(cmd("name='<name>'".to_string()));
+            lines.push(cmd("email='<email>'".to_string()));
             lines.push(cmd("export GNUPGHOME=$(mktemp -d)".to_string()));
             lines.push(cmd(
-                "gpg --batch --passphrase '' --quick-generate-key '<name> <email>' ed25519 sign 1y"
+                "gpg --batch --passphrase '' --quick-generate-key \"$name <$email>\" ed25519 sign 1y"
+                    .to_string(),
+            ));
+            lines.push(cmd("gpg --list-secret-keys --keyid-format long".to_string()));
+            lines.push(text(
+                "Check that the uid line ends in the address in angle brackets, as in Name <address>, before the key is installed. Without them GitHub lists the key with no email.",
+            ));
+            let key = cred_path(v, id);
+            lines.push(cmd(
+                "(umask 077; gpg --armor --export-secret-keys > \"$GNUPGHOME/signing-key.asc\")"
                     .to_string(),
             ));
             lines.push(cmd(format!(
-                "gpg --armor --export-secret-keys | {INSTALL} /dev/stdin {}",
-                cred_path(v, id)
+                "test -s \"$GNUPGHOME/signing-key.asc\" && grep -q -- '-----BEGIN PGP PRIVATE KEY BLOCK-----' \"$GNUPGHOME/signing-key.asc\" && gpg --batch --list-packets \"$GNUPGHOME/signing-key.asc\" >/dev/null && {INSTALL} \"$GNUPGHOME/signing-key.asc\" {key} && sudo cmp \"$GNUPGHOME/signing-key.asc\" {key}"
             )));
+            lines.push(text(
+                "If that command stopped, the saved key was left as it was: find out why, and run it again before the next line removes the folder.",
+            ));
             lines.push(cmd("gpg --armor --export".to_string()));
             lines.push(cmd("gpgconf --kill gpg-agent".to_string()));
             lines.push(cmd("rm -r \"$GNUPGHOME\"".to_string()));
@@ -133,10 +154,14 @@ fn credentials_step(v: &Values) -> Step {
         "The session's gh-token and the driver's token are fine-grained tokens of the machine accounts, for the build's repositories only.",
     ));
     lines.push(text(
-        "Session token: Issues and Pull requests read and write; Contents, Metadata and Checks read.",
+        "Session token: Issues and Pull requests read and write; Contents and Metadata read.",
     ));
+    lines.push(text(&format!(
+        "The session token is the account {} (gate.session_account): its receipts for the owner's rulings count, no other's, and the build user's doctor checks the token answers with that login.",
+        v.session_account
+    )));
     lines.push(text(
-        "Driver token: Contents, Issues and Pull requests read and write; Metadata and Checks read; Administration, Secrets and Actions read only.",
+        "Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets and Actions read only.",
     ));
     lines.push(text(
         "Neither token may write Administration, Workflows, Secrets or Actions, or hold an organisation permission. The session token cannot merge. An organisation owner approves both.",
@@ -277,6 +302,21 @@ fn units_step(v: &Values) -> Step {
     Step {
         title: "The session units".to_string(),
         lines: vec![
+            text(
+                "First, check that Ubuntu restricts user namespaces. The command only reads; run it as any user.",
+            ),
+            cmd("sysctl kernel.apparmor_restrict_unprivileged_userns".to_string()),
+            text(
+                "A pass is `kernel.apparmor_restrict_unprivileged_userns = 1`. No doctor row checks it, and it is one setting for the whole server, not for this build.",
+            ),
+            text(&format!(
+                "If it is 0, find out what set it, and why, before changing anything ({}, \"User namespaces stay restricted\", says how). If it does not exist, this kernel lacks the restriction: find out what else limits user namespaces before running a build.",
+                doc("07-build-server.md")
+            )),
+            text("Never set it to 0 to make a program work: that weakens every account."),
+            text(
+                "`= 1` is what is expected, not proof: the restriction can be bypassed where AppArmor allows user namespaces (a profile run with aa-exec, or a container manager such as LXD; to verify against Ubuntu's own wording). Ubuntu's announcement (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces, 9 October 2023, read 2026-12-02) says: \"unprivileged processes will only be able to create user namespaces if they are confined\". The server is not protected by this line alone.",
+            ),
             text("The units are written from the config, then the socket is started."),
             cmd(format!("sudo factoryctl init units {n}")),
             cmd("sudo systemctl daemon-reload".to_string()),
@@ -289,30 +329,38 @@ fn units_step(v: &Values) -> Step {
     }
 }
 
-fn settings_step(_v: &Values) -> Step {
+fn settings_step(v: &Values) -> Step {
+    let n = v.q(&v.build);
     Step {
         title: "The managed settings".to_string(),
         lines: vec![
             text(&format!(
-                "It merges the guard's hook (timeout 30), auto-update off and every installed build's [guard] plugins into {MANAGED_SETTINGS}."
+                "It writes {SETTINGS_ROOT}/{}/{SETTINGS_FILE} from this build's config: the guard's hook (timeout 30), auto-update off and the build's [guard] plugins.",
+                v.build
+            )),
+            text(&format!(
+                "The session unit mounts that folder over {SESSION_DIR}, so only this build's sessions see it; other accounts' Claude Code does not."
             )),
             text("It shows a diff and asks first."),
-            text(&format!(
-                "{MANAGED_DROP_INS} must be absent or empty: Claude Code merges its *.json files after the managed settings, so a drop-in could weaken them. init settings refuses while it holds any entry."
-            )),
-            cmd("sudo factoryctl init settings".to_string()),
+            text(
+                "The build's folder holds that one file: init settings refuses while it holds any other entry, or a key factoryctl has not reviewed. This step comes before the units, so the socket never opens before the settings exist.",
+            ),
+            cmd(format!("sudo factoryctl init settings {n}")),
         ],
-        check: Check::Rows(vec!["managed settings", "settings drop-ins"]),
+        check: Check::Rows(vec![
+            "managed settings",
+            "settings folder",
+            "session settings",
+        ]),
     }
 }
 
-/// The credentials to the managed settings, before the caches.
 pub fn before_caches(v: &Values) -> Vec<Step> {
     vec![
         credentials_step(v),
         checkouts_step(v),
-        units_step(v),
         settings_step(v),
+        units_step(v),
     ]
 }
 
@@ -353,15 +401,24 @@ pub fn template(v: &Values) -> Step {
     lines.push(text(&format!(".ssh/config: {}.", hosts.join("; "))));
     lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
     lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
-    lines.push(text(".claude/settings.json: with the model."));
+    lines.push(text(&format!(
+        ".claude/settings.json: the model alone (\"model\"); the root step refuses any other key and any env name ({}, \"The template and its checks\").",
+        doc("06-safety.md")
+    )));
     if !v.plugins.is_empty() {
         lines.push(text(&format!(
             "The plugins named by [guard] plugins, installed: {}.",
             v.plugins.join(", ")
         )));
+        lines.push(text(
+            "After the plugin install, edit .claude/settings.json and .claude.json back to only the keys above: an install may add enabledPlugins (and .claude.json keys), which the root step and accept config refuse; the build's managed settings already enable the plugins. Leave no other .json file directly in .claude/; the plugins' own files under .claude/plugins/ stay.",
+        ));
     }
     lines.push(text(
-        ".claude.json: with the checkout trusted (whether -p needs it is to verify).",
+        "Playwright's browsers, if the build needs them: never in the template's env. A root-owned folder outside the home (for example /opt/ms-playwright, nothing in it writable by group or others), named by home.playwright_browsers_path in the build's config; the session's unit sets it as PLAYWRIGHT_BROWSERS_PATH, and doctor's playwright browsers row checks it.",
+    ));
+    lines.push(text(
+        ".claude.json: with the checkout trusted (whether -p needs it is to verify), and nothing but hasCompletedOnboarding and projects.<checkout>.hasTrustDialogAccepted (the root step refuses any other key).",
     ));
     lines.push(text("Then, still as the driver user:"));
     lines.push(cmd(format!("factoryctl accept config {n}")));
@@ -412,8 +469,8 @@ mod tests {
             [
                 "The credentials: tokens and keys",
                 "The checkouts, and the driver user's read access",
-                "The session units",
-                "The managed settings"
+                "The managed settings",
+                "The session units"
             ]
         );
         assert_eq!(template(&v).title, "The template, and its first baseline");
@@ -425,6 +482,19 @@ mod tests {
 
     fn step9(v: &Values) -> Step {
         before_caches(v).remove(1)
+    }
+
+    #[test]
+    fn token_lines_ask_for_no_checks_permission() {
+        let s = step8(&fixture_values());
+        let lines = all(&s);
+        assert!(!lines.iter().any(|l| l.contains("Checks")), "{lines:?}");
+        assert!(lines.contains(
+            &"Session token: Issues and Pull requests read and write; Contents and Metadata read."
+        ));
+        assert!(lines.contains(
+            &"Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets and Actions read only."
+        ));
     }
 
     #[test]
@@ -483,10 +553,49 @@ mod tests {
     }
 
     #[test]
+    fn units_step_checks_user_namespaces() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = before_caches(&v).remove(3);
+            assert_eq!(s.title, "The session units");
+            let cmds = commands(&s);
+            assert_eq!(
+                cmds[0],
+                "sysctl kernel.apparmor_restrict_unprivileged_userns"
+            );
+            let init = cmds.iter().position(|c| c.contains("init units")).unwrap();
+            assert!(init > 0, "the check comes before init units");
+            for c in &cmds {
+                assert!(!c.contains("sysctl -w"), "{c}");
+                assert!(!c.contains("sysctl.d"), "{c}");
+                assert!(!c.contains("tee"), "{c}");
+            }
+            for needle in [
+                "= 1",
+                "No doctor row",
+                "one setting for the whole server",
+                "find out what set it",
+                "If it does not exist",
+                "Never set it to 0 to make a program work",
+                "not proof",
+                "aa-exec",
+                "LXD",
+                "to verify",
+                "/usr/share/doc/factoryctl/docs/07-build-server.md",
+            ] {
+                assert!(has(&s, needle), "missing {needle:?}");
+            }
+        }
+    }
+
+    #[test]
     fn units_lines() {
-        let s = before_caches(&fixture_values()).remove(2);
+        let s = before_caches(&fixture_values()).remove(3);
+        let cmds: Vec<&str> = commands(&s)
+            .into_iter()
+            .filter(|c| !c.starts_with("sysctl "))
+            .collect();
         assert_eq!(
-            commands(&s),
+            cmds,
             [
                 "sudo factoryctl init units m39",
                 "sudo systemctl daemon-reload",
@@ -687,6 +796,116 @@ mod tests {
         assert_eq!(got, want, "{script}");
     }
 
+    fn key_lines(s: &Step) -> Vec<&str> {
+        commands(s)
+            .into_iter()
+            .skip_while(|c| !c.starts_with("name="))
+            .collect()
+    }
+
+    #[test]
+    fn signing_key_email_keeps_its_brackets() {
+        let s = step8(&fixture_values());
+        let c = key_lines(&s);
+        assert_eq!(c[0], "name='<name>'");
+        assert_eq!(c[1], "email='<email>'");
+        let g = c
+            .iter()
+            .position(|l| {
+                *l == "gpg --batch --passphrase '' --quick-generate-key \"$name <$email>\" ed25519 sign 1y"
+            })
+            .unwrap();
+        assert_eq!(c[g + 1], "gpg --list-secret-keys --keyid-format long");
+        let lines = all(&s);
+        let i = lines
+            .iter()
+            .position(|l| l.contains("uid line ends in the address in angle brackets"))
+            .unwrap();
+        let inst = lines
+            .iter()
+            .position(|l| l.contains("signing-key.asc\" /"))
+            .unwrap();
+        assert!(i < inst);
+    }
+
+    #[test]
+    fn signing_key_is_installed_from_a_file() {
+        let s = step8(&fixture_values());
+        for l in all(&s) {
+            assert!(!l.contains("| sudo install"), "{l}");
+            assert!(
+                !l.contains("/dev/stdin") || !l.contains("export-secret-keys"),
+                "{l}"
+            );
+        }
+        let c = key_lines(&s);
+        assert!(c.contains(
+            &"(umask 077; gpg --armor --export-secret-keys > \"$GNUPGHOME/signing-key.asc\")"
+        ));
+        let chain = c.iter().find(|l| l.starts_with("test -s")).unwrap();
+        let root = "/etc/factoryctl/credentials/m39/signing-key";
+        let want = format!(
+            "test -s \"$GNUPGHOME/signing-key.asc\" && grep -q -- '-----BEGIN PGP PRIVATE KEY BLOCK-----' \"$GNUPGHOME/signing-key.asc\" && gpg --batch --list-packets \"$GNUPGHOME/signing-key.asc\" >/dev/null && sudo install -m 0600 -o root -g root \"$GNUPGHOME/signing-key.asc\" {root} && sudo cmp \"$GNUPGHOME/signing-key.asc\" {root}"
+        );
+        assert_eq!(**chain, want);
+        assert!(
+            all(&s)
+                .iter()
+                .any(|l| l.contains("the saved key was left as it was"))
+        );
+    }
+
+    /// Runs the printed chain with stand-ins for sudo, gpg and install, and no real key or /etc.
+    fn run_chain(contents: &str) -> (bool, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log = dir.path().join("calls");
+        for (name, body) in [
+            ("sudo", "exec \"$@\"".to_string()),
+            ("gpg", "exit 0".to_string()),
+            ("cmp", "exit 0".to_string()),
+            ("install", format!("echo install >> {}", log.display())),
+        ] {
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let home = dir.path().join("gnupg");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("signing-key.asc"), contents).unwrap();
+        let s = step8(&fixture_values());
+        let chain = key_lines(&s)
+            .into_iter()
+            .find(|l| l.starts_with("test -s"))
+            .unwrap()
+            .to_string();
+        let status = std::process::Command::new("/usr/bin/sh")
+            .args(["-c", &chain])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("GNUPGHOME", &home)
+            .status()
+            .unwrap();
+        (
+            status.success(),
+            std::fs::read_to_string(&log).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn signing_key_chain_stops_on_empty() {
+        let (ok, calls) = run_chain("");
+        assert!(!ok);
+        assert_eq!(calls, "");
+        let (ok, calls) = run_chain("not a key\n");
+        assert!(!ok);
+        assert_eq!(calls, "");
+        let (ok, calls) = run_chain("-----BEGIN PGP PRIVATE KEY BLOCK-----\nx\n");
+        assert!(ok);
+        assert_eq!(calls, "install\n");
+    }
+
     #[test]
     fn signing_key_block_ends_the_agent_and_the_variable() {
         let s = step8(&fixture_values());
@@ -723,6 +942,38 @@ mod tests {
         }
     }
 
+    /// The managed settings step writes this build's own file with `init settings <build>`, says
+    /// its sessions alone see it and that its folder holds that one file; nothing of the server's
+    /// `/etc/claude-code` or of every build's plugins.
+    #[test]
+    fn settings_step_is_the_builds_own() {
+        for v in [fixture_values(), Values::placeholders()] {
+            let s = settings_step(&v);
+            let n = v.q(&v.build);
+            assert_eq!(commands(&s), [format!("sudo factoryctl init settings {n}")]);
+            assert!(has(&s, "/etc/factoryctl/claude-code/"), "{:?}", all(&s));
+            assert!(has(&s, "holds that one file"), "{:?}", all(&s));
+            assert!(has(&s, "only this build's sessions"), "{:?}", all(&s));
+            assert!(!has(&s, "every installed build"), "{:?}", all(&s));
+            assert!(!has(&s, "managed-settings.d"), "{:?}", all(&s));
+            assert!(
+                !all(&s)
+                    .iter()
+                    .any(|l| l.contains("/etc/claude-code/managed-settings.json")),
+                "{:?}",
+                all(&s)
+            );
+            assert_eq!(
+                s.check,
+                Check::Rows(vec![
+                    "managed settings",
+                    "settings folder",
+                    "session settings"
+                ])
+            );
+        }
+    }
+
     #[test]
     fn step_12_sits_between_11_and_13() {
         let mut v = fixture_values();
@@ -735,7 +986,7 @@ mod tests {
             .iter()
             .position(|x| x == "Caches and toolchains, root-owned")
             .unwrap();
-        assert_eq!(t[i12 - 1], "The managed settings");
+        assert_eq!(t[i12 - 1], "The session units");
         assert_eq!(t[i12 + 1], "The template, and its first baseline");
     }
 }

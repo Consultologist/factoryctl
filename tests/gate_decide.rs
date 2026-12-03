@@ -4,7 +4,7 @@ mod common;
 
 use factoryctl::config::BuildConfig;
 use factoryctl::events::{OwnerReason as O, WaitReason as W};
-use factoryctl::gate::{GateFacts, GateStep, decide};
+use factoryctl::gate::{GateFacts, GateStep, Rulings, decide};
 use factoryctl::github::area::{CheckRun, PrDetail, PrFile};
 use factoryctl::protected::Protected;
 
@@ -56,7 +56,7 @@ fn good() -> GateFacts {
         files: vec![file("src/a.rs"), file("src/b.rs")],
         runs: vec![done(1, "test", "success"), done(2, "lint", "success")],
         runs_total: 2,
-        newer_owner_comment: false,
+        rulings: Rulings::Read,
         expected_base: "m39-integration".to_string(),
         expected_head: "m39/area-03".to_string(),
     }
@@ -338,10 +338,53 @@ fn rows() -> Vec<Row> {
             },
         ),
         row(
-            "newer_ruling_not_yet",
+            "unread_ruling_not_yet",
             Want::NotYet(W::RulingUnread),
-            "a ruling was posted after the session started",
-            |f| f.newer_owner_comment = true,
+            "comments 11, 12 on the area's issue are not read by a finished session",
+            |f| f.rulings = Rulings::Unread(vec![11, 12]),
+        ),
+        row(
+            "comments_changed_stops",
+            Want::Owner(O::CommentsChanged),
+            "comment 11 was edited by bot",
+            |f| {
+                f.rulings = Rulings::Changed {
+                    detail: "comment 11 was edited by bot".into(),
+                    rereads: false,
+                }
+            },
+        ),
+        row(
+            "issue_ambiguous_stops",
+            Want::Owner(O::IssueAmbiguous),
+            "#5, #9",
+            |f| f.rulings = Rulings::Ambiguous("issues #5, #9 all match".into()),
+        ),
+        row(
+            "order_changed_before_draft_and_checks",
+            Want::Owner(O::CommentsChanged),
+            "gone",
+            |f| {
+                f.rulings = Rulings::Changed {
+                    detail: "comment 11 is gone".into(),
+                    rereads: true,
+                };
+                f.runs.clear();
+                if let Some(p) = f.pr.as_mut() {
+                    p.draft = true;
+                }
+            },
+        ),
+        row(
+            "order_branches_before_changed",
+            Want::Owner(O::WrongBranches),
+            "expected",
+            |f| {
+                f.rulings = Rulings::Ambiguous("issues #5, #9 all match".into());
+                if let Some(p) = f.pr.as_mut() {
+                    p.base = "main".into();
+                }
+            },
         ),
         row("all_good_merges", Want::Merge, HEAD, |_| {}),
         row(
@@ -382,7 +425,7 @@ fn rows() -> Vec<Row> {
             "test=failure",
             |f| {
                 f.runs[0] = done(1, "test", "failure");
-                f.newer_owner_comment = true;
+                f.rulings = Rulings::Unread(vec![11]);
             },
         ),
     ]

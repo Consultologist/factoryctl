@@ -62,6 +62,7 @@ fn status(code: u16) -> GhError {
     GhError {
         status: Some(code),
         message: "scripted".to_string(),
+        kind: factoryctl::github::GhErrorKind::Other,
     }
 }
 
@@ -711,6 +712,7 @@ fn bounded(name: &str) -> BoundedGh {
     BoundedGh {
         program: scripts().join(name),
         timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(1),
     }
 }
 
@@ -724,6 +726,53 @@ fn bounded_gh_times_out() {
     assert_eq!(e.message, "gh did not finish in 1 s");
     assert_eq!(e.status, None);
     assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+/// 0.2.0, Task 15 (gh_forms, C3): a call that never ends is killed at its limit, a read's or a
+/// write's: a read that timed out is `Unreachable`; a write that timed out has an unknown result,
+/// and says so. The driver's limits are a minute for a read and two for a write.
+#[test]
+fn gh_forms_time_limits() {
+    use factoryctl::github::GhErrorKind;
+    let mut g = bounded("hang");
+    g.write_timeout = Duration::from_secs(2);
+    let t = Instant::now();
+    let e = g.call(Method::Get, "repos/a/b", &[]).unwrap_err();
+    assert_eq!(e.kind, GhErrorKind::Unreachable);
+    assert_eq!(e.message, "gh did not finish in 1 s");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    let t = Instant::now();
+    let e = g
+        .call(Method::Put, "repos/a/b/pulls/5/merge", &[("sha", "x")])
+        .unwrap_err();
+    assert_eq!(e.kind, GhErrorKind::Unreachable);
+    assert_eq!(
+        e.message,
+        "gh did not finish in 2 s; whether the write was made is not known"
+    );
+    assert!(t.elapsed() >= Duration::from_secs(2) && t.elapsed() < Duration::from_secs(6));
+    let d = BoundedGh::for_driver();
+    assert_eq!(
+        (d.program.as_path(), d.timeout, d.write_timeout),
+        (
+            std::path::Path::new("/usr/bin/gh"),
+            Duration::from_secs(60),
+            Duration::from_secs(120)
+        )
+    );
+    // A failure is read with its kind; a program that cannot start is `Other`.
+    let e = bounded("fail")
+        .call(Method::Get, "repos/a/b", &[])
+        .unwrap_err();
+    assert_eq!(e.kind, GhErrorKind::Other);
+    let e = BoundedGh {
+        program: PathBuf::from("/nonexistent/gh"),
+        timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(1),
+    }
+    .call(Method::Get, "repos/a/b", &[])
+    .unwrap_err();
+    assert_eq!(e.kind, GhErrorKind::Other);
 }
 
 #[test]
@@ -790,12 +839,74 @@ fn interaction_limits_other_405_fails() {
         Err(GhError {
             status: Some(405),
             message: "Method Not Allowed".to_string(),
+            kind: factoryctl::github::GhErrorKind::Other,
         }),
     );
     defaults(&mut gh);
     let (out, failed) = report(&gh);
     assert!(failed, "{out}");
     assert_line(&out, "✗", "interaction limits", &["HTTP 405"]);
+}
+
+fn limits_error(code: u16, message: &str) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/interaction-limits"),
+        Err(GhError {
+            status: Some(code),
+            message: message.to_string(),
+            kind: factoryctl::github::GhErrorKind::Other,
+        }),
+    );
+    defaults(&mut gh);
+    gh
+}
+
+/// Seen with the real driver token on an account with the Write role (2026-11-29).
+#[test]
+fn interaction_limits_token_403_warns() {
+    let gh = limits_error(403, "Resource not accessible by personal access token");
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    let owner = cfg().gate.owner;
+    assert_line(
+        &out,
+        "!",
+        "interaction limits",
+        &[
+            "HTTP 403",
+            &owner,
+            "gh api repos/Consultologist/Consultologist-Blazor/interaction-limits",
+            "collaborators_only",
+            "cannot warn before the limit ends",
+            "note the date",
+        ],
+    );
+}
+
+#[test]
+fn interaction_limits_token_403_is_compared_ignoring_case() {
+    let gh = limits_error(403, "RESOURCE NOT ACCESSIBLE BY PERSONAL ACCESS TOKEN");
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "!", "interaction limits", &["HTTP 403"]);
+}
+
+#[test]
+fn interaction_limits_other_403_fails() {
+    let gh = limits_error(403, "API rate limit exceeded");
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "interaction limits", &["HTTP 403"]);
+}
+
+#[test]
+fn interaction_limits_404_fails() {
+    let gh = limits_error(404, "Resource not accessible by personal access token");
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "interaction limits", &["HTTP 404"]);
 }
 
 // ---- gh is checked before it runs ----
@@ -837,6 +948,7 @@ fn unverified_gh_is_not_run() {
         BoundedGh {
             program: PathBuf::from("/usr/bin/gh"),
             timeout: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(1),
         },
     );
     let DoctorGh::NotRun(why) = &gh else {

@@ -1,0 +1,5 @@
+mode: auth, settings 500
+exit: 0
+seconds: 0.2
+start-ms: 1796318602497
+end-ms: 1796318602738

@@ -1,0 +1,16 @@
+0.7s GET /api/claude_code/settings settings-mode=stall
+0.7s GET /api/claude_code/policy_limits settings-mode=stall
+3.7s GET /api/claude_code/settings settings-mode=stall
+10.7s POST /api/event_logging/v2/batch
+11.2s POST /api/event_logging/v2/batch
+13.2s POST /api/event_logging/v2/batch
+14.3s GET /api/claude_code/settings settings-mode=stall
+17.8s POST /api/event_logging/v2/batch
+25.5s GET /api/claude_code/settings settings-mode=stall
+25.8s POST /api/event_logging/v2/batch
+37.7s GET /api/claude_code/settings settings-mode=stall
+38.3s POST /api/event_logging/v2/batch
+52.3s GET /api/claude_code/settings settings-mode=stall
+56.3s POST /api/event_logging/v2/batch
+70.8s GET /api/claude_code/settings settings-mode=stall
+80.8s POST /api/event_logging/v2/batch

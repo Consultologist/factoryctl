@@ -4,6 +4,7 @@ use common::FIXTURE;
 use factoryctl::doctor::probe::managed_settings_problems;
 use factoryctl::init::install::{Confirm, Target};
 use factoryctl::init::settings::{init_settings, merge};
+use factoryctl::session_settings::check;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -36,6 +37,7 @@ fn without_r10_keys(v: &Value) -> Value {
     let root = v.as_object_mut().unwrap();
     for k in [
         "allowManagedHooksOnly",
+        "forceRemoteSettingsRefresh",
         "autoMemoryEnabled",
         "syncClaudeAiPlugins",
         "disableClaudeAiConnectors",
@@ -48,6 +50,7 @@ fn without_r10_keys(v: &Value) -> Value {
     }
     if let Some(env) = root.get_mut("env").and_then(Value::as_object_mut) {
         env.remove("DISABLE_AUTOUPDATER");
+        env.remove("DISABLE_UPDATES");
     }
     v
 }
@@ -91,7 +94,17 @@ fn owner_keys_kept() {
     want["hooks"]["PreToolUse"] = old["hooks"]["PreToolUse"].clone();
     assert_eq!(got, want);
     assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
-    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
+    // The owner's keys are not reviewed ones: the check names each.
+    let problems = managed_settings_problems(&new, &p).join("\n");
+    for key in [
+        "\"permissions\"",
+        "\"model\"",
+        "env.FOO",
+        "hooks.PostToolUse",
+        "hooks.PreToolUse holds 2 entries",
+    ] {
+        assert!(problems.contains(key), "{key}: {problems}");
+    }
 }
 
 #[test]
@@ -115,7 +128,12 @@ fn guard_hook_beside_an_owner_hook_keeps_the_owner_hook() {
     );
     // A second run changes nothing.
     assert_eq!(merge(Some(&once), &p).unwrap(), once);
-    assert_eq!(managed_settings_problems(&new, &p), Vec::<String>::new());
+    // A second entry is not the reviewed shape: the check names it.
+    let problems = managed_settings_problems(&new, &p).join("\n");
+    assert!(
+        problems.contains("hooks.PreToolUse holds 2 entries"),
+        "{problems}"
+    );
 }
 
 #[test]
@@ -241,9 +259,11 @@ impl Env {
             tmp: tempfile::tempdir().unwrap(),
         }
     }
+    /// The test's `/`: `0755`, ours (the tests' stand-in for root).
     fn base(&self) -> PathBuf {
         let b = self.tmp.path().join("root");
         fs::create_dir_all(&b).unwrap();
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
         b
     }
     fn configs(&self, base: &Path, files: &[(&str, &str)]) -> PathBuf {
@@ -263,30 +283,91 @@ fn uid() -> u32 {
     nix::unistd::getuid().as_raw()
 }
 
-fn run(_env: &Env, base: &Path, dir: &Path, confirm: &mut Confirm) -> (Result<(), String>, String) {
+fn chmod(p: &Path, m: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+}
+
+fn run(base: &Path, build: &str, confirm: &mut Confirm) -> (Result<(), String>, String) {
     let t = Target { base, owner: uid() };
     let mut out = Vec::new();
-    let r = init_settings(&t, dir, confirm, &mut out);
+    let r = init_settings(&t, build, confirm, &mut out);
     (r, String::from_utf8(out).unwrap())
 }
 
+/// The settings root under `base`, `0755`.
+fn root_dir(base: &Path) -> PathBuf {
+    let r = base.join("etc/factoryctl/claude-code");
+    fs::create_dir_all(&r).unwrap();
+    chmod(&r, 0o755);
+    r
+}
+
+/// The build's folder under `base`, `0755`.
+fn build_dir(base: &Path) -> PathBuf {
+    let d = root_dir(base).join("m39");
+    fs::create_dir_all(&d).unwrap();
+    chmod(&d, 0o755);
+    d
+}
+
+fn settings_file(base: &Path) -> PathBuf {
+    base.join("etc/factoryctl/claude-code/m39/managed-settings.json")
+}
+
+/// The m39 fixture's `[guard] plugins`.
+fn m39_plugins(dir: &Path) -> BTreeSet<String> {
+    factoryctl::config::load_build(dir, "m39")
+        .unwrap()
+        .plugins
+        .into_iter()
+        .collect()
+}
+
+/// Every entry of `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// `init settings` without a build is a usage error.
 #[test]
-fn writes_and_second_run_unchanged_and_doctor_passes() {
+fn init_settings_needs_a_build() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_factoryctl"))
+        .args(["init", "settings"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+/// The build's own file is written from its own plugins, passes the session check, and a second
+/// run changes nothing. The server's `/etc/claude-code` is never read or written.
+#[test]
+fn writes_its_build() {
     let env = Env::new();
     let base = env.base();
     let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    let (r, out) = run(&base, "m39", &mut Confirm::NoTerminal);
     r.unwrap();
     assert!(
         out.contains("Next: sudo factoryctl doctor m39 checks them.\n"),
         "got {out:?}"
     );
-    let path = base.join("etc/claude-code/managed-settings.json");
-    let v = parse(&fs::read_to_string(&path).unwrap());
-    let cfgs = factoryctl::config::load_all(&dir).unwrap();
-    let p: BTreeSet<String> = cfgs.into_iter().flat_map(|b| b.plugins).collect();
+    let folder = base.join("etc/factoryctl/claude-code/m39");
+    assert_eq!(entries(&folder), ["managed-settings.json"]);
+    assert_eq!(
+        fs::metadata(&folder).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    let p = m39_plugins(&dir);
+    let v = parse(&fs::read_to_string(settings_file(&base)).unwrap());
     assert_eq!(managed_settings_problems(&v, &p), Vec::<String>::new());
-    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    check(&folder, uid(), &base, &p).unwrap();
+    assert!(!base.join("etc/claude-code").exists());
+    let (r, out) = run(&base, "m39", &mut Confirm::NoTerminal);
     r.unwrap();
     assert!(out.contains("unchanged"), "got {out:?}");
     assert!(
@@ -295,77 +376,124 @@ fn writes_and_second_run_unchanged_and_doctor_passes() {
     );
 }
 
+/// The server's own `/etc/claude-code`, invalid and with a drop-in, is neither read nor changed.
 #[test]
-fn a_bad_config_refuses() {
+fn the_servers_settings_are_not_touched() {
     let env = Env::new();
     let base = env.base();
-    let dir = env.configs(&base, &[("m39.toml", FIXTURE), ("bad.toml", "not toml [")]);
-    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
-    let e = r.unwrap_err();
-    assert!(e.contains("bad.toml"), "got {e:?}");
-    assert!(!base.join("etc/claude-code/managed-settings.json").exists());
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let cc = base.join("etc/claude-code");
+    fs::create_dir_all(cc.join("managed-settings.d")).unwrap();
+    fs::write(cc.join("managed-settings.json"), "[1]").unwrap();
+    fs::write(cc.join("managed-settings.d/10-x.json"), "{}").unwrap();
+    let (r, _) = run(&base, "m39", &mut Confirm::NoTerminal);
+    r.unwrap();
+    assert_eq!(
+        fs::read_to_string(cc.join("managed-settings.json")).unwrap(),
+        "[1]"
+    );
+    assert_eq!(
+        entries(&cc),
+        ["managed-settings.d", "managed-settings.json"]
+    );
+    assert_eq!(entries(&cc.join("managed-settings.d")), ["10-x.json"]);
 }
 
+/// This build's config is not installed, or is invalid: refused, nothing written.
 #[test]
-fn no_builds_refused() {
+fn a_missing_or_bad_config_refuses() {
     let env = Env::new();
     let base = env.base();
-    let dir = env.configs(&base, &[]);
-    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    env.configs(&base, &[]);
+    let (r, _) = run(&base, "m39", &mut Confirm::NoTerminal);
     let e = r.unwrap_err();
-    assert!(e.contains("install a build's config first"), "got {e:?}");
-    assert!(!base.join("etc/claude-code").exists());
+    assert!(e.contains("init config file|ask m39"), "got {e:?}");
+    assert!(!base.join("etc/factoryctl/claude-code").exists());
+    env.configs(&base, &[("m39.toml", "not toml [")]);
+    let (r, _) = run(&base, "m39", &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(e.contains("m39.toml"), "got {e:?}");
+    assert!(!base.join("etc/factoryctl/claude-code").exists());
 }
 
 #[test]
 fn change_needs_terminal() {
     let env = Env::new();
     let base = env.base();
-    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let cc = base.join("etc/claude-code");
-    fs::create_dir_all(&cc).unwrap();
-    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
-    let file = cc.join("managed-settings.json");
-    fs::write(&file, "{\"model\": \"opus\"}\n").unwrap();
-    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let old = merge(None, &plugins(&[])).unwrap();
+    let file = build_dir(&base).join("managed-settings.json");
+    fs::write(&file, &old).unwrap();
+    let (r, _) = run(&base, "m39", &mut Confirm::NoTerminal);
     let e = r.unwrap_err();
     assert!(e.contains("terminal"), "{e}");
     assert!(e.contains("managed-settings.json"), "{e}");
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        "{\"model\": \"opus\"}\n"
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), old);
 }
 
 #[test]
-fn change_with_terminal_asks_and_keeps_owner_keys() {
+fn change_with_terminal_asks() {
     let env = Env::new();
     let base = env.base();
     let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let cc = base.join("etc/claude-code");
-    fs::create_dir_all(&cc).unwrap();
-    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
-    let file = cc.join("managed-settings.json");
-    fs::write(&file, "{\"model\": \"opus\"}\n").unwrap();
+    let file = build_dir(&base).join("managed-settings.json");
+    fs::write(&file, merge(None, &plugins(&[])).unwrap()).unwrap();
+    chmod(&file, 0o644);
     let mut cur = Cursor::new(b"y\n".to_vec());
-    let (r, out) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
+    let (r, out) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
     r.unwrap();
-    assert!(out.contains("allowManagedHooksOnly"), "got {out:?}");
-    assert_eq!(parse(&fs::read_to_string(&file).unwrap())["model"], "opus");
+    assert!(
+        out.contains("superpowers@claude-plugins-official"),
+        "got {out:?}"
+    );
+    let v = parse(&fs::read_to_string(&file).unwrap());
+    assert_eq!(
+        managed_settings_problems(&v, &m39_plugins(&dir)),
+        Vec::<String>::new()
+    );
+}
+
+/// A new file gets `DISABLE_UPDATES` beside `DISABLE_AUTOUPDATER`; an existing file without it is
+/// changed only after `[y/N]`, and refused without a terminal.
+#[test]
+fn init_settings_adds_disable_updates() {
+    let p = plugins(&[]);
+    let new = parse(&merge(None, &p).unwrap());
+    assert_eq!(new["env"]["DISABLE_AUTOUPDATER"], "1");
+    assert_eq!(new["env"]["DISABLE_UPDATES"], "1");
+
+    let env = Env::new();
+    let base = env.base();
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let mut old = parse(&merge(None, &plugins(&[])).unwrap());
+    old["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("DISABLE_UPDATES");
+    let old = serde_json::to_string_pretty(&old).unwrap() + "\n";
+    let file = build_dir(&base).join("managed-settings.json");
+    fs::write(&file, &old).unwrap();
+    chmod(&file, 0o644);
+    let (r, _) = run(&base, "m39", &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(e.contains("terminal"), "{e}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), old);
+    let mut cur = Cursor::new(b"y\n".to_vec());
+    let (r, _) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
+    r.unwrap();
+    let v = parse(&fs::read_to_string(&file).unwrap());
+    assert_eq!(v["env"]["DISABLE_UPDATES"], "1");
 }
 
 #[test]
 fn invalid_existing_file_refused_untouched() {
     let env = Env::new();
     let base = env.base();
-    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let cc = base.join("etc/claude-code");
-    fs::create_dir_all(&cc).unwrap();
-    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
-    let file = cc.join("managed-settings.json");
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let file = build_dir(&base).join("managed-settings.json");
     fs::write(&file, "[1]").unwrap();
     let mut cur = Cursor::new(b"y\n".to_vec());
-    let (r, _) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
+    let (r, _) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
     assert!(r.is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "[1]");
 }
@@ -374,13 +502,10 @@ fn invalid_existing_file_refused_untouched() {
 fn declined_prints_no_next_step() {
     let env = Env::new();
     let base = env.base();
-    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let cc = base.join("etc/claude-code");
-    fs::create_dir_all(&cc).unwrap();
-    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(cc.join("managed-settings.json"), "{}\n").unwrap();
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    fs::write(build_dir(&base).join("managed-settings.json"), "{}\n").unwrap();
     let mut cur = Cursor::new(b"n\n".to_vec());
-    let (r, out) = run(&env, &base, &dir, &mut Confirm::Ask(&mut cur));
+    let (r, out) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
     let e = r.unwrap_err();
     assert!(
         e.contains("managed-settings.json") && e.contains("was not written."),
@@ -389,60 +514,110 @@ fn declined_prints_no_next_step() {
     assert!(!out.contains("Next:"), "got {out:?}");
 }
 
+/// A key or an entry that is not a reviewed one is named, and nothing is written: the old file
+/// stays as it was, even when the admin would say yes.
 #[test]
-fn init_settings_refuses_drop_ins() {
-    let env = Env::new();
-    let base = env.base();
-    let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-    let d = base.join("etc/claude-code/managed-settings.d");
-    fs::create_dir_all(&d).unwrap();
-    for f in [base.join("etc/claude-code"), d.clone()] {
-        fs::set_permissions(f, fs::Permissions::from_mode(0o755)).unwrap();
+fn unknown_key_refused_before_writing() {
+    let base_text = merge(None, &plugins(&["superpowers@claude-plugins-official"])).unwrap();
+    let mut rows: Vec<(&str, Value)> = Vec::new();
+    let mut v = parse(&base_text);
+    v["model"] = json!("opus");
+    rows.push(("\"model\"", v));
+    let mut v = parse(&base_text);
+    v["policyHelper"] = json!("/usr/bin/true");
+    rows.push(("policyHelper", v));
+    let mut v = parse(&base_text);
+    v["env"]["ANTHROPIC_BASE_URL"] = json!("https://example.invalid");
+    rows.push(("env.ANTHROPIC_BASE_URL", v));
+    let mut v = parse(&base_text);
+    v["hooks"]["PostToolUse"] = json!([{"matcher": "*", "hooks": []}]);
+    rows.push(("hooks.PostToolUse", v));
+    for (named, old) in rows {
+        let env = Env::new();
+        let base = env.base();
+        env.configs(&base, &[("m39.toml", FIXTURE)]);
+        let file = build_dir(&base).join("managed-settings.json");
+        let old = serde_json::to_string_pretty(&old).unwrap();
+        fs::write(&file, &old).unwrap();
+        let mut cur = Cursor::new(b"y\n".to_vec());
+        let (r, out) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
+        let e = r.expect_err(named);
+        assert!(e.contains(named), "{named}: {e}");
+        assert!(e.contains("nothing was written"), "{named}: {e}");
+        assert!(!out.contains("Wrote"), "{named}: {out}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), old, "{named}");
+        assert_eq!(entries(file.parent().unwrap()), ["managed-settings.json"]);
     }
-    fs::write(d.join("10-x.json"), "{}").unwrap();
-    fs::write(d.join(".hidden"), "").unwrap();
-    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
-    let e = r.unwrap_err();
-    assert!(e.contains(".hidden, 10-x.json"), "got {e}");
-    assert!(e.contains("move them out") && e.contains("Nothing was written."));
-    assert!(out.is_empty(), "got {out:?}");
-    assert!(!base.join("etc/claude-code/managed-settings.json").exists());
-    // An empty folder passes.
-    fs::remove_file(d.join("10-x.json")).unwrap();
-    fs::remove_file(d.join(".hidden")).unwrap();
-    let (r, _) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
-    r.unwrap();
 }
 
-/// The owner's key order is kept, at the top and below it; the keys init adds come after.
+/// A second `PreToolUse` entry, or a second hook beside the guard's, is refused; nothing is
+/// written.
 #[test]
-fn keeps_key_order() {
-    let p = plugins(&["a@m"]);
-    let old = r#"{"z": 1, "a": {"y": 1, "b": 2}, "m": [3, 1], "disableAllHooks": true, "k": 0, "enabledPlugins": {"q@m": false, "c@m": false}}"#;
-    let text = merge(Some(old), &p).unwrap();
-    let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
-    let v: Value = parse(&text);
-    let top = keys(&v);
-    let position = |k: &str| top.iter().position(|t| t == k).unwrap();
-    assert!(
-        position("z") < position("a") && position("a") < position("m"),
-        "{top:?}"
-    );
-    assert_eq!(keys(&v["a"]), ["y", "b"], "{text}");
-    assert_eq!(keys(&v["enabledPlugins"]), ["q@m", "c@m", "a@m"], "{text}");
-    // A removed key does not move the others (`k` was after `disableAllHooks`).
-    assert!(
-        position("z") < position("k") && position("m") < position("k"),
-        "{top:?}"
-    );
+fn extra_entry_refused() {
+    let guard = json!({"type": "command", "command": "/usr/bin/factoryctl guard", "timeout": 30, "onFailure": "block"});
+    let mine = json!({"type": "command", "command": "/usr/local/bin/mine"});
+    for old in [
+        json!({"hooks": {"PreToolUse": [
+            {"matcher": "*", "hooks": [guard.clone()]},
+            {"matcher": "Bash", "hooks": [mine.clone()]},
+        ]}}),
+        json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [guard.clone(), mine.clone()]}]}}),
+    ] {
+        let env = Env::new();
+        let base = env.base();
+        env.configs(&base, &[("m39.toml", FIXTURE)]);
+        let file = build_dir(&base).join("managed-settings.json");
+        let old = old.to_string();
+        fs::write(&file, &old).unwrap();
+        let mut cur = Cursor::new(b"y\n".to_vec());
+        let (r, _) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
+        let e = r.unwrap_err();
+        assert!(
+            e.contains("hooks.PreToolUse holds 2 entries") && e.contains("nothing was written"),
+            "{old}: {e}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), old);
+    }
 }
 
-/// The drop-in folder's path as a link, as a file, or as a folder that cannot be listed: each
-/// stops `init settings` before it writes, with the folder named.
+/// Any other entry in the build's folder, hidden ones included, stops `init settings` before it
+/// writes, naming each.
 #[test]
-fn init_settings_refuses_a_drop_in_folder_that_is_not_a_plain_folder() {
+fn another_entry_in_the_folder_refused() {
+    for (name, make) in [
+        (
+            "managed-settings.d",
+            (|d: &Path| fs::create_dir(d.join("managed-settings.d")).unwrap()) as fn(&Path),
+        ),
+        ("managed-mcp.json", |d| {
+            fs::write(d.join("managed-mcp.json"), "{}").unwrap()
+        }),
+        ("CLAUDE.md", |d| {
+            fs::write(d.join("CLAUDE.md"), "x").unwrap()
+        }),
+        (".hidden", |d| fs::write(d.join(".hidden"), "").unwrap()),
+    ] {
+        let env = Env::new();
+        let base = env.base();
+        env.configs(&base, &[("m39.toml", FIXTURE)]);
+        let d = build_dir(&base);
+        make(&d);
+        let (r, out) = run(&base, "m39", &mut Confirm::NoTerminal);
+        let e = r.expect_err(name);
+        assert!(
+            e.contains(name) && e.contains("nothing was written"),
+            "{name}: {e}"
+        );
+        assert!(out.is_empty(), "{name}: {out:?}");
+        assert!(!d.join("managed-settings.json").exists(), "{name}");
+    }
+}
+
+/// The build's folder as a link or a file: refused before anything is written.
+#[test]
+fn a_build_folder_that_is_not_a_plain_folder_refused() {
     type Make = fn(&Path, &Path);
-    let mut rows: Vec<(&str, Make, &str)> = vec![
+    let rows: Vec<(&str, Make, &str)> = vec![
         (
             "a link",
             |d, elsewhere| std::os::unix::fs::symlink(elsewhere, d).unwrap(),
@@ -454,53 +629,62 @@ fn init_settings_refuses_a_drop_in_folder_that_is_not_a_plain_folder() {
             "is not a folder",
         ),
     ];
-    // Root lists any folder, so the unlistable one is only a test as another user.
-    if nix::unistd::getuid().as_raw() != 0 {
-        rows.push((
-            "an unlistable folder",
-            |d, _| {
-                fs::create_dir(d).unwrap();
-                fs::set_permissions(d, fs::Permissions::from_mode(0o000)).unwrap();
-            },
-            "cannot be listed",
-        ));
-    }
     for (name, make, want) in rows {
         let env = Env::new();
         let base = env.base();
-        let dir = env.configs(&base, &[("m39.toml", FIXTURE)]);
-        let cc = base.join("etc/claude-code");
-        fs::create_dir_all(&cc).unwrap();
-        fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
-        let d = cc.join("managed-settings.d");
+        env.configs(&base, &[("m39.toml", FIXTURE)]);
+        let d = root_dir(&base).join("m39");
         let elsewhere = env.tmp.path().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         make(&d, &elsewhere);
-        let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
+        let (r, out) = run(&base, "m39", &mut Confirm::NoTerminal);
         let e = r.expect_err(name);
-        assert!(
-            e.contains(want)
-                && e.contains("managed-settings.d")
-                && e.contains("nothing was written"),
-            "{name}: {e}"
-        );
+        assert!(e.contains(want) && e.contains("m39"), "{name}: {e}");
         assert!(out.is_empty(), "{name}: {out:?}");
-        assert!(!cc.join("managed-settings.json").exists(), "{name}");
-        // Let the folder be removed with the temporary tree.
-        let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+        assert_eq!(entries(&elsewhere), Vec::<String>::new(), "{name}");
     }
 }
 
-/// Two installed builds: one `Next:` line for each.
+/// A write that fails half-way (the rename into the build's folder refused) leaves the build's
+/// folder with only its file, unchanged, and no temporary file anywhere.
 #[test]
-fn two_builds_give_two_next_lines() {
+fn no_temporary_file_left() {
+    if uid() == 0 {
+        eprintln!("no_temporary_file_left: skipped, root writes into a 0555 folder");
+        return;
+    }
     let env = Env::new();
     let base = env.base();
-    let dir = env.configs(&base, &[("m39.toml", FIXTURE), ("m40.toml", FIXTURE)]);
-    let (r, out) = run(&env, &base, &dir, &mut Confirm::NoTerminal);
-    r.unwrap();
-    let next: Vec<&str> = out.lines().filter(|l| l.starts_with("Next:")).collect();
-    assert_eq!(next.len(), 2, "{out}");
-    assert!(next.iter().any(|l| l.contains("doctor m39")), "{out}");
-    assert!(next.iter().any(|l| l.contains("doctor m40")), "{out}");
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let d = build_dir(&base);
+    let file = d.join("managed-settings.json");
+    let old = merge(None, &plugins(&[])).unwrap();
+    fs::write(&file, &old).unwrap();
+    chmod(&file, 0o644);
+    chmod(&d, 0o555);
+    let mut cur = Cursor::new(b"y\n".to_vec());
+    let (r, _) = run(&base, "m39", &mut Confirm::Ask(&mut cur));
+    chmod(&d, 0o755);
+    r.unwrap_err();
+    assert_eq!(entries(&d), ["managed-settings.json"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), old);
+    assert_eq!(entries(&root_dir(&base)), ["m39"]);
+}
+
+/// After writing, the session check runs; a problem it finds is named (here the folder is not
+/// readable by the build user).
+#[test]
+fn a_problem_left_after_writing_is_named() {
+    let env = Env::new();
+    let base = env.base();
+    env.configs(&base, &[("m39.toml", FIXTURE)]);
+    let d = build_dir(&base);
+    chmod(&d, 0o700);
+    let (r, out) = run(&base, "m39", &mut Confirm::NoTerminal);
+    let e = r.unwrap_err();
+    assert!(out.contains("Wrote"), "{out}");
+    assert!(
+        e.contains("readable and searchable by others") && e.contains(&*d.to_string_lossy()),
+        "{e}"
+    );
 }

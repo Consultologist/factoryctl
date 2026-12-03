@@ -1,0 +1,6 @@
+mode: ok
+env: 
+exit: 0
+seconds: 1.1
+limit: 60
+claude processes left: 0

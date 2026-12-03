@@ -1,5 +1,5 @@
 # /etc/factoryctl/builds/m39.toml
-format = 1
+format = 2
 
 [accounts]
 build = { user = "builder", home = "/home/builder" }
@@ -22,6 +22,7 @@ needs_decision = "needs-decision"
 
 [gate]
 owner = "owner"
+session_account = "session-bot"
 required_checks = ["test"]
 accepted_conclusions = ["success", "skipped", "neutral"]
 merge_method = "merge"
@@ -41,6 +42,7 @@ plugins = ["superpowers@claude-plugins-official"]
 [sessions]
 max_sessions = 8
 wait_minutes = 60
+limit_wait_hours = 192
 claude_args = []
 
 [home]
@@ -62,7 +64,7 @@ silent_hours = 6
 
 [doctor]
 checks = [
-  { name = "Playwright browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
+  { name = "playwright-browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },
 ]
 
 [paths]

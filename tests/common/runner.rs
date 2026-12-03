@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use factoryctl::service::home::{SessionEnv, Tools};
-use factoryctl::service::wrapper::{Captured, ChildEnv, Runner};
+use factoryctl::service::wrapper::{Captured, CapturedApart, ChildEnv, Runner};
 use std::cell::RefCell;
 use std::fs;
 use std::io;
@@ -18,10 +18,120 @@ use std::time::Duration;
 pub enum Ans {
     /// Exits with this code, having printed this output.
     Code(i32, &'static str),
+    /// Exits with this code, having printed this on stdout and this on stderr (read apart by
+    /// `capture_apart`; together, stdout first, by `capture`).
+    Apart(i32, &'static str, &'static str),
     /// Never ends: the runner's timeout ends it.
     Hang,
     /// Cannot be started: no such program.
     Missing,
+    /// `claude doctor` (0.2.0, Task 7): leaves what [`Org`] says in `~/.claude/` of the `HOME`
+    /// it was given, then exits with this code, having printed this.
+    Org(Org, i32, &'static str),
+}
+
+/// What a fake `claude doctor` leaves in `~/.claude/`: `remote-settings.json` and
+/// `remote-settings.json.synced-at`, as Claude Code 2.1.330 wrote them with a Max account's token
+/// (2026-12-02: `{}` and a time in milliseconds), or something else.
+#[derive(Clone, Copy, Debug)]
+pub enum Org {
+    /// `{}` and the time now: no organisation policy.
+    Empty,
+    /// `remote-settings.json` holds this; the time is now.
+    Settings(&'static str),
+    /// `remote-settings.json.synced-at` holds this, with `TIME` the time now in milliseconds and
+    /// `SECONDS` in seconds; the settings are `{}`.
+    Synced(&'static str),
+    /// `{}`, and the time now moved by this many milliseconds.
+    SyncedOffset(i64),
+    /// Neither file.
+    Nothing,
+    /// Only `remote-settings.json` (`{}`).
+    OnlySettings,
+    /// Only the time.
+    OnlySynced,
+    /// `remote-settings.json` a link to a file holding `{}`.
+    SettingsLink,
+    /// The time a link to a file holding it.
+    SyncedLink,
+    /// A folder at `remote-settings.json`.
+    SettingsDir,
+    /// `remote-settings.json` an empty object padded with spaces past 64 KiB.
+    SettingsBig,
+    /// No `~/.claude` at all.
+    NoFolder,
+    /// `~/.claude` a link to a folder holding `{}` and the time now.
+    ClaudeLink,
+}
+
+/// The milliseconds since the epoch, now.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Leaves what `org` says in `<home>/.claude/`.
+pub fn leave_org(home: &Path, org: Org) {
+    let dir = home.join(".claude");
+    match org {
+        Org::NoFolder => return,
+        Org::ClaudeLink => {
+            let real = home.join("elsewhere");
+            fs::create_dir_all(&real).unwrap();
+            fs::write(real.join("remote-settings.json"), "{}").unwrap();
+            fs::write(
+                real.join("remote-settings.json.synced-at"),
+                now_ms().to_string(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("elsewhere", &dir).unwrap();
+            return;
+        }
+        _ => {}
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("remote-settings.json");
+    let synced = dir.join("remote-settings.json.synced-at");
+    let now = now_ms().to_string();
+    let (s, t): (Option<String>, Option<String>) = match org {
+        Org::Empty => (Some("{}".into()), Some(now)),
+        Org::Settings(text) => (Some(text.into()), Some(now)),
+        Org::Synced(text) => (
+            Some("{}".into()),
+            Some(
+                text.replace("TIME", &now)
+                    .replace("SECONDS", &(now_ms() / 1000).to_string()),
+            ),
+        ),
+        Org::SyncedOffset(ms) => (Some("{}".into()), Some((now_ms() + ms).to_string())),
+        Org::Nothing => (None, None),
+        Org::OnlySettings => (Some("{}".into()), None),
+        Org::OnlySynced => (None, Some(now)),
+        Org::SettingsLink => {
+            fs::write(dir.join("elsewhere.txt"), "{}").unwrap();
+            std::os::unix::fs::symlink("elsewhere.txt", &settings).unwrap();
+            (None, Some(now))
+        }
+        Org::SyncedLink => {
+            fs::write(dir.join("elsewhere.txt"), &now).unwrap();
+            std::os::unix::fs::symlink("elsewhere.txt", &synced).unwrap();
+            (Some("{}".into()), None)
+        }
+        Org::SettingsDir => {
+            fs::create_dir_all(&settings).unwrap();
+            (None, Some(now))
+        }
+        Org::SettingsBig => (Some(format!("{{{}}}", " ".repeat(70 * 1024))), Some(now)),
+        Org::NoFolder | Org::ClaudeLink => (None, None),
+    };
+    if let Some(s) = s {
+        fs::write(&settings, s).unwrap();
+    }
+    if let Some(t) = t {
+        fs::write(&synced, t).unwrap();
+    }
 }
 
 /// One call: `run` (inherited output) or `capture` (with its timeout), with the variables it
@@ -33,6 +143,8 @@ pub struct Call {
     pub timeout: Option<Duration>,
     pub env: Vec<(String, String)>,
     pub stdin: Option<PathBuf>,
+    /// What that file held when the call was made (the wrapper removes the rulings' file after).
+    pub stdin_bytes: Option<Vec<u8>>,
 }
 
 impl Call {
@@ -80,9 +192,11 @@ impl Runner for Fake {
             timeout: None,
             env: vars_of(env),
             stdin: env.stdin.clone(),
+            stdin_bytes: env.stdin.as_ref().and_then(|p| fs::read(p).ok()),
         });
         match (self.answer)(&argv) {
-            Ans::Code(c, _) => Ok(c),
+            Ans::Code(c, _) | Ans::Apart(c, ..) => Ok(c),
+            Ans::Org(_, c, _) => Ok(c),
             Ans::Hang => Err(io::Error::other("a run with no timeout would hang")),
             Ans::Missing => Err(io::Error::from_raw_os_error(2)),
         }
@@ -102,14 +216,60 @@ impl Runner for Fake {
             timeout: Some(timeout),
             env: vars_of(env),
             stdin: env.stdin.clone(),
+            stdin_bytes: env.stdin.as_ref().and_then(|p| fs::read(p).ok()),
         });
+        let home = env
+            .vars
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == "HOME")
+            .map(|(_, v)| PathBuf::from(v));
         Ok(match (self.answer)(&argv) {
+            Ans::Org(org, code, out) => {
+                if let Some(home) = home {
+                    leave_org(&home, org);
+                }
+                Captured::Exited {
+                    code,
+                    output: out.as_bytes().to_vec(),
+                }
+            }
             Ans::Code(code, out) => Captured::Exited {
                 code,
                 output: out.as_bytes().to_vec(),
             },
+            Ans::Apart(code, out, err) => Captured::Exited {
+                code,
+                output: format!("{out}{err}").into_bytes(),
+            },
             Ans::Hang => Captured::TimedOut,
             Ans::Missing => return Err(io::Error::from_raw_os_error(2)),
+        })
+    }
+
+    fn capture_apart(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<CapturedApart> {
+        let line = argv.join(" ");
+        let answer = (self.answer)(&line);
+        Ok(match self.capture(cwd, argv, env, timeout)? {
+            Captured::TimedOut => CapturedApart::TimedOut,
+            Captured::Exited { code, output } => match answer {
+                Ans::Apart(_, out, err) => CapturedApart::Exited {
+                    code,
+                    stdout: out.as_bytes().to_vec(),
+                    stderr: err.as_bytes().to_vec(),
+                },
+                _ => CapturedApart::Exited {
+                    code,
+                    stdout: output,
+                    stderr: Vec::new(),
+                },
+            },
         })
     }
 }
@@ -176,6 +336,15 @@ pub fn prepare(tmp: &Path) {
     fs::create_dir_all(&c).unwrap();
     fs::write(c.join("claude-token"), format!("{CLAUDE_TOKEN}\n")).unwrap();
     fs::write(c.join("gh-token"), format!("{GH_TOKEN}\n")).unwrap();
+    // The build's managed settings, as `init settings m39` writes them (the fixture's plugins);
+    // the session sees this same folder unless a test says otherwise (see `SETTINGS_ROOT`).
+    let settings = tmp.join(SETTINGS_ROOT).join("m39");
+    fs::create_dir_all(&settings).unwrap();
+    chmod(&tmp.join(SETTINGS_ROOT), 0o755);
+    chmod(&settings, 0o755);
+    let file = settings.join("managed-settings.json");
+    fs::write(&file, settings_text()).unwrap();
+    chmod(&file, 0o644);
     let tools = tmp.join("tools");
     fs::create_dir(&tools).unwrap();
     chmod(&tools, 0o755);
@@ -184,6 +353,18 @@ pub fn prepare(tmp: &Path) {
         fs::write(tools.join(n), b"\x7fELF\x02\x01\x01\0").unwrap();
         chmod(&tools.join(n), 0o755);
     }
+}
+
+/// The settings root under a test's folder: the build's settings are `<it>/m39`.
+pub const SETTINGS_ROOT: &str = "claude-code";
+
+/// The fixture's `[guard] plugins`.
+pub const FIXTURE_PLUGINS: &[&str] = &["superpowers@claude-plugins-official"];
+
+/// A right managed-settings file for the fixture's build.
+pub fn settings_text() -> String {
+    let plugins = FIXTURE_PLUGINS.iter().map(|p| p.to_string()).collect();
+    factoryctl::init::settings::merge(None, &plugins).unwrap()
 }
 
 /// The tools' names under `tmp/tools`, in [`ToolSet::paths`]' order.

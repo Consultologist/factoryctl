@@ -1,8 +1,10 @@
-//! GitHub, only through `gh api` (REST). Everything that talks to GitHub takes a `&dyn Gh`,
-//! so tests use `fake::FakeGh` and never run `gh`.
+//! GitHub, through `gh api` (REST), with one exception: the read of an issue's comments and
+//! their history ([`comments::COMMENTS_QUERY`], GraphQL, docs/02). Everything that talks to
+//! GitHub takes a `&dyn Gh`, so tests use `fake::FakeGh` and never run `gh`.
 
 pub mod area;
 pub mod cli;
+pub mod comments;
 pub mod fake;
 pub mod writes;
 
@@ -32,12 +34,58 @@ impl Method {
     }
 }
 
-/// A failed GitHub call: the HTTP status when known, and a message.
+/// A failed GitHub call: the HTTP status when known, a message, and why it failed, which says
+/// whether it is waited out ([`GhErrorKind::waits`]).
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("GitHub: {}{}", .message, status_suffix(.status))]
 pub struct GhError {
     pub status: Option<u16>,
     pub message: String,
+    pub kind: GhErrorKind,
+}
+
+impl GhError {
+    /// An error of kind [`GhErrorKind::Other`] with no status: an answer that cannot be read, or
+    /// is not the one asked for.
+    pub fn other(message: impl Into<String>) -> GhError {
+        GhError {
+            status: None,
+            message: message.into(),
+            kind: GhErrorKind::Other,
+        }
+    }
+}
+
+/// Why a GitHub call failed (0.2.0, Task 15; docs/06, "GitHub outages"). Set where the error is
+/// made ([`cli::gh_kind`] for `gh`'s own failures). Only `Unreachable` and `Busy` are waited
+/// out; `Rejected` and `Other` stop the run as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhErrorKind {
+    /// GitHub could not be reached: no DNS, a refused or reset connection, a read that timed out.
+    Unreachable,
+    /// GitHub answered that it is busy: a 5xx, a 429, a rate limit, or an answer cut off.
+    Busy,
+    /// GitHub refused the login: a 401, a 403 that is not a rate limit, a GraphQL `FORBIDDEN`.
+    Rejected,
+    /// Anything else: an answer that cannot be read, another status, `gh` missing.
+    Other,
+}
+
+impl GhErrorKind {
+    /// Whether an error of this kind is waited out, within the area's cap.
+    pub fn waits(self) -> bool {
+        matches!(self, GhErrorKind::Unreachable | GhErrorKind::Busy)
+    }
+
+    /// The word for this kind in messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GhErrorKind::Unreachable => "unreachable",
+            GhErrorKind::Busy => "busy",
+            GhErrorKind::Rejected => "rejected",
+            GhErrorKind::Other => "other",
+        }
+    }
 }
 
 fn status_suffix(status: &Option<u16>) -> String {
@@ -51,6 +99,20 @@ fn status_suffix(status: &Option<u16>) -> String {
 /// `fields` are string fields (`-f key=value`).
 pub trait Gh {
     fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError>;
+
+    /// One page of [`comments::COMMENTS_QUERY`], the only GraphQL factoryctl sends: no other
+    /// query can be given. The answer is GraphQL's whole JSON (`data`, and `errors` if any),
+    /// which [`comments::look`] checks. A client that cannot send it fails, never answers empty.
+    fn comments_page(&self, vars: &comments::CommentsVars) -> Result<Value, GhError> {
+        Err(GhError {
+            status: None,
+            message: format!(
+                "this GitHub client cannot read issue #{}'s comments' history",
+                vars.number
+            ),
+            kind: crate::github::GhErrorKind::Other,
+        })
+    }
 }
 
 /// Percent-encodes everything but the RFC 3986 unreserved characters.
@@ -104,6 +166,7 @@ pub(crate) fn get_pages(
                     None => format!("{path}: page {page} is not a list"),
                     Some(k) => format!("{path}: page {page} has no list \"{k}\""),
                 },
+                kind: crate::github::GhErrorKind::Other,
             });
         };
         let short = items.len() < PER_PAGE;
@@ -115,6 +178,7 @@ pub(crate) fn get_pages(
     Err(GhError {
         status: None,
         message: format!("{path}: more than {MAX_PAGES} pages"),
+        kind: crate::github::GhErrorKind::Other,
     })
 }
 
@@ -123,5 +187,6 @@ pub fn parse_time(s: &str) -> Result<OffsetDateTime, GhError> {
     OffsetDateTime::parse(s, &Rfc3339).map_err(|e| GhError {
         status: None,
         message: format!("unreadable time \"{s}\": {e}"),
+        kind: crate::github::GhErrorKind::Other,
     })
 }

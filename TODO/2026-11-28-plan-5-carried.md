@@ -31,7 +31,11 @@ In order. The exact commands are in [08, *The owner's steps to the first release
 
 ## Still to verify
 
-- [ ] The first real upgrade (0.1.0 to 0.1.1): the package test covers a reinstall, not an upgrade.
+- [x] The first real upgrade (0.1.0 to 0.2.0, the version 0.1.1 became). Done (2026-12-03): the
+      package test's `upgrade_from_0_1_0` upgrades a 0.1.0 package (built from the `v0.1.0` tag)
+      holding a build config, a credentials file, a baseline, a group member and a server-wide
+      managed settings file, and all come through unchanged. The upgrade on the server is the
+      owner's, after the release (docs/08, "Upgrading from 0.1.0 to 0.2.0").
 - [x] That setting Pages' source creates the `github-pages` environment (step 3), as docs/08 expects.
       Done (2026-11-28): the environment exists, restricted to `main`; Pages builds from the
       workflow, with `packages.consultologist.ai` and HTTPS enforced.

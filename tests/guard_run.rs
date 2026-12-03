@@ -4,7 +4,9 @@ use common::TestHomes;
 use factoryctl::guard::evaluate;
 use factoryctl::guard::tools::Decision;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// A temporary tree: the M39 fixture in `<root>/etc`, its worktree and home created.
@@ -44,7 +46,16 @@ impl Tree {
             .to_string()
     }
     fn eval(&self, dir: &Path, ev: &Value) -> Decision {
-        evaluate(&serde_json::to_vec(ev).unwrap(), dir, &self.homes)
+        self.eval_as(dir, Some("m39"), ev)
+    }
+    /// With `FACTORYCTL_BUILD` set to `build` (`None`: not set).
+    fn eval_as(&self, dir: &Path, build: Option<&str>, ev: &Value) -> Decision {
+        evaluate(
+            &serde_json::to_vec(ev).unwrap(),
+            dir,
+            build.map(OsStr::new),
+            &self.homes,
+        )
     }
 }
 
@@ -197,12 +208,12 @@ fn malformed_events_refuse() {
     ];
     let failures: Vec<String> = rows
         .iter()
-        .filter_map(
-            |(name, bytes, want)| match evaluate(bytes, &t.etc(), &t.homes) {
+        .filter_map(|(name, bytes, want)| {
+            match evaluate(bytes, &t.etc(), Some(OsStr::new("m39")), &t.homes) {
                 Decision::Refuse(r) if r.contains(want) => None,
                 got => Some(format!("{name}: got {got:?}")),
-            },
-        )
+            }
+        })
         .collect();
     assert!(
         failures.is_empty(),
@@ -222,7 +233,7 @@ fn one_bad_config_refuses_all() {
         &wt,
     );
     let got = t.eval(&t.etc(), &ev);
-    assert_refused(&got, "cannot load the build configs: ");
+    assert_refused(&got, "cannot load the build config: ");
     assert_refused(&got, "bad.toml");
     let ev = event("Read", json!({"file_path": "a"}), &wt);
     assert_refused(&t.eval(&t.etc(), &ev), "bad.toml");
@@ -234,7 +245,7 @@ fn empty_config_dir_refuses() {
     let empty = t.root.join("empty");
     fs::create_dir_all(&empty).unwrap();
     let ev = event("Read", json!({"file_path": "a"}), &t.wt());
-    assert_refused(&t.eval(&empty, &ev), "cannot load the build configs: ");
+    assert_refused(&t.eval(&empty, &ev), "cannot load the build config: ");
 }
 
 #[test]
@@ -243,6 +254,89 @@ fn missing_config_dir_refuses() {
     let ev = event("Read", json!({"file_path": "a"}), &t.wt());
     assert_refused(
         &t.eval(&t.root.join("absent"), &ev),
-        "cannot load the build configs: ",
+        "cannot load the build config: ",
     );
+}
+
+/// Decision 20: the guard applies the rules of the session's own build only, named by
+/// `FACTORYCTL_BUILD` (the session unit sets it), and only when that build's config is the one
+/// installed. Every other case refuses every call, a Read included.
+#[test]
+fn guard_needs_its_build() {
+    let wt_write = |t: &Tree| {
+        let wt = t.wt();
+        event(
+            "Write",
+            json!({"file_path": format!("{wt}/src/a.rs"), "content": ""}),
+            &wt,
+        )
+    };
+    let read = |t: &Tree| event("Read", json!({"file_path": "a"}), &t.wt());
+    type Setup = fn(&Tree);
+    let rows: [(&str, Option<&OsStr>, Setup, Option<&str>); 8] = [
+        ("the right build", Some(OsStr::new("m39")), |_| {}, None),
+        (
+            "a .bak and a README beside it",
+            Some(OsStr::new("m39")),
+            |t| {
+                fs::write(t.etc().join("m39.toml.bak"), "x").unwrap();
+                fs::write(t.etc().join("README"), "x").unwrap();
+            },
+            None,
+        ),
+        (
+            "FACTORYCTL_BUILD missing",
+            None,
+            |_| {},
+            Some("FACTORYCTL_BUILD is not set"),
+        ),
+        (
+            "FACTORYCTL_BUILD not UTF-8",
+            Some(OsStr::from_bytes(b"m3\xff")),
+            |_| {},
+            Some("FACTORYCTL_BUILD is not UTF-8"),
+        ),
+        (
+            "FACTORYCTL_BUILD empty",
+            Some(OsStr::new("")),
+            |_| {},
+            Some("not a valid build name"),
+        ),
+        (
+            "another build's name",
+            Some(OsStr::new("par")),
+            |_| {},
+            Some("not par's"),
+        ),
+        (
+            "two configs",
+            Some(OsStr::new("m39")),
+            |t| {
+                fs::copy(t.etc().join("m39.toml"), t.etc().join("par.toml"))
+                    .map(|_| ())
+                    .unwrap()
+            },
+            Some("several build configs"),
+        ),
+        (
+            "the running build's config swapped for another",
+            Some(OsStr::new("m39")),
+            |t| fs::rename(t.etc().join("m39.toml"), t.etc().join("par.toml")).unwrap(),
+            Some("not m39's"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, build, setup, want) in rows {
+        let t = Tree::new();
+        setup(&t);
+        for ev in [wt_write(&t), read(&t)] {
+            let got = evaluate(&serde_json::to_vec(&ev).unwrap(), &t.etc(), build, &t.homes);
+            match (&got, want) {
+                (Decision::Allow, None) => {}
+                (Decision::Refuse(r), Some(w)) if r.contains(w) => {}
+                _ => failures.push(format!("{name}: got {got:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

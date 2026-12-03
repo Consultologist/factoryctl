@@ -19,6 +19,9 @@ pub enum TamperFailure {
     /// GitHub's tree of the branch could not be read (an error, or an answer that is
     /// truncated or malformed): nothing was compared. Tried again, then `github_error`.
     Read(String),
+    /// GitHub could not be reached, or was busy (0.2.0, Task 15): nothing was compared. Tried
+    /// again, then waited out within the area's cap.
+    Unreachable(String),
     /// The checkout differs from GitHub, or cannot be read: `tamper`.
     Problems(Vec<String>),
 }
@@ -161,7 +164,13 @@ pub fn tamper_check(
     protected: &Protected,
     folder_links: FolderLinks,
 ) -> Result<Vec<String>, TamperFailure> {
-    let github = branch_tree(gh, repo, branch).map_err(TamperFailure::Read)?;
+    let github = tree::branch_tree_read(gh, repo, branch).map_err(|(e, waits)| {
+        if waits {
+            TamperFailure::Unreachable(e)
+        } else {
+            TamperFailure::Read(e)
+        }
+    })?;
     let submodules: BTreeSet<String> = github
         .iter()
         .filter(|(_, e)| e.mode == SUBMODULE)

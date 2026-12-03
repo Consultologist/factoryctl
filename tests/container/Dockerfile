@@ -6,10 +6,13 @@
 # factoryctl-session-m39@.service, claude-stub. Also built by home-probe.sh, with placeholders.
 FROM ubuntu:26.04
 
+# polkitd, libpam-systemd and dbus-user-session as on the server (0.2.0, Task 17): polkit lets any
+# user turn its own lingering on, and a login (PAM) starts the user's manager, with its own bus.
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
       systemd systemd-sysv dbus procps socat git ca-certificates gnupg openssh-client \
-      openssh-server gh sudo sudo-rs cron at acl adduser >/dev/null \
+      openssh-server gh sudo sudo-rs cron at acl adduser \
+      polkitd libpam-systemd dbus-user-session >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 
 # The accounts: the build user, the driver user and the group that may open the socket; and
@@ -35,8 +38,8 @@ RUN chmod 0644 /etc/systemd/system/factoryctl-session-m39* \
  && systemctl enable factoryctl-session-m39.socket
 
 # The stub claude (claude-stub.rs, compiled), root-owned, where factoryctl runs it from.
-COPY claude-stub /usr/local/bin/claude
-RUN chown root:root /usr/local/bin/claude && chmod 0755 /usr/local/bin/claude
+COPY claude-stub /usr/bin/claude
+RUN chown root:root /usr/bin/claude && chmod 0755 /usr/bin/claude
 
 # The build user's real home, which a session must never see: a configuration of its own, and a
 # planted `claude` and `git` early on a PATH, each of which would leave a mark in ~/Projects if it

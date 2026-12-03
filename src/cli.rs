@@ -73,7 +73,7 @@ pub enum Command {
         #[command(subcommand)]
         mode: StageMode,
     },
-    /// Accept a change the build stopped for, so the next session may use it; run as the driver user for config and as root for claude-version
+    /// Accept a change the build stopped for, so the next session may use it; run as the driver user (claude-version is off in this release)
     #[command(subcommand_required = true, arg_required_else_help = true)]
     Accept {
         #[command(subcommand)]
@@ -167,8 +167,8 @@ pub enum InitCommand {
     Accounts(BuildArg),
     /// Make the build's credential folders and list the files still missing; it never writes a token (run as root)
     Credentials(BuildArg),
-    /// Merge the guard's entries into Claude Code's managed settings, after showing the change and asking; sessions started afterwards use them (run as root)
-    Settings,
+    /// Write the build's own Claude Code managed settings, which its sessions alone see, after showing the change and asking; sessions started afterwards use them (run as root)
+    Settings(BuildArg),
 }
 
 #[derive(Subcommand)]
@@ -220,6 +220,16 @@ pub enum GrantMode {
         #[arg(long)]
         count: u32,
     },
+    /// Give an area more hours of waiting on usage limits, outages and sign-in retries beyond limit_wait_hours; recorded at once, so run the build again to use it (run as the driver user)
+    Wait {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The area
+        area: String,
+        /// How many more hours to give (1 to 720)
+        #[arg(long)]
+        hours: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -232,8 +242,15 @@ pub enum StageMode {
 pub enum AcceptMode {
     /// Accept a change to the build user's Claude Code or git configuration, the staged copy (home-next) if there is one, else the template as it is; takes effect at the next session (run as the driver user, at a terminal when a staged copy exists)
     Config(BuildArg),
-    /// Accept the installed Claude Code for the build when it is newer than the version this factoryctl was tested with; takes effect at the next session's check (run as root)
+    /// Not available in this release: only the Claude Code versions this factoryctl was tested with run, so it refuses and writes nothing; anyone may run it
     ClaudeVersion(BuildArg),
+    /// Accept a change to your comments on an area's issue that someone else made (an edit, a deletion, a replaced issue), which stopped the run; if you did not expect the change, do not accept it: look at what the session did and put the comment right first (run as the driver user, at a terminal, with no driver running)
+    Comments {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The area whose issue changed
+        area: String,
+    },
 }
 
 #[derive(clap::Args)]

@@ -51,6 +51,39 @@ fn loads_m39() {
     );
 }
 
+/// 0.2.0 reads config format 2 (Task 13, R1-29): the fixture is a format 2 config and loads.
+#[test]
+fn format_2_loads() {
+    assert!(
+        FIXTURE.contains("\nformat = 2\n"),
+        "the fixture is not format 2"
+    );
+    assert_eq!(factoryctl::commands::version::CONFIG_FORMAT, 2);
+    load_text(FIXTURE).unwrap();
+}
+
+/// A 0.1.0 config (`format = 1`, without 0.2.0's required keys, or with them) is refused with one
+/// message naming what to add and to set `format = 2`, before any "missing field" error.
+#[test]
+fn format_1_refused_with_advice() {
+    let old = edit("format = 2", "format = 1")
+        .replace("session_account = \"session-bot\"\n", "")
+        .replace("limit_wait_hours = 192\n", "");
+    assert!(!old.contains("session_account") && !old.contains("limit_wait_hours"));
+    for text in [old, edit("format = 2", "format = 1")] {
+        let e = load_text(&text).unwrap_err().to_string();
+        for want in [
+            "format = 1",
+            "[sessions] limit_wait_hours",
+            "[gate] session_account",
+            "format = 2",
+        ] {
+            assert!(e.contains(want), "{want:?} missing from {e}");
+        }
+        assert!(!e.contains("missing field"), "{e}");
+    }
+}
+
 fn edit(from: &str, to: &str) -> String {
     assert!(FIXTURE.contains(from), "fixture lacks {from:?}");
     FIXTURE.replacen(from, to, 1)
@@ -112,6 +145,79 @@ fn invalid_configs() {
         (
             edit("check_minutes = 120", "check_minutes = 0"),
             "check_minutes",
+        ),
+        // 0.2.0, Task 11: the cap on waiting, required, 1 to 720, no default.
+        (edit("limit_wait_hours = 192\n", ""), "limit_wait_hours"),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = 0"),
+            "limit_wait_hours",
+        ),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = 721"),
+            "limit_wait_hours",
+        ),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = \"192\""),
+            "limit_wait_hours",
+        ),
+        (
+            edit("limit_wait_hours = 192", "limit_wait_hours = 1.5"),
+            "limit_wait_hours",
+        ),
+        // 0.2.0, Task 14: the sessions' account, required, a login, never the owner's.
+        (
+            edit("session_account = \"session-bot\"\n", ""),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"\"",
+            ),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"bad name\"",
+            ),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"-bot\"",
+            ),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"OWNER\"",
+            ),
+            "the owner's account",
+        ),
+        // One issue per area (decision 17): no prefix may begin another area's.
+        (
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                "issue_title_prefix = \"M39 build, area {area}\"",
+            ),
+            "must not end with {area}",
+        ),
+        (
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                "issue_title_prefix = \"Area {area}-x\"",
+            ),
+            "the character after {area}",
+        ),
+        (
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                "issue_title_prefix = \"Area {area}a:\"",
+            ),
+            "the character after {area}",
         ),
         (
             edit(
@@ -184,6 +290,10 @@ fn invalid_configs() {
             edit("claude_args = []", "claude_args = [\"-p\"]"),
             "claude_args",
         ),
+        (
+            edit("claude_args = []", "claude_args = [\"--bare\"]"),
+            "claude_args",
+        ),
         (edit("extra = []", "extra = [\"src/*.rs\"]"), "extra"),
         (
             edit(
@@ -199,8 +309,9 @@ fn invalid_configs() {
             ),
             "nested",
         ),
-        (edit("format = 1\n", ""), "format"),
-        (edit("format = 1", "format = 2"), "format"),
+        (edit("format = 2\n", ""), "format"),
+        (edit("format = 2", "format = 3"), "format"),
+        (edit("format = 2", "format = 0"), "format"),
         (
             edit(
                 "[tamper]\nfolder_links = \"refuse\"\nsubmodules = \"refuse\"\n",
@@ -273,6 +384,19 @@ fn invalid_configs() {
     }
 }
 
+/// `limit_wait_hours` from 1 to 720 loads.
+#[test]
+fn limit_wait_hours_bounds_load() {
+    for h in [1, 192, 720] {
+        let c = load_text(&edit(
+            "limit_wait_hours = 192",
+            &format!("limit_wait_hours = {h}"),
+        ))
+        .unwrap();
+        assert_eq!(c.sessions.limit_wait_hours, h);
+    }
+}
+
 #[test]
 fn claude_args_model_is_valid() {
     let text = edit("claude_args = []", "claude_args = [\"--model\", \"haiku\"]");
@@ -320,6 +444,24 @@ fn load_all_empty_dir_is_error() {
     ));
 }
 
+/// The owner's unread rulings come on claude's stdin as text (0.2.0, Task 16, B11): a config
+/// cannot change how claude reads it.
+#[test]
+fn input_format_refused() {
+    for args in [
+        r#"["--input-format", "stream-json"]"#,
+        r#"["--input-format=text"]"#,
+    ] {
+        let text = edit("claude_args = []", &format!("claude_args = {args}"));
+        match load_text(&text) {
+            Err(ConfigError::Invalid { problem, .. }) => {
+                assert!(problem.contains("--input-format"), "{args}: {problem}")
+            }
+            other => panic!("{args} should be refused, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
     // Hard-coded on purpose: a typo or deletion in the rule must fail here.
@@ -334,12 +476,14 @@ fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
         "--mcp-config",
         "--add-dir",
         "--output-format",
+        "--input-format",
     ];
     let bare = [
         "--dangerously-skip-permissions",
         "--strict-mcp-config",
         "-p",
         "--print",
+        "--bare",
     ];
     let mut forms: Vec<String> = Vec::new();
     for f in valued {
@@ -349,7 +493,7 @@ fn every_forbidden_claude_arg_is_refused_in_both_spellings() {
     for f in bare {
         forms.push(format!("[\"{f}\"]"));
     }
-    assert_eq!(forms.len(), 24);
+    assert_eq!(forms.len(), 27);
     for args in forms {
         let text = edit("claude_args = []", &format!("claude_args = {args}"));
         match load_text(&text) {
@@ -1278,4 +1422,241 @@ fn ssh_default_identity_refused() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// No `[home]` bind and no read-only bind's target may be, hold or be inside `/etc/claude-code`
+/// or `/etc/factoryctl`; no read-only bind's source may bring back what the session's unit hides
+/// (R2-3); and the build home may not be at or above either settings folder (A5).
+#[test]
+fn no_bind_covers_the_settings() {
+    const HOME_TABLE: &str = "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\n";
+    const BUILD_ACCOUNT: &str = "build = { user = \"builder\", home = \"/home/builder\" }";
+    // The fixture with the build home `home`, and the [home] table's binds and read-only binds.
+    let config = |home: &str, binds: &str, ro: &str| {
+        with_home(&format!(
+            "{HOME_TABLE}binds = [{binds}]\n[home.read_only_binds]\n{ro}"
+        ))
+        .replacen(
+            BUILD_ACCOUNT,
+            &format!("build = {{ user = \"builder\", home = \"{home}\" }}"),
+            1,
+        )
+    };
+    let mut bad = Vec::new();
+    // What is wrong with refusing `text`, if anything.
+    let refused = |row: String, text: String, words: &[&str]| match load_text(&text) {
+        Ok(_) => Some(format!("{row}: accepted")),
+        Err(e) => {
+            let e = e.to_string();
+            (!words.iter().all(|w| e.contains(w)))
+                .then(|| format!("{row}: does not say {words:?}: {e}"))
+        }
+    };
+    // The build home at, above or inside a settings folder.
+    for home in [
+        "/etc",
+        "/etc/claude-code",
+        "/etc/factoryctl",
+        "/etc/factoryctl/claude-code",
+        "/etc/claude-code/builder",
+        "/etc/factoryctl/builder",
+    ] {
+        bad.extend(refused(
+            format!("home {home}"),
+            config(home, "\"/home/builder/Projects\"", ""),
+            &["accounts.build.home", &format!("\"{home}\"")],
+        ));
+    }
+    // The bind and target rules on their own (the home rule above already keeps a home's binds
+    // and targets out of the folders): what `init config ask` calls too.
+    for folder in ["/etc/claude-code", "/etc/factoryctl"] {
+        let home = PathBuf::from(format!("{folder}/builder"));
+        let inside = format!("{folder}/builder/Projects");
+        match factoryctl::config::check_bind(&inside, &home, &[]) {
+            Ok(_) => bad.push(format!("the bind {inside}: accepted")),
+            Err(e) if !(e.contains("home.binds") && e.contains(folder)) => {
+                bad.push(format!("the bind {inside}: {e}"))
+            }
+            Err(_) => {}
+        }
+        match factoryctl::config::check_read_only_bind(&inside, "/var/cache/x", &home, &[], &[]) {
+            Ok(_) => bad.push(format!("the target {inside}: accepted")),
+            Err(e) if !(e.contains("home.read_only_binds") && e.contains(folder)) => {
+                bad.push(format!("the target {inside}: {e}"))
+            }
+            Err(_) => {}
+        }
+    }
+    // A home of `/`, the one way a bind could be a settings folder itself, is refused already.
+    bad.extend(refused(
+        "home /".to_string(),
+        config("/", "\"/home/builder/Projects\"", ""),
+        &["accounts.build.home"],
+    ));
+    // A read-only bind's source that is `/`, or is, holds or is inside what the unit hides.
+    for source in [
+        "/",
+        "/run",
+        "/run/user",
+        "/var/run",
+        "/var/run/dbus",
+        "/var",
+        "/proc",
+        "/proc/1/root",
+        "/sys",
+        "/dev",
+        "/dev/shm",
+        "/tmp",
+        "/tmp/x",
+        "/etc",
+        "/etc/factoryctl",
+        "/etc/factoryctl/claude-code/m39",
+        "/etc/factoryctl/credentials/m39",
+        "/etc/claude-code",
+        "/etc/claude-code/managed-settings.d",
+    ] {
+        bad.extend(refused(
+            format!("source {source}"),
+            config(
+                "/home/builder",
+                "\"/home/builder/Projects\"",
+                &format!("\"/home/builder/n\" = \"{source}\"\n"),
+            ),
+            &["home.read_only_binds", &format!("\"{source}\"")],
+        ));
+    }
+    // A source beside them is still fine.
+    let ok = config(
+        "/home/builder",
+        "\"/home/builder/Projects\"",
+        "\"/home/builder/n\" = \"/var/cache/runner\"\n",
+    );
+    if let Err(e) = load_text(&ok) {
+        bad.push(format!("/var/cache/runner: {e}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// `home.playwright_browsers_path` (the owner, 2026-12-02): optional, absent by default; when set,
+/// absolute, clean, plain (it goes into the unit), outside the build user's home and outside what
+/// the session's unit hides.
+#[test]
+fn playwright_browsers_path_rows() {
+    let c = load_text(FIXTURE).unwrap();
+    assert_eq!(c.home.playwright_browsers_path, None);
+    let with = |v: &str| {
+        edit(
+            "read_only_binds = {}\n",
+            &format!("read_only_binds = {{}}\nplaywright_browsers_path = \"{v}\"\n"),
+        )
+    };
+    let c = load_text(&with("/opt/ms-playwright")).unwrap();
+    assert_eq!(
+        c.home.playwright_browsers_path,
+        Some(PathBuf::from("/opt/ms-playwright"))
+    );
+    for (row, v, part) in [
+        (
+            "relative",
+            "opt/ms-playwright",
+            "home.playwright_browsers_path",
+        ),
+        ("dotdot", "/opt/../home/builder/x", "clean"),
+        ("a dot", "/opt/./ms", "clean"),
+        ("trailing /", "/opt/ms-playwright/", "clean"),
+        ("a space", "/opt/ms playwright", "letters, digits"),
+        ("the whole system", "/", "clean"),
+        (
+            "in the home",
+            "/home/builder/.cache/ms-playwright",
+            "inside the build user's home",
+        ),
+        ("hidden by the unit", "/run/user/1000/pw", "hides"),
+        ("empty", "", "home.playwright_browsers_path"),
+    ] {
+        let e = problem(&with(v));
+        assert!(
+            e.contains("home.playwright_browsers_path") && e.contains(part),
+            "{row}: {e}"
+        );
+    }
+}
+
+/// One issue per area (decision 17): area `1`'s expanded prefix beginning area `10`'s is refused,
+/// even when the character after `{area}` is allowed (here `.`, with areas `1` and `1.b`).
+#[test]
+fn overlapping_title_prefixes_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("etc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = common::fixture_text(tmp.path())
+        .replace(
+            "ids = [\"00\", \"01\", \"02\", \"03\", \"04\", \"05\", \"06\", \"07\", \"08\", \"09\", \"10\", \"11\", \"12\", \"13\"]",
+            "ids = [\"1\", \"1.b\"]",
+        )
+        .replace(
+            "issue_title_prefix = \"M39 build, area {area}:\"",
+            "issue_title_prefix = \"Area {area}.\"",
+        );
+    std::fs::write(dir.join("m39.toml"), text).unwrap();
+    let err = factoryctl::config::load_build(&dir, "m39")
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("begins area")),
+        "{err:?}"
+    );
+}
+
+/// `[doctor] checks` names and fixes (0.2.0, Task 15, review C9): the driver reads the names back
+/// from the build user's answer, and they reach events and notices.
+#[test]
+fn doctor_check_names() {
+    let line = r#"  { name = "playwright-browser", command = "ls -d ~/.cache/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop: scripts/copy-playwright-browsers.sh in vps-setup" },"#;
+    assert!(common::FIXTURE.contains(line));
+    let with = |entries: &str| common::FIXTURE.replace(line, entries);
+    let entry = |name: &str, fix: &str| {
+        format!(
+            "  {{ name = {}, command = \"true\", fix = {} }},",
+            toml::Value::String(name.to_string()),
+            toml::Value::String(fix.to_string())
+        )
+    };
+    let forty = "a".repeat(40);
+    for name in ["a", "playwright-browser", "check-1", "0", forty.as_str()] {
+        let r = load_text(&with(&entry(name, "do this")));
+        assert!(r.is_ok(), "{name}: {r:?}");
+    }
+    let forty_one = "a".repeat(41);
+    for (name, want) in [
+        ("Playwright browser", "must be 1 to 40 characters"),
+        ("", "must be 1 to 40 characters"),
+        (forty_one.as_str(), "must be 1 to 40 characters"),
+        ("a_b", "must be 1 to 40 characters"),
+        ("a.b", "must be 1 to 40 characters"),
+        ("a\nb", "must be 1 to 40 characters"),
+        ("caf\u{e9}", "must be 1 to 40 characters"),
+        ("[failed]", "must be 1 to 40 characters"),
+        ("signing", "one of factoryctl's own rows"),
+    ] {
+        let e = load_text(&with(&entry(name, "do this")))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(want), "{name:?}: {e}");
+    }
+    for fix in ["two\nlines", "a\u{1b}[2J", "tab\there", "\u{85}next line"] {
+        let e = load_text(&with(&entry("x", fix))).unwrap_err().to_string();
+        assert!(
+            e.contains("must be one line, with no control character"),
+            "{fix:?}: {e}"
+        );
+    }
+    let twice = format!("{}\n{}", entry("x", "a"), entry("x", "b"));
+    let e = load_text(&with(&twice)).unwrap_err().to_string();
+    assert!(e.contains("is given twice"), "{e}");
+    // factoryctl's own rows are refused by name, organisation policy (Task 7's) included; its
+    // words have a space, which the form refuses first.
+    for own in factoryctl::config::validate::OWN_DOCTOR_ROWS {
+        assert!(load_text(&with(&entry(own, "x"))).is_err(), "{own}");
+    }
 }

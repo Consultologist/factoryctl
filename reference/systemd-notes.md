@@ -495,3 +495,133 @@ running (in its own process group, at most 15 s) can finish.
 | `KillMode=mixed`: `SIGTERM` goes to the main process; `SIGKILL` then goes to every remaining process of the unit's control group, once the main process has exited or `TimeoutStopSec=` has passed. `control-group` (the default) sends `SIGTERM` to every process of the group at once | confirmed | the systemd 257 man page `systemd.kill(5)` (`KillMode=`, laptop, 257.13-1~deb13u1); the container's image has no man pages |
 | The same, under systemd 259 (259.9-0ubuntu0.1), in the container of `tests/container/run.sh`: a service whose main process, on `SIGTERM`, waits for a child that runs 3 s more, then exits | `control-group`: both the main process and the child got `SIGTERM`. `mixed`: only the main process did; the child finished by itself, then the main process exited and the stop completed | observed 2026-11-27 |
 | What it means for the driver: it waits for a running `gh` (never longer than its 15 s bound), ends the session, writes `run_ended` (`interrupted`) and exits; the default `TimeoutStopSec=` (90 s, `DefaultTimeoutStopSec=` of the user manager) is the backstop | follows from the two rows above; the default timeout is from `systemd-system.conf(5)` 257 | *to verify* in the server's own user manager configuration |
+
+## Tested 2026-12-02: each build's managed settings, mounted in its sessions (0.2.0, Task 7)
+
+The container test (`tests/container/run.sh`, rows M1 to M4 and W), Ubuntu 26.04.1, systemd 259
+(259.9-0ubuntu0.1), the real session unit with
+`BindReadOnlyPaths=/etc/factoryctl/claude-code/m39:/etc/claude-code` (no `-`), privileged, no
+network, a stub `claude`. 278 rows passed, 1 skipped (Node absent).
+
+- **The mount:** the session saw only `managed-settings.json` in `/etc/claude-code`, the build's
+  own (same content); the server's own file and its `managed-settings.d/` were hidden; `nobody`,
+  outside, saw the server's. Writing the file, creating a file in the folder, `umount` and writing
+  the source all failed from the session.
+- **The source missing:** the unit never ran a step. The journal:
+  `Failed to set up mount namespacing: /etc/claude-code: No such file or directory`, `Failed at step
+  NAMESPACE spawning /usr/bin/factoryctl`, `Control process exited, code=exited,
+  status=226/NAMESPACE`, `Failed with result 'exit-code'`. The driver received no line at all: the
+  connection was reset (`socat`: `read(5, …): Connection reset by peer`). So `run`'s own check must
+  name a missing source first, and it does: `run foreground` exited 5 with `The build's managed
+  settings, which every session of m39 must see, are not right: /etc/factoryctl/claude-code/m39 does
+  not exist.` and `Run sudo factoryctl init settings m39, then run this again.`, and no session
+  started.
+- **The source unreadable (`0700`), writable by others, without the hook, with an extra entry, or
+  owned by another user:** the root step refused (exit 3, `status=3/NOTIMPLEMENTED` in the journal),
+  and its one line named the problem and `init settings m39`; the driver then saw
+  `factoryctl: exit -1`. `claude` never ran.
+- **A stale unit** (the rendered unit without the mount) with a valid file in the server's
+  `/etc/claude-code`: the root step said `ready`, then the wrapper refused:
+  `/etc/claude-code/managed-settings.json is not m39's own managed settings (…), so the session unit
+  is stale or mounts another folder: it is another file. Run sudo factoryctl init units m39, then
+  sudo systemctl daemon-reload.`, `exit 1`. After `init units` and `daemon-reload` the session ran.
+- **A file replaced by `init settings`** (a temporary file renamed in) was what the next session
+  saw.
+
+## Tested 2026-12-02: no user namespaces in a session (0.2.0, Task 10)
+
+Earlier probe, 2026-11-30: in an Ubuntu 26.04 container (systemd 259), `unshare -Urm` covered a folder
+without `RestrictNamespaces=~user` and failed (`Operation not permitted`) with it, in a child process
+too; the read-only settings mount could still be read and `git --version` ran. On the laptop (a
+Debian kernel, a systemd user service), Chromium's headless shell, build 1234, worked with
+`--no-sandbox`, and with its own sandbox worked without the line and stopped with "No usable
+sandbox" with it.
+
+The container test (`tests/container/run.sh`, rows N0 to N3), Ubuntu 26.04.1, systemd 259
+(259.9-0ubuntu0.1), the real session unit, privileged, no network, a stub `claude`:
+
+| Row | What | Result |
+|---|---|---|
+| N0 | the unit with only the `RestrictNamespaces=` line removed (the control): `unshare -Urm` with a tmpfs over `/etc/claude-code`, in the session and in a child process | rc 0, the folder empty: it covers |
+| N1 | the real unit, the same commands | `unshare: unshare failed: Operation not permitted`, in the session and in the child; `/etc/claude-code` still showed `managed-settings.json` |
+| N2 | `systemctl show -p RestrictNamespaces` for the loaded unit | `RestrictNamespaces=cgroup ipc net mnt pid uts time`: systemd lists the kinds it allows, and `user` is not among them |
+| N3 | the same session: `git --version`, a signed commit (`G` or `U`), the stub's init and result lines, the root step's `ready`, the exit line | all worked |
+
+`Seccomp: 2` is not checked: other lines of the unit already add a filter, so it cannot fail. Real
+Claude Code, .NET, NuGet and Playwright's Chromium under the line: *to verify* on the server.
+
+## Tested 2026-12-02: no user manager, no system bus, no other process (0.2.0, Task 17)
+
+The container test (`tests/container/run.sh`, rows L1 to L9), Ubuntu 26.04, systemd 259.9-0ubuntu0.1,
+with the server's packages added to the image: `polkitd 127-2ubuntu1.1`, `libpam-systemd
+259.9-0ubuntu0.1`, `dbus-user-session 1.16.2-2ubuntu4` (`pkaction` for
+`org.freedesktop.login1.set-self-linger`: implicit any, inactive and active all `yes`). The real
+session unit with `TemporaryFileSystem=/run/user:ro`, `InaccessiblePaths=-/run/dbus` and
+`PrivatePIDs=yes`, privileged, no network, a stub `claude` whose actions are shell lines. The probe
+of each session lists `/proc`, the cgroup of each process it sees, every
+`/proc/<pid>/root/run/user/<uid>/bus` and `/proc/<pid>/root/run/dbus/system_bus_socket` it finds (and
+tries `systemd-run --user` and `loginctl enable-linger` through each), `/run/user`, `/run/dbus`,
+`loginctl enable-linger` with and without the name, `busctl --system list`, and `systemd-run --user`.
+
+| Row | What | Result (the session's raw lines, `act: ` dropped) |
+|---|---|---|
+| L7 | the control: a copy of the unit with only the three lines removed; no user manager | `pid1 /sbin/init`; 14 processes outside the unit seen (the container's own, `polkitd`, the driver's user manager); `linger-via <pid> rc=0` through the `/proc/<pid>/root` of root's processes; `linger-self rc=1 Could not enable linger: No such device or address` (no logind session) but `linger-name rc=0`: the linger file was made and `user@<uid>.service` was `active` after |
+| L7 | the same, with a user manager and a job in it started by root first | `procs 18 outside 14 via yes`, `linger-via … rc=0`, and `userrun rc=0 Running as unit: l-escape.service` |
+| L1 | the real unit, no user manager | `pid1 /usr/bin/factoryctl session`; `procs 4 outside 0 via no`; `run-user []`; `run-dbus [ls: cannot open directory '/run/dbus': Permission denied ]`; `linger-self` and `linger-name rc=1 Failed to connect to system scope bus via local transport: Operation not permitted`; `userrun rc=1 Failed to connect to user scope bus via local transport: No such file or directory`; no linger file, no user manager and no `sleep 777` after |
+| L2 | a user manager and a job in it (`systemd-run --user -M <builder>@ … sleep 900`) started by root before the session (the root step replaced by a drop-in that says ready, since it now refuses that session: L5) | the same lines as L1: `procs 4 outside 0 via no`, no route through `/proc`, the buses unreachable; nothing outlived it |
+| L3 | the same, the manager and its job started while the session waited | the same lines as L1 |
+| L4 | the system bus's socket made again while the session waited (`systemctl stop dbus.service dbus.socket; systemctl start dbus.socket dbus.service; systemctl restart systemd-logind`) | `run-dbus [ls: cannot open directory '/run/dbus': Permission denied ]`, `system-bus Failed to connect to system scope bus via local transport: Operation not permitted`, lingering refused; outside the session the bus worked again |
+| L5 | `doctor`, `run` and the root step with `user@<uid>.service` active, with the linger file alone, and with neither | the root step: `factoryctl: refused the build user builder has a user manager: user@1001.service is active. …` and `… lingers (/var/lib/systemd/linger/builder): … Run: sudo loginctl disable-linger builder`; `doctor`'s `✗ user manager` with the same text, `run`'s refusal too; with neither, `✓ user manager` and the session ran |
+| L6 | a signed commit in the session; `systemctl stop` of a running session | `signed U L6: signed`, its `gpg-agent` a process of the session's own namespace (pid 5); the unit gone 0.2 s after `systemctl stop`, the last line `factoryctl: exit 143`, no process of the build user left |
+| L8 | `varlinkctl list-methods` on each `/run/systemd/io.systemd.*` the session sees | see below |
+| L9 | process 1, a `SIGTERM` to it alone, an orphan | inside, `pid1 /usr/bin/factoryctl session`, `claude` pid 22, its actions' shell 23; the unit's `MainPID` was `/usr/bin/factoryctl session` with `NSpid: <host pid> 1`; an orphaned `sleep 1` had `PPid` 1 and was reaped (`orphan 55 reaped`); `kill -TERM <MainPID>` ended the unit in 0.2 s, the last line `factoryctl: exit 143` (the hang-up's path: `SIGTERM` to `claude`'s group), no process left |
+
+**L8, systemd's other sockets** (the real unit, 2026-12-02): the session sees
+`io.systemd.AskPassword` (`Ask`), `io.systemd.Credentials` (`Decrypt`, `Encrypt`),
+`io.systemd.FactoryReset` (`CanRequestFactoryReset`, `GetFactoryResetMode`), `io.systemd.Hostname`
+(`Describe`, and `io.systemd.service.*`: `GetEnvironment`, `Ping`, `Reload`, `SetLogLevel`),
+`io.systemd.Login` (`CreateSession`, `ReleaseSession`, `io.systemd.service.*`),
+`io.systemd.ManagedOOM` and `io.systemd.Manager` (both: `io.systemd.ManagedOOM.SubscribeManagedOOMCGroups`,
+`io.systemd.Manager.Describe`, `Reexecute`, `Reload`, `io.systemd.Unit.List`,
+`io.systemd.UserDatabase.GetGroupRecord`, `GetMemberships`, `GetUserRecord`, `io.systemd.service.*`),
+and cannot connect to `io.systemd.MuteConsole` or `io.systemd.sysext` (`Permission denied`).
+`CreateSession` with `{}`: `Invalid argument {"parameter":"UID"}`; with the parameters pam_systemd
+gives (its own `UID`, `Service`, `Type` `unspecified`, `Class` `user` and then `manager`):
+`Method call io.systemd.Login.CreateSession() failed: Permission denied`, and logind listed no session
+of the build user after. `io.systemd.Manager.Reload`: `io.systemd.InteractiveAuthenticationRequired`
+(`Reexecute` was not called, so that, were it allowed, the container's systemd would not be
+re-executed under the later rows). `systemctl --machine=builder@.host --user is-system-running`: `Failed to connect to system scope bus
+via machine transport: Protocol error`. None of these started a process outside the unit, turned
+lingering on or started a user manager: after L8 there was no linger file, no user manager, no logind
+session and no process of the build user.
+
+**In the container, a user manager started again at once does not start** (systemd 259.9): with
+`loginctl terminate-user` and `systemctl stop user@<uid>.service` just done, a `systemctl start
+user@<uid>.service` hung for its 90 s start timeout: logind, still ending the old user, failed to stop
+`user-runtime-dir@<uid>.service` ("Transaction … is destructive") and removed the new manager's
+session. The test's cleanup stops both units and waits until `loginctl show-user` no longer knows the
+user. Not a factoryctl matter; noted so the rows are not misread.
+
+**`factoryctl session` as process 1** (decision 15): a namespace's process 1 gets only the signals
+it has a handler for, and from an ancestor namespace `SIGKILL` and `SIGSTOP` too (pid_namespaces(7)),
+so the wrapper installs handlers for `SIGTERM`, `SIGINT` and `SIGHUP` first thing; orphans of the
+session come to it, and it reaps them between its waits (`waitid(P_ALL, WNOWAIT)` to peek, then by
+pid, never `claude`'s or a running capture's). `systemctl stop` sends `SIGTERM` to every process of
+the unit (`KillMode=control-group`), so `claude` ends either way (L6); a `SIGTERM` to the wrapper
+alone is what needs the handler (L9).
+
+## The login check's rows, 2026-12-03 (0.2.0, Task 15)
+
+Ubuntu 26.04 container, `--network none`, the image's own `gh` 2.46.0 (`2.46.0-4`) and OpenSSH
+10.2p1 (`Ubuntu-2ubuntu3.8`); `tests/container/run.sh`, rows G1 to G4. Run with `LC_ALL=C`.
+
+| Case | What the tool printed | The row |
+|---|---|---|
+| `gh api user`, no network | `error connecting to api.github.com` / `check your internet connection or https://githubstatus.com`, exit 1 | `gh login [unreachable]` |
+| `gh api user`, a closed port (`GH_HOST=127.0.0.1:9`) | `Get "https://127.0.0.1:9/api/v3/user": dial tcp 127.0.0.1:9: connect: connection refused`, exit 1 | (`unreachable` by `gh_kind`) |
+| `ssh -T` to `github.com`, no network | `ssh: Could not resolve hostname github.com: Temporary failure in name resolution`, exit 255 | (`unreachable`) |
+| `ssh -T`, the ssh server stopped | `ssh: connect to host localhost port 22: Connection refused`, exit 255 | `deploy key <repo> [unreachable]` |
+| `ssh -T`, the server refusing the key | `git@localhost: Permission denied (publickey,password).`, exit 255 | `deploy key <repo> [rejected]` |
+
+Each matches the words `gh_kind` and `deploy_key_row` read (seen on 2026-12-01 with the same
+versions). The server's tools are *to verify* ([10](../docs/10-open-questions.md)).

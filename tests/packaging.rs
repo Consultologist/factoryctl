@@ -32,6 +32,7 @@ fn tmpfiles_line() {
             "d /etc/factoryctl/builds :0755 root :root -",
             "d /var/lib/factoryctl :0700 root :root -",
             "d /etc/factoryctl/credentials :0710 root :factoryctl-drivers -",
+            "d /etc/factoryctl/claude-code :0755 root :root -",
         ]
     );
 }
@@ -245,4 +246,44 @@ fn changelog_top_version_is_the_cargo_version() {
         top.starts_with(&format!("factoryctl ({version}-1) ")),
         "packaging/changelog's top entry must be {version}-1, found: {top}"
     );
+}
+
+/// Every `.rs` file under `dir`, recursively.
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// What factoryctl prints for people (doctor, the driver's stops, the wrapper's lines, the man
+/// page, the config's errors) names a design doc by the copy the package installs
+/// (`/usr/share/doc/factoryctl/docs/<file>`, as `setup` does), never by a bare `docs/…` path,
+/// which exists only in the sources. Comment lines are not printed and are not checked.
+#[test]
+fn printed_texts_name_docs_by_installed_path() {
+    let bare = regex::Regex::new(r"(?:^|[^/\w])docs/(?:\d\d|guard-hook|README)").unwrap();
+    let mut files = Vec::new();
+    rust_files(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    let mut found = Vec::new();
+    for f in files {
+        for (n, line) in fs::read_to_string(&f).unwrap().lines().enumerate() {
+            let t = line.trim_start();
+            // Comments, the build's own reads of a doc, and setup's test's pattern are not texts.
+            if t.starts_with("//") || t.contains("include_str!(") || t.contains("Regex::new(") {
+                continue;
+            }
+            if bare.is_match(line) {
+                found.push(format!("{}:{}: {t}", f.display(), n + 1));
+            }
+        }
+    }
+    assert!(found.is_empty(), "bare docs/ paths:\n{}", found.join("\n"));
 }

@@ -1,14 +1,16 @@
-//! `factoryctl rulings <build> [<area>]`: the owner's comments on each area issue, oldest first,
-//! each marked read or not yet read against the area's last session start. Read-only.
+//! `factoryctl rulings <build> [<area>]`: the owner's comments on each area's issue, each with
+//! whether a finished session read it, by the same comparison the gate makes (exact comments
+//! against `comments.json`, never times). Read-only.
 
 use super::{Read, plain};
 use crate::config::BuildConfig;
-use crate::events::rfc3339;
+use crate::gate::{Rulings, rulings_of};
 use crate::github::Gh;
-use crate::github::area::{area_issue, owner_comments};
+use crate::github::area::{area_issues, numbers};
+use crate::github::comments::{IssueLook, is_owner, look};
 use crate::state::StatePaths;
+use crate::state::comments::{AreaRecord, Change, Record};
 use std::io::Write;
-use time::OffsetDateTime;
 
 pub fn run(
     cfg: &BuildConfig,
@@ -38,20 +40,36 @@ pub fn run(
         Ok(false) => "no driver is running; the next session reads it".to_string(),
         Err(why) => format!("whether a driver is running is unknown ({why})"),
     };
+    // A record that cannot be read says so; it is never taken for "nothing read".
+    let record: Result<Record, String> = Read::from_state(Record::load(paths)).value(user);
+    let owner = &cfg.gate.owner;
     for a in areas {
-        let issue = match area_issue(gh, cfg, a) {
-            Ok(Some(i)) => i,
-            Ok(None) => {
-                writeln!(out, "Area {a}: no issue yet").map_err(io)?;
-                continue;
-            }
+        let issues = match area_issues(gh, cfg, a) {
+            Ok(i) => i,
             Err(e) => {
                 writeln!(out, "Area {a}: could not read: {}", plain(&e.to_string())).map_err(io)?;
                 continue;
             }
         };
-        let comments = match owner_comments(gh, cfg, issue.number) {
-            Ok(c) => c,
+        let issue = match issues.as_slice() {
+            [] => {
+                writeln!(out, "Area {a}: no issue yet").map_err(io)?;
+                continue;
+            }
+            [one] => one,
+            several => {
+                writeln!(
+                    out,
+                    "Area {a}: issues {} all match; the run stops for the owner: close or retitle \
+                     all but one",
+                    numbers(several)
+                )
+                .map_err(io)?;
+                continue;
+            }
+        };
+        let now = match look(gh, cfg, issue.number) {
+            Ok(l) => l,
             Err(e) => {
                 writeln!(
                     out,
@@ -63,46 +81,115 @@ pub fn run(
                 continue;
             }
         };
-        // No session yet: every comment is unread. A folder that cannot be read says so; it
-        // is never taken for "no session".
-        let started: Result<Option<OffsetDateTime>, String> =
-            Read::from_io(&paths.logs(), paths.session_logs(Some(a)))
-                .value(user)
-                .map(|l| l.last().map(|(t, _)| *t));
         writeln!(out, "Area {a} (issue #{}):", issue.number).map_err(io)?;
-        if comments.is_empty() {
-            writeln!(out, "  no comments from the owner").map_err(io)?;
-            continue;
-        }
-        let mut unread = false;
-        for (created, updated, first) in &comments {
-            let mark: String = match &started {
-                Ok(Some(t)) if updated <= t => "read".to_string(),
-                Ok(_) => {
-                    unread = true;
-                    "not yet read".to_string()
+        let rec = match &record {
+            Ok(r) => r.area(a),
+            Err(why) => {
+                for c in now.comments.iter().filter(|c| is_owner(&c.author, owner)) {
+                    writeln!(
+                        out,
+                        "  {}  unknown whether read ({why})  {}",
+                        c.id,
+                        first_line(&c.body)
+                    )
+                    .map_err(io)?;
                 }
-                Err(why) => {
-                    unread = true;
-                    format!("unknown whether read ({why})")
-                }
-            };
-            let edited = if updated != created {
-                format!(", edited {}", rfc3339(*updated))
-            } else {
-                String::new()
-            };
-            writeln!(
-                out,
-                "  {}{edited}  {mark}  {}",
-                rfc3339(*created),
-                plain(first)
-            )
-            .map_err(io)?;
+                writeln!(
+                    out,
+                    "  the gate holds this area's merge until the record can be read"
+                )
+                .map_err(io)?;
+                continue;
+            }
+        };
+        for line in lines(&rec, issue.number, &now, owner) {
+            writeln!(out, "  {line}").map_err(io)?;
         }
-        if unread {
-            writeln!(out, "  the gate holds this area's merge until read: {next}").map_err(io)?;
+        match rulings_of(&rec, std::slice::from_ref(issue), &now, owner) {
+            Rulings::Read => {}
+            Rulings::Unread(_) => {
+                writeln!(out, "  the gate holds this area's merge until read: {next}")
+                    .map_err(io)?;
+            }
+            Rulings::Changed { .. } => {
+                writeln!(
+                    out,
+                    "  the run stops for the owner (comments_changed): if you accept the change, \
+                     `factoryctl accept comments {} {a}`",
+                    cfg.name
+                )
+                .map_err(io)?;
+            }
+            Rulings::Ambiguous(text) => writeln!(out, "  {}", plain(&text)).map_err(io)?,
         }
     }
     Ok(())
+}
+
+/// The first line of a comment that holds text, escaped.
+fn first_line(body: &str) -> String {
+    plain(
+        body.lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim(),
+    )
+}
+
+/// One line per owner comment (by id, with its state and first line), then one per recorded
+/// comment that has gone and per deletion event that stops.
+fn lines(rec: &AreaRecord, issue: u64, now: &IssueLook, owner: &str) -> Vec<String> {
+    let changes = match rec.compare(Some(issue), now, owner) {
+        Ok(_) => Vec::new(),
+        Err(c) => c,
+    };
+    let mut out = Vec::new();
+    let mine: Vec<_> = now
+        .comments
+        .iter()
+        .filter(|c| is_owner(&c.author, owner))
+        .collect();
+    if mine.is_empty() && rec.comments.is_empty() {
+        out.push("no comments from the owner".to_string());
+    }
+    for c in &mine {
+        let change = changes.iter().find(|ch| ch.comment() == Some(c.id));
+        let known = rec.comments.iter().find(|k| k.id == c.id);
+        let state = match change {
+            Some(Change::EditedBy { by, .. }) => match by.iter().find_map(|b| b.clone()) {
+                Some(login) if by.iter().all(Option::is_some) => {
+                    format!("changed by {}", plain(&login))
+                }
+                _ => "changed, not known by whom".to_string(),
+            },
+            Some(Change::TooManyEdits { .. }) | Some(Change::Unexplained { .. }) => {
+                "changed, not known by whom".to_string()
+            }
+            Some(_) => "changed".to_string(),
+            None => match known {
+                Some(k) if k.same(c) && k.read => "read".to_string(),
+                Some(k) if !k.same(c) => "edited by you, not yet read".to_string(),
+                _ => "not yet read".to_string(),
+            },
+        };
+        out.push(format!("{}  {state}  {}", c.id, first_line(&c.body)));
+    }
+    for ch in &changes {
+        match ch {
+            Change::Missing { comment } => {
+                let was = rec
+                    .comments
+                    .iter()
+                    .find(|k| k.id == *comment)
+                    .map(|k| first_line(&k.body))
+                    .unwrap_or_default();
+                out.push(format!("{comment}  gone  {was}"));
+            }
+            Change::Deleted { .. } | Change::IssueChanged { .. } | Change::IssueClosed { .. } => {
+                out.push(plain(&ch.describe()));
+            }
+            _ => {}
+        }
+    }
+    out
 }

@@ -6,6 +6,9 @@ use std::collections::HashSet;
 
 /// Arguments a session's `claude -p` must never get from the config.
 const FORBIDDEN_ARGS: &[&str] = &[
+    // bare mode does not read CLAUDE_CODE_OAUTH_TOKEN, the token factoryctl places (0.2.0; as the
+    // plan states it, *to verify* against Claude Code's CLI reference); refused either way
+    "--bare",
     "--settings",
     "--setting-sources",
     "--permission-mode",
@@ -20,11 +23,13 @@ const FORBIDDEN_ARGS: &[&str] = &[
     "-p",
     "--print",
     "--output-format",
+    // the owner's unread rulings come on claude's stdin as text (0.2.0, Task 16, B11)
+    "--input-format",
 ];
 
 /// Run every rule on the raw config with `{build}` already substituted.
 pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(), String> {
-    format_is_one(raw)?;
+    format_is_current(raw)?;
     repository_form(raw)?;
     area_ids_not_empty(raw)?;
     area_ids_safe(raw)?;
@@ -42,20 +47,83 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
         .collect();
     check_deploy_keys(&repositories, &keys, &raw.home.credentials)?;
     area_placeholders(raw, area_branch)?;
+    title_prefixes(raw)?;
+    session_account(raw)?;
     integration_differs(raw, integration_branch)?;
     required_checks_not_empty(raw)?;
     check_minutes_above_zero(raw)?;
+    check_limit_wait_hours(raw)?;
     accounts(raw)?;
     claude_args(raw)?;
     notify(raw)?;
     protected_patterns(raw)?;
+    doctor_checks(raw)?;
     Ok(())
 }
 
-fn format_is_one(raw: &Raw) -> Result<(), String> {
-    if raw.format != 1 {
+/// The names of the build user's own `doctor` rows, which a `[doctor] checks` entry may not take
+/// (a `deploy key <repo>` row is named by its repository). `organisation policy` is Task 7's.
+pub const OWN_DOCTOR_ROWS: &[&str] =
+    &["claude login", "gh login", "signing", "organisation policy"];
+
+/// The longest name of a `[doctor] checks` entry.
+pub const CHECK_NAME_MAX: usize = 40;
+
+/// A `[doctor] checks` entry's name (0.2.0, Task 15, review C9): one line of `[a-z0-9-]`, 1 to
+/// 40 characters, and never one of factoryctl's own row names. The driver's check after each
+/// session reads it from the build user's answer, and it is shown in events and notices.
+pub fn check_doctor_check_name(name: &str) -> Result<(), String> {
+    let form = !name.is_empty()
+        && name.len() <= CHECK_NAME_MAX
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !form {
         return Err(format!(
-            "format must be 1, not {} (this factoryctl reads format 1)",
+            "doctor.checks: the name {name:?} must be 1 to {CHECK_NAME_MAX} characters of a-z, \
+             0-9 and -, such as \"playwright-browser\": it is shown in events and notices"
+        ));
+    }
+    if OWN_DOCTOR_ROWS.contains(&name) {
+        return Err(format!(
+            "doctor.checks: the name {name:?} is one of factoryctl's own rows: choose another"
+        ));
+    }
+    Ok(())
+}
+
+/// A `[doctor] checks` entry's fix: one line, with no control character.
+pub fn check_doctor_fix(name: &str, fix: &str) -> Result<(), String> {
+    if fix.chars().any(char::is_control) {
+        return Err(format!(
+            "doctor.checks: the fix of {name:?} must be one line, with no control character"
+        ));
+    }
+    Ok(())
+}
+
+/// Every `[doctor] checks` entry: its name ([`check_doctor_check_name`]), unique, and its fix
+/// ([`check_doctor_fix`]).
+fn doctor_checks(raw: &Raw) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &raw.doctor.checks {
+        check_doctor_check_name(&c.name)?;
+        check_doctor_fix(&c.name, &c.fix)?;
+        if !seen.insert(c.name.as_str()) {
+            return Err(format!(
+                "doctor.checks: the name {:?} is given twice: each check needs its own",
+                c.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn format_is_current(raw: &Raw) -> Result<(), String> {
+    let current = crate::commands::version::CONFIG_FORMAT;
+    if raw.format != current {
+        return Err(format!(
+            "format must be {current}, not {} (this factoryctl reads format {current})",
             raw.format
         ));
     }
@@ -254,6 +322,85 @@ fn area_placeholders(raw: &Raw, area_branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One issue per area (0.2.0, decision 17): the character after each `{area}` of
+/// `issue_title_prefix` must be there and not a letter, digit, `_` or `-`, so `Area 1` cannot
+/// begin `Area 10`; and no area's expanded prefix may begin another's.
+fn title_prefixes(raw: &Raw) -> Result<(), String> {
+    let prefix = &raw.areas.issue_title_prefix;
+    check_title_prefix_form(prefix).map_err(|e| format!("areas.issue_title_prefix {e}"))?;
+    let expanded: Vec<(&String, String)> = raw
+        .areas
+        .ids
+        .iter()
+        .map(|id| (id, prefix.replace("{area}", id)))
+        .collect();
+    for (a, pa) in &expanded {
+        for (b, pb) in &expanded {
+            if a != b && pb.starts_with(pa.as_str()) {
+                return Err(format!(
+                    "areas.issue_title_prefix: area {a}'s title prefix \"{pa}\" begins area {b}'s \
+                     \"{pb}\", so one area's issue would be taken for the other's"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The character after each `{area}` of an issue title prefix is there and is not a letter,
+/// digit, `_` or `-` (the wizard asks this as the answer is given).
+pub fn check_title_prefix_form(prefix: &str) -> Result<(), String> {
+    for (i, _) in prefix.match_indices("{area}") {
+        match prefix[i + "{area}".len()..].chars().next() {
+            None => {
+                return Err(format!(
+                    "\"{prefix}\" must not end with {{area}}: area 1's title would begin area \
+                     10's; follow it with a character such as \":\""
+                ));
+            }
+            Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => {
+                return Err(format!(
+                    "\"{prefix}\": the character after {{area}} must not be a letter, digit, _ \
+                     or -, or one area's title could begin another's; use one such as \":\""
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Is `login` a GitHub login as GitHub allows it: 1 to 39 letters, digits and single hyphens,
+/// neither first nor last?
+pub fn valid_github_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 39
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+}
+
+/// `[gate] session_account`: required, a GitHub login, and never the owner's (in any case).
+fn session_account(raw: &Raw) -> Result<(), String> {
+    let account = &raw.gate.session_account;
+    if !valid_github_login(account) {
+        return Err(format!(
+            "gate.session_account must be the GitHub login of the sessions' token (letters, \
+             digits and single hyphens, at most 39), not \"{account}\""
+        ));
+    }
+    if account.eq_ignore_ascii_case(&raw.gate.owner) {
+        return Err(format!(
+            "gate.session_account \"{account}\" is the owner's account (gate.owner): the \
+             sessions' token must be a machine account's, never the owner's"
+        ));
+    }
+    Ok(())
+}
+
 fn integration_differs(raw: &Raw, integration_branch: &str) -> Result<(), String> {
     check_integration_differs(&raw.build.base_branch, integration_branch)
 }
@@ -277,6 +424,18 @@ fn required_checks_not_empty(raw: &Raw) -> Result<(), String> {
             "gate.required_checks must not be empty: a gate requiring no check would merge on an empty list"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// `sessions.limit_wait_hours`: a whole number of hours from 1 to 720 (30 days); no default.
+fn check_limit_wait_hours(raw: &Raw) -> Result<(), String> {
+    let h = raw.sessions.limit_wait_hours;
+    if !(1..=720).contains(&h) {
+        return Err(format!(
+            "sessions.limit_wait_hours must be a whole number of hours from 1 to 720, not {h}: it \
+             is the most one area may wait on usage limits, outages and sign-in retries, in all"
+        ));
     }
     Ok(())
 }
@@ -350,6 +509,19 @@ fn accounts(raw: &Raw) -> Result<(), String> {
         if cleaned == std::path::Path::new("/") || cleaned == std::path::Path::new("/root") {
             return Err(format!(
                 "accounts.{role}.home must not be \"{}\"",
+                cleaned.display()
+            ));
+        }
+        // At or above a settings folder, the session's empty home would cover it; inside one,
+        // the home would be in factoryctl's or Claude Code's own configuration.
+        if role == "build"
+            && let Some(f) = super::SETTINGS_FOLDERS.iter().find(|f| {
+                let f = std::path::Path::new(f);
+                f.starts_with(&cleaned) || cleaned.starts_with(f)
+            })
+        {
+            return Err(format!(
+                "accounts.build.home \"{}\" is, holds or is inside {f}: the session's home must not cover it or lie in it",
                 cleaned.display()
             ));
         }

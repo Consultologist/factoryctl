@@ -1,6 +1,8 @@
 //! The driver's state under `<state>/<build>/`. A session (the build user) cannot write here.
 //! Every write is atomic; a state file that cannot be read stops the driver, it never reads as empty.
 
+pub mod after;
+pub mod comments;
 pub mod counts;
 pub mod lock;
 pub mod status;
@@ -76,32 +78,19 @@ impl StatePaths {
     pub fn accept_config(&self) -> PathBuf {
         self.dir.join("accept-config")
     }
+    /// The owner's comments as last seen (0.2.0, Task 14).
+    pub fn comments(&self) -> PathBuf {
+        self.dir.join("comments.json")
+    }
+    /// What the step after a session needs (0.2.0, Task 14).
+    pub fn after_session(&self) -> PathBuf {
+        self.dir.join("after-session.json")
+    }
 
     /// `logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl`
     pub fn session_log(&self, area: &str, started: OffsetDateTime) -> PathBuf {
         self.logs()
             .join(format!("area-{area}-{}.jsonl", stamp(started)))
-    }
-
-    /// The start of the newest session log of this area, across runs.
-    pub fn last_session_start(&self, area: &str) -> Option<OffsetDateTime> {
-        let prefix = format!("area-{area}-");
-        let mut newest: Option<OffsetDateTime> = None;
-        for entry in std::fs::read_dir(self.logs()).ok()?.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(rest) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            let Some(ts) = rest.strip_suffix(".jsonl") else {
-                continue;
-            };
-            let Some(t) = parse_stamp(ts) else { continue };
-            if newest.is_none_or(|n| t > n) {
-                newest = Some(t);
-            }
-        }
-        newest
     }
 
     /// The session logs, oldest first, each with the start time its name holds: this area's, or

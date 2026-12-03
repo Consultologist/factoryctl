@@ -8,18 +8,26 @@
 //! echoes the accept request's, so the driver can check the request it removes is the one the
 //! root step used; `<paths>` is never blank (it may be `no change`). The last line (`exit <n>`,
 //! or `refused`) is **advisory**: the session runs as the same user as the `factoryctl session`
-//! wrapper and could write it. It decides only whether the driver waits `wait_minutes` and the
-//! event's reason word; nothing that affects safety reads it (merging is the gate's, from
-//! GitHub). Every other line, control-shaped or not, is output and goes to the log as it is.
+//! wrapper and could write it. With the log's own events ([`session_stop`], 0.2.0, Task 11) it
+//! decides the event's reason word and how the driver goes on (a wait, a stop for the owner, or
+//! `wait_minutes`), and, from 0.2.0 (Task 14, decision 9), whether the owner's rulings can be marked
+//! read: only `exit 0` (with a receipt when a ruling was unread) marks them. That relies on the
+//! line: a session set on cheating could fake it (and its receipt), so it catches honest failures
+//! (a crash, a limit, a lost login), not cheating, which the gate's other checks and the owner's
+//! review still face. Merging stays the gate's, from GitHub. Every other line, control-shaped or
+//! not, is output and goes to the log as it is.
 
 use crate::events::SessionEndReason;
 use crate::state::is_nonce;
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,6 +42,112 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the driver looks at its watch (the stop file, a signal) while a session runs: the
 /// read timeout on the session socket. The longest an `abort` or a signal waits to act.
 pub const WATCH_EVERY: Duration = Duration::from_secs(2);
+
+/// One of the owner's unread rulings, handed to the session with its request (0.2.0, Task 16):
+/// the comment's id on the area's issue and its text exactly as recorded. The text is never put in
+/// an argument, the environment, an event, a notice or factoryctl's messages: only in the request's
+/// body, and then in the file the wrapper gives `claude` as its stdin.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ruling {
+    pub id: u64,
+    pub text: String,
+}
+
+/// Its id and length only: the text is never printed, not even in a test's failure.
+impl std::fmt::Debug for Ruling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ruling")
+            .field("id", &self.id)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
+}
+
+/// The most bytes the rulings' JSON body may hold (review B3, R3-10): nothing reads the
+/// connection until the wrapper does, after the root step, so the whole request must fit in the
+/// socket's buffers (a write stalled after 219,264 bytes on the laptop, 2026-12-01). A longer body
+/// is never cut: the run stops for the owner (`rulings_too_long`).
+pub const MAX_RULINGS_BODY: usize = 131072;
+
+/// The `SO_SNDBUF` the driver asks for before it sends a request with rulings (R3-10): at least
+/// the longest request, with room. The kernel may give less (`net.core.wmem_max`; on the server,
+/// *to verify*); the request is sent anyway, and the answer read after a failed write (B3).
+pub const SEND_BUFFER: usize = 196608;
+
+/// How long writing a request with rulings may take: the service reads it only once the root
+/// step is done, so a request larger than the buffer waits for that.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The rulings' JSON body, as sent: `[{"id":<n>,"text":"<text>"}, …]`, compact, in the order
+/// given (the driver gives them by rising id).
+pub fn rulings_body(rulings: &[Ruling]) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(rulings).map_err(|e| format!("the rulings cannot be written as JSON: {e}"))
+}
+
+/// The whole session request: `session <build> <area>\n` with no rulings (as before 0.2.0), or
+/// `session <build> <area> rulings <bytes>\n` and then exactly `<bytes>` bytes of
+/// [`rulings_body`]. A body over [`MAX_RULINGS_BODY`] is an error, never cut.
+pub fn session_request(build: &str, area: &str, rulings: &[Ruling]) -> Result<String, String> {
+    check_word("build", build)?;
+    check_word("area", area)?;
+    if rulings.is_empty() {
+        return Ok(format!("session {build} {area}\n"));
+    }
+    let body = rulings_body(rulings)?;
+    if body.len() > MAX_RULINGS_BODY {
+        return Err(format!(
+            "session request refused: the rulings' body is {} bytes, over the \
+             {MAX_RULINGS_BODY} a session request takes",
+            body.len()
+        ));
+    }
+    // serde_json writes UTF-8.
+    let body = String::from_utf8(body).map_err(|e| format!("the rulings are not UTF-8: {e}"))?;
+    Ok(format!(
+        "session {build} {area} rulings {}\n{body}",
+        body.len()
+    ))
+}
+
+/// What the kernel gives a Unix stream socket that asks for [`SEND_BUFFER`] as its `SO_SNDBUF`
+/// (Linux doubles the value asked for, up to twice `net.core.wmem_max`). Measured on a socket pair:
+/// the connection asks for the same and gets the same.
+pub fn send_buffer_given() -> Result<usize, String> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+    let (a, _b) = socketpair(
+        AddressFamily::Unix,
+        SockType::Stream,
+        None,
+        SockFlag::SOCK_CLOEXEC,
+    )
+    .map_err(|e| format!("socketpair: {e}"))?;
+    ask_send_buffer(&a, SEND_BUFFER)
+}
+
+/// Asks for `size` as `fd`'s `SO_SNDBUF`, and reads back what the kernel gave.
+fn ask_send_buffer<F: std::os::fd::AsFd>(fd: &F, size: usize) -> Result<usize, String> {
+    use nix::sys::socket::{getsockopt, setsockopt, sockopt::SndBuf};
+    setsockopt(fd, SndBuf, &size).map_err(|e| format!("SO_SNDBUF {size}: {e}"))?;
+    getsockopt(fd, SndBuf).map_err(|e| format!("reading SO_SNDBUF: {e}"))
+}
+
+/// How a request is sent: the `SO_SNDBUF` asked for and the write's time limit. The defaults are
+/// [`SEND_BUFFER`] and [`SEND_TIMEOUT`]; tests make them small.
+#[derive(Debug, Clone, Copy)]
+pub struct SendOptions {
+    pub buffer: usize,
+    pub timeout: Duration,
+}
+
+impl Default for SendOptions {
+    fn default() -> Self {
+        SendOptions {
+            buffer: SEND_BUFFER,
+            timeout: SEND_TIMEOUT,
+        }
+    }
+}
 
 /// Why the driver ends a running session itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,13 +173,80 @@ pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
 
 const CONTROL: &[u8] = b"factoryctl: ";
 
+/// The word a refusal by the root step begins with, `<word>: <text>`, when it is one the driver
+/// stops on with its own reason (0.2.0, Task 15, review M2): one build per server
+/// (`several_builds`), the build user's manager (`user_manager`), and the groups the build user
+/// shares with the driver user (`groups`). Any other refusal has no word.
+pub const REFUSAL_WORDS: [&str; 3] = ["several_builds", "user_manager", "groups"];
+
+/// A refusal's text with its word in front: `<word>: <text>`.
+pub fn worded_refusal(word: &str, text: &str) -> String {
+    format!("{word}: {text}")
+}
+
+/// The word a refusal's text begins with ([`REFUSAL_WORDS`]), if it has one.
+pub fn refusal_word(text: &str) -> Option<&'static str> {
+    let (word, _) = text.split_once(": ")?;
+    REFUSAL_WORDS.iter().copied().find(|w| *w == word)
+}
+
 /// How a `doctor` error refused by the root step begins; the reason, as given, follows.
 pub const DOCTOR_REFUSED: &str = "the doctor request was refused: ";
+
+/// How a `doctor` error begins when the root step answered `ready` and the build user's side
+/// then refused (its last line, advisory: it runs as the build user, review C8).
+pub const DOCTOR_LATE_REFUSED: &str =
+    "the build user's side refused the doctor request (its own line, unverified): ";
 
 /// How a `doctor` error begins when the connection spent a pending accept request (one that
 /// appeared after the caller looked): never a pass, and lasting, not a socket that may answer
 /// later.
 pub const DOCTOR_ACCEPTED: &str = "the doctor connection accepted the pending accept request ";
+
+/// Why one of the build user's `doctor` checks did not pass (0.2.0, Task 15): the word in square
+/// brackets on its line, `✗ <name> [<why>]: <fix>`, which the driver's check after each session
+/// reads (docs/04, "The login check").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorRowReason {
+    /// The login or key was refused (`gh` `Rejected`; `Permission denied (publickey`).
+    Rejected,
+    /// The service could not be reached (`gh` `Unreachable` or `Busy`, `ssh`'s connection
+    /// failures, either's timeout).
+    Unreachable,
+    /// The check ran and failed on its own terms (another login; a check's own failure).
+    Failed,
+    /// Anything else: it timed out, could not run, was not run, or answered something unknown.
+    Unclear,
+}
+
+impl DoctorRowReason {
+    /// The word on the line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DoctorRowReason::Rejected => "rejected",
+            DoctorRowReason::Unreachable => "unreachable",
+            DoctorRowReason::Failed => "failed",
+            DoctorRowReason::Unclear => "unclear",
+        }
+    }
+
+    /// The reason a word names, if it names one.
+    pub fn parse(word: &str) -> Option<DoctorRowReason> {
+        [
+            DoctorRowReason::Rejected,
+            DoctorRowReason::Unreachable,
+            DoctorRowReason::Failed,
+            DoctorRowReason::Unclear,
+        ]
+        .into_iter()
+        .find(|r| r.as_str() == word)
+    }
+}
+
+/// A failed check's line: `✗ <name> [<why>]: <fix>`.
+pub fn failed_line(name: &str, why: DoctorRowReason, fix: &str) -> String {
+    format!("✗ {name} [{}]: {fix}", why.as_str())
+}
 
 /// The most bytes kept of one doctor check line.
 const DOCTOR_LINE_BYTES: usize = 64 * 1024;
@@ -78,7 +259,8 @@ pub const MAX_CONTROL_LINE: usize = 4096;
 /// How a session's reply ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionReply {
-    /// The last line was `factoryctl: exit <n>`.
+    /// The last line was `factoryctl: exit <n>`. Only `Exited(0)` can mark rulings read (0.2.0,
+    /// decision 9): the session could write the line itself.
     Exited(i32),
     /// The root step refused: the first line, sent before the session starts, so trusted.
     Refused(String),
@@ -128,18 +310,61 @@ impl std::fmt::Display for StartError {
 
 /// Starts work as the build user. `SocketStarter` is the real one; tests script a fake.
 pub trait SessionStarter {
-    /// Runs one session of `area`, writing its output to `log` as it arrives. `watch` is called
-    /// at least every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session
-    /// is ended and the call returns `Interrupted`.
+    /// Runs one session of `area`, handing it the owner's unread `rulings` (none: the request is
+    /// as before 0.2.0), writing its output to `log` as it arrives. `watch` is called at least
+    /// every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session is ended
+    /// and the call returns `Interrupted`.
     fn session(
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError>;
+    /// The `SO_SNDBUF` a request with rulings gets ([`send_buffer_given`]), for the
+    /// `session_started` event; `None` when it cannot be told.
+    fn send_buffer(&self) -> Option<usize> {
+        None
+    }
     /// The build user's side of `doctor`: its check lines and its exit code.
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String>;
+    /// `doctor` as the driver sends it before a stop for the owner (0.2.0, Task 11): it carries
+    /// a pending accept request (the root step's `accepted` line comes back, for the driver to
+    /// spend), and `watch` is looked at while it runs: once it gives `Some`, the request is ended
+    /// and the call returns `Interrupted`. By default, [`SessionStarter::doctor`], unwatched.
+    fn doctor_watched(&self, build: &str, _watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        DoctorRun {
+            accepted: None,
+            result: self.doctor(build).map_err(DoctorFailure::Failed),
+        }
+    }
+}
+
+/// A watched `doctor` request: what the root step accepted on the connection, if it did
+/// (whatever came after), and the check lines (the root step's first line left out) with the
+/// exit code, or why there were none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorRun {
+    pub accepted: Option<Accepted>,
+    pub result: Result<(Vec<String>, i32), DoctorFailure>,
+}
+
+/// Why a watched `doctor` request gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoctorFailure {
+    /// It could not be sent, or ended without an exit line.
+    Failed(String),
+    /// The root step refused it (its first line, sent before anything of the build user's ran,
+    /// so trusted): the reason as given.
+    Refused(String),
+    /// The root step answered `ready`, then the last line said `refused` (the wrapper's, or the
+    /// build user's: advisory, review C8): the reason as given.
+    LateRefused(String),
+    /// It was silent for [`DOCTOR_TIMEOUT`] in all.
+    TimedOut,
+    /// The driver's watch said to stop.
+    Interrupted(Interrupt),
 }
 
 /// The session socket client.
@@ -163,6 +388,13 @@ impl SocketStarter {
     /// Connects and sends `request`: `NotConnected` until it is sent, `AfterConnect` after
     /// ([`send_request`]).
     fn connect(&self, request: &str) -> Result<UnixStream, StartError> {
+        let mut stream = self.open()?;
+        send_request(&mut stream, request, &self.path.display().to_string())?;
+        Ok(stream)
+    }
+
+    /// Connects, within [`CONNECT_TIMEOUT`]: `NotConnected` on any failure.
+    fn open(&self) -> Result<UnixStream, StartError> {
         let path = self.path.clone();
         let (tx, rx) = mpsc::channel();
         // std has no connect timeout for unix sockets: connect on a thread and stop waiting
@@ -171,7 +403,7 @@ impl SocketStarter {
             let _ = tx.send(UnixStream::connect(&path));
         });
         let shown = self.path.display();
-        let mut stream = match rx.recv_timeout(CONNECT_TIMEOUT) {
+        let stream = match rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 return Err(StartError::NotConnected(format!(
@@ -185,7 +417,6 @@ impl SocketStarter {
                 )));
             }
         };
-        send_request(&mut stream, request, &shown.to_string())?;
         Ok(stream)
     }
 }
@@ -206,8 +437,18 @@ impl Conn for UnixStream {
 /// line. Once it is, every later failure (clearing the write timeout included) is
 /// `AfterConnect`: a session may be starting.
 pub fn send_request(conn: &mut dyn Conn, request: &str, shown: &str) -> Result<(), StartError> {
+    send_request_within(conn, request, shown, CONNECT_TIMEOUT)
+}
+
+/// [`send_request`] with the write's time limit given.
+pub fn send_request_within(
+    conn: &mut dyn Conn,
+    request: &str,
+    shown: &str,
+    timeout: Duration,
+) -> Result<(), StartError> {
     let sent = conn
-        .set_write_timeout(Some(CONNECT_TIMEOUT))
+        .set_write_timeout(Some(timeout))
         .and_then(|_| conn.write_all(request.as_bytes()))
         .and_then(|_| conn.flush());
     sent.map_err(|e| {
@@ -294,13 +535,249 @@ impl SocketStarter {
                 }
                 Ok((lines, code))
             }
-            SessionReply::Refused(reason) | SessionReply::LateRefused(reason) => {
-                Err(format!("{DOCTOR_REFUSED}{reason}"))
-            }
+            SessionReply::Refused(reason) => Err(format!("{DOCTOR_REFUSED}{reason}")),
+            SessionReply::LateRefused(reason) => Err(format!("{DOCTOR_LATE_REFUSED}{reason}")),
             SessionReply::Closed | SessionReply::Interrupted(_) => Err(format!(
                 "the build user's doctor ended without an exit line ({})",
                 self.path.display()
             )),
+        }
+    }
+}
+
+impl SocketStarter {
+    /// [`SessionStarter::session`] with how the request is sent given (a seam for tests).
+    ///
+    /// With rulings, it asks for `send.buffer` as the socket's `SO_SNDBUF` and notes in the log
+    /// when the kernel gave less than the request (it is sent anyway). A write that fails or
+    /// times out is not the end (review B3): what the service sent is still read, so a refusal,
+    /// or an accept request the root step acted on, is never lost. Only when the service sent
+    /// nothing at all is it `NotConnected`.
+    pub fn session_with(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        send: SendOptions,
+    ) -> Result<SessionRun, StartError> {
+        let request = session_request(build, area, rulings).map_err(StartError::NotConnected)?;
+        let mut stream = self.open()?;
+        let shown = self.path.display().to_string();
+        let mut notes = Vec::new();
+        if !rulings.is_empty() {
+            match ask_send_buffer(&stream, send.buffer) {
+                Ok(given) if given < request.len() => notes.push(format!(
+                    "factoryctl-driver: the socket's send buffer is {given} bytes, less than the \
+                     request's {}: sent anyway\n",
+                    request.len()
+                )),
+                Ok(_) => {}
+                Err(e) => notes.push(format!(
+                    "factoryctl-driver: the socket's send buffer could not be set: {e}: sent \
+                     anyway\n"
+                )),
+            }
+        }
+        let timeout = if rulings.is_empty() {
+            CONNECT_TIMEOUT
+        } else {
+            send.timeout
+        };
+        let failed_write = match send_request_within(&mut stream, &request, &shown, timeout) {
+            Ok(()) => None,
+            Err(StartError::NotConnected(e)) => Some(e),
+            Err(e) => return Err(e),
+        };
+        // From here the request was sent, or its write failed: the service's answer is read
+        // either way.
+        stream.set_read_timeout(Some(WATCH_EVERY)).map_err(|e| {
+            StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
+        })?;
+        let hangup = stream.try_clone().map_err(|e| {
+            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
+        })?;
+        let got = Rc::new(Cell::new(0usize));
+        let reader = BufReader::new(Counted {
+            inner: stream,
+            got: Rc::clone(&got),
+        });
+        if let Some(e) = failed_write {
+            return self.after_failed_write(reader, &got, &hangup, &e, notes, log, watch);
+        }
+        // Opened only once connected: an unreachable socket leaves no empty log.
+        let mut file = open_log(log)?;
+        let mut sink = |bytes: &[u8]| -> io::Result<()> { file.write_all(bytes) };
+        for n in &notes {
+            sink(n.as_bytes()).map_err(|e| log_error(log, e))?;
+        }
+        let read = read_reply(reader, &mut sink, Some(watch));
+        // Hang up both ways: after an interrupt (or a log that failed mid-session) the session
+        // service sees the driver gone and ends the session. A connection the other side has
+        // already closed is fine, so the answer is not looked at.
+        let _ = hangup.shutdown(Shutdown::Both);
+        let outcome = read.map_err(|e| log_error(log, e))?;
+        Ok(outcome.run)
+    }
+
+    /// After a write that failed: the answer, read whole (kept to [`FAILED_WRITE_KEPT`] bytes,
+    /// since no session runs on a request that did not arrive whole), then logged with a note.
+    /// Nothing at all from the service: `NotConnected`, as before (no session ran, nothing was
+    /// acted on).
+    #[allow(clippy::too_many_arguments)]
+    fn after_failed_write<R: BufRead>(
+        &self,
+        reader: R,
+        got: &Cell<usize>,
+        hangup: &UnixStream,
+        error: &str,
+        notes: Vec<String>,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        let mut kept = Vec::new();
+        let mut sink = |bytes: &[u8]| -> io::Result<()> {
+            let room = FAILED_WRITE_KEPT.saturating_sub(kept.len());
+            kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
+            Ok(())
+        };
+        let read = read_reply(reader, &mut sink, Some(watch));
+        let _ = hangup.shutdown(Shutdown::Both);
+        if got.get() == 0 {
+            return Err(StartError::NotConnected(error.to_string()));
+        }
+        let outcome = read.map_err(|e| log_error(log, e))?;
+        let mut file = open_log(log)?;
+        let mut text = notes.concat().into_bytes();
+        text.extend_from_slice(
+            format!("factoryctl-driver: {error}; the service's answer was read all the same\n")
+                .as_bytes(),
+        );
+        text.extend_from_slice(&kept);
+        file.write_all(&text).map_err(|e| log_error(log, e))?;
+        Ok(outcome.run)
+    }
+}
+
+/// The most bytes of the answer kept after a failed write.
+const FAILED_WRITE_KEPT: usize = 64 * 1024;
+
+/// A reader that counts the bytes read from the connection.
+struct Counted<R> {
+    inner: R,
+    got: Rc<Cell<usize>>,
+}
+
+impl<R: io::Read> io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.got.set(self.got.get() + n);
+        Ok(n)
+    }
+}
+
+/// The session log, created `0600` if new, opened to append.
+fn open_log(log: &Path) -> Result<File, StartError> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(log)
+        .map_err(|e| {
+            StartError::AfterConnect(format!(
+                "cannot open the session log {}: {e}",
+                log.display()
+            ))
+        })
+}
+
+fn log_error(log: &Path, e: io::Error) -> StartError {
+    StartError::AfterConnect(format!("writing the session log {}: {e}", log.display()))
+}
+
+impl SocketStarter {
+    /// [`SessionStarter::doctor_watched`] with the whole request's time limit given.
+    pub fn doctor_watched_within(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        limit: Duration,
+    ) -> DoctorRun {
+        let failed = |e: String| DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Failed(e)),
+        };
+        if let Err(e) = check_word("build", build) {
+            return failed(e);
+        }
+        let stream = match self.connect(&format!("doctor {build}\n")) {
+            Ok(s) => s,
+            Err(e) => return failed(e.to_string()),
+        };
+        let shown = self.path.display().to_string();
+        if let Err(e) = stream.set_read_timeout(Some(WATCH_EVERY.min(limit))) {
+            return failed(format!("cannot set a read timeout on {shown}: {e}"));
+        }
+        let hangup = match stream.try_clone() {
+            Ok(h) => h,
+            Err(e) => return failed(format!("cannot keep a second handle on {shown}: {e}")),
+        };
+        let started = Instant::now();
+        let timed_out = Cell::new(false);
+        let interrupted = Cell::new(None);
+        // The run's watch first, then the request's own time limit: either ends the reply as
+        // interrupted, and which one it was is kept.
+        let watching = || {
+            if let Some(i) = watch() {
+                interrupted.set(Some(i));
+                return Some(i);
+            }
+            if started.elapsed() >= limit {
+                timed_out.set(true);
+                return Some(Interrupt::Abort);
+            }
+            None
+        };
+        let mut lines = Vec::new();
+        let mut partial = Vec::new();
+        let mut sink = |bytes: &[u8]| -> io::Result<()> {
+            let room = DOCTOR_LINE_BYTES.saturating_sub(partial.len());
+            let ends = bytes.ends_with(b"\n");
+            let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            partial.extend_from_slice(&body[..body.len().min(room)]);
+            if ends {
+                let line = std::mem::take(&mut partial);
+                lines.push(String::from_utf8_lossy(&line).into_owned());
+            }
+            Ok(())
+        };
+        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching));
+        let _ = hangup.shutdown(Shutdown::Both);
+        let outcome = match read {
+            Ok(o) => o,
+            Err(e) => return failed(format!("reading the doctor reply from {shown}: {e}")),
+        };
+        let result = match outcome.run.reply {
+            SessionReply::Exited(code) => {
+                if !lines.is_empty() {
+                    lines.remove(0);
+                }
+                Ok((lines, code))
+            }
+            SessionReply::Interrupted(_) => match interrupted.get() {
+                Some(i) => Err(DoctorFailure::Interrupted(i)),
+                None => Err(DoctorFailure::TimedOut),
+            },
+            SessionReply::Refused(reason) => Err(DoctorFailure::Refused(reason)),
+            SessionReply::LateRefused(reason) => Err(DoctorFailure::LateRefused(reason)),
+            SessionReply::Closed => Err(DoctorFailure::Failed(format!(
+                "the build user's doctor ended without an exit line ({shown})"
+            ))),
+        };
+        DoctorRun {
+            accepted: outcome.run.accepted,
+            result,
         }
     }
 }
@@ -310,48 +787,23 @@ impl SessionStarter for SocketStarter {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
-        check_word("build", build).map_err(StartError::NotConnected)?;
-        check_word("area", area).map_err(StartError::NotConnected)?;
-        let stream = self.connect(&format!("session {build} {area}\n"))?;
-        // From here the request was sent: a session may be running.
-        let shown = self.path.display();
-        // The read wakes every WATCH_EVERY to look at the watch; a second handle shuts the
-        // connection down when it says to stop.
-        stream.set_read_timeout(Some(WATCH_EVERY)).map_err(|e| {
-            StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
-        })?;
-        let hangup = stream.try_clone().map_err(|e| {
-            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
-        })?;
-        // Opened only once connected: an unreachable socket leaves no empty log.
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(log)
-            .map_err(|e| {
-                StartError::AfterConnect(format!(
-                    "cannot open the session log {}: {e}",
-                    log.display()
-                ))
-            })?;
-        let mut sink = |bytes: &[u8]| -> io::Result<()> { file.write_all(bytes) };
-        let read = read_reply(BufReader::new(stream), &mut sink, Some(watch));
-        // Hang up both ways: after an interrupt (or a log that failed mid-session) the session
-        // service sees the driver gone and ends the session. A connection the other side has
-        // already closed is fine, so the answer is not looked at.
-        let _ = hangup.shutdown(Shutdown::Both);
-        let outcome = read.map_err(|e| {
-            StartError::AfterConnect(format!("writing the session log {}: {e}", log.display()))
-        })?;
-        Ok(outcome.run)
+        self.session_with(build, area, rulings, log, watch, SendOptions::default())
+    }
+
+    fn send_buffer(&self) -> Option<usize> {
+        send_buffer_given().ok()
     }
 
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.doctor_within(build, DOCTOR_TIMEOUT)
+    }
+
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.doctor_watched_within(build, watch, DOCTOR_TIMEOUT)
     }
 }
 
@@ -581,30 +1033,49 @@ fn read_reply<R: BufRead>(
     })
 }
 
-/// The most bytes of one log line `end_reason` reads; a longer line is skipped.
+/// The most bytes of one log line [`session_stop`] reads. A longer line that is Claude Code's
+/// (it starts with `{`) makes the answer [`SessionStop::Other`]; it is never held whole.
 const MAX_LOG_LINE: usize = 1024 * 1024;
 
-/// The next line of `reader` (without its `\n`): `Some(Some(line))`, `Some(None)` for a line
-/// over [`MAX_LOG_LINE`] (skipped without being held), `None` at the end or on a read error.
-fn bounded_line<R: BufRead>(reader: &mut R) -> Option<Option<Vec<u8>>> {
+/// One line of the log, read with a bound.
+enum LogLine {
+    /// A whole line, without its `\n`.
+    Line(Vec<u8>),
+    /// A line over [`MAX_LOG_LINE`]: its first bytes (at most 1), so that whether it starts
+    /// with `{` can be told; the rest was skipped without being held.
+    TooLong(Option<u8>),
+    /// The end of the log.
+    End,
+    /// The log could not be read further.
+    Failed,
+}
+
+/// The next line of `reader`, held to [`MAX_LOG_LINE`] bytes.
+fn bounded_line<R: BufRead>(reader: &mut R) -> LogLine {
     let mut line = Vec::new();
+    let mut first: Option<u8> = None;
     let mut too_long = false;
+    let mut any = false;
     loop {
         let buf = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(_) => return LogLine::Failed,
         };
         if buf.is_empty() {
-            if line.is_empty() && !too_long {
-                return None;
+            if !any {
+                return LogLine::End;
             }
             break;
         }
+        any = true;
         let (piece, done) = match buf.iter().position(|&b| b == b'\n') {
             Some(i) => (&buf[..i], Some(i + 1)),
             None => (buf, None),
         };
+        if first.is_none() {
+            first = piece.first().copied();
+        }
         if !too_long {
             if line.len() + piece.len() > MAX_LOG_LINE {
                 too_long = true;
@@ -619,73 +1090,332 @@ fn bounded_line<R: BufRead>(reader: &mut R) -> Option<Option<Vec<u8>>> {
             break;
         }
     }
-    Some((!too_long).then_some(line))
+    if too_long {
+        LogLine::TooLong(first)
+    } else {
+        LogLine::Line(line)
+    }
 }
 
-/// Why a session ended, for the `session_ended` event.
-///
-/// `Exited(0)` is `Finished`. A non-zero exit is `UsageLimit` when the log's last `result`
-/// object failed (`is_error: true`, or a `subtype` other than `success`) and its `result` or
-/// `subtype` mentions a limit, or when any `system` object with `subtype: "api_retry"` has an
-/// `error` that mentions a limit (`rate_limit` included); otherwise `Failed`. `Refused`,
-/// `LateRefused` and `Closed` are `Failed`, and so is a log that cannot be read.
-///
-/// *To verify:* the field names (`type`, `subtype`, `is_error`, `result`, `error`) and the
-/// words Claude Code uses for a usage limit; its exit code for one is not documented
-/// (`reference/claude-code-notes.md`). A wrong answer only changes the event's reason word:
-/// the driver waits `wait_minutes` after a failed session either way.
-pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
-    match reply {
-        SessionReply::Exited(0) => return SessionEndReason::Finished,
-        SessionReply::Exited(_) => {}
-        SessionReply::Refused(_) | SessionReply::LateRefused(_) | SessionReply::Closed => {
-            return SessionEndReason::Failed;
+/// An account error Claude Code names, or `credits_required` on a limit's event: the session
+/// cannot go on until the owner acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountError {
+    AuthenticationFailed,
+    OauthOrgNotAllowed,
+    AccountOnHold,
+    BillingError,
+    ModelNotFound,
+    CloudCredentialError,
+    /// A `rate_limit` whose event has `errorCode: "credits_required"`.
+    CreditsRequired,
+}
+
+impl AccountError {
+    /// Claude Code's own name for it (`credits_required` is the event's `errorCode`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccountError::AuthenticationFailed => "authentication_failed",
+            AccountError::OauthOrgNotAllowed => "oauth_org_not_allowed",
+            AccountError::AccountOnHold => "account_on_hold",
+            AccountError::BillingError => "billing_error",
+            AccountError::ModelNotFound => "model_not_found",
+            AccountError::CloudCredentialError => "cloud_credential_error",
+            AccountError::CreditsRequired => "credits_required",
         }
-        SessionReply::Interrupted(_) => return SessionEndReason::Aborted,
     }
+
+    fn of(name: &str) -> Option<AccountError> {
+        Some(match name {
+            "authentication_failed" => AccountError::AuthenticationFailed,
+            "oauth_org_not_allowed" => AccountError::OauthOrgNotAllowed,
+            "account_on_hold" => AccountError::AccountOnHold,
+            "billing_error" => AccountError::BillingError,
+            "model_not_found" => AccountError::ModelNotFound,
+            "cloud_credential_error" => AccountError::CloudCredentialError,
+            _ => return None,
+        })
+    }
+}
+
+/// Why a session ended, read from Claude Code's own stream-json events (0.2.0, Task 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStop {
+    /// `Exited(0)`, whatever the log says.
+    Finished,
+    /// The plan's usage limit: `kind` is the event's `rateLimitType` (1 to 32 characters of
+    /// `[a-z0-9_]`), `resets_at` its `resetsAt` (Unix seconds) when that is a whole number of 0
+    /// or more.
+    UsageLimit {
+        resets_at: Option<i64>,
+        kind: String,
+    },
+    /// The service failed or was unreachable (`server_error`, `overloaded`), or refused with a
+    /// `rate_limit` that is not the plan's limit (servers busy, extra usage in use); or Claude
+    /// Code would not start because the organisation's settings could not be loaded
+    /// ([`SETTINGS_NOT_LOADED`]).
+    Service,
+    /// An account error: the owner must act.
+    Account { error: AccountError },
+    /// Everything else: another or unknown error, no error, no `result`, a log that cannot be
+    /// read, a reply that is not `Exited`.
+    Other,
+}
+
+/// What the log of a session says: why it ended, and whether it did any work (an `assistant`
+/// object without an `error`, a subagent's included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub stop: SessionStop,
+    pub worked: bool,
+    /// Claude Code would not start because the organisation's settings could not be loaded
+    /// ([`SETTINGS_NOT_LOADED`]; then `stop` is `Service`): the driver skips the build user's
+    /// `doctor` after it, which would find the same fetch failing (0.2.0, Task 13).
+    pub settings_not_loaded: bool,
+}
+
+/// The last main-session `assistant` object seen: its `error` (`None` when it has none), and
+/// the last `rate_limit_event` before it.
+#[derive(Clone)]
+struct Turn {
+    error: Option<serde_json::Value>,
+    event: Option<serde_json::Value>,
+}
+
+/// The first sentence of the one line Claude Code prints, on stderr, when it will not start
+/// because the organisation's settings could not be loaded: their fetch failed, stalled or was
+/// refused, with `forceRemoteSettingsRefresh` in the managed settings (2.1.330, against
+/// `tests/claude-api/`, rows `settings-500`, `settings-stall`, `settings-401`). It exits 1
+/// before any request for a model, and prints no stream-json.
+pub const SETTINGS_NOT_LOADED: &str =
+    "Your organization requires remote managed settings to load, but they could not be loaded.";
+
+/// Why session `reply` ended, from its `log` ([`session_end`]'s `stop`).
+pub fn session_stop(reply: &SessionReply, log: &Path) -> SessionStop {
+    session_end(reply, log).stop
+}
+
+/// Why a session ended, and whether it worked, from Claude Code's own events in its `log`
+/// (docs/04, "Why a session ended"). No message text is ever searched, apart from one ending
+/// that has no events: [`SETTINGS_NOT_LOADED`].
+///
+/// `Exited(0)` is `Finished`; every other reply that is not `Exited` is `Other` (its log is still
+/// read for `worked`). A non-zero exit
+/// is `UsageLimit`, `Service` or `Account` only when the log's last `result` object has
+/// `is_error: true` and a `terminal_reason` that is missing or `api_error`; the error is that of
+/// the last main-session `assistant` object (its `parent_tool_use_id` missing or null) before
+/// that result, and the event read is the last `rate_limit_event` before that `assistant`.
+///
+/// A line that does not start with `{` is skipped (the log also holds `factoryctl: ready`,
+/// stderr and the exit line). A line that does, but is not a JSON object or is longer than
+/// [`MAX_LOG_LINE`], and a log that cannot be read, make it `Other`. The shapes are those Claude
+/// Code wrote against a stand-in for the service (`tests/claude-api/`, which reruns them).
+///
+/// `Exited(1)` with no line starting with `{` at all (Claude Code never started a session) and a
+/// line starting with [`SETTINGS_NOT_LOADED`] is `Service`: the organisation's settings could not
+/// be loaded, which `forceRemoteSettingsRefresh` makes an ending (0.2.0, Task 13). No tool can
+/// have run to write that line.
+pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
+    let other = |worked| SessionEnd {
+        stop: SessionStop::Other,
+        worked,
+        settings_not_loaded: false,
+    };
+    // Whether it worked is read whatever the reply, for the driver's count of quick failures.
+    let code = match reply {
+        SessionReply::Exited(c) => Some(*c),
+        _ => None,
+    };
     let Ok(file) = File::open(log) else {
-        return SessionEndReason::Failed;
+        let stop = if code == Some(0) {
+            SessionStop::Finished
+        } else {
+            SessionStop::Other
+        };
+        return SessionEnd {
+            stop,
+            worked: false,
+            settings_not_loaded: false,
+        };
     };
-    let mentions_limit = |v: Option<&serde_json::Value>| -> bool {
-        match v {
-            Some(serde_json::Value::String(s)) => s.to_lowercase().contains("limit"),
-            Some(serde_json::Value::Null) | None => false,
-            Some(other) => other.to_string().to_lowercase().contains("limit"),
-        }
-    };
-    let is = |o: &serde_json::Value, k: &str, want: &str| {
-        o.get(k).and_then(|v| v.as_str()) == Some(want)
-    };
-    // One pass: keep only the last `result` object and whether any retry was on a limit.
-    let mut last_result: Option<serde_json::Value> = None;
-    let mut retried_on_limit = false;
     let mut reader = BufReader::new(file);
-    while let Some(line) = bounded_line(&mut reader) {
-        let Some(line) = line else {
+    let mut worked = false;
+    let mut broken = false;
+    let mut last_event: Option<serde_json::Value> = None;
+    let mut last_turn: Option<Turn> = None;
+    // The last `result`, and the turn that came before it.
+    let mut last_result: Option<(serde_json::Value, Option<Turn>)> = None;
+    // Whether a line started with `{`, and whether one started with SETTINGS_NOT_LOADED.
+    let mut events = false;
+    let mut settings_not_loaded = false;
+    loop {
+        let line = match bounded_line(&mut reader) {
+            LogLine::End => break,
+            LogLine::Failed => {
+                broken = true;
+                break;
+            }
+            LogLine::TooLong(first) => {
+                if first == Some(b'{') {
+                    broken = true;
+                    events = true;
+                }
+                continue;
+            }
+            LogLine::Line(l) => l,
+        };
+        if line.first() != Some(&b'{') {
+            if line.starts_with(SETTINGS_NOT_LOADED.as_bytes()) {
+                settings_not_loaded = true;
+            }
+            continue;
+        }
+        events = true;
+        let Ok(serde_json::Value::Object(object)) = serde_json::from_slice(&line) else {
+            broken = true;
             continue;
         };
-        let Ok(object) = serde_json::from_slice::<serde_json::Value>(&line) else {
-            continue;
+        let kind = object.get("type").and_then(|v| v.as_str());
+        match kind {
+            Some("assistant") => {
+                let error = object.get("error").filter(|e| !e.is_null()).cloned();
+                if error.is_none() {
+                    worked = true;
+                }
+                let main = object
+                    .get("parent_tool_use_id")
+                    .is_none_or(serde_json::Value::is_null);
+                if main {
+                    last_turn = Some(Turn {
+                        error,
+                        event: last_event.clone(),
+                    });
+                }
+            }
+            Some("rate_limit_event") => last_event = Some(serde_json::Value::Object(object)),
+            Some("result") => {
+                last_result = Some((serde_json::Value::Object(object), last_turn.clone()));
+            }
+            _ => {}
+        }
+    }
+    match code {
+        Some(0) => {
+            return SessionEnd {
+                stop: SessionStop::Finished,
+                worked,
+                settings_not_loaded: false,
+            };
+        }
+        Some(_) => {}
+        None => return other(worked),
+    }
+    if broken {
+        return other(worked);
+    }
+    if code == Some(1) && !events && settings_not_loaded {
+        return SessionEnd {
+            stop: SessionStop::Service,
+            worked,
+            settings_not_loaded: true,
         };
-        if is(&object, "type", "result") {
-            last_result = Some(object);
-        } else if is(&object, "type", "system")
-            && is(&object, "subtype", "api_retry")
-            && mentions_limit(object.get("error"))
-        {
-            retried_on_limit = true;
-        }
     }
-    if let Some(result) = last_result {
-        let is_error = result.get("is_error").and_then(|v| v.as_bool()) == Some(true);
-        let failed = is_error || !is(&result, "subtype", "success");
-        if failed && (mentions_limit(result.get("result")) || mentions_limit(result.get("subtype")))
-        {
-            return SessionEndReason::UsageLimit;
-        }
+    let Some((result, turn)) = last_result else {
+        return other(worked);
+    };
+    let failed = result.get("is_error").and_then(|v| v.as_bool()) == Some(true);
+    let terminal = match result.get("terminal_reason") {
+        None => true,
+        Some(v) => v.as_str() == Some("api_error"),
+    };
+    if !failed || !terminal {
+        return other(worked);
     }
-    if retried_on_limit {
-        return SessionEndReason::UsageLimit;
+    let Some(Turn {
+        error: Some(error),
+        event,
+    }) = turn
+    else {
+        return other(worked);
+    };
+    let stop = match error.as_str() {
+        Some("rate_limit") => limit_stop(event.as_ref()),
+        Some("server_error" | "overloaded") => SessionStop::Service,
+        Some(name) => match AccountError::of(name) {
+            Some(error) => SessionStop::Account { error },
+            None => SessionStop::Other,
+        },
+        None => SessionStop::Other,
+    };
+    SessionEnd {
+        stop,
+        worked,
+        settings_not_loaded: false,
     }
-    SessionEndReason::Failed
+}
+
+/// A `rate_limit` error, by the last `rate_limit_event` before it: `credits_required` is an
+/// account's; no event, no `rateLimitType`, or one that does not block, is the service's; a
+/// `rateLimitType` that is not valid is `Other`; otherwise the plan's limit.
+fn limit_stop(event: Option<&serde_json::Value>) -> SessionStop {
+    let Some(event) = event else {
+        return SessionStop::Service;
+    };
+    let empty = serde_json::Map::new();
+    let info = event
+        .get("rate_limit_info")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty);
+    let says = |k: &str, want: &str| info.get(k).and_then(|v| v.as_str()) == Some(want);
+    let credits = says("errorCode", "credits_required")
+        || event.get("errorCode").and_then(|v| v.as_str()) == Some("credits_required");
+    if credits {
+        return SessionStop::Account {
+            error: AccountError::CreditsRequired,
+        };
+    }
+    let kind = match info.get("rateLimitType") {
+        None | Some(serde_json::Value::Null) => return SessionStop::Service,
+        Some(serde_json::Value::String(k)) if valid_kind(k) => k.clone(),
+        Some(_) => return SessionStop::Other,
+    };
+    let blocks = says("status", "rejected")
+        && info.get("isUsingOverage").and_then(|v| v.as_bool()) != Some(true)
+        && !says("overageStatus", "allowed")
+        && !says("overageStatus", "allowed_warning");
+    if !blocks {
+        return SessionStop::Service;
+    }
+    let resets_at = info
+        .get("resetsAt")
+        .and_then(|v| v.as_i64())
+        .filter(|t| *t >= 0);
+    SessionStop::UsageLimit { resets_at, kind }
+}
+
+/// A `rateLimitType` factoryctl shows: 1 to 32 characters of `[a-z0-9_]`.
+fn valid_kind(k: &str) -> bool {
+    (1..=32).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Why a session ended, for the `session_ended` event: [`session_stop`]'s answer as a word, and
+/// `aborted` for a session the driver ended.
+pub fn end_reason(reply: &SessionReply, log: &Path) -> SessionEndReason {
+    if let SessionReply::Interrupted(_) = reply {
+        return SessionEndReason::Aborted;
+    }
+    reason_of(&session_stop(reply, log))
+}
+
+/// The `session_ended` word for a [`SessionStop`].
+pub fn reason_of(stop: &SessionStop) -> SessionEndReason {
+    match stop {
+        SessionStop::Finished => SessionEndReason::Finished,
+        SessionStop::UsageLimit { .. } => SessionEndReason::UsageLimit,
+        SessionStop::Service => SessionEndReason::Service,
+        SessionStop::Account { .. } => SessionEndReason::Account,
+        SessionStop::Other => SessionEndReason::Failed,
+    }
 }

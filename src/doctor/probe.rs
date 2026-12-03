@@ -11,15 +11,13 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-/// The oldest Claude Code that understands the hook's `onFailure` (docs/guard-hook.md).
-pub const MIN_CLAUDE_CODE: &str = "2.1.295";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
-pub const CLAUDE: &str = "/usr/local/bin/claude";
-pub const MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
-/// Claude Code's drop-in folder for managed settings: `*.json` files there are merged after
-/// `managed-settings.json`. None is allowed (D2).
-pub const MANAGED_DROP_INS: &str = "/etc/claude-code/managed-settings.d";
+/// Claude Code from Anthropic's `claude-code` apt package: the one place the path lives.
+pub const CLAUDE: &str = "/usr/bin/claude";
+/// The server's own managed settings, which factoryctl's sessions no longer see (each build's
+/// own folder is mounted over `/etc/claude-code`): only doctor's `old settings` row reads it.
+pub const SERVER_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
 /// The most a unit or the managed settings may hold.
 pub const MAX_SYSTEM_FILE: u64 = 1024 * 1024;
 pub const GUARD_COMMAND: &str = "/usr/bin/factoryctl guard";
@@ -27,44 +25,25 @@ pub const GUARD_COMMAND: &str = "/usr/bin/factoryctl guard";
 pub const MIN_HOOK_TIMEOUT: f64 = 10.0;
 /// The only keys the guard's hook object may hold (docs/guard-hook.md's entry).
 pub const GUARD_HOOK_KEYS: &[&str] = &["type", "command", "timeout", "onFailure"];
-
-/// Every entry of the drop-in folder `dir`, hidden ones included, sorted. `Ok(empty)` when the
-/// folder is missing or empty. `Err` when the path is a link (it is never followed), is not a
-/// folder, or cannot be listed: all fail closed.
-pub fn drop_ins(dir: &std::path::Path) -> Result<Vec<String>, String> {
-    let shown = dir.display();
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{shown} cannot be examined: {e}.")),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("{shown} is a link, which is never followed."));
-    }
-    if !meta.is_dir() {
-        return Err(format!("{shown} is not a folder."));
-    }
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("{shown} cannot be listed: {e}."))?;
-    let mut names = Vec::new();
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("{shown} cannot be listed: {e}."))?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    names.sort();
-    Ok(names)
-}
-
-/// The refusal for a drop-in folder that holds `names` (the documented merge rules, D2).
-pub fn drop_ins_message(dir: &str, names: &[String]) -> String {
-    format!(
-        "{dir} holds {}. Claude Code merges every *.json file there after \
-         managed-settings.json, in alphabetical order: a later file's single values replace the \
-         managed ones, its blocks such as env merge key by key, and its lists are added. A \
-         drop-in can weaken what factoryctl's managed settings hold, so none is allowed: move \
-         them out.",
-        names.join(", ")
-    )
-}
+/// The only top-level keys a build's managed settings may hold (decision 5, review A7). Adding
+/// one is a factoryctl change, reviewed like any other.
+pub const ALLOWED_KEYS: &[&str] = &[
+    "hooks",
+    "allowManagedHooksOnly",
+    "forceRemoteSettingsRefresh",
+    "autoMemoryEnabled",
+    "syncClaudeAiPlugins",
+    "disableClaudeAiConnectors",
+    "allowManagedMcpServersOnly",
+    "allowedMcpServers",
+    "enabledPlugins",
+    "env",
+    "disableAllHooks",
+];
+/// The only `env` names a build's managed settings may hold.
+pub const ALLOWED_ENV: &[&str] = &["DISABLE_AUTOUPDATER", "DISABLE_UPDATES"];
+/// The only keys the guard's `PreToolUse` entry may hold.
+pub const GUARD_ENTRY_KEYS: &[&str] = &["matcher", "hooks"];
 
 /// `factoryctl-session-<build>.socket`.
 pub fn socket_unit(build: &str) -> String {
@@ -119,11 +98,13 @@ pub fn tool_version(sys: &Sys, tool: &str) -> Result<String, String> {
     first_line(sys, &[tool, "--version"], &[0])
 }
 
-/// "2.1.330" from `claude --version`'s first line ("2.1.330 (Claude Code)"); None if absent.
+/// The first word of `claude --version`'s first line ("2.1.330" from "2.1.330 (Claude Code)"),
+/// as printed: whether it is a version factoryctl runs is judged by the exact match against the
+/// tested list (`claude_version::allowed`), so a pre-release such as `2.1.331-beta` is named, not
+/// lost. None when the line holds no word.
 pub fn claude_version(sys: &Sys) -> Result<Option<String>, String> {
     let line = tool_version(sys, CLAUDE)?;
-    let word = line.split_whitespace().next().unwrap_or("");
-    Ok(parts(word).map(|_| word.to_string()))
+    Ok(line.split_whitespace().next().map(str::to_string))
 }
 
 /// The numbers of a dotted numeric version; None when it is not one.
@@ -252,12 +233,16 @@ pub fn file_meta_ok(sys: &Sys, shown: &str, m: &std::fs::Metadata) -> Result<(),
 }
 
 /// What the managed settings `v` get wrong: one sentence per key, naming the key and the value
-/// expected. Empty when every rule holds. `plugins` is the union of every build's `[guard]
-/// plugins`: `enabledPlugins` must force-enable exactly those, each `true` (an object of
+/// expected. Empty when every rule holds. Only the reviewed keys ([`ALLOWED_KEYS`],
+/// [`ALLOWED_ENV`]) may be there, `policyHelper` named on its own line, and `hooks` holds only the
+/// guard's one `PreToolUse` entry. `plugins` is the build's `[guard] plugins` (every build's,
+/// where a caller still checks the server-wide file): `enabledPlugins` must force-enable exactly
+/// those, each `true` (an object of
 /// `plugin@marketplace` to a Boolean, checked against the docs on 2026-11-26, see
 /// reference/claude-code-notes.md).
 pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
+    out.extend(reviewed_keys_problems(v));
     if let Err(e) = guard_hook(v) {
         out.push(e);
     }
@@ -272,6 +257,12 @@ pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<S
         &mut out,
         "allowManagedHooksOnly",
         v.get("allowManagedHooksOnly"),
+        Value::Bool(true),
+    );
+    want(
+        &mut out,
+        "forceRemoteSettingsRefresh",
+        v.get("forceRemoteSettingsRefresh"),
         Value::Bool(true),
     );
     want(
@@ -296,6 +287,12 @@ pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<S
         &mut out,
         "env.DISABLE_AUTOUPDATER",
         v.get("env").and_then(|e| e.get("DISABLE_AUTOUPDATER")),
+        Value::String("1".into()),
+    );
+    want(
+        &mut out,
+        "env.DISABLE_UPDATES",
+        v.get("env").and_then(|e| e.get("DISABLE_UPDATES")),
         Value::String("1".into()),
     );
     want(
@@ -340,6 +337,90 @@ pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<S
     out
 }
 
+/// The keys outside the reviewed lists, one sentence each; `hooks` with anything but the guard's
+/// one `PreToolUse` entry holding one hook.
+fn reviewed_keys_problems(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(root) = v.as_object() else {
+        out.push("The managed settings must be a JSON object. Rewrite them.".to_string());
+        return out;
+    };
+    let allowed = ALLOWED_KEYS.join(", ");
+    for key in root.keys() {
+        if key == "policyHelper" {
+            out.push(
+                "policyHelper must not be set: Claude Code runs it at start-up and its output \
+                 would replace these managed settings, the guard's hook among them. Remove it."
+                    .to_string(),
+            );
+        } else if !ALLOWED_KEYS.contains(&key.as_str()) {
+            out.push(format!(
+                "The key \"{key}\" is not one factoryctl has reviewed for a build's managed \
+                 settings (only {allowed}). Remove it."
+            ));
+        }
+    }
+    match root.get("env") {
+        None => {}
+        Some(Value::Object(env)) => {
+            let names = ALLOWED_ENV.join(", ");
+            for name in env.keys() {
+                if !ALLOWED_ENV.contains(&name.as_str()) {
+                    out.push(format!(
+                        "env.{name} is not a variable factoryctl has reviewed for a build's \
+                         managed settings (only {names}). Remove it."
+                    ));
+                }
+            }
+        }
+        Some(_) => out.push("env must be an object. Rewrite it.".to_string()),
+    }
+    match root.get("hooks") {
+        None => {}
+        Some(Value::Object(hooks)) => {
+            for event in hooks.keys().filter(|k| k.as_str() != "PreToolUse") {
+                out.push(format!(
+                    "hooks.{event} must not be set: the hooks hold only PreToolUse, whose only \
+                     entry is the guard's. Remove it."
+                ));
+            }
+            match hooks.get("PreToolUse") {
+                Some(Value::Array(list)) if list.len() > 1 => out.push(format!(
+                    "hooks.PreToolUse holds {} entries: it holds only the guard's. Remove the \
+                     others.",
+                    list.len()
+                )),
+                Some(Value::Array(list)) => {
+                    for entry in list {
+                        if let Some(obj) = entry.as_object() {
+                            for key in obj.keys() {
+                                if !GUARD_ENTRY_KEYS.contains(&key.as_str()) {
+                                    out.push(format!(
+                                        "hooks.PreToolUse's entry holds the key \"{key}\": it \
+                                         holds only matcher and hooks. Remove it."
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(list) = entry.get("hooks").and_then(Value::as_array)
+                            && list.len() != 1
+                        {
+                            out.push(format!(
+                                "hooks.PreToolUse's entry holds {} hooks: it holds one hook, \
+                                 the guard's. Remove the others.",
+                                list.len()
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(_) => out.push("hooks must be an object. Rewrite it.".to_string()),
+    }
+    out
+}
+
 /// Whether the managed settings `v` hold the guard's hook entry (docs/guard-hook.md).
 pub fn has_guard_hook(v: &Value) -> bool {
     guard_hook(v).is_ok()
@@ -363,7 +444,7 @@ fn guard_hook(v: &Value) -> Result<(), String> {
         return Err(format!(
             "hooks.PreToolUse must hold an entry with matcher \"*\" whose hooks run the command \
              \"{GUARD_COMMAND}\" (type \"command\", onFailure \"block\", timeout 30). Write it as \
-             docs/guard-hook.md shows."
+             /usr/share/doc/factoryctl/docs/guard-hook.md shows."
         ));
     }
     let mut first_problem = None;
@@ -398,7 +479,7 @@ fn guard_hook(v: &Value) -> Result<(), String> {
         {
             problems.push(
                 "its timeout must be a number of at least 10 (seconds, well above the guard's \
-                 own 5 s; docs/guard-hook.md uses 30)"
+                 own 5 s; /usr/share/doc/factoryctl/docs/guard-hook.md uses 30)"
                     .to_string(),
             );
         }
@@ -409,7 +490,7 @@ fn guard_hook(v: &Value) -> Result<(), String> {
     }
     Err(format!(
         "hooks.PreToolUse's entry running \"{GUARD_COMMAND}\": {}. Write it as \
-         docs/guard-hook.md shows.",
+         /usr/share/doc/factoryctl/docs/guard-hook.md shows.",
         first_problem.unwrap_or_default().join("; ")
     ))
 }

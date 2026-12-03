@@ -1,7 +1,8 @@
 //! The one install path every `init` subcommand writes through: the folders on the way checked
 //! with `lstat`, the file or the diff shown, `[y/N]` asked when R2 says to, and an atomic write
-//! (a temporary file in the same folder, `fsync`, rename, `fsync` of the folder). Nothing here
-//! follows a link or writes through one, and a temporary file is removed on every error.
+//! (a temporary file in the same folder or one above it, `fsync`, rename, `fsync` of the folder).
+//! Nothing here follows a link or writes through one, and a temporary file is removed on every
+//! error.
 
 use crate::commands::plain;
 use std::fs;
@@ -166,11 +167,32 @@ pub fn read_installed(t: &Target, rel: &Path) -> Result<Option<String>, String> 
     }
 }
 
+/// One build per server in this release (R4-4): `Err` when a config of another build than
+/// `build` is installed, naming every such file, `build`'s own (`<base>/etc/factoryctl/builds/
+/// <build>.toml`) and what to do, with `nothing` (what was not done) at the end. A config whose
+/// name is not a build name fails too, as the loaders refuse it.
+pub fn refuse_other_builds(t: &Target, build: &str, nothing: &str) -> Result<(), String> {
+    let dir = t.base.join("etc/factoryctl/builds");
+    let own = dir.join(format!("{build}.toml"));
+    let others =
+        crate::config::other_configs(&dir, build).map_err(|e| format!("{e}. {nothing}"))?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} may hold only {build}'s config ({}), and {}. {nothing}",
+        dir.display(),
+        own.display(),
+        crate::config::other_configs_message(&dir, &others)
+    ))
+}
+
 /// The installed config of `build` (`<base>/etc/factoryctl/builds/<build>.toml`), read through
 /// [`read_installed`] (the folders checked, no link followed, a size cap, no blocking on a pipe)
 /// and then the config's own validation. "Not installed" and "installed but invalid" are told
-/// apart.
+/// apart, after [`refuse_other_builds`].
 pub fn load_installed_build(t: &Target, build: &str) -> Result<crate::config::BuildConfig, String> {
+    refuse_other_builds(t, build, "Nothing was written.")?;
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let shown = t.base.join(&rel);
     let Some(text) = read_installed(t, &rel)? else {
@@ -265,6 +287,30 @@ pub fn install_file(
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
+    install_file_in(t, rel, text, old_note, confirm, out, None)
+}
+
+/// [`install_file`], with the temporary file written in `tmp_folder` (relative to `base`, a
+/// folder above the file's own) and renamed into place, so a crash never leaves a second entry
+/// in the file's folder. `None` writes it in the file's own folder.
+pub fn install_file_in(
+    t: &Target,
+    rel: &Path,
+    text: &str,
+    old_note: Option<&str>,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+    tmp_folder: Option<&Path>,
+) -> Result<Installed, String> {
+    if let Some(tf) = tmp_folder
+        && !folder_of(rel).starts_with(tf)
+    {
+        return Err(format!(
+            "{} is not a folder above {}: this is a bug in factoryctl.",
+            tf.display(),
+            rel.display()
+        ));
+    }
     let path = t.base.join(rel);
     let shown = path.display().to_string();
     let werr = |e: std::io::Error| format!("Cannot write to the terminal: {e}.");
@@ -325,14 +371,14 @@ pub fn install_file(
         }
     }
     check_folders(t, folder_of(rel), Some(0o755))?;
-    write_atomic(&path, text)?;
+    write_atomic(&path, text, tmp_folder.map(|tf| t.base.join(tf)).as_deref())?;
     writeln!(out, "Wrote {shown}.").map_err(werr)?;
     Ok(Installed::Written)
 }
 
-/// A temporary file in the same folder (never through a link), `fsync`, rename, `fsync` of the
-/// folder. The temporary is removed on every error.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+/// A temporary file in the same folder, or in `tmp_folder` above it (never through a link),
+/// `fsync`, rename, `fsync` of the folder. The temporary is removed on every error.
+fn write_atomic(path: &Path, text: &str, tmp_folder: Option<&Path>) -> Result<(), String> {
     let shown = path.display().to_string();
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(format!(
@@ -340,9 +386,16 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         ));
     };
     let mut tmp_name = std::ffi::OsString::from(".");
+    if tmp_folder.is_some() {
+        // Named after the file's folder too: one temporary name per target in a shared folder.
+        if let Some(own) = folder.file_name() {
+            tmp_name.push(own);
+            tmp_name.push(".");
+        }
+    }
     tmp_name.push(name);
     tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp: PathBuf = folder.join(tmp_name);
+    let tmp: PathBuf = tmp_folder.unwrap_or(folder).join(tmp_name);
     // The temporary file is removed only when this run made it: `create_new` failing means the
     // name was taken by something else, which is left alone.
     let mut f = fs::OpenOptions::new()
@@ -390,15 +443,25 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         return result;
     }
     // After the rename the file is in place: a failure here says so, and is not a failed write.
-    fs::File::open(folder)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| {
-            format!(
-                "{shown} was written, but syncing {} failed: {e}. The file is in place; it may be \
-                 lost if the machine stops before the disk catches up (run `sync`).",
-                folder.display()
-            )
-        })
+    // The rename changed both folders when the temporary file was in another: sync each.
+    let mut synced = vec![folder];
+    if let Some(tf) = tmp_folder
+        && tf != folder
+    {
+        synced.push(tf);
+    }
+    for f in synced {
+        fs::File::open(f)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| {
+                format!(
+                    "{shown} was written, but syncing {} failed: {e}. The file is in place; it \
+                     may be lost if the machine stops before the disk catches up (run `sync`).",
+                    f.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,1 @@
+stop=UsageLimit { resets_at: Some(1796274737), kind: "seven_day" } worked=false

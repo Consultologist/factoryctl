@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::github::cli::{gh_cli_args, parse_failure};
+use crate::github::cli::{
+    READ_LIMIT, WRITE_LIMIT, gh_cli_args, parse_answer, parse_failure_as, timed_out,
+};
 use crate::github::{Gh, GhError, Method};
 
 pub const CHILD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -39,6 +41,60 @@ pub struct UsersHomes<'a>(pub &'a dyn Users);
 impl crate::config::HomeLookup for UsersHomes<'_> {
     fn home(&self, user: &str) -> Option<PathBuf> {
         self.0.user(user).map(|u| u.home)
+    }
+}
+
+/// The build user's groups against the driver user's (R2-8): the build user in
+/// `factoryctl-drivers` (which reaches every build's socket), and every group the two share, each
+/// a sentence naming the `gpasswd -d` (or `usermod -g`) that ends it. Empty when none. The root
+/// step, `run` and `doctor`'s `groups` row all use this.
+pub fn group_overlap(users: &dyn Users, driver: &UserInfo, builder: &UserInfo) -> Vec<String> {
+    use crate::config::DRIVERS_GROUP;
+    let mut problems = Vec::new();
+    let driver_groups = users.groups_of(driver);
+    let builder_groups = users.groups_of(builder);
+    let drivers_gid = users.group_gid(DRIVERS_GROUP);
+    let (b, d) = (&builder.name, &driver.name);
+    if let Some(gid) = drivers_gid
+        && builder_groups.contains(&gid)
+    {
+        problems.push(format!(
+            "{b} is in {DRIVERS_GROUP}. Run: sudo gpasswd -d {b} {DRIVERS_GROUP}"
+        ));
+    }
+    for gid in &builder_groups {
+        if !driver_groups.contains(gid) || Some(*gid) == drivers_gid {
+            continue;
+        }
+        let g = users.group_name(*gid).unwrap_or_else(|| gid.to_string());
+        let fix = if builder.gid == *gid && driver.gid == *gid {
+            format!("give {b} a primary group of its own (sudo usermod -g <group> {b})")
+        } else if driver.gid == *gid {
+            // The group is the driver's primary group: the build user is a member of it.
+            format!("sudo gpasswd -d {b} {g}")
+        } else if builder.gid == *gid {
+            // The group is the build user's primary group: the driver is a member of it.
+            format!("sudo gpasswd -d {d} {g}")
+        } else {
+            format!("sudo gpasswd -d {b} {g}")
+        };
+        problems.push(format!(
+            "the build user {b} and the driver user {d} share the group {g}. Run: {fix}"
+        ));
+    }
+    problems
+}
+
+/// [`group_overlap`] for two accounts by name, as the root step and `run` check them before a
+/// session: an account that cannot be found is a problem too. Empty when all is well.
+pub fn groups_apart(users: &dyn Users, driver: &str, builder: &str) -> Vec<String> {
+    match (users.user(driver), users.user(builder)) {
+        (Some(d), Some(b)) => group_overlap(users, &d, &b),
+        (d, b) => [(driver, d.is_none()), (builder, b.is_none())]
+            .into_iter()
+            .filter(|(_, missing)| *missing)
+            .map(|(u, _)| format!("the account {u} is not a user on this system"))
+            .collect(),
     }
 }
 
@@ -239,8 +295,33 @@ fn run_bounded(
     timeout: Duration,
     keep: usize,
 ) -> Result<Ran, String> {
+    run_bounded_apart(prog, args, label, child_env, timeout, keep).map_err(|e| match e {
+        Unfinished::TimedOut(m) | Unfinished::Failed(m) => m,
+    })
+}
+
+/// Why a bounded child gave no answer.
+enum Unfinished {
+    /// It ran past its deadline and was killed: `<label> did not finish in <n> s`.
+    TimedOut(String),
+    /// It could not be run, or waited for.
+    Failed(String),
+}
+
+/// [`run_bounded`], a deadline kept apart from a child that could not be run.
+fn run_bounded_apart(
+    prog: &Path,
+    args: &[String],
+    label: &str,
+    child_env: ChildEnv,
+    timeout: Duration,
+    keep: usize,
+) -> Result<Ran, Unfinished> {
     if !prog.is_absolute() {
-        return Err(format!("{} is not an absolute path", prog.display()));
+        return Err(Unfinished::Failed(format!(
+            "{} is not an absolute path",
+            prog.display()
+        )));
     }
     let mut cmd = Command::new(prog);
     cmd.args(args);
@@ -256,7 +337,7 @@ fn run_bounded(
         // Its own process group, so a timeout kills grandchildren too.
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("{label}: {e}"))?;
+        .map_err(|e| Unfinished::Failed(format!("{label}: {e}")))?;
     let readers: Vec<_> = [
         child.stdout.take().map(|r| drain(r, keep)),
         child.stderr.take().map(|r| drain(r, keep)),
@@ -268,9 +349,12 @@ fn run_bounded(
     let (status, mut texts) = match wait_group(&mut child, start, timeout, readers) {
         Ok(GroupEnd::Done(status, texts)) => (status, texts.into_iter()),
         Ok(GroupEnd::TimedOut) => {
-            return Err(format!("{label} did not finish in {} s", timeout.as_secs()));
+            return Err(Unfinished::TimedOut(format!(
+                "{label} did not finish in {} s",
+                timeout.as_secs()
+            )));
         }
-        Err(e) => return Err(format!("{label}: {e}")),
+        Err(e) => return Err(Unfinished::Failed(format!("{label}: {e}"))),
     };
     // Both pipes were set to `piped`, so both readers exist, in this order.
     let stdout = texts.next().unwrap_or_default();
@@ -313,14 +397,29 @@ const GH_KEEP: usize = 16 * 1024 * 1024;
 pub struct BoundedGh {
     /// `/usr/bin/gh`; a test's stand-in in tests.
     pub program: PathBuf,
+    /// The limit of a read.
     pub timeout: Duration,
+    /// The limit of a write (0.2.0, Task 15): a write that passes it has an unknown result.
+    pub write_timeout: Duration,
 }
 
 impl BoundedGh {
+    /// `doctor`'s, `status`'s and `rulings`' `gh`: every call within [`CHILD_TIMEOUT`].
     pub fn new() -> BoundedGh {
         BoundedGh {
             program: PathBuf::from("/usr/bin/gh"),
             timeout: CHILD_TIMEOUT,
+            write_timeout: CHILD_TIMEOUT,
+        }
+    }
+
+    /// The driver's `gh` (`run`): a read within [`READ_LIMIT`], a write within [`WRITE_LIMIT`]
+    /// (review C3).
+    pub fn for_driver() -> BoundedGh {
+        BoundedGh {
+            program: PathBuf::from("/usr/bin/gh"),
+            timeout: READ_LIMIT,
+            write_timeout: WRITE_LIMIT,
         }
     }
 }
@@ -333,31 +432,42 @@ impl Default for BoundedGh {
 
 impl Gh for BoundedGh {
     fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
-        let ran = run_bounded(
-            &self.program,
-            &gh_cli_args(method, path, fields),
-            "gh",
-            ChildEnv::Keep,
-            self.timeout,
-            GH_KEEP,
+        self.run(method, &gh_cli_args(method, path, fields), false)
+    }
+
+    fn comments_page(
+        &self,
+        vars: &crate::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        self.run(
+            Method::Get,
+            &crate::github::comments::graphql_args(vars),
+            true,
         )
-        .map_err(|message| GhError {
-            status: None,
-            message,
-        })?;
+    }
+}
+
+impl BoundedGh {
+    /// Runs `gh` with `args`, within the limit of `method` (a read's for `GET`, a write's for
+    /// any other): a `gh` killed at its limit is [`timed_out`]; a failed run is read by
+    /// [`parse_failure_as`] (`graphql` for the comments' read); a whole answer that cannot be
+    /// read is `Other`.
+    fn run(&self, method: Method, args: &[String], graphql: bool) -> Result<Value, GhError> {
+        let limit = if method == Method::Get {
+            self.timeout
+        } else {
+            self.write_timeout
+        };
+        let ran = match run_bounded_apart(&self.program, args, "gh", ChildEnv::Keep, limit, GH_KEEP)
+        {
+            Ok(ran) => ran,
+            Err(Unfinished::TimedOut(_)) => return Err(timed_out(method, limit)),
+            Err(Unfinished::Failed(message)) => return Err(GhError::other(message)),
+        };
         if ran.code != Some(0) {
-            return Err(parse_failure(&ran.stdout, &ran.stderr));
+            return Err(parse_failure_as(&ran.stdout, &ran.stderr, graphql));
         }
-        if ran.stdout.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&ran.stdout).map_err(|e| GhError {
-            status: None,
-            message: format!(
-                "unparseable answer: {e}: {}",
-                ran.stdout.chars().take(200).collect::<String>()
-            ),
-        })
+        parse_answer(&ran.stdout)
     }
 }
 
@@ -387,6 +497,21 @@ impl Gh for DoctorGh {
             DoctorGh::NotRun(why) => Err(GhError {
                 status: None,
                 message: why.clone(),
+                kind: crate::github::GhErrorKind::Other,
+            }),
+        }
+    }
+
+    fn comments_page(
+        &self,
+        vars: &crate::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        match self {
+            DoctorGh::Bounded(gh) => gh.comments_page(vars),
+            DoctorGh::NotRun(why) => Err(GhError {
+                status: None,
+                message: why.clone(),
+                kind: crate::github::GhErrorKind::Other,
             }),
         }
     }

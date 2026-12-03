@@ -5,12 +5,13 @@
 use super::{current_user, not_readable};
 use crate::config::load_build;
 use crate::doctor::probe::{
-    MANAGED_SETTINGS, MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, has_guard_hook, read_root_file,
-    service_unit, socket_unit, tool_version, unit_enabled, verified,
+    MAX_SYSTEM_FILE, SYSTEMCTL, claude_version, has_guard_hook, read_root_file, service_unit,
+    socket_unit, tool_version, unit_enabled, verified,
 };
 use crate::doctor::sys::Sys;
 use crate::guard::CONFIG_DIR;
 use crate::service::home::{SYSTEM_TOOLS, check_tool};
+use crate::session_settings::{SETTINGS_FILE, SETTINGS_ROOT};
 use nix::fcntl::OFlag;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -32,6 +33,31 @@ fn probed(sys: &Sys, path: &str, probe: impl FnOnce() -> Result<String, String>)
 /// One tool: its path and what it says its version is (or why it did not say).
 fn tool(sys: &Sys, path: &str, probe: impl FnOnce() -> Result<String, String>) -> Value {
     json!({"path": path, "version": probed(sys, path, probe)})
+}
+
+/// Whether the managed settings at `path` have the guard's hook: `true`, `false` (none there,
+/// or no hook), `unreadable` when reading it was denied, or `unknown (<why>)`.
+fn guard_hook_of(sys: &Sys, path: &str, unreadable: &str) -> Value {
+    // Only to tell a permission denial from other failures: never following a link, never
+    // blocking on a FIFO. `read_root_file` then reads it as doctor does.
+    let denied = matches!(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
+            .open(sys.at(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    if denied {
+        return json!(unreadable);
+    }
+    match read_root_file(sys, path, MAX_SYSTEM_FILE) {
+        Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) => json!(has_guard_hook(&v)),
+            Err(_) => json!("unknown (not valid JSON)"),
+        },
+        Ok(None) => json!(false),
+        Err(e) => json!(format!("unknown ({e})")),
+    }
 }
 
 fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<String>), String> {
@@ -70,27 +96,18 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => json!(unreadable),
         Err(e) => json!(format!("unknown ({e})")),
     };
-    // Only to tell a permission denial from other failures: never following a link, never
-    // blocking on a FIFO. `read_root_file` then reads it as doctor does.
-    let denied = matches!(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
-            .open(sys.at(MANAGED_SETTINGS)),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
-    );
-    let guard_hook = if denied {
-        json!(unreadable)
-    } else {
-        match read_root_file(sys, MANAGED_SETTINGS, MAX_SYSTEM_FILE) {
-            Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
-                Ok(v) => json!(has_guard_hook(&v)),
-                Err(_) => json!("unknown (not valid JSON)"),
-            },
-            Ok(None) => json!(false),
-            Err(e) => json!(format!("unknown ({e})")),
-        }
-    };
+    // One entry per installed build: its own managed settings, the ones its sessions see.
+    let managed_settings: Vec<Value> = builds
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|b| {
+            let path = format!("{SETTINGS_ROOT}/{b}/{SETTINGS_FILE}");
+            let hook = guard_hook_of(sys, &path, &unreadable);
+            json!({"build": b, "path": path, "guard_hook": hook})
+        })
+        .collect();
     let runtime_dir = match (sys.env)("XDG_RUNTIME_DIR") {
         Some(d) if !d.is_empty() => d,
         _ => format!("/run/user/{}", sys.uid),
@@ -108,7 +125,7 @@ fn gather(sys: &Sys, build: Option<&str>, user: &str) -> Result<(Value, Option<S
         "where": {
             "config_dir": CONFIG_DIR,
             "builds": builds,
-            "managed_settings": {"path": MANAGED_SETTINGS, "guard_hook": guard_hook},
+            "managed_settings": managed_settings,
             "user": {"name": user, "runtime_dir": runtime_dir},
         },
     });
@@ -178,18 +195,16 @@ pub fn run(sys: &Sys, build: Option<&str>, json: bool, out: &mut dyn Write) -> R
     writeln!(out, "where things are").map_err(io)?;
     writeln!(out, "  config folder: {}", text(&w["config_dir"])).map_err(io)?;
     writeln!(out, "  builds: {}", text(&w["builds"])).map_err(io)?;
-    writeln!(
-        out,
-        "  managed settings: {}",
-        text(&w["managed_settings"]["path"])
-    )
-    .map_err(io)?;
-    writeln!(
-        out,
-        "  guard hook in managed settings: {}",
-        text(&w["managed_settings"]["guard_hook"])
-    )
-    .map_err(io)?;
+    for m in w["managed_settings"].as_array().into_iter().flatten() {
+        writeln!(
+            out,
+            "  managed settings of {}: {} (guard hook: {})",
+            text(&m["build"]),
+            text(&m["path"]),
+            text(&m["guard_hook"])
+        )
+        .map_err(io)?;
+    }
     writeln!(out, "  user: {}", text(&w["user"]["name"])).map_err(io)?;
     writeln!(out, "  runtime folder: {}", text(&w["user"]["runtime_dir"])).map_err(io)?;
     if let Some(n) = name {

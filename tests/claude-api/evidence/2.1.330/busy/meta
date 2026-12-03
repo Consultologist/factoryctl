@@ -1,0 +1,6 @@
+mode: plain429
+env: 
+exit: 1
+seconds: 175.0
+limit: 540
+claude processes left: 0

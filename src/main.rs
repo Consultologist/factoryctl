@@ -112,9 +112,12 @@ fn main() -> ExitCode {
             );
         }
         Some(Command::Init {
-            cmd: InitCommand::Settings,
+            cmd: InitCommand::Settings(a),
         }) => {
-            return factoryctl::init::init_main(factoryctl::init::InitCommand::Settings, choice);
+            return factoryctl::init::init_main(
+                factoryctl::init::InitCommand::Settings { build: a.build },
+                choice,
+            );
         }
         Some(Command::Run { mode }) => {
             // The driver's own exit codes (3, 4, 5) and the usage error (2) are not 1.
@@ -147,6 +150,17 @@ fn main() -> ExitCode {
                 &mut std::io::stderr(),
             )
         }),
+        Some(Command::Grant {
+            mode: GrantMode::Wait { build, area, hours },
+        }) => with_env(&build, |env| {
+            grant::wait(
+                env,
+                &area,
+                hours,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+        }),
         Some(Command::Stage {
             mode: StageMode::Config(b),
         }) => with_env(&b.build, |env| {
@@ -154,7 +168,10 @@ fn main() -> ExitCode {
         }),
         Some(Command::Accept {
             mode: AcceptMode::ClaudeVersion(b),
-        }) => {
+        }) => commands::accept_version::run(&b.build),
+        Some(Command::Accept {
+            mode: AcceptMode::Comments { build, area },
+        }) => with_env(&build, |env| {
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
             let confirm = if stdin.is_terminal() {
@@ -162,8 +179,15 @@ fn main() -> ExitCode {
             } else {
                 accept::Confirm::NoTerminal
             };
-            commands::accept_version::run(&b.build, confirm, &mut std::io::stdout())
-        }
+            commands::accept_comments::run(
+                env,
+                &BoundedGh::new(),
+                &area,
+                confirm,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+        }),
         Some(Command::Accept {
             mode: AcceptMode::Config(b),
         }) => with_env(&b.build, |env| {

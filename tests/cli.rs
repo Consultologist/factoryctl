@@ -10,7 +10,7 @@ fn version_prints_name_and_version() {
     let out = bin().arg("version").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.starts_with("factoryctl 0.1.0"), "got {stdout:?}");
+    assert!(stdout.starts_with("factoryctl 0.2.0"), "got {stdout:?}");
 }
 
 #[test]
@@ -79,10 +79,28 @@ fn version_line_shape() {
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     let re = regex::Regex::new(
-        r"^factoryctl 0\.1\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+\)\n$",
+        r"^factoryctl 0\.2\.0 \((unknown|[0-9a-f]{7,}), built (unknown|\d{4}-\d{2}-\d{2}); tested with Claude Code \d+\.\d+\.\d+(, \d+\.\d+\.\d+)*\)\n$",
     )
     .unwrap();
     assert!(re.is_match(&line), "got {line:?}");
+}
+
+/// The text line names every tested Claude Code, oldest to newest; `--json` keeps
+/// `tested_claude_code` as the newest, a string, and lists them all in `tested_claude_codes`.
+#[test]
+fn version_lines() {
+    use factoryctl::commands::version::TESTED_CLAUDE_CODE;
+    let all: Vec<&str> = TESTED_CLAUDE_CODE.iter().map(|t| t.version).collect();
+    let out = bin().arg("version").output().unwrap();
+    let line = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        line.ends_with(&format!("; tested with Claude Code {})\n", all.join(", "))),
+        "{line:?}"
+    );
+    let out = bin().args(["version", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["tested_claude_code"], all[all.len() - 1]);
+    assert_eq!(v["tested_claude_codes"], serde_json::json!(all));
 }
 
 #[test]
@@ -90,10 +108,10 @@ fn version_json_has_formats() {
     let out = bin().args(["version", "--json"]).output().unwrap();
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["version"], "0.1.0");
+    assert_eq!(v["version"], "0.2.0");
     assert!(v["commit"].is_string() && v["date"].is_string());
     assert!(v["tested_claude_code"].is_string());
-    assert_eq!(v["config_format"], 1);
+    assert_eq!(v["config_format"], 2);
     assert_eq!(v["event_format"], 1);
 }
 
@@ -223,7 +241,7 @@ fn info_json_runs() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["factoryctl"]["version"], "0.1.0");
+    assert_eq!(v["factoryctl"]["version"], "0.2.0");
 }
 
 #[test]
@@ -316,20 +334,26 @@ fn init_settings_as_non_root_says_sudo() {
     if nix::unistd::getuid().is_root() {
         return;
     }
-    let out = bin().args(["init", "settings"]).output().unwrap();
+    let out = bin().args(["init", "settings", "m39"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("run it with sudo"), "got {err:?}");
     assert!(
-        err.contains("/etc/claude-code/managed-settings.json"),
+        err.contains("/etc/factoryctl/claude-code/m39/managed-settings.json"),
         "got {err:?}"
     );
 }
 
+/// `init settings` takes exactly one build: none, or two, is a usage error.
 #[test]
-fn init_settings_takes_no_build() {
-    let out = bin().args(["init", "settings", "m39"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
+fn init_settings_takes_one_build() {
+    for args in [
+        &["init", "settings"][..],
+        &["init", "settings", "m39", "m40"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
 }
 
 /// The command paths of docs/04's command table: `run background`, `init config file`, ...
@@ -402,17 +426,18 @@ fn who_may_run(name: &str) -> Option<&'static str> {
     Some(match name {
         "run background" | "run foreground" | "log show" | "log follow" | "watch text"
         | "watch raw" | "stop session" | "stop area" | "stop clear" | "stop status"
-        | "stop abort" | "stage config" | "grant sessions" => DRIVER,
+        | "stop abort" | "stage config" | "grant sessions" | "grant wait" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
-        "accept claude-version" | "init units" | "init credentials" | "init settings" => {
-            "(run as root)"
-        }
+        "accept comments" => "(run as the driver user, at a terminal, with no driver running)",
+        "init units" | "init credentials" | "init settings" => "(run as root)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
         "status" => "run as the driver user (the GitHub part needs only gh)",
         "rulings" => "run as the driver user (it needs only gh)",
         "events" => "run as the driver user",
         "doctor" => "run with sudo for the full check, or as the driver user for its part",
-        "list" | "version" | "info" | "setup" | "runbook" => "anyone may run it",
+        "list" | "version" | "info" | "setup" | "runbook" | "accept claude-version" => {
+            "anyone may run it"
+        }
         _ => return None,
     })
 }

@@ -45,9 +45,11 @@ signing key: a project holds no key and no write access to it.
 - `cargo test`, with and without `--features panic-test` (the gate and guard tables of [06](06-safety.md))
 - the `package` job: `scripts/build-deb.sh` builds the `.deb` (cargo-deb 3.8.0), and `tests/package/`
   installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, reinstall, remove,
-  purge, the folders' modes), so packaging breaks show before a release. It does not test an upgrade
-  from an older version: there is none until the second release, so the first real upgrade (0.1.0
-  to 0.1.1) is *to verify*
+  purge, the folders' modes), so packaging breaks show before a release. A third container installs
+  0.1.0, built from the `v0.1.0` tag by `tests/package/build-0.1.0.sh`, and checks that the upgrade
+  is refused while a driver or session runs and works when none does, and (`upgrade_from_0_1_0`)
+  that a 0.1.0 server's build config, credentials, baseline, group and server-wide
+  `/etc/claude-code/managed-settings.json` come through the upgrade unchanged
 
 ## Releases
 
@@ -80,14 +82,14 @@ in `Cargo.toml` and the files are under `packaging/`. Maintainer: `Consultologis
 | `/usr/bin/factoryctl` | the binary, root-owned |
 | `/usr/lib/systemd/user/factoryctl-driver@.service` | the driver's user unit ([04](04-commands.md)); it is not enabled |
 | `/usr/lib/sysusers.d/factoryctl.conf` | `g factoryctl-drivers -`: the system group whose members may open the session socket; `postinst` applies it |
-| `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step) and `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) |
+| `/usr/lib/tmpfiles.d/factoryctl.conf` | the folders, each made once and never changed after (the `:` before the mode and group limits them to creation): `/etc/factoryctl` and `/etc/factoryctl/builds` (`0755 root:root`), `/var/lib/factoryctl` (`0700 root:root`, the baselines of the session service's root step), `/etc/factoryctl/credentials` (`0710 root:factoryctl-drivers`) and `/etc/factoryctl/claude-code` (`0755 root:root`, the builds' managed settings folders, 0.2.0) |
 | `/usr/share/man/man1/factoryctl*.1` | 40 man pages, one per command and mode, generated from `clap` (`clap_mangen`); a test fails when a subcommand has none |
 | `/usr/share/bash-completion/completions/factoryctl`, `/usr/share/zsh/vendor-completions/_factoryctl`, `/usr/share/fish/vendor_completions.d/factoryctl.fish` | completions (`clap_complete`); the hidden `session` and `guard` are left out |
 | `/usr/share/doc/factoryctl/` | the README, `copyright` (cargo-deb installs the `LICENSE` file under that name) and `docs/` (these documents) |
 | `/usr/share/doc/factoryctl/examples/` | reference copies of the session service's socket and service templates, with a `README` saying so. **`init units` does not read them:** it renders from the templates compiled into the binary, so a package file cannot change what a build's units say |
 
 **No folder is shipped in the `.deb`.** cargo-deb 3.8.0 cannot ship empty directories, so the
-`tmpfiles.d` file makes all four, which means `dpkg -S` does not name them. The credentials folder
+`tmpfiles.d` file makes all five, which means `dpkg -S` does not name them. The credentials folder
 needs its group to exist before it is made, which `postinst` arranges (sysusers first, then
 tmpfiles). An existing folder, such as an old `0700` credentials folder, is never widened by an
 upgrade: that stays `init credentials`' job, after its entry check.
@@ -258,8 +260,147 @@ number; a fix raises the patch number.
   releases change neither format. `factoryctl version --json` and `factoryctl info` show all three
   ([04](04-commands.md#factoryctl-version---json)).
 
-An upgrade replaces `/usr/bin/factoryctl` while a driver may be running. The running driver keeps the
-old binary in memory and is unaffected; the **guard** is started fresh for every tool call, so it
-switches to the new version at once. A release that changes the guard's rules or the config format
-should therefore be installed between builds, or at a planned stop (`factoryctl stop area <build>`). The release
-notes say when that applies.
+### Upgrading: stop every build first
+
+**Decided (2026-12-01).** An upgrade would replace `/usr/bin/factoryctl` under a running build: the
+**guard** is started fresh for every tool call, so it would switch to the new version at once and
+refuse configs the new version no longer reads, while the old driver, still in memory, could start new
+sessions under the old gate. So from 0.2.0 the package's `preinst` refuses an upgrade (and a
+reinstall) while any factoryctl driver or session runs:
+
+- every process whose executable is `/usr/bin/factoryctl` (or that file, since replaced) and whose
+  first argument not starting with `-` is `run` or `session` (`--color`'s separate value is skipped);
+- and, where systemd runs, every active `factoryctl-session-<build>@….service`; if `systemctl`
+  cannot answer, the upgrade is refused.
+
+It prints each one found (process id, user, `run` or `session` and the build name, or the unit)
+and exits 1; apt leaves the installed version as it was, and nothing is changed. Nothing else from a
+command line or from `systemctl` is printed, since anyone can put terminal escapes in a command line:
+a build name, user or unit made of other characters than a build name's (or too long) is shown as
+`?`. A first install is not checked. Before
+`apt upgrade`, stop every build, as its driver user:
+
+```
+factoryctl stop abort <build>
+systemctl --user stop factoryctl-driver@<build>    # for a background run
+```
+
+then upgrade, and start the builds again. The 0.1.0 package has no such check: the upgrade *from*
+0.1.0 is checked by the new package's `preinst`, so it applies already. The release's changelog entry
+repeats this.
+
+### Upgrading from 0.1.0 to 0.2.0
+
+0.2.0 changes what a build's config, its template and the server must hold. A 0.1.0 server that is
+upgraded without these steps is refused, never unguarded: a config 0.2.0 cannot load stops `run`,
+`doctor` and the guard (which then refuses every tool call), and a session is refused by its unit
+or the root step. Do them in this order; each was checked against 0.2.0's code. The release's
+changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats them.
+
+**Before `apt upgrade`** (0.1.0 still installed):
+
+1. **Stop every build** ([above](#upgrading-stop-every-build-first)); the new package's `preinst`
+   refuses the upgrade while a `run`, a `session` or an active session unit is found.
+2. **One build's config per server.** 0.2.0 runs only the build whose config is the only file in
+   `/etc/factoryctl/builds` (`several_builds`; `doctor`'s `one build` row): move the others' configs
+   out of the folder (keep them elsewhere).
+3. **Rename `[doctor] checks`.** 0.2.0 refuses a check whose name is not 1 to 40 characters of
+   `a-z`, `0-9` and `-` (`playwright browser` becomes `playwright-browser`), that takes one of
+   factoryctl's own row names (`claude login`, `gh login`, `signing`, `organisation policy`), or that
+   is given twice, and a check whose `fix` is more than one line or holds a control character
+   (`src/config/validate.rs`). 0.1.0 loads the new names too, so do this **before** the upgrade:
+   otherwise the config does not load after it, and the guard refuses every call until it is fixed.
+4. **Check the rest of the config against 0.2.0's new rules**, which 0.1.0 also accepts:
+   `[areas] issue_title_prefix` must follow every `{area}` with a character that is not a letter,
+   digit, `_` or `-` (such as `:`), and no area's expanded prefix may begin another's;
+   `[sessions] claude_args` may not hold `--bare` or `--input-format`; a `[home] read_only_binds`
+   source may not be `/` nor be, hold or lie in `/run`, `/var/run`, `/proc`, `/sys`, `/dev`, `/tmp`,
+   `/etc/factoryctl` or `/etc/claude-code`.
+
+**After `apt upgrade`**, before any build starts again:
+
+5. **The new required keys.** Add to the build's config (0.1.0 refuses them, so only now):
+   - `[gate] session_account`: the GitHub login of the sessions' token (the machine account), never
+     `[gate] owner`. A ruling counts as read only from a receipt this account posted.
+   - `[sessions] limit_wait_hours`: from 1 to 720, the most one area waits in all on usage limits,
+     outages and sign-in retries (fctest uses 192).
+   - `format = 2`. 0.2.0 refuses a `format = 1` config with one message naming these two keys
+     and `format = 2`.
+   - `[home] playwright_browsers_path`, only if the build uses Playwright (step 6).
+   Then `sudo factoryctl doctor <build>`'s `config` row must pass.
+6. **`PLAYWRIGHT_BROWSERS_PATH` leaves the template.** 0.1.0's docs set it in the template's
+   `.claude/settings.json` `env`; 0.2.0's root step refuses any `env` name there. Move the browsers to
+   a root-owned folder outside the build user's home (for example `/opt/ms-playwright`, nothing in it
+   writable by group or others), name it in `[home] playwright_browsers_path`, and step 9 writes it
+   into the session's unit as `PLAYWRIGHT_BROWSERS_PATH`. `doctor`'s `playwright browsers` row checks
+   it.
+7. **Trim the template** (setup's step "The template, and its first baseline", 12, or 13 when
+   the caches step is printed): as the driver user, `factoryctl stage config
+   <build>`, then in the staged copy leave in `.claude/settings.json` only `model` (a string), with no
+   `env` and no `enabledPlugins` (the build's managed settings enable `[guard] plugins`); in
+   `.claude.json` only `hasCompletedOnboarding` and `projects.<checkout>.hasTrustDialogAccepted`;
+   no other `.json` file directly in `.claude/` and no `.config/anthropic/`. Then `factoryctl accept
+   config <build>` (its root half needs the admin, as before). The root step refuses any other key,
+   naming it, never its value.
+8. **Claude Code from Anthropic's apt package, a tested version, held** (setup's step 7,
+   [07](07-build-server.md#claude-code)): 0.2.0 starts a session only when the installed `claude`
+   is one of the versions it was tested with (`factoryctl version` lists them; the `claude_version`
+   stop names the `sudo apt install claude-code=<version>` and `sudo apt-mark hold claude-code` to
+   run). Remove `/usr/local/bin/claude` (`sudo rm`) if 0.1.0's step put a copy there and nothing
+   else uses it: the session's `PATH` puts `/usr/local/bin` first. Naming `claude-code` in `apt
+   install` or `apt upgrade`, with or without `=<version>`, asks once and then changes it and drops
+   the hold (seen in a container, 2026-12-03): never name it without `=<version>` of a listed
+   version, and after any deliberate change hold it again, `sudo apt-mark hold claude-code`.
+9. **Each build's managed settings, then its units**, in that order (below): `sudo factoryctl init
+   settings <build>`, which writes the build's own managed settings, now with
+   `forceRemoteSettingsRefresh: true` (`doctor`'s `managed settings` row fails until it is run);
+   `sudo factoryctl init units <build>` (the units gain the settings' mount,
+   `RestrictNamespaces=~user`, the user-manager lines and `PLAYWRIGHT_BROWSERS_PATH`); then `sudo
+   systemctl daemon-reload`. Until then the build's sessions are refused. If 0.1.0's managed
+   settings step (its step 11) was run, also remove factoryctl's keys from the server's
+   `/etc/claude-code/managed-settings.json` by hand ([below](#each-builds-managed-settings)).
+10. **SSH: only the driver user, from `localhost`** (setup's step 5). 0.2.0's `doctor` `ssh` row
+    fails unless sshd provably turns the build user away (`AllowUsers` naming only
+    `<driver>@127.0.0.1`, `<driver>@::1` or `<driver>@localhost`, or sshd not installed); a 0.1.0
+    server needs that step before `doctor` passes. Run `factoryctl setup <build>` and follow step 5:
+    it looks first, keeps a copy and prints the line that puts it back.
+11. **User namespaces** (setup's step 11, the session units): the read-only look `sysctl
+    kernel.apparmor_restrict_unprivileged_userns` applies to a server already set up too. `= 1` is
+    expected; if it is 0 or missing, see [07](07-build-server.md#user-namespaces-stay-restricted)
+    before running a build. No `doctor` row checks it.
+12. **No user manager for the build user.** 0.2.0 stops before a session while the build user
+    lingers or `user@<uid>.service` is active (`user_manager`): `sudo loginctl disable-linger
+    <builder>`, then `sudo loginctl terminate-user <builder>` (`doctor`'s `lingering` row and
+    `run`'s `user manager` check say which).
+13. **`sudo factoryctl doctor <build>`**: every row passes, then start the build again.
+
+In a build already under way, every owner comment on an unbuilt area's issue is unread again under
+0.2.0, so it needs one finished session with a receipt; if someone else ever edited or deleted one
+of those comments, the run stops (`comments_changed`) until `factoryctl accept comments <build>
+<area>`.
+
+#### Each build's managed settings
+
+0.2.0 moves the guard's hook from the server's `/etc/claude-code/managed-settings.json` into each
+build's own file, mounted in its sessions only (0.2.0's Task 7,
+[06](06-safety.md#5-the-sessions-read-only-trusted-settings)). **Do not run setup's managed
+settings step on 0.1.0; install 0.2.0 first.** A server where 0.1.0's step ran needs, with no
+build running:
+
+1. `sudo factoryctl init settings <build>` for each build.
+2. `sudo factoryctl init units <build>` for each build, then `sudo systemctl daemon-reload`.
+3. `sudo factoryctl doctor <build>`.
+4. By hand, remove factoryctl's keys from `/etc/claude-code/managed-settings.json`, keeping any of
+   the admin's own (`doctor`'s `old settings` row says while the hook is still there). Nothing
+   removes them automatically.
+
+Until steps 1 and 2 are done, sessions are refused, never unguarded: a missing build file stops
+the unit (`226/NAMESPACE`), and an old unit without the mount is refused by the same-file check.
+The release's changelog entry repeats these steps.
+
+**Known limits, told with this release:** `limit_wait_hours` caps the minutes spent waiting, not
+the time sessions run, so a session that ends as an outage is not counted against
+`max_sessions` however long it ran (by design). And since Claude Code ends the same way
+when the organisation's settings cannot load and when the token is refused at that fetch, a revoked
+token is waited out as an outage, up to `limit_wait_hours`, before the run stops
+([06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).

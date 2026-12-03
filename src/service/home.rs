@@ -73,7 +73,7 @@ impl Tools<'_> {
 pub const SYSTEM_TOOLS: Tools<'static> = Tools {
     owner: 0,
     stop: "/",
-    claude: "/usr/local/bin/claude",
+    claude: crate::doctor::probe::CLAUDE,
     git: "/usr/bin/git",
     ssh: "/usr/bin/ssh",
     gh: "/usr/bin/gh",

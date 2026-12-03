@@ -6,10 +6,11 @@ mod common;
 use common::{FakeUsers, ScriptedRunner, healthy_users};
 use factoryctl::commands::{ColorChoice, Style};
 use factoryctl::config::BuildConfig;
-use factoryctl::doctor::probe::compare_versions;
+use factoryctl::doctor::probe::{self, compare_versions};
 use factoryctl::doctor::report::Report;
 use factoryctl::doctor::service::driver_rows;
 use factoryctl::doctor::sys::Sys;
+use factoryctl::service::home::{SYSTEM_TOOLS, check_tool_owned_by};
 use factoryctl::units::{render_service, render_socket};
 use std::cmp::Ordering;
 use std::fs;
@@ -21,11 +22,14 @@ const SOCKET_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39.socket";
 const SERVICE_UNIT: &str = "/etc/systemd/system/factoryctl-session-m39@.service";
 const SOCKET: &str = "/run/factoryctl/session-m39.sock";
 const CONFIG: &str = "/etc/factoryctl/builds/m39.toml";
-const MANAGED: &str = "/etc/claude-code/managed-settings.json";
+const MANAGED: &str = "/etc/factoryctl/claude-code/m39/managed-settings.json";
+const SETTINGS_DIR: &str = "/etc/factoryctl/claude-code/m39";
+/// The server's own managed settings, which no session sees any more: `old settings` looks.
+const SERVER_MANAGED: &str = "/etc/claude-code/managed-settings.json";
 /// Run by the socket row; checked as every program is before it runs.
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const TOOLS: [&str; 6] = [
-    "/usr/local/bin/claude",
+    "/usr/bin/claude",
     "/usr/bin/git",
     "/usr/bin/ssh",
     "/usr/bin/gh",
@@ -51,10 +55,11 @@ const GOOD_MANAGED: &str = r#"{
     ]
   },
   "allowManagedHooksOnly": true,
+  "forceRemoteSettingsRefresh": true,
   "autoMemoryEnabled": false,
   "syncClaudeAiPlugins": false,
   "disableClaudeAiConnectors": true,
-  "env": { "DISABLE_AUTOUPDATER": "1" },
+  "env": { "DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1" },
   "allowManagedMcpServersOnly": true,
   "allowedMcpServers": [{ "serverName": "github" }],
   "enabledPlugins": { "superpowers@claude-plugins-official": true }
@@ -175,14 +180,18 @@ impl World {
         self.file(SERVICE_UNIT, &self.rendered_service(credentials), 0o644);
     }
     fn claude(&mut self, out: &str) {
-        self.runner
-            .answer("/usr/local/bin/claude --version", 0, out);
+        self.runner.answer("/usr/bin/claude --version", 0, out);
     }
     fn git_argv(&self) -> String {
         format!(
             "/usr/bin/git config --file {} --get safe.bareRepository",
             self.at("/etc/gitconfig").display()
         )
+    }
+    /// This build's `[guard] plugins`, in the config doctor is given and the installed one.
+    fn plugins(&mut self, list: &[&str]) {
+        self.cfg.plugins = list.iter().map(|p| p.to_string()).collect();
+        self.file(CONFIG, &config_with_plugins(list), 0o644);
     }
     fn managed(&self, edit: impl FnOnce(&mut serde_json::Value)) {
         let mut v: serde_json::Value = serde_json::from_str(GOOD_MANAGED).unwrap();
@@ -200,10 +209,27 @@ impl World {
             now: time::OffsetDateTime::now_utc(),
             uid: 1001,
         };
+        self.rows_on(&sys)
+    }
+    /// What the driver's own probe (the one `run` and the driver use) answers on this world.
+    fn driver_probe(&self) -> Result<Option<String>, String> {
+        let env = |_: &str| None;
+        let sys = Sys {
+            root: self.root.path(),
+            owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
+            runner: &self.runner,
+            env: &env,
+            now: time::OffsetDateTime::now_utc(),
+            uid: 1001,
+        };
+        factoryctl::driver::claude_version_in(&sys)
+    }
+    fn rows_on(&self, sys: &Sys) -> (String, bool) {
         let mut buf = Vec::new();
         let failed = {
             let mut r = Report::new(&mut buf, Style::resolve(ColorChoice::Never, false, None));
-            driver_rows(&sys, &self.cfg, &mut r);
+            driver_rows(sys, &self.cfg, &mut r);
             r.failed()
         };
         (String::from_utf8(buf).unwrap(), failed)
@@ -222,7 +248,8 @@ fn dirs(root: &Path, p: &str) {
     }
 }
 
-const ROWS: [&str; 8] = [
+const ROWS: [&str; 11] = [
+    "one build",
     "units",
     "socket",
     "template",
@@ -230,6 +257,8 @@ const ROWS: [&str; 8] = [
     "tools",
     "claude version",
     "managed settings",
+    "settings folder",
+    "old settings",
     "git system config",
 ];
 
@@ -290,7 +319,7 @@ fn units_differ_names_line() {
         &[
             "factoryctl-session-m39@.service",
             "the installed unit differs from what factoryctl renders for this config: reinstall \
-             it (factoryctl setup prints how)",
+             it with sudo factoryctl init units m39 (factoryctl setup prints how)",
         ],
     );
     assert!(
@@ -298,6 +327,57 @@ fn units_differ_names_line() {
         "{out}"
     );
     assert!(out.contains(&format!("rendered, line {n}: {old}")), "{out}");
+}
+
+/// Task 10: an installed unit from before the namespace line fails `units`, naming the reinstall.
+#[test]
+fn unit_without_the_namespace_line_fails() {
+    let w = World::new();
+    let rendered = w.rendered_service(&all_ids());
+    assert!(rendered.contains("RestrictNamespaces=~user\n"));
+    let old = rendered.replace("RestrictNamespaces=~user\n", "");
+    w.file(SERVICE_UNIT, &old, 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "units",
+        &[
+            "factoryctl-session-m39@.service",
+            "sudo factoryctl init units m39",
+        ],
+    );
+    assert!(out.contains(": RestrictNamespaces=~user"), "{out}");
+}
+
+/// Task 17: an installed unit without any one of the three lines that keep a session from user
+/// managers, the system bus and other processes fails `units`, naming the line and the reinstall.
+#[test]
+fn unit_without_them_fails() {
+    for line in [
+        "TemporaryFileSystem=/run/user:ro\n",
+        "InaccessiblePaths=-/run/dbus\n",
+        "PrivatePIDs=yes\n",
+    ] {
+        let w = World::new();
+        let rendered = w.rendered_service(&all_ids());
+        assert!(rendered.contains(line), "{line}");
+        w.file(SERVICE_UNIT, &rendered.replace(line, ""), 0o644);
+        let (out, failed) = w.rows();
+        assert!(failed, "{line}");
+        assert_fail(
+            &out,
+            "units",
+            &[
+                "factoryctl-session-m39@.service",
+                "sudo factoryctl init units m39",
+            ],
+        );
+        assert!(
+            out.contains(&format!(": {}", line.trim_end())),
+            "{line}: {out}"
+        );
+    }
 }
 
 #[test]
@@ -385,6 +465,63 @@ fn template_writable_fails() {
     let (out, failed) = w.rows();
     assert!(failed);
     assert_fail(&out, "template", &["templates/m39", "writable"]);
+}
+
+/// `playwright browsers` (the owner, 2026-12-02): no row when `home.playwright_browsers_path` is
+/// absent; with it, a pass for a folder all root's and not writable by group or others, and a
+/// failure (with the fix) for anything in it a session could change, or a missing folder.
+#[test]
+fn playwright_browsers_row() {
+    let (out, _) = World::new().rows();
+    assert!(!out.contains("playwright browsers"), "{out}");
+    let mut w = World::new();
+    w.cfg.home.playwright_browsers_path = Some("/opt/ms-playwright".into());
+    w.install_service(&all_ids());
+    w.dir("/opt/ms-playwright/chromium-1", 0o755);
+    w.file("/opt/ms-playwright/chromium-1/chrome", "x", 0o755);
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "✓ playwright browsers: /opt/ms-playwright"),
+        "{out}"
+    );
+    // A link inside passes; a link out (an M39 move) fails, naming it (Fix round 2, I3).
+    symlink("chrome", w.at("/opt/ms-playwright/chromium-1/shell")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    w.dir("/home/builder/.cache/ms-playwright/chromium-1140", 0o755);
+    symlink(
+        w.at("/home/builder/.cache/ms-playwright/chromium-1140"),
+        w.at("/opt/ms-playwright/chromium-1140"),
+    )
+    .unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "playwright browsers",
+        &[
+            "/opt/ms-playwright/chromium-1140 is a link to",
+            "whose text leaves the folder",
+        ],
+    );
+    fs::remove_file(w.at("/opt/ms-playwright/chromium-1140")).unwrap();
+    w.chmod("/opt/ms-playwright/chromium-1/chrome", 0o757);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "playwright browsers",
+        &[
+            "/opt/ms-playwright/chromium-1/chrome is writable by group or others",
+            "sudo chown -R root:root /opt/ms-playwright",
+        ],
+    );
+    assert!(!out.contains(&w.root.path().display().to_string()), "{out}");
+    fs::remove_dir_all(w.at("/opt/ms-playwright")).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "playwright browsers", &["does not exist"]);
 }
 
 #[test]
@@ -501,43 +638,54 @@ fn tool_group_writable_fails() {
     assert_fail(&out, "tools", &["/usr/bin/git", "writable"]);
 }
 
+/// Only a tested version passes the row, equal as a string; any other, older or newer, fails
+/// with the install line. A record left by 0.1.0's `accept claude-version` is ignored and named
+/// with a `!`.
 #[test]
 fn claude_old_fails() {
+    let install = format!(
+        "sudo apt install claude-code={}",
+        factoryctl::claude_version::newest().apt
+    );
     let mut w = World::new();
     w.claude("2.1.200 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(&out, "claude version", &["2.1.200", "2.1.295"]);
+    assert_fail(&out, "claude version", &["2.1.200", "2.1.330", &install]);
 
     w.claude("2.1.330 (Claude Code)\n");
     let (out, _) = w.rows();
     assert_pass(&out, "claude version");
+    assert!(!out.contains("! claude version"), "{out}");
 
-    // Newer than the tested version and not accepted: a failure, not a warning (D4).
+    // Newer than the tested version: a failure, naming the install line, not acceptance.
     w.claude("2.1.400 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(failed, "{out}");
     assert_fail(
         &out,
         "claude version",
-        &["2.1.400", "2.1.330", "accept claude-version"],
+        &["2.1.400", "2.1.330", &install, "apt-mark hold claude-code"],
     );
+    assert!(!out.contains("accept claude-version <"), "{out}");
 
-    // Accepted for this build: passes; a newer one than accepted fails again.
+    // An old acceptance record for it: still a failure, and a `!` naming the record.
     w.file("/etc/factoryctl/claude-version/m39", "2.1.400\n", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["2.1.400", &install]);
+    assert!(
+        out.lines().any(|l| l.starts_with("! claude version: ")
+            && l.contains("/etc/factoryctl/claude-version/m39")
+            && l.contains("ignored")),
+        "{out}"
+    );
+    // With the tested version the row passes, and the `!` stays until the record goes.
+    w.claude("2.1.330 (Claude Code)\n");
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
     assert_pass(&out, "claude version");
-    w.claude("2.1.401 (Claude Code)\n");
-    let (out, failed) = w.rows();
-    assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["2.1.401", "2.1.400"]);
-
-    // A record that is there but is not a version fails the row.
-    w.file("/etc/factoryctl/claude-version/m39", "latest\n", 0o644);
-    let (out, failed) = w.rows();
-    assert!(failed, "{out}");
-    assert_fail(&out, "claude version", &["not one version line"]);
+    assert!(out.contains("! claude version: "), "{out}");
 
     assert_eq!(compare_versions("2.1.10", "2.1.9"), Some(Ordering::Greater));
     assert_eq!(compare_versions("2.1.9", "2.1.10"), Some(Ordering::Less));
@@ -549,20 +697,81 @@ fn claude_old_fails() {
     assert_eq!(compare_versions("", "2.1.9"), None);
 }
 
+/// A pre-release goes through the real parsing to the exact match: doctor's row, and the
+/// driver's probe (`run`'s and the driver's check), name it, the tested list and the install line.
+#[test]
+fn claude_pre_release_is_named() {
+    let list = factoryctl::claude_version::tested_list();
+    let install = factoryctl::claude_version::install_line();
+    let mut w = World::new();
+    w.claude("2.1.331-beta (Claude Code)\n");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "claude version", &["2.1.331-beta", &list, &install]);
+    let got = w.driver_probe();
+    assert_eq!(got, Ok(Some("2.1.331-beta".to_string())));
+    let e = factoryctl::claude_version::allowed("2.1.331-beta").unwrap_err();
+    assert!(
+        e.contains("2.1.331-beta") && e.contains(&list) && e.contains(&install),
+        "{e}"
+    );
+}
+
+/// An answer that is no version, or nothing at all, still fails, naming the install line; never
+/// a pass.
 #[test]
 fn claude_not_a_version_fails() {
-    let mut w = World::new();
-    w.claude("Claude Code\n");
+    let install = factoryctl::claude_version::install_line();
+    for answer in ["Claude Code\n", "latest\n", "\n", "   \n", ""] {
+        let mut w = World::new();
+        w.claude(answer);
+        // A record left by 0.1.0 is named with a `!` even when the version cannot be read.
+        w.file("/etc/factoryctl/claude-version/m39", "99.0.0\n", 0o644);
+        let (out, failed) = w.rows();
+        assert!(failed, "{answer:?}: {out}");
+        assert_fail(&out, "claude version", &[&install]);
+        assert!(!out.contains("✓ claude version"), "{answer:?}: {out}");
+        assert!(out.contains("! claude version: "), "{answer:?}: {out}");
+        if let Ok(Some(v)) = w.driver_probe() {
+            assert!(
+                factoryctl::claude_version::allowed(&v).is_err(),
+                "{answer:?}"
+            );
+        }
+    }
+}
+
+/// A copy of Claude Code at /usr/local/bin/claude (where 0.1.0's step put it): a `!`, since the
+/// session's `PATH` puts /usr/local/bin first (review R1-17). A link there counts too.
+#[test]
+fn local_bin_claude_warns() {
+    let w = World::new();
+    w.dir("/usr/local/bin", 0o755);
+    w.file("/usr/local/bin/claude", "x", 0o755);
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    assert_pass(&out, "tools");
+    assert_warn(
+        &out,
+        "tools",
+        &[
+            "/usr/local/bin/claude",
+            "sudo rm /usr/local/bin/claude",
+            "PATH",
+        ],
+    );
+    std::fs::remove_file(w.at("/usr/local/bin/claude")).unwrap();
+    std::os::unix::fs::symlink("/nowhere", w.at("/usr/local/bin/claude")).unwrap();
     let (out, _) = w.rows();
-    assert_fail(&out, "claude version", &["/usr/local/bin/claude --version"]);
+    assert_warn(&out, "tools", &["/usr/local/bin/claude"]);
 }
 
 #[test]
 fn claude_cannot_run_fails() {
     let mut w = World::new();
     w.runner.error(
-        "/usr/local/bin/claude --version",
-        "/usr/local/bin/claude did not finish in 15 s",
+        "/usr/bin/claude --version",
+        "/usr/bin/claude did not finish in 15 s",
     );
     let (out, _) = w.rows();
     assert_fail(&out, "claude version", &["did not finish in 15 s"]);
@@ -665,6 +874,53 @@ fn managed_mcp_unlisted_server_fails() {
 }
 
 #[test]
+fn managed_force_remote_settings_refresh_missing_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v.as_object_mut()
+            .unwrap()
+            .remove("forceRemoteSettingsRefresh");
+    });
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["forceRemoteSettingsRefresh", "true"],
+    );
+}
+
+/// Only the JSON `true` passes: a string or a number does not (review Minor 1).
+#[test]
+fn managed_force_remote_settings_refresh_not_a_bool_fails() {
+    for value in [serde_json::json!("true"), serde_json::json!(1)] {
+        let w = World::new();
+        w.managed(|v| {
+            v["forceRemoteSettingsRefresh"] = value.clone();
+        });
+        let (out, _) = w.rows();
+        assert_fail(
+            &out,
+            "managed settings",
+            &["forceRemoteSettingsRefresh", "true"],
+        );
+    }
+}
+
+#[test]
+fn managed_force_remote_settings_refresh_false_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v["forceRemoteSettingsRefresh"] = serde_json::json!(false);
+    });
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["forceRemoteSettingsRefresh", "true"],
+    );
+}
+
+#[test]
 fn managed_mcp_only_missing_fails() {
     let w = World::new();
     w.managed(|v| {
@@ -692,6 +948,29 @@ fn managed_autoupdater_missing_fails() {
         "managed settings",
         &["env.DISABLE_AUTOUPDATER", "\"1\""],
     );
+}
+
+#[test]
+fn doctor_requires_disable_updates() {
+    for edit in [
+        (|v: &mut serde_json::Value| {
+            v["env"].as_object_mut().unwrap().remove("DISABLE_UPDATES");
+        }) as fn(&mut serde_json::Value),
+        |v| v["env"]["DISABLE_UPDATES"] = serde_json::json!("0"),
+    ] {
+        let w = World::new();
+        w.managed(edit);
+        let (out, _) = w.rows();
+        assert_fail(
+            &out,
+            "managed settings",
+            &[
+                "env.DISABLE_UPDATES",
+                "\"1\"",
+                "sudo factoryctl init settings",
+            ],
+        );
+    }
 }
 
 #[test]
@@ -728,7 +1007,15 @@ fn managed_missing_fails() {
     let w = World::new();
     fs::remove_file(w.at(MANAGED)).unwrap();
     let (out, _) = w.rows();
-    assert_fail(&out, "managed settings", &[MANAGED, "does not exist"]);
+    assert_fail(
+        &out,
+        "managed settings",
+        &[
+            MANAGED,
+            "does not exist",
+            "sudo factoryctl init settings m39",
+        ],
+    );
 }
 
 #[test]
@@ -787,84 +1074,168 @@ fn managed_disable_all_hooks_fails() {
     assert!(!failed, "{out}");
 }
 
+/// The file must be readable by others: the root step's rule, so doctor never shows a ✓ where
+/// the session would be refused. Being in the file's group is not enough.
 #[test]
-fn managed_not_readable_by_build_user_fails() {
+fn managed_not_readable_by_others_fails() {
     let mut w = World::new();
-    // The file's group (the test's) is factoryctl-drivers, which builder is not in.
     w.chmod(MANAGED, 0o640);
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(&out, "managed settings", &[MANAGED, "builder", "read"]);
-    // The same mode passes when the file's group is one the build user is in.
+    assert_fail(
+        &out,
+        "managed settings",
+        &[MANAGED, "readable by others", "init settings m39"],
+    );
     let my_gid = nix::unistd::getgid().as_raw();
     for g in &mut w.users.groups {
         if g.1 == my_gid {
             g.2.push("builder".into());
         }
     }
-    let (out, _) = w.rows();
-    assert_pass(&out, "managed settings");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "managed settings", &[MANAGED, "readable by others"]);
 }
 
-/// The build user must reach the file, not only read it: every folder from / down to it must
-/// be searchable by it. `/etc/claude-code` at 0700 root's (here the test's, a group builder is
-/// not in) hides a readable file.
+/// Every folder from / down to the build's settings must be searchable by others, as the root
+/// step requires: a folder only its group can search fails, whoever is in the group.
 #[test]
-fn managed_folder_closed_to_build_user_fails() {
-    let w = World::new();
-    w.chmod("/etc/claude-code", 0o700);
+fn managed_folder_closed_to_others_fails() {
+    let mut w = World::new();
+    w.chmod("/etc/factoryctl/claude-code", 0o710);
+    let my_gid = nix::unistd::getgid().as_raw();
+    for g in &mut w.users.groups {
+        if g.1 == my_gid {
+            g.2.push("builder".into());
+        }
+    }
     let (out, failed) = w.rows();
     assert!(failed);
     assert_fail(
         &out,
         "managed settings",
-        &[
-            "/etc/claude-code cannot be searched",
-            "builder",
-            "0700",
-            MANAGED,
-        ],
+        &["/etc/factoryctl/claude-code cannot be searched", "0710"],
     );
-    // Searchable by the group only: passes once builder is in that group, not before.
-    w.chmod("/etc/claude-code", 0o710);
-    let (out, failed) = w.rows();
-    assert!(failed);
-    assert_fail(&out, "managed settings", &["/etc/claude-code", "0710"]);
-    let mut w = w;
-    let my_gid = nix::unistd::getgid().as_raw();
-    for g in &mut w.users.groups {
-        if g.1 == my_gid {
-            g.2.push("builder".into());
-        }
-    }
-    let (out, failed) = w.rows();
-    assert!(!failed, "{out}");
-    assert_pass(&out, "managed settings");
 }
 
-/// A link on the way to the managed settings is a `✗`, never followed.
+/// A link on the way to the build's settings is a `✗`, never followed.
 #[test]
 fn managed_folder_link_fails() {
     let w = World::new();
-    fs::rename(w.at("/etc/claude-code"), w.at("/etc/claude-code-real")).unwrap();
-    symlink(w.at("/etc/claude-code-real"), w.at("/etc/claude-code")).unwrap();
+    fs::rename(w.at(SETTINGS_DIR), w.at("/etc/factoryctl/claude-code/real")).unwrap();
+    symlink(w.at("/etc/factoryctl/claude-code/real"), w.at(SETTINGS_DIR)).unwrap();
     let (out, failed) = w.rows();
     assert!(failed);
-    assert_fail(
-        &out,
-        "managed settings",
-        &["/etc/claude-code, on the way to", "is a link"],
-    );
+    assert_fail(&out, "managed settings", &[SETTINGS_DIR, "is a link"]);
 }
 
-/// The test's root stands for `/`: closed to the build user, nothing under it is reached.
+/// The test's root stands for `/`: closed to others, nothing under it is reached.
 #[test]
-fn managed_root_closed_to_build_user_fails() {
+fn managed_root_closed_to_others_fails() {
     let w = World::new();
     w.chmod("/", 0o750);
     let (out, _) = w.rows();
     assert_fail(&out, "managed settings", &["/ cannot be searched", "0750"]);
     w.chmod("/", 0o755);
+}
+
+/// The build's folder holds its file alone: any other entry, a hidden one included, fails
+/// `settings folder`, naming it.
+#[test]
+fn settings_folder_other_entry_fails() {
+    let w = World::new();
+    let (out, _) = w.rows();
+    assert_pass(&out, "settings folder");
+    w.file(&format!("{SETTINGS_DIR}/managed-mcp.json"), "{}", 0o644);
+    w.file(&format!("{SETTINGS_DIR}/.hidden"), "", 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "settings folder",
+        &[SETTINGS_DIR, ".hidden, managed-mcp.json"],
+    );
+}
+
+/// The server's own `/etc/claude-code/managed-settings.json`: a `!` when it still has the
+/// guard's hook or cannot be read, saying nothing is removed; nothing to say when it is missing
+/// or has no such hook.
+#[test]
+fn old_settings_rows() {
+    let w = World::new();
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    w.file(SERVER_MANAGED, "{}", 0o644);
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    w.file(SERVER_MANAGED, "{ not json", 0o644);
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    w.file(SERVER_MANAGED, GOOD_MANAGED, 0o644);
+    let (out, failed) = w.rows();
+    assert!(!failed, "a ! is not a failure: {out}");
+    assert_warn(
+        &out,
+        "old settings",
+        &[SERVER_MANAGED, "guard's hook", "nothing is removed"],
+    );
+    if !nix::unistd::getuid().is_root() {
+        w.chmod(SERVER_MANAGED, 0o000);
+        let (out, _) = w.rows();
+        assert_warn(
+            &out,
+            "old settings",
+            &[
+                SERVER_MANAGED,
+                "cannot be checked here",
+                "nothing is removed",
+            ],
+        );
+        // The server's file is not factoryctl's: no chown/chmod advice about it.
+        assert!(
+            !out.contains(&format!("chown root:root {SERVER_MANAGED}")),
+            "{out}"
+        );
+        assert!(!out.contains("Fix its permissions"), "{out}");
+        w.chmod(SERVER_MANAGED, 0o644);
+    }
+    // Owned by another user, or writable by others: still only looked at, never judged.
+    w.file(SERVER_MANAGED, "{}", 0o666);
+    let (out, _) = w.rows();
+    assert_pass(&out, "old settings");
+    // A link: not followed, and said so.
+    fs::remove_file(w.at(SERVER_MANAGED)).unwrap();
+    w.file("/elsewhere/server.json", GOOD_MANAGED, 0o644);
+    symlink(w.at("/elsewhere/server.json"), w.at(SERVER_MANAGED)).unwrap();
+    let (out, _) = w.rows();
+    assert_warn(
+        &out,
+        "old settings",
+        &[
+            SERVER_MANAGED,
+            "cannot be checked here: it is a link",
+            "nothing is removed",
+        ],
+    );
+}
+
+/// A 0.1.0 unit, without the mount of the build's settings, fails `units`.
+#[test]
+fn unit_without_the_settings_mount_fails() {
+    let w = World::new();
+    let old: String = w
+        .rendered_service(&all_ids())
+        .lines()
+        .filter(|l| !l.contains("/etc/claude-code") && !l.contains("missing source stops"))
+        .filter(|l| !l.contains("this build's own Claude Code managed settings"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(!old.contains("claude-code"), "{old}");
+    w.file(SERVICE_UNIT, &old, 0o644);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(&out, "units", &["factoryctl-session-m39@.service"]);
 }
 
 #[test]
@@ -889,7 +1260,7 @@ fn managed_mcp_list_missing_fails() {
 #[test]
 fn unverified_programs_are_not_run() {
     for (program, row) in [
-        ("/usr/local/bin/claude", "claude version"),
+        ("/usr/bin/claude", "claude version"),
         ("/usr/bin/git", "git system config"),
         (SYSTEMCTL, "socket"),
     ] {
@@ -937,8 +1308,8 @@ fn managed_with_plugins(w: &World, plugins: serde_json::Value) {
 
 #[test]
 fn plugins_exact_passes() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": true}));
     let (out, failed) = w.rows();
     assert_pass(&out, "managed settings");
@@ -947,8 +1318,8 @@ fn plugins_exact_passes() {
 
 #[test]
 fn plugin_missing_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true}));
     let (out, failed) = w.rows();
     assert!(failed);
@@ -957,8 +1328,8 @@ fn plugin_missing_fails() {
 
 #[test]
 fn plugin_extra_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(
         &w,
         serde_json::json!({"a@m": true, "b@m": true, "c@m": true}),
@@ -970,8 +1341,8 @@ fn plugin_extra_fails() {
 
 #[test]
 fn false_block_outside_union_passes() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "blocked@m": false}));
     let (out, failed) = w.rows();
     assert_pass(&out, "managed settings");
@@ -980,8 +1351,8 @@ fn false_block_outside_union_passes() {
 
 #[test]
 fn non_false_value_outside_union_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "x@m": "yes"}));
     let (out, failed) = w.rows();
     assert!(failed);
@@ -990,8 +1361,8 @@ fn non_false_value_outside_union_fails() {
 
 #[test]
 fn plugin_disabled_fails() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m", "b@m"]), 0o644);
+    let mut w = World::new();
+    w.plugins(&["a@m", "b@m"]);
     managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": false}));
     let (out, failed) = w.rows();
     assert!(failed);
@@ -1011,44 +1382,14 @@ fn enabled_plugins_absent_with_plugins_fails() {
 
 #[test]
 fn enabled_plugins_absent_and_none_configured_passes() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&[]), 0o644);
+    let mut w = World::new();
+    w.plugins(&[]);
     w.managed(|v| {
         v.as_object_mut().unwrap().remove("enabledPlugins");
     });
     let (out, failed) = w.rows();
     assert_pass(&out, "managed settings");
     assert!(!failed, "{out}");
-}
-
-#[test]
-fn union_over_builds() {
-    let w = World::new();
-    w.file(CONFIG, &config_with_plugins(&["a@m"]), 0o644);
-    w.file(
-        "/etc/factoryctl/builds/other.toml",
-        &config_with_plugins(&["b@m"]),
-        0o644,
-    );
-    managed_with_plugins(&w, serde_json::json!({"a@m": true}));
-    let (out, _) = w.rows();
-    assert_fail(&out, "managed settings", &["enabledPlugins", "b@m"]);
-    managed_with_plugins(&w, serde_json::json!({"a@m": true, "b@m": true}));
-    let (out, _) = w.rows();
-    assert_pass(&out, "managed settings");
-}
-
-#[test]
-fn builds_unreadable_fails_managed_settings() {
-    let w = World::new();
-    w.file("/etc/factoryctl/builds/broken.toml", "not = [toml", 0o644);
-    let (out, failed) = w.rows();
-    assert!(failed);
-    assert_fail(
-        &out,
-        "managed settings",
-        &["cannot read the builds' plugins"],
-    );
 }
 
 #[test]
@@ -1066,4 +1407,121 @@ fn service_rendered_from_config_credentials() {
                 && l.contains("LoadCredential=ssh-blazor")),
         "{out}"
     );
+}
+
+// ---- Claude Code comes from the apt package: /usr/bin/claude ----
+
+#[test]
+fn claude_path_is_the_apt_one() {
+    assert_eq!(probe::CLAUDE, "/usr/bin/claude");
+    assert_eq!(SYSTEM_TOOLS.claude, probe::CLAUDE);
+}
+
+#[test]
+fn tools_row_names_the_apt_path() {
+    let w = World::new();
+    fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(
+        &out,
+        "tools",
+        &["/usr/bin/claude", "sudo apt install claude-code"],
+    );
+}
+
+/// `/usr/bin/claude` as a link, as the package may install it: followed like every tool's link
+/// (`check_tool_owned_by`), by the tools row and the session's tool check alike.
+#[test]
+fn claude_link_rows() {
+    let link = |w: &World, target: &str| {
+        fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+        symlink(w.at(target), w.at("/usr/bin/claude")).unwrap();
+    };
+    let both = |w: &World| {
+        let (out, _) = w.rows();
+        let session = check_tool_owned_by(
+            &w.at("/usr/bin/claude"),
+            nix::unistd::getuid().as_raw(),
+            w.root.path(),
+        );
+        (out, session)
+    };
+
+    // A link to a binary in folders only its owner may write: passes.
+    let w = World::new();
+    w.dir("/opt/claude", 0o755);
+    w.file("/opt/claude/claude", "\x7fELF\x02\x01\x01\0", 0o755);
+    link(&w, "/opt/claude/claude");
+    let (out, session) = both(&w);
+    assert_pass(&out, "tools");
+    assert_eq!(session, Ok(()));
+
+    // A target in a folder writable by others: fails.
+    let w = World::new();
+    w.dir("/opt/claude", 0o777);
+    w.file("/opt/claude/claude", "\x7fELF\x02\x01\x01\0", 0o755);
+    w.chmod("/opt/claude", 0o777);
+    link(&w, "/opt/claude/claude");
+    let (out, session) = both(&w);
+    assert_fail(&out, "tools", &["/usr/bin/claude", "writable"]);
+    assert!(session.is_err());
+
+    // A target writable by others: fails.
+    let w = World::new();
+    w.dir("/opt/claude", 0o755);
+    w.file("/opt/claude/claude", "\x7fELF\x02\x01\x01\0", 0o757);
+    link(&w, "/opt/claude/claude");
+    let (out, session) = both(&w);
+    assert_fail(&out, "tools", &["/usr/bin/claude", "writable"]);
+    assert!(session.is_err());
+
+    // A chain longer than the limit: fails.
+    let w = World::new();
+    w.dir("/opt/claude", 0o755);
+    w.file("/opt/claude/real", "\x7fELF\x02\x01\x01\0", 0o755);
+    let mut prev = w.at("/opt/claude/real");
+    for i in 0..10 {
+        let at = w.at(&format!("/opt/claude/l{i}"));
+        symlink(&prev, &at).unwrap();
+        prev = at;
+    }
+    fs::remove_file(w.at("/usr/bin/claude")).unwrap();
+    symlink(&prev, w.at("/usr/bin/claude")).unwrap();
+    let (out, session) = both(&w);
+    assert_fail(&out, "tools", &["/usr/bin/claude", "links"]);
+    assert!(session.is_err());
+}
+
+/// One build per server in this release: `one build` fails with a second config of any kind,
+/// naming both files and what to do; a `.bak` file and a `README` are not configs.
+#[test]
+fn one_build_row() {
+    let w = World::new();
+    w.file("/etc/factoryctl/builds/m39.toml.bak", "x", 0o644);
+    w.file("/etc/factoryctl/builds/README", "x", 0o644);
+    let (out, failed) = w.rows();
+    assert_pass(&out, "one build");
+    assert!(!failed, "{out}");
+    for (name, text) in [("par.toml", common::FIXTURE), ("bad.toml", "[x")] {
+        let w = World::new();
+        w.file(&format!("/etc/factoryctl/builds/{name}"), text, 0o644);
+        let (out, failed) = w.rows();
+        assert!(failed, "{out}");
+        assert_fail(
+            &out,
+            "one build",
+            &[
+                "several build configs",
+                "m39.toml",
+                name,
+                "one build per server in this release: move the others out of /etc/factoryctl/builds",
+            ],
+        );
+    }
+    // The config swapped for another's.
+    let w = World::new();
+    fs::rename(w.at(CONFIG), w.at("/etc/factoryctl/builds/par.toml")).unwrap();
+    let (out, _) = w.rows();
+    assert_fail(&out, "one build", &["par.toml", "not m39's"]);
 }

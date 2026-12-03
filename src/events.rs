@@ -55,8 +55,17 @@ macro_rules! reason_enum {
 reason_enum!(SessionEndReason {
     Finished => "finished",
     UsageLimit => "usage_limit",
+    Service => "service",
+    Account => "account",
     Failed => "failed",
     Aborted => "aborted",
+});
+
+reason_enum!(WaitWhy {
+    UsageLimit => "usage_limit",
+    Service => "service",
+    Account => "account",
+    Github => "github",
 });
 
 reason_enum!(WaitReason {
@@ -67,6 +76,7 @@ reason_enum!(WaitReason {
     Changed => "changed",
     ChecksFailed => "checks_failed",
     MergeFailed => "merge_failed",
+    MergeUnknown => "merge_unknown",
 });
 
 reason_enum!(OwnerReason {
@@ -81,6 +91,16 @@ reason_enum!(OwnerReason {
     Config => "config",
     GithubError => "github_error",
     ClaudeVersion => "claude_version",
+    SeveralBuilds => "several_builds",
+    UserManager => "user_manager",
+    CommentsChanged => "comments_changed",
+    NoReceipt => "no_receipt",
+    IssueAmbiguous => "issue_ambiguous",
+    RulingsTooLong => "rulings_too_long",
+    ClaudeAccount => "claude_account",
+    SessionFailing => "session_failing",
+    SessionLogin => "session_login",
+    MergeRefused => "merge_refused",
 });
 
 impl OwnerReason {
@@ -123,8 +143,64 @@ impl OwnerReason {
                  build again."
             }
             OwnerReason::ClaudeVersion => {
-                "Test the installed Claude Code, then run `sudo factoryctl accept claude-version \
-                 <build>` or install the tested version."
+                "Only the Claude Code versions this factoryctl was tested with run (`factoryctl \
+                 version` lists them): install the newest tested one, `sudo apt install \
+                 claude-code=<version>` then `sudo apt-mark hold claude-code`, as the detail \
+                 names, then run the build again."
+            }
+            OwnerReason::SeveralBuilds => {
+                "Keep only this build's config: one build per server in this release, so move \
+                 the others out of /etc/factoryctl/builds (only when no build runs), then run \
+                 the build again."
+            }
+            OwnerReason::UserManager => {
+                "Turn the build user's lingering off (`sudo loginctl disable-linger <builder>`), \
+                 log out its logins and end its user manager (`sudo loginctl terminate-user \
+                 <builder>`), then run the build again."
+            }
+            OwnerReason::CommentsChanged => {
+                "Someone other than you changed or removed your comments (the detail names them): \
+                 if you did not expect it, look at what the session did and put the comment \
+                 right, then run `factoryctl accept comments <build> <area>` as the driver user, \
+                 then run the build again."
+            }
+            OwnerReason::NoReceipt => {
+                "Two finished sessions in a row left no valid receipt for your unread rulings: read \
+                 their logs (`factoryctl watch`, the session logs) to see why (often a runbook or \
+                 prompt step not followed), then run the build again."
+            }
+            OwnerReason::IssueAmbiguous => {
+                "More than one issue is the area's: close or retitle all but one, then run the \
+                 build again."
+            }
+            OwnerReason::RulingsTooLong => {
+                "Your unread rulings on the area's issue are too long to hand to a session (the \
+                 detail gives the size): edit them to make them shorter (deleting one stops the \
+                 run too, until `factoryctl accept comments <build> <area>`), then run the build \
+                 again."
+            }
+            OwnerReason::ClaudeAccount => {
+                "Claude Code's account or login refused the sessions (the detail names the error \
+                 and what to do): put it right, then run the build again. No session was used \
+                 for a short failure that did no work."
+            }
+            OwnerReason::SessionFailing => {
+                "Three sessions in a row failed within 3 minutes without doing any work: read \
+                 their logs (`factoryctl watch`, the session logs) and the checks the detail \
+                 names, put the cause right, then run the build again. The rest of the area's \
+                 sessions are kept."
+            }
+            OwnerReason::SessionLogin => {
+                "A login or key the sessions use was refused, failed, or could not be checked \
+                 after a session (the detail names the rows): run `factoryctl doctor <build>` \
+                 and put right what it names (a new token or key in the build's credentials), \
+                 then run the build again. Nothing was marked read, and the check is made again \
+                 first."
+            }
+            OwnerReason::MergeRefused => {
+                "GitHub refused the gate's merge twice for the same head (the detail gives \
+                 GitHub's message): look at the pull request and the branch's rules, put it \
+                 right, then run the build again."
             }
             OwnerReason::Unknown(_) => "",
         }
@@ -139,6 +215,7 @@ reason_enum!(RunEndReason {
     Interrupted => "interrupted",
     Owner => "owner",
     SessionsUsedUp => "sessions_used_up",
+    WaitUsedUp => "wait_used_up",
     Setup => "setup",
 });
 
@@ -157,6 +234,14 @@ pub enum Event {
         /// The folder links the tamper check accepted, by repository path; omitted when none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         folder_links: Vec<String>,
+        /// With the owner's unread rulings (0.2.0, Task 16): the whole request's bytes, line and
+        /// body, of the first try; omitted when none was sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_bytes: Option<u64>,
+        /// With rulings: the `SO_SNDBUF` the kernel gives a socket that asks for 196608
+        /// (R3-10); omitted when none was sent, or it cannot be told.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_buffer: Option<u64>,
     },
     SessionEnded {
         area: String,
@@ -197,6 +282,34 @@ pub enum Event {
     },
     /// `grant sessions` gave an area `count` more sessions.
     SessionsGranted { area: String, count: u32 },
+    /// A failed session is waited out (0.2.0, Task 11): `why` it ended, whether it was
+    /// `counted`, the limit's `kind` and when the wait ends (`until`) when known, and the
+    /// minutes of the area's cap left once the wait's first slice is charged.
+    SessionWaitStarted {
+        area: String,
+        session: u32,
+        why: WaitWhy,
+        counted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        left_minutes: u64,
+        /// For a `github` wait (0.2.0, Task 15): what could not be read or written; omitted
+        /// when empty.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// The wait is over: the loop starts again at its top. `notice_missed` when the wait's
+    /// start could not be notified.
+    SessionWaitEnded {
+        area: String,
+        why: WaitWhy,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        notice_missed: bool,
+    },
+    /// `grant wait` gave an area `hours` more of waiting on limits, outages and sign-in retries.
+    WaitGranted { area: String, hours: u32 },
     /// `accept config` asked for the build user's configuration to become the new baseline.
     ConfigAcceptRequested {},
     /// The session service's root step accepted the build user's configuration (these paths)
@@ -205,6 +318,19 @@ pub enum Event {
     /// An accept request was there after a session call, but the root step did not use it:
     /// the driver removed it, and `accept config` must be given again.
     ConfigAcceptWithdrawn {},
+    /// The owner edited these comments on the area's issue: each is now an unread ruling.
+    CommentsUpdated { area: String, ids: Vec<u64> },
+    /// `accept comments` accepted these changes (comment ids, deletion event ids, issue numbers
+    /// as `#<n>`).
+    CommentsAccepted { area: String, ids: Vec<String> },
+    /// The area was marked built, and these owner comments were not marked read: posted after
+    /// the gate's last read, or never read. `detail` says why none could be listed.
+    RulingsAfterMerge {
+        area: String,
+        ids: Vec<u64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +454,26 @@ pub fn read_events(path: &Path) -> io::Result<(Vec<Envelope>, usize)> {
     Ok((events, skipped))
 }
 
+/// `n` minutes as `<h> h <m> min`, or `<m> min` under an hour.
+pub fn minutes_text(n: u64) -> String {
+    match (n / 60, n % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn id_list(ids: &[u64]) -> String {
+    ids.iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn pr_text(pr: Option<u64>) -> String {
     pr.map(|n| format!(" (PR #{n})")).unwrap_or_default()
 }
@@ -379,13 +525,26 @@ pub fn render_text(e: &Envelope) -> String {
             session,
             log,
             folder_links,
+            request_bytes,
+            send_buffer,
         } => {
             let links = if folder_links.is_empty() {
                 String::new()
             } else {
                 format!(", folder links accepted: {}", folder_links.join(", "))
             };
-            format!("area {area}: session {session} started ({log}){links}")
+            let sent = match (request_bytes, send_buffer) {
+                (Some(r), Some(b)) => {
+                    format!(
+                        ", with the owner's unread rulings (a {r}-byte request, send buffer {b})"
+                    )
+                }
+                (Some(r), None) => format!(
+                    ", with the owner's unread rulings (a {r}-byte request, send buffer unknown)"
+                ),
+                _ => String::new(),
+            };
+            format!("area {area}: session {session} started ({log}){links}{sent}")
         }
         Event::SessionEnded {
             area,
@@ -439,6 +598,53 @@ pub fn render_text(e: &Envelope) -> String {
         Event::SessionsGranted { area, count } => {
             format!("area {area}: {count} more sessions granted")
         }
+        Event::SessionWaitStarted {
+            area,
+            session,
+            why,
+            counted,
+            kind,
+            until,
+            left_minutes,
+            detail,
+        } => {
+            let kind = kind.as_ref().map(|k| format!(" ({k})")).unwrap_or_default();
+            let until = until
+                .as_ref()
+                .map(|u| format!(" until {u}"))
+                .unwrap_or_default();
+            if *why == WaitWhy::Github {
+                return format!(
+                    "{when}  area {area}: GitHub could not be reached or was busy{}; waiting{until}, \
+                     {} of the area's waiting left",
+                    detail_text(detail),
+                    minutes_text(*left_minutes)
+                );
+            }
+            format!(
+                "area {area}: session {session} ended on {}{kind}, {}; waiting{until}, {} of the \
+                 area's waiting left",
+                why.as_str(),
+                if *counted { "counted" } else { "not counted" },
+                minutes_text(*left_minutes)
+            )
+        }
+        Event::SessionWaitEnded {
+            area,
+            why,
+            notice_missed,
+        } => format!(
+            "area {area}: the wait after {} is over{}",
+            why.as_str(),
+            if *notice_missed {
+                " (its start could not be notified)"
+            } else {
+                ""
+            }
+        ),
+        Event::WaitGranted { area, hours } => {
+            format!("area {area}: {hours} more hours of waiting on limits granted")
+        }
         Event::ConfigAcceptRequested {} => {
             "build user's configuration accepted, applies at the next session".to_string()
         }
@@ -448,6 +654,33 @@ pub fn render_text(e: &Envelope) -> String {
         Event::ConfigAcceptWithdrawn {} => {
             "the accept request was not used and was withdrawn: give `accept config` again"
                 .to_string()
+        }
+        Event::CommentsUpdated { area, ids } => format!(
+            "area {area}: you edited comment{} {}: unread until a session reads {}",
+            plural(ids.len()),
+            id_list(ids),
+            if ids.len() == 1 { "it" } else { "them" }
+        ),
+        Event::CommentsAccepted { area, ids } => {
+            format!("area {area}: comment changes accepted: {}", ids.join(", "))
+        }
+        Event::RulingsAfterMerge { area, ids, detail } => {
+            if ids.is_empty() {
+                format!(
+                    "area {area}: built; whether a ruling came after the gate's last read is not \
+                     known{}",
+                    detail_text(detail)
+                )
+            } else {
+                format!(
+                    "area {area}: built, but comment{} {} {} not read by a session (posted after \
+                     the gate's last read, or never read){}",
+                    plural(ids.len()),
+                    id_list(ids),
+                    if ids.len() == 1 { "was" } else { "were" },
+                    detail_text(detail)
+                )
+            }
         }
     };
     format!("{when}  {what}")

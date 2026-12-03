@@ -15,7 +15,7 @@ It is not run by hand.
 Run by Claude Code, from the managed settings, before every tool call: the hook that refuses what a session may not do.
 It is not run by hand.
 .PP
-They are described in docs/04\-commands.md of the factoryctl sources.
+They are described in /usr/share/doc/factoryctl/docs/04\-commands.md.
 .SH "EXIT STATUS"
 .TP
 \fB0\fR

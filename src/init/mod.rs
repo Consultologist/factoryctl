@@ -22,7 +22,7 @@ pub enum InitCommand {
     Units { build: String },
     Accounts { build: String },
     Credentials { build: String },
-    Settings,
+    Settings { build: String },
 }
 
 /// `init config file <build> <file>`: check the file with the loader `run` uses, then install it
@@ -34,6 +34,7 @@ pub fn config_file(
     confirm: &mut Confirm,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
+    install::refuse_other_builds(t, build, "Nothing was installed.")?;
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let text = read_input(file)?;
     config::parse_build(build, &text, file).map_err(|e| {
@@ -80,6 +81,8 @@ pub fn config_ask(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<Installed, String> {
+    // Before the first question: the admin is stopped at the mistake, not after answering.
+    install::refuse_other_builds(t, build, "Nothing was asked or installed.")?;
     let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
     let answers = ask::ask(build, input, out)?;
     let text = ask::render(build, &answers);
@@ -112,7 +115,18 @@ pub fn init_accounts_installed(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let cfg = install::load_installed_build(t, build)?;
-    accounts::init_accounts(&accounts::SystemAccounts, &cfg, confirm, out)
+    // Every other config, for the account rule across configs (E3). None while one build per
+    // server holds (`load_installed_build` refused them), but read, so the rule keeps holding
+    // when several builds return.
+    let dir = t.base.join("etc/factoryctl/builds");
+    let others = config::other_configs(&dir, build)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter_map(|f| f.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .map(|name| config::load_build(&dir, &name))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{e}. Nothing was changed."))?;
+    accounts::init_accounts(&accounts::SystemAccounts, &cfg, &others, confirm, out)
 }
 
 /// What the subcommand writes, named in the refusal for anyone but root (R1).
@@ -129,7 +143,11 @@ fn writes(cmd: &InitCommand) -> String {
         InitCommand::Credentials { build } => {
             format!("{}/{build}", crate::config::CREDENTIALS_ROOT)
         }
-        InitCommand::Settings => crate::doctor::probe::MANAGED_SETTINGS.to_string(),
+        InitCommand::Settings { build } => format!(
+            "{}/{build}/{}",
+            crate::session_settings::SETTINGS_ROOT,
+            crate::session_settings::SETTINGS_FILE
+        ),
         InitCommand::Units { build } => format!(
             "/etc/systemd/system/{} and {}",
             crate::doctor::probe::socket_unit(build),
@@ -157,12 +175,10 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
         | InitCommand::ConfigAsk { build }
         | InitCommand::Units { build }
         | InitCommand::Accounts { build }
-        | InitCommand::Credentials { build } => Some(build.clone()),
-        InitCommand::Settings => None,
+        | InitCommand::Credentials { build }
+        | InitCommand::Settings { build } => build.clone(),
     };
-    if let Some(build) = build
-        && !config::valid_name(&build)
-    {
+    if !config::valid_name(&build) {
         return fail(config::ConfigError::BadName { name: build }.to_string());
     }
     if !nix::unistd::getuid().is_root() {
@@ -226,18 +242,13 @@ pub fn init_main(cmd: InitCommand, choice: ColorChoice) -> ExitCode {
                 Err(e) => fail(e),
             };
         }
-        InitCommand::Settings => {
+        InitCommand::Settings { build } => {
             let mut confirm = if is_terminal {
                 Confirm::Ask(&mut input)
             } else {
                 Confirm::NoTerminal
             };
-            return match settings::init_settings(
-                &t,
-                &t.base.join("etc/factoryctl/builds"),
-                &mut confirm,
-                &mut std::io::stdout(),
-            ) {
+            return match settings::init_settings(&t, &build, &mut confirm, &mut std::io::stdout()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             };

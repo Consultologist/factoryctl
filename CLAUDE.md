@@ -9,10 +9,13 @@ repository: a list of areas done in order, each by Claude Code sessions on its o
 an integration branch by a **gate** only when it is safe, stopping for the owner when the work needs
 them. It replaces bash tooling that ran the first such build (Milestone 39 of Consultologist-Blazor).
 
-**Status (2026-11-28): plans 1, 2, 3a, 3b, 3c, 4a (`doctor`, `info`), 4b (`init`), 4c
+**Status (2026-12-03): plans 1, 2, 3a, 3b, 3c, 4a (`doctor`, `info`), 4b (`init`), 4c
 (`setup`), 4d (the deferred work settled) and 5 (the `.deb` and the packages repository) built and
-merged; next are the owner's steps to the first release (`v0.1.0`) in `docs/08-distribution.md`, then
-the first install on the server with the 4d note's server checks.** The
+merged, and `v0.1.0` released and published. The 0.2.0 plan is built on the branch `build-0.2.0`
+and reviewed, not yet merged: its Task 13 is built too (the pre-release checks run on 2026-12-03 on
+Claude Code 2.1.330, the version set to 0.2.0, config `format = 2`; the container's row 13 is to
+be run again by the owner with the new managed-settings key), and the upgrade from 0.1.0 follows
+`docs/08-distribution.md`'s "Upgrading from 0.1.0 to 0.2.0".** The
 design is in `docs/`; every point is marked **Decided** (agreed with the owner), **Proposed** (a
 recommendation) or **Open**. The work goes plan by plan: each is written with the
 `superpowers:writing-plans` skill into `docs/superpowers/plans/`, approved by the owner, then built
@@ -30,6 +33,7 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 4c | `setup` (**prints** the server's setup steps for the admin to run, never acts; values filled from the build's config or left as placeholders; each step names the `doctor` row that checks it); the config gains `[home] deploy_keys`, and `doctor`'s `deploy key <repo>` row uses its alias. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#29) (plan: `docs/superpowers/plans/2026-11-26-4c-setup.md`; tested in an Ubuntu 26.04 container on 2026-11-26, 190 of 190 rows) |
 | 4d | settling the deferred work: every config path absolute and an `[accounts]` table (the loader reads no account), `init accounts`, the credentials folders at `0710 root:factoryctl-drivers`, managed-settings drop-ins refused, `accept claude-version`, `stop abort` and the driver's SIGTERM/SIGINT (the session service ends `claude` when the driver hangs up), a private IPC and `/dev/shm` per session, `runbook`, and the carried fixes, messages and help texts. Tested in a container with systemd | built (subagent-driven), reviewed, merged (#31 design and plan, #32 build) (design: `docs/superpowers/specs/2026-11-26-4d-settle-design.md`; plan: `docs/superpowers/plans/2026-11-27-4d-settle.md`; tested in an Ubuntu 26.04 container on 2026-11-27, 233 rows pass and 1 skipped) |
 | 5 | the `.deb` (cargo-deb: the binary, the driver's user unit, man pages from `clap_mangen`, bash/zsh/fish completions from `clap_complete`, the group from `sysusers.d`, the folders from creation-only `tmpfiles.d` lines, a purge that keeps the admin's data unless a debconf question is answered yes); a package test in a fresh Ubuntu 26.04 on every pull request; the release workflow (a tag on `main` → a draft, the `.deb`, the binary, `SHA256SUMS`, then published); `setup`'s first step; and the separate public `Consultologist/packages` repository, which fetches the releases, checks them, signs the index and deploys `packages.consultologist.ai`. Licence `AGPL-3.0-or-later` | built (subagent-driven), reviewed, merged (#36 plan, #37 build; Consultologist/packages #1) (plan: `docs/superpowers/plans/2026-11-28-5-package-and-publish.md`; package test 26 of 26 rows, publish test 29 of 29, on 2026-11-28; the release and publish workflows have not run for real yet) |
+| 0.2.0 | Claude Code from Anthropic's apt package, tested versions only (`accept claude-version` turned off); each build's managed settings mounted in its own sessions only; one build per server; the SSH step, the tokens' permissions, the interaction limits, the signing key; user namespaces and user managers kept out of sessions; failed sessions counted and waited out (`[sessions] limit_wait_hours`, `grant wait`); the login a token reports, the template's reviewed keys only (`PLAYWRIGHT_BROWSERS_PATH` in the unit); the owner's rulings on every unbuilt area read, handed to the session on its stdin and marked read only from a receipt (`[gate] session_account`, `accept comments`); GitHub outages and the resumable step after a session; no upgrade while a build runs | built (subagent-driven), reviewed, not yet merged — Task 13 built (pre-release checks run 2026-12-03 on 2.1.330; row 13 to be rerun by the owner; package test `upgrade_from_0_1_0`) (design: `docs/superpowers/specs/2026-11-30-session-settings-design.md`; plan: `docs/superpowers/plans/2026-11-28-0.1.1-claude-from-apt.md`, named `0.1.1` so earlier notes still find it) |
 
 What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`. The newest is
 `TODO/2026-11-28-plan-5-carried.md`: the owner's steps to the first release (in full in
@@ -46,7 +50,7 @@ GitHub Enterprise.
 | `docs/` | the design: intent, approaches, the build model, commands, configuration, safety, the build server, distribution, moving M39 over, open questions. **The source of truth for what to build** |
 | `TODO/` | the build's weak spots found while running M39, and which belong to `factoryctl`; what each plan leaves for the next (`*-plan-<n>-carried.md`) |
 | `docs/superpowers/plans/` | the implementation plans, one per plan number, each approved by the owner before it was built |
-| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`, `state`, `events`, `notify`, `commands`, `fingerprint`, `service` (the session service: the root step, the wrapper, the exit line), `units`, `doctor` (the rows, the root half, the driver half under root, the probes `info` shares), `init` (the install path, the wizard, the units, the credentials folders, the managed settings), `setup` (the printed steps and their shell quoting), `claude_version` (the accepted-version record), `runbook` (the printed skeleton); every gate, guard and tamper rule has a table test |
+| `src/`, `tests/`, `Cargo.toml` | the code built so far: `config`, `protected`, `guard`, `github`, `gate`, `repo_checks`, `tamper`, `driver`, `session`, `state`, `events`, `notify`, `commands`, `fingerprint`, `service` (the session service: the root step, the wrapper, the exit line), `units`, `doctor` (the rows, the root half, the driver half under root, the probes `info` shares), `init` (the install path, the wizard, the units, the credentials folders, the managed settings), `setup` (the printed steps and their shell quoting), `claude_version` (the tested versions, 0.2.0), `runbook` (the printed skeleton), `session_settings` (each build's managed settings, 0.2.0), `user_manager` (the build user's lingering and user manager, 0.2.0); every gate, guard and tamper rule has a table test |
 | `TODO/v2/` | ideas for a second version (role users, a review stage, other shapes of work). **Not for v1:** v1 is the M39 shape |
 | `reference/m39/` | **frozen copies** of the M39 tooling being replaced (the driver, the guard and its settings, the runbook, the E2E script, the build config), with their provenance. Read-only |
 | `reference/vps-setup/` | **frozen copies** of the general server scripts, the generalised form of the M39-specific tooling and the first attempt to supersede it: the build helpers, the server check (the starting point for `doctor`), the repository cloning, the Playwright copy. Read-only |
@@ -70,12 +74,14 @@ Read in this order for context: `docs/README.md` → `docs/01-intent.md` → `do
 - **Subcommands, in the sentence form** (a command with more than one mode names it, no default
   mode; the build after the mode; value options as long flags only): `run background|foreground`,
   `log show|follow`, `watch text|raw`, `stop session|area|abort|clear|status`, `stage config`,
-  `accept config`, `accept claude-version` (root only), `grant sessions`, `list`, `status` (with
+  `accept config`, `accept comments` (the owner confirms a change to their comments by someone
+  else, 0.2.0), `grant sessions`, `grant wait` (an area's cap on waiting, 0.2.0), `list`, `status` (with
   `--json`), `rulings`, `events`, `init config ask|file` (a guided wizard), `init accounts`, `init
   units`, `init credentials`, `init settings` (all root only), `doctor` (checks), `setup`
   (**prints** instructions, never acts), `runbook` (**prints** a runbook skeleton, never acts), and
   `session` and `guard` (run by systemd and Claude Code, not people), `version` and `info`
-  ([04](docs/04-commands.md)). Standard options: `-h`/`--help`,
+  ([04](docs/04-commands.md)). `accept claude-version` is **off since 0.2.0**: it refuses for
+  everyone and writes nothing, since only the Claude Code versions a release was tested with run. Standard options: `-h`/`--help`,
   `-V`/`--version`, `--json` on every reporting command, `--color`, `NO_COLOR`; exit 2 for a usage
   error, 1 for a failure; no `--config` flag ([04](docs/04-commands.md#standard-options)).
 - **Config:** proposed TOML, **root-owned** in `/etc/factoryctl/builds/<build>.toml`, so a session cannot
@@ -160,7 +166,9 @@ placeholders (`<admin>`, `<builder>`, `<driver>`, `<host>`) as the design does; 
   `time` for GitHub's timestamps; `tempfile` in tests.
 - **GitHub through `gh api` (REST) as a child process,** never `gh pr`/`gh issue` or GraphQL, and no
   `--slurp` (paging is done in the code) ([02](docs/02-approaches.md)); tests use the scripted
-  `FakeGh`, never the network.
+  `FakeGh`, never the network. **The one exception** (0.2.0): the read of an issue's comments and
+  who edited or deleted them, one read-only `gh api graphql` query (`COMMENTS_QUERY`, sent only
+  through `Gh::comments_page`); any `errors` in its answer is a failed read.
 - **No `unwrap` or `expect` on input from outside the process** (GitHub's answers, files on disk,
   the config).
 - **CI actions are pinned to full commit SHAs:** the organisation requires it, and allows only

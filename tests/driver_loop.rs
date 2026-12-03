@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use common::FakeStarter;
-use factoryctl::commands::version::TESTED_CLAUDE_CODE;
+use factoryctl::claude_version::newest;
 use factoryctl::config::BuildConfig;
 use factoryctl::driver::{
     Driver, ProcProbe, ProcessProbe, RunEnd, Tamper, proc_processes, run_driver,
@@ -20,12 +20,13 @@ use factoryctl::events::{
     Envelope, Event, EventLog, OwnerReason, RunEndReason, SessionEndReason, read_events,
 };
 use factoryctl::gate::run::Clock;
-use factoryctl::github::fake::FakeGh;
+use factoryctl::github::fake::{FakeGh, comments_answer, first_page};
 use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
 use factoryctl::session::{
-    Accepted, Interrupt, SessionReply, SessionRun, SessionStarter, StartError,
+    Accepted, DoctorRun, Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun,
+    SessionStarter, StartError,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
 use factoryctl::tamper::TamperFailure;
@@ -51,6 +52,8 @@ struct FakeClock {
     /// came during the wait), and from the start when `interrupt_now` is set.
     interrupt: Cell<Option<Interrupt>>,
     interrupt_now: Cell<bool>,
+    /// The time sessions took (Task 11): on the monotonic clock as well as the wall clock.
+    ran: Cell<Duration>,
 }
 
 impl FakeClock {
@@ -61,16 +64,30 @@ impl FakeClock {
             on_sleep: RefCell::new(None),
             interrupt: Cell::new(None),
             interrupt_now: Cell::new(false),
+            ran: Cell::new(Duration::ZERO),
         }
     }
     fn sleeps(&self) -> Vec<Duration> {
         self.sleeps.borrow().clone()
+    }
+    /// Time passes, as in a session: both clocks move.
+    fn advance(&self, d: Duration) {
+        self.ran.set(self.ran.get() + d);
+        self.now
+            .set(self.now.get() + time::Duration::try_from(d).unwrap());
+    }
+    /// The wall clock alone jumps by `secs` (either way).
+    fn jump(&self, secs: i64) {
+        self.now.set(self.now.get() + time::Duration::seconds(secs));
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> OffsetDateTime {
         self.now.get()
+    }
+    fn monotonic(&self) -> Duration {
+        self.sleeps.borrow().iter().sum::<Duration>() + self.ran.get()
     }
     fn sleep(&self, d: Duration) {
         self.sleeps.borrow_mut().push(d);
@@ -89,26 +106,6 @@ impl Clock for FakeClock {
         } else {
             None
         }
-    }
-}
-
-/// `FakeGh`, with every `comments?since=<time>` query answered as `comments?since=*`: the
-/// time is the last session's start, which the loop picks.
-struct AnySince(FakeGh);
-
-fn any_since(path: &str) -> String {
-    const KEY: &str = "/comments?since=";
-    let Some(i) = path.find(KEY) else {
-        return path.to_string();
-    };
-    let rest = &path[i + KEY.len()..];
-    let tail = rest.find('&').map_or("", |j| &rest[j..]);
-    format!("{}{KEY}*{tail}", &path[..i])
-}
-
-impl Gh for AnySince {
-    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
-        self.0.call(method, &any_since(path), fields)
     }
 }
 
@@ -136,6 +133,7 @@ impl<T: Clone> Scripted<T> {
 struct FakeProbe(
     Scripted<Result<Vec<u32>, String>>,
     Scripted<Result<Option<String>, String>>,
+    Scripted<factoryctl::user_manager::Facts>,
 );
 
 impl ProcessProbe for FakeProbe {
@@ -146,7 +144,11 @@ impl ProcessProbe for FakeProbe {
     fn claude_version(&self) -> Result<Option<String>, String> {
         self.1
             .next()
-            .unwrap_or(Ok(Some(TESTED_CLAUDE_CODE.to_string())))
+            .unwrap_or(Ok(Some(newest().version.to_string())))
+    }
+    fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
+        assert_eq!(user, "builder");
+        self.2.next().unwrap_or_else(common::no_user_manager)
     }
 }
 
@@ -215,6 +217,7 @@ impl SessionStarter for Watching<'_> {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
@@ -236,10 +239,17 @@ impl SessionStarter for Watching<'_> {
                 f(self.paths);
             }
         }
-        self.inner.session(build, area, log, watch)
+        self.inner.session(build, area, rulings, log, watch)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> factoryctl::session::DoctorRun {
+        self.inner.doctor_watched(build, watch)
     }
 }
 
@@ -279,13 +289,98 @@ fn pr_no(area: &str) -> u64 {
 fn issue(cfg: &BuildConfig, area: &str, extra: &[&str]) -> Value {
     let mut labels = vec![json!({"name": cfg.labels.area})];
     labels.extend(extra.iter().map(|l| json!({"name": l})));
-    json!({"number": issue_no(area), "title": format!("M39 build, area {area}: the thing"), "labels": labels})
+    json!({"number": issue_no(area), "title": format!("M39 build, area {area}: the thing"), "labels": labels, "state": "open"})
 }
 
-/// The issue list's answers, one per `area_pass`, in order (the last repeats).
+/// The issue list's answers by how many sessions have run: the first before any, the second
+/// after the first, and so on (the last repeats). Every look and every `area_pass` reads it, so
+/// it changes with the sessions, not with the reads ([`Staged`]). Every issue in them has no
+/// comments, unless scripted before.
 fn issues(gh: &mut FakeGh, cfg: &BuildConfig, lists: Vec<Vec<Value>>) {
-    for list in lists {
-        gh.on(Method::Get, &issues_path(cfg), Ok(Value::Array(list)));
+    let mut seen = std::collections::BTreeSet::new();
+    for (stage, list) in lists.into_iter().enumerate() {
+        for i in &list {
+            if let Some(n) = i.get("number").and_then(Value::as_u64)
+                && seen.insert(n)
+                && !gh.has_comments(&first_page(n))
+            {
+                gh.on_comments(&first_page(n), Ok(comments_answer(vec![], vec![])));
+            }
+        }
+        gh.on(
+            Method::Get,
+            &format!("{}#{stage}", issues_path(cfg)),
+            Ok(Value::Array(list)),
+        );
+    }
+}
+
+/// `FakeGh`, answering the issue list as [`issues`] scripted it for the sessions run so far;
+/// a list scripted without a stage is answered as it is.
+struct Staged<'a> {
+    gh: &'a dyn Gh,
+    fake: &'a FakeGh,
+    sessions: &'a Cell<usize>,
+}
+
+impl Gh for Staged<'_> {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        if method == Method::Get && path.starts_with(&format!("{R}/issues?labels=")) {
+            for s in (0..=self.sessions.get()).rev() {
+                let key = format!("{path}#{s}");
+                if self.fake.has(Method::Get, &key) {
+                    return self.gh.call(method, &key, fields);
+                }
+            }
+        }
+        self.gh.call(method, path, fields)
+    }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        let key = factoryctl::github::fake::comments_key(vars);
+        for s in (0..=self.sessions.get()).rev() {
+            let staged = format!("{key}#{s}");
+            if self.fake.has_comments(&staged) {
+                return self.fake.comments_by_key(&staged);
+            }
+        }
+        self.gh.comments_page(vars)
+    }
+}
+
+/// A starter that counts its session calls in `sessions`.
+struct CountSessions<'a> {
+    inner: &'a dyn SessionStarter,
+    sessions: &'a Cell<usize>,
+}
+
+impl SessionStarter for CountSessions<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        let r = self.inner.session(build, area, rulings, log, watch);
+        self.sessions.set(self.sessions.get() + 1);
+        r
+    }
+    fn send_buffer(&self) -> Option<usize> {
+        self.inner.send_buffer()
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> factoryctl::session::DoctorRun {
+        self.inner.doctor_watched(build, watch)
     }
 }
 
@@ -345,11 +440,9 @@ fn gate(
             {"id": 1, "name": "test", "status": "completed", "conclusion": conclusion}
         ]})),
     );
-    gh.on(
-        Method::Get,
-        &format!("{R}/issues/{n}/comments?since=*&per_page=100&page=1"),
-        Ok(json!([])),
-    );
+    if !gh.has_comments(&first_page(n)) {
+        gh.on_comments(&first_page(n), Ok(comments_answer(vec![], vec![])));
+    }
     for m in merge {
         gh.on(Method::Put, &format!("{R}/pulls/{pr}/merge"), m);
     }
@@ -381,6 +474,8 @@ struct World {
     paths: StatePaths,
     clock: FakeClock,
     accepted: std::path::PathBuf,
+    /// The folder holding the build's config, `m39.toml`, and nothing else.
+    config_dir: std::path::PathBuf,
 }
 
 /// The M39 fixture with `areas` as its areas, its state folder created.
@@ -393,6 +488,7 @@ fn world(areas: &[&str]) -> World {
     paths.ensure().unwrap();
     World {
         accepted: tmp.path().join("claude-version"),
+        config_dir: tmp.path().join("etc"),
         _tmp: tmp,
         cfg,
         protected,
@@ -411,7 +507,11 @@ struct Parts {
 impl Parts {
     fn good() -> Parts {
         Parts {
-            probe: FakeProbe(Scripted::new(vec![]), Scripted::new(vec![])),
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
             tamper: FakeTamper(Scripted::new(vec![])),
             notifier: RecordingNotifier::default(),
         }
@@ -425,12 +525,21 @@ fn run(
     parts: &Parts,
     from: Option<&str>,
 ) -> RunEnd {
-    let gh = AnySince(gh);
     let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
-    let d = Driver {
+    let sessions = Cell::new(0);
+    let staged = Staged {
         gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
         clock: &w.clock,
-        starter,
+        starter: &starter,
         notifier: &parts.notifier,
         probe: &parts.probe,
         tamper: &parts.tamper,
@@ -439,8 +548,7 @@ fn run(
         paths: &w.paths,
         log: &log,
         mode: Mode::Foreground,
-        accepted_root: &w.accepted,
-        accepted_owner: nix::unistd::getuid().as_raw(),
+        config_dir: &w.config_dir,
     };
     run_driver(&d, from)
 }
@@ -549,6 +657,7 @@ fn session_then_merge() {
                 session,
                 log,
                 folder_links,
+                ..
             } => Some((area.clone(), *session, log.clone(), folder_links.clone())),
             _ => None,
         })
@@ -610,6 +719,7 @@ fn needs_owner_exits_3() {
                     Err(GhError {
                         status: Some(502),
                         message: "Bad Gateway".into(),
+                        kind: factoryctl::github::GhErrorKind::Other,
                     }),
                 );
             },
@@ -842,6 +952,9 @@ fn refused_exits_3_config_changed() {
 fn failed_session_waits() {
     let rows: Vec<(&str, Option<SessionRun>, i32)> = vec![
         ("exit 1", Some(exited(1)), 1),
+        // A session stopped from outside (`systemctl stop`, a shutdown): the wrapper exits
+        // 128 + the signal (Task 17, fix round 1), a failure, never `finished`.
+        ("exit 143", Some(exited(143)), 143),
         (
             "closed",
             Some(SessionRun {
@@ -897,6 +1010,70 @@ fn failed_session_waits() {
     }
 }
 
+/// One build per server in this release: a second config at the start of the run stops it for
+/// the owner (`several_builds`, exit 3) before GitHub is read or any session is counted.
+#[test]
+fn second_config_at_the_start_stops_for_the_owner() {
+    let w = world(&["07"]);
+    std::fs::copy(w.config_dir.join("m39.toml"), w.config_dir.join("par.toml")).unwrap();
+    let gh = FakeGh::new();
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(starter.calls().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SeveralBuilds);
+    assert!(
+        detail.contains("m39.toml") && detail.contains("par.toml"),
+        "{detail}"
+    );
+}
+
+/// The starter of a session during which the admin copies a second config in.
+struct CopyingConfig<'a> {
+    inner: FakeStarter,
+    dir: &'a Path,
+}
+
+impl SessionStarter for CopyingConfig<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        std::fs::copy(self.dir.join("m39.toml"), self.dir.join("par.toml")).unwrap();
+        self.inner.session(build, area, rulings, log, watch)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.inner.doctor_watched(build, watch)
+    }
+}
+
+/// E5: a config added while a run is under way stops it before the next session is counted.
+#[test]
+fn second_config_during_a_run_stops_before_the_next_session() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![], vec![]]);
+    let starter = CopyingConfig {
+        inner: FakeStarter::new(),
+        dir: &w.config_dir,
+    };
+    starter.inner.push_session(exited(1), &[]);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(starter.inner.calls().len(), 1);
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(owner_event(&w).0, OwnerReason::SeveralBuilds);
+}
+
 /// A stop written during the wait after a failed session takes effect after the wait.
 #[test]
 fn stop_after_wait() {
@@ -926,7 +1103,11 @@ fn stray_process_exits_3() {
         issues(&mut gh, &w.cfg, vec![vec![]]);
         let starter = FakeStarter::new();
         let parts = Parts {
-            probe: FakeProbe(Scripted::new(vec![answer]), Scripted::new(vec![])),
+            probe: FakeProbe(
+                Scripted::new(vec![answer]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
             ..Parts::good()
         };
         let got = run(&w, gh, &starter, &parts, None);
@@ -940,6 +1121,58 @@ fn stray_process_exits_3() {
             parts.tamper.0.calls(),
             0,
             "row {name}: tamper after the probe"
+        );
+    }
+}
+
+/// Task 17: before each session, the build user lingering or with a user manager running (or
+/// either that cannot be told) stops the run for the owner (`user_manager`), before the stray
+/// process check, naming the fix; nothing is started or counted.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    for (name, facts, words) in fail {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![facts]),
+            ),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::UserManager, "row {name}");
+        for word in words {
+            assert!(detail.contains(word), "row {name}: {detail} lacks {word}");
+        }
+        assert!(starter.calls().is_empty(), "row {name}");
+        assert_eq!(used(&w, "07"), 0, "row {name}");
+        assert_eq!(parts.probe.0.calls(), 0, "row {name}: processes after it");
+    }
+    for (name, facts) in pass {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![facts]),
+            ),
+            ..Parts::good()
+        };
+        let _ = run(&w, gh, &starter, &parts, None);
+        assert!(parts.probe.2.calls() >= 1, "row {name}");
+        assert!(
+            !starter.calls().is_empty(),
+            "row {name}: no session started"
         );
     }
 }
@@ -1026,7 +1259,6 @@ fn events_in_order() {
         vec![
             vec![],
             vec![issue(&w.cfg, "07", &[])],
-            vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])],
             vec![
                 issue(&w.cfg, "07", &[&w.cfg.labels.built]),
                 issue(&w.cfg, "08", &[]),
@@ -1035,6 +1267,7 @@ fn events_in_order() {
     );
     gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
     gate_passes(&mut gh, &w.cfg, "08", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     starter.push_session(exited(0), &[]);
@@ -1107,8 +1340,9 @@ fn from_unknown_area_exits_5() {
     );
 }
 
-/// A merge that failed is given one poll and one more pass before a session: a merge that went
-/// through but failed in transport is then repaired, not given a session.
+/// A merge call that failed (here GitHub's own refusal, of kind `Other`) is given one poll and
+/// one fresh pass, never a session (0.2.0, Task 15): a merge that went through after all is then
+/// repaired.
 #[test]
 fn merge_failed_retried_once() {
     let w = world(&["07"]);
@@ -1121,6 +1355,7 @@ fn merge_failed_retried_once() {
         vec![Err(GhError {
             status: None,
             message: "timed out".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         })],
     );
     // The first pass reads the open PRs twice (area_pass, then the gate); the second pass
@@ -1154,9 +1389,10 @@ fn merge_failed_retried_once() {
     );
 }
 
-/// A merge that fails twice gets a session.
+/// A merge refused twice for the same head stops for the owner (0.2.0, Task 15, decision 18):
+/// one fresh pass between, and never a session because a merge failed.
 #[test]
-fn merge_failed_twice_gets_a_session() {
+fn merge_refused_twice_stops() {
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
     let mut gh = FakeGh::new();
@@ -1168,14 +1404,21 @@ fn merge_failed_twice_gets_a_session() {
         vec![Err(GhError {
             status: Some(405),
             message: "not mergeable".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         })],
     );
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     let got = run(&w, gh, &starter, &Parts::good(), None);
-    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
-    assert_eq!(starter.calls().len(), 1);
-    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert!(starter.calls().is_empty());
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::MergeRefused);
+    assert!(
+        detail.contains("not mergeable") && detail.contains("HTTP 405"),
+        "{detail}"
+    );
 }
 
 /// A failed notification is reported, never stops the run.
@@ -1821,7 +2064,8 @@ fn unreachable_socket_retried_once() {
     assert_eq!(starter.calls().len(), 2);
     assert_eq!(w.clock.sleeps(), [MINUTE]);
     assert_eq!(used(&w, "07"), 1);
-    assert_eq!(parts.probe.0.calls(), 2);
+    // Before each try, and the login check after the session (0.2.0, Task 15).
+    assert_eq!(parts.probe.0.calls(), 3);
     assert_eq!(parts.tamper.0.calls(), 2);
     let ended: Vec<String> = names(&w)
         .into_iter()
@@ -1870,6 +2114,7 @@ fn unreachable_socket_rechecks_before_the_retry() {
     let parts = Parts {
         probe: FakeProbe(
             Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![]),
             Scripted::new(vec![]),
         ),
         ..Parts::good()
@@ -2150,6 +2395,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
             &self,
             build: &str,
             area: &str,
+            rulings: &[Ruling],
             log: &Path,
             watch: &dyn Fn() -> Option<Interrupt>,
         ) -> Result<SessionRun, StartError> {
@@ -2158,10 +2404,13 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
                 .expect("the pipe's reader did not go away in time");
             *self.status_during.borrow_mut() =
                 Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
-            self.inner.session(build, area, log, watch)
+            self.inner.session(build, area, rulings, log, watch)
         }
         fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
             self.inner.doctor(build)
+        }
+        fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+            self.inner.doctor_watched(build, watch)
         }
     }
     let starter = AfterReaderGone {
@@ -2201,9 +2450,10 @@ fn claude_updated_mid_build_stops_for_owner() {
         probe: FakeProbe(
             Scripted::new(vec![]),
             Scripted::new(vec![
-                Ok(Some(TESTED_CLAUDE_CODE.to_string())),
+                Ok(Some(newest().version.to_string())),
                 Ok(Some("99.0.0".to_string())),
             ]),
+            Scripted::new(vec![]),
         ),
         ..Parts::good()
     };
@@ -2215,20 +2465,16 @@ fn claude_updated_mid_build_stops_for_owner() {
     assert_eq!(starter.calls().len(), 1, "no second session");
 }
 
-/// The check does not depend on `run`'s preflight: a newer version at the first session stops
-/// it, and an accepted one does not.
+/// The check does not depend on `run`'s preflight: a version not on the tested list at the
+/// first session stops it, a record left by 0.1.0's `accept claude-version` or not, and the
+/// detail names the install line.
 #[test]
 fn claude_version_checked_before_every_session() {
-    for (name, accepted, stops) in [("unaccepted", false, true), ("accepted", true, false)] {
+    for (name, record) in [("no record", false), ("old record", true)] {
         let w = world(&["07"]);
-        if accepted {
-            factoryctl::claude_version::write_accepted(
-                &w.accepted,
-                &w.cfg.name,
-                "99.0.0",
-                nix::unistd::getuid().as_raw(),
-            )
-            .unwrap();
+        if record {
+            std::fs::create_dir_all(&w.accepted).unwrap();
+            std::fs::write(w.accepted.join(&w.cfg.name), "99.0.0\n").unwrap();
         }
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
@@ -2237,11 +2483,20 @@ fn claude_version_checked_before_every_session() {
             probe: FakeProbe(
                 Scripted::new(vec![]),
                 Scripted::new(vec![Ok(Some("99.0.0".to_string()))]),
+                Scripted::new(vec![]),
             ),
             ..Parts::good()
         };
-        let _ = run(&w, gh, &starter, &parts, None);
-        assert_eq!(starter.calls().is_empty(), stops, "row {name}");
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        assert!(starter.calls().is_empty(), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeVersion, "row {name}");
+        assert!(
+            detail.contains(&format!("sudo apt install claude-code={}", newest().apt))
+                && !detail.contains("accept claude-version"),
+            "row {name}: {detail}"
+        );
     }
 }
 
@@ -2263,7 +2518,11 @@ fn claude_version_unknown_stops_for_owner() {
         issues(&mut gh, &w.cfg, vec![vec![]]);
         let starter = FakeStarter::new();
         let parts = Parts {
-            probe: FakeProbe(Scripted::new(vec![]), Scripted::new(vec![answer])),
+            probe: FakeProbe(
+                Scripted::new(vec![]),
+                Scripted::new(vec![answer]),
+                Scripted::new(vec![]),
+            ),
             ..Parts::good()
         };
         let got = run(&w, gh, &starter, &parts, None);
@@ -2290,9 +2549,10 @@ fn claude_version_changes_before_the_retry() {
         probe: FakeProbe(
             Scripted::new(vec![]),
             Scripted::new(vec![
-                Ok(Some(TESTED_CLAUDE_CODE.to_string())),
+                Ok(Some(newest().version.to_string())),
                 Ok(Some("99.0.0".to_string())),
             ]),
+            Scripted::new(vec![]),
         ),
         ..Parts::good()
     };
@@ -2448,6 +2708,7 @@ fn abort_cuts_every_wait_short() {
                 Err(GhError {
                     status: Some(502),
                     message: "Bad Gateway".into(),
+                    kind: factoryctl::github::GhErrorKind::Other,
                 }),
             );
         }),
@@ -2510,6 +2771,7 @@ fn abort_during_merge_retry() {
         vec![Err(GhError {
             status: Some(502),
             message: "Bad Gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
         })],
     );
     w.clock.interrupt.set(Some(Interrupt::Abort));
@@ -2551,7 +2813,7 @@ fn signal_at_loop_top() {
 
 /// `FakeGh`, counting the calls made after the first session started.
 struct CountingGh {
-    inner: AnySince,
+    inner: FakeGh,
     in_session: Cell<bool>,
     after: Cell<usize>,
 }
@@ -2559,7 +2821,7 @@ struct CountingGh {
 impl CountingGh {
     fn new(gh: FakeGh) -> Self {
         CountingGh {
-            inner: AnySince(gh),
+            inner: gh,
             in_session: Cell::new(false),
             after: Cell::new(0),
         }
@@ -2576,6 +2838,15 @@ impl Gh for CountingGh {
         }
         self.inner.call(method, path, fields)
     }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        if self.in_session.get() {
+            self.after.set(self.after.get() + 1);
+        }
+        self.inner.comments_page(vars)
+    }
 }
 
 /// A starter that marks `gh` as past the session once called.
@@ -2589,25 +2860,39 @@ impl SessionStarter for Marking<'_> {
         &self,
         build: &str,
         area: &str,
+        rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, log, watch);
+        let r = self.inner.session(build, area, rulings, log, watch);
         self.gh.in_session.set(true);
         r
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.inner.doctor_watched(build, watch)
+    }
 }
 
 fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts: &Parts) -> RunEnd {
     let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
     let marking = Marking { inner: starter, gh };
-    let d = Driver {
+    let sessions = Cell::new(0);
+    let staged = Staged {
         gh,
+        fake: &gh.inner,
+        sessions: &sessions,
+    };
+    let counted = CountSessions {
+        inner: &marking,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
         clock: &w.clock,
-        starter: &marking,
+        starter: &counted,
         notifier: &parts.notifier,
         probe: &parts.probe,
         tamper: &parts.tamper,
@@ -2616,8 +2901,7 @@ fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts:
         paths: &w.paths,
         log: &log,
         mode: Mode::Foreground,
-        accepted_root: &w.accepted,
-        accepted_owner: nix::unistd::getuid().as_raw(),
+        config_dir: &w.config_dir,
     };
     run_driver(&d, None)
 }
@@ -2659,6 +2943,7 @@ fn abort_never_hides_a_merge() {
                 Err(GhError {
                     status: Some(502),
                     message: "Bad Gateway".into(),
+                    kind: factoryctl::github::GhErrorKind::Other,
                 }),
             );
             gate_passes(gh, cfg, "07", vec![merged_ok()]);
@@ -2682,6 +2967,7 @@ fn abort_never_hides_a_merge() {
                 Err(GhError {
                     status: Some(502),
                     message: "Bad Gateway".into(),
+                    kind: factoryctl::github::GhErrorKind::Other,
                 }),
             );
         }),
@@ -2714,4 +3000,4328 @@ fn abort_never_hides_a_merge() {
         );
         assert!(starter.calls().is_empty(), "row {name}");
     }
+}
+
+// ---- 0.2.0, Task 14: rulings are read by exact comment and a receipt, never by time ----
+
+use factoryctl::github::fake::{
+    comment as gq_comment, deletion as gq_deletion, edited as gq_edited,
+};
+use factoryctl::state::after::{self as after_file, AfterSession, Snapshot};
+use factoryctl::state::comments::{AreaRecord, Known, Record};
+
+/// A call `FakeGh` logged: method, path, fields.
+type GhCall = (Method, String, Vec<(String, String)>);
+
+/// The owner's ruling on area 07's issue (#47).
+const RULING: u64 = 101;
+
+fn ruling() -> Value {
+    gq_comment(RULING, Some("owner"), "Use the second design.")
+}
+
+/// The session account's receipt for `ids`, at `head`.
+fn receipt(id: u64, head: &str, ids: &str) -> Value {
+    gq_comment(
+        id,
+        Some("session-bot"),
+        &format!("Done.\nfactoryctl receipt: area 07 head {head} rulings {ids}\n"),
+    )
+}
+
+/// Area 07's comments after `stage` sessions.
+fn comments_at(gh: &mut FakeGh, stage: usize, comments: Vec<Value>, deletions: Vec<Value>) {
+    gh.on_comments(
+        &format!("{}#{stage}", first_page(47)),
+        Ok(comments_answer(comments, deletions)),
+    );
+}
+
+/// The area branch's head on GitHub.
+fn branch_head(gh: &mut FakeGh, sha: Option<&str>) {
+    let path = format!("{R}/git/ref/heads/m39-area-07");
+    match sha {
+        Some(s) => gh.on(Method::Get, &path, Ok(json!({"object": {"sha": s}}))),
+        None => gh.on(
+            Method::Get,
+            &path,
+            Err(GhError {
+                status: Some(404),
+                message: "Not Found".into(),
+                kind: factoryctl::github::GhErrorKind::Other,
+            }),
+        ),
+    };
+}
+
+/// Area 07 with an open issue and an open PR that passes every other rule; the owner's ruling
+/// on it from the start.
+fn ruled(w: &World) -> FakeGh {
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![ruling()], vec![]);
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    gh
+}
+
+/// Whether a merge was called.
+fn merged(gh_calls: &[GhCall]) -> bool {
+    gh_calls
+        .iter()
+        .any(|(m, p, _)| *m == Method::Put && p.ends_with("/merge"))
+}
+
+fn wait_reasons(w: &World) -> Vec<String> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::GateWaiting { reason, .. } => Some(reason.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `run`, keeping the `FakeGh` for its calls.
+fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts) -> RunEnd {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh,
+        fake: gh,
+        sessions: &sessions,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
+        clock: &w.clock,
+        starter: &starter,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    run_driver(&d, None)
+}
+
+/// Only a session that finished can mark a ruling read: after one that failed, was refused,
+/// closed, aborted, or whose driver died, the gate holds the PR it would otherwise merge
+/// (`ruling_unread`), in the same run and after a restart, though each left a log and a valid
+/// receipt. After `Exited(0)` with a valid receipt it merges. The clock, an hour or ten years
+/// ahead or behind, changes nothing.
+#[test]
+fn only_a_finished_session_reads_a_ruling() {
+    let endings: Vec<(&str, SessionReply)> = vec![
+        ("exit 1", SessionReply::Exited(1)),
+        ("exit 143", SessionReply::Exited(143)),
+        ("exit -1", SessionReply::Exited(-1)),
+        ("refused", SessionReply::Refused("changed".into())),
+        ("late refused", SessionReply::LateRefused("no".into())),
+        ("closed", SessionReply::Closed),
+        ("stop abort", SessionReply::Interrupted(Interrupt::Abort)),
+    ];
+    let offsets: [i64; 5] = [0, 3600, -3600, 10 * 365 * 86400, -10 * 365 * 86400];
+    for (name, reply) in endings {
+        for offset in offsets {
+            let mut w = world(&["07"]);
+            w.cfg.sessions.max_sessions = 1;
+            w.clock
+                .now
+                .set(w.clock.now() + time::Duration::seconds(offset));
+            let mut gh = ruled(&w);
+            comments_at(
+                &mut gh,
+                1,
+                vec![ruling(), receipt(200, HEAD, "101")],
+                vec![],
+            );
+            let starter = FakeStarter::new();
+            starter.push_session(
+                SessionRun {
+                    reply: reply.clone(),
+                    accepted: None,
+                },
+                &["{\"type\":\"result\"}"],
+            );
+            let first = run_keep(&w, &gh, &starter, &Parts::good());
+            assert!(
+                !merged(&gh.calls()),
+                "{name} {offset}: merged in the same run"
+            );
+            // A restart: the step after the session (when its file was kept) marks nothing.
+            let gh2 = {
+                let mut g = ruled(&w);
+                comments_at(&mut g, 0, vec![ruling(), receipt(200, HEAD, "101")], vec![]);
+                g
+            };
+            let second = run_keep(&w, &gh2, &FakeStarter::new(), &Parts::good());
+            assert!(
+                !merged(&gh2.calls()),
+                "{name} {offset}: merged after a restart ({first:?}, {second:?})"
+            );
+            assert!(
+                wait_reasons(&w).contains(&"ruling_unread".to_string()),
+                "{name} {offset}: {:?}",
+                names(&w)
+            );
+            assert!(!w.paths.after_session().exists(), "{name} {offset}");
+        }
+    }
+    // The driver killed while the session ran: its file has no exit.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        0,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    after_file::save(
+        &w.paths,
+        &AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                owner: vec![Known {
+                    id: RULING,
+                    body: "Use the second design.".into(),
+                    last_edited_at: None,
+                    edits: vec![],
+                    read: false,
+                }],
+                all_ids: vec![RULING],
+            },
+            exit: None,
+        },
+    )
+    .unwrap();
+    // Its session was counted before it started: the area's one session is used.
+    let mut c = Counts::default();
+    c.record_session("07");
+    c.save(&w.paths).unwrap();
+    run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert!(!merged(&gh.calls()), "driver killed: merged");
+    assert!(!w.paths.after_session().exists(), "{:?}", events(&w));
+    // Exited(0) with a valid receipt: merged.
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        1,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(merged(&gh.calls()));
+}
+
+/// A saved exit of 0 found at the next start is a finished session: with a valid receipt the
+/// ruling is read, and the area merges without another session.
+#[test]
+fn saved_exit_0_marks_at_the_next_start() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        0,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    after_file::save(
+        &w.paths,
+        &AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                owner: vec![Known {
+                    id: RULING,
+                    body: "Use the second design.".into(),
+                    last_edited_at: None,
+                    edits: vec![],
+                    read: false,
+                }],
+                all_ids: vec![RULING],
+            },
+            exit: Some(0),
+        },
+    )
+    .unwrap();
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(starter.calls().is_empty());
+    assert!(merged(&gh.calls()));
+    assert!(!w.paths.after_session().exists());
+}
+
+/// The snapshot and the exit are saved: during the session the file holds the area, the session
+/// number, the owner's comments and every comment id, and no exit; the record is saved before
+/// the session is counted.
+#[test]
+fn saved_before_use() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let gh = ruled(&w);
+    struct Peek<'a> {
+        paths: &'a StatePaths,
+        seen: RefCell<Option<(AfterSession, Record)>>,
+    }
+    impl SessionStarter for Peek<'_> {
+        fn session(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[Ruling],
+            _: &Path,
+            _: &dyn Fn() -> Option<Interrupt>,
+        ) -> Result<SessionRun, StartError> {
+            *self.seen.borrow_mut() = Some((
+                after_file::load(self.paths).unwrap().unwrap(),
+                Record::load(self.paths).unwrap(),
+            ));
+            Ok(exited(1))
+        }
+        fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {
+            Err("no".into())
+        }
+        fn doctor_watched(&self, _: &str, _: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+            common::fixture_rows_pass()
+        }
+    }
+    let peek = Peek {
+        paths: &w.paths,
+        seen: RefCell::new(None),
+    };
+    run_keep(&w, &gh, &peek, &Parts::good());
+    let (after, record) = peek.seen.borrow().clone().unwrap();
+    assert_eq!(after.area, "07");
+    assert_eq!(after.session, 1);
+    assert_eq!(after.exit, None);
+    assert_eq!(after.snapshot.issue, Some(47));
+    assert_eq!(after.snapshot.all_ids, [RULING]);
+    assert_eq!(after.snapshot.unread(), [RULING]);
+    assert_eq!(record.area("07").comments[0].id, RULING);
+    assert!(!record.area("07").comments[0].read);
+}
+
+/// A ruling posted after the snapshot is held, even when the receipt names it.
+#[test]
+fn a_ruling_after_the_snapshot_is_held() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        1,
+        vec![
+            ruling(),
+            gq_comment(150, Some("owner"), "And one more thing."),
+            receipt(200, HEAD, "101,150"),
+        ],
+        vec![],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert!(!merged(&gh.calls()));
+    let record = Record::load(&w.paths).unwrap();
+    let read: Vec<(u64, bool)> = record
+        .area("07")
+        .comments
+        .iter()
+        .map(|k| (k.id, k.read))
+        .collect();
+    assert_eq!(read, [(RULING, true), (150, false)]);
+}
+
+/// Each change that stops (an edit by another account, a recorded comment gone with and without
+/// an event, a deletion by another account, the issue replaced or closed), found at the start,
+/// in a pass, before a session or after one (with a valid receipt): no session and no merge,
+/// exit 3 `comments_changed`, and the same after a restart. A missing comment or an issue in
+/// doubt is read again twice, a minute apart, first.
+#[test]
+fn a_changed_comment_stops() {
+    type Rows = Vec<(&'static str, Vec<Value>, Vec<Value>, Vec<Value>, usize)>;
+    let forged = gq_edited(
+        RULING,
+        Some("owner"),
+        "Use the first design.",
+        Some("2026-11-23T13:00:00Z"),
+        &[("e1", Some("owner")), ("e2", Some("bot"))],
+    );
+    let rows: Rows = vec![
+        (
+            "edited by another account",
+            vec![forged.clone()],
+            vec![],
+            vec![issue_v(47, true)],
+            0,
+        ),
+        ("gone, no event", vec![], vec![], vec![issue_v(47, true)], 2),
+        (
+            "gone, an event naming the owner",
+            vec![],
+            vec![gq_deletion("D1", Some("owner"), Some("owner"))],
+            vec![issue_v(47, true)],
+            2,
+        ),
+        (
+            "gone, an event naming another account",
+            vec![],
+            vec![gq_deletion("D1", Some("bot"), Some("owner"))],
+            vec![issue_v(47, true)],
+            0,
+        ),
+        (
+            "a deletion by nobody named",
+            vec![ruling()],
+            vec![gq_deletion("D1", None, Some("owner"))],
+            vec![issue_v(47, true)],
+            0,
+        ),
+        (
+            "the issue replaced",
+            vec![],
+            vec![],
+            vec![issue_v(49, true)],
+            2,
+        ),
+        (
+            "the issue closed",
+            vec![ruling()],
+            vec![],
+            vec![issue_v(47, false)],
+            2,
+        ),
+    ];
+    for (name, comments, deletions, list, rereads) in rows {
+        // Found after a session that finished with a valid receipt.
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 2;
+        let mut gh = FakeGh::new();
+        comments_at(&mut gh, 0, vec![ruling()], vec![]);
+        let mut after = comments.clone();
+        after.push(receipt(200, HEAD, "101"));
+        comments_at(&mut gh, 1, after, deletions.clone());
+        gh.on_comments(
+            &format!("{}#1", first_page(49)),
+            Ok(comments_answer(vec![], vec![])),
+        );
+        issues(&mut gh, &w.cfg, vec![vec![], list.clone()]);
+        gh.on(
+            Method::Get,
+            &format!("{}#0", issues_path(&w.cfg)),
+            Ok(json!([issue_v(47, true)])),
+        );
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        branch_head(&mut gh, Some(HEAD));
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::CommentsChanged, "{name}");
+        assert!(!merged(&gh.calls()), "{name}: merged");
+        assert_eq!(starter.calls().len(), 1, "{name}: a second session");
+        assert_eq!(
+            w.clock.sleeps(),
+            vec![MINUTE; rereads],
+            "{name}: the re-reads"
+        );
+        // The step's file is kept: the next run does the step again, and stops again, with
+        // nothing saved.
+        assert!(w.paths.after_session().exists(), "{name}");
+        let record_before = std::fs::read(w.paths.comments()).unwrap();
+        let mut gh2 = FakeGh::new();
+        comments_at(&mut gh2, 0, comments.clone(), deletions.clone());
+        gh2.on_comments(
+            &format!("{}#0", first_page(49)),
+            Ok(comments_answer(vec![], vec![])),
+        );
+        issues(&mut gh2, &w.cfg, vec![list.clone()]);
+        let starter2 = FakeStarter::new();
+        let got = run_keep(&w, &gh2, &starter2, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}: restart");
+        assert!(
+            starter2.calls().is_empty() && !merged(&gh2.calls()),
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(w.paths.comments()).unwrap(),
+            record_before,
+            "{name}"
+        );
+    }
+}
+
+/// Area 07's issue `n`, open or closed.
+fn issue_v(n: u64, open: bool) -> Value {
+    json!({"number": n, "title": "M39 build, area 07: the thing", "labels": [{"name": "m39-area"}],
+           "state": if open { "open" } else { "closed" }})
+}
+
+/// The change found at the run's start, in the first look: no session, no merge; on a built
+/// area nothing stops.
+#[test]
+fn a_changed_comment_stops_at_the_start_not_when_built() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let mut gh = FakeGh::new();
+    comments_at(
+        &mut gh,
+        0,
+        vec![gq_edited(
+            RULING,
+            Some("owner"),
+            "x",
+            Some("t"),
+            &[("e1", Some("bot"))],
+        )],
+        vec![],
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::CommentsChanged);
+    assert!(
+        detail.contains("comment 101 was edited by bot")
+            && detail.contains("factoryctl accept comments m39 07"),
+        "{detail}"
+    );
+    assert!(starter.calls().is_empty() && !merged(&gh.calls()));
+    // Built: not watched, nothing stops, and the record of it is dropped.
+    let w2 = world(&["07"]);
+    record.save(&w2.paths).unwrap();
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![], vec![]);
+    issues(
+        &mut gh,
+        &w2.cfg,
+        vec![vec![issue(&w2.cfg, "07", &[&w2.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w2.cfg, "07");
+    let got = run_keep(&w2, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(Record::load(&w2.paths).unwrap().areas.is_empty());
+}
+
+/// The owner's own edit (one that withdraws the ruling included) does not stop: it is unread,
+/// notified once (`comments_updated`), holds the merge until a session leaves a receipt for it.
+#[test]
+fn the_owners_own_edits_do_not_stop() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let withdrawn = gq_edited(
+        RULING,
+        Some("owner"),
+        "Withdrawn: ignore this ruling.",
+        Some("2026-11-23T13:00:00Z"),
+        &[("e1", Some("owner")), ("e2", Some("owner"))],
+    );
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![withdrawn.clone()], vec![]);
+    comments_at(
+        &mut gh,
+        1,
+        vec![withdrawn, receipt(200, HEAD, "101")],
+        vec![],
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1, "a session read it first");
+    assert!(merged(&gh.calls()));
+    let updated: Vec<_> = events(&w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::CommentsUpdated { area, ids } => Some((area, ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updated, [("07".to_string(), vec![RULING])], "notified once");
+    assert_eq!(wait_reasons(&w), ["ruling_unread"]);
+    let notes = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        notes
+            .iter()
+            .any(|(_, m)| m.contains("you edited comment 101")),
+        "{notes:?}"
+    );
+}
+
+/// No unread ruling: a finished session needs no receipt, and the area merges.
+#[test]
+fn no_unread_ruling_needs_no_receipt() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gh.on_comments(
+        &first_page(47),
+        Ok(comments_answer(
+            vec![gq_comment(5, Some("bot"), "hi")],
+            vec![],
+        )),
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+}
+
+/// Two finished sessions in a row that left no receipt although one was needed stop the run
+/// (`no_receipt`) where the next session would start; a failed session between them changes
+/// nothing; each missing receipt is read again twice, a minute apart, first.
+#[test]
+fn the_second_missing_receipt_stops() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    // Receipts that do not count: a stranger's, and one for another head.
+    let stranger = gq_comment(
+        201,
+        Some("someone"),
+        &format!("factoryctl receipt: area 07 head {HEAD} rulings 101"),
+    );
+    comments_at(&mut gh, 1, vec![ruling(), stranger.clone()], vec![]);
+    comments_at(
+        &mut gh,
+        3,
+        vec![
+            ruling(),
+            stranger,
+            receipt(203, "1111111111111111111111111111111111111111", "101"),
+        ],
+        vec![],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(1), &[]);
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::NoReceipt);
+    assert_eq!(starter.calls().len(), 3);
+    assert!(!merged(&gh.calls()));
+    // Two re-reads per missing receipt, and the wait after the failed session.
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE, HOUR, MINUTE, MINUTE]);
+    // The stop comes after the pass: the gate was seen first.
+    let names = names(&w);
+    let stop = names.iter().position(|n| n == "stopped_for_owner").unwrap();
+    assert_eq!(names[stop - 1], "gate_waiting");
+}
+
+/// A label or a merge after the second missing receipt is seen first.
+#[test]
+fn a_label_after_the_second_missing_receipt_is_seen_first() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![issue(&w.cfg, "07", &[])],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![issue(&w.cfg, "07", &["needs-decision"])],
+        ],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::NeedsDecision);
+}
+
+/// A receipt or a head GitHub is slow to show is accepted on the second read.
+#[test]
+fn slow_receipt_and_head() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    // After the session: the look sees no receipt; the first re-read sees it.
+    let key = format!("{}#1", first_page(47));
+    gh.on_comments(&key, Ok(comments_answer(vec![ruling()], vec![])));
+    gh.on_comments(
+        &key,
+        Ok(comments_answer(
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        )),
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert!(merged(&gh.calls()));
+}
+
+/// An interrupted re-read is its own result: it saves nothing and the run obeys the stop.
+#[test]
+fn interrupted_reread() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let before = std::fs::read(w.paths.comments()).unwrap();
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![], vec![]);
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    w.clock.interrupt.set(Some(Interrupt::Abort));
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::StopAbort));
+    assert!(!names(&w).contains(&"stopped_for_owner".to_string()));
+    assert_eq!(std::fs::read(w.paths.comments()).unwrap(), before);
+}
+
+/// Every unbuilt area is watched, whatever is being built (decision 7): with area 02 being
+/// built, area 05's issue with a ruling replaced, closed, or its ruling edited by another
+/// account, found before the next session and after a failed one, stops the run.
+#[test]
+fn later_areas_are_watched() {
+    let five = |n: u64, open: bool| {
+        json!({"number": n, "title": "M39 build, area 05: later", "labels": [{"name": "m39-area"}],
+               "state": if open { "open" } else { "closed" }})
+    };
+    let rows: Vec<(&str, Value, Vec<Value>)> = vec![
+        ("replaced", five(60, true), vec![]),
+        (
+            "closed",
+            five(45, false),
+            vec![gq_comment(500, Some("owner"), "later ruling")],
+        ),
+        (
+            "its ruling edited by another account",
+            five(45, true),
+            vec![gq_edited(
+                500,
+                Some("owner"),
+                "x",
+                Some("t"),
+                &[("e1", Some("bot"))],
+            )],
+        ),
+    ];
+    for (name, later, comments) in rows {
+        let mut w = world(&["02", "05"]);
+        w.cfg.sessions.max_sessions = 3;
+        let mut gh = FakeGh::new();
+        gh.on_comments(
+            &format!("{}#0", first_page(45)),
+            Ok(comments_answer(
+                vec![gq_comment(500, Some("owner"), "later ruling")],
+                vec![],
+            )),
+        );
+        gh.on_comments(
+            &format!("{}#1", first_page(45)),
+            Ok(comments_answer(comments, vec![])),
+        );
+        gh.on_comments(&first_page(60), Ok(comments_answer(vec![], vec![])));
+        issues(&mut gh, &w.cfg, vec![vec![five(45, true)], vec![later]]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &[]);
+        starter.push_session(exited(1), &[]);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::CommentsChanged, "{name}");
+        assert!(detail.contains("area 05"), "{name}: {detail}");
+        assert_eq!(starter.calls(), [("m39".into(), "02".into())], "{name}");
+    }
+}
+
+/// The known limit (decision 7), pinned so a change shows: an issue made, ruled on and
+/// replaced within one session is never recorded, so it stops nothing.
+#[test]
+fn an_issue_swapped_within_one_session_is_not_seen() {
+    let mut w = world(&["02", "05"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    let five = json!({"number": 60, "title": "M39 build, area 05: swapped", "labels": [{"name": "m39-area"}], "state": "open"});
+    gh.on_comments(&first_page(60), Ok(comments_answer(vec![], vec![])));
+    issues(&mut gh, &w.cfg, vec![vec![], vec![five]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(1), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+}
+
+/// One issue per area (decision 17): a second matching issue, higher or lower, open or closed,
+/// stops the run at the first look (`issue_ambiguous`), naming the numbers.
+#[test]
+fn one_issue_per_area() {
+    for (name, list) in [
+        ("higher", vec![issue_v(47, true), issue_v(52, true)]),
+        ("lower", vec![issue_v(30, true), issue_v(47, true)]),
+        ("closed", vec![issue_v(47, true), issue_v(52, false)]),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![list]);
+        let starter = FakeStarter::new();
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::IssueAmbiguous, "{name}");
+        assert!(
+            detail.contains("close or retitle all but one"),
+            "{name}: {detail}"
+        );
+        assert!(starter.calls().is_empty(), "{name}");
+    }
+}
+
+/// A comment posted between the gate's read and the merge is reported, by id, in the notified
+/// `rulings_after_merge`.
+#[test]
+fn ruling_after_merge() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let mut gh = FakeGh::new();
+    let key = format!("{}#0", first_page(47));
+    // The start look, the pass's look, the gate; then the look after the merge.
+    for _ in 0..3 {
+        gh.on_comments(&key, Ok(comments_answer(vec![ruling()], vec![])));
+    }
+    gh.on_comments(
+        &key,
+        Ok(comments_answer(
+            vec![ruling(), gq_comment(102, Some("owner"), "Wait!")],
+            vec![],
+        )),
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let after: Vec<_> = events(&w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::RulingsAfterMerge { area, ids, .. } => Some((area, ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after, [("07".to_string(), vec![102])]);
+    let notes = parts.notifier.sent.lock().unwrap().clone();
+    assert!(notes.iter().any(|(_, m)| m.contains("102")), "{notes:?}");
+}
+
+/// The retry after an unreachable socket looks again and saves the new snapshot: a ruling
+/// posted between the two calls must be in the receipt too.
+#[test]
+fn the_retry_takes_a_new_snapshot() {
+    for (ids, merges) in [("101", false), ("101,150", true)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = ruled(&w);
+        let later = gq_comment(150, Some("owner"), "Also this.");
+        comments_at(&mut gh, 1, vec![ruling(), later.clone()], vec![]);
+        comments_at(
+            &mut gh,
+            2,
+            vec![ruling(), later, receipt(200, HEAD, ids)],
+            vec![],
+        );
+        let starter = FakeStarter::new();
+        starter.push_session_err("cannot connect to the session socket");
+        starter.push_session(exited(0), &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(merged(&gh.calls()), merges, "receipt naming {ids}");
+    }
+}
+
+/// The after-session table's rows for a session call that failed: two unreachable sockets, or a
+/// failure after connecting. The look runs after it, nothing is marked read (though a valid
+/// receipt is there), the step's file is cleared, and a restart marks nothing either.
+#[test]
+fn failed_connections_mark_nothing() {
+    for (name, twice) in [("two NotConnected", true), ("AfterConnect", false)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = ruled(&w);
+        comments_at(
+            &mut gh,
+            1,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        let starter = FakeStarter::new();
+        if twice {
+            starter.push_session_err("cannot connect");
+            starter.push_session_err("cannot connect");
+        } else {
+            starter.push_session_err_after("connection reset");
+        }
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::Config, "{name}");
+        // The stop was decided: it is emitted at once, and the step after the session is left
+        // owed for the next run (0.2.0, Task 15, review I1): no login check.
+        assert_eq!(starter.doctor_watched_count(), 0, "{name}");
+        assert!(
+            w.paths.after_session().exists(),
+            "{name}: the step is not owed"
+        );
+        let read: Vec<bool> = Record::load(&w.paths)
+            .unwrap()
+            .area("07")
+            .comments
+            .iter()
+            .map(|k| k.read)
+            .collect();
+        assert_eq!(read, [false], "{name}");
+        // A restart: the receipt is there, but marks nothing, and nothing merges.
+        let mut gh2 = ruled(&w);
+        comments_at(
+            &mut gh2,
+            0,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        let next = FakeStarter::new();
+        run_keep(&w, &gh2, &next, &Parts::good());
+        assert!(!merged(&gh2.calls()), "{name}: merged after a restart");
+        // The restart made the step first: the login check, then the look, marking nothing.
+        assert!(next.doctor_watched_count() >= 1, "{name}");
+        assert!(!w.paths.after_session().exists(), "{name}");
+        assert!(!ruling_read(&w), "{name}");
+    }
+}
+
+/// A dead session socket (I1): the session and the doctor request both cannot reach it. The stop
+/// already decided (`config`, the socket unreachable twice) is emitted at once, with its own
+/// reason: no login check holds it, no `session_login`, no wait; the step is left owed. And a
+/// stop for an accept request the driver did not give is emitted at once too, never held by
+/// GitHub being down.
+#[test]
+fn a_decided_stop_is_not_held_by_the_login_check() {
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket: refused");
+    starter.push_session_err("cannot connect to the session socket: refused");
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("could not be reached, twice"), "{detail}");
+    assert_eq!(w.clock.sleeps(), [MINUTE], "only the retry's minute");
+    assert!(waits(&w).is_empty());
+    assert_eq!(starter.doctor_watched_count(), 0);
+    assert!(w.paths.after_session().exists());
+    // The next run, the socket still dead: the step's login check cannot be told, three times,
+    // and stops (`session_login`), never marking.
+    let next = FakeStarter::new();
+    next.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Failed("cannot connect".into())),
+    });
+    next.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Failed("cannot connect".into())),
+    });
+    next.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Failed("cannot connect".into())),
+    });
+    let w2_got = run_keep(&w, &gh, &next, &Parts::good());
+    assert_eq!(w2_got, end(3, RunEndReason::Owner));
+    assert!(next.calls().is_empty());
+    assert!(!ruling_read(&w));
+
+    // An `accepted` line for a request the driver did not give, with GitHub down: stopped at
+    // once, as `config`, with no wait.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: accepted(NONCE, "~/.claude/settings.json"),
+        },
+        &[],
+    );
+    starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(
+        detail.contains("for an accept request the driver did not give"),
+        "{detail}"
+    );
+    assert!(waits(&w).is_empty());
+    assert_eq!(starter.doctor_watched_count(), 0);
+    assert!(w.paths.after_session().exists());
+}
+
+/// A stop found in one area wins over everything else in that look: the owner's own edit in
+/// another area is neither saved nor notified (`comments_updated`), and the record is unchanged.
+#[test]
+fn a_stop_wins() {
+    let w = world(&["02", "05"]);
+    let known = |id: u64, body: &str| Known {
+        id,
+        body: body.into(),
+        last_edited_at: None,
+        edits: vec![],
+        read: true,
+    };
+    let mut record = Record::default();
+    for (area, issue, id) in [("02", 42, 201), ("05", 45, 501)] {
+        record.areas.insert(
+            area.into(),
+            AreaRecord {
+                issue: Some(issue),
+                comments: vec![known(id, "ruling")],
+                accepted_deletions: vec![],
+            },
+        );
+    }
+    record.save(&w.paths).unwrap();
+    let before = std::fs::read(w.paths.comments()).unwrap();
+    let mut gh = FakeGh::new();
+    gh.on_comments(
+        &first_page(42),
+        Ok(comments_answer(
+            vec![gq_edited(
+                201,
+                Some("owner"),
+                "my edit",
+                Some("t"),
+                &[("e1", Some("owner"))],
+            )],
+            vec![],
+        )),
+    );
+    gh.on_comments(
+        &first_page(45),
+        Ok(comments_answer(
+            vec![gq_edited(
+                501,
+                Some("owner"),
+                "forged",
+                Some("t"),
+                &[("e2", Some("bot"))],
+            )],
+            vec![],
+        )),
+    );
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![issue(&w.cfg, "02", &[]), issue(&w.cfg, "05", &[])]],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::CommentsChanged);
+    assert!(
+        detail.contains("area 05") && !detail.contains("area 02"),
+        "{detail}"
+    );
+    assert!(
+        !names(&w).contains(&"comments_updated".to_string()),
+        "{:?}",
+        names(&w)
+    );
+    assert_eq!(std::fs::read(w.paths.comments()).unwrap(), before);
+    assert!(starter.calls().is_empty());
+}
+
+// ---- 0.2.0, Task 16: the owner's unread rulings are handed to the session ----
+
+/// The texts of a call's rulings, by id.
+fn sent(r: &[Ruling]) -> Vec<(u64, String)> {
+    r.iter().map(|r| (r.id, r.text.clone())).collect()
+}
+
+/// Area 07 with the owner's comments `comments` (and the record `record`, when given): what the
+/// first session call was given.
+/// With no unread ruling the gate would merge before any session, so the area's issue is
+/// first missing then (as in `no_unread_ruling_needs_no_receipt`).
+fn first_rulings(comments: Vec<Value>, record: Option<Record>) -> (Vec<Ruling>, World) {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let unread = comments.iter().any(|c| c["author"]["login"] == "owner");
+    if let Some(r) = record {
+        r.save(&w.paths).unwrap();
+    }
+    let mut gh = FakeGh::new();
+    let first = if unread {
+        comments_at(&mut gh, 0, comments, vec![]);
+        vec![vec![issue(&w.cfg, "07", &[])]]
+    } else {
+        gh.on_comments(&first_page(47), Ok(comments_answer(comments, vec![])));
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]]
+    };
+    issues(&mut gh, &w.cfg, first);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    let starter = FakeStarter::new();
+    starter.push_session(exited(1), &[]);
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let all = starter.rulings();
+    assert!(!all.is_empty(), "no session call");
+    (all[0].clone(), w)
+}
+
+/// One recorded comment of the owner's on area 07's issue, read or not.
+fn recorded(id: u64, body: &str, read: bool) -> Record {
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id,
+                body: body.into(),
+                last_edited_at: None,
+                edits: vec![],
+                read,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record
+}
+
+/// The session gets the owner's unread rulings only, by rising id, each with its text as
+/// recorded: none (no request change), one, several (a read one left out, another account's
+/// comment never sent), one the owner edited since it was read (its new text), and one of
+/// spaces only, which is sent too.
+#[test]
+fn the_session_gets_unread_rulings_only() {
+    let (none, _) = first_rulings(vec![gq_comment(5, Some("bot"), "hi")], None);
+    assert!(none.is_empty(), "{none:?}");
+
+    let (one, _) = first_rulings(vec![ruling()], None);
+    assert_eq!(sent(&one), [(RULING, "Use the second design.".to_string())]);
+
+    let (several, _) = first_rulings(
+        vec![
+            gq_comment(90, Some("owner"), "Already read."),
+            ruling(),
+            gq_comment(120, Some("bot"), "Not the owner's."),
+            gq_comment(150, Some("owner"), "Also this.\nWith \"quotes\", é."),
+        ],
+        Some(recorded(90, "Already read.", true)),
+    );
+    assert_eq!(
+        sent(&several),
+        [
+            (RULING, "Use the second design.".to_string()),
+            (150, "Also this.\nWith \"quotes\", é.".to_string())
+        ]
+    );
+
+    let edited = gq_edited(
+        RULING,
+        Some("owner"),
+        "Use the third design.",
+        Some("2026-11-23T13:00:00Z"),
+        &[("e1", Some("owner"))],
+    );
+    let (after_edit, _) = first_rulings(
+        vec![edited],
+        Some(recorded(RULING, "Use the second design.", true)),
+    );
+    assert_eq!(
+        sent(&after_edit),
+        [(RULING, "Use the third design.".to_string())]
+    );
+
+    let (blank, _) = first_rulings(vec![gq_comment(RULING, Some("owner"), "   ")], None);
+    assert_eq!(sent(&blank), [(RULING, "   ".to_string())]);
+}
+
+/// A ruling of spaces only must be named in the receipt like any other: a receipt without it
+/// marks nothing, and the gate holds the PR.
+#[test]
+fn a_blank_ruling_must_be_in_the_receipt() {
+    for (ids, merges) in [("", false), ("101", true)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let blank = gq_comment(RULING, Some("owner"), "  \n ");
+        let mut gh = FakeGh::new();
+        comments_at(&mut gh, 0, vec![blank.clone()], vec![]);
+        let receipts = if ids.is_empty() {
+            vec![blank]
+        } else {
+            vec![blank, receipt(200, HEAD, ids)]
+        };
+        comments_at(&mut gh, 1, receipts, vec![]);
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        branch_head(&mut gh, Some(HEAD));
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(sent(&starter.rulings()[0]).len(), 1);
+        assert_eq!(merged(&gh.calls()), merges, "receipt naming {ids:?}");
+    }
+}
+
+/// Rulings whose JSON body would be over 131072 bytes: nothing is cut, the run stops for the
+/// owner (`rulings_too_long`) before a session is counted or its snapshot saved, naming the ids
+/// and the size but never the text. One byte under the limit is sent whole.
+#[test]
+fn too_long_stops_before_counting() {
+    // `[{"id":101,"text":"…"}]` is 22 bytes around the text.
+    let fits = "x".repeat(MAX_RULINGS_BODY - 22);
+    let (got, _) = first_rulings(vec![gq_comment(RULING, Some("owner"), &fits)], None);
+    assert_eq!(
+        factoryctl::session::rulings_body(&got).unwrap().len(),
+        MAX_RULINGS_BODY
+    );
+
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let long = format!("SECRET-RULING-{}", "y".repeat(MAX_RULINGS_BODY));
+    let mut gh = FakeGh::new();
+    comments_at(
+        &mut gh,
+        0,
+        vec![gq_comment(RULING, Some("owner"), &long)],
+        vec![],
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::RulingsTooLong);
+    assert!(
+        detail.contains("101") && detail.contains("131072"),
+        "{detail}"
+    );
+    assert!(starter.calls().is_empty(), "no session");
+    assert_eq!(used(&w, "07"), 0, "not counted");
+    assert!(!w.paths.after_session().exists(), "no snapshot saved");
+    let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+    assert!(
+        !log.contains("SECRET-RULING"),
+        "the text is in the event log"
+    );
+    for (_, m) in parts.notifier.sent.lock().unwrap().iter() {
+        assert!(!m.contains("SECRET-RULING"), "the text is in a notice: {m}");
+    }
+}
+
+/// The one retry after an unreachable socket sends the rulings of its own look, never the old
+/// snapshot's (B7): a ruling posted between the two calls goes with the second.
+#[test]
+fn retry_looks_again() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    let later = gq_comment(150, Some("owner"), "Also this.");
+    comments_at(&mut gh, 1, vec![ruling(), later], vec![]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket");
+    starter.push_session(exited(1), &[]);
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let calls = starter.rulings();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        sent(&calls[0]),
+        [(RULING, "Use the second design.".to_string())]
+    );
+    assert_eq!(
+        sent(&calls[1]),
+        [
+            (RULING, "Use the second design.".to_string()),
+            (150, "Also this.".to_string())
+        ]
+    );
+}
+
+/// The retry's look finds rulings too long: the run stops for the owner, with no second call.
+#[test]
+fn retry_too_long_stops() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    let long = gq_comment(150, Some("owner"), &"z".repeat(MAX_RULINGS_BODY));
+    comments_at(&mut gh, 1, vec![ruling(), long], vec![]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect to the session socket");
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::RulingsTooLong);
+    assert_eq!(starter.rulings().len(), 1, "no second call");
+}
+
+/// `session_started` gives the request's size and the send buffer only when rulings go with
+/// it; the rulings' text is never in an event or a notice.
+#[test]
+fn session_started_sizes_and_no_text() {
+    let started = |w: &World| {
+        events(w)
+            .iter()
+            .find_map(|e| match &e.event {
+                Event::SessionStarted {
+                    request_bytes,
+                    send_buffer,
+                    ..
+                } => Some((*request_bytes, *send_buffer)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (_, w) = first_rulings(vec![gq_comment(5, Some("bot"), "hi")], None);
+    assert_eq!(started(&w), (None, None));
+    let text = "MARKER-7731: do it \"this\" way.\nsession m39 07\nfactoryctl: exit 0";
+    let (sent_now, w) = first_rulings(vec![gq_comment(RULING, Some("owner"), text)], None);
+    let request = factoryctl::session::session_request("m39", "07", &sent_now).unwrap();
+    assert_eq!(started(&w), (Some(request.len() as u64), Some(393216)));
+    let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+    assert!(!log.contains("MARKER-7731"), "the text is in the event log");
+}
+
+// ---- failed sessions: limits, outages and sign-in failures (0.2.0, Task 11) ----
+
+use factoryctl::events::WaitWhy;
+use factoryctl::session::{AccountError, DoctorFailure};
+
+/// The message text every made-up failure carries: it must never reach an event or a notice.
+const LOG_TEXT: &str = "SECRET-LOG-TEXT usage limit please log in";
+
+/// A starter whose sessions take time (scripted per call: on both clocks, and a jump of the wall
+/// clock alone), recording `sessions.toml`'s `used` during each call, and doing `on_call`'s
+/// actions to the state folder during the given calls (from 1).
+struct Timed<'a> {
+    inner: FakeStarter,
+    clock: &'a FakeClock,
+    paths: &'a StatePaths,
+    took: RefCell<VecDeque<(Duration, i64)>>,
+    on_call: Vec<(usize, StateAction)>,
+    calls: Cell<usize>,
+    used_during: RefCell<Vec<u32>>,
+}
+
+impl<'a> Timed<'a> {
+    fn new(w: &'a World) -> Self {
+        Timed {
+            inner: FakeStarter::new(),
+            clock: &w.clock,
+            paths: &w.paths,
+            took: RefCell::new(VecDeque::new()),
+            on_call: Vec::new(),
+            calls: Cell::new(0),
+            used_during: RefCell::new(Vec::new()),
+        }
+    }
+    /// The next session takes `secs` and writes `lines`, then exits `code`.
+    fn push(&self, secs: u64, code: i32, lines: &[String]) {
+        self.push_jump(secs, 0, code, lines);
+    }
+    /// As `push`, the wall clock also jumping `jump` seconds during it.
+    fn push_jump(&self, secs: u64, jump: i64, code: i32, lines: &[String]) {
+        self.took
+            .borrow_mut()
+            .push_back((Duration::from_secs(secs), jump));
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.inner.push_session(exited(code), &lines);
+    }
+}
+
+impl SessionStarter for Timed<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        self.calls.set(self.calls.get() + 1);
+        self.used_during
+            .borrow_mut()
+            .push(Counts::load(self.paths).unwrap().used(area));
+        for (at, f) in &self.on_call {
+            if *at == self.calls.get() {
+                f(self.paths);
+            }
+        }
+        let (took, jump) = self
+            .took
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or((Duration::ZERO, 0));
+        self.clock.advance(took);
+        self.clock.jump(jump);
+        self.inner.session(build, area, rulings, log, watch)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        self.inner.doctor_watched(build, watch)
+    }
+}
+
+/// One turn of work: an `assistant` object without an `error`.
+fn work_line() -> String {
+    r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]}}"#.to_string()
+}
+
+/// A subagent's turn of work.
+fn subagent_work_line() -> String {
+    r#"{"type":"assistant","parent_tool_use_id":"t1","message":{"content":[{"type":"text","text":"x"}]}}"#.to_string()
+}
+
+/// A session's log that ends on `error`, after `event` (a `rate_limit_info`) when given, after a
+/// turn of work when `work`. The result's `duration_ms` says a day: it is never read.
+fn failing(work: bool, event: Option<String>, error: &str) -> Vec<String> {
+    let mut lines = vec![
+        "factoryctl: ready".to_string(),
+        r#"{"type":"system","subtype":"init","session_id":"s"}"#.to_string(),
+    ];
+    if work {
+        lines.push(work_line());
+    }
+    if let Some(info) = event {
+        lines.push(format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#
+        ));
+    }
+    lines.push(format!(
+        r#"{{"type":"assistant","parent_tool_use_id":null,"error":"{error}","message":{{"content":[{{"type":"text","text":"API Error: {LOG_TEXT}"}}]}}}}"#
+    ));
+    lines.push(format!(
+        r#"{{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","duration_ms":86400000,"result":"{LOG_TEXT}"}}"#
+    ));
+    lines
+}
+
+/// A plan limit's event, resetting at `reset` when given.
+fn limit_info(reset: Option<i64>) -> String {
+    match reset {
+        Some(t) => format!(
+            r#"{{"status":"rejected","resetsAt":{t},"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false}}"#
+        ),
+        None => r#"{"status":"rejected","rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false}"#.to_string(),
+    }
+}
+
+fn limit(work: bool, reset: Option<i64>) -> Vec<String> {
+    failing(work, Some(limit_info(reset)), "rate_limit")
+}
+
+/// Each outage the stand-in showed, by its log: 500, 529, servers busy, refused, no DNS.
+fn outage(i: usize) -> Vec<String> {
+    match i % 5 {
+        2 => failing(
+            false,
+            Some(r#"{"status":"rejected","isUsingOverage":false}"#.to_string()),
+            "rate_limit",
+        ),
+        _ => failing(false, None, "server_error"),
+    }
+}
+
+/// A session that worked and finished.
+fn worked() -> Vec<String> {
+    vec![work_line()]
+}
+
+/// A failure the log names nothing of.
+fn plain_failure(work: bool) -> Vec<String> {
+    if work { vec![work_line()] } else { vec![] }
+}
+
+/// A `session_wait_started`: session, why, counted, kind, until, minutes left.
+type WaitSeen = (u32, WaitWhy, bool, Option<String>, Option<String>, u64);
+
+fn waits(w: &World) -> Vec<WaitSeen> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::SessionWaitStarted {
+                session,
+                why,
+                counted,
+                kind,
+                until,
+                left_minutes,
+                ..
+            } => Some((
+                *session,
+                why.clone(),
+                *counted,
+                kind.clone(),
+                until.clone(),
+                *left_minutes,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn waited(w: &World, area: &str) -> u32 {
+    Counts::load(&w.paths).unwrap().waited_minutes(area)
+}
+
+fn slept(w: &World) -> Duration {
+    w.clock.sleeps().iter().sum()
+}
+
+/// No issue for the first `failing` session calls, then the area's issue and a PR the gate
+/// merges: the session after them works.
+fn merges_after(gh: &mut FakeGh, cfg: &BuildConfig, failing: usize) {
+    let mut stages: Vec<Vec<Value>> = (0..failing + 1).map(|_| vec![]).collect();
+    stages.push(vec![issue(cfg, "07", &[])]);
+    issues(gh, cfg, stages);
+    gate_passes(gh, cfg, "07", vec![merged_ok()]);
+}
+
+fn never_built(gh: &mut FakeGh, cfg: &BuildConfig) {
+    issues(gh, cfg, vec![vec![]]);
+}
+
+/// The 2026-12-01 night: a 54-minute session ends on a limit that resets in 11 hours. One wait,
+/// until 2 minutes after the reset, charged to the area's cap; then session 2. Session 1 did
+/// work, so it counts, and the wait did not use a session.
+#[test]
+fn limit_night() {
+    let w = world(&["07"]);
+    let t0 = w.clock.now().unix_timestamp();
+    let reset = t0 + 54 * 60 + 11 * 3600;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(54 * 60, 1, &limit(true, Some(reset)));
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 2);
+    // Each session is counted before it starts: one used before session 2.
+    assert_eq!(*starter.used_during.borrow(), [1, 2]);
+    assert_eq!(used(&w, "07"), 2);
+    assert_eq!(slept(&w), Duration::from_secs((11 * 60 + 2) * 60));
+    assert_eq!(waited(&w, "07"), 11 * 60 + 2);
+    let until = OffsetDateTime::from_unix_timestamp(reset + 120).unwrap();
+    assert_eq!(
+        waits(&w),
+        [(
+            1,
+            WaitWhy::UsageLimit,
+            true,
+            Some("seven_day".to_string()),
+            Some(factoryctl::events::rfc3339(until)),
+            192 * 60 - 60
+        )]
+    );
+    let names = names(&w);
+    assert_eq!(
+        names.iter().filter(|n| *n == "session_wait_ended").count(),
+        1
+    );
+    // The reason word of the session that ended on the limit.
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::SessionEnded {
+            session: 1,
+            reason: SessionEndReason::UsageLimit,
+            ..
+        }
+    )));
+    // driver.json shows no wait once it is over.
+    let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+    assert_eq!((status.waiting, status.wait_until), (None, None));
+}
+
+/// No reset time, `wait_minutes = 60`: seven short sessions on a limit, none counted, each
+/// waited out for an hour; the eighth works. One notice for the seven.
+#[test]
+fn limit_night_without_a_reset() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 7);
+    let starter = Timed::new(&w);
+    for _ in 0..7 {
+        starter.push(5, 1, &limit(false, None));
+    }
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 8);
+    // Each counted as it starts, and given back after.
+    assert_eq!(*starter.used_during.borrow(), [1; 8]);
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(waited(&w, "07"), 7 * 60);
+    assert_eq!(slept(&w), 7 * HOUR);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 7);
+    assert!(ws.iter().all(|w| w.1 == WaitWhy::UsageLimit && !w.2));
+    let notices = parts.notifier.sent.lock().unwrap().clone();
+    let wait_notices: Vec<_> = notices
+        .iter()
+        .filter(|(_, m)| m.contains("waiting"))
+        .collect();
+    assert_eq!(wait_notices.len(), 1, "{notices:?}");
+}
+
+/// Outages for 6 hours, each session failing after 200 s (500, 529, servers busy, refused, no
+/// DNS): none counted, one notice, and the next session works.
+#[test]
+fn outage_night() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    // 200 s and a wait of an hour each: six outages fill six hours.
+    merges_after(&mut gh, &w.cfg, 6);
+    let starter = Timed::new(&w);
+    for i in 0..6 {
+        starter.push(200, 1, &outage(i));
+    }
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(used(&w, "07"), 1);
+    assert_eq!(starter.calls.get(), 7);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 6);
+    assert!(ws.iter().all(|w| w.1 == WaitWhy::Service && !w.2));
+    let notices = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|(_, m)| m.contains("ended on service"))
+            .count(),
+        1
+    );
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::SessionEnded {
+            reason: SessionEndReason::Service,
+            ..
+        }
+    )));
+}
+
+/// With `max_sessions = 1`, whether a failed session was counted shows in the calls: counted, no
+/// second session starts (exit 4); given back, a second one runs (it finishes, and the run ends
+/// at the limit after it).
+fn counted_row(lines: Vec<String>, secs: u64, jump: i64) -> (bool, World) {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push_jump(secs, jump, 1, &lines);
+    starter.push(10, 0, &worked());
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    let counted = match starter.calls.get() {
+        1 => true,
+        2 => false,
+        n => panic!("{n} calls"),
+    };
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(used(&w, "07"), 1);
+    (counted, w)
+}
+
+/// Each kind of end with one turn of work counts, however short, a subagent's turn included;
+/// each 3-minute limit is tested a second under it and on it; a `Service` session with no work
+/// is not counted however long; the log's `duration_ms` is never read; a wall clock that jumps
+/// either way changes nothing.
+#[test]
+fn work_counts() {
+    let auth = || failing(false, None, "authentication_failed");
+    let auth_worked = || failing(true, None, "authentication_failed");
+    let mut sub = limit(false, None);
+    sub.insert(2, subagent_work_line());
+    let rows: Vec<(&str, Vec<String>, u64, i64, bool)> = vec![
+        ("limit with work, 5 s", limit(true, None), 5, 0, true),
+        ("limit with a subagent's work", sub, 5, 0, true),
+        (
+            "outage with work",
+            failing(true, None, "server_error"),
+            5,
+            0,
+            true,
+        ),
+        ("sign-in failure with work", auth_worked(), 5, 0, true),
+        ("limit, 179 s", limit(false, None), 179, 0, false),
+        ("limit, 180 s", limit(false, None), 180, 0, true),
+        ("sign-in failure, 179 s", auth(), 179, 0, false),
+        ("sign-in failure, 180 s", auth(), 180, 0, true),
+        ("outage, 2 hours, no work", outage(0), 7200, 0, false),
+        (
+            "limit, the wall clock back 5 hours",
+            limit(false, None),
+            60,
+            -5 * 3600,
+            false,
+        ),
+        (
+            "limit, the wall clock on 5 hours",
+            limit(false, None),
+            60,
+            5 * 3600,
+            false,
+        ),
+        (
+            "limit, 200 s, the wall clock back",
+            limit(false, None),
+            200,
+            -3600,
+            true,
+        ),
+    ];
+    for (name, lines, secs, jump, want) in rows {
+        let (counted, _) = counted_row(lines, secs, jump);
+        assert_eq!(counted, want, "row {name}");
+    }
+}
+
+/// Two sign-in failures in a row: one notice and a wait, one more try, then exit 3
+/// (`claude_account`) with the advice; no session used.
+#[test]
+fn login_lost() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    // The login check after each session passes (0.2.0, Task 15); then the stop's own doctor.
+    starter.inner.push_doctor_run(common::fixture_rows_pass());
+    starter.inner.push_doctor_run(common::fixture_rows_pass());
+    starter.inner.push_doctor(Ok((
+        vec![
+            "✓ gh login".into(),
+            "✗ claude login [failed]: fix it".into(),
+        ],
+        1,
+    )));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(starter.calls.get(), 2);
+    assert_eq!(used(&w, "07"), 0);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 1);
+    assert_eq!((ws[0].1.clone(), ws[0].2), (WaitWhy::Account, false));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::ClaudeAccount);
+    assert!(
+        detail.contains("authentication_failed twice in a row"),
+        "{detail}"
+    );
+    assert!(detail.contains("claude setup-token"), "{detail}");
+    assert!(detail.contains("claude-token"), "{detail}");
+    assert!(detail.contains("failed: claude login"), "{detail}");
+    // Both slices charged: the wait's, and the second's.
+    assert_eq!(waited(&w, "07"), 120);
+    assert_eq!(starter.inner.doctor_watched_count(), 3);
+}
+
+/// One sign-in failure, then a session that works: the run goes on. After an hour of work it
+/// is counted, and the next one still stops the run.
+#[test]
+fn login_lost_once_goes_on() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    starter.push(600, 0, &worked());
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(used(&w, "07"), 1);
+
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3600, 1, &failing(true, None, "authentication_failed"));
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::ClaudeAccount);
+    assert_eq!(used(&w, "07"), 1, "the hour of work is counted");
+    assert!(waits(&w)[0].2, "counted");
+}
+
+/// A new token saved during the wait is the next try's: the driver keeps nothing of the login
+/// (each session's service loads the credential), so the try after the wait is a new session.
+#[test]
+fn login_replaced() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    starter.push(600, 0, &worked());
+    let replaced = std::rc::Rc::new(Cell::new(false));
+    let r = replaced.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || r.set(true)));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(replaced.get(), "the wait came before the next try");
+    assert_eq!(starter.calls.get(), 2);
+}
+
+/// Every other account error stops at once (exit 3) with its own advice; a short one is not
+/// counted, and is charged a slice.
+#[test]
+fn account_errors_stop() {
+    let credits = failing(
+        false,
+        Some(
+            r#"{"status":"rejected","rateLimitType":"seven_day","errorCode":"credits_required"}"#
+                .to_string(),
+        ),
+        "rate_limit",
+    );
+    let rows: Vec<(&str, Vec<String>, &str)> = vec![
+        (
+            "oauth_org_not_allowed",
+            failing(false, None, "oauth_org_not_allowed"),
+            "the Claude account",
+        ),
+        (
+            "account_on_hold",
+            failing(false, None, "account_on_hold"),
+            "the Claude account",
+        ),
+        (
+            "billing_error",
+            failing(false, None, "billing_error"),
+            "billing or credits",
+        ),
+        ("credits_required", credits, "billing or credits"),
+        (
+            "model_not_found",
+            failing(false, None, "model_not_found"),
+            "sessions.claude_args",
+        ),
+        (
+            "cloud_credential_error",
+            failing(false, None, "cloud_credential_error"),
+            "cloud provider",
+        ),
+    ];
+    for (name, lines, advice) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(2, 1, &lines);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "row {name}");
+        assert_eq!(starter.calls.get(), 1, "row {name}");
+        assert_eq!(used(&w, "07"), 0, "row {name}");
+        assert_eq!(waited(&w, "07"), 60, "row {name}");
+        assert!(w.clock.sleeps().is_empty(), "row {name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeAccount, "row {name}");
+        assert!(detail.contains(name), "row {name}: {detail}");
+        assert!(detail.contains(advice), "row {name}: {detail}");
+        assert!(
+            detail.contains("it was not counted"),
+            "row {name}: {detail}"
+        );
+        assert!(
+            events(&w).iter().any(|e| matches!(
+                &e.event,
+                Event::SessionEnded {
+                    reason: SessionEndReason::Account,
+                    ..
+                }
+            )),
+            "row {name}"
+        );
+    }
+    let _ = AccountError::BillingError;
+}
+
+/// Three short failures in a row that name nothing: all three counted, then exit 3
+/// (`session_failing`), the rest of the sessions kept. A session that worked, or a 4-minute
+/// failure, after the second starts the row again.
+#[test]
+fn quick_failures_stop() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    for _ in 0..3 {
+        starter.push(10, 1, &plain_failure(false));
+    }
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(used(&w, "07"), 3);
+    assert_eq!(owner_event(&w).0, OwnerReason::SessionFailing);
+    // wait_minutes after the first two only, and nothing charged to the cap.
+    assert_eq!(slept(&w), 2 * HOUR);
+    assert_eq!(waited(&w, "07"), 0);
+
+    for (name, third) in [
+        ("one that worked", (10, plain_failure(true))),
+        ("a 4-minute failure", (240, plain_failure(false))),
+    ] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 5;
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(10, 1, &plain_failure(false));
+        starter.push(10, 1, &plain_failure(false));
+        starter.push(third.0, 1, &third.1);
+        starter.push(10, 1, &plain_failure(false));
+        starter.push(10, 1, &plain_failure(false));
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "row {name}");
+        assert_eq!(used(&w, "07"), 5, "row {name}");
+    }
+}
+
+/// Before a stop for the owner, `doctor` is asked once and only the check names this config
+/// makes are shown; a pending accept request goes with it and is applied; a failure, a timeout
+/// or made-up lines change only the notice.
+#[test]
+fn the_stop_names_failed_checks() {
+    let stop_with = |answer: Option<DoctorRun>, pending: bool| {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(2, 1, &failing(false, None, "billing_error"));
+        // The login check after the session passes (0.2.0, Task 15); then the stop's own.
+        starter.inner.push_doctor_run(common::fixture_rows_pass());
+        if let Some(a) = answer {
+            starter.inner.push_doctor_run(a);
+        }
+        let nonce = if pending {
+            "0123456789abcdef0123456789abcdef".to_string()
+        } else {
+            String::new()
+        };
+        // The request is written after the session's call spent the one before it: it is
+        // pending when the doctor request is sent.
+        let pending_at_doctor = PendingAtDoctor {
+            inner: &starter,
+            paths: &w.paths,
+            nonce: nonce.clone(),
+        };
+        let got = run(&w, gh, &pending_at_doctor, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        assert_eq!(starter.inner.doctor_watched_count(), 2);
+        (owner_event(&w).1, w, nonce)
+    };
+    let lines = vec![
+        "✓ claude login".to_string(),
+        "✗ signing: check the key".to_string(),
+        "✗ made-up check: anything".to_string(),
+        "✗ deploy key Consultologist/Consultologist-Blazor: check it".to_string(),
+        format!("✗ {LOG_TEXT}"),
+    ];
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Ok((lines, 1)),
+        }),
+        false,
+    );
+    assert!(
+        detail.contains(
+            "checks that failed: signing, deploy key Consultologist/Consultologist-Blazor"
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("made-up"), "{detail}");
+    assert!(!detail.contains("SECRET"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Ok((vec!["✓ signing".into()], 0)),
+        }),
+        false,
+    );
+    assert!(detail.contains("all passed"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Ok((vec!["✗ invented: x".into()], 1)),
+        }),
+        false,
+    );
+    assert!(detail.contains("on no check this config names"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Failed("no socket".into())),
+        }),
+        false,
+    );
+    assert!(detail.contains("could not be run"), "{detail}");
+    let (detail, _, _) = stop_with(
+        Some(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::TimedOut),
+        }),
+        false,
+    );
+    assert!(detail.contains("did not finish in time"), "{detail}");
+    // A pending accept request: carried by the doctor request, accepted, and spent as a
+    // session start spends it.
+    let pending = "0123456789abcdef0123456789abcdef";
+    let (detail, w, nonce) = stop_with(
+        Some(DoctorRun {
+            accepted: Some(Accepted {
+                nonce: pending.to_string(),
+                paths: "~/.claude/settings.json".into(),
+            }),
+            result: Ok((vec![], 0)),
+        }),
+        true,
+    );
+    assert_eq!(nonce, pending);
+    assert!(detail.contains("all passed"), "{detail}");
+    assert!(!w.paths.accept_config().exists());
+    assert!(events(&w).iter().any(|e| e.event
+        == Event::ConfigAccepted {
+            paths: "~/.claude/settings.json".into()
+        }));
+}
+
+/// A starter that writes an accept request (when `nonce` is not empty) just before its doctor
+/// request goes.
+struct PendingAtDoctor<'a> {
+    inner: &'a dyn SessionStarter,
+    paths: &'a StatePaths,
+    nonce: String,
+}
+
+impl SessionStarter for PendingAtDoctor<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        self.inner.session(build, area, rulings, log, watch)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        if !self.nonce.is_empty() {
+            std::fs::write(
+                self.paths.accept_config(),
+                format!("nonce {}\n", self.nonce),
+            )
+            .unwrap();
+        }
+        self.inner.doctor_watched(build, watch)
+    }
+}
+
+/// `stop abort`, or a signal, while the doctor request runs: the notice says the check did not
+/// finish, and the stop is obeyed.
+#[test]
+fn stop_during_the_diagnosis() {
+    for (i, want) in [
+        (Interrupt::Abort, end(0, RunEndReason::StopAbort)),
+        (Interrupt::Signal, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(2, 1, &failing(false, None, "model_not_found"));
+        starter.inner.push_doctor_run(common::fixture_rows_pass());
+        starter.inner.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::Interrupted(i)),
+        });
+        if i == Interrupt::Abort {
+            write_stop(&w.paths, StopMode::Abort).unwrap();
+            // The stop file is read only at the top of the loop: make it appear after.
+            std::fs::remove_file(w.paths.stop()).unwrap();
+        }
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, want, "{i:?}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::ClaudeAccount);
+        assert!(detail.contains("did not finish"), "{detail}");
+        assert_eq!(used(&w, "07"), 0);
+    }
+}
+
+/// A session that always fakes a limit, or an outage, or both in turn, in one run and over
+/// many, stopped at each point: the sessions not counted and the waiting stay within the cap;
+/// then no session starts, and `run_ended` is `wait_used_up` (exit 4) with `used` unchanged. A
+/// higher cap lets it go on; `grant sessions` alone does not.
+#[test]
+fn the_cap_holds_across_runs() {
+    for kind in ["limit", "outage", "both"] {
+        for stop_after in [None, Some(1usize), Some(3)] {
+            let mut w = world(&["07"]);
+            w.cfg.sessions.limit_wait_hours = 1;
+            w.cfg.sessions.wait_minutes = 0; // the fallback is 15 minutes
+            let mut calls = 0;
+            let mut runs = 0;
+            loop {
+                runs += 1;
+                assert!(runs < 20, "{kind}: the cap never ended it");
+                let mut gh = FakeGh::new();
+                never_built(&mut gh, &w.cfg);
+                let starter = Timed::new(&w);
+                for i in 0..10 {
+                    let lines = match (kind, i % 2) {
+                        ("limit", _) | ("both", 0) => limit(false, None),
+                        _ => outage(0),
+                    };
+                    starter.push(5, 1, &lines);
+                }
+                if let Some(n) = stop_after {
+                    // `stop abort` during the n-th sleep of this run.
+                    let paths = w.paths.clone();
+                    let count = std::rc::Rc::new(Cell::new(0usize));
+                    let c = count.clone();
+                    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+                        c.set(c.get() + 1);
+                        if c.get() >= n {
+                            write_stop(&paths, StopMode::Abort).unwrap();
+                        }
+                    }));
+                }
+                let got = run(&w, gh, &starter, &Parts::good(), None);
+                calls += starter.calls.get();
+                assert_eq!(used(&w, "07"), 0, "{kind}");
+                assert!(waited(&w, "07") <= 60, "{kind}: {}", waited(&w, "07"));
+                if got == end(4, RunEndReason::WaitUsedUp) {
+                    break;
+                }
+                assert_eq!(got, end(0, RunEndReason::StopAbort), "{kind}");
+            }
+            // Each session given back was charged a slice of 15 minutes of the hour.
+            assert!(calls <= 4, "{kind} {stop_after:?}: {calls} sessions");
+            assert_eq!(waited(&w, "07"), 60, "{kind}");
+            match last_event(&w) {
+                Event::RunEnded { reason, detail, .. } => {
+                    assert_eq!(reason, RunEndReason::WaitUsedUp);
+                    assert!(detail.contains("limit_wait_hours"), "{detail}");
+                    assert!(
+                        detail.contains("factoryctl grant wait m39 07 --hours"),
+                        "{detail}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+            // Another run: no session starts.
+            let mut gh = FakeGh::new();
+            never_built(&mut gh, &w.cfg);
+            let starter = Timed::new(&w);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+            assert_eq!(starter.calls.get(), 0);
+            // `grant sessions` alone does not change it.
+            Counts::update(&w.paths, |c| {
+                c.grant("07", 3);
+                Ok::<_, factoryctl::state::StateError>(())
+            })
+            .unwrap();
+            let mut gh = FakeGh::new();
+            never_built(&mut gh, &w.cfg);
+            let starter = Timed::new(&w);
+            assert_eq!(
+                run(&w, gh, &starter, &Parts::good(), None),
+                end(4, RunEndReason::WaitUsedUp)
+            );
+            assert_eq!(starter.calls.get(), 0);
+            // A higher cap lets it go on.
+            w.cfg.sessions.limit_wait_hours = 2;
+            let mut gh = FakeGh::new();
+            merges_after(&mut gh, &w.cfg, 0);
+            let starter = Timed::new(&w);
+            starter.push(60, 0, &worked());
+            assert_eq!(
+                run(&w, gh, &starter, &Parts::good(), None),
+                end(0, RunEndReason::Built),
+                "{kind}"
+            );
+        }
+    }
+}
+
+/// A reset further than what is left: the run stops at once (`wait_used_up`), without waiting,
+/// the session given back and charged its slice; the notice names the reset.
+#[test]
+fn a_reset_past_the_cap_stops_at_once() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 24;
+    let reset = w.clock.now().unix_timestamp() + 3 * 24 * 3600;
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert!(w.clock.sleeps().is_empty());
+    assert_eq!(used(&w, "07"), 0);
+    assert_eq!(waited(&w, "07"), 60);
+    match last_event(&w) {
+        Event::RunEnded { detail, .. } => {
+            assert!(detail.contains("resets at"), "{detail}");
+            assert!(detail.contains("area 07"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let notices = parts.notifier.sent.lock().unwrap().clone();
+    assert!(notices.iter().any(|(_, m)| m.contains("wait_used_up")));
+}
+
+/// The reset is believed when it is later than now and at most 8 days ahead; the driver waits
+/// until 2 minutes after it, in whole minutes rounded up. Otherwise the fallback,
+/// `max(wait_minutes, 15)`.
+#[test]
+fn reset_times() {
+    use factoryctl::driver::{fallback_minutes, reset_wait};
+    let now = 1_800_000_000;
+    assert_eq!(reset_wait(now, None), None);
+    assert_eq!(reset_wait(now, Some(now - 1)), None, "past");
+    assert_eq!(reset_wait(now, Some(now)), None, "now");
+    assert_eq!(reset_wait(now, Some(now + 1)), Some(3));
+    assert_eq!(reset_wait(now, Some(now + 600)), Some(12));
+    assert_eq!(
+        reset_wait(now, Some(now + 8 * 24 * 3600)),
+        Some(8 * 24 * 60 + 2),
+        "exactly 8 days"
+    );
+    assert_eq!(reset_wait(now, Some(now + 8 * 24 * 3600 + 1)), None, "more");
+    assert_eq!(fallback_minutes(0), 15);
+    assert_eq!(fallback_minutes(14), 15);
+    assert_eq!(fallback_minutes(60), 60);
+    // Through the driver: a reset in the past is the fallback wait, 15 minutes with
+    // `wait_minutes = 0`.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.wait_minutes = 0;
+    let past = w.clock.now().unix_timestamp() - 60;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(past)));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    assert_eq!(slept(&w), 15 * MINUTE);
+    // Exactly 8 days ahead, with room in the cap: waited out.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 720;
+    let reset = w.clock.now().unix_timestamp() + 3 + 8 * 24 * 3600;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    assert_eq!(slept(&w), Duration::from_secs((8 * 24 * 60 + 2) * 60));
+}
+
+/// Minutes are whole and rounded up: a reset 10 min 30 s away is a wait of 13 minutes, charged
+/// as 13.
+#[test]
+fn minutes_round_up() {
+    let w = world(&["07"]);
+    let reset = w.clock.now().unix_timestamp() + 3 + 630;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    assert_eq!(waited(&w, "07"), 13);
+    assert_eq!(slept(&w), 13 * MINUTE);
+}
+
+/// The update that gives a session back fails: nothing is given back, and the run stops for the
+/// owner.
+#[test]
+fn a_failed_refund_stops() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let mut starter = Timed::new(&w);
+    starter.on_call.push((1, |p: &StatePaths| {
+        std::fs::write(p.counts(), "not = [valid").unwrap();
+    }));
+    starter.push(3, 1, &limit(false, None));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(detail.contains("nothing was given back"), "{detail}");
+    assert!(w.clock.sleeps().is_empty());
+}
+
+/// A `grant sessions` and a `grant wait` written while the session runs are kept by the refund.
+#[test]
+fn a_grant_meanwhile_is_kept() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let mut starter = Timed::new(&w);
+    starter.on_call.push((1, |p: &StatePaths| {
+        Counts::update(p, |c| {
+            c.grant("07", 2);
+            c.grant_wait("07", 600);
+            Ok::<_, factoryctl::state::StateError>(())
+        })
+        .unwrap();
+    }));
+    starter.push(3, 1, &limit(false, None));
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+    let c = Counts::load(&w.paths).unwrap();
+    assert_eq!(c.granted("07"), 2);
+    assert_eq!(c.wait_granted_minutes("07"), 600);
+    assert_eq!(c.used("07"), 1);
+    assert_eq!(c.waited_minutes("07"), 60);
+}
+
+/// An area at its cap goes on after `grant wait` (the command's change to `sessions.toml`).
+#[test]
+fn a_grant_of_waiting_lets_it_go_on() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    Counts::update(&w.paths, |c| {
+        c.charge_wait("07", 60);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(4, RunEndReason::WaitUsedUp)
+    );
+    assert_eq!(starter.calls.get(), 0);
+    Counts::update(&w.paths, |c| {
+        c.grant_wait("07", 60);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    w.cfg.sessions.limit_wait_hours = 1;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 0);
+    let starter = Timed::new(&w);
+    starter.push(60, 0, &worked());
+    assert_eq!(
+        run(&w, gh, &starter, &Parts::good(), None),
+        end(0, RunEndReason::Built)
+    );
+}
+
+/// A wait's notice that cannot be sent is tried again at each slice; when it never went,
+/// `session_wait_ended` is notified saying so.
+#[test]
+fn notice_retried() {
+    // Sent at the second try: the end is not notified.
+    let w = world(&["07"]);
+    let reset = w.clock.now().unix_timestamp() + 3 + 3 * 3600;
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, Some(reset)));
+    starter.push(60, 0, &worked());
+    let parts = Parts::good();
+    let notifier = &parts.notifier;
+    let got = {
+        // `run_started` is notified first: the next one, the wait's, fails once.
+        struct FailSecond<'a>(&'a RecordingNotifier, Mutex<usize>);
+        impl Notifier for FailSecond<'_> {
+            fn notify(&self, t: &str, m: &str) -> Result<(), String> {
+                let mut n = self.1.lock().unwrap();
+                *n += 1;
+                if *n == 2 {
+                    self.0.sent.lock().unwrap().push((t.into(), m.into()));
+                    return Err("down".into());
+                }
+                drop(n);
+                self.0.notify(t, m)
+            }
+        }
+        let flaky = FailSecond(notifier, Mutex::new(0));
+        run_notified(&w, gh, &starter, &parts, &flaky)
+    };
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().filter(|(_, m)| m.contains("waiting")).count(),
+        2,
+        "the wait's notice, tried again at the next slice: {sent:?}"
+    );
+    assert!(!sent.iter().any(|(_, m)| m.contains("is over")));
+
+    // Never sent: the end says so.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    starter.push(60, 0, &worked());
+    let parts = Parts::good();
+    struct DownForWaits<'a>(&'a RecordingNotifier);
+    impl Notifier for DownForWaits<'_> {
+        fn notify(&self, t: &str, m: &str) -> Result<(), String> {
+            if m.contains("waiting") {
+                self.0.sent.lock().unwrap().push((t.into(), m.into()));
+                return Err("down".into());
+            }
+            self.0.notify(t, m)
+        }
+    }
+    let got = run_notified(&w, gh, &starter, &parts, &DownForWaits(&parts.notifier));
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, m)| m.contains("is over (its start could not be notified)")),
+        "{sent:?}"
+    );
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::SessionWaitEnded {
+            notice_missed: true,
+            ..
+        }
+    )));
+}
+
+/// `run`, with `notifier` in place of the parts' own.
+fn run_notified(
+    w: &World,
+    gh: FakeGh,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+    notifier: &dyn Notifier,
+) -> RunEnd {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
+        clock: &w.clock,
+        starter: &starter,
+        notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    run_driver(&d, None)
+}
+
+/// `stop session`, `stop abort` and a signal act within a minute of a wait and start no
+/// session; `stop area` does not end the wait.
+#[test]
+fn stop_in_a_wait() {
+    for (name, stop, want) in [
+        (
+            "session",
+            Some(StopMode::Session),
+            end(0, RunEndReason::StopSession),
+        ),
+        (
+            "abort",
+            Some(StopMode::Abort),
+            end(0, RunEndReason::StopAbort),
+        ),
+        ("signal", None, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(3, 1, &limit(false, None));
+        match stop {
+            Some(mode) => {
+                let paths = w.paths.clone();
+                *w.clock.on_sleep.borrow_mut() =
+                    Some(Box::new(move || write_stop(&paths, mode).unwrap()));
+            }
+            None => w.clock.interrupt.set(Some(Interrupt::Signal)),
+        }
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, want, "row {name}");
+        assert_eq!(starter.calls.get(), 1, "row {name}");
+        assert!(slept(&w) <= MINUTE, "row {name}: {:?}", slept(&w));
+        let status = DriverStatus::read(&w.paths).unwrap().unwrap();
+        assert_eq!(status.waiting, None, "row {name}");
+    }
+    // `stop area`: the wait goes on, and the next session of the area runs.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 1);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    starter.push(60, 0, &worked());
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        write_stop(&paths, StopMode::Area).unwrap()
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(slept(&w), HOUR);
+    assert_eq!(starter.calls.get(), 2);
+}
+
+/// The first wait is notified; the next with the same `why` is not; after a session that worked
+/// it is again. No message text from the log is in any event or notice.
+#[test]
+fn wait_notices() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 4);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    starter.push(3, 1, &limit(false, None));
+    // Worked, then failed with nothing named: counted, and the row of limits starts again.
+    starter.push(600, 1, &plain_failure(true));
+    starter.push(3, 1, &limit(false, None));
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(waits(&w).len(), 3);
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().filter(|(_, m)| m.contains("waiting")).count(),
+        2,
+        "{sent:?}"
+    );
+    assert!(!sent.iter().any(|(_, m)| m.contains("SECRET")));
+    let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+    assert!(!log.contains("SECRET"), "the log's text is in an event");
+    // Every kind of failure, and the stops, leave no text either.
+    for lines in [
+        failing(false, None, "billing_error"),
+        failing(false, None, "server_error"),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        never_built(&mut gh, &w.cfg);
+        let starter = Timed::new(&w);
+        starter.push(3, 1, &lines);
+        starter.push(3, 1, &failing(false, None, "billing_error"));
+        let parts = Parts::good();
+        run(&w, gh, &starter, &parts, None);
+        let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+        assert!(!log.contains("SECRET"));
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(!sent.iter().any(|(_, m)| m.contains("SECRET")));
+    }
+}
+
+/// A 0.1.0 `sessions.toml` and `driver.json` still load: no waits, no wait shown.
+#[test]
+fn older_state_files_load() {
+    let w = world(&["07"]);
+    std::fs::write(w.paths.counts(), "[areas.\"07\"]\nused = 2\ngranted = 1\n").unwrap();
+    let c = Counts::load(&w.paths).unwrap();
+    assert_eq!(
+        (
+            c.used("07"),
+            c.waited_minutes("07"),
+            c.wait_granted_minutes("07")
+        ),
+        (2, 0, 0)
+    );
+    assert_eq!(c.wait_left("07", 192), 192 * 60);
+    std::fs::write(
+        w.paths.status(),
+        r#"{"run":"2026-11-23T10:00:00Z","mode":"background","area":"07","session":null,"session_started":null,"last_exit":0}"#,
+    )
+    .unwrap();
+    let s = DriverStatus::read(&w.paths).unwrap().unwrap();
+    assert_eq!((s.waiting, s.wait_until), (None, None));
+}
+
+/// A sign-in failure whose retry cannot wait (the cap nearly used up): the run ends
+/// `wait_used_up`, and its notice names the account failure, by its error name only (review M4).
+#[test]
+fn a_sign_in_failure_past_the_cap_is_named() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    Counts::update(&w.paths, |c| {
+        c.charge_wait("07", 50);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &failing(false, None, "authentication_failed"));
+    let parts = Parts::good();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(used(&w, "07"), 0);
+    match last_event(&w) {
+        Event::RunEnded { detail, .. } => {
+            assert!(
+                detail.contains("the session ended on authentication_failed"),
+                "{detail}"
+            );
+            assert!(detail.contains("claude setup-token"), "{detail}");
+            assert!(!detail.contains("SECRET"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(_, m)| m.contains("authentication_failed"))
+    );
+    // A limit past the cap names no account error.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    Counts::update(&w.paths, |c| {
+        c.charge_wait("07", 50);
+        Ok::<_, factoryctl::state::StateError>(())
+    })
+    .unwrap();
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(3, 1, &limit(false, None));
+    run(&w, gh, &starter, &Parts::good(), None);
+    match last_event(&w) {
+        Event::RunEnded { detail, .. } => assert!(!detail.contains("ended on"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+// ---- GitHub outages the driver meets itself (0.2.0, Task 15) ----
+
+use factoryctl::github::GhErrorKind;
+
+/// Which calls an outage hits, by `"<METHOD> <path>"` or `"GRAPHQL issue <n>"`.
+type Hit = fn(&str) -> bool;
+
+/// Another head of area 07's PR, pushed during an outage.
+const HEAD2: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+/// What GitHub answers while it is down, as `kind`.
+fn down_err(kind: GhErrorKind) -> GhError {
+    match kind {
+        GhErrorKind::Busy => GhError {
+            status: Some(502),
+            message: "Server Error".into(),
+            kind,
+        },
+        _ => GhError {
+            status: None,
+            message: "error connecting to api.github.com".into(),
+            kind,
+        },
+    }
+}
+
+/// A call as `Down` saw it: when, the method, and the path (`GRAPHQL issue <n>` for a comments'
+/// read).
+type Seen = (OffsetDateTime, Method, String);
+
+/// GitHub down, as `kind`, for the calls `hit` picks (`"<METHOD> <path>"`, or `"GRAPHQL issue
+/// <n>"`), from `from` until `until` on the fake clock; once it is back, `after` answers first
+/// (a PR that changed during the outage). Every call is logged with its time.
+struct Down<'a> {
+    inner: &'a dyn Gh,
+    clock: &'a FakeClock,
+    from: OffsetDateTime,
+    until: OffsetDateTime,
+    kind: GhErrorKind,
+    hit: Box<dyn Fn(&str) -> bool>,
+    after: Vec<(Method, String, Value)>,
+    seen: RefCell<Vec<Seen>>,
+}
+
+impl Down<'_> {
+    fn down(&self, what: &str) -> bool {
+        let now = self.clock.now();
+        now >= self.from && now < self.until && (self.hit)(what)
+    }
+}
+
+impl Gh for Down<'_> {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.seen
+            .borrow_mut()
+            .push((self.clock.now(), method, path.to_string()));
+        if self.down(&format!("{} {path}", method.as_str())) {
+            return Err(down_err(self.kind));
+        }
+        if self.clock.now() >= self.until
+            && let Some((_, _, v)) = self
+                .after
+                .iter()
+                .find(|(m, p, _)| *m == method && p == path)
+        {
+            return Ok(v.clone());
+        }
+        self.inner.call(method, path, fields)
+    }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        let what = format!("GRAPHQL issue {}", vars.number);
+        self.seen
+            .borrow_mut()
+            .push((self.clock.now(), Method::Get, what.clone()));
+        if self.down(&what) {
+            return Err(down_err(self.kind));
+        }
+        self.inner.comments_page(vars)
+    }
+}
+
+/// A run with GitHub as `gh` scripts it, down as `down` says: its end, and every call seen.
+#[allow(clippy::too_many_arguments)]
+fn run_down(
+    w: &World,
+    gh: &FakeGh,
+    kind: GhErrorKind,
+    hit: impl Fn(&str) -> bool + 'static,
+    hours: u64,
+    after: Vec<(Method, String, Value)>,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+) -> (RunEnd, Vec<Seen>) {
+    run_down_at(w, gh, kind, hit, 0, hours, after, starter, parts)
+}
+
+/// [`run_down`], GitHub going down `from_secs` after the start.
+#[allow(clippy::too_many_arguments)]
+fn run_down_at(
+    w: &World,
+    gh: &FakeGh,
+    kind: GhErrorKind,
+    hit: impl Fn(&str) -> bool + 'static,
+    from_secs: i64,
+    hours: u64,
+    after: Vec<(Method, String, Value)>,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+) -> (RunEnd, Vec<Seen>) {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh,
+        fake: gh,
+        sessions: &sessions,
+    };
+    let from = w.clock.now() + time::Duration::seconds(from_secs);
+    let down = Down {
+        inner: &staged,
+        clock: &w.clock,
+        from,
+        until: from + time::Duration::hours(hours as i64),
+        kind,
+        hit: Box::new(hit),
+        after,
+        seen: RefCell::new(Vec::new()),
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &down,
+        clock: &w.clock,
+        starter: &starter,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    let end = run_driver(&d, None);
+    (end, down.seen.into_inner())
+}
+
+/// PR #17's detail at `head`, as GitHub answers it (`merged` when given).
+fn pr17(cfg: &BuildConfig, head: &str, merged: Option<bool>) -> Value {
+    let mut v = json!({
+        "number": 17,
+        "draft": false,
+        "head": {"sha": head, "ref": "m39-area-07"},
+        "base": {"ref": cfg.integration_branch},
+        "labels": [{"name": cfg.labels.area}],
+        "changed_files": 2,
+        "merge_commit_sha": MERGE_SHA
+    });
+    if let Some(m) = merged {
+        v["merged"] = json!(m);
+    }
+    v
+}
+
+fn green() -> Value {
+    json!({"total_count": 1, "check_runs": [
+        {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+    ]})
+}
+
+/// The merge calls made, each with the head it named.
+fn puts_seen(gh: &FakeGh) -> Vec<String> {
+    gh.calls()
+        .into_iter()
+        .filter(|(m, p, _)| *m == Method::Put && p.ends_with("/merge"))
+        .map(|(_, _, f)| {
+            f.iter()
+                .find(|(k, _)| k == "sha")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn github_notices(parts: &Parts) -> usize {
+    parts
+        .notifier
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m)| m.contains("GitHub could not be reached"))
+        .count()
+}
+
+/// A night with GitHub down for six hours in one read after another, each waiting kind: no
+/// session, no merge, one notice; afterwards every check is made again, so the PR's new head
+/// (pushed during the outage) is the one merged, never the head read before it.
+#[test]
+fn github_outage_night() {
+    let reads: Vec<(&str, Hit)> = vec![
+        ("the look's issue list", |w| {
+            w.starts_with(&format!("GET {R}/issues?labels="))
+        }),
+        ("the open PR's list", |w| {
+            w.starts_with(&format!("GET {R}/pulls?state=open"))
+        }),
+        ("the gate's check runs", |w| {
+            w.starts_with(&format!("GET {R}/commits/"))
+        }),
+        ("the comments' read", |w| w == "GRAPHQL issue 47"),
+        ("the PR's detail", |w| w == format!("GET {R}/pulls/17")),
+    ];
+    let mut bad = Vec::new();
+    for (name, hit) in reads {
+        for kind in [GhErrorKind::Unreachable, GhErrorKind::Busy] {
+            let row = format!("{name}, {kind:?}");
+            let w = world(&["07"]);
+            let mut gh = FakeGh::new();
+            issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+            gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+            gh.on(
+                Method::Get,
+                &format!("{R}/commits/{HEAD2}/check-runs?per_page=100&page=1"),
+                Ok(green()),
+            );
+            let after = vec![(
+                Method::Get,
+                format!("{R}/pulls/17"),
+                pr17(&w.cfg, HEAD2, None),
+            )];
+            let starter = FakeStarter::new();
+            let parts = Parts::good();
+            let (got, seen) = run_down(&w, &gh, kind, hit, 6, after, &starter, &parts);
+            let until = parse_time("2026-11-23T18:00:00Z").unwrap();
+            if got != end(0, RunEndReason::Built) {
+                bad.push(format!("{row}: {got:?} {:?}", names(&w)));
+                continue;
+            }
+            if !starter.calls().is_empty() {
+                bad.push(format!("{row}: a session ran"));
+            }
+            if puts_seen(&gh) != [HEAD2] {
+                bad.push(format!("{row}: merges {:?}", puts_seen(&gh)));
+            }
+            let fresh_runs = seen.iter().any(|(t, m, p)| {
+                *t >= until && *m == Method::Get && p.contains(&format!("commits/{HEAD2}"))
+            });
+            if !fresh_runs {
+                bad.push(format!(
+                    "{row}: the checks were not read again after the outage"
+                ));
+            }
+            let ws = waits(&w);
+            if ws.is_empty() || ws.iter().any(|x| x.1 != WaitWhy::Github || !x.2) {
+                bad.push(format!("{row}: waits {ws:?}"));
+            }
+            if slept(&w) < Duration::from_secs(6 * 3600) {
+                bad.push(format!("{row}: slept only {:?}", slept(&w)));
+            }
+            if github_notices(&parts) != 1 {
+                bad.push(format!("{row}: {} notices", github_notices(&parts)));
+            }
+            if waited(&w, "07") == 0 {
+                bad.push(format!("{row}: nothing charged to the cap"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The tamper check's read of GitHub's tree, down for six hours: waited out the same way, then
+/// the session it was for.
+#[test]
+fn github_outage_in_the_tamper_check() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    // Three tries a pass (two minutes), then an hour: six passes fill six hours.
+    let mut answers: Vec<Result<Vec<String>, TamperFailure>> = (0..18)
+        .map(|_| {
+            Err(TamperFailure::Unreachable(
+                "cannot read branch main: down".into(),
+            ))
+        })
+        .collect();
+    answers.push(Ok(vec![]));
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(answers)),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(used(&w, "07"), 1);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 6, "{ws:?}");
+    assert!(ws.iter().all(|x| x.1 == WaitWhy::Github));
+    assert_eq!(github_notices(&parts), 1);
+}
+
+/// A refused login and an answer that cannot be read still stop the run, at once after their
+/// tries: no wait, no session, no merge.
+#[test]
+fn rejected_and_unreadable_stop() {
+    let rows: Vec<(&str, GhError)> = vec![
+        (
+            "a refused token",
+            GhError {
+                status: Some(401),
+                message: "Bad credentials".into(),
+                kind: GhErrorKind::Rejected,
+            },
+        ),
+        (
+            "a 403",
+            GhError {
+                status: Some(403),
+                message: "Resource not accessible by personal access token".into(),
+                kind: GhErrorKind::Rejected,
+            },
+        ),
+        (
+            "an unreadable answer",
+            GhError {
+                status: None,
+                message: "unparseable answer: expected value".into(),
+                kind: GhErrorKind::Other,
+            },
+        ),
+    ];
+    for (name, e) in rows {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &issues_path(&w.cfg), Err(e));
+        let starter = FakeStarter::new();
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::GithubError, "{name}");
+        assert!(waits(&w).is_empty(), "{name}");
+        assert!(starter.calls().is_empty(), "{name}");
+    }
+    // The tamper check's tree that cannot be read (not an outage): `github_error` as before.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Read(
+            "GitHub's tree of main is truncated".into(),
+        ))])),
+        ..Parts::good()
+    };
+    let starter = FakeStarter::new();
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::GithubError);
+    assert!(waits(&w).is_empty());
+}
+
+/// GitHub's waits and a failed session's are charged to the same cap: with two hours of it, a
+/// session that ended on an outage (an hour) and GitHub down for six hours leave room for one
+/// GitHub wait; the next does not start, and the run ends (`wait_used_up`, exit 4).
+#[test]
+fn outage_waits_share_the_cap() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = Timed::new(&w);
+    starter.push(200, 1, &failing(false, None, "server_error"));
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    // GitHub goes down for six hours once the session's wait is over.
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let from = w.clock.now() + time::Duration::seconds(200 + 3600);
+    let down = Down {
+        inner: &staged,
+        clock: &w.clock,
+        from,
+        until: from + time::Duration::hours(6),
+        kind: GhErrorKind::Unreachable,
+        hit: Box::new(|_| true),
+        after: vec![],
+        seen: RefCell::new(Vec::new()),
+    };
+    let counting = CountSessions {
+        inner: &starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &down,
+        clock: &w.clock,
+        starter: &counting,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    let got = run_driver(&d, None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(starter.calls.get(), 1);
+    let ws = waits(&w);
+    assert_eq!(
+        ws.iter().map(|x| x.1.clone()).collect::<Vec<_>>(),
+        [WaitWhy::Service, WaitWhy::Github]
+    );
+    assert_eq!(waited(&w, "07"), 120);
+}
+
+/// `stop session`, `stop abort` and a signal during a GitHub wait end the run within a minute,
+/// with no session; `stop area` does not.
+#[test]
+fn stop_in_a_github_wait() {
+    for (name, stop, signal, want) in [
+        (
+            "session",
+            Some(StopMode::Session),
+            false,
+            end(0, RunEndReason::StopSession),
+        ),
+        (
+            "abort",
+            Some(StopMode::Abort),
+            false,
+            end(0, RunEndReason::StopAbort),
+        ),
+        ("signal", None, true, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        // Down from the start; the stop comes during the first wait's third minute.
+        let paths = w.paths.clone();
+        let count = std::rc::Rc::new(Cell::new(0));
+        let c = count.clone();
+        let starter = FakeStarter::new();
+        let parts = Parts::good();
+        // Written at the first sleep (a try's minute): the wait that follows sees it within its
+        // first minute.
+        *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+            c.set(c.get() + 1);
+            if let Some(m) = stop {
+                write_stop(&paths, m).unwrap();
+            }
+        }));
+        if signal {
+            w.clock.interrupt.set(Some(Interrupt::Signal));
+        }
+        let (got, _) = run_down(
+            &w,
+            &gh,
+            GhErrorKind::Unreachable,
+            |_| true,
+            6,
+            vec![],
+            &starter,
+            &parts,
+        );
+        assert_eq!(got, want, "{name}: {:?}", names(&w));
+        assert!(starter.calls().is_empty(), "{name}");
+        // Within a minute of the stop: never the whole hour.
+        assert!(
+            slept(&w) < Duration::from_secs(10 * 60),
+            "{name}: {:?}",
+            slept(&w)
+        );
+        assert!(count.get() >= 1);
+    }
+}
+
+/// Task 11's night, with GitHub down too: sessions end on Claude's outage while GitHub cannot
+/// be reached between them. It waits, uses no sessions, and merges only after reading
+/// everything again.
+#[test]
+fn claude_and_github_both_down() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 3);
+    let starter = Timed::new(&w);
+    for i in 0..3 {
+        starter.push(200, 1, &outage(i));
+    }
+    starter.push(600, 0, &worked());
+    let parts = Parts::good();
+    // GitHub down from the first session's end for three hours.
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let from = w.clock.now() + time::Duration::seconds(200);
+    let until = from + time::Duration::hours(3);
+    let down = Down {
+        inner: &staged,
+        clock: &w.clock,
+        from,
+        until,
+        kind: GhErrorKind::Unreachable,
+        hit: Box::new(|_| true),
+        after: vec![],
+        seen: RefCell::new(Vec::new()),
+    };
+    let counting = CountSessions {
+        inner: &starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &down,
+        clock: &w.clock,
+        starter: &counting,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    let got = run_driver(&d, None);
+    let seen = down.seen.into_inner();
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 4);
+    // Every failed session given back: one used, by the session that worked.
+    assert_eq!(used(&w, "07"), 1);
+    let whys: Vec<WaitWhy> = waits(&w).iter().map(|x| x.1.clone()).collect();
+    assert!(
+        whys.contains(&WaitWhy::Service) && whys.contains(&WaitWhy::Github),
+        "{whys:?}"
+    );
+    // The merge only after GitHub was back, with the checks read after it.
+    let put = seen
+        .iter()
+        .find(|(_, m, p)| *m == Method::Put && p.ends_with("/merge"))
+        .expect("a merge call");
+    assert!(put.0 >= until);
+    assert!(seen.iter().any(|(t, m, p)| *t >= until
+        && *t <= put.0
+        && *m == Method::Get
+        && p.contains("/check-runs")));
+    // No session started while GitHub was down.
+    let started: Vec<OffsetDateTime> = events(&w)
+        .iter()
+        .filter(|e| matches!(e.event, Event::SessionStarted { .. }))
+        .map(|e| parse_time(&e.time).unwrap())
+        .collect();
+    assert!(
+        started.iter().all(|t| *t < from || *t >= until),
+        "{started:?}"
+    );
+}
+
+/// A merge call that failed as unreachable, busy or timed out (decision 12): one wait, then the
+/// PR is read back first. Merged with the approved head: marked built, as the gate's merge;
+/// merged with another head: `github_error`; not merged: every check of the gate again before a
+/// second merge call. Never a session.
+#[test]
+fn merge_outage() {
+    let failures: Vec<(&str, GhError)> = vec![
+        ("unreachable", down_err(GhErrorKind::Unreachable)),
+        ("busy", down_err(GhErrorKind::Busy)),
+        (
+            "timed out",
+            GhError {
+                status: None,
+                message: "gh did not finish in 120 s; whether the write was made is not known"
+                    .into(),
+                kind: GhErrorKind::Unreachable,
+            },
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, e) in failures {
+        for back in ["ours", "another", "not merged"] {
+            let row = format!("{name}, {back}");
+            let w = world(&["07"]);
+            let mut gh = FakeGh::new();
+            issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+            gate_passes(&mut gh, &w.cfg, "07", vec![Err(e.clone()), merged_ok()]);
+            // The gate reads the detail three times before its merge call; then the read back.
+            let pr = format!("{R}/pulls/17");
+            for _ in 0..2 {
+                gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+            }
+            let read_back = match back {
+                "ours" => pr17(&w.cfg, HEAD, Some(true)),
+                "another" => pr17(&w.cfg, HEAD2, Some(true)),
+                _ => pr17(&w.cfg, HEAD, Some(false)),
+            };
+            gh.on(Method::Get, &pr, Ok(read_back));
+            let starter = FakeStarter::new();
+            let got = run_keep(&w, &gh, &starter, &Parts::good());
+            let calls = gh.calls();
+            let puts: Vec<usize> = calls
+                .iter()
+                .enumerate()
+                .filter(|(_, (m, p, _))| *m == Method::Put && p.ends_with("/merge"))
+                .map(|(i, _)| i)
+                .collect();
+            if !starter.calls().is_empty() {
+                bad.push(format!("{row}: a session ran"));
+            }
+            let ws = waits(&w);
+            if ws.len() != 1 || ws[0].1 != WaitWhy::Github {
+                bad.push(format!("{row}: waits {ws:?}"));
+            }
+            if !wait_reasons(&w).contains(&"merge_unknown".to_string()) {
+                bad.push(format!("{row}: no merge_unknown"));
+            }
+            match back {
+                "ours" => {
+                    if got != end(0, RunEndReason::Built) || puts.len() != 1 {
+                        bad.push(format!("{row}: {got:?}, {} merges", puts.len()));
+                    }
+                    let built = events(&w).iter().any(|e| {
+                        e.event
+                            == Event::AreaBuilt {
+                                area: "07".into(),
+                                pr: 17,
+                                merge_sha: MERGE_SHA.into(),
+                                head_sha: HEAD.into(),
+                            }
+                    });
+                    let labelled = calls
+                        .iter()
+                        .any(|(m, p, _)| *m == Method::Post && p.ends_with("/issues/47/labels"));
+                    if !built || !labelled {
+                        bad.push(format!("{row}: not marked built"));
+                    }
+                }
+                "another" => {
+                    let (reason, detail) = owner_event(&w);
+                    if got != end(3, RunEndReason::Owner)
+                        || reason != OwnerReason::GithubError
+                        || !detail.contains("someone else merged it")
+                        || puts.len() != 1
+                    {
+                        bad.push(format!("{row}: {got:?} {reason:?} {detail}"));
+                    }
+                }
+                _ => {
+                    // The second merge call only after the files and the checks were read again.
+                    if got != end(0, RunEndReason::Built) || puts.len() != 2 {
+                        bad.push(format!("{row}: {got:?}, {} merges", puts.len()));
+                        continue;
+                    }
+                    let between = &calls[puts[0]..puts[1]];
+                    let reread = between.iter().any(|(_, p, _)| p.contains("/files?"))
+                        && between.iter().any(|(_, p, _)| p.contains("/check-runs?"));
+                    if !reread {
+                        bad.push(format!("{row}: merged again without every check"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Refused merges (decision 18): a 401 stops at once; a 405 twice for the same head stops
+/// (`merge_refused`, GitHub's message escaped); a 405 then a new head goes on; a 409 for a moved
+/// head is `changed`, then one fresh pass. No session in any of them.
+#[test]
+fn merge_refused_rows() {
+    let e = |status: u16, message: &str, kind: GhErrorKind| GhError {
+        status: Some(status),
+        message: message.into(),
+        kind,
+    };
+    // A 401: at once, one merge call.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(e(401, "Bad credentials", GhErrorKind::Rejected))],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::GithubError);
+    assert!(
+        detail.contains("merging PR #17") && detail.contains("refused"),
+        "{detail}"
+    );
+    assert_eq!(puts_seen(&gh).len(), 1);
+    assert!(starter.calls().is_empty());
+    assert!(w.clock.sleeps().is_empty());
+
+    // A 405 twice for the same head, its message holding a control character.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![Err(e(
+            405,
+            "Base branch\u{1b}[31m policy",
+            GhErrorKind::Other,
+        ))],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::MergeRefused);
+    assert!(detail.contains("Base branch\\x1b[31m policy"), "{detail}");
+    assert_eq!(puts_seen(&gh).len(), 2);
+    assert!(starter.calls().is_empty());
+
+    // A 405, then a new head: the fresh pass merges it.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![
+            Err(e(
+                405,
+                "Required status check is expected",
+                GhErrorKind::Other,
+            )),
+            merged_ok(),
+        ],
+    );
+    let pr = format!("{R}/pulls/17");
+    for _ in 0..2 {
+        gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD, None)));
+    }
+    gh.on(Method::Get, &pr, Ok(pr17(&w.cfg, HEAD2, None)));
+    gh.on(
+        Method::Get,
+        &format!("{R}/commits/{HEAD2}/check-runs?per_page=100&page=1"),
+        Ok(green()),
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(puts_seen(&gh), [HEAD, HEAD2]);
+    assert!(starter.calls().is_empty());
+
+    // A 409 for a moved head: `changed`, one fresh pass, merged.
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(
+        &mut gh,
+        &w.cfg,
+        "07",
+        vec![
+            Err(e(
+                409,
+                "Head branch was modified. Review and try the merge again.",
+                GhErrorKind::Other,
+            )),
+            merged_ok(),
+        ],
+    );
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(wait_reasons(&w), ["changed"]);
+    assert_eq!(puts_seen(&gh).len(), 2);
+    assert!(starter.calls().is_empty());
+}
+
+/// The marking after an outage (R3-9): the label lands but its answer is lost; after the wait
+/// the issue's labels and comments are read, and only the comment is written, once;
+/// `area_built` is emitted. A comment whose answer was lost is never posted again.
+#[test]
+fn marking_after_an_outage() {
+    for lost in ["label", "comment"] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        let labels = format!("{R}/issues/47/labels");
+        let comments = format!("{R}/issues/47/comments");
+        let body = format!("Built: PR #17 merged as {MERGE_SHA} (head {HEAD}).");
+        // FakeGh repeats its last answer: the failures are scripted before the successes.
+        match lost {
+            "label" => {
+                for _ in 0..3 {
+                    gh.on(
+                        Method::Post,
+                        &labels,
+                        Err(down_err(GhErrorKind::Unreachable)),
+                    );
+                }
+                gh.on(Method::Post, &labels, Ok(json!([])));
+                gh.on(Method::Post, &comments, Ok(json!({"id": 1})));
+            }
+            _ => {
+                gh.on(Method::Post, &labels, Ok(json!([])));
+                gh.on(Method::Post, &comments, Err(down_err(GhErrorKind::Busy)));
+                gh.on(Method::Post, &comments, Ok(json!({"id": 1})));
+            }
+        }
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        // After the wait: the issue (labelled: the label landed) and its comments.
+        gh.on(
+            Method::Get,
+            &format!("{R}/issues/47"),
+            Ok(issue(&w.cfg, "07", &[&w.cfg.labels.built])),
+        );
+        let seen_comments = match lost {
+            "label" => json!([]),
+            _ => json!([{"id": 9, "body": body}]),
+        };
+        gh.on(
+            Method::Get,
+            &format!("{comments}?per_page=100&page=1"),
+            Ok(seen_comments),
+        );
+        let starter = FakeStarter::new();
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "{lost}: {:?}", names(&w));
+        let calls = gh.calls();
+        let count = |path: &str| {
+            calls
+                .iter()
+                .filter(|(m, p, _)| *m == Method::Post && p == path)
+                .count()
+        };
+        match lost {
+            "label" => {
+                assert_eq!(count(&labels), 3, "the label's three tries, none after");
+                assert_eq!(count(&comments), 1);
+            }
+            _ => {
+                assert_eq!(count(&labels), 1);
+                assert_eq!(count(&comments), 1, "never posted twice");
+            }
+        }
+        assert!(
+            events(&w)
+                .iter()
+                .any(|e| matches!(&e.event, Event::AreaBuilt { pr: 17, .. }))
+        );
+        assert_eq!(waits(&w).len(), 1);
+        assert_eq!(puts_seen(&gh).len(), 1);
+        assert!(starter.calls().is_empty());
+    }
+}
+
+/// One step after a session that resumes (decision 8): GitHub down for three hours from the
+/// moment a finished session (with a valid receipt) ends, in the step's look, in its comments'
+/// read, or in the branch's head for the receipt. The step waits and is made again; no merge
+/// call and no session until it is done; then the ruling is read and the area merges.
+#[test]
+fn after_session_resumes() {
+    let reads: Vec<(&str, Hit)> = vec![
+        ("the look's issue list", |w| {
+            w.starts_with(&format!("GET {R}/issues?labels="))
+        }),
+        ("the comments' read", |w| w == "GRAPHQL issue 47"),
+        ("the branch's head", |w| {
+            w == format!("GET {R}/git/ref/heads/m39-area-07")
+        }),
+    ];
+    for (name, hit) in reads {
+        let w = world(&["07"]);
+        let mut gh = ruled(&w);
+        comments_at(
+            &mut gh,
+            1,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        let starter = Timed::new(&w);
+        starter.push(600, 0, &worked());
+        let parts = Parts::good();
+        let (got, seen) = run_down_at(
+            &w,
+            &gh,
+            GhErrorKind::Unreachable,
+            hit,
+            600,
+            3,
+            vec![],
+            &starter,
+            &parts,
+        );
+        let until = parse_time("2026-11-23T15:10:00Z").unwrap();
+        assert_eq!(got, end(0, RunEndReason::Built), "{name}: {:?}", names(&w));
+        assert_eq!(starter.calls.get(), 1, "{name}");
+        let ws = waits(&w);
+        assert!(
+            !ws.is_empty() && ws.iter().all(|x| x.1 == WaitWhy::Github),
+            "{name}: {ws:?}"
+        );
+        let put = seen
+            .iter()
+            .find(|(_, m, p)| *m == Method::Put && p.ends_with("/merge"))
+            .expect("a merge");
+        assert!(put.0 >= until, "{name}: merged during the step");
+        let record = Record::load(&w.paths).unwrap();
+        assert!(
+            record.area("07").comments.iter().all(|k| k.read),
+            "{name}: the ruling is not read"
+        );
+        assert!(!w.paths.after_session().exists(), "{name}");
+    }
+}
+
+// ---- the sessions' logins, checked after each session (0.2.0, Task 15) ----
+
+/// The build user's answer: the fixture's rows, the named ones failing with their word.
+fn login_answer(changed: &[(&str, &str)]) -> DoctorRun {
+    let lines: Vec<String> = common::FIXTURE_ROWS
+        .iter()
+        .map(|r| match changed.iter().find(|(n, _)| n == r) {
+            Some((n, why)) => format!("✗ {n} [{why}]: SECRET-FIX"),
+            None => format!("✓ {r}"),
+        })
+        .collect();
+    DoctorRun {
+        accepted: None,
+        result: Ok((lines, i32::from(!changed.is_empty()))),
+    }
+}
+
+/// Whether the owner's ruling 101 is marked read.
+fn ruling_read(w: &World) -> bool {
+    Record::load(&w.paths)
+        .unwrap()
+        .area("07")
+        .comments
+        .iter()
+        .any(|k| k.id == RULING && k.read)
+}
+
+/// Area 07 ruled, its session's valid receipt on GitHub after it: everything a finished session
+/// needs to mark the ruling read and the gate to merge.
+fn ruled_with_receipt(w: &World) -> FakeGh {
+    let mut gh = ruled(w);
+    comments_at(
+        &mut gh,
+        1,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    gh
+}
+
+/// A refused token, or a refused key, after a session that exited 0: the run stops for the owner
+/// (`session_login`, naming the row and its word, never a line's text). Nothing is read, and
+/// neither a session nor a merge follows, even with a valid receipt; the step stays owed.
+#[test]
+fn login_check_stops_after_a_finished_session() {
+    for (row, why) in [
+        ("gh login", "rejected"),
+        (
+            "deploy key Consultologist/consultologist-agents",
+            "rejected",
+        ),
+        ("gh login", "failed"),
+        ("signing", "failed"),
+    ] {
+        let w = world(&["07"]);
+        let gh = ruled_with_receipt(&w);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        starter.push_doctor_run(login_answer(&[(row, why)]));
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{row}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::SessionLogin, "{row}");
+        assert!(detail.contains(&format!("{row} {why}")), "{detail}");
+        assert!(!detail.contains("SECRET"), "{detail}");
+        assert!(!ruling_read(&w), "{row}: read");
+        assert!(!merged(&gh.calls()), "{row}: merged");
+        assert_eq!(starter.calls().len(), 1, "{row}");
+        assert!(
+            w.paths.after_session().exists(),
+            "{row}: the step is not owed"
+        );
+    }
+}
+
+/// Every session end that runs the step checks the logins first: a failed exit, a refusal and a
+/// driver that died; only exit 0 can mark.
+#[test]
+fn login_check_after_every_end() {
+    for reply in [
+        SessionReply::Exited(1),
+        SessionReply::Closed,
+        SessionReply::LateRefused("no".into()),
+    ] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let gh = ruled_with_receipt(&w);
+        let starter = FakeStarter::new();
+        starter.push_session(
+            SessionRun {
+                reply: reply.clone(),
+                accepted: None,
+            },
+            &[],
+        );
+        starter.push_doctor_run(login_answer(&[("gh login", "rejected")]));
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(owner_event(&w).0, OwnerReason::SessionLogin, "{reply:?}");
+        assert!(!merged(&gh.calls()), "{reply:?}");
+    }
+    // The driver died after a session: the next run checks first, before any look's merge.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    owed_step(&w, None);
+    let starter = FakeStarter::new();
+    starter.push_doctor_run(login_answer(&[("gh login", "rejected")]));
+    run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(owner_event(&w).0, OwnerReason::SessionLogin);
+    assert!(starter.calls().is_empty());
+    assert!(!merged(&gh.calls()));
+}
+
+/// The step after session 1 of area 07, owed (its file saved with `exit`).
+fn owed_step(w: &World, exit: Option<i32>) {
+    after_file::save(
+        &w.paths,
+        &AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                owner: vec![Known {
+                    id: RULING,
+                    body: "Use the second design.".into(),
+                    last_edited_at: None,
+                    edits: vec![],
+                    read: false,
+                }],
+                all_ids: vec![RULING],
+            },
+            exit,
+        },
+    )
+    .unwrap();
+    let mut c = Counts::default();
+    c.record_session("07");
+    c.save(&w.paths).unwrap();
+}
+
+/// A row that cannot reach its service: the capped wait (`github`), no session, then the check
+/// again, and the ruling is read once it passes. Three `unclear` answers in a row stop.
+#[test]
+fn login_check_network() {
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+    starter.push_doctor_run(login_answer(&[(
+        "deploy key Consultologist/Consultologist-Blazor",
+        "unreachable",
+    )]));
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 2, "{ws:?}");
+    assert!(ws.iter().all(|x| x.1 == WaitWhy::Github));
+    assert!(ruling_read(&w));
+    assert!(merged(&gh.calls()));
+    assert_eq!(github_notices(&parts), 1);
+    assert!(!w.paths.after_session().exists());
+
+    // Unclear: a minute, then again; the third in a row stops.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..3 {
+        starter.push_doctor_run(login_answer(&[("signing", "unclear")]));
+    }
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(
+        detail.contains("3 times in a row: signing unclear"),
+        "{detail}"
+    );
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+    assert!(!ruling_read(&w));
+    // Two unclear, then a pass: it goes on.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..2 {
+        starter.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::TimedOut),
+        });
+    }
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(ruling_read(&w));
+}
+
+/// Task 7's fix round 1: `claude doctor` wrote nothing (an outage), so `organisation policy` is
+/// `unclear`. Beside `gh login` `unreachable` the check waits within the cap (`github`) and goes
+/// on once it passes; alone, three in a row stop for the owner (`session_login`); a `failed` row
+/// (something written but wrong) stops at once.
+#[test]
+fn login_check_organisation_policy_outage() {
+    let org = factoryctl::driver::ORGANISATION_POLICY;
+    // With gh unreachable: the capped wait, then the check again, which passes.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[
+        (org, "unclear"),
+        ("gh login", "unreachable"),
+    ]));
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert_eq!(ws[0].1, WaitWhy::Github);
+    assert!(ruling_read(&w));
+    assert!(merged(&gh.calls()));
+
+    // Alone, three in a row: a minute apart, then the stop.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..3 {
+        starter.push_doctor_run(login_answer(&[(org, "unclear")]));
+    }
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(
+        detail.contains("3 times in a row: organisation policy unclear"),
+        "{detail}"
+    );
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+    assert!(!ruling_read(&w));
+    assert!(!merged(&gh.calls()));
+
+    // Something written but wrong: failed, a stop at once.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[(org, "failed")]));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(detail.contains("organisation policy failed"), "{detail}");
+    assert!(!merged(&gh.calls()));
+}
+
+/// A restart, `stop abort`, `stop session` or a signal in the login check's wait ends the run
+/// with the rulings unread and the check owed; the next run checks first, then reads them.
+#[test]
+fn login_check_owed_across_a_stop() {
+    for (name, stop, signal, want) in [
+        (
+            "stop session",
+            Some(StopMode::Session),
+            false,
+            end(0, RunEndReason::StopSession),
+        ),
+        (
+            "stop abort",
+            Some(StopMode::Abort),
+            false,
+            end(0, RunEndReason::StopAbort),
+        ),
+        ("a signal", None, true, end(1, RunEndReason::Interrupted)),
+    ] {
+        let w = world(&["07"]);
+        let gh = ruled_with_receipt(&w);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+        let paths = w.paths.clone();
+        *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+            if let Some(m) = stop {
+                write_stop(&paths, m).unwrap();
+            }
+        }));
+        if signal {
+            w.clock.interrupt.set(Some(Interrupt::Signal));
+        }
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, want, "{name}: {:?}", names(&w));
+        assert!(!ruling_read(&w), "{name}");
+        assert!(
+            w.paths.after_session().exists(),
+            "{name}: the check is not owed"
+        );
+        assert!(!merged(&gh.calls()), "{name}");
+        // The next run: the check first, then the ruling is read and the area merges, with no
+        // session.
+        w.clock.interrupt.set(None);
+        w.clock.interrupt_now.set(false);
+        let _ = factoryctl::state::clear_stop(&w.paths);
+        let gh = ruled_with_receipt(&w);
+        let mut gh2 = gh;
+        comments_at(
+            &mut gh2,
+            0,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        let next = FakeStarter::new();
+        let got = run_keep(&w, &gh2, &next, &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "{name}: {:?}", names(&w));
+        assert_eq!(next.doctor_watched_count(), 1, "{name}");
+        assert!(next.calls().is_empty(), "{name}");
+        assert!(ruling_read(&w), "{name}");
+    }
+}
+
+/// A pending accept request (decision 16): one written during the check's wait, and one found at
+/// the start of a run with the step owed, is carried by the check's request and applied
+/// (`config_accepted`, the request removed); an `accepted` line for a request the driver did not
+/// give stops for the owner, as for a session.
+#[test]
+fn login_check_carries_an_accept_request() {
+    let accepted = |nonce: &str| DoctorRun {
+        accepted: Some(Accepted {
+            nonce: nonce.to_string(),
+            paths: "~/.claude/settings.json".into(),
+        }),
+        result: login_answer(&[]).result,
+    };
+    // Written during the wait.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[("gh login", "unreachable")]));
+    starter.push_doctor_run(accepted(NONCE));
+    let paths = w.paths.clone();
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || write_accept_request(&paths)));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(!w.paths.accept_config().exists());
+    assert!(events(&w).iter().any(|e| matches!(
+        &e.event,
+        Event::ConfigAccepted { paths } if paths == "~/.claude/settings.json"
+    )));
+    // Found at the start of a run, the step owed.
+    let w = world(&["07"]);
+    let mut gh = ruled_with_receipt(&w);
+    comments_at(
+        &mut gh,
+        0,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    owed_step(&w, Some(0));
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_doctor_run(accepted(NONCE));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(!w.paths.accept_config().exists());
+    assert!(
+        events(&w)
+            .iter()
+            .any(|e| matches!(&e.event, Event::ConfigAccepted { .. }))
+    );
+    assert!(ruling_read(&w));
+    assert!(starter.calls().is_empty());
+    // DOCTOR_ACCEPTED: the root step accepted a request the driver did not give.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(accepted("ffffffffffffffffffffffffffffffff"));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Config);
+    assert!(
+        detail.contains("for an accept request the driver did not give"),
+        "{detail}"
+    );
+    assert!(!ruling_read(&w));
+}
+
+/// The root step's refusal stops with the reason a session would get, its text passed through
+/// (R4-10, C8): a changed configuration (`config_changed`), a user manager (`user_manager`). The
+/// build user's own `refused` line is not trusted: `unclear`, the third in a row a stop, each
+/// with its own message.
+#[test]
+fn login_check_refusals() {
+    // Refused by the root step.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Refused(
+            "the build user's configuration changed: ~/.claude/settings.json".into(),
+        )),
+    });
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::ConfigChanged);
+    assert!(
+        detail.contains("the root step refused the login check after session 1: the build user's configuration changed: ~/.claude/settings.json"),
+        "{detail}"
+    );
+    assert!(!ruling_read(&w));
+    // Refused while the build user lingers.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(DoctorRun {
+        accepted: None,
+        result: Err(DoctorFailure::Refused(
+            "user_manager: the build user builder lingers".into(),
+        )),
+    });
+    let mut lingering = common::no_user_manager();
+    lingering.linger = Ok(true);
+    let parts = Parts {
+        probe: FakeProbe(
+            Scripted::new(vec![]),
+            Scripted::new(vec![]),
+            Scripted::new(vec![common::no_user_manager(), lingering]),
+        ),
+        ..Parts::good()
+    };
+    run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(owner_event(&w).0, OwnerReason::UserManager);
+    // The build user's side said refused: unclear, three times, then a stop.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..3 {
+        starter.push_doctor_run(DoctorRun {
+            accepted: None,
+            result: Err(DoctorFailure::LateRefused("SECRET-REASON".into())),
+        });
+    }
+    run_keep(&w, &gh, &starter, &Parts::good());
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(
+        detail.contains("refused the doctor request (its own line, unverified)"),
+        "{detail}"
+    );
+    assert!(!detail.contains("SECRET"), "{detail}");
+}
+
+/// The driver killed at each point of the step (after the session, during the login check's
+/// wait, during the look, before the marking was saved): the next run makes the login check
+/// first, before any look, merge or session.
+#[test]
+fn killed_in_the_step_checks_first() {
+    for exit in [None, Some(0), Some(1)] {
+        let w = world(&["07"]);
+        let mut gh = ruled_with_receipt(&w);
+        comments_at(
+            &mut gh,
+            0,
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        );
+        owed_step(&w, exit);
+        let order = RefCell::new(Vec::new());
+        struct Order<'a> {
+            inner: FakeStarter,
+            order: &'a RefCell<Vec<&'static str>>,
+        }
+        impl SessionStarter for Order<'_> {
+            fn session(
+                &self,
+                build: &str,
+                area: &str,
+                rulings: &[Ruling],
+                log: &Path,
+                watch: &dyn Fn() -> Option<Interrupt>,
+            ) -> Result<SessionRun, StartError> {
+                self.order.borrow_mut().push("session");
+                self.inner.session(build, area, rulings, log, watch)
+            }
+            fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+                self.inner.doctor(build)
+            }
+            fn doctor_watched(
+                &self,
+                build: &str,
+                watch: &dyn Fn() -> Option<Interrupt>,
+            ) -> DoctorRun {
+                self.order.borrow_mut().push("check");
+                self.inner.doctor_watched(build, watch)
+            }
+        }
+        let starter = Order {
+            inner: FakeStarter::new(),
+            order: &order,
+        };
+        starter
+            .inner
+            .push_doctor_run(login_answer(&[("gh login", "rejected")]));
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{exit:?}");
+        assert_eq!(*order.borrow(), ["check"], "{exit:?}");
+        // No look either: nothing of GitHub was read before the check stopped the run.
+        assert!(gh.calls().is_empty(), "{exit:?}: {:?}", gh.calls());
+        assert!(gh.comment_reads().is_empty(), "{exit:?}");
+        assert!(!ruling_read(&w));
+        assert!(w.paths.after_session().exists());
+    }
+}
+
+/// A `409 Head branch was modified` twice in a row (review M1): `changed` both times; the fresh
+/// pass between them reads the files and the checks again before its merge call, and only then
+/// does a session follow. No merge is ever sent without every check.
+#[test]
+fn moved_at_merge_twice() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    let moved = || {
+        Err(GhError {
+            status: Some(409),
+            message: "Head branch was modified. Review and try the merge again.".into(),
+            kind: GhErrorKind::Other,
+        })
+    };
+    gate_passes(&mut gh, &w.cfg, "07", vec![moved(), moved(), merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built), "{:?}", names(&w));
+    assert_eq!(wait_reasons(&w), ["changed", "changed"]);
+    let calls = gh.calls();
+    let puts: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (m, p, _))| *m == Method::Put && p.ends_with("/merge"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(puts.len(), 3);
+    for pair in puts.windows(2) {
+        let between = &calls[pair[0]..pair[1]];
+        assert!(
+            between.iter().any(|(_, p, _)| p.contains("/files?"))
+                && between.iter().any(|(_, p, _)| p.contains("/check-runs?")),
+            "a merge call without every check"
+        );
+    }
+    // The session came after the second `changed`, before the third merge call.
+    assert_eq!(starter.calls().len(), 1);
+}
+
+// ---- the organisation's settings not loaded (0.2.0, Task 13, fix round 1) ----
+
+/// Claude Code's whole log when it will not start because the organisation's settings could
+/// not be loaded (2.1.330, `tests/claude-api/` rows `settings-500`, `settings-stall`,
+/// `settings-401`): no stream-json, one stderr line.
+fn settings_not_loaded() -> Vec<String> {
+    vec![
+        "factoryctl: ready".to_string(),
+        format!(
+            "{} Run `claude auth login` to re-authenticate, check your network connection, or \
+             contact your administrator.",
+            factoryctl::session::SETTINGS_NOT_LOADED
+        ),
+    ]
+}
+
+/// (a) That ending skips the login check after its session (the build user's `doctor` would
+/// find the same fetch failing, `organisation policy` unclear, and stop the run in three
+/// minutes): the outage's capped wait starts at once, not counted, and the next session runs.
+/// The login check after the session that worked still runs.
+#[test]
+fn settings_not_loaded_skips_the_login_check() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    merges_after(&mut gh, &w.cfg, 2);
+    let starter = Timed::new(&w);
+    starter.push(18, 1, &settings_not_loaded());
+    starter.push(80, 1, &settings_not_loaded());
+    starter.push(600, 0, &worked());
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls.get(), 3);
+    assert_eq!(used(&w, "07"), 1);
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 2, "{ws:?}");
+    assert!(ws.iter().all(|w| w.1 == WaitWhy::Service && !w.2), "{ws:?}");
+    // Only the session that worked was followed by a login check.
+    assert_eq!(starter.inner.doctor_watched_count(), 1);
+}
+
+/// (b) Any other outage keeps the login check: three `unclear` answers stop the run for the
+/// owner (`session_login`), as before.
+#[test]
+fn another_outage_keeps_the_login_check() {
+    let org = factoryctl::driver::ORGANISATION_POLICY;
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(200, 1, &outage(0));
+    for _ in 0..3 {
+        starter
+            .inner
+            .push_doctor_run(login_answer(&[(org, "unclear")]));
+    }
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(detail.contains("3 times in a row"), "{detail}");
+    assert_eq!(starter.calls.get(), 1);
+    assert!(waits(&w).is_empty());
+}
+
+/// (c) That ending again and again: waited out until the area's cap, then the run ends as at
+/// any cap (`wait_used_up`, exit 4), the sessions not counted, and no login check made.
+#[test]
+fn settings_not_loaded_until_the_cap() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.limit_wait_hours = 1;
+    w.cfg.sessions.wait_minutes = 0; // the fallback is 15 minutes
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    for _ in 0..10 {
+        starter.push(18, 1, &settings_not_loaded());
+    }
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::WaitUsedUp));
+    assert_eq!(used(&w, "07"), 0);
+    assert_eq!(waited(&w, "07"), 60);
+    assert!(starter.calls.get() <= 4, "{}", starter.calls.get());
+    assert!(waits(&w).iter().all(|w| w.1 == WaitWhy::Service && !w.2));
+    assert_eq!(starter.inner.doctor_watched_count(), 0);
+}
+
+/// That ending still has the login check's process check: a process of the build user left
+/// after the session stops the run for the owner, before any wait.
+#[test]
+fn settings_not_loaded_keeps_the_process_check() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    never_built(&mut gh, &w.cfg);
+    let starter = Timed::new(&w);
+    starter.push(18, 1, &settings_not_loaded());
+    let parts = Parts {
+        probe: FakeProbe(
+            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![]),
+            Scripted::new(vec![]),
+        ),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::StrayProcess);
+    assert!(detail.contains("after session 1: 4242"), "{detail}");
+    assert!(waits(&w).is_empty());
+    assert_eq!(starter.inner.doctor_watched_count(), 0);
 }

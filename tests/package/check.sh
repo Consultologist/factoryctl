@@ -1,5 +1,6 @@
 #!/bin/bash
-# Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail
+# Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail, or
+# check.sh <deb> upgrade <0.1.0-deb>
 # Prints "PASS <row>" or "FAIL <row>: <why>"; exits 1 if any row failed.
 set -u
 deb=$(readlink -f "$1")
@@ -36,8 +37,9 @@ reset() {
     return 0
 }
 state() {
-    mkdir -p /etc/factoryctl/builds /var/lib/factoryctl/x
+    mkdir -p /etc/factoryctl/builds /var/lib/factoryctl/x /etc/factoryctl/claude-code/x
     echo 'k = 1' >/etc/factoryctl/builds/x.toml
+    echo '{}' >/etc/factoryctl/claude-code/x/managed-settings.json
     echo b >/var/lib/factoryctl/x/b
     id tester >/dev/null 2>&1 || useradd -M tester
     usermod -aG factoryctl-drivers tester
@@ -64,6 +66,178 @@ if [ "$mode" = rmfail ]; then
     exit
 fi
 
+if [ "$mode" = upgrade ]; then
+    # check.sh <deb> upgrade <0.1.0-deb>: the new preinst refuses an upgrade while a factoryctl
+    # driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
+    # (a FIFO); the other fakes are a copied bash running a script named after their first
+    # argument, started from a /usr/bin/factoryctl that is then put back, so their executable
+    # shows as "(deleted)".
+    old=$(readlink -f "$3")
+    oldver=$(dpkg-deb -f "$old" Version)
+    newver=$(dpkg-deb -f "$deb" Version)
+    # The version, the status and the installed binary's hash (the hash tells two builds of
+    # one version apart, as when this branch's version was still 0.1.0).
+    binsum() { dpkg-deb --fsys-tarfile "$1" | tar -xO ./usr/bin/factoryctl | sha256sum | cut -c1-64; }
+    want_old="$oldver ii  $(binsum "$old")"
+    want_new="$newver ii  $(binsum "$deb")"
+    [ "$want_old" != "$want_new" ] || { fail setup "the two packages hold the same binary"; exit 1; }
+    installed() {
+        echo "$(dpkg-query -W -f '${Version} ${db:Status-Abbrev}' factoryctl 2>/dev/null) $(sha256sum </usr/bin/factoryctl 2>/dev/null | cut -c1-64)"
+    }
+    fifo=/etc/factoryctl/builds/t.toml
+    fake_pid=
+    stop_fake() {
+        [ -n "$fake_pid" ] && kill -9 "$fake_pid" 2>/dev/null && wait "$fake_pid" 2>/dev/null
+        fake_pid=
+        pkill -9 -x factoryctl 2>/dev/null
+        rm -f "$fifo"
+        return 0
+    }
+    # The 0.1.0 driver, blocked opening the build's config.
+    fake_run() {
+        mkdir -p /etc/factoryctl/builds && rm -f "$fifo" && mkfifo "$fifo"
+        /usr/bin/factoryctl "$@" </dev/null >/dev/null 2>&1 &
+        fake_pid=$!
+        sleep 1
+    }
+    # A process whose executable was /usr/bin/factoryctl, with the given arguments: a copied
+    # bash running a script named after the first one, the real binary then put back.
+    fake_copy() {
+        mkdir -p /tmp/fk && printf 'while :; do sleep 1; done\n' >"/tmp/fk/$1"
+        ln -f /usr/bin/factoryctl /usr/bin/factoryctl.keep
+        cp /usr/bin/bash /usr/bin/factoryctl.fake && mv -f /usr/bin/factoryctl.fake /usr/bin/factoryctl
+        (cd /tmp/fk && exec /usr/bin/factoryctl "$@") </dev/null >/dev/null 2>&1 &
+        fake_pid=$!
+        sleep 1
+        mv -f /usr/bin/factoryctl.keep /usr/bin/factoryctl
+    }
+    # Exits 0 when the upgrade was refused, naming the process as "factoryctl <sub>, build <b>"
+    # with the advice for <b> (or <build> when <b> is ?), with no control byte but newline and
+    # tab in the output, and 0.1.0 is installed unchanged. refused_naming <pid> <sub> <b>
+    refused_naming() {
+        local pid=$1 sub=$2 b=$3 adv out msg rc=0
+        adv=$b; [ "$b" = '?' ] && adv='<build>'
+        out=$(apt-get install -y --reinstall "$deb" 2>&1) || rc=$?
+        [ "$rc" -ne 0 ] || { echo "the upgrade worked: $out"; return 1; }
+        [ "$(installed)" = "$want_old" ] || { echo "installed: $(installed)"; return 1; }
+        dpkg --verify factoryctl || { echo "0.1.0's files changed"; return 1; }
+        # The preinst's lines; apt runs dpkg on a terminal, which ends each line with \r\n.
+        msg=$(sed -n '/factoryctl: a build is running/,/^dpkg/p' <<<"$out")
+        [ -n "$msg" ] || { echo "no message: $out"; return 1; }
+        if tr -d '\n\t\r' <<<"$msg" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+            echo "a control byte in the message: $(printf '%s' "$msg" | od -c | head -40)"; return 1
+        fi
+        if has "$out" "owned" || has "$out" "abort x"; then echo "a piece of the argument was printed: $out"; return 1; fi
+        if has "$out" "a build is running" && has "$out" "process $pid, user root: factoryctl $sub, build $b" \
+            && has "$out" "factoryctl stop abort $adv" \
+            && has "$out" "systemctl --user stop factoryctl-driver@$adv"; then return 0; fi
+        echo "message: $out"
+        return 1
+    }
+    # upgrade_case <name> <fake: run|copy> <sub> <build shown> [args...]
+    upgrade_case() {
+        local n=$1 kind=$2 sub=$3 b=$4 why; shift 4
+        if [ "$kind" = run ]; then fake_run "$@"; else fake_copy "$@"; fi
+        if ! kill -0 "$fake_pid" 2>/dev/null; then fail "$n" "the fake process is not running"
+        elif why=$(refused_naming "$fake_pid" "$sub" "$b"); then pass "$n"
+        else fail "$n" "$why"; fi
+        stop_fake
+    }
+
+    if out=$(apt-get install -y "$old" 2>&1) && [ "$(installed)" = "$want_old" ]; then pass installs_0.1.0
+    else fail installs_0.1.0 "$out"; exit 1; fi
+    upgrade_case upgrade_refused_while_running_run run run t run foreground t
+    upgrade_case upgrade_refused_while_running_color_separate run run t --color never run foreground t
+    upgrade_case upgrade_refused_while_running_color_joined run run t --color=never run foreground t
+    upgrade_case upgrade_refused_while_running_session copy session '?' session
+    # A build name with an escape sequence, or a newline, is shown as ? and never printed raw.
+    upgrade_case upgrade_refused_escape_in_build copy run '?' run foreground $'t\e]0;owned\a\e[2J'
+    upgrade_case upgrade_refused_newline_in_build copy run '?' run foreground $'t\nfactoryctl stop abort x'
+
+    # upgrade_refused_when_systemctl_fails: systemd seems to run, but systemctl cannot answer.
+    mkdir -p /run/systemd/system
+    out=$(apt-get install -y --reinstall "$deb" 2>&1); rc=$?
+    rmdir /run/systemd/system
+    if [ $rc -ne 0 ] && [ "$(installed)" = "$want_old" ] && has "$out" "cannot tell whether a session runs"; then
+        pass upgrade_refused_when_systemctl_fails
+    else fail upgrade_refused_when_systemctl_fails "status $rc, installed $(installed): $out"; fi
+
+    # upgrade_works_when_none_running: a factoryctl command that is neither run nor session (here
+    # `log follow`, blocked reading the config) does not stop the upgrade.
+    fake_run --color never log follow t
+    if ! kill -0 "$fake_pid" 2>/dev/null; then fail upgrade_works_when_none_running "the fake process is not running"
+    elif out=$(apt-get install -y --reinstall "$deb" 2>&1) && [ "$(installed)" = "$want_new" ]; then pass upgrade_works_when_none_running
+    else fail upgrade_works_when_none_running "$out"; fi
+    stop_fake
+
+    # reinstall_without_systemd: a reinstall runs the check too; with no systemd it skips the units.
+    if [ ! -d /run/systemd/system ] && out=$(apt-get install -y --reinstall "$deb" 2>&1) \
+        && [ "$(installed)" = "$want_new" ]; then pass reinstall_without_systemd
+    else fail reinstall_without_systemd "$out"; fi
+
+    # vanished_pid: factoryctl processes start and end throughout the scan; the reinstall works.
+    ( end=$((SECONDS + 30)); while [ $SECONDS -lt $end ]; do /usr/bin/factoryctl version >/dev/null 2>&1; done ) &
+    churn=$!
+    rc=0
+    for _ in 1 2 3; do apt-get install -y --reinstall "$deb" >/dev/null 2>&1 || rc=1; done
+    kill "$churn" 2>/dev/null; wait "$churn" 2>/dev/null
+    if [ $rc -eq 0 ] && [ "$(installed)" = "$want_new" ]; then pass vanished_pid; else fail vanished_pid "a reinstall failed"; fi
+
+    # install_not_checked: a first install works while a factoryctl run process exists (its
+    # binary deleted by the purge).
+    fake_run run foreground t
+    dpkg -P factoryctl >/dev/null 2>&1
+    if ! kill -0 "$fake_pid" 2>/dev/null; then fail install_not_checked "the fake process is not running"
+    elif out=$(apt-get install -y "$deb" 2>&1) && [ "$(installed)" = "$want_new" ]; then pass install_not_checked
+    else fail install_not_checked "$out"; fi
+    stop_fake
+
+    # upgrade_from_0_1_0: a 0.1.0 server's files, written before the upgrade, come through it
+    # unchanged (contents, owners, modes, the group's members), and the new version adds its
+    # settings folder without touching the server's own /etc/claude-code.
+    reset
+    if ! out=$(apt-get install -y "$old" 2>&1) || [ "$(installed)" != "$want_old" ]; then
+        fail upgrade_from_0_1_0 "0.1.0 did not install: $out"
+    else
+        mkdir -p /etc/factoryctl/credentials/u /var/lib/factoryctl/u /etc/claude-code
+        printf 'format = 1\n# a 0.1.0 build config\n' >/etc/factoryctl/builds/u.toml
+        chown root:factoryctl-drivers /etc/factoryctl/credentials/u && chmod 0710 /etc/factoryctl/credentials/u
+        printf 'not-a-real-token\n' >/etc/factoryctl/credentials/u/claude-token
+        chmod 0600 /etc/factoryctl/credentials/u/claude-token
+        printf '{"format":2,"fingerprint":"x","nonce":"00"}\n' >/var/lib/factoryctl/u/baseline.json
+        printf '{"hooks":{},"model":"admin-own"}\n' >/etc/claude-code/managed-settings.json
+        id tester >/dev/null 2>&1 || useradd -M tester
+        usermod -aG factoryctl-drivers tester
+        files="/etc/factoryctl/builds/u.toml /etc/factoryctl/credentials/u/claude-token
+            /var/lib/factoryctl/u/baseline.json /etc/claude-code/managed-settings.json"
+        dirs="/etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/credentials
+            /etc/factoryctl/credentials/u /var/lib/factoryctl /var/lib/factoryctl/u /etc/claude-code"
+        snap() {
+            # shellcheck disable=SC2086
+            { sha256sum $files; for f in $files $dirs; do echo "$f $(mode_of "$f")"; done
+              getent group factoryctl-drivers; } 2>&1
+        }
+        before=$(snap)
+        out=$(apt-get install -y "$deb" 2>&1); rc=$?
+        after=$(snap)
+        if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
+            fail upgrade_from_0_1_0 "the upgrade failed (status $rc, installed $(installed)): $out"
+        elif [ "${newver%%-*}" != 0.2.0 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.0 "; then
+            fail upgrade_from_0_1_0 "version $newver, '$(factoryctl version 2>&1)'"
+        elif [ "$before" != "$after" ] || ! has "$before" tester; then
+            fail upgrade_from_0_1_0 "changed: $before / $after"
+        elif [ "$(mode_of /etc/factoryctl/claude-code)" != "755 root:root" ]; then
+            fail upgrade_from_0_1_0 "/etc/factoryctl/claude-code: $(mode_of /etc/factoryctl/claude-code)"
+        else pass upgrade_from_0_1_0; fi
+    fi
+    reset
+    rm -rf /etc/claude-code
+
+    echo "rows failed: $fails"
+    [ "$fails" -eq 0 ]
+    exit
+fi
+
 # installs
 if out=$(install_apt 2>&1); then pass installs; else fail installs "$out"; exit 1; fi
 
@@ -80,9 +254,10 @@ if [ -n "$gid" ] && [ "$gid" -lt 1000 ]; then pass group; else fail group "gid '
 # folders
 if [ "$(mode_of /etc/factoryctl)" = "755 root:root" ] && [ "$(mode_of /etc/factoryctl/builds)" = "755 root:root" ] \
     && [ "$(mode_of /var/lib/factoryctl)" = "700 root:root" ] \
-    && [ "$(mode_of /etc/factoryctl/credentials)" = "710 root:factoryctl-drivers" ]; then
+    && [ "$(mode_of /etc/factoryctl/credentials)" = "710 root:factoryctl-drivers" ] \
+    && [ "$(mode_of /etc/factoryctl/claude-code)" = "755 root:root" ]; then
     pass folders
-else fail folders "$(mode_of /etc/factoryctl) $(mode_of /etc/factoryctl/builds) $(mode_of /var/lib/factoryctl) $(mode_of /etc/factoryctl/credentials)"; fi
+else fail folders "$(mode_of /etc/factoryctl) $(mode_of /etc/factoryctl/builds) $(mode_of /var/lib/factoryctl) $(mode_of /etc/factoryctl/credentials) $(mode_of /etc/factoryctl/claude-code)"; fi
 
 # driver_unit
 u=/usr/lib/systemd/user/factoryctl-driver@.service
@@ -120,9 +295,10 @@ if [ -f /usr/share/bash-completion/completions/factoryctl ] && [ -f /usr/share/z
     pass completions
 else fail completions "file missing or bash cannot load"; fi
 
-# folders_created_once: all four creation-only folders keep a tightened mode over a reinstall
-fo="/etc/factoryctl /etc/factoryctl/builds /var/lib/factoryctl /etc/factoryctl/credentials"
+# folders_created_once: all five creation-only folders keep a tightened mode over a reinstall
+fo="/etc/factoryctl /etc/factoryctl/builds /var/lib/factoryctl /etc/factoryctl/credentials /etc/factoryctl/claude-code"
 chmod 0750 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /etc/factoryctl/credentials; chmod 0500 /var/lib/factoryctl
+chmod 0711 /etc/factoryctl/claude-code
 t0=$(stat -c %Z /usr/bin/factoryctl); sleep 1
 if ! rout=$(apt-get install -y --reinstall "$deb" 2>&1) || ! tout=$(systemd-tmpfiles --create 2>&1); then
     fail folders_created_once "reinstall or tmpfiles failed: ${rout:-}${tout:-}"
@@ -130,15 +306,16 @@ elif [ "$(stat -c %Z /usr/bin/factoryctl)" = "$t0" ]; then
     fail folders_created_once "the reinstall did not replace the binary"
 else
     got=$(for d in $fo; do stat -c %a "$d"; done | tr '\n' ' ')
-    if [ "$got" = "750 750 500 700 " ]; then pass folders_created_once; else fail folders_created_once "modes after: $got"; fi
+    if [ "$got" = "750 750 500 700 711 " ]; then pass folders_created_once; else fail folders_created_once "modes after: $got"; fi
 fi
-chmod 0755 /etc/factoryctl /etc/factoryctl/builds; chmod 0700 /var/lib/factoryctl; chmod 0710 /etc/factoryctl/credentials
+chmod 0755 /etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/claude-code; chmod 0700 /var/lib/factoryctl
+chmod 0710 /etc/factoryctl/credentials
 
 # reinstall_keeps_state
 state
-before=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
+before=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b /etc/factoryctl/claude-code/x/managed-settings.json; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials; mode_of /etc/factoryctl/claude-code) 2>&1)
 apt-get install -y --reinstall "$deb" >/dev/null 2>&1; irc=$?
-after=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials) 2>&1)
+after=$( (cat /etc/factoryctl/builds/x.toml /var/lib/factoryctl/x/b /etc/factoryctl/claude-code/x/managed-settings.json; getent group factoryctl-drivers; mode_of /etc/factoryctl/builds; mode_of /var/lib/factoryctl; mode_of /etc/factoryctl/credentials; mode_of /etc/factoryctl/claude-code) 2>&1)
 if [ $irc -eq 0 ] && [ "$before" = "$after" ] && has "$before" tester; then pass reinstall_keeps_state; else fail reinstall_keeps_state "install status $irc, changed: $before / $after"; fi
 
 # existing_group_kept (a group made before the package is installed)
@@ -152,7 +329,7 @@ state
 apt-get remove -y factoryctl >/dev/null 2>&1
 out=$(apt-get purge -y factoryctl 2>&1)
 if [ ! -e /usr/bin/factoryctl ] && [ -f /etc/factoryctl/builds/x.toml ] && [ -f /var/lib/factoryctl/x/b ] \
-    && getent group factoryctl-drivers >/dev/null && has "$out" "factoryctl: kept /etc/factoryctl"; then
+    && [ -f /etc/factoryctl/claude-code/x/managed-settings.json ] && getent group factoryctl-drivers >/dev/null && has "$out" "factoryctl: kept /etc/factoryctl"; then
     pass remove_and_purge_keep_state
 else fail remove_and_purge_keep_state "$out"; fi
 reset
@@ -176,7 +353,8 @@ purge_case() {
     [ "$extra" = nopgrep ] && mv /usr/bin/pgrep /usr/bin/pgrep.off
     out=$(dpkg -P factoryctl 2>&1)
     local present=1
-    [ -e /etc/factoryctl/builds/x.toml ] && [ -e /var/lib/factoryctl/x/b ] && getent group factoryctl-drivers >/dev/null || present=0
+    [ -e /etc/factoryctl/builds/x.toml ] && [ -e /var/lib/factoryctl/x/b ] \
+        && [ -e /etc/factoryctl/claude-code/x/managed-settings.json ] && getent group factoryctl-drivers >/dev/null || present=0
     local gone=0
     [ ! -e /etc/factoryctl ] && [ ! -e /var/lib/factoryctl ] && ! getent group factoryctl-drivers >/dev/null && gone=1
     case $expect in

@@ -1,0 +1,12 @@
+.
+./.bash_logout
+./.bashrc
+./.claude
+./.claude.json
+./.claude/backups
+./.claude/backups/.claude.json.backup.<ms>
+./.claude/remote-settings.json
+./.claude/remote-settings.json.synced-at
+./.claude/telemetry
+./.claude/telemetry/1p_failed_events.<ids>.json
+./.profile

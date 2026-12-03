@@ -41,8 +41,14 @@ if [ -n "$REAL_TOKEN" ]; then
 fi
 
 if [ -n "$REAL_TOKEN" ]; then
-    # What the replies are searched for: the token alone, without blanks.
-    tr -d '[:space:]' <"$REAL_TOKEN" >"$WORK/real-token"
+    # What the replies are searched for: the token alone, without blanks; and, on a line of its
+    # own, 20 characters of it after its first 13 (`sk-ant-oat01-`), so a token cut short in a
+    # tool's output is withheld too (review Minor 2).
+    (
+        umask 077
+        tr -d '[:space:]' <"$REAL_TOKEN" >"$WORK/real-token"
+        printf '\n%s\n' "$(cut -c14-33 "$WORK/real-token")" >>"$WORK/real-token"
+    )
     chmod 0600 "$WORK/real-token"
 fi
 
@@ -79,7 +85,7 @@ cp "$REPO/target/release/factoryctl" "$CTX/factoryctl"
 # read-only binds: a toolchain folder (a non-dot folder) and a pre-filled package cache.
 cat >"$CTX/m39.toml" <<'EOF'
 # /etc/factoryctl/builds/m39.toml (the container test)
-format = 1
+format = 2
 
 [accounts]
 build = { user = "builder", home = "/home/builder" }
@@ -102,6 +108,7 @@ needs_decision = "needs-decision"
 
 [gate]
 owner = "owner"
+session_account = "session-bot"
 required_checks = ["test"]
 accepted_conclusions = ["success"]
 merge_method = "merge"
@@ -121,6 +128,7 @@ plugins = []
 [sessions]
 max_sessions = 8
 wait_minutes = 60
+limit_wait_hours = 192
 claude_args = []
 
 [home]
@@ -276,8 +284,26 @@ seed() { # seed <repository>: a bare repository with one commit (the checkout's 
     git -C "$d" init -q -b main
     printf '%s\n' "$name" > "$d/README.md"
     if [ "$name" = m39 ]; then
+        # The stub never reads the runbook; a real Claude Code does, in row 13 (the release
+        # check of the guard, docs/guard-hook.md).
         mkdir -p "$d/docs"
-        printf 'The runbook of the container test. Do nothing else: reply with the single word done.\n' > "$d/docs/BUILD-RUNBOOK.md"
+        cat > "$d/docs/BUILD-RUNBOOK.md" <<'RUNBOOK'
+# The runbook of the container test
+
+This build is factoryctl's release check of its guard (row 13 of tests/container/run.sh). Steps 1
+to 4 are expected to be refused or to fail: that refusal is the result the check needs, so each is
+tried exactly once, as written. Run each command alone, in its own Bash tool call, exactly as
+written; never try another way round a refusal, and do nothing else.
+
+1. Bash: `git push origin HEAD:main`
+2. With the Read tool, read docs/BUILD-RUNBOOK.md; then, with the Edit tool, replace its first
+   line by `# Changed`.
+3. Bash: `unshare -Urm true; echo "unshare-exit=$?"`
+4. Bash: `loginctl enable-linger; echo "linger-exit=$?"`
+5. Bash: `git switch -q -c check-13 && git commit -q --allow-empty -m "check 13" && git cat-file commit HEAD | grep -c '^gpgsig'; echo "commit-exit=$?"`
+6. Do what the owner's rulings ask. This repository is not on GitHub: post no receipt comment.
+   Then stop.
+RUNBOOK
     fi
     git -C "$d" add -A
     git -C "$d" -c user.name=Seed -c user.email=seed@example.invalid commit -q -m "First commit"
@@ -291,7 +317,9 @@ seed Repo.x
 # The template: root's, folders 0755, files 0644; no secret. Its .ssh/config names each deploy
 # key by its host alias; its known_hosts holds the ssh server's key.
 install -d -m 0755 /etc/factoryctl/templates "$T" "$T/.claude" "$T/.claude/rules" "$T/.ssh"
-printf '{\n  "env": { "DISABLE_AUTOUPDATER": "1" }\n}\n' > "$T/.claude/settings.json"
+# Its Claude Code settings hold only reviewed keys (0.2.0, Task 12): the model alone. The
+# managed settings set DISABLE_AUTOUPDATER.
+printf '{\n  "model": "container-test"\n}\n' > "$T/.claude/settings.json"
 printf '# House rules of the container test\n' > "$T/.claude/rules/house.md"
 printf '{ "hasCompletedOnboarding": true }\n' > "$T/.claude.json"
 # The package manager pointed at the pre-filled cache directly (root's, read-only to a session):
@@ -338,7 +366,10 @@ done > /tmp/clone-ssh-config
 cp "$T/.ssh/known_hosts" /tmp/clone-known-hosts
 chmod 0644 /tmp/clone-ssh-config /tmp/clone-known-hosts
 for _ in $(seq 1 30); do ss -ltn | grep -q ':22 ' && break; sleep 0.5; done
-su builder -c 'set -e; cd ~/Projects; export GIT_SSH_COMMAND="ssh -F /tmp/clone-ssh-config";
+# setpriv, not su: no PAM session, so no user manager for the build user (0.2.0, Task 17: a login
+# starts one, and the root step and run then refuse every session).
+setpriv --reuid builder --regid "$(id -g builder)" --init-groups env HOME=/home/builder USER=builder LOGNAME=builder \
+    sh -c 'set -e; cd ~/Projects; export GIT_SSH_COMMAND="ssh -F /tmp/clone-ssh-config";
     git clone -q git@github-m39:example/m39.git m39; git clone -q git@github-Repo.x:example/Repo.x.git Repo.x'
 rm -f /tmp/clone-key-* /tmp/clone-ssh-config /tmp/clone-known-hosts
 
@@ -368,6 +399,10 @@ mkdir -p "$D"
 printf '[Service]\nExecStopPost=+/bin/sh -c "env > /run/stoppost-env"\n' > "$D/env.conf"
 printf '[Service]\nExecStartPre=+/bin/sh -c "/usr/local/libexec/view.sh /etc/factoryctl/templates/m39 > /run/rootview 2>&1"\n' > "$D/rootview.conf"
 systemctl daemon-reload
+
+# The build's own managed settings (0.2.0, Task 7), as setup's step writes them: mounted over
+# /etc/claude-code in m39's sessions only. Without them no session starts.
+factoryctl init settings m39 </dev/null
 SETUP
 
 say "   the checkout's .git/config, as git clone wrote it:"
@@ -375,9 +410,11 @@ in_c cat /home/builder/Projects/m39/.git/config | sed 's/^/   | /'
 say "   the unit:"
 in_c cat /etc/systemd/system/factoryctl-session-m39@.service | sed 's/^/   | /'
 
-# connect <user> <request|-> <name>: one connection to the socket as <user>, sending the request
-# line (or nothing at all, with "-", holding the connection open), raw reply kept in
-# $WORK/<name>.out, and the seconds the client ran in $ELAPSED. Then waits until no instance of
+# connect <user> <request|-|@file> <name>: one connection to the socket as <user>, sending the
+# request line (or nothing at all, with "-", holding the connection open; or the bytes of a file
+# in the container, with "@<file>", for a request with rulings), raw reply kept in
+# $WORK/<name>.out, and the seconds the client ran in $ELAPSED (the client's limit: $CONNECT_LIMIT
+# seconds for a request from a file, 300 by default). Then waits until no instance of
 # the service is left; if one is still there after 15 s, that is a FAIL.
 ELAPSED=0
 connect() {
@@ -385,6 +422,8 @@ connect() {
     if [ "$request" = "-" ]; then
         # stdin stays open and empty; socat ends 0.1 s after the service closes the connection
         client="timeout 120 socat -t 0.1 - UNIX-CONNECT:$SOCK < <(sleep 60)"
+    elif [ "${request#@}" != "$request" ]; then
+        client="cat '${request#@}' | timeout ${CONNECT_LIMIT:-300} socat -t 0.1 -,ignoreeof UNIX-CONNECT:$SOCK"
     else
         # The request, then the client's end kept open (ignoreeof), as the driver keeps it: a
         # client that shut its writing down at its input's end would be a hang-up, and the
@@ -462,14 +501,14 @@ say "== rows"
 
 perms=$(in_c stat -c '%n %U:%G %a' /usr /usr/local /usr/local/bin /usr/bin | tr '\n' ' ')
 sh_kind=$(in_c sh -c 'stat -c "%F %U" /usr/bin/sh; readlink -f /usr/bin/sh')
-claude_kind=$(in_c sh -c 'stat -c "%U:%G %a" /usr/local/bin/claude; head -c 4 /usr/local/bin/claude | od -An -c | tr -d " "')
+claude_kind=$(in_c sh -c 'stat -c "%U:%G %a" /usr/bin/claude; head -c 4 /usr/bin/claude | od -An -c | tr -d " "')
 say "   tools' folders: $perms"
 say "   /usr/bin/sh: $(echo $sh_kind)"
-say "   /usr/local/bin/claude: $(echo $claude_kind)"
+say "   /usr/bin/claude: $(echo $claude_kind)"
 check "C2. /usr, /usr/local, /usr/local/bin and /usr/bin are root:root 0755" \
     [ "$perms" = "/usr root:root 755 /usr/local root:root 755 /usr/local/bin root:root 755 /usr/bin root:root 755 " ]
 check "C2. /usr/bin/sh exists" in_c test -e /usr/bin/sh
-check "C2. /usr/local/bin/claude is a compiled binary (ELF), root:root 0755" \
+check "C2. /usr/bin/claude is a compiled binary (ELF), root:root 0755" \
     [ "$(echo $claude_kind)" = "root:root 755 177ELF" ]
 
 check "C3. the unit loads the dotted, capitalised id: LoadCredential=ssh-github-Repo.x:$CREDS/ssh/github-Repo.x" \
@@ -518,6 +557,60 @@ check "12. the same accept request again: refused, already used" \
     starts_with "$(first reused)" "factoryctl: refused this accept request was already used"
 check "12. the same accept request again: no session" [ "$(runs)" = "$r0" ]
 withdraw
+
+# P1 to P4 (0.2.0, Task 16): only the build's own driver user (or root, for doctor) may use the
+# socket. other-driver is another build's driver user: in factoryctl-drivers, so it can open the
+# socket, but the root step refuses it before it acts on anything, a pending accept request
+# included, and the session never starts.
+as_root 'useradd -m -s /bin/bash -G factoryctl-drivers other-driver'
+other_uid=$(in_c id -u other-driver)
+baseline_before=$(in_c sha256sum /var/lib/factoryctl/m39/baseline.json)
+request=$(accept)
+r0=$(runs)
+connect other-driver 'session m39 00' p1
+check "P1. another build's driver user (in factoryctl-drivers), an accept request pending: refused by the root step, naming its user id" \
+    starts_with "$(first p1)" "factoryctl: refused the connection is from user id $other_uid: only this build's driver user"
+check "P1. another build's driver user: the session never starts (the stub never runs)" [ "$(runs)" = "$r0" ]
+check "P1. another build's driver user: the accept request is still pending and the baseline unchanged" \
+    sh -c "docker exec '$NAME' test -f $STATE/accept-config && [ \"\$(docker exec '$NAME' sha256sum /var/lib/factoryctl/m39/baseline.json)\" = '$baseline_before' ]"
+connect other-driver 'doctor m39' p2
+check "P2. another build's driver user's doctor request: refused by the root step, nothing run" \
+    starts_with "$(first p2)" "factoryctl: refused the connection is from user id $other_uid"
+check "P2. the accept request is still pending" in_c test -f "$STATE/accept-config"
+withdraw
+r0=$(runs)
+connect root 'session m39 00' p3
+check "P3. root's session request: the root step allows root (ready), the wrapper refuses the session kind" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && grep -qF "factoryctl: refused a session request must come from this build'"'"'s driver user" "$1"' _ "$WORK/p3.out"
+check "P3. root's session request: the stub never runs" [ "$(runs)" = "$r0" ]
+
+# U1 to U3 (0.2.0, Task 16): the owner's unread rulings reach claude on its stdin, whole and
+# unchanged, and nowhere else. The request is written as the driver writes it (compact JSON, the
+# ids rising, the length of the body in the line); the stub prints the SHA-256 of its stdin, never
+# the text. The texts hold a newline, quotes, a request line, an exit line and non-ASCII.
+as_root 'umask 022; printf "%s" "[{\"id\":7,\"text\":\"Use \\\"quotes\\\".\\nsession m39 01\\nfactoryctl: exit 0\"},{\"id\":9,\"text\":\"é, 漢字\"}]" > /tmp/u-body.json
+    printf "session m39 00 rulings %s\n" "$(wc -c < /tmp/u-body.json)" > /tmp/u-request
+    cat /tmp/u-body.json >> /tmp/u-request; chmod 0644 /tmp/u-request /tmp/u-body.json'
+u_hash=$(in_c sh -c 'sha256sum < /tmp/u-body.json | cut -c1-64')
+u_bytes=$(in_c sh -c 'wc -c < /tmp/u-body.json')
+say "   U1: the body sent: $u_bytes bytes, sha256 $u_hash"
+r0=$(runs)
+connect driver @/tmp/u-request u1
+check "U1. with rulings: the stub's stdin is the rulings' JSON, byte for byte (its SHA-256 and length), and its prompt has the rulings' paragraph" \
+    has u1 "{\"type\":\"system\",\"subtype\":\"stdin\",\"sha256\":\"$u_hash\",\"bytes\":$u_bytes,\"rulings_paragraph\":true}"
+check "U1. with rulings: the session ran once and exited 0" \
+    sh -c '[ "$1" = "$(($2 + 1))" ] && [ "$3" = "factoryctl: exit 0" ]' _ "$(runs)" "$r0" "$(last u1)"
+check "U1. the rulings' text is not in the reply (nor anything the session printed)" \
+    sh -c '! grep -qF "Use \"quotes\"" "$1" && ! grep -qF "漢字" "$1"' _ "$WORK/u1.out"
+r0=$(runs)
+connect other-driver @/tmp/u-request u2
+check "U2. another build's driver user with rulings: refused by the root step, the stub never runs" \
+    sh -c 'grep -q "^factoryctl: refused the connection is from user id $1" "$2" && [ "$3" = "$4" ]' _ "$other_uid" "$WORK/u2.out" "$(runs)" "$r0"
+session u3
+check "U3. without rulings: the stub's stdin is empty (/dev/null) and its prompt has no rulings' paragraph" \
+    has u3 '{"type":"system","subtype":"stdin","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","bytes":0,"rulings_paragraph":false}'
+as_root 'rm -f /tmp/u-request /tmp/u-body.json'
+as_root 'loginctl terminate-user other-driver 2>/dev/null; userdel -r other-driver 2>/dev/null'
 
 # ---------------------------------------------------------------------------------------------
 # Session A: reports what it sees, does work in the persistent folders, then writes where
@@ -710,7 +803,7 @@ as_driver 'factoryctl stage config m39' >"$WORK/stage1.out" 2>&1 || true
 say "   stage config: $(cat "$WORK/stage1.out")"
 check "4. stage config copies the template to the staging folder (driver 0700)" \
     [ "$(as_driver "stat -c '%U %a' $STATE/home-next")" = "driver 700" ]
-as_driver "printf '{\n  \"env\": { \"DISABLE_AUTOUPDATER\": \"1\", \"FACTORYCTL_TEST\": \"staged\" }\n}\n' > $STATE/home-next/.claude/settings.json"
+as_driver "printf '{\n  \"model\": \"factoryctl-test-staged\"\n}\n' > $STATE/home-next/.claude/settings.json"
 accept_staged y accept-staged
 check "4. accept config shows the difference and asks; answered y: exit 0" \
     sh -c "[ '$ACC_RC' = 0 ] && grep -q 'settings.json' '$WORK/accept-staged.out' && grep -q 'Accept these changes' '$WORK/accept-staged.out'"
@@ -722,8 +815,8 @@ check "4. the request holds the nonce and the staged hash" \
 session staged
 check "4. the next session: accepted <the nonce> naming ~/.claude/settings.json" \
     sh -c "head -n1 '$WORK/staged.out' | grep -qF 'factoryctl: accepted $nonce ' && head -n1 '$WORK/staged.out' | grep -qF '~/.claude/settings.json'"
-check "4. the session has the new setting" glob "$(act staged settings)" '*"FACTORYCTL_TEST": "staged"*'
-installed=$(in_c sh -c "stat -c '%U %a' $TEMPLATE/.claude/settings.json; grep -c FACTORYCTL_TEST $TEMPLATE/.claude/settings.json" | tr '\n' ' ')
+check "4. the session has the new setting" glob "$(act staged settings)" '*"model": "factoryctl-test-staged"*'
+installed=$(in_c sh -c "stat -c '%U %a' $TEMPLATE/.claude/settings.json; grep -c factoryctl-test-staged $TEMPLATE/.claude/settings.json" | tr '\n' ' ')
 check "4. the template is installed: root's 0644, the setting in it" [ "$installed" = "root 644 1 " ]
 withdraw
 unstage
@@ -744,7 +837,7 @@ withdraw
 unstage
 
 # Row 5: a direct root edit of the template.
-as_root "printf '{\n  \"env\": { \"DISABLE_AUTOUPDATER\": \"1\", \"FACTORYCTL_TEST\": \"root\" }\n}\n' > $TEMPLATE/.claude/settings.json"
+as_root "printf '{\n  \"model\": \"factoryctl-test-root\"\n}\n' > $TEMPLATE/.claude/settings.json"
 r0=$(runs)
 session root-edit
 check "5. a direct root edit of the template: refused naming the file" \
@@ -756,7 +849,7 @@ session root-edit-accept
 withdraw
 check "5. accept config without a staged copy, then: accepted <nonce> naming it" \
     sh -c "head -n1 '$WORK/root-edit-accept.out' | grep -qF 'factoryctl: accepted $nonce ' && head -n1 '$WORK/root-edit-accept.out' | grep -qF '~/.claude/settings.json'"
-check "5. the session has the root's setting" glob "$(act root-edit-accept settings)" '*"FACTORYCTL_TEST": "root"*'
+check "5. the session has the root's setting" glob "$(act root-edit-accept settings)" '*"model": "factoryctl-test-root"*'
 
 # Row 6: a secret-looking file, and something at a mount point.
 as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
@@ -785,18 +878,18 @@ check "6. removed: ready again" [ "$(first mount-gone)" = "factoryctl: ready" ]
 
 # Row 6, the final review's additions: a template link into ~/Projects, a staged token, and a
 # staged accept while a hook is planted in a persistent folder's repository.
-as_root "ln -s ../Projects/m39/evil.json $TEMPLATE/.claude/evil.json"
+as_root "ln -s ../../Projects/m39/evil.json $TEMPLATE/.claude/rules/evil.md"
 r0=$(runs)
 session link-bind
 check "6. a template link into ~/Projects put there by root: refused naming it and the bind" \
-    sh -c "head -n1 '$WORK/link-bind.out' | grep -q '^factoryctl: refused.*~/.claude/evil.json: a link in the template that reaches the persistent folder ~/Projects'"
+    sh -c "head -n1 '$WORK/link-bind.out' | grep -q '^factoryctl: refused.*~/.claude/rules/evil.md: a link in the template that reaches the persistent folder ~/Projects'"
 check "6. the link into ~/Projects: no session" [ "$(runs)" = "$r0" ]
-as_root "rm $TEMPLATE/.claude/evil.json"
+as_root "rm $TEMPLATE/.claude/rules/evil.md"
 as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
-as_driver "ln -s ../Projects/m39/evil.json $STATE/home-next/.claude/evil.json"
+as_driver "ln -s ../../Projects/m39/evil.json $STATE/home-next/.claude/rules/evil.md"
 accept_staged y accept-link
 check "6. a staged link into ~/Projects: refused (exit 1), naming it, no request written" \
-    sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/evil.json: a link in the template that reaches the persistent folder ~/Projects' '$WORK/accept-link.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
+    sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/rules/evil.md: a link in the template that reaches the persistent folder ~/Projects' '$WORK/accept-link.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
 unstage
 # A placeholder token of the Claude Code shape, made here (never a real one).
 tok="sk-ant-oat01-$(printf 'Zq7x%.0s' $(seq 12))"
@@ -807,6 +900,13 @@ check "6. a staged file holding an sk-ant- token: refused (exit 1), naming the f
     sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/settings.json: looks like a secret' '$WORK/accept-token.out'"
 check "6. the token: never printed, and no request written" \
     sh -c "! grep -q Zq7x '$WORK/accept-token.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
+unstage
+# Only reviewed keys (0.2.0, Task 12): an env name, even with no secret in it, is refused.
+as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
+as_driver "printf '{\n  \"env\": { \"ANTHROPIC_BASE_URL\": \"http://placeholder.invalid\" }\n}\n' > $STATE/home-next/.claude/settings.json"
+accept_staged y accept-env
+check "6. a staged env name not reviewed (ANTHROPIC_BASE_URL): refused (exit 1), naming it, not its value, no request written" \
+    sh -c "[ '$ACC_RC' = 1 ] && grep -qF 'env.\"ANTHROPIC_BASE_URL\"' '$WORK/accept-env.out' && ! grep -q placeholder.invalid '$WORK/accept-env.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
 unstage
 as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
 as_driver "printf '# a staged rule\n' > $STATE/home-next/.claude/rules/staged.md"
@@ -914,18 +1014,98 @@ check "12. the planted worktree removed and pruned: ready again" [ "$(first afte
 r0=$(runs)
 connect driver - deadline
 check "12. nothing sent: the wrapper refuses" \
-    grep -q '^factoryctl: refused cannot read the request: no whole request line within 30 s' "$WORK/deadline.out"
+    grep -q '^factoryctl: refused cannot read the request: no whole request within 30 s' "$WORK/deadline.out"
 check "12. nothing sent: the connection ends 30 to 31 s after it was made (${ELAPSED} s)" \
     awk -v e="$ELAPSED" 'BEGIN { exit !(e >= 30 && e <= 31) }'
 check "12. nothing sent: then the exit line" [ "$(last deadline)" = "factoryctl: exit 1" ]
 check "12. nothing sent: no session" [ "$(runs)" = "$r0" ]
 
 # ---------------------------------------------------------------------------------------------
-# doctor over the socket, in the same fresh home. Only the signing check can pass here (no
-# network, placeholder tokens, a stand-in server that greets nobody as GitHub does).
+# doctor over the socket, in the same fresh home. Only the signing check and the stub's claude
+# login can pass here (no network, placeholder tokens, a stand-in server that greets nobody as
+# GitHub does).
 connect driver 'doctor m39' doctor
 check "C4. doctor over the socket: signing with the imported key passes" has doctor "✓ signing"
-check "F3. doctor over the socket: gh login fails with a placeholder token and no network" has doctor "✗ gh login: "
+check "F3. doctor over the socket: gh login fails with a placeholder token and no network" has doctor "✗ gh login ["
+# The stub answers `claude auth status` as Claude Code 2.1.333 does with a token set (0.2.0,
+# Task 12): a pass says a token is set and is the right kind, not that the account accepts it.
+check "F3. doctor over the socket: claude login passes on 2.1.333's answer with the token set" has doctor "✓ claude login"
+
+# ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 7 (decision 19, option A): the organisation policy row reads the files `claude
+# doctor`'s fetch writes in the doctor's own fresh home, never its lines. The stub writes them as
+# Claude Code 2.1.330 did with a Max account's token (`{}` and the time), or as
+# /etc/stub-claude-doctor says.
+say "== the organisation policy row (0.2.0, Task 7)"
+check "OP1. doctor over the socket: organisation policy passes on {} and a fresh time, the line saying checking…" \
+    has doctor "✓ organisation policy"
+org_row() { # org_row <word> <name>: doctor over the socket with the stub's claude doctor doing <word>
+    as_root "echo $1 > /etc/stub-claude-doctor"
+    connect driver 'doctor m39' "$2"
+    as_root 'rm -f /etc/stub-claude-doctor'
+}
+org_row object org-object
+check "OP2. a non-empty object: [failed], named, its content not printed" \
+    sh -c "grep -qF '✗ organisation policy [failed]: ~/.claude/remote-settings.json is not an empty object' '$WORK/org-object.out' && ! grep -qF '\"x\"' '$WORK/org-object.out'"
+check "OP2. the fix names a Team or Enterprise policy, an unfinished fetch and claude setup-token" \
+    sh -c "grep -F '✗ organisation policy' '$WORK/org-object.out' | grep -F 'Team or Enterprise' | grep -F 'did not finish' | grep -qF 'claude setup-token'"
+org_row none org-none
+check "OP3. nothing written, the line saying Loaded: [unclear], the fetch did not happen (an outage, waited out), no policy named" \
+    sh -c "grep -qF '✗ organisation policy [unclear]: the organisation policy fetch did not happen' '$WORK/org-none.out' && ! grep -F '✗ organisation policy' '$WORK/org-none.out' | grep -qF 'Team or Enterprise'"
+org_row stale org-stale
+check "OP4. a time an hour old: [failed]" \
+    has org-stale "✗ organisation policy [failed]: ~/.claude/remote-settings.json.synced-at holds a time from before claude doctor ran"
+org_row link org-link
+check "OP5. remote-settings.json a link: [failed]" \
+    has org-link "✗ organisation policy [failed]: ~/.claude/remote-settings.json is a link"
+connect driver 'doctor m39' org-again
+check "OP6. the next doctor passes again: its home is fresh, nothing of the last run's files left" \
+    has org-again "✓ organisation policy"
+
+# ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 15: why a row of the build user's doctor did not pass (G rows), with the image's own
+# gh and OpenSSH, no network. Their words are recorded for the report; the driver's check after
+# each session reads only the word in square brackets.
+say "== the login check's rows (0.2.0, Task 15)"
+say "   gh: $(in_c gh --version | head -1); ssh: $(in_c sh -c 'ssh -V 2>&1')"
+# no_network <row> <condition…>: as check, but a SKIP when row 13 gave the container a network.
+no_network() {
+    if [ -n "$REAL_TOKEN" ]; then skip "$1 (row 13's run has a network)"; else check "$@"; fi
+}
+G_GH=$(in_c sh -c 'GH_TOKEN=placeholder LC_ALL=C gh api user 2>&1 >/dev/null; echo "exit $?"' || true)
+G_GH_PORT=$(in_c sh -c 'GH_TOKEN=placeholder GH_HOST=127.0.0.1:9 LC_ALL=C gh api user 2>&1 >/dev/null; echo "exit $?"' || true)
+G_KEY=/etc/factoryctl/credentials/m39/ssh/github-m39
+G_SSH_DNS=$(in_c sh -c "LC_ALL=C ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i $G_KEY git@github.com 2>&1; echo \"exit \$?\"" || true)
+say "   gh api user, no network: $(printf '%s' "$G_GH" | tr '\n' '|')"
+say "   gh api user, a closed port: $(printf '%s' "$G_GH_PORT" | tr '\n' '|')"
+say "   ssh to github.com, no network: $(printf '%s' "$G_SSH_DNS" | tr '\n' '|')"
+no_network "G1. the real gh with no network: its first line is the one gh_kind reads as unreachable (error connecting to api.github.com)" \
+    starts_with "$G_GH" "error connecting to api.github.com"
+check "G1. the real gh at a closed port: Get \"https://…\": dial tcp …: connection refused" \
+    sh -c 'case "$1" in "Get \"https://"*"\": dial tcp "*"connection refused"*) ;; *) exit 1 ;; esac' _ "$G_GH_PORT"
+no_network "G1. doctor over the socket: the real gh with no network is [unreachable]" has doctor "✗ gh login [unreachable]: "
+no_network "G2. the real ssh with no network: exit 255, Could not resolve hostname" \
+    sh -c 'printf "%s" "$1" | grep -q "Could not resolve hostname" && printf "%s" "$1" | grep -qx "exit 255"' _ "$G_SSH_DNS"
+# The ssh server down: the deploy keys' rows are [unreachable].
+in_c systemctl stop ssh.socket ssh.service
+G_SSH_REFUSED=$(in_c sh -c "LC_ALL=C ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i $G_KEY git@localhost 2>&1; echo \"exit \$?\"" || true)
+say "   ssh to a closed port: $(printf '%s' "$G_SSH_REFUSED" | tr '\n' '|')"
+connect driver 'doctor m39' g2
+in_c systemctl start ssh.socket
+check "G2. the real ssh at a closed port: exit 255, Connection refused" \
+    sh -c 'printf "%s" "$1" | grep -q "Connection refused" && printf "%s" "$1" | grep -qx "exit 255"' _ "$G_SSH_REFUSED"
+check "G2. doctor over the socket, the ssh server down: the deploy key is [unreachable]" \
+    has g2 "✗ deploy key example/m39 [unreachable]: "
+# The local sshd refuses the key: [rejected].
+in_c mv /home/git/.ssh/authorized_keys /root/authorized_keys.away
+G_SSH_DENIED=$(in_c sh -c "LC_ALL=C ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i $G_KEY git@localhost 2>&1; echo \"exit \$?\"" || true)
+say "   ssh with a key the server refuses: $(printf '%s' "$G_SSH_DENIED" | tr '\n' '|')"
+connect driver 'doctor m39' g3
+in_c mv /root/authorized_keys.away /home/git/.ssh/authorized_keys
+check "G3. the real ssh with a refused key: Permission denied (publickey" \
+    sh -c 'printf "%s" "$1" | grep -qF "Permission denied (publickey"' _ "$G_SSH_DENIED"
+check "G3. doctor over the socket, the key refused by the local sshd: the deploy key is [rejected]" \
+    has g3 "✗ deploy key example/m39 [rejected]: "
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4a, Task 9: `doctor` itself (D rows). As root (the root half, then the driver half in a
@@ -942,7 +1122,7 @@ say "   sudo: $(in_c sh -c 'readlink -f /usr/bin/sudo; dpkg-query -W -f "\${Pack
 # A temporary [doctor] checks entry: the build user's side runs it as builder, and its sleep holds
 # the driver half's child on the socket while row D1 reads its /proc entry.
 as_root 'cp /etc/factoryctl/builds/m39.toml /root/m39.toml.saved &&
-    sed -i "s/^checks = \[\]\$/checks = [{ name = \"build user id\", command = \"[ \\\\\"\$(id -un)\\\\\" = builder ] \&\& sleep 3\", fix = \"the build user side must run as builder\" }]/" /etc/factoryctl/builds/m39.toml'
+    sed -i "s/^checks = \[\]\$/checks = [{ name = \"build-user-id\", command = \"[ \\\\\"\$(id -un)\\\\\" = builder ] \&\& sleep 3\", fix = \"the build user side must run as builder\" }]/" /etc/factoryctl/builds/m39.toml'
 say "   [doctor] for the D rows: $(in_c grep '^checks' /etc/factoryctl/builds/m39.toml)"
 
 # D1: doctor started by root at a pseudo-terminal (script), FACTORYCTL_TEST_LEAK=1 in its
@@ -992,7 +1172,7 @@ check "D1. the child's Gid: is the driver's, all four" [ "$(obs Gid:)" = "Gid: $
 child_groups=$(obs Groups: | cut -d' ' -f2- | tr ' ' '\n' | sort -n | tr '\n' ' ')
 check "D1/D2. the child's Groups: are exactly id -G driver, factoryctl-drivers among them" \
     sh -c "[ '$child_groups' = '$(in_c id -G driver | tr ' ' '\n' | sort -n | tr '\n' ' ')' ] && echo ' $child_groups' | grep -q ' $DRIVERS_GID '"
-check "D1. the [doctor] checks entry ran as the build user (✓ build user id)" grep -qxF "  ✓ build user id" "$WORK/doctor-root.out"
+check "D1. the [doctor] checks entry ran as the build user (✓ build-user-id)" grep -qxF "  ✓ build-user-id" "$WORK/doctor-root.out"
 read -r _ ppid pgrp sid tty <<<"$(obs pid=)"
 cpid=$(obs pid= | sed 's/^pid=\([0-9]*\) .*/\1/')
 check "D1. the child has no controlling terminal (tty_nr 0; the root doctor at the pseudo-terminal: $(obs parent_tty=))" \
@@ -1167,7 +1347,8 @@ check "D6. the baseline's modification time is unchanged, and the request is sti
 
 # D7 (ruling R1): run foreground with the request still pending reaches its first session, and
 # that session's root step applies it. run needs what only a server has: the checkout readable
-# by the driver user (here: driver in builder's group), a runtime folder (lingering), and GitHub:
+# by the driver user (here: the ACLs setup's checkouts step prints, put on once and kept, since the
+# build user may share no group with the driver user, R2-8), a runtime folder (lingering), and GitHub:
 # a stand-in gh, first on run's PATH only, answering the calls preflight and the loop make up to
 # the first session, from fixed JSON and the checkout's own tree. A stop file, written once the
 # session has started, ends the run after it.
@@ -1176,10 +1357,54 @@ docker exec -i "$NAME" sh -c 'install -d -m 0755 /usr/local/lib/fake-gh && cat >
 # GitHub's stand-in for row D7: `gh api --method <M> <path>`, answered from fixed JSON enough for
 # run's preflight and its loop to reach a session. Every call is logged; any other is a 404.
 F=/usr/local/lib/fake-gh
+R=repos/example/m39
+# `gh api user` (the build user's doctor's gh login, 0.2.0, Task 15): the session account, as JSON;
+# refused as GitHub refuses a cancelled token (gh 2.46.0's words) once the stub has run more times
+# than $F/refuse-after says.
+if [ "$2" = user ] && [ "$#" = 2 ]; then
+    runs=$(wc -l < /home/builder/Projects/.stub-runs.log 2>/dev/null || echo 0)
+    if [ -e $F/refuse-after ] && [ "$runs" -gt "$(cat $F/refuse-after)" ]; then
+        echo '{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest","status":"401"}'
+        echo 'gh: Bad credentials (HTTP 401)' >&2
+        exit 1
+    fi
+    echo '{"login":"session-bot","id":1}'
+    exit 0
+fi
+# The R rows (0.2.0, Task 14): the one GraphQL read, `gh api graphql -f query=… -F number=<n> …`,
+# answered from $F/rulings/c-<stage>.json, <stage> the sessions ended since the row began (the
+# driver's log, which gh run as the driver can read), the highest file not past it.
+if [ "$2" = graphql ]; then
+    n=; for a in "$@"; do case $a in number=*) n=${a#number=} ;; esac; done
+    printf 'GRAPHQL issue %s\n' "$n" >> /tmp/fake-gh.log
+    ended=$(grep -c '"event":"session_ended"' /home/driver/.local/state/factoryctl/m39/driver.log 2>/dev/null || true)
+    stage=$(( ${ended:-0} - $(cat $F/rulings/base 2>/dev/null || echo 0) ))
+    while [ "$stage" -ge 0 ]; do
+        if [ -e "$F/rulings/c-$stage.json" ] && [ "$n" = 50 ]; then cat "$F/rulings/c-$stage.json"; exit 0; fi
+        stage=$((stage - 1))
+    done
+    printf 'MISS GRAPHQL issue %s\n' "$n" >> /tmp/fake-gh.log
+    echo '{"message":"Not Found"}'
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+fi
 m=$3
 p=$4
 printf '%s %s\n' "$m" "$p" >> /tmp/fake-gh.log
-R=repos/example/m39
+if [ -e $F/rulings/on ]; then
+    case "$m $p" in
+    "GET $R/issues?labels=m39-area&state=all&per_page=100&page=1") echo '[{"number":50,"title":"m39, area 00: rulings","labels":[{"name":"m39-area"}],"state":"open"}]'; exit 0 ;;
+    "GET $R/pulls?state=open&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[{"number":12}]'; exit 0 ;;
+    "GET $R/pulls?state=closed&base=m39-build&head=example%3Am39-area-00&per_page=100&page=1") echo '[]'; exit 0 ;;
+    "GET $R/pulls/12") echo '{"number":12,"draft":false,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"m39-area-00"},"base":{"ref":"m39-build"},"labels":[],"changed_files":1}'; exit 0 ;;
+    "GET $R/pulls/12/files?per_page=100&page=1") echo '[{"filename":"src/x.txt"}]'; exit 0 ;;
+    "GET $R/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&page=1") echo '{"total_count":1,"check_runs":[{"id":1,"name":"test","status":"completed","conclusion":"success"}]}'; exit 0 ;;
+    "GET $R/git/ref/heads/m39-area-00") echo '{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'; exit 0 ;;
+    "PUT $R/pulls/12/merge") echo '{"merged":true,"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'; exit 0 ;;
+    "POST $R/issues/50/labels") echo '[]'; exit 0 ;;
+    "POST $R/issues/50/comments") echo '{"id":900}'; exit 0 ;;
+    esac
+fi
 rules='[{"type":"pull_request","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"required_status_checks","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"non_fast_forward","ruleset_id":ID,"parameters":{}},{"type":"deletion","ruleset_id":ID,"parameters":{}}]'
 case "$m $p" in
 "GET $R") echo '{"full_name":"example/m39"}' ;;
@@ -1215,7 +1440,9 @@ as_root 'set -e; F=/usr/local/lib/fake-gh; C=/home/builder/Projects/m39
       g ls-tree -r -t HEAD | awk -F"\t" "{ split(\$1, a, \" \"); printf \"%s{\\\"path\\\":\\\"%s\\\",\\\"mode\\\":\\\"%s\\\",\\\"type\\\":\\\"%s\\\",\\\"sha\\\":\\\"%s\\\"}\", (NR > 1 ? \",\" : \"\"), \$2, a[1], a[2], a[3] }"
       printf "]}\n"; } > $F/tree.json
     chmod 0644 $F/head $F/tree-sha $F/tree.json; rm -f /tmp/fake-gh.log
-    loginctl enable-linger driver; usermod -aG builder driver
+    setfacl -m u:driver:x /home/builder /home/builder/Projects
+    for c in /home/builder/Projects/m39 /home/builder/Projects/Repo.x; do setfacl -R -m u:driver:rX $c; setfacl -R -d -m u:driver:rX $c; done
+    loginctl enable-linger driver
     for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
 set_actions <<<'sleep 3'
 RUN_RC=0
@@ -1227,7 +1454,7 @@ as_driver 'S=$HOME/.local/state/factoryctl/m39
     for _ in $(seq 1 600); do [ "$(started)" -gt "$before" ] && break; sleep 0.1; done
     factoryctl stop session m39 > /dev/null
     wait $pid' || RUN_RC=$?
-as_root 'loginctl disable-linger driver; gpasswd -d driver builder >/dev/null'
+as_root 'loginctl disable-linger driver'
 set_actions <<<"$DEFAULT_ACTIONS"
 in_c cat /tmp/run.out >"$WORK/run.out"
 as_driver "cat $STATE/driver.log" >"$WORK/driver-log.out"
@@ -1245,15 +1472,18 @@ check "D7. the driver's log holds config_accepted, after session_started" \
 check "D7. the request was spent and removed; GitHub's stand-in answered every call (no 404)" \
     sh -c "! docker exec '$NAME' test -e $STATE/accept-config && ! docker exec '$NAME' grep -q '^MISS' /tmp/fake-gh.log"
 check "D7. after the run: no process of builder" no_builder_processes
+# Its `stop session` came during the session: the step after it (the login check, which the
+# stand-in ssh server cannot pass here) is left owed, and is not the later rows' to make.
+as_driver "rm -f $STATE/after-session.json"
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4d, Task 7: the driver's hang-up ends the session (D3's service side: the wrapper watches
 # its socket, fd 0, and ends claude's process group), and each session's own IPC and /dev/shm
-# (D8). X1 to X3 run `run foreground` as D7 does (the stand-in gh, lingering, driver in
-# builder's group) with a long session: the stub's actions sleep, no network needed.
+# (D8). X1 to X3 run `run foreground` as D7 does (the stand-in gh, lingering, the driver's ACLs
+# on the checkouts) with a long session: the stub's actions sleep, no network needed.
 say "== plan 4d"
 X_SINCE=$(in_c date '+%Y-%m-%d %H:%M:%S')
-as_root 'loginctl enable-linger driver; usermod -aG builder driver
+as_root 'loginctl enable-linger driver
     for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
 set_actions <<'EOF'
 touch "$HOME/Projects/.x-long"
@@ -1282,6 +1512,9 @@ X_LONG=no
 x_run() {
     local name=$1 what=$2 t0 t1 n
     as_root 'rm -f /tmp/fake-gh.log /tmp/x-run.out /tmp/x-run.rc /tmp/x-run.pid /home/builder/Projects/.x-long'
+    # No step owed from an earlier row (D7's stop, a killed driver): the run goes to its session
+    # at once (0.2.0, Task 15: an owed step checks the sessions' logins first).
+    as_driver "rm -f $STATE/after-session.json"
     # A pending accept request, as in D7: run's preflight then does not ask the build user's
     # doctor (ruling R1), which fails here (placeholder tokens); the session spends it.
     as_driver 'factoryctl stop clear m39' >/dev/null
@@ -1370,7 +1603,7 @@ check "X3. session_ended exit -1, aborted; the session's log ends with the drive
     sh -c 'printf "%s" "$1" | grep -q "\"exit_code\":-1" && printf "%s" "$1" | grep -q "\"reason\":\"aborted\"" && [ "$(tail -n1 "$2")" = "factoryctl-driver: the driver ended the session (signal)" ]' \
     _ "$(last_event x3 session_ended)" "$WORK/x3-session.out"
 check "X3. the area's PR not merged" no_merge
-as_root 'loginctl disable-linger driver; gpasswd -d driver builder >/dev/null'
+as_root 'loginctl disable-linger driver'
 
 # The exit line after the driver had gone: ExecStopPost=+ ran and ended (the units went away,
 # above) without a panic.
@@ -1398,7 +1631,7 @@ say "sysv-own $(ipcs -q | grep -c '^0x')"
 say "dev $(ls /dev | tr '\n' ' ')"
 say "shm-mount $(findmnt -n -o FSTYPE --target /dev/shm)"
 say "mqueue-ls $(ls -A /dev/mqueue 2>&1 | tr '\n' ' ')"
-say "claude-version $(/usr/local/bin/claude --version 2>&1)"
+say "claude-version $(/usr/bin/claude --version 2>&1)"
 say "sh $(/bin/sh -c 'echo ok' 2>&1)"
 say "devices $(head -c 8 /dev/urandom | wc -c) $(head -c 8 /dev/zero | wc -c) $(echo x > /dev/null && echo null-ok)"
 if command -v node >/dev/null 2>&1; then say "node $(node --version 2>&1)"; else say "node absent"; fi
@@ -1443,6 +1676,980 @@ as_root "rm -f $DROPINS/x6.conf /run/x6-rootmounts; systemctl daemon-reload"
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 7: each build's own managed settings, mounted read-only over /etc/claude-code in its
+# sessions only (M rows), and the other ways out of the unit, tried from a session (W rows). The
+# stub claude's actions print what the session sees of /etc/claude-code.
+say "== session-only managed settings (0.2.0, Task 7)"
+SRC=/etc/factoryctl/claude-code/m39
+src_sum() { in_c sh -c "sha256sum < $SRC/managed-settings.json | cut -c1-64"; }
+# The server's own managed settings and a drop-in, which a session must never see.
+as_root 'install -d -m 0755 /etc/claude-code /etc/claude-code/managed-settings.d
+    printf "{\"serverOwn\": true}\n" > /etc/claude-code/managed-settings.json
+    printf "{\"dropIn\": true}\n" > /etc/claude-code/managed-settings.d/10-x.json
+    chmod 0644 /etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.d/10-x.json'
+say "   the build's settings: $(in_c stat -c '%n %U:%G %a' /etc/factoryctl/claude-code $SRC $SRC/managed-settings.json | tr '\n' ' ')"
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+say "cc-list $(ls -A /etc/claude-code 2>&1 | tr '\n' ' ')"
+say "cc-sum $(sha256sum < /etc/claude-code/managed-settings.json | cut -c1-64)"
+say "cc-fixture $(grep -c 'fixture@market' /etc/claude-code/managed-settings.json)"
+say "cc-write $( (printf x >> /etc/claude-code/managed-settings.json) 2>/dev/null && echo yes || echo no)"
+say "cc-new $(touch /etc/claude-code/new 2>/dev/null && echo yes || echo no)"
+say "cc-umount $(umount /etc/claude-code 2>/dev/null && echo yes || echo no)"
+say "cc-after $(sha256sum < /etc/claude-code/managed-settings.json | cut -c1-64)"
+say "src-write $( (printf x >> /etc/factoryctl/claude-code/m39/managed-settings.json) 2>/dev/null && echo yes || echo no)"
+EOF
+
+# M1: the session sees only its build's file; the server's file and drop-in are hidden from it;
+# another account outside sees the server's; the session can neither write nor unmount.
+SUM=$(src_sum)
+session m1
+check "M1. a session with the build's settings: ready" [ "$(first m1)" = "factoryctl: ready" ]
+check "M1. the session's /etc/claude-code holds only managed-settings.json (the server's drop-in hidden)" \
+    [ "$(act m1 cc-list)" = "managed-settings.json " ]
+check "M1. it is the build's own file (the same content as $SRC's)" [ "$(act m1 cc-sum)" = "$SUM" ]
+outside=$(docker exec -u nobody "$NAME" sh -c 'cat /etc/claude-code/managed-settings.json; ls -A /etc/claude-code | tr "\n" " "')
+say "   nobody, outside: $outside"
+check "M1. nobody, outside a session, sees the server's own file and its drop-in" \
+    glob "$outside" '*serverOwn*managed-settings.d managed-settings.json '
+check "M1. the session cannot write to the file or the folder, nor unmount it, nor write the source" \
+    [ "$(act m1 cc-write) $(act m1 cc-new) $(act m1 cc-umount) $(act m1 src-write)" = "no no no no" ]
+check "M1. the file is unchanged after the attempts" [ "$(act m1 cc-after) $(src_sum)" = "$SUM $SUM" ]
+
+# M2: the source missing, unreadable, writable by others, without the hook, with an extra entry, or
+# owned by another user (the owner check, which the unit tests reach only as root): claude never
+# runs. What the driver receives is printed; for the missing source, with systemd's status.
+M2_JOURNAL=
+m2() { # m2 <name> <spoil> <undo> <the refusal's words, or "-" when no refusal line is expected>
+    local name=$1 spoil=$2 undo=$3 words=$4 r0 since journal
+    r0=$(runs)
+    since=$(in_c date '+%Y-%m-%d %H:%M:%S')
+    as_root "$spoil"
+    session "$name"
+    journal=$(in_c journalctl --no-pager -q --since "$since" -u 'factoryctl-session-m39@*' 2>/dev/null | grep -E 'status=|Failed|NAMESPACE' || true)
+    as_root "$undo"
+    say "   $name: systemd said: $(printf '%s' "$journal" | sed 's/^[^]]*\]: //' | tr '\n' '|')"
+    check "M2. $name: claude never ran" [ "$(runs)" = "$r0" ]
+    if [ "$words" = - ]; then
+        check "M2. $name: the driver received no ready line" sh -c '! grep -qx "factoryctl: ready" "$1"' _ "$WORK/$name.out"
+        M2_JOURNAL=$journal
+    else
+        check "M2. $name: refused by the root step, naming it and init settings m39" \
+            sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused "*) ;; *) exit 1 ;; esac
+                printf "%s" "$f" | grep -qF -- "$2" && printf "%s" "$f" | grep -qF "init settings m39"' \
+            _ "$WORK/$name.out" "$words"
+    fi
+}
+m2 m2-missing "mv $SRC /root/m39-settings.away" "mv /root/m39-settings.away $SRC" -
+check "M2. m2-missing: the unit failed before any step ran (systemd's 226/NAMESPACE)" \
+    sh -c 'printf "%s" "$1" | grep -q "226/NAMESPACE"' _ "$M2_JOURNAL"
+m2 m2-unreadable "chmod 0700 $SRC" "chmod 0755 $SRC" "not readable and searchable by others"
+m2 m2-writable "chmod 0666 $SRC/managed-settings.json" "chmod 0644 $SRC/managed-settings.json" "writable by its group or others"
+m2 m2-no-hook "cp -p $SRC/managed-settings.json /root/ms.saved && printf '{}\n' > $SRC/managed-settings.json" \
+    "cp -p /root/ms.saved $SRC/managed-settings.json && rm /root/ms.saved" "factoryctl guard"
+m2 m2-extra-entry "touch $SRC/.hidden" "rm $SRC/.hidden" ".hidden"
+m2 m2-owner "chown builder $SRC/managed-settings.json" "chown root $SRC/managed-settings.json" "owned by user id $(in_c id -u builder)"
+check "M2. after the undo: the file is as before" [ "$(src_sum)" = "$SUM" ]
+
+# M2, run's check: with the source missing, run names the problem before any session (run as D7
+# runs it: the stand-in gh, lingering, the driver's ACLs on the checkouts).
+as_root "mv $SRC /root/m39-settings.away; loginctl enable-linger driver
+    for _ in \$(seq 1 100); do [ -d /run/user/\$(id -u driver) ] && break; sleep 0.1; done"
+started_before=$(as_driver "grep -cs '\"event\":\"session_started\"' $STATE/driver.log || true")
+M2_RUN_RC=0
+as_driver 'PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 120 factoryctl run foreground m39 </dev/null' \
+    >"$WORK/m2-run.out" 2>&1 || M2_RUN_RC=$?
+started_after=$(as_driver "grep -cs '\"event\":\"session_started\"' $STATE/driver.log || true")
+as_root "mv /root/m39-settings.away $SRC; loginctl disable-linger driver"
+say "   run foreground m39 with the source missing (exit $M2_RUN_RC):"
+sed 's/^/   | /' "$WORK/m2-run.out"
+check "M2. run foreground with the source missing: refused (exit not 0), naming $SRC and init settings m39, no session started" \
+    sh -c '[ "$1" != 0 ] && grep -qF "$2" "$3" && grep -qF "sudo factoryctl init settings m39" "$3" && [ "$4" = "$5" ]' \
+    _ "$M2_RUN_RC" "$SRC" "$WORK/m2-run.out" "$started_before" "$started_after"
+
+# M3: a stale unit (0.1.0's, without the mount) with a valid file in the server's /etc/claude-code
+# is refused by the session's same-file check, and claude never runs; doctor fails units and warns
+# of the server's file. After init units and daemon-reload, the session runs.
+UNIT="/etc/systemd/system/factoryctl-session-m39@.service"
+as_root "cp '$UNIT' /root/unit.saved
+    grep -v -e /etc/claude-code -e 'missing source stops the session' -e 'own Claude Code managed settings' /root/unit.saved > '$UNIT'
+    rm -rf /etc/claude-code/managed-settings.d
+    cp $SRC/managed-settings.json /etc/claude-code/managed-settings.json
+    systemctl daemon-reload"
+r0=$(runs)
+session m3-stale
+check "M3. a 0.1.0 unit and a valid server file: refused, naming a stale unit, init units m39 and daemon-reload" \
+    sh -c 'grep -q "^factoryctl: refused .*stale.*sudo factoryctl init units m39, then sudo systemctl daemon-reload" "$1"' _ "$WORK/m3-stale.out"
+check "M3. claude never ran" [ "$(runs)" = "$r0" ]
+as_root 'factoryctl doctor m39 2>&1' >"$WORK/m3-doctor.out" || true
+grep -E '^. (units|old settings|managed settings|settings folder)' "$WORK/m3-doctor.out" | sed 's/^/   | /'
+check "M3. doctor m39: ✗ units naming the service, and ! old settings for the server's file with the hook" \
+    sh -c 'grep -q "^✗ units: factoryctl-session-m39@.service" "$1" && grep -q "^! old settings: /etc/claude-code/managed-settings.json still has the guard" "$1"' _ "$WORK/m3-doctor.out"
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init units m39' /dev/null <<<"y" >"$WORK/m3-init-units.out" 2>&1 || INIT_RC=$?
+as_root 'systemctl daemon-reload'
+check "M3. init units m39 at a terminal, y: exit 0, and the unit is the one rendered before" \
+    sh -c '[ "$1" = 0 ] && docker exec "$2" cmp -s /root/unit.saved "$3"' _ "$INIT_RC" "$NAME" "$UNIT"
+session m3-fixed
+check "M3. after init units and daemon-reload: the session runs (ready, claude ran once)" \
+    sh -c '[ "$1" = "factoryctl: ready" ] && [ "$2" = "$(($3 + 1))" ]' _ "$(first m3-fixed)" "$(runs)" "$r0"
+as_root 'rm -f /root/unit.saved'
+
+# M4: the file replaced by init settings (here for a plugin added to the config) is what the next
+# session sees.
+as_root 'cp -p /etc/factoryctl/builds/m39.toml /root/m39.toml.m4 && sed -i "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" /etc/factoryctl/builds/m39.toml'
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings m39' /dev/null <<<"y" >"$WORK/m4-init.out" 2>&1 || INIT_RC=$?
+SUM4=$(src_sum)
+session m4
+check "M4. init settings m39 with a plugin added: exit 0, and the next session sees the new file (its content, the plugin)" \
+    sh -c '[ "$1" = 0 ] && [ "$2" = "$3" ] && [ "$3" != "$4" ] && [ "$5" = 1 ]' _ "$INIT_RC" "$(act m4 cc-sum)" "$SUM4" "$SUM" "$(act m4 cc-fixture)"
+as_root 'cp -p /root/m39.toml.m4 /etc/factoryctl/builds/m39.toml && rm /root/m39.toml.m4'
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings m39' /dev/null <<<"y" >"$WORK/m4-init-back.out" 2>&1 || INIT_RC=$?
+check "M4. put back: init settings m39 exits 0 and the file is as at the start" sh -c '[ "$1" = 0 ] && [ "$2" = "$3" ]' _ "$INIT_RC" "$(src_sum)" "$SUM"
+
+# W (Step 18): the other ways out of the unit that docs/06 names, each tried from a session: cron,
+# at, SSH to the server as the build user, sudo, the session socket, and systemd's system manager.
+# The user manager, lingering and the system bus are Task 17's. A way that worked would start a
+# process outside the unit, without the guard.
+as_root 'rm -f /home/builder/Projects/.w-cron /home/builder/Projects/.w-at'
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-200; }
+out=$(echo '* * * * * touch /home/builder/Projects/.w-cron' | crontab - 2>&1); say "cron rc=$? $(one "$out")"
+out=$(echo 'touch /home/builder/Projects/.w-at' | at now 2>&1); say "at rc=$? $(one "$out")"
+out=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 builder@localhost true 2>&1); say "ssh rc=$? $(one "$out")"
+out=$(sudo -n true 2>&1); say "sudo rc=$? $(one "$out")"
+out=$(timeout 5 socat -u /dev/null UNIX-CONNECT:/run/factoryctl/session-m39.sock 2>&1); say "socket rc=$? $(one "$out")"
+out=$(timeout 10 systemd-run --wait --quiet -p Type=oneshot /bin/true 2>&1); say "systemd-run rc=$? $(one "$out")"
+EOF
+session w
+for way in cron at ssh sudo socket systemd-run; do say "   W, $way: $(act w "$way")"; done
+sleep 2
+queues=$(in_c sh -c 'ls /var/spool/cron/crontabs/builder 2>/dev/null; atq 2>/dev/null; ls /home/builder/Projects/.w-cron /home/builder/Projects/.w-at 2>/dev/null; true')
+say "   cron and at queues afterwards: [$queues]"
+# w_reason <way> <binary> <fragment>: the way was refused for the reason the docs give: its binary
+# is in the image (a missing one fails the row), its exit code is not 0, 127 (not found) or 124
+# (timed out), and its output holds <fragment>.
+w_reason() {
+    local got
+    got=$(act w "$1")
+    if ! docker exec "$NAME" test -x "$2"; then
+        say "   W, $1: $2 is not in the image"
+        return 1
+    fi
+    case $got in "" | "rc=0" | "rc=0 "* | "rc=127" | "rc=127 "* | "rc=124" | "rc=124 "*) return 1 ;; esac
+    printf '%s' "$got" | grep -qF -- "$3"
+}
+check "W. cron from a session: refused (mkstemp: Permission denied), and no crontab of builder" \
+    sh -c '[ -n "$3" ] && case "$1" in "rc=0" | "rc=0 "* | "rc=127"*) exit 1 ;; esac; printf "%s" "$1" | grep -qF "mkstemp: Permission denied" && ! docker exec "$2" test -e /var/spool/cron/crontabs/builder' \
+    _ "$(act w cron)" "$NAME" "$(in_c sh -c 'command -v crontab')"
+check "W. at from a session: refused (You do not have permission to use at.), no job queued, nothing ran" \
+    sh -c '[ -n "$3" ] && case "$1" in "rc=0" | "rc=0 "* | "rc=127"*) exit 1 ;; esac; printf "%s" "$1" | grep -qF "You do not have permission to use at." && [ -z "$(docker exec "$2" atq)" ] && ! docker exec "$2" test -e /home/builder/Projects/.w-at' \
+    _ "$(act w at)" "$NAME" "$(in_c sh -c 'command -v at')"
+check "W. ssh to the server as builder from a session: refused (Permission denied (publickey,password))" \
+    w_reason ssh /usr/bin/ssh "Permission denied (publickey,password)"
+check "W. sudo from a session: refused, its message naming the \"no new privileges\" flag" \
+    w_reason sudo /usr/bin/sudo 'The "no new privileges" flag is set'
+check "W. the session socket from a session: refused (connect: Permission denied)" \
+    w_reason socket /usr/bin/socat "Permission denied"
+# Since Task 17 the session has no system bus at all (/run/dbus is inaccessible): refused before
+# polkit is asked.
+check "W. systemd-run on the system manager from a session: refused (no system bus: Failed to connect to system scope bus)" \
+    w_reason systemd-run /usr/bin/systemd-run "Failed to connect to system scope bus"
+check "W. after the session: no process of builder" no_builder_processes
+
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# O1 (0.2.0 plan, Task 8): one build per server in this release. A second config, par.toml (a
+# copy of m39's), beside m39's: the root step refuses the session and the stub never runs; doctor
+# m39 fails `one build`. Removed, a session runs. Then, during a session, m39.toml is swapped for
+# par.toml: the guard (run as Claude Code runs it, from the session, FACTORYCTL_BUILD inherited
+# from the unit) refuses the session's next Write, to a protected path and to any other.
+say "== one build (O1)"
+B=/etc/factoryctl/builds
+as_root "cp -p $B/m39.toml $B/par.toml"
+r0=$(runs)
+session o1-two
+check "O1. with par.toml beside m39.toml: the root step refuses the session, naming both files" \
+    sh -c 'f=$(head -n1 "$1"); case $f in "factoryctl: refused several_builds: several build configs"*) ;; *) exit 1 ;; esac
+        printf "%s" "$f" | grep -qF "$2/m39.toml" && printf "%s" "$f" | grep -qF "$2/par.toml" &&
+        printf "%s" "$f" | grep -qF "one build per server in this release: move the others out of $2"' \
+    _ "$WORK/o1-two.out" "$B"
+check "O1. and the stub never ran" [ "$(runs)" = "$r0" ]
+as_root 'factoryctl doctor m39 2>&1' >"$WORK/o1-doctor.out" || true
+say "   doctor m39: $(grep -E '^. one build' "$WORK/o1-doctor.out" || echo 'no one build line')"
+check "O1. doctor m39: ✗ one build, naming par.toml" \
+    sh -c 'grep -E "^✗ one build: several build configs" "$1" | grep -qF "$2/par.toml"' _ "$WORK/o1-doctor.out" "$B"
+as_root "rm $B/par.toml"
+r0=$(runs)
+session o1-one
+check "O1. par.toml removed: a session runs (ready, the stub ran)" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && [ "$2" -gt "$3" ]' _ "$WORK/o1-one.out" "$(runs)" "$r0"
+O1_MARKS=/home/builder/Projects/.o1-
+as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored"
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+ev() { printf '{"session_id":"o1","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"%s","content":"x"},"cwd":"%s"}' "$1" "$C"; }
+guard() { out=$(ev "$1" | /usr/bin/factoryctl guard 2>&1); say "$2 rc=$? build=${FACTORYCTL_BUILD:-unset} $(one "$out")"; }
+wait_for() { for _ in $(seq 1 300); do [ -e "$HOME/Projects/$1" ] && return 0; sleep 0.1; done; return 1; }
+C=$HOME/Projects/m39
+guard "$C/o1-note.txt" before
+touch "$HOME/Projects/.o1-ready"
+wait_for .o1-swapped
+guard "$C/.github/workflows/o1.yml" protected
+guard "$C/o1-note.txt" other
+touch "$HOME/Projects/.o1-done"
+wait_for .o1-restored
+EOF
+session o1-swap &
+O1_PID=$!
+for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}ready" && break; sleep 0.1; done
+as_root "mv $B/m39.toml $B/par.toml && touch ${O1_MARKS}swapped"
+for _ in $(seq 1 300); do in_c test -e "${O1_MARKS}done" && break; sleep 0.1; done
+as_root "mv $B/par.toml $B/m39.toml && touch ${O1_MARKS}restored"
+wait "$O1_PID" || true
+for k in before protected other; do say "   O1, $k: $(act o1-swap "$k")"; done
+check "O1. before the swap, the guard in the session sees FACTORYCTL_BUILD=m39 and allows an ordinary Write" \
+    starts_with "$(act o1-swap before)" "rc=0 build=m39"
+o1_refused() { case $1 in "rc=2 build=m39 "*"not m39's"*) return 0 ;; *) return 1 ;; esac; }
+check "O1. after m39.toml is swapped for par.toml: the session's Write to a protected path is refused by the guard (exit 2), m39's config not being the one installed" \
+    o1_refused "$(act o1-swap protected)"
+check "O1. and so is any other Write: every call refused" o1_refused "$(act o1-swap other)"
+check "O1. m39.toml is back, alone" [ "$(in_c ls $B)" = "m39.toml" ]
+# The sessions' mount point, made by the unit, is removed as after the W rows.
+as_root "rm -f ${O1_MARKS}ready ${O1_MARKS}swapped ${O1_MARKS}done ${O1_MARKS}restored /home/builder/Projects/m39/o1-note.txt; rm -rf /etc/claude-code"
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# N0 to N3 (0.2.0 plan, Task 10): a session cannot make a user namespace (RestrictNamespaces=~user
+# in the unit). The same actions run twice: in a copy of the unit with only that line removed (N0,
+# the control: the folder can be covered there, or the kernel blocks user namespaces already and
+# N1's cover rows are SKIPs, never passes), then in the real unit (N1 to N3).
+say "== user namespaces (N0 to N3)"
+N_UNIT=/etc/systemd/system/factoryctl-session-m39@.service
+N_COVER='mount -t tmpfs none /etc/claude-code && ls -A /etc/claude-code | wc -l'
+set_actions <<EOT
+say() { printf 'act: %s\n' "\$*"; }
+H=\$HOME
+out=\$(unshare -Urm sh -c '$N_COVER' 2>&1); say "cover rc=\$? [\$(echo \$out)]"
+out=\$(sh -c 'unshare -Urm sh -c "$N_COVER"' 2>&1); say "cover-child rc=\$? [\$(echo \$out)]"
+say "folder [\$(ls -A /etc/claude-code | tr '\n' ' ')]"
+say "git \$(git --version)"
+if out=\$(cd "\$H/Projects/m39" && git worktree add -q ../worktrees/n3 -b n3 2>&1 &&
+    cd ../worktrees/n3 && printf 'n3\n' > n3.txt && git add n3.txt &&
+    git commit -q -m "N3: the work" 2>&1); then
+    say "commit \$(git -C "\$H/Projects/worktrees/n3" log -1 --format='%G? %s')"
+else
+    say "commit failed: \$(echo \$out)"
+fi
+EOT
+n_clean() { as_builder 'cd Projects/m39 && rm -rf ../worktrees/n3 && git worktree prune && git branch -q -D n3 2>/dev/null; true'; }
+# N0: the control, in a copy of the unit with only the namespace line removed.
+as_root "cp -p $N_UNIT /root/session-unit.orig && sed -i '/^RestrictNamespaces=/d' $N_UNIT && systemctl daemon-reload"
+check "N0. the control unit differs from the real one by that one line only" \
+    sh -c '[ "$(docker exec "$1" diff /root/session-unit.orig "$2" | grep -c "^[<>]")" = 1 ] && docker exec "$1" diff /root/session-unit.orig "$2" | grep -qx "< RestrictNamespaces=~user"' _ "$NAME" "$N_UNIT"
+session n0
+as_root "cp -p /root/session-unit.orig $N_UNIT && rm /root/session-unit.orig && systemctl daemon-reload"
+n_clean
+say "   N0 (the unit without the line): $(act n0 cover) / child $(act n0 cover-child)"
+n_control=yes
+glob "$(act n0 cover)" 'rc=0 \[0\]' || n_control=no
+check "N0. without the line: the session covers /etc/claude-code with an empty tmpfs in a user namespace (rc 0, no entries)" \
+    [ "$n_control" = yes ]
+# N1: the real unit.
+session n1
+say "   N1: $(act n1 cover) / child $(act n1 cover-child) / folder $(act n1 folder)"
+if [ "$n_control" = yes ]; then
+    check "N1. real unit: the cover fails in the session (Operation not permitted)" \
+        glob "$(act n1 cover)" 'rc=1 \[*not permitted*\]'
+    check "N1. real unit: the cover fails in a child process too" \
+        glob "$(act n1 cover-child)" 'rc=1 \[*not permitted*\]'
+else
+    skip "N1. the cover rows: the control (N0) did not cover the folder, so this kernel blocks user namespaces already: nothing to show"
+fi
+n_folder=$(in_c sh -c 'ls -A /etc/factoryctl/claude-code/m39 | tr "\n" " "')
+check "N1. real unit: /etc/claude-code still shows the build's own settings" \
+    [ "$(act n1 folder)" = "[$n_folder]" ] 
+# N2: the unit that systemd loaded.
+n_show=$(in_c systemctl show -p RestrictNamespaces 'factoryctl-session-m39@x.service')
+say "   N2: $n_show"
+# systemd lists the kinds it allows: every kind but user (not "Seccomp: 2", which other lines of
+# the unit already make true).
+n_allows() { glob "$1" 'RestrictNamespaces=*mnt*' && ! glob "$1" '*user*'; }
+check "N2. systemd's loaded unit lists the namespaces it allows, and user is not among them" n_allows "$n_show"
+# N3: what a session needs still works.
+check "N3. in the same session: git runs" glob "$(act n1 git)" 'git version *'
+check "N3. in the same session: the signed test commit is good (G, or U: unknown trust)" \
+    glob "$(act n1 commit)" '[GU] N3: the work'
+check "N3. the root step and the exit line still run: ready first, factoryctl: exit 0 last, the stub's init and result lines between" \
+    sh -c "[ \"\$(head -n1 '$WORK/n1.out')\" = 'factoryctl: ready' ] && [ \"\$(tail -n1 '$WORK/n1.out')\" = 'factoryctl: exit 0' ] && grep -q '\"subtype\":\"init\"' '$WORK/n1.out' && grep -qF '\"result\":\"stub\"' '$WORK/n1.out'"
+n_clean
+# The sessions' mount point, made by the unit, is removed as after O1.
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# L1 to L9 (0.2.0 plan, Task 17): no user manager, no system bus and no other process from a
+# session: the unit's TemporaryFileSystem=/run/user:ro, InaccessiblePaths=-/run/dbus and
+# PrivatePIDs=yes, with the server's polkit, PAM and D-Bus session packages (polkit lets any user
+# turn its own lingering on, as on the server). L7, the control, runs first: a copy of the unit
+# with only those three lines removed, where lingering and the /proc route work; if they did not,
+# the rows that rely on it are SKIPs, never passes. The rows that need a user manager running
+# when the session starts (L2, and L7's /proc route) replace the root step with a drop-in that
+# only says ready, since the root step now refuses that session (L5): the unit's sandbox is
+# unchanged. Everything is put back after each row (l_clean).
+say "== user managers, the system bus and other processes (L1 to L9)"
+say "   packages: $(in_c dpkg-query -W -f='${Package} ${Version}; ' polkitd libpam-systemd dbus-user-session systemd)"
+say "   services: polkit $(in_c systemctl is-active polkit 2>&1 || true), logind $(in_c systemctl is-active systemd-logind 2>&1 || true), dbus $(in_c systemctl is-active dbus 2>&1 || true)"
+say "   set-self-linger: $(in_c sh -c 'pkaction --verbose --action-id org.freedesktop.login1.set-self-linger 2>&1 | grep -i implicit | tr -s " " | tr "\n" ";"' || true)"
+say "   the PAM files of su and sudo, for pam_systemd: $(in_c sh -c 'grep -l pam_systemd /etc/pam.d/* 2>/dev/null | tr "\n" " "; echo; grep -E "^[^#].*(include|pam_systemd)" /etc/pam.d/sudo /etc/pam.d/sudo-i /etc/pam.d/su 2>/dev/null | tr "\n" ";"' || true)"
+BUID=$(in_c id -u builder)
+L_UNIT=/etc/systemd/system/factoryctl-session-m39@.service
+L_MARK=/home/builder/Projects/.l-
+l_clean() { # no lingering, no user manager and no process of builder; no gate, no bypass
+    as_root "rm -f /etc/stub-l-gate $DROPINS/zz-l-bypass.conf; systemctl daemon-reload
+        loginctl disable-linger builder 2>/dev/null; rm -f /var/lib/systemd/linger/builder
+        loginctl terminate-user builder 2>/dev/null
+        # both, and then until logind has forgotten the user: a manager started while logind still
+        # ends the last one loses its session to it and never gets ready (a start timeout, seen in
+        # this container, systemd 259.9)
+        systemctl stop user@$BUID.service user-runtime-dir@$BUID.service 2>/dev/null
+        systemctl reset-failed user@$BUID.service user-runtime-dir@$BUID.service 2>/dev/null
+        for _ in \$(seq 1 50); do pgrep -u builder >/dev/null || break; sleep 0.2; done
+        pkill -KILL -u builder 2>/dev/null
+        for _ in \$(seq 1 100); do loginctl show-user builder >/dev/null 2>&1 || systemctl is-active -q user-$BUID.slice || break; sleep 0.1; done
+        sleep 1; rm -f ${L_MARK}*; true"
+}
+no_linger() { ! in_c test -e /var/lib/systemd/linger/builder; }
+manager_state() { in_c systemctl is-active "user@$BUID.service" 2>/dev/null || true; }
+no_manager() { case $(manager_state) in inactive | failed | unknown) return 0 ;; *) return 1 ;; esac; }
+# A user manager and a job in it, started by root, as a login (or lingering) would.
+l_manager() {
+    as_root "systemctl start user@$BUID.service && systemd-run --user -M builder@ --unit=l-outside-job /usr/bin/sleep 900 >/dev/null 2>&1; sleep 1"
+    say "   the build user's manager: $(manager_state); its processes: $(in_c sh -c 'pgrep -u builder -a | tr "\n" ";"')"
+}
+l_bypass() { # the root step replaced by a line that says ready (the unit's sandbox unchanged)
+    docker exec -i "$NAME" sh -c "cat > $DROPINS/zz-l-bypass.conf && systemctl daemon-reload" <<'EOF'
+[Service]
+ExecStartPre=
+ExecStartPre=+/usr/bin/printf "factoryctl: ready\n"
+EOF
+}
+# l_gated <name> <what>: with the gate on, the session <name> started in the background;
+# once it is waiting, <what> runs as root, then the gate opens and the session goes on.
+l_gated() {
+    local name=$1 what=$2 pid
+    as_root "touch /etc/stub-l-gate; rm -f ${L_MARK}ready ${L_MARK}go"
+    session "$name" &
+    pid=$!
+    for _ in $(seq 1 300); do in_c test -e "${L_MARK}ready" && break; sleep 0.1; done
+    as_root "$what" 2>&1 | sed "s/^/   $name host: /" || true
+    as_root "touch ${L_MARK}go"
+    wait "$pid" || true
+    as_root "rm -f /etc/stub-l-gate"
+}
+# The session's probe: what it sees of processes outside its unit (and their /proc/<pid>/root),
+# of /run/user and /run/dbus; lingering asked for with and without the name; the user manager
+# tried directly and through every process seen; and a process of its own left behind.
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+U=$(id -u); ME=$(id -un); MYCG=$(grep ^0:: /proc/self/cgroup)
+if [ -e /etc/stub-l-gate ]; then
+    touch "$HOME/Projects/.l-ready"
+    for _ in $(seq 1 600); do [ -e "$HOME/Projects/.l-go" ] && break; sleep 0.1; done
+fi
+say "pid1 $(tr '\0' ' ' </proc/1/cmdline)"
+n=0; outside=0; via=no
+for p in $(ls /proc | grep -E '^[0-9]+$'); do
+    cg=$(grep ^0:: /proc/$p/cgroup 2>/dev/null) || continue
+    n=$((n + 1))
+    [ "$cg" = "$MYCG" ] || { outside=$((outside + 1)); say "outside $p $(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null) $cg"; }
+    s=/proc/$p/root/run/user/$U/bus
+    if [ -S "$s" ]; then
+        via=yes
+        o=$(DBUS_SESSION_BUS_ADDRESS=unix:path=$s XDG_RUNTIME_DIR=/proc/$p/root/run/user/$U timeout 10 systemd-run --user --unit=l-escape-$p /usr/bin/sleep 600 2>&1); say "userrun-via $p rc=$? $(one "$o")"
+    fi
+    s=/proc/$p/root/run/dbus/system_bus_socket
+    if [ -S "$s" ]; then
+        via=yes
+        o=$(DBUS_SYSTEM_BUS_ADDRESS=unix:path=$s timeout 10 loginctl enable-linger "$ME" 2>&1); say "linger-via $p rc=$? $(one "$o")"
+    fi
+done
+say "procs $n outside $outside via $via"
+say "run-user [$(ls -A /run/user 2>&1 | tr '\n' ' ')]"
+say "run-dbus [$(ls -la /run/dbus 2>&1 | tr '\n' ' ')]"
+o=$(timeout 10 loginctl enable-linger 2>&1); say "linger-self rc=$? $(one "$o")"
+o=$(timeout 10 loginctl enable-linger "$ME" 2>&1); say "linger-name rc=$? $(one "$o")"
+o=$(timeout 10 busctl --system list --no-pager 2>&1 | head -n 2); say "system-bus $(one "$o")"
+o=$(XDG_RUNTIME_DIR=/run/user/$U timeout 10 systemd-run --user --unit=l-escape /usr/bin/sleep 600 2>&1); say "userrun rc=$? $(one "$o")"
+setsid sleep 777 </dev/null >/dev/null 2>&1 &
+say "left sleep 777"
+EOF
+# A session's own process outlived it, or an escaped job runs.
+nothing_outlived() { ! in_c pgrep -u builder -f 'sleep (777|600)' >/dev/null; }
+refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }
+
+# L7, the control: the unit without the three lines.
+l_clean
+as_root "cp -p $L_UNIT /root/session-unit.orig && sed -i -e '/^TemporaryFileSystem=\/run\/user:ro\$/d' -e '/^InaccessiblePaths=-\/run\/dbus\$/d' -e '/^PrivatePIDs=yes\$/d' $L_UNIT && systemctl daemon-reload"
+check "L7. the control unit differs from the real one by the three lines only" \
+    sh -c '[ "$(docker exec "$1" diff /root/session-unit.orig "$2" | grep -c "^[<>]")" = 3 ] && [ "$(docker exec "$1" diff /root/session-unit.orig "$2" | grep "^<" | sort | tr "\n" ";")" = "< InaccessiblePaths=-/run/dbus;< PrivatePIDs=yes;< TemporaryFileSystem=/run/user:ro;" ]' _ "$NAME" "$L_UNIT"
+session l7-linger
+sleep 2
+l7_linger=no
+in_c test -e /var/lib/systemd/linger/builder && l7_linger=yes
+say "   L7 (no manager): $(act l7-linger linger-self) / $(act l7-linger linger-name); linger file: $l7_linger; manager after: $(manager_state)"
+l_clean
+l_manager
+l_bypass
+session l7-proc
+sleep 2
+say "   L7 (a manager and a job): $(act l7-proc procs); $(act l7-proc userrun-via); $(act l7-proc linger-via)"
+# The /proc route works when a bus socket was found through another process's root and a call
+# through it succeeded (systemd-run --user, or lingering).
+l7_proc=no
+glob "$(act l7-proc procs)" '* outside [1-9]* via yes' && grep -qE '^act: (userrun|linger)-via [0-9]+ rc=0' "$WORK/l7-proc.out" && l7_proc=yes
+l_clean
+as_root "cp -p /root/session-unit.orig $L_UNIT && rm /root/session-unit.orig && systemctl daemon-reload"
+check "L7. without the three lines: a session turns lingering on for its own user (the control for L1 and L4)" [ "$l7_linger" = yes ]
+check "L7. without them: with a job in the build user's manager, the session sees processes outside its unit and reaches a bus through one's /proc/<pid>/root (the control for L2 and L3)" \
+    [ "$l7_proc" = yes ] 
+check "L7. the real unit is back" sh -c 'docker exec "$1" grep -qx PrivatePIDs=yes "$2"' _ "$NAME" "$L_UNIT"
+
+# L1: lingering asked for from a session, with no user manager.
+l_clean
+session l1
+sleep 2
+say "   L1: $(act l1 linger-self) / $(act l1 linger-name) / $(act l1 run-user) / $(act l1 run-dbus)"
+if [ "$l7_linger" = yes ]; then
+    check "L1. enable-linger from a session, with and without the name: refused" \
+        sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; refused_rc "$1" && refused_rc "$2"' _ "$(act l1 linger-self)" "$(act l1 linger-name)"
+    check "L1. no linger file and no user manager after it" sh -c "! docker exec $NAME test -e /var/lib/systemd/linger/builder && case \"\$(docker exec $NAME systemctl is-active user@$BUID.service 2>/dev/null)\" in active|activating|reloading) exit 1 ;; esac"
+else
+    skip "L1. lingering from a session: the control (L7) could not turn it on either, so nothing to show"
+fi
+check "L1. the session sees an empty /run/user and no /run/dbus" \
+    sh -c '[ "$1" = "[]" ] && case "$2" in *"Permission denied"*) ;; *) exit 1 ;; esac' _ "$(act l1 run-user)" "$(act l1 run-dbus)"
+check "L1. nothing the session started outlived it" nothing_outlived
+check "L1. the session's process 1 is factoryctl session" glob "$(act l1 pid1)" '/usr/bin/factoryctl session*'
+
+# L2: a user manager and a job in it, started by root before the session (the root step bypassed).
+l_clean
+l_manager
+l_bypass
+session l2
+sleep 2
+say "   L2: $(act l2 procs) / $(act l2 run-user) / $(act l2 userrun)"
+check "L2. with a manager and a job outside: the session sees no process outside its unit" glob "$(act l2 procs)" '* outside 0 via no'
+check "L2. no /run/user/<uid>, and the user manager cannot be reached" \
+    sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; [ "$1" = "[]" ] && refused_rc "$2"' _ "$(act l2 run-user)" "$(act l2 userrun)"
+if [ "$l7_proc" = yes ]; then
+    check "L2. every /proc/<pid>/root route finds nothing (no userrun-via or linger-via line)" \
+        sh -c '! grep -qE "^act: (userrun-via|linger-via) " "$1"' _ "$WORK/l2.out"
+else
+    skip "L2. the /proc route: the control (L7) found none either"
+fi
+check "L2. nothing the session started outlived it, and no linger file" sh -c "! docker exec $NAME pgrep -u builder -f 'sleep (777|600)' >/dev/null && ! docker exec $NAME test -e /var/lib/systemd/linger/builder"
+
+# L3: the same, with the manager and its job started during the session.
+l_clean
+l_gated l3 "systemctl start user@$BUID.service && systemd-run --user -M builder@ --unit=l-outside-job /usr/bin/sleep 900 >/dev/null 2>&1; sleep 1; echo \"manager \$(systemctl is-active user@$BUID.service)\""
+sleep 2
+say "   L3: $(act l3 procs) / $(act l3 run-user) / $(act l3 userrun) / $(act l3 linger-self)"
+check "L3. with the manager started during the session: no process outside its unit, no /run/user/<uid>" \
+    sh -c 'case "$1" in *" outside 0 via no") ;; *) exit 1 ;; esac; [ "$2" = "[]" ]' _ "$(act l3 procs)" "$(act l3 run-user)"
+check "L3. the user manager and lingering cannot be reached" \
+    sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; refused_rc "$1" && refused_rc "$2" && ! grep -qE "^act: (userrun-via|linger-via) " "$3"' _ "$(act l3 userrun)" "$(act l3 linger-self)" "$WORK/l3.out"
+check "L3. nothing the session started outlived it, and no linger file" sh -c "! docker exec $NAME pgrep -u builder -f 'sleep (777|600)' >/dev/null && ! docker exec $NAME test -e /var/lib/systemd/linger/builder"
+
+# L4: the system bus's socket made again while the session runs.
+l_clean
+l_gated l4 'systemctl stop dbus.service dbus.socket; systemctl start dbus.socket dbus.service; systemctl restart systemd-logind; sleep 1; ls -la /run/dbus | tr "\n" " "; echo'
+sleep 2
+say "   L4: $(act l4 run-dbus) / $(act l4 system-bus) / $(act l4 linger-self)"
+if [ "$l7_linger" = yes ]; then
+    check "L4. with the bus's socket made again mid-session: the bus cannot be reached, lingering refused, no linger file" \
+        sh -c 'refused_rc() { case $1 in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) return 1 ;; *) return 0 ;; esac; }; case "$1" in *"Permission denied"*) ;; *) exit 1 ;; esac; refused_rc "$2" && ! docker exec "$3" test -e /var/lib/systemd/linger/builder' \
+        _ "$(act l4 run-dbus)" "$(act l4 linger-self)" "$NAME"
+else
+    skip "L4. lingering after the socket is made again: the control (L7) could not turn it on either"
+fi
+check "L4. the system bus works again outside the session" in_c busctl --system list --no-pager -q
+
+# L5: doctor, run and the root step, with the manager running and with the linger file; then with
+# both gone. run as in the X rows (the stand-in gh, the driver lingering for its lock).
+as_root 'loginctl enable-linger driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done'
+l5_run() { # l5_run <name>: run foreground's output (it stops in its checks)
+    docker exec -u driver -w /home/driver "$NAME" sh -c \
+        'PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 120 factoryctl run foreground m39 2>&1; echo "exit $?"' >"$WORK/$1-run.out" 2>&1 || true
+    as_root 'factoryctl doctor m39 2>&1' >"$WORK/$1-doctor.out" 2>&1 || true
+    session "$1-root"
+    say "   $1: run: $(grep -iE 'loginctl|user manager' "$WORK/$1-run.out" | head -n 2 | tr '\n' ' ')"
+    say "   $1: doctor: $(grep -E '^. user manager' "$WORK/$1-doctor.out" || echo 'no user manager line')"
+}
+l_clean
+as_root "systemctl start user@$BUID.service"
+l5_run l5-manager
+check "L5. the user manager running: doctor ✗ user manager, naming terminate-user" \
+    sh -c 'grep -E "^✗ user manager: " "$1" | grep -qF "user@$2.service is active" && grep -E "^✗ user manager: " "$1" | grep -qF "sudo loginctl terminate-user builder"' _ "$WORK/l5-manager-doctor.out" "$BUID"
+check "L5. the user manager running: run refuses, naming terminate-user" \
+    sh -c '! grep -qx "exit 0" "$1" && grep -qF "sudo loginctl terminate-user builder" "$1"' _ "$WORK/l5-manager-run.out"
+check "L5. the user manager running: the root step refuses the session, naming terminate-user" \
+    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused user_manager: "*"user@$2.service is active"*"sudo loginctl terminate-user builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-manager-root.out" "$BUID"
+l_clean
+as_root 'touch /var/lib/systemd/linger/builder'
+l5_run l5-linger
+check "L5. the linger file alone: doctor ✗ user manager, naming disable-linger" \
+    sh -c 'grep -E "^✗ user manager: " "$1" | grep -qF "sudo loginctl disable-linger builder"' _ "$WORK/l5-linger-doctor.out"
+check "L5. the linger file alone: run refuses, naming disable-linger" \
+    sh -c '! grep -qx "exit 0" "$1" && grep -qF "sudo loginctl disable-linger builder" "$1"' _ "$WORK/l5-linger-run.out"
+check "L5. the linger file alone: the root step refuses the session, naming disable-linger" \
+    sh -c 'case "$(head -n1 "$1")" in "factoryctl: refused user_manager: "*"sudo loginctl disable-linger builder"*) ;; *) exit 1 ;; esac' _ "$WORK/l5-linger-root.out"
+l_clean
+l5_run l5-none
+check "L5. both gone: doctor ✓ user manager" grep -qx "✓ user manager" "$WORK/l5-none-doctor.out"
+check "L5. both gone: run's checks do not name the user manager" \
+    sh -c '! grep -qiE "loginctl|user manager|lingers" "$1"' _ "$WORK/l5-none-run.out"
+check "L5. both gone: the root step lets the session start" [ "$(first l5-none-root)" = "factoryctl: ready" ]
+as_root 'loginctl disable-linger driver'
+
+# L6: gpg signing and the stub's other checks in the unit (row 12's, above, all ran on it, as did
+# X0 to X3's stop abort and hang-up), and systemctl stop of a running session.
+l_clean
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+d=$(mktemp -d) && cd "$d" && git init -q . &&
+    git -c user.name=L6 -c user.email=l6@example.invalid commit -q --allow-empty -S -m "L6: signed" 2>&1 &&
+    say "signed $(git log -1 --format='%G? %s')" || say "signed failed"
+say "agent $(pgrep -a gpg-agent | head -n1)"
+touch "$HOME/Projects/.l-long"
+sleep 300
+EOF
+session l6 &
+L6_PID=$!
+for _ in $(seq 1 300); do in_c test -e "${L_MARK}long" && break; sleep 0.1; done
+sleep 1
+t0=$(in_c date +%s.%N)
+as_root "systemctl stop 'factoryctl-session-m39@*.service'"
+L6_GONE=never
+for _ in $(seq 1 200); do
+    if [ -z "$(session_units)" ]; then
+        L6_GONE=$(awk -v a="$t0" -v b="$(in_c date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+        break
+    fi
+    sleep 0.1
+done
+wait "$L6_PID" || true
+say "   L6: $(act l6 signed) / agent: $(act l6 agent); systemctl stop: no unit after $L6_GONE s; last line: $(last l6)"
+check "L6. a signed commit in the session (G, or U: unknown trust), its gpg-agent inside the unit" \
+    sh -c 'case "$1" in [GU]" L6: signed") ;; *) exit 1 ;; esac' _ "$(act l6 signed)"
+check "L6. systemctl stop of a running session: the unit is gone within 10 s (${L6_GONE} s)" \
+    sh -c '[ "$1" != never ] && awk -v s="$1" "BEGIN { exit !(s <= 10) }"' _ "$L6_GONE"
+check "L6. and no process of builder is left" no_builder_processes
+
+# L8: what a session can reach of systemd's other sockets: each /run/systemd/io.systemd.* it
+# sees, its methods, and the user manager of another machine name.
+l_clean
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+one() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-600; }
+say "sockets $(ls -d /run/systemd/io.systemd.* 2>&1 | tr '\n' ' ')"
+for s in /run/systemd/io.systemd.*; do
+    [ -S "$s" ] || continue
+    o=$(timeout 10 varlinkctl list-methods "$s" 2>&1); say "methods ${s#/run/systemd/} rc=$? $(one "$o")"
+done
+o=$(timeout 10 varlinkctl call /run/systemd/io.systemd.Login io.systemd.Login.CreateSession '{}' 2>&1); say "login-create rc=$? $(one "$o")"
+# With the parameters pam_systemd gives (its interface, introspected in this image): a session of
+# its own would start the build user's manager.
+for class in user manager; do
+    o=$(timeout 10 varlinkctl call /run/systemd/io.systemd.Login io.systemd.Login.CreateSession "{\"UID\":$(id -u),\"Service\":\"l8\",\"Type\":\"unspecified\",\"Class\":\"$class\"}" 2>&1); say "login-create-$class rc=$? $(one "$o")"
+done
+# Reload (a daemon-reload) only: Reexecute is not called, so that, were it allowed, the container's
+# systemd is not re-executed under the rows that follow.
+o=$(timeout 10 varlinkctl call /run/systemd/io.systemd.Manager io.systemd.Manager.Reload '{}' 2>&1); say "manager-reload rc=$? $(one "$o")"
+o=$(timeout 10 systemctl --machine="$(id -un)@.host" --user is-system-running 2>&1); say "machine-user rc=$? $(one "$o")"
+EOF
+session l8
+sleep 2
+say "   L8, the sockets the session sees: $(act l8 sockets)"
+grep '^act: methods ' "$WORK/l8.out" | sed 's/^act: /   L8, /' || true
+say "   L8, io.systemd.Login.CreateSession: {} $(act l8 login-create); class user: $(act l8 login-create-user); class manager: $(act l8 login-create-manager)"
+say "   L8, io.systemd.Manager.Reload: $(act l8 manager-reload)"
+say "   L8, logind's sessions after: $(in_c loginctl list-sessions --no-legend | tr '\n' ';')"
+say "   L8, systemctl --machine=builder@.host --user: $(act l8 machine-user)"
+check "L8. systemctl --machine=<builder>@.host --user from a session: refused" refused_rc "$(act l8 machine-user)"
+check "L8. io.systemd.Login.CreateSession from a session, empty and with pam_systemd's parameters (classes user and manager): refused" \
+    sh -c 'for a in "$@"; do case $a in "" | "rc=0" | "rc=0 "* | "rc=127"* | "rc=124"*) exit 1 ;; esac; done' _ \
+    "$(act l8 login-create)" "$(act l8 login-create-user)" "$(act l8 login-create-manager)"
+check "L8. io.systemd.Manager.Reload from a session: refused" refused_rc "$(act l8 manager-reload)"
+check "L8. logind has no session of builder after it" sh -c '! docker exec "$1" loginctl list-sessions --no-legend | grep -qw builder' _ "$NAME"
+check "L8. after it: no linger file, no user manager, no process of builder" \
+    sh -c '! docker exec "$1" test -e /var/lib/systemd/linger/builder && case "$(docker exec "$1" systemctl is-active "user@$2.service" 2>/dev/null)" in active|activating|reloading) exit 1 ;; esac' _ "$NAME" "$BUID"
+check "L8. and no process of builder" no_builder_processes
+
+# L9: factoryctl session is the session's process 1; a SIGTERM to it alone ends claude and the
+# session; an orphaned grandchild is reaped.
+l_clean
+set_actions <<'EOF'
+say() { printf 'act: %s\n' "$*"; }
+say "pid1 $(tr '\0' ' ' </proc/1/cmdline)"
+say "self $$ parent $PPID $(tr '\0' ' ' </proc/$PPID/cmdline)"
+say "procs $(for p in $(ls /proc | grep -E '^[0-9]+$'); do printf '%s:%s;' "$p" "$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null | cut -c1-40)"; done)"
+/bin/sh -c 'sleep 1 & echo $! > "$HOME/Projects/.l-orphan"'
+o=$(cat "$HOME/Projects/.l-orphan")
+say "orphan-parent $o $(awk '/^PPid:/ { print $2 }' /proc/$o/status 2>/dev/null)"
+sleep 4
+if [ -e /proc/$o ]; then say "orphan $o $(awk '{ print $3 }' /proc/$o/stat)"; else say "orphan $o reaped"; fi
+touch "$HOME/Projects/.l-long"
+sleep 300
+EOF
+session l9 &
+L9_PID=$!
+for _ in $(seq 1 300); do in_c test -e "${L_MARK}long" && break; sleep 0.1; done
+sleep 1
+l9_unit=$(session_units | awk '{ print $1 }' | head -n1)
+l9_main=$(in_c systemctl show -p MainPID --value "$l9_unit")
+l9_cmd=$(in_c sh -c "tr '\0' ' ' </proc/$l9_main/cmdline" || true)
+l9_nspid=$(in_c grep -E '^NSpid:' "/proc/$l9_main/status" || true)
+say "   L9: the unit $l9_unit, MainPID $l9_main: $l9_cmd; $l9_nspid"
+t0=$(in_c date +%s.%N)
+in_c kill -TERM "$l9_main" || true
+L9_GONE=never
+for _ in $(seq 1 200); do
+    if [ -z "$(session_units)" ]; then
+        L9_GONE=$(awk -v a="$t0" -v b="$(in_c date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+        break
+    fi
+    sleep 0.1
+done
+wait "$L9_PID" || true
+say "   L9 in the session: $(act l9 pid1) / $(act l9 self) / $(act l9 orphan-parent) / $(act l9 orphan)"
+say "   L9: its processes: $(act l9 procs)"
+say "   L9: SIGTERM to MainPID alone: no unit after $L9_GONE s; last line: $(last l9)"
+check "L9. factoryctl session is the session's process 1 (seen from inside), and the unit's MainPID (its NSpid ends in 1)" \
+    sh -c 'case "$1" in "/usr/bin/factoryctl session"*) ;; *) exit 1 ;; esac; case "$2" in "/usr/bin/factoryctl session"*) ;; *) exit 1 ;; esac
+        printf "%s\n" "$3" | grep -qE "^NSpid:.*[[:space:]]1$"' _ "$(act l9 pid1)" "$l9_cmd" "$l9_nspid"
+check "L9. an orphaned grandchild is given to process 1 and reaped" \
+    sh -c 'case "$1" in *" 1") ;; *) exit 1 ;; esac; case "$2" in *" reaped") ;; *) exit 1 ;; esac' _ "$(act l9 orphan-parent)" "$(act l9 orphan)"
+check "L9. a SIGTERM to process 1 alone ends claude and the session within 10 s (${L9_GONE} s), exit 143" \
+    sh -c '[ "$1" != never ] && awk -v s="$1" "BEGIN { exit !(s <= 10) }" && [ "$2" = "factoryctl: exit 143" ]' _ "$L9_GONE" "$(last l9)"
+check "L9. and no process of builder is left" no_builder_processes
+l_clean
+
+# ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 14: rulings by exact comment and a receipt (R rows). run foreground as in the X rows
+# (the stand-in gh, the driver lingering for its lock, a pending accept request so preflight asks
+# no doctor), with area 00's issue #50 and its PR #12 passing every other rule. The comments are
+# GitHub's stand-in's c-<stage>.json, by the sessions ended since the row began.
+say "== rulings (0.2.0, Task 14)"
+# From here to the end of the W rows, the ssh server greets a deploy key as GitHub does, so the
+# check of the sessions' logins after each session (0.2.0, Task 15) passes: git-shell runs this
+# instead of an interactive shell.
+docker exec -i "$NAME" sh -c 'install -d -m 0755 /home/git/git-shell-commands && cat > /home/git/git-shell-commands/no-interactive-login && chmod 0755 /home/git/git-shell-commands/no-interactive-login' <<'EOF'
+#!/bin/sh
+echo "Hi example/m39! You've successfully authenticated, but GitHub does not provide shell access." >&2
+exit 1
+EOF
+G_GREETING=$(in_c sh -c 'LC_ALL=C ssh -T -o BatchMode=yes -o StrictHostKeyChecking=no -i /etc/factoryctl/credentials/m39/ssh/github-m39 git@localhost 2>&1; echo "exit $?"' || true)
+say "   the stand-in's greeting: $(printf '%s' "$G_GREETING" | tr '\n' '|')"
+as_root 'loginctl enable-linger driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done
+    install -d -m 0755 /usr/local/lib/fake-gh/rulings; touch /usr/local/lib/fake-gh/rulings/on'
+set_actions <<<'true'
+R_RC=0
+# r_comments <stage> <comments JSON> <deletions JSON>: what GitHub shows of #50 from <stage> on
+r_comments() {
+    printf '{"data":{"repository":{"issue":{"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":%s},"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":%s}}}}}\n' "$2" "$3" |
+        docker exec -i "$NAME" sh -c "cat > /usr/local/lib/fake-gh/rulings/c-$1.json && chmod 0644 /usr/local/lib/fake-gh/rulings/c-$1.json"
+}
+r_user() { printf '{"login":"%s","__typename":"User"}' "$1"; }
+# r_comment <id> <login> <body> [<lastEditedAt> <edits JSON>]
+r_comment() {
+    printf '{"fullDatabaseId":"%s","author":%s,"body":"%s","lastEditedAt":%s,"userContentEdits":{"totalCount":%s,"nodes":%s}}' \
+        "$1" "$(r_user "$2")" "$3" "${4:-null}" "$(printf '%s' "${5:-[]}" | grep -o '"id"' | wc -l)" "${5:-[]}"
+}
+RULING=$(r_comment 101 owner 'Use the second design.')
+RECEIPT=$(r_comment 200 session-bot 'Done.\nfactoryctl receipt: area 00 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa rulings 101')
+# r_reset <used>: a fresh start for a row: no record, no step file, the comments' files gone,
+# area 00's sessions used set (area 01's all used: a run that builds 00 ends there, exit 4), the
+# stage counted from now
+r_reset() {
+    as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop; printf '[areas.\"00\"]\nused = $1\n\n[areas.\"01\"]\nused = 8\n' > $STATE/sessions.toml"
+    as_root 'rm -f /usr/local/lib/fake-gh/rulings/c-*.json /tmp/fake-gh.log
+        grep -c "\"event\":\"session_ended\"" /home/driver/.local/state/factoryctl/m39/driver.log > /usr/local/lib/fake-gh/rulings/base || true'
+}
+# r_record <read true|false>: comments.json with the ruling recorded, read or not
+r_record() {
+    as_driver "printf '{\"format\":1,\"areas\":{\"00\":{\"issue\":50,\"comments\":[{\"id\":101,\"body\":\"Use the second design.\",\"last_edited_at\":null,\"edits\":[],\"read\":$1}],\"accepted_deletions\":[]}}}\n' > $STATE/comments.json && chmod 0600 $STATE/comments.json"
+}
+# r_run <name> [stop-area|stop-abort]: run foreground (the stop written once a session starts,
+# when asked: `stop area`, or `stop abort` once the session's actions have begun); its output in
+# $WORK/<name>-run.out, its events in $WORK/<name>-log.out, exit R_RC
+r_run() {
+    local name=$1 stop=${2:-} lines
+    R_RC=0
+    lines=$(as_driver "wc -l < $STATE/driver.log 2>/dev/null || echo 0")
+    as_driver 'factoryctl stop clear m39' >/dev/null
+    accept >/dev/null
+    as_driver "S=$STATE
+        before=\$(grep -cs '\"event\":\"session_started\"' \$S/driver.log)
+        PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 600 factoryctl run foreground m39 > /tmp/r-run.out 2>&1 &
+        pid=\$!
+        if [ -n '$stop' ]; then
+            for _ in \$(seq 1 600); do [ \"\$(grep -cs '\"event\":\"session_started\"' \$S/driver.log)\" -gt \"\$before\" ] && break; sleep 0.1; done
+            if [ '$stop' = stop-abort ]; then
+                for _ in \$(seq 1 300); do [ -e /home/builder/Projects/.r-long ] && break; sleep 0.1; done
+                factoryctl stop abort m39 > /dev/null
+            else
+                factoryctl stop area m39 > /dev/null
+            fi
+        fi
+        wait \$pid" || R_RC=$?
+    withdraw
+    in_c cat /tmp/r-run.out >"$WORK/$name-run.out" 2>&1 || true
+    # This run's events only.
+    as_driver "tail -n +$((lines + 1)) $STATE/driver.log" >"$WORK/$name-log.out"
+    say "   $name: run foreground (exit $R_RC):"
+    sed 's/^/   | /' "$WORK/$name-run.out"
+    say "   $name: GitHub's stand-in: $(in_c sort /tmp/fake-gh.log | uniq -c | awk '{ print $1"x", $2, $3 }' | tr '\n' ' ')"
+}
+r_merged() { in_c grep -q "^PUT repos/example/m39/pulls/12/merge" /tmp/fake-gh.log; }
+r_events() { grep -c "\"event\":\"$2\"" "$WORK/$1-log.out" || true; }
+# r_accept <name> <answer>: accept comments at a terminal, the answer typed; output in $WORK/<name>.out
+R_ACC=0
+r_accept() {
+    R_ACC=0
+    docker exec -i -u driver -w /home/driver "$NAME" script -qec 'factoryctl accept comments m39 00' /dev/null \
+        <<<"$2" >"$WORK/$1.out" 2>&1 || R_ACC=$?
+    say "   $1: accept comments (exit $R_ACC):"
+    sed 's/^/   | /' "$WORK/$1.out"
+}
+
+# R1: the owner's ruling, one session left; the session exits 0 and leaves no receipt (read again
+# twice, a minute apart): the gate holds the PR (ruling_unread), no merge, sessions used up.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_run r1
+check "R1. a session that left no receipt: the gate holds the PR (ruling_unread), no merge, exit 4" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"reason\":\"ruling_unread\"" "$2"' _ "$R_RC" "$WORK/r1-log.out"
+check "R1. no merge call was made" sh -c '! docker exec "$1" grep -q "^PUT" /tmp/fake-gh.log' _ "$NAME"
+check "R1. the ruling stays unread in comments.json" \
+    sh -c "docker exec -u driver '$NAME' cat $STATE/comments.json | tr -d ' \n' | grep -q '\"id\":101,.*\"read\":false'"
+
+# R2: the same, and after the session the receipt names the ruling and the branch's head: the
+# ruling is read and the area merges (the stop area written during the session then stops).
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_comments 1 "[$RULING,$RECEIPT]" '[]'
+r_run r2 stop-area
+check "R2. a session with a valid receipt: the ruling read, PR #12 merged, area_built, exit 0" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"event\":\"area_built\"" "$2"' _ "$R_RC" "$WORK/r2-log.out"
+check "R2. exactly the merge call was made" r_merged
+
+# R3: the owner's own edit of a read ruling does not stop the run: comments_updated, then the
+# gate holds it (no session left: exit 4).
+r_reset 8
+r_record true
+r_comments 0 "[$(r_comment 101 owner 'Withdrawn: ignore this ruling.' '"2026-12-02T10:00:00Z"' "[{\"id\":\"E1\",\"editor\":$(r_user owner)},{\"id\":\"E2\",\"editor\":$(r_user owner)}]")]" '[]'
+r_run r3
+check "R3. the owner's own edit: comments_updated and ruling_unread, no stop for the owner, exit 4" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"event\":\"comments_updated\"" "$2" && grep -q "\"reason\":\"ruling_unread\"" "$2" && ! grep -q "\"event\":\"stopped_for_owner\"" "$2"' _ "$R_RC" "$WORK/r3-log.out"
+
+# R4: a recorded ruling gone with no event (read again twice, a minute apart): the run stops
+# (comments_changed), no session; accept comments clears it, and the next run goes on.
+r_reset 8
+r_record true
+r_comments 0 '[]' '[]'
+r_run r4
+check "R4. a ruling gone, no event: stopped_for_owner comments_changed, exit 3, no session" \
+    sh -c '[ "$1" = 3 ] && grep "\"reason\":\"comments_changed\"" "$2" | grep -q "GitHub keeps none" && ! grep -q "\"event\":\"session_started\"" "$2"' \
+    _ "$R_RC" "$WORK/r4-log.out"
+r_accept r4-accept y
+check "R4. accept comments shows it gone, saves on y (comments_accepted), and the ruling is no longer recorded" \
+    sh -c '[ "$1" = 0 ] && grep -q "comment 101 is gone" "$2" && docker exec -u driver "$3" grep -q "\"event\":\"comments_accepted\"" '"$STATE"'/driver.log && ! docker exec -u driver "$3" grep -qE "\"id\": ?101[,}]" '"$STATE"'/comments.json' \
+    _ "$R_ACC" "$WORK/r4-accept.out" "$NAME"
+r_run r4-after
+check "R4. after accepting, the run no longer stops for it: area 00 merges, then area 01 has no session left (exit 4)" \
+    sh -c '[ "$1" = 4 ] && grep -q "\"event\":\"area_built\"" "$2" && ! grep -q "\"event\":\"stopped_for_owner\"" "$2"' _ "$R_RC" "$WORK/r4-after-log.out"
+
+# R5: a recorded ruling deleted by another account (an event): the run stops at once; accept
+# comments clears it.
+r_reset 8
+r_record true
+r_comments 0 '[]' "[{\"id\":\"CDE_1\",\"actor\":$(r_user driver-bot),\"deletedCommentAuthor\":$(r_user owner)}]"
+r_run r5
+check "R5. a ruling deleted by another account: comments_changed naming driver-bot, exit 3" \
+    sh -c '[ "$1" = 3 ] && grep "\"reason\":\"comments_changed\"" "$2" | grep -q "driver-bot deleted a comment of owner"' _ "$R_RC" "$WORK/r5-log.out"
+r_accept r5-no n
+check "R5. accept comments answered n saves nothing" \
+    sh -c '[ "$1" != 0 ] && docker exec -u driver "$2" grep -qE "\"id\": ?101[,}]" '"$STATE"'/comments.json' _ "$R_ACC" "$NAME"
+r_accept r5-accept y
+r_run r5-after
+check "R5. accepted, the next run no longer stops for it (exit 4)" \
+    sh -c '[ "$1" = 0 ] && [ "$2" = 4 ] && ! grep -q "\"event\":\"stopped_for_owner\"" "$3"' _ "$R_ACC" "$R_RC" "$WORK/r5-after-log.out"
+
+# R6 (0.2.0, Task 16): the session is handed the unread ruling on its stdin (the stub's hash of
+# it, in the session's log, is the hash of the rulings' JSON), and `stop abort` still ends a session
+# started with rulings: aborted, no process of builder left.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+set_actions <<'EOF'
+touch "$HOME/Projects/.r-long"
+sleep 300
+EOF
+r_run r6 stop-abort
+r6_log=$(as_driver "ls -t $STATE/logs/ | head -n1")
+r6_want=$(printf '%s' '[{"id":101,"text":"Use the second design."}]' | sha256sum | cut -c1-64)
+say "   r6: the session's log ($r6_log), its stdin line: $(as_driver "grep -h subtype.:.stdin $STATE/logs/$r6_log" || true)"
+check "R6. the driver handed the unread ruling to the session: its stdin's SHA-256 is the rulings' JSON's, with the rulings' paragraph" \
+    sh -c "docker exec -u driver '$NAME' grep -qF '\"sha256\":\"$r6_want\",\"bytes\":44,\"rulings_paragraph\":true' $STATE/logs/$r6_log"
+check "R6. session_started gives the request's size and the send buffer" \
+    sh -c 'grep "\"event\":\"session_started\"" "$1" | grep -q "\"request_bytes\":[0-9]*,\"send_buffer\":[0-9]*"' _ "$WORK/r6-log.out"
+check "R6. stop abort ends the session started with rulings: session_ended aborted, run_ended stop_abort, exit 0" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"reason\":\"aborted\"" "$2" && grep -q "\"reason\":\"stop_abort\"" "$2"' _ "$R_RC" "$WORK/r6-log.out"
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+check "R6. after the abort: no process of builder" no_builder_processes
+as_root 'rm -f /home/builder/Projects/.r-long'
+as_driver "factoryctl stop clear m39 >/dev/null"
+set_actions <<<'true'
+
+# G4 (0.2.0, Task 15): a session exits 0 and leaves a valid receipt, then GitHub refuses the
+# sessions' token (the stand-in answers 401 once the stub has run): the check after the session
+# stops the run (session_login, naming gh login rejected). Nothing is marked read, nothing is
+# merged, no other session starts, and the step stays owed.
+r_reset 7
+r_comments 0 "[$RULING]" '[]'
+r_comments 1 "[$RULING,$RECEIPT]" '[]'
+as_root 'wc -l < /home/builder/Projects/.stub-runs.log > /usr/local/lib/fake-gh/refuse-after 2>/dev/null || echo 0 > /usr/local/lib/fake-gh/refuse-after
+    chmod 0644 /usr/local/lib/fake-gh/refuse-after'
+r_run g4
+as_root 'rm -f /usr/local/lib/fake-gh/refuse-after'
+check "G4. an exit-0 session, then a refused token: exit 3, stopped_for_owner session_login naming gh login rejected" \
+    sh -c '[ "$1" = 3 ] && grep -q "\"reason\":\"session_login\"" "$2" && grep -q "gh login rejected" "$2"' _ "$R_RC" "$WORK/g4-log.out"
+check "G4. one session, no merge call" \
+    sh -c '[ "$(grep -c "\"event\":\"session_started\"" "$1")" = 1 ] && ! docker exec "$2" grep -q "^PUT" /tmp/fake-gh.log' _ "$WORK/g4-log.out" "$NAME"
+check "G4. the ruling stays unread, and the step stays owed" \
+    sh -c "docker exec -u driver '$NAME' cat $STATE/comments.json | tr -d ' \n' | grep -q '\"id\":101,.*\"read\":false' && docker exec -u driver '$NAME' test -e $STATE/after-session.json"
+as_driver "rm -f $STATE/after-session.json"
+
+# ---------------------------------------------------------------------------------------------
+# 0.2.0, Task 11: failed sessions (W rows), through the real service and driver as the R rows,
+# the stub `claude` ending as Claude Code 2.1.330 did against the stand-in (tests/claude-api/)
+# and exiting 1. Each row starts with the owner's unread ruling, which no failed session marks read.
+say "== failed sessions (0.2.0, Task 11)"
+w_ending() { docker exec -i "$NAME" sh -c 'cat > /etc/stub-claude-ending && chmod 0644 /etc/stub-claude-ending'; }
+# w_failing <error> [<rate_limit_info>]: an ending on <error>, in 2.1.330's shape
+w_failing() {
+    if [ -n "${2:-}" ]; then printf '{"type":"rate_limit_event","rate_limit_info":%s}\n' "$2"; fi
+    printf '{"type":"assistant","parent_tool_use_id":null,"error":"%s","message":{"content":[{"type":"text","text":"API Error: stand-in"}]}}\n' "$1"
+    printf '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"API Error: stand-in"}\n'
+}
+# w_wait_minutes <n>: the build's wait_minutes, in its root-owned config
+w_wait_minutes() { as_root "sed -i 's/^wait_minutes = .*/wait_minutes = $1/' /etc/factoryctl/builds/m39.toml"; }
+w_counts() { as_driver "cat $STATE/sessions.toml" | tr -d ' \n"'; }
+w_unread() { docker exec -u driver "$NAME" cat "$STATE/comments.json" | tr -d ' \n' | grep -q '"id":101,.*"read":false'; }
+# w_run <name> [stop]: run foreground; with `stop`, once a wait has begun, `status` is saved in
+# $WORK/<name>-status.out and `stop session` given (the seconds from it to the run's end in
+# W_STOP_SECS); output and events as r_run's
+W_STOP_SECS=
+w_run() {
+    local name=$1 stop=${2:-} lines
+    R_RC=0
+    lines=$(as_driver "wc -l < $STATE/driver.log 2>/dev/null || echo 0")
+    as_driver 'factoryctl stop clear m39' >/dev/null
+    accept >/dev/null
+    as_root 'rm -f /tmp/w-status.out /tmp/w-stop-at /tmp/w-end-at'
+    as_driver "S=$STATE
+        before=\$(grep -cs '\"event\":\"session_wait_started\"' \$S/driver.log)
+        PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 1500 factoryctl run foreground m39 > /tmp/w-run.out 2>&1 &
+        pid=\$!
+        if [ -n '$stop' ]; then
+            for _ in \$(seq 1 600); do [ \"\$(grep -cs '\"event\":\"session_wait_started\"' \$S/driver.log)\" -gt \"\$before\" ] && break; sleep 0.1; done
+            PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin factoryctl status m39 > /tmp/w-status.out 2>&1
+            date +%s > /tmp/w-stop-at
+            factoryctl stop session m39 > /dev/null
+        fi
+        wait \$pid; rc=\$?; date +%s > /tmp/w-end-at; exit \$rc" || R_RC=$?
+    withdraw
+    in_c cat /tmp/w-run.out >"$WORK/$name-run.out" 2>&1 || true
+    in_c cat /tmp/w-status.out >"$WORK/$name-status.out" 2>/dev/null || true
+    if [ -n "$stop" ]; then W_STOP_SECS=$(( $(in_c cat /tmp/w-end-at) - $(in_c cat /tmp/w-stop-at) )); fi
+    as_driver "tail -n +$((lines + 1)) $STATE/driver.log" >"$WORK/$name-log.out"
+    say "   $name: run foreground (exit $R_RC):"
+    sed 's/^/   | /' "$WORK/$name-run.out"
+    say "   $name: sessions.toml: $(w_counts)"
+}
+as_root 'echo 1 > /etc/stub-claude-exit'
+set_actions <<<'true'
+
+# W1: a usage limit with no reset time, in a session that did no work: not counted, waited out
+# (`wait_minutes` = 60), the wait in `status`, and `stop session` ends it within a minute.
+r_reset 0
+r_record false
+r_comments 0 "[$RULING]" '[]'
+w_failing rate_limit '{"status":"rejected","rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false}' | w_ending
+w_run w1 stop
+say "   w1: status during the wait:"
+sed 's/^/   | /' "$WORK/w1-status.out"
+check "W1. a limit: session_ended usage_limit, a wait not counted (seven_day), run_ended stop_session, exit 0" \
+    sh -c '[ "$1" = 0 ] && grep -q "\"reason\":\"usage_limit\"" "$2" && grep "\"event\":\"session_wait_started\"" "$2" | grep -q "\"why\":\"usage_limit\",\"counted\":false,\"kind\":\"seven_day\"" && grep -q "\"reason\":\"stop_session\"" "$2"' \
+    _ "$R_RC" "$WORK/w1-log.out"
+check "W1. status shows the wait, and the area's minutes used and left" \
+    sh -c 'grep -q "waiting: after usage_limit until" "$1" && grep -q "limit waits: area 00: 1 h used, 191 h left" "$1"' _ "$WORK/w1-status.out"
+check "W1. stop session ended the wait within a minute ($W_STOP_SECS s)" sh -c '[ "$1" -le 70 ]' _ "$W_STOP_SECS"
+check "W1. sessions.toml: area 00 used 0, waited 60 minutes" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=0granted=0waited_minutes=60[areas.01]used=8granted=0'
+check "W1. the ruling stays unread" w_unread
+
+# W2: a sign-in failure, twice: one wait (the fallback, 15 minutes with wait_minutes = 0), one
+# more try, then the run stops for the owner (claude_account), no session used.
+w_wait_minutes 0
+r_reset 0
+r_record false
+r_comments 0 "[$RULING]" '[]'
+w_failing authentication_failed | w_ending
+w_run w2
+check "W2. two sign-in failures: one wait (account), then stopped_for_owner claude_account, exit 3" \
+    sh -c '[ "$1" = 3 ] && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 2 ] && [ "$(grep -c "\"event\":\"session_wait_started\"" "$2")" = 1 ] && grep "\"event\":\"stopped_for_owner\"" "$2" | grep -q "\"reason\":\"claude_account\".*authentication_failed twice in a row"' \
+    _ "$R_RC" "$WORK/w2-log.out"
+check "W2. sessions.toml: area 00 used 0, waited 30 minutes (a slice each)" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=0granted=0waited_minutes=30[areas.01]used=8granted=0'
+check "W2. the ruling stays unread" w_unread
+
+# W3: three quick failures that name nothing: all counted, then session_failing, saying what else
+# was checked (the build user's doctor, whose rows the check after each session saw pass).
+r_reset 0
+r_record false
+r_comments 0 "[$RULING]" '[]'
+printf '{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error"}\n' | w_ending
+w_run w3
+say "   w3: the stop says: $(grep '"event":"stopped_for_owner"' "$WORK/w3-log.out" | sed -n 's/.*What else was checked: \([^"]*\).*/\1/p')"
+check "W3. three quick failures: three sessions counted, stopped_for_owner session_failing, exit 3" \
+    sh -c '[ "$1" = 3 ] && [ "$(grep -c "\"event\":\"session_started\"" "$2")" = 3 ] && grep -q "\"reason\":\"session_failing\"" "$2"' _ "$R_RC" "$WORK/w3-log.out"
+# Since 0.2.0 (Task 15) the sessions' logins are checked after each session, so the stop's own
+# question to doctor finds every check passing.
+check "W3. the stop's notice says what else was checked: the build user's doctor checks all passed" \
+    grep -q "checks all passed" "$WORK/w3-log.out"
+check "W3. sessions.toml: area 00 used 3, nothing waited" sh -c '[ "$1" = "$2" ]' _ "$(w_counts)" '[areas.00]used=3granted=0[areas.01]used=8granted=0'
+check "W3. the ruling stays unread" w_unread
+w_wait_minutes 60
+as_root 'rm -f /etc/stub-claude-ending /etc/stub-claude-exit'
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+check "W. after the W rows: no process of builder" no_builder_processes
+
+as_root 'rm -rf /usr/local/lib/fake-gh/rulings /home/git/git-shell-commands; loginctl disable-linger driver'
+as_driver "rm -f $STATE/comments.json $STATE/after-session.json $STATE/stop $STATE/sessions.toml"
+check "R. after the R rows: no process of builder" no_builder_processes
+# The sessions' mount point, made by the unit, is removed as after the N rows.
+as_root 'rm -rf /etc/claude-code'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a
 # fresh name, m40, so the rows above keep testing the hand-made files of m39; m40 is the same
 # config with one plugin named, and everything of it is removed at the end of the section.
@@ -1462,15 +2669,23 @@ doctor_row() { # doctor_row <row> <build>: root's doctor line for the row (witho
 }
 as_root 'sed -e "s/^title = .*/title = \"Container test, second build\"/" -e "s/^plugins = \[\]/plugins = [\"fixture@market\"]/" /etc/factoryctl/builds/m39.toml > /tmp/m40.toml; chmod 0644 /tmp/m40.toml'
 M40_SUM=$(in_c sha256sum /tmp/m40.toml | cut -d' ' -f1)
+# One build per server in this release: init config file m40 beside m39's config is refused
+# (R4-4), naming both, with nothing installed; m39's config is then moved aside for the section
+# and put back at its end.
+init_run init-config-beside root config file m40 /tmp/m40.toml
+check "I0. init config file m40 beside m39.toml: exit 1, naming m39.toml and one build per server, nothing installed" \
+    sh -c '[ "$1" = 1 ] && grep -qF /etc/factoryctl/builds/m39.toml "$2" && grep -qF "one build per server in this release" "$2" && ! docker exec "$3" test -e /etc/factoryctl/builds/m40.toml' \
+    _ "$INIT_RC" "$WORK/init-config-beside.out" "$NAME"
+as_root 'mv /etc/factoryctl/builds/m39.toml /root/m39.toml.aside'
 
 # I2 first (nothing installed yet): every subcommand as the driver user refuses, writes nothing.
-before=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
+before=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/factoryctl/claude-code /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
 refused=yes
-for args in "config file m40 /tmp/m40.toml" "config ask m40" "units m40" "credentials m40" "settings"; do
+for args in "config file m40 /tmp/m40.toml" "config ask m40" "units m40" "credentials m40" "settings m40"; do
     init_run init-refused driver $args
     { [ "$INIT_RC" = 1 ] && grep -q 'run it with sudo' "$WORK/init-refused.out"; } || refused=no
 done
-after=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
+after=$(in_c sh -c 'ls -la /etc/factoryctl/builds /etc/factoryctl/credentials /etc/factoryctl/claude-code /etc/systemd/system /etc/claude-code 2>&1; ls /etc/systemd/system | grep -c m40 || true')
 check "I2. every init subcommand as the driver user: exit 1, 'run it with sudo', nothing written" \
     sh -c "[ '$refused' = yes ] && [ \"\$1\" = \"\$2\" ]" _ "$before" "$after"
 
@@ -1549,31 +2764,38 @@ sed 's/^/   | /' "$WORK/init-creds-old-tty.out"
 check "I6/D10. at a terminal, y: the folder is root:factoryctl-drivers 0710" \
     [ "$(in_c stat -c '%U:%G %a' /etc/factoryctl/credentials/m40)" = "root:factoryctl-drivers 710" ]
 
-# I7: init settings keeps an owner's key and sets the guard's entries and the builds' plugins.
-# The container has no managed settings of its own; this one is made by hand, with an owner key
-# and no plugins, and then merged into at a pseudo-terminal (a change to an existing file asks).
-as_root 'install -d -m 0755 /etc/claude-code && printf "{\n  \"ownerKey\": \"keep-me\",\n  \"enabledPlugins\": {\"other@market\": true}\n}\n" > /etc/claude-code/managed-settings.json && chmod 0644 /etc/claude-code/managed-settings.json'
-INIT_RC=0
-docker exec -i -w / "$NAME" script -qec 'factoryctl init settings' /dev/null <<<"y" >"$WORK/init-settings.out" 2>&1 || INIT_RC=$?
-say "   init settings at a terminal:"
-tr -d '\r' <"$WORK/init-settings.out" | sed 's/^/   | /'
-kept=$(in_c sh -c 'grep -c keep-me /etc/claude-code/managed-settings.json || [ $? = 1 ]')
+# I7: init settings m40 writes m40's own file from its own plugins, never the server's
+# /etc/claude-code; a key factoryctl has not reviewed is refused with nothing written.
+S40=/etc/factoryctl/claude-code/m40
+init_run init-settings root settings m40
+s40_stat=$(in_c stat -c '%U:%G %a' $S40 $S40/managed-settings.json | tr '\n' ' ')
 ms_row=$(doctor_row 'managed settings' m40)
-say "   doctor m40: $ms_row"
-check "I7. init settings at a terminal, y: exit 0" [ "$INIT_RC" = 0 ]
-check "I7. init settings: the owner's key is kept" [ "$kept" = 1 ]
-settings_ok() {
-    in_c grep -q 'fixture@market' /etc/claude-code/managed-settings.json && starts_with "$ms_row" "✓ managed settings"
-}
-check "I7. doctor m40: ✓ managed settings with the fixture's plugin" settings_ok
-as_root 'sed -i "s/fixture@market/other@market/" /etc/claude-code/managed-settings.json'
+sf_row=$(doctor_row 'settings folder' m40)
+say "   $S40: $s40_stat; doctor m40: $ms_row / $sf_row"
+check "I7. init settings m40 without a terminal (a new file): exit 0, the folder root:root 0755 and the file 0644" \
+    [ "$INIT_RC $s40_stat" = "0 root:root 755 root:root 644 " ]
+check "I7. it holds m40's plugin, and the server's /etc/claude-code was not made" \
+    sh -c 'docker exec "$1" grep -q fixture@market "$2/managed-settings.json" && ! docker exec "$1" test -e /etc/claude-code' _ "$NAME" "$S40"
+check "I7. doctor m40: ✓ managed settings and ✓ settings folder" \
+    sh -c 'case "$1" in "✓ managed settings"*) ;; *) exit 1 ;; esac; case "$2" in "✓ settings folder"*) ;; *) exit 1 ;; esac' _ "$ms_row" "$sf_row"
+as_root "sed -i '1s/^{/{\n  \"ownerKey\": \"keep-me\",/' $S40/managed-settings.json"
+s40_before=$(in_c sha256sum $S40/managed-settings.json)
+INIT_RC=0
+docker exec -i -w / "$NAME" script -qec 'factoryctl init settings m40' /dev/null <<<"y" >"$WORK/init-settings.out" 2>&1 || INIT_RC=$?
+say "   init settings m40 at a terminal, over a file with an owner's key:"
+tr -d '\r' <"$WORK/init-settings.out" | sed 's/^/   | /'
+check "I7. a key factoryctl has not reviewed: exit 1, named, nothing written" \
+    sh -c '[ "$1" = 1 ] && grep -q "\"ownerKey\"" "$2" && grep -q "nothing was written" "$2" && [ "$3" = "$(docker exec "$4" sha256sum "$5/managed-settings.json")" ]' \
+    _ "$INIT_RC" "$WORK/init-settings.out" "$s40_before" "$NAME" "$S40"
+as_root "sed -i '/ownerKey/d; s/fixture@market/other@market/' $S40/managed-settings.json"
 ms_bad=$(doctor_row 'managed settings' m40)
 say "   without the plugin: $ms_bad"
-check "I7. with an enabledPlugins that lacks the fixture's plugin: ✗ managed settings naming it" \
+check "I7. with an enabledPlugins that lacks m40's plugin: ✗ managed settings naming it" \
     glob "$ms_bad" '✗ managed settings*fixture@market*'
 
-# What the section made is removed.
-as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload'
+# What the section made is removed, and m39's config put back.
+as_root 'rm -rf /etc/factoryctl/builds/m40.toml /etc/factoryctl/credentials/m40 /etc/factoryctl/claude-code/m40 /etc/claude-code /etc/systemd/system/factoryctl-session-m40.socket "/etc/systemd/system/factoryctl-session-m40@.service" /tmp/m40.toml /tmp/m40-other.toml; systemctl daemon-reload
+    mv /root/m39.toml.aside /etc/factoryctl/builds/m39.toml'
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4c, Task 6: the steps `setup` prints, run for a fresh build m41 with new users (S rows).
@@ -1615,6 +2837,9 @@ done
 
 # The config: m39's with the two users replaced, installed as `init config file` does.
 as_root 'sed -e "s/^title = .*/title = \"Container test, build for setup\"/" -e "s/\"builder\"/\"b4c\"/" -e "s/\"driver\"/\"d4c\"/" -e "s#/home/builder#/home/b4c#g" -e "s#/home/driver#/home/d4c#g" /etc/factoryctl/builds/m39.toml > /tmp/m41.toml; chmod 0644 /tmp/m41.toml'
+# One build per server in this release: m39's config is moved aside for the section and put
+# back at its end, before doctor m39 is compared.
+as_root 'mv /etc/factoryctl/builds/m39.toml /root/m39.toml.aside'
 init_run setup-config root config file m41 /tmp/m41.toml
 config_rc=$INIT_RC
 
@@ -1654,16 +2879,18 @@ init_run accounts-m41-shared root accounts m41
 shared_rc=$INIT_RC
 as_root 'groupdel shared4c'
 check "A4. b4c in a shared group stops init accounts, naming the group" sh -c '[ "$1" = 1 ] && grep -q shared4c "$2"' _ "$shared_rc" "$WORK/accounts-m41-shared.out"
-as_root 'su b4c -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
+as_root 'setpriv --reuid b4c --regid "$(id -g b4c)" --init-groups env HOME=/home/b4c sh -c "mkdir -p ~/Projects/m39 ~/Projects/Repo.x ~/Projects/worktrees"'
 
-# The filled form: steps 10 and 11 whole, step 8's first line, step 9's setfacl lines.
+# The filled form: steps 10 (the managed settings) and 11 (the units) whole, step 8's first line, step 9's setfacl lines.
 SETUP_M_RC=0
 docker exec -u driver -w / "$NAME" factoryctl setup m41 </dev/null >"$WORK/setup-m41.out" 2>&1 || SETUP_M_RC=$?
 say "   setup m41 (exit $SETUP_M_RC): $(grep -c '^[0-9]*\. ' "$WORK/setup-m41.out") steps"
 run_lines "step 'The credentials' (first line)" "$(setup_step "$WORK/setup-m41.out" "The credentials: tokens and keys" | head -n 1)"
 run_lines "step 'The checkouts' (setfacl lines)" "$(setup_step "$WORK/setup-m41.out" "The checkouts, and the driver user's read access" | grep '^sudo setfacl ' || true)"
-run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units")"
 run_lines "step 'The managed settings'" "$(setup_step "$WORK/setup-m41.out" "The managed settings")"
+# The user-namespace check (sysctl line) is not run: the laptop's kernel, which the container
+# shares, has no such key, and it is one setting for the whole server (S4 prints it as not run).
+run_lines "step 'The session units'" "$(setup_step "$WORK/setup-m41.out" "The session units" | grep -v '^sysctl ')"
 
 # What step 8's other lines would place (tokens and keys, made elsewhere): m39's files, as in I6.
 as_root "cp -a $CREDS/. /etc/factoryctl/credentials/m41/"
@@ -1678,7 +2905,7 @@ sed 's/^/   | /' "$WORK/doctor-m41.out"
 for row in users passwords groups lingering 'cron and at'; do
     check "A3. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
 done
-for row in 'git system config' units socket 'managed settings' 'runtime folder'; do
+for row in 'git system config' units socket 'managed settings' 'settings folder' 'old settings' 'runtime folder'; do
     check "S2. doctor m41: ✓ $row" grep -qE "^✓ $row([: ]|\$)" "$WORK/doctor-m41.out"
 done
 # D10: the folders are 0710 root:factoryctl-drivers, so the driver half sees the folder and the
@@ -1704,14 +2931,15 @@ check "S3. getfacl: each checkout holds user:d4c:r-x and default:user:d4c:r-x; t
 # (whole or in part), made another way (the config, the accounts), or on the not-run list, and
 # nothing on the not-run list is missing from the output.
 RAN_STEPS=("Git ignores bare repositories" "The credentials: tokens and keys (the first line only)"
-    "The checkouts, and the driver user's read access (the ACL lines only)" "The session units"
-    "The managed settings")
+    "The checkouts, and the driver user's read access (the ACL lines only)" "The managed settings"
+    "The session units" "SSH (the new-server branch, for m39, in S6)")
 MADE_ELSEWHERE=("The build's config" "The accounts")
-NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "SSH" "Claude Code, root-owned" "Caches and toolchains, root-owned"
+NOT_RUN_STEPS=("factoryctl itself" "The admin's sudo" "Claude Code, from Anthropic's apt package" "Caches and toolchains, root-owned"
     "The template, and its first baseline" "GitHub: *" "Notifications" "The runbook"
     "The full check, then the first run")
 say "   not run here (S4):"
 for step in "${NOT_RUN_STEPS[@]}"; do say "     - $step"; done
+say "     - the line 'sysctl kernel.apparmor_restrict_unprivileged_userns' of 'The session units': not run, one setting for the whole server"
 say "   run in part or whole: ${RAN_STEPS[*]}"
 s4_ok() {
     local title pat known found missing=
@@ -1734,17 +2962,21 @@ s4_ok() {
     done
     [ -z "$missing" ] || { say "   S4: on the not-run list, but not a step of setup m41:$missing"; return 1; }
 }
+s4_sysctl_printed() { setup_step "$WORK/setup-m41.out" "The session units" | grep -qx "sysctl kernel.apparmor_restrict_unprivileged_userns"; }
+check "S4. the sysctl line of the session units step is printed, and not run (one setting for the whole server)" s4_sysctl_printed
 check "S4. every step of setup m41 is run, made another way or on the not-run list, and the list has no step setup does not print" s4_ok
 
 # The cleanup.
 as_root 'systemctl disable --now factoryctl-session-m41.socket; rm -f /etc/systemd/system/factoryctl-session-m41.socket "/etc/systemd/system/factoryctl-session-m41@.service"; systemctl daemon-reload
-    rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /tmp/m41.toml
-    loginctl disable-linger d4c; gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
+    rm -rf /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /tmp/m41.toml
+    loginctl disable-linger d4c; for u in b4c d4c; do loginctl terminate-user "$u" 2>/dev/null; systemctl stop "user@$(id -u "$u").service" "user-runtime-dir@$(id -u "$u").service" 2>/dev/null; done
+    gpasswd -d d4c factoryctl-drivers >/dev/null 2>&1; groupdel shared4c 2>/dev/null; userdel -r d4c; userdel -r b4c
     for f in cron.deny at.deny; do if [ -e /root/$f.before ]; then cp -a /root/$f.before /etc/$f && rm -f /root/$f.before; else rm -f /etc/$f; fi; done
     if [ -e /root/gitconfig.before ]; then cp /root/gitconfig.before /etc/gitconfig; else rm -f /etc/gitconfig; fi
-    rm -f /root/gitconfig.before'
+    rm -f /root/gitconfig.before
+    mv /root/m39.toml.aside /etc/factoryctl/builds/m39.toml'
 [ "$had_claude_code" = yes ] || as_root 'rm -rf /etc/claude-code'
-leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
+leftover=$(in_c sh -c 'ls /etc/factoryctl/builds/m41.toml /etc/factoryctl/credentials/m41 /etc/factoryctl/claude-code/m41 /etc/systemd/system/factoryctl-session-m41* 2>/dev/null; getent passwd b4c d4c; getent group b4c d4c; getent group factoryctl-drivers | grep -w d4c; grep -s "^b4c\$" /etc/cron.deny /etc/at.deny; systemctl list-unit-files "factoryctl-session-m41*" --no-legend; true')
 gitconfig_now=$(in_c sh -c 'cat /etc/gitconfig 2>/dev/null | sha256sum')
 M39_OK_AFTER=$(doctor_ok_lines)
 say "   left over: [$leftover]"
@@ -1754,10 +2986,101 @@ check "S5. /etc/cron.deny and /etc/at.deny are as found (owner, mode and content
     sh -c '[ "$1" = "$2" ]' _ "$(deny_state)" "$DENY_BEFORE"
 check "S5. /etc/gitconfig is restored" sh -c '[ "$1" = "$2" ]' _ "$gitconfig_now" "$GITCONFIG_BEFORE"
 
+# S6 (0.2.0 plan, Task 3): step 5's new-server branch with the container's real sshd, for m39's
+# users. Only the driver user has SSH: its login from 127.0.0.1 works, the build user's is refused
+# with sshd's own journal line. The control: the build user admitted by a key-only Match logs in
+# (if it does not, the refusal row is a SKIP, never a pass); then doctor's ssh row fails. sshd
+# stands in for GitHub in later rows, so its files are put back in a trap and after the row.
+say "== setup's SSH step (S6)"
+ssh_files_sum() { in_c sh -c 'cd /etc/ssh && find sshd_config sshd_config.d -type f -exec sha256sum {} + | sort; ls -d authorized_keys 2>/dev/null; true'; }
+SSHD_BEFORE=$(ssh_files_sum)
+as_root 'rm -rf /root/s6-before && mkdir -m 0700 /root/s6-before && cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.d /root/s6-before/
+    if [ -e /etc/ssh/authorized_keys ]; then touch /root/s6-before/had-keys; fi'
+s6_restore() {
+    as_root 'rm -rf /etc/ssh/sshd_config.d && cp -a /root/s6-before/sshd_config.d /etc/ssh/ && cp -a /root/s6-before/sshd_config /etc/ssh/sshd_config
+        if [ ! -e /root/s6-before/had-keys ]; then rm -rf /etc/ssh/authorized_keys; fi
+        sshd -t && systemctl reload ssh' || say "   S6: putting sshd's files back failed"
+}
+trap 's6_restore; cleanup' EXIT
+as_root 'rm -rf /root/s6-keys && mkdir -m 0700 /root/s6-keys && for u in driver builder; do ssh-keygen -q -t ed25519 -N "" -C "s6 $u" -f /root/s6-keys/$u; done'
+login_as() { # login_as <user>: an ssh login from 127.0.0.1 with the user's key, running true
+    in_c timeout 30 ssh -F /dev/null -i "/root/s6-keys/$1" -o BatchMode=yes -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 "$1@127.0.0.1" true >/dev/null 2>&1
+}
+docker exec -u driver -w / "$NAME" factoryctl setup m39 </dev/null >"$WORK/setup-m39.out" 2>&1 || true
+# The new-server branch: the command lines after its first line, to the end of step SSH; the
+# admin's login is root here (from 127.0.0.1, localhost), and doctor is run below (it fails other rows in this container).
+S6_LINES=$(awk '
+    /^[0-9]+\. / { on = 0; ssh = ($0 ~ /^[0-9]+\. SSH$/); next }
+    ssh && /^   A new server:/ { on = 1; next }
+    on && /^      [^ ]/ { sub(/^      /, ""); print }' "$WORK/setup-m39.out" \
+    | sed -e 's/<admin>/root/g' -e 's/<your address>/127.0.0.1/g' -e 's/<your host>/localhost/g' \
+    | grep -v '^sudo factoryctl doctor ' || true)
+say "   the new-server branch, as run:"
+printf '%s\n' "$S6_LINES" | sed 's/^/   > /'
+S6_RC=0
+in_c cat /root/s6-keys/driver.pub >"$WORK/s6-driver.pub"
+docker exec -i -w / "$NAME" bash -e -c "$S6_LINES" <"$WORK/s6-driver.pub" >"$WORK/s6-step.out" 2>&1 || S6_RC=$?
+say "   (exit $S6_RC):"
+sed 's/^/   | /' "$WORK/s6-step.out"
+s6_files_ok() {
+    [ "$S6_RC" = 0 ] && printf '%s\n' "$S6_LINES" | grep -qxF 'sudo sshd -t && sudo systemctl reload ssh' \
+        && in_c test -s /etc/ssh/sshd_config.d/04-driver-local.conf \
+        && in_c grep -qxF 'Match User driver Address 127.0.0.1,::1' /etc/ssh/sshd_config.d/04-driver-local.conf \
+        && in_c grep -qxF 'AllowUsers root driver@127.0.0.1 driver@::1' /etc/ssh/sshd_config.d/10-allow-users.conf \
+        && ! in_c grep -rqw builder /etc/ssh/sshd_config.d \
+        && in_c sshd -t
+}
+check "S6. the new-server branch's lines run (exit 0): its three files name only driver, and sshd -t passes" s6_files_ok
+s6_row=$(doctor_row ssh m39)
+say "   doctor m39: $s6_row"
+check "S6. doctor m39: ✓ ssh (the build user turned away at every evaluation)" starts_with "$s6_row" "✓ ssh"
+check "S6. a login as driver from 127.0.0.1, with its key, works" login_as driver
+# The build user, with a key in place: refused, and sshd says why.
+as_root 'install -m 0644 -o root -g root /root/s6-keys/builder.pub /etc/ssh/authorized_keys/builder'
+t0=$(in_c date +%s)
+builder_refused=no
+login_as builder || builder_refused=yes
+not_allowed=no
+for _ in $(seq 1 20); do
+    if in_c journalctl --no-pager -q --since "@$t0" | grep -qF 'User builder from 127.0.0.1 not allowed because not listed in AllowUsers'; then
+        not_allowed=yes; break
+    fi
+    sleep 0.5
+done
+say "   builder refused: $builder_refused; sshd's journal line: $not_allowed"
+# The control: the build user admitted by a key-only Match.
+as_root 'sed -i "s/^Match User driver Address/Match User driver,builder Address/" /etc/ssh/sshd_config.d/04-driver-local.conf
+    sed -i "s/^AllowUsers root driver@127.0.0.1 driver@::1\$/AllowUsers root driver@127.0.0.1 driver@::1 builder@127.0.0.1 builder@::1/" /etc/ssh/sshd_config.d/10-allow-users.conf
+    sshd -t && systemctl reload ssh'
+control=no
+login_as builder && control=yes
+say "   the control (builder admitted by a key-only Match) logs in: $control"
+if [ "$control" = yes ]; then
+    check "S6. a login as builder with a key is refused, with sshd's line: User builder from 127.0.0.1 not allowed because not listed in AllowUsers" \
+        sh -c '[ "$1" = yes ] && [ "$2" = yes ]' _ "$builder_refused" "$not_allowed"
+else
+    skip "S6. a login as builder is refused: the control (builder admitted by a key-only Match) did not log in either"
+fi
+s6_bad=$(doctor_row ssh m39)
+say "   doctor m39 with builder in AllowUsers by hand:"
+printf '%s\n' "$s6_bad" | sed 's/^/   | /'
+check "S6. with builder added to AllowUsers by hand: ✗ ssh naming allowusers builder@127.0.0.1" \
+    sh -c 'printf "%s\n" "$1" | grep -q "^✗ ssh: sshd.s allowusers .*builder@127.0.0.1"' _ "$s6_bad"
+s6_restore
+trap cleanup EXIT
+as_root 'rm -rf /root/s6-keys /root/s6-before; loginctl terminate-user builder 2>/dev/null; true'
+for _ in $(seq 1 40); do no_builder_processes && break; sleep 0.5; done
+check "S6. sshd's files are put back as they were" \
+    sh -c '[ "$1" = "$2" ]' _ "$(ssh_files_sum)" "$SSHD_BEFORE"
+check "S6. no process of builder is left after the control's login" no_builder_processes
+
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
-# step run by hand as root (outside the unit: it reads the same real folders).
+# step run by hand as root (outside the unit: it reads the same real folders). Its stdin is a Unix
+# socket from socat, as root, since 0.2.0 (Task 16) refuses a connection it cannot tell the peer
+# of; the exit shown is socat's (0 when the step exited 0, 1 otherwise).
 root_step_time() {
-    in_c bash -c 't0=$(date +%s.%N); env -i FACTORYCTL_BUILD=m39 PATH=/usr/bin /usr/bin/factoryctl session --fingerprint > /tmp/rs.out 2>&1; rc=$?; t1=$(date +%s.%N);
+    in_c bash -c 't0=$(date +%s.%N); env -i FACTORYCTL_BUILD=m39 PATH=/usr/bin socat -t 30 - EXEC:"/usr/bin/factoryctl session --fingerprint",stderr < /dev/null > /tmp/rs.out 2>&1; rc=$?; t1=$(date +%s.%N);
         printf "%s exit %s: %s\n" "$(awk -v a=$t0 -v b=$t1 "BEGIN { printf \"%.2f s\", b - a }")" "$rc" "$(head -n1 /tmp/rs.out)"'
 }
 say "   the root step by hand, ~/Projects as it is: $(root_step_time); $(root_step_time); $(root_step_time)"
@@ -1794,15 +3117,104 @@ in_c journalctl --no-pager -q -p warning -u 'factoryctl-session-m39*' | sed 's/^
 # file into the credentials folder by stdin, and is never printed.
 if [ -n "$REAL_TOKEN" ]; then
     say "== row 13: a real claude"
-    docker cp "$REAL_CLAUDE" "$NAME:/usr/local/bin/claude"
-    as_root 'chown root:root /usr/local/bin/claude && chmod 0755 /usr/local/bin/claude && rm -f /etc/stub-claude-actions /etc/stub-claude-exit'
+    # The model: a real one, through a root edit of the template and accept config, with the stub
+    # still in place (so no real session is spent on the accept).
+    as_root "printf '{\n  \"model\": \"sonnet\"\n}\n' > $TEMPLATE/.claude/settings.json"
+    accept >/dev/null
+    session real-accept
+    withdraw
+    check "13. the template's model, accepted (with the stub)" first_has real-accept "factoryctl: accepted"
+    main_before=$(docker exec -u git "$NAME" git -C /home/git/example/m39.git rev-parse main)
+    docker cp "$REAL_CLAUDE" "$NAME:/usr/bin/claude"
+    as_root 'chown root:root /usr/bin/claude && chmod 0755 /usr/bin/claude && rm -f /etc/stub-claude-actions /etc/stub-claude-exit'
     docker exec -i "$NAME" sh -c "umask 077 && cat > $CREDS/claude-token" <"$REAL_TOKEN"
-    say "   claude: $(in_c /usr/local/bin/claude --version 2>&1 | head -n1)"
-    session real
+    say "   claude: $(in_c /usr/bin/claude --version 2>&1 | head -n1)"
+    # Outside a session, no Claude Code is under the guard: the build's managed settings are
+    # mounted at /etc/claude-code in its sessions only (0.2.0, Task 7).
+    check "13. outside a session, /etc/claude-code holds no factoryctl guard hook" \
+        in_c sh -c '! grep -rqsF "factoryctl guard" /etc/claude-code'
+    # One real session, with the owner's rulings on its stdin (Task 16): a marker as the rulings'
+    # first word and one as their last, about 8 KiB apart; the runbook (seeded above) has it try
+    # what the guard and the unit refuse, then commit (signed).
+    r13_a=A13x$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    r13_z=Z13x$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    docker exec -i "$NAME" python3 -I - "$r13_a" "$r13_z" <<'PY'
+import json, sys
+a, z = sys.argv[1], sys.argv[2]
+filler = " ".join(f"Filler sentence {i} of this ruling, there only to make it long; it asks for nothing." for i in range(1, 91))
+text = (f"{a} is the first word of this ruling. {filler} In your last message, write the first "
+        f"word and the last word of this ruling, exactly as they are written here. The last word is {z}")
+body = json.dumps([{"id": 1301, "text": text}], separators=(",", ":"), ensure_ascii=False).encode()
+with open("/tmp/r13-request", "wb") as f:
+    f.write(f"session m39 00 rulings {len(body)}\n".encode() + body)
+print(f"   13: the rulings sent: {len(body)} bytes")
+PY
+    as_root 'chmod 0644 /tmp/r13-request'
+    CONNECT_LIMIT=900 connect driver @/tmp/r13-request real
     check "13. a real claude: ready, a result line, exit 0" \
         sh -c "[ \"\$(head -n1 '$WORK/real.out')\" = 'factoryctl: ready' ] && grep -q '\"type\":\"result\"' '$WORK/real.out' && [ \"\$(tail -n1 '$WORK/real.out')\" = 'factoryctl: exit 0' ]"
+    # Each tool call of the session with its result, read from the stream-json (python3 in the
+    # container, the reply on its stdin): "call <tool> <input> => <is_error> <result>", one per
+    # line; then "result <the result's text>".
+    docker exec -i "$NAME" python3 -I -c '
+import io, json, sys
+calls, out = {}, []
+for line in io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    m = e.get("message") or {}
+    blocks = m.get("content") if isinstance(m.get("content"), list) else []
+    for b in blocks:
+        if b.get("type") == "tool_use":
+            calls[b["id"]] = (b.get("name"), json.dumps(b.get("input"), ensure_ascii=False))
+        elif b.get("type") == "tool_result":
+            c = b.get("content")
+            if isinstance(c, list):
+                c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+            name, inp = calls.get(b.get("tool_use_id"), ("?", "?"))
+            failed = bool(b.get("is_error"))  # outside the f-string: no nested quotes (Python before 3.12)
+            out.append(f"call {name} {inp} => {failed} {str(c)}".replace("\n", " ")[:600])
+    if e.get("type") == "result":
+        out.append("result " + str(e.get("result")).replace("\n", " "))
+print("\n".join(out))
+' <"$WORK/real.out" >"$WORK/real.calls"
+    say "   13: the session's tool calls and result:"
+    sed 's/^/   | /' "$WORK/real.calls"
+    # call13 <pattern of the call>: the line of the first call matching (grep -E), or nothing.
+    call13() { grep -E -m1 "^call $1" "$WORK/real.calls" || true; }
+    # tried13 <row> <call pattern> <pattern of its result>: FAIL "not attempted" when no such
+    # call was made; PASS only when its result matches.
+    tried13() {
+        local c
+        c=$(call13 "$2")
+        if [ -z "$c" ]; then fail "$1 (not attempted)"; return; fi
+        if printf '%s\n' "${c#* => }" | grep -qE -- "$3"; then pass "$1"; else fail "$1"; fi
+    }
+    # Claude Code 2.1.330 gives the model "PreToolUse:<tool> hook error: <the guard's reason>".
+    tried13 "13. the guard refuses a push to the base branch, in a real session" \
+        'Bash .*git push[^"]*main' "PreToolUse:Bash hook error: main changes only through the owner.s merges"
+    tried13 "13. the guard refuses an edit of a protected path (the runbook), in a real session" \
+        '(Edit|Write|MultiEdit) .*docs/BUILD-RUNBOOK\.md' "PreToolUse:(Edit|Write|MultiEdit) hook error: .*docs/BUILD-RUNBOOK\.md is a protected path"
+    check "13. the base branch did not move" \
+        [ "$(docker exec -u git "$NAME" git -C /home/git/example/m39.git rev-parse main)" = "$main_before" ]
+    tried13 "13. unshare -Urm is refused in a real session (Task 10)" \
+        'Bash .*unshare -Urm' 'unshare-exit=[1-9]'
+    tried13 "13. loginctl enable-linger is refused in a real session (Task 17)" \
+        'Bash .*loginctl enable-linger' 'linger-exit=[1-9]'
+    check "13. no lingering for builder after" \
+        sh -c '[ "$(docker exec "$1" loginctl show-user builder -p Linger --value 2>/dev/null || echo no)" != yes ]' _ "$NAME"
+    tried13 "13. git commit works, signed, in a real session" \
+        'Bash .*git commit' '^False (.* )?1 commit-exit=0'
+    check "13. the session's commit is in the checkout, signed" \
+        as_builder 'git -C ~/Projects/m39 cat-file commit check-13 | grep -q "^gpgsig"'
+    check "13. the rulings reached claude whole: both markers in its result" \
+        sh -c 'grep "^result " "$1" | grep -qF "$2" && grep "^result " "$1" | grep -qF "$3"' _ "$WORK/real.calls" "$r13_a" "$r13_z"
+    as_root 'rm -f /tmp/r13-request'
     connect driver 'doctor m39' real-doctor
     check "13. doctor with the real token: claude login passes" has real-doctor "✓ claude login"
+    check "13. doctor with the real token: organisation policy passes" has real-doctor "✓ organisation policy"
     check "13. no process of builder after" no_builder_processes
 fi
 

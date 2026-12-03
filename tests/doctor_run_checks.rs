@@ -63,6 +63,7 @@ impl SessionStarter for PanickingStarter {
         &self,
         _: &str,
         _: &str,
+        _: &[factoryctl::session::Ruling],
         _: &Path,
         _: &dyn Fn() -> Option<Interrupt>,
     ) -> Result<SessionRun, StartError> {
@@ -81,8 +82,27 @@ impl ProcessProbe for NoProcesses {
     }
     fn claude_version(&self) -> Result<Option<String>, String> {
         Ok(Some(
-            factoryctl::commands::version::TESTED_CLAUDE_CODE.to_string(),
+            factoryctl::claude_version::newest().version.to_string(),
         ))
+    }
+    fn user_manager(&self, _: &str) -> factoryctl::user_manager::Facts {
+        common::no_user_manager()
+    }
+}
+
+/// No process, and the build user's lingering and user manager as given.
+struct Manager(factoryctl::user_manager::Facts);
+
+impl ProcessProbe for Manager {
+    fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
+        Ok(vec![])
+    }
+    fn claude_version(&self) -> Result<Option<String>, String> {
+        NoProcesses.claude_version()
+    }
+    fn user_manager(&self, user: &str) -> factoryctl::user_manager::Facts {
+        assert_eq!(user, "builder");
+        self.0.clone()
     }
 }
 
@@ -148,6 +168,36 @@ fn good_gh(cfg: &BuildConfig) -> FakeGh {
 
 /// A folder standing for `/`, holding a compiled-looking `usr/bin/gh` of the test user's, mode
 /// 0755, in folders of mode 0755: what `/usr/bin/gh` is on a good server.
+/// The build's managed settings under `tool_root`, as `init settings m39` writes them: the
+/// settings root is `<tool_root>/etc/factoryctl/claude-code`, every folder `0755`, the file
+/// `0644`, all the test user's (root's, in the table's sense).
+fn settings_in(tool_root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tool_root.join("etc/factoryctl/claude-code");
+    let dir = root.join("m39");
+    std::fs::create_dir_all(&dir).unwrap();
+    for d in [
+        "etc",
+        "etc/factoryctl",
+        "etc/factoryctl/claude-code",
+        "etc/factoryctl/claude-code/m39",
+    ] {
+        std::fs::set_permissions(tool_root.join(d), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let plugins = ["superpowers@claude-plugins-official".to_string()]
+        .into_iter()
+        .collect();
+    let file = dir.join("managed-settings.json");
+    std::fs::write(
+        &file,
+        factoryctl::init::settings::merge(None, &plugins).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    root
+}
+
 fn fake_tools(tmp: &std::path::Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let root = tmp.join("tools");
@@ -172,10 +222,10 @@ struct World {
     config_path: PathBuf,
     lock_dir: PathBuf,
     files: common::FakeFiles,
-    drop_ins: PathBuf,
-    accepted: PathBuf,
+    settings_root: PathBuf,
     gh_program: PathBuf,
     tool_root: PathBuf,
+    users: common::FakeUsers,
 }
 
 impl World {
@@ -185,15 +235,16 @@ impl World {
         let runbook = cfg.checkout.join(&cfg.runbook);
         std::fs::create_dir_all(runbook.parent().unwrap()).unwrap();
         std::fs::write(&runbook, "# runbook\n").unwrap();
+        let tool_root = fake_tools(tmp.path());
         World {
             paths: StatePaths::for_build(&cfg),
             config_path: tmp.path().join("etc").join("m39.toml"),
             lock_dir: tmp.path().join("run"),
             files: common::FakeFiles::default(),
-            drop_ins: tmp.path().join("managed-settings.d"),
-            accepted: tmp.path().join("claude-version"),
+            settings_root: settings_in(&tool_root),
             gh_program: PathBuf::from("/usr/bin/gh"),
-            tool_root: fake_tools(tmp.path()),
+            tool_root,
+            users: common::healthy_users(),
             cfg,
             _tmp: tmp,
         }
@@ -220,12 +271,11 @@ impl World {
             config_path: &self.config_path,
             lock_dir: &self.lock_dir,
             files: &self.files,
-            drop_ins: &self.drop_ins,
-            accepted_root: &self.accepted,
-            accepted_owner: nix::unistd::getuid().as_raw(),
+            settings_root: &self.settings_root,
             gh_program: &self.gh_program,
             tool_root: &self.tool_root,
             tool_owner: nix::unistd::getuid().as_raw(),
+            users: &self.users,
         }
     }
 }
@@ -258,7 +308,45 @@ fn all_pass_gives_every_name() {
         .map(|n| format!("✓ {n}\n"))
         .collect();
     assert_eq!(String::from_utf8(buf).unwrap(), want);
-    assert_eq!(READ_ONLY_CHECKS.len(), 16);
+    assert_eq!(READ_ONLY_CHECKS.len(), 17);
+}
+
+/// Task 17: doctor's `user manager` row fails while the build user lingers or has a user
+/// manager running, or when either cannot be told, naming the fix; it passes otherwise.
+#[test]
+fn user_manager_rows() {
+    let (fail, pass) = common::user_manager_cases();
+    let w = World::new();
+    let gh = good_gh(&w.cfg);
+    for (row, facts, words) in fail {
+        let probe = Manager(facts);
+        let mut p = w.preflight(&gh);
+        p.probe = &probe;
+        let found = read_only_checks(&p, &no_env, &GOOD_META);
+        assert!(
+            found.iter().all(|n| n.check == "user manager"),
+            "row {row}: {found:#?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|n| words.iter().all(|x| n.problem.contains(x))),
+            "row {row}: {found:#?}"
+        );
+        let mut buf = Vec::new();
+        let mut r = Report::new(&mut buf, plain());
+        run_rows(&p, &no_env, &GOOD_META, &mut r);
+        assert!(r.failed(), "row {row}");
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("✗ user manager"), "row {row}: {out}");
+    }
+    for (row, facts) in pass {
+        let probe = Manager(facts);
+        let mut p = w.preflight(&gh);
+        p.probe = &probe;
+        let found = read_only_checks(&p, &no_env, &GOOD_META);
+        assert!(found.is_empty(), "row {row}: {found:#?}");
+    }
 }
 
 #[test]

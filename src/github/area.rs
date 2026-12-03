@@ -2,17 +2,19 @@
 //! owner's comments. The gate decides from these, so an answer missing a field it needs is an
 //! error, never a skipped entry.
 
-use serde_json::Value;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use std::collections::BTreeMap;
 
-use super::{Gh, GhError, Method, enc, get_all, get_pages, parse_time};
+use serde_json::Value;
+
+use super::{Gh, GhError, Method, enc, get_all, get_pages};
 use crate::config::BuildConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AreaIssue {
     pub number: u64,
     pub labels: Vec<String>,
+    /// Open, not closed.
+    pub open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub(crate) fn err(message: String) -> GhError {
     GhError {
         status: None,
         message,
+        kind: crate::github::GhErrorKind::Other,
     }
 }
 
@@ -116,35 +119,76 @@ fn head_param(cfg: &BuildConfig, area: &str) -> Result<String, GhError> {
     Ok(enc(&format!("{owner}:{}", area_branch(cfg, area))))
 }
 
-/// The area's issue: carries the area label, is not a pull request, and its title starts with the
-/// title prefix. The lowest number wins if several match.
-pub fn area_issue(
+/// Every issue that is an area's: carries the area label, is not a pull request, and its title
+/// starts with that area's title prefix; per area of the config, by number, open or closed.
+/// More than one for an area is the owner's to settle (0.2.0, decision 17): nothing here picks one.
+pub fn issues_by_area(
     gh: &dyn Gh,
     cfg: &BuildConfig,
-    area: &str,
-) -> Result<Option<AreaIssue>, GhError> {
-    let prefix = cfg.areas.issue_title_prefix.replace("{area}", area);
+) -> Result<BTreeMap<String, Vec<AreaIssue>>, GhError> {
     let path = format!(
         "{}/issues?labels={}&state=all",
         repo(cfg),
         enc(&cfg.labels.area)
     );
-    let mut best: Option<AreaIssue> = None;
+    let prefixes: Vec<(&String, String)> = cfg
+        .areas
+        .ids
+        .iter()
+        .map(|a| (a, cfg.areas.issue_title_prefix.replace("{area}", a)))
+        .collect();
+    let mut found: BTreeMap<String, Vec<AreaIssue>> = BTreeMap::new();
     for item in get_all(gh, &path, None)? {
         if item.get("pull_request").is_some() {
             continue;
         }
         let title = str_of(&item, "title", "an issue")?;
-        if !title.starts_with(&prefix) {
+        let areas: Vec<&String> = prefixes
+            .iter()
+            .filter(|(_, p)| title.starts_with(p.as_str()))
+            .map(|(a, _)| *a)
+            .collect();
+        if areas.is_empty() {
             continue;
         }
         let number = u64_of(&item, "number", "an issue")?;
         let labels = labels_of(&item, &format!("issue #{number}"))?;
-        if best.as_ref().is_none_or(|b| number < b.number) {
-            best = Some(AreaIssue { number, labels });
+        let open = match str_of(&item, "state", &format!("issue #{number}"))? {
+            "open" => true,
+            "closed" => false,
+            other => return Err(err(format!("issue #{number}: unknown state \"{other}\""))),
+        };
+        for a in areas {
+            found.entry(a.clone()).or_default().push(AreaIssue {
+                number,
+                labels: labels.clone(),
+                open,
+            });
         }
     }
-    Ok(best)
+    for list in found.values_mut() {
+        list.sort_by_key(|i| i.number);
+    }
+    Ok(found)
+}
+
+/// Every issue of `area` ([`issues_by_area`]), by number.
+pub fn area_issues(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Vec<AreaIssue>, GhError> {
+    Ok(issues_by_area(gh, cfg)?.remove(area).unwrap_or_default())
+}
+
+/// `issue #a, #b` for a stop naming several issues.
+pub fn numbers(issues: &[AreaIssue]) -> String {
+    issues
+        .iter()
+        .map(|i| format!("#{}", i.number))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The sha the area's branch points at on GitHub; `None` only when GitHub says it does not exist.
+pub fn area_head(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<String>, GhError> {
+    super::writes::branch_sha(gh, cfg, &area_branch(cfg, area))
 }
 
 fn area_prs(
@@ -239,39 +283,6 @@ pub fn check_runs(gh: &dyn Gh, cfg: &BuildConfig, sha: &str) -> Result<CheckRuns
     Ok(CheckRuns { runs, total })
 }
 
-/// True if the owner commented or edited a comment on the issue after `since`. A comment whose
-/// `user` is absent or null (a deleted account) is not the owner's.
-pub fn owner_comment_since(
-    gh: &dyn Gh,
-    cfg: &BuildConfig,
-    issue: u64,
-    since: OffsetDateTime,
-) -> Result<bool, GhError> {
-    let stamp = since
-        .format(&Rfc3339)
-        .map_err(|e| err(format!("cannot format {since}: {e}")))?;
-    let path = format!(
-        "{}/issues/{issue}/comments?since={}",
-        repo(cfg),
-        enc(&stamp)
-    );
-    let mut found = false;
-    for c in get_all(gh, &path, None)? {
-        // A deleted account's comment has a null user: not the owner. A user without a text
-        // login is unreadable.
-        let login = match c.get("user") {
-            None | Some(Value::Null) => None,
-            Some(u) => Some(str_of(u, "login", "a comment's user")?),
-        };
-        let updated = parse_time(str_of(&c, "updated_at", "a comment")?)?;
-        let by_owner = login.is_some_and(|l| l.eq_ignore_ascii_case(&cfg.gate.owner));
-        if by_owner && updated > since {
-            found = true;
-        }
-    }
-    Ok(found)
-}
-
 /// The number of the area's merged pull request into the integration branch (the lowest if
 /// several), or `None`.
 pub fn merged_area_pr(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Option<u64>, GhError> {
@@ -283,31 +294,4 @@ pub fn merged_area_pr(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<Opti
         }
     }
     Ok(best)
-}
-
-/// The owner's comments on the issue, oldest first: `(created, updated, the first line of the
-/// text)`. A comment whose `user` is absent or null (a deleted account) is not the owner's.
-pub fn owner_comments(
-    gh: &dyn Gh,
-    cfg: &BuildConfig,
-    issue: u64,
-) -> Result<Vec<(OffsetDateTime, OffsetDateTime, String)>, GhError> {
-    let path = format!("{}/issues/{issue}/comments", repo(cfg));
-    let mut found = Vec::new();
-    for c in get_all(gh, &path, None)? {
-        let login = match c.get("user") {
-            None | Some(Value::Null) => None,
-            Some(u) => Some(str_of(u, "login", "a comment's user")?),
-        };
-        if !login.is_some_and(|l| l.eq_ignore_ascii_case(&cfg.gate.owner)) {
-            continue;
-        }
-        let created = parse_time(str_of(&c, "created_at", "a comment")?)?;
-        let updated = parse_time(str_of(&c, "updated_at", "a comment")?)?;
-        let body = opt_str(&c, "body", "a comment")?.unwrap_or_default();
-        let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        found.push((created, updated, first.trim().to_string()));
-    }
-    found.sort_by_key(|(created, _, _)| *created);
-    Ok(found)
 }

@@ -67,8 +67,16 @@ running the driver as root would make any bug in it a root bug
   ([04](04-commands.md#factoryctl-session), [07](07-build-server.md#the-session-service)). What this
   gives (the systemd docs *confirm* the mechanisms, and each was **tested** on 2026-11-21 in an
   Ubuntu 26.04 container running systemd 259, [07](07-build-server.md#the-session-service)):
-  - **no privilege rule:** no sudo, no polkit; the socket's group and mode are the whole permission
+  - **no privilege rule:** no sudo, no polkit; the socket's group and mode decide who may open it
     (`SocketMode=` defaults to `0666`, so `0660` is set explicitly);
+  - **only the build's own driver** (**Decided**, 0.2.0, Task 16): every build's driver user is in
+    `factoryctl-drivers`, so the mode alone lets one build's driver open another build's socket.
+    The service reads who connected (`SO_PEERCRED`) and allows only the build's `[accounts] driver`
+    user, or root for `doctor`: the root step before it acts on anything (a pending accept request
+    included, review B4), the wrapper before it reads a byte of the request, and a `session`
+    request from the driver user only. **Observed** on 2026-12-02 (Ubuntu 26.04, systemd 259.9),
+    in the unit with all its settings: the connecting user's id, in the root step
+    (`ExecStartPre=+`) and in the wrapper alike, root's included ([07](07-build-server.md#the-session-service));
   - **a clean environment:** the session starts from the service's own environment (`HOME`,
     `USER`, `LOGNAME`, `SHELL`, and a fixed system `PATH`), so nothing of the driver's (its token) can
     reach it;
@@ -76,9 +84,14 @@ running the driver as root would make any bug in it a root bug
     process left in its control group (`KillMode=control-group`), including any a session left
     running with `nohup` or `setsid` (tested: three such processes, all gone when the session ended;
     a session's attempt to move itself to another cgroup was refused);
-  - **no escape into a lasting service:** the build user has no lingering and no login, and the docs
-    name only those two as starting a user service manager (tested: `systemd-run --user` failed, and
-    no user service manager was running);
+  - **no escape into a lasting service** (**Decided**, the owner, 2026-12-01, 0.2.0's Task 17): the
+    unit hides every user manager, the system bus and every process outside it
+    (`TemporaryFileSystem=/run/user:ro`, `InaccessiblePaths=-/run/dbus`, `PrivatePIDs=yes`), and
+    `doctor`, `run` and the root step refuse while the build user lingers or has a user manager.
+    **The earlier sentence here was wrong:** it said that with no lingering and no login a session
+    could not leave a lasting service behind, but a session could turn its own user's lingering on
+    over the system bus, and use a user manager a login started
+    ([below](#no-user-manager-no-system-bus-no-other-process-020-task-17));
   - **a sandbox:** `NoNewPrivileges`, a private `/tmp`, and the system read-only
     (`ProtectSystem=strict`, which makes `/home` read-only too), with only the persistent folders
     (`[home] binds`) made writable again by `ReadWritePaths=` (**Proposed**; each setting checked
@@ -106,7 +119,8 @@ running the driver as root would make any bug in it a root bug
   `doctor` checks that no multiplexer runs as the build user and that the build user cannot open the
   driver user's multiplexer sockets. *To verify*: herdr's socket permissions.
 - **No stray processes before a session (new):** the driver refuses to start a session while any
-  process of the build user is running (read from `/proc`). With no lingering and no logins, any
+  process of the build user is running (read from `/proc`), or while the build user lingers or has
+  a user manager (`user_manager`, 0.2.0). With no lingering and no logins, any
   such process is left over or unexpected. The owner's own shell as the build user counts too: log
   out first. A check that cannot tell (`/proc` mounted `hidepid=`, so pid 1's status is unreadable;
   an unreadable status; an unknown build user) counts as stray processes (`stray_process`).
@@ -146,7 +160,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | every required check is among them | (keeps waiting) |
 | every **required** check concluded `success` (**new, A7a**) | another session |
 | every other check concluded in `accepted_conclusions` | another session |
-| the area issue has no comment from the owner newer than the start of the last session (**new, B1**) | another session, which reads the ruling |
+| the area's one issue (decision 17) has no comment of the owner's changed or removed by anyone else (**0.2.0, Task 14**) | stop: the owner is needed (`comments_changed`, `issue_ambiguous`) |
+| every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
 - **The head SHA:** a push between the check and the merge makes GitHub refuse the merge, rather
@@ -157,7 +172,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   Just before merging it reads the PR once more and re-applies the draft and `needs-decision`
   rules. A head forced away and back between two reads is not seen: the guard refuses force pushes
   (layer 4). An owner comment posted in the seconds between the last reading and the merge is not
-  seen either. A PR retargeted to another base is not found by the lookup, which filters on base
+  seen either; since 0.2.0 the driver looks at the comments once more when it marks the area built
+  and reports any owner comment not marked read in a notified `rulings_after_merge` event (R3-7). A PR retargeted to another base is not found by the lookup, which filters on base
   and head, and counts as no open PR.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
@@ -178,8 +194,9 @@ factoryctl merges an area's pull request only when **all** of these hold:
   repositories grants `checks: write` (a step `setup` prints).
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
-  merge while a newer owner comment exists, so the next session applies it. *The owner* is the
-  account named in the config (`[gate] owner`).
+  merge until every owner comment is the same as one a finished session read, so the next session
+  applies it ([Rulings](#rulings) below). *The owner* is the account named in the config (`[gate]
+  owner`).
   The tokens belong to machine accounts, never the owner's (**Decided**, question 25): a session's
   own comment (the runbook has it post the PR's link on the issue) would otherwise count as a ruling
   and hold every merge, and a session could write rulings the next session follows. `run` refuses a
@@ -189,10 +206,148 @@ factoryctl merges an area's pull request only when **all** of these hold:
   branch into the integration branch exists. A `built` label without one stops the build (exit 3).
 - **GitHub errors:** a read is never taken as "built", "no PR" or "not yet". The gate reads again at
   the next poll within `check_minutes`; the driver's own lookups, the tamper check's tree read and
-  the `built` label are tried three times, a minute apart; an error that lasts stops for the owner
-  (`github_error`). A failed merge call is followed, after one poll, by one more pass, so a merge
-  that went through is found and marked rather than given a session. A PR found merged without the
-  `built` label is labelled then (repaired) and logged as `area_built`.
+  the `built` label are tried three times, a minute apart. A PR found merged without the `built`
+  label is labelled then (repaired) and logged as `area_built`.
+- **GitHub outages (0.2.0, Task 15; decisions 1, 10 and 12 of 2026-12-01).** Each failed `gh` call
+  has a kind, set where the error is made ([github-notes](../reference/github-notes.md#how-gh-fails-2026-12-01)):
+
+  | Kind | When |
+  |---|---|
+  | `unreachable` | no HTTP status, and stderr's first line is `error connecting to <host>` (no DNS, seen), or `<Method> "https://…": ` followed by `dial tcp` (seen), `i/o timeout`, `TLS handshake timeout`, `connection reset` or `EOF`; a read that passed its time limit |
+  | `busy` | HTTP 500, 502, 503, 504 or 429, in either form `gh` prints (`(HTTP 502)`, `gh: HTTP 502`), whether or not the body can be read; a 403 whose message says `rate limit`; an answer cut off before its end (`gh`'s exit not 0) |
+  | `rejected` | HTTP 401 (`Bad credentials`, seen), any other 403 |
+  | (GraphQL) | the answer's `errors` decide, whatever the status: `RATE_LIMITED`, a message saying `rate limit`, or `Something went wrong while executing your query` (seen) are `busy`; `FORBIDDEN`, `NOT_FOUND` (seen) and `INSUFFICIENT_SCOPES` are `rejected`; any other is `other`; with several, the first of `rejected`, `other`, `busy` |
+  | `other` | everything else: a whole HTTP 200 answer that cannot be read or is not the one asked for, `gh` missing, another status, a certificate error, an unknown message |
+
+  Every `gh` call has a time limit (a read 60 s, a write 120 s): `gh` is killed when it passes it.
+  Only `unreachable` and `busy` wait: in the area pass's reads, the looks at the comments (and the
+  receipt's), the tamper check's read of GitHub's tree, and the gate's reads, each first uses its
+  present tries (three, or `check_minutes`), and the last error decides. Then the driver waits the
+  fallback wait (`session_wait_started`, `why` `github`), charged to the area's `limit_wait_hours`
+  like any other, and starts again **at the top of the loop**: the stop file, then every read and
+  check afresh. Nothing read before the wait is used after it, so a PR that changed during an
+  outage is never merged on old facts. A `rejected` or `other` error still stops for the owner
+  (`github_error`). `run`'s own checks at the start are unchanged.
+- **Merges after an outage (decision 12).** A merge call whose error is `unreachable` or `busy`, or
+  that passed its time limit, has an unknown result (`gate_waiting`, `merge_unknown`), and is never
+  sent again as it is. The driver keeps the head the gate approved, waits, then starts at the top
+  and reads the pull request back first: merged with that head, it is marked built as the gate's
+  merge (its checks were made before the call); merged with another head, the run stops
+  (`github_error`: someone else merged it); not merged, the gate makes **every** check again before
+  any new merge call. A merge answer that does not say `"merged": true` stops for the owner
+  (`github_error`): whether it merged is not known.
+- **Refused merges (decision 18).** A `rejected` merge call (a 401, or a 403 that is not a rate
+  limit) stops for the owner at once (`github_error`, naming the merge). Any other refusal (a 405, a
+  409 that is not a moved head) gets one fresh pass with no session; if the gate decides to merge
+  the same head again and it is refused again, the run stops (`merge_refused`, with GitHub's message,
+  escaped). A 409 because the head moved is the gate's `changed`, then one fresh pass. **No session
+  starts because a merge failed.**
+- **Marking built after an outage (R3-9).** The label keeps its three tries (adding it twice changes
+  nothing); the `Built:` comment is never posted again blindly: after a marking outage the driver
+  waits, reads the issue's labels and comments, writes only what is missing, then writes
+  `area_built`.
+
+### Rulings
+
+**Decided (the owner, 2026-12-01; 0.2.0, Task 14).** 0.1.0 held a merge for an owner comment newer
+than the area's newest session log. Any session makes a log, so one that failed, was aborted or died
+with the driver counted as having read the rulings before it; the rule also compared the server's
+clock with GitHub's. And GitHub's docs say the Write role, and a token with Issues: write, can **edit
+and delete anyone's comments**: the driver's own token did both to the owner's comments on
+2026-12-01 ([github-notes](../reference/github-notes.md#comments-edits-and-deletions-2026-12-01)).
+So:
+
+1. **Only a session that finished can mark rulings read.** No times are compared: exact comments
+   are. A comment is the same only when its id, text, `lastEditedAt` and edit ids all match.
+2. **With a ruling unread, the session must also leave a receipt** ([03](03-build-model.md#after-a-session)).
+   And the sessions' logins must pass the check after the session (0.2.0, Task 15,
+   [04](04-commands.md#the-login-check)): a token or key refused during a session that still
+   exits 0 stops the run (`session_login`) before anything is marked read, merged or started. Only
+   exit 0 marks; after any other end the check still runs before the next session, and nothing is
+   marked.
+3. **GitHub's record of who made a change decides** (one read-only GraphQL query, the one exception
+   to REST, [02](02-approaches.md#calling-github)). The owner's own **edit** makes an unread ruling
+   and does not stop the run (`comments_updated`, notified once). A change to the owner's comment by
+   **anyone else, or by someone GitHub does not name,** stops the run before the next session or
+   merge (`comments_changed`), until the owner confirms it with `factoryctl accept comments`.
+4. **A recorded comment of the owner's that has gone stops the run, whoever deleted it:** GitHub kept
+   no event when the owner deleted their own comment (Step 0), and a missing event proves nothing.
+   To withdraw a ruling without a stop, the owner **edits** it to say so: an unread ruling like any
+   other.
+5. **Every unbuilt area is watched (decision 7).** The first session files every area's issue, so a
+   later area's issue, with a ruling on it, could be retitled and replaced before its area is
+   reached. Every unbuilt area's issue and its owner comments are recorded at the start of a run and
+   at every look, after failed sessions too; a recorded issue that is replaced, closed or no longer
+   the area's stops the run, at every look, whatever `run --from` names.
+6. **One issue per area (decision 17).** More than one issue matching an area, open or closed,
+   stops the run (`issue_ambiguous`) at every look and in the gate; the config refuses title
+   prefixes where one area's could begin another's ([05](05-configuration.md#validation-proposed)).
+7. **The session is given the exact text of each unread ruling with its prompt** (**Decided**, the
+   owner, 2026-12-01; 0.2.0, Task 16), so it does not depend on fetching them. What is sent is the
+   snapshot of the look just before the session (all the owner's, every edit the owner's or
+   accepted), unread comments only, by rising id, each with its recorded text; a ruling of spaces
+   only (one blanked as a withdrawal) is sent too, and must be named in the receipt like any other.
+   The JSON body is at most 131072 bytes: over that, nothing is cut, and the run stops for the
+   owner before the session is counted (`rulings_too_long`). The one retry after an unreachable
+   socket looks again and sends its own snapshot's rulings, never the old one's (B7). They reach
+   `claude` on its standard input, from a `0600` file in the unit's private `/tmp`, never in an
+   argument, the environment, an event, a notice or factoryctl's messages, and never through a
+   shell ([04](04-commands.md#factoryctl-session)). Nothing is weakened: the guard, the gate and
+   the fixed arguments are the same, and `--input-format` is refused in `claude_args`. This
+   proves **delivery, not understanding**: whether Claude understood or followed a ruling needs a
+   separate review session, which stays in v2 ([`TODO/v2/review-session.md`](../TODO/v2/review-session.md)).
+   In a long session the text may be summarised away, so the prompt still asks for the comments to
+   be read again before finishing. A driver user is trusted with its own build's rulings; another
+   build's driver cannot send them ([only the build's own driver](#1-two-users-the-driver-and-the-sessions)).
+   **The driver never loses the answer (B3):** it asks for a send buffer of 196608 bytes, writes
+   with a 60-second limit, and on a write that fails or times out still reads what the service sent
+   (a refusal, or an accept request acted on) before deciding; only a service that sent nothing at
+   all is a socket not reached.
+
+The record is `comments.json` in the driver's state ([05](05-configuration.md#where-the-files-live)):
+
+| Found | Then |
+|---|---|
+| a new comment with no edits, or only the owner's | added, unread |
+| a recorded comment with new edits, all by the owner | the new version replaces it, **unread** |
+| an edit by anyone else or not named, not accepted, on a new **or** a recorded comment, even if the owner edited it afterwards | **stops** |
+| **a recorded comment is missing,** with or without a deletion event, whoever an event names | **stops** |
+| a deletion event, not accepted, of the owner's comment **or one whose author is not named**, by anyone else or not named, even if the comment was never recorded | **stops** |
+| any other deletion event, by itself (someone else's comment, or the owner as the one who deleted it) | nothing |
+| **unexplained:** a recorded comment differs with no new edit, or `lastEditedAt` is set with no edits | **stops** |
+| 100 edits or more, or fewer listed than `totalCount` | **stops**, and cannot be accepted: the owner posts a new comment, deletes that one, and accepts that it has gone |
+| another issue for the area (or none, once one is recorded), or the recorded one closed, retitled or gone | **stops** |
+
+- **When it is looked at:** every unbuilt area, each time: at the start of a run; in each area pass,
+  before anything else; just before each session is counted; and after **every** session, finished
+  or not. Every look that does not stop is saved before anything counts it or acts on it; a stop
+  found in any area wins over everything else in that look and saves nothing. A missing comment, an
+  unexplained change or an issue in doubt is read again twice, a minute apart, first (GitHub's answer
+  may be late); any other stop is at once. A re-read can be cut short by `stop abort` or a signal: it
+  saves nothing and the run obeys the stop.
+- **The stop** (`comments_changed`) names the area, the ids, what was found, who did it if known, and
+  `factoryctl accept comments <build> <area>`. An event names no comment, so the events and the
+  missing comments are listed apart, never matched; with no event it says that GitHub keeps none
+  when an author deletes their own comment.
+- **No `comments.json`:** every owner comment is unread, and every edit and deletion in GitHub's
+  history is checked. A file that cannot be read or saved stops the run for the owner.
+- **The gate** reads the comments itself on each poll, never writes the record, and merges only when
+  every owner comment is the same as one marked read (`ruling_unread` otherwise); whatever stops in
+  the table stops the gate too. `factoryctl rulings` uses the same comparison.
+
+**What this does not catch:**
+- A receipt cannot prove that the ruling was understood or followed, or that all the work was
+  committed. It does not cover the content repositories' pushes.
+- A changed or forged text that a session reads before the next look: the run stops before the next
+  session or merge, but that session has already followed it.
+- Anyone who can use the owner's own account. And it trusts GitHub's record (the edit history, the
+  deletion events) to be complete; GitHub keeps at most 100 edits of a comment.
+- An issue made, ruled on and replaced inside one session is never recorded (decision 7).
+- **A session that fakes a clean exit or a receipt on purpose (decision 9).** The session runs as
+  the same user as the wrapper, so it can write the final exit line, and its token can post a
+  receipt. Accepted: these checks catch honest failures (a crash, a limit, a lost login), not a
+  session set on cheating, which the gate's other checks and the owner's review still face. From
+  0.2.0, marking rulings read relies on the exit line's `exit 0`.
 
 ### 4. The guard (`factoryctl guard`, a Claude Code hook)
 
@@ -261,8 +416,9 @@ are non-blocking errors: the call goes ahead (*confirmed*). The default timeout 
   each was blocked. The guard's own measures above stay, as a second line;
 - a deny holds under `--dangerously-skip-permissions`: **tested**, both exit 2 and the JSON deny
   blocked the command (the event's `permission_mode` was `bypassPermissions`);
-- `doctor` checks that the installed Claude Code is at least 2.1.295, and that the hook sets
-  `onFailure: "block"`;
+- `doctor`, `run` and the driver before every session run only a Claude Code this factoryctl was
+  tested with (each listed version is 2.1.295 or later; 0.2.0's Task 18), and `doctor` checks
+  that the hook sets `onFailure: "block"`;
 - each of these failure modes has a test.
 
 **A second layer in managed settings (Proposed):** `permissions.deny` rules for what the guard
@@ -349,11 +505,105 @@ next session.
 `/etc/claude-code/managed-settings.json` on Linux, a root-owned file that outranks every other
 settings file and `--settings` (*confirmed*). `disableAllHooks` in a lower file cannot switch off
 managed hooks (*confirmed*). The file must be readable by the build user (an unreadable file is
-skipped) and valid JSON (an invalid one stops Claude Code from starting): `doctor` checks both.
-**Decided (D2, plan 4d):** `/etc/claude-code/managed-settings.d/` must be absent or empty. Claude Code
-merges its `*.json` files after `managed-settings.json`, so a drop-in could weaken what factoryctl
-sets; `run`'s checks and `doctor` fail while it holds any entry (or cannot be listed), and `init
-settings` refuses to write.
+skipped) and valid JSON (an invalid one stops Claude Code from starting).
+
+**Decided (the owner, 2026-11-30; 0.2.0, Task 7): one set per build, in its sessions only.** Each
+build's settings are its own file, `/etc/factoryctl/claude-code/<build>/managed-settings.json`
+(root, `0644`, the folder root `0755`), and the build's session unit mounts that folder read-only
+over `/etc/claude-code` (`BindReadOnlyPaths=`, no `-`: a missing source stops the unit, status
+`226/NAMESPACE`). So the guard applies inside factoryctl's sessions alone. The server's own
+`/etc/claude-code` and its drop-ins are hidden from them, and every other account's Claude Code
+keeps the server's file ([design](superpowers/specs/2026-11-30-session-settings-design.md)). The
+mount is of the **folder**: it hides `managed-settings.d/`, and a file replaced by a rename is seen at
+once. **The folder's only entry is `managed-settings.json`:** any other entry, hidden ones
+included, is refused, so no list of the files Claude Code may read there has to be kept up to
+date (this replaces D2's empty drop-in folder).
+
+**Only reviewed keys (decision 5, review A7, 2026-12-01).** The file may hold only `hooks` (the
+guard's one `PreToolUse` entry), `allowManagedHooksOnly`, `forceRemoteSettingsRefresh`,
+`autoMemoryEnabled`, `syncClaudeAiPlugins`, `disableClaudeAiConnectors`, `allowManagedMcpServersOnly`,
+`allowedMcpServers`, `enabledPlugins`, `env` (`DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`) and
+`disableAllHooks` (absent or `false`). `policyHelper` is refused by name: its output would replace
+the file's settings, the guard's hook among them.
+
+**No session without it: one check in three places.** `run`'s checks (`session settings`, before
+any session), the root step (`ExecStartPre=+`, before any baseline or template work and before an
+accept request is acted on) and the wrapper (inside the session, as the build user, before any tool
+runs, the home is filled or a credential is placed, for `session` and `doctor` requests alike)
+all run the same check. The folder and every folder above it are real, root's, not writable by
+group or others, and searchable by others. The file is regular (refused from its `lstat`, never
+opened otherwise), root's, readable by others, valid JSON and holds the reviewed keys with this
+build's plugins. The wrapper also checks that what Claude Code will read, `/etc/claude-code`, is
+**the same file** (device and inode) as the build's own, so a stale unit without the mount is
+refused even when the server has a valid file of its own. Any error is a refusal, never a skip. The
+same-file check proves where the file is, not that its hook runs (review A4): that proof is a real
+session before each release, where the guard refuses a forbidden action.
+
+**Not guarded any more: Claude Code outside a session.** The owner's own Claude Code, or one started
+by hand as the build user, no longer runs under factoryctl's guard. Do not run Claude Code as a
+build or driver user outside a session.
+
+**No organisation policy (decision 5, review A1; decision 19).** By Claude Code's docs (read
+2026-12-02), a Team or Enterprise organisation's server-managed settings outrank this file. By
+default, most of the file is then ignored, and hooks are not a listed exception: such a policy could
+switch the guard off. It reaches a session through a `CLAUDE_CODE_OAUTH_TOKEN` authorised for the
+organisation, so a later token could bring one. The sessions' Claude account must have none (the
+owner's is a Max plan). So the build user's `doctor`, inside the build's unit with its own fresh
+home, has a row `organisation policy`, checked before every run (`run`'s doctor request) and after
+every session (the login check): `claude doctor` runs once with the sessions' token, and the row
+passes only when the fetch it starts has written `~/.claude/remote-settings.json` as exactly `{}`
+and `~/.claude/remote-settings.json.synced-at` as a time from that run, neither file there before
+(**Decided**, the owner, 2026-12-02, option A; the rule in full in
+[04](04-commands.md#factoryctl-session)). `claude doctor`'s own lines are not read: in a one-shot
+run with a Max account's token its remote-settings line stayed `checking…` even after the fetch had
+completed (Claude Code 2.1.330, [notes](../reference/claude-code-notes.md)). The row never waits
+or tries again, so it never passes on what it could not see. When `claude doctor` wrote neither file,
+the fetch did not happen (no network, or the service did not answer): the row is `unclear`, and the
+driver treats it as Task 15 treats an outage (waited out within the cap, three in a row a stop).
+Anything written but not exactly `{}` and a fresh time fails, and the run stops for the owner.
+What Claude Code 2.1.330's `claude doctor` writes after a fetch that fails was checked before the
+release (Task 13, 2026-12-03): neither file on no network, a 401, a 500, an unparseable answer or a
+fetch that never answers; `{}` and a fresh time only on a 404 from the settings endpoint (no
+organisation settings). So a failed fetch never passes the row
+([notes](../reference/claude-code-notes.md#the-pre-release-checks-on-21330-2026-12-03-020-task-13)).
+
+**Claude Code must load the organisation's settings, or not start (Decided, the owner, 2026-12-03,
+Task 13, option A).** Checked before the release on 2.1.330, offline against a stand-in: Claude Code
+applies a stored copy of the organisation's settings, `remote-settings.json` in `~/.claude` or
+`$CLAUDE_CONFIG_DIR`, **written by anyone who can write there, until a fetch succeeds**. While the
+fetch fails or stalls, a `disableAllHooks` in it turned the managed hooks off, its `hooks` ran and
+its `model` was used; a fetch that succeeds (a 404 included) overwrites it before the first tool
+call. The top-level session is not exposed (its home is fresh, and the root step refuses any other
+JSON file in the template's `~/.claude/`), but a **nested `claude`** started from a session's Bash
+is: it can be given another `HOME` or `CLAUDE_CONFIG_DIR` holding such a file, so binding read-only
+files over the default paths would not be enough, and it runs without the guard if its fetch can be
+made to fail while its requests for a model still work (a local proxy that stalls the first
+connection, for example; not tried against the real service). So the managed settings set
+**`forceRemoteSettingsRefresh: true`**: Claude Code then exits 1 before any request when the fetch
+fails or stalls, the stored copy never used. `init settings` writes it, and `doctor`'s `managed
+settings` row, the root step and the wrapper require it. **The cost:** an outage of that fetch ends
+every session at once (exit 1, no result line); the driver reads that ending as an outage, skips
+the login check's `doctor` after it, and waits it out within the area's cap, then stops at the cap
+(`wait_used_up`) ([03](03-build-model.md), point 4; [04](04-commands.md#why-a-session-ended)). A
+revoked Claude token gives the same ending, so it too is waited out up to the cap rather than
+stopped as `authentication_failed`. **A session cannot use this to turn its failure into a free
+wait:** no session ran to make it (Claude Code exits before any tool), and the fetch's failure at
+the next session's start would need something outside the session to make it fail (a persistent
+bind, say, which the root step fingerprints); even then the waits are charged to the cap, and each
+such session gives back its count only within it (review Minor 4). The build user's `doctor` under
+the key was checked against the stand-in the same day: `claude auth status` passes whatever the
+fetch answers (it needs no settings), and `claude doctor` writes `{}` and a fresh time on a 404
+(the row passes) and nothing on a 500 (exit 1 after about 17 s; the row is unclear, never a
+pass) ([notes](../reference/claude-code-notes.md#the-pre-release-checks-on-21330-2026-12-03-020-task-13)).
+An older race was found on the way, with or without the key: `claude auth status`, then run first in
+the same home, may leave `remote-settings.json` there, which failed the row. Since fix round 2 the
+doctor runs `claude doctor` first and `auth status` after it, the row's rules unchanged (12 of 12
+passes on the stand-in, with and without the key; [10](10-open-questions.md)). **A session's own `~/.claude/settings.json`** (Task 12's
+M5, a session writing it mid-session) **cannot turn managed hooks off**: checked the same day, its
+`disableAllHooks`, `allowManagedHooksOnly: false` and `hooks` were all ignored, and only its `model`
+was used, which `--setting-sources user` allows anyway. The variables
+`CLAUDE_CODE_MANAGED_SETTINGS_PATH`, `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and
+`CLAUDE_CODE_MOCK_REMOTE_SETTINGS` were ignored too.
 Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
 container with a managed settings file), and they still fired with `disableAllHooks: true` in the
 user's own settings.
@@ -364,8 +614,8 @@ managed hooks and those of plugins the managed settings force-enable (`enabledPl
 project and other plugins' hooks, and hooks in agent frontmatter, are blocked. The runbook's plugins
 (M39: superpowers) are then force-enabled in the managed settings, so their own hooks still run.
 
-**What else the managed settings set (Proposed):** `DISABLE_AUTOUPDATER=1` in their `env` (stops
-Claude Code's and plugins' background updates, *confirmed*); `syncClaudeAiPlugins: false` (no
+**What else the managed settings set (Decided; each build's file, 0.2.0):** `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in their `env` (stop
+Claude Code's and plugins' background updates, and block manual `claude update` and `claude install`, *confirmed* 2026-12-02); `syncClaudeAiPlugins: false` (no
 plugins synced from claude.ai); `disableClaudeAiConnectors: true` and an `allowedMcpServers` list
 (see "The account's claude.ai connectors" below); auto memory off (`autoMemoryEnabled: false`,
 *confirmed*; see below); the deny rules above.
@@ -411,11 +661,23 @@ servers the runbook needs: `allowManagedMcpServersOnly: true` with an `allowedMc
 load. The fingerprint (layer 6) still covers the template's `.claude.json`, and a session's own
 changes to its copy vanish with it.
 
-Which build a session belongs to: the hook in managed settings is one for the whole server, so it
-cannot carry `--build <build>`. **Decided (question 18):** the guard finds the build from the event's working
-directory (the checkout, a worktree or a content repository of exactly one build); when none or
-several match, it applies the protected paths of **every** build on the server, so it never fails
-open.
+Which build a session belongs to: until 0.1.0 the hook in managed settings was one for the whole
+server, so it could not carry `--build <build>`, and the guard applied the rules of **every**
+installed config. **Decided (decision 20, review R2-6; 0.2.0's Task 8):** the guard reads
+`FACTORYCTL_BUILD`, which the session unit sets, and applies that build's config alone; it refuses
+**every** call unless exactly one config is installed in `/etc/factoryctl/builds` and it is that
+build's: the variable missing (the hook runs only in sessions since Task 7) or naming another
+build, a second config (valid or not), or the running build's config moved out or swapped for
+another's. Applying the union would have left a session whose config was moved out guarded by
+another build's rules. Claude Code passes the session's environment to its hook processes: the hooks
+documentation says "A hook process inherits the parent environment, apart from the `OTEL_*`
+exporter variables …" (code.claude.com/docs/en/hooks, read 2026-12-02), and a run of Claude Code
+2.1.330 in a container, with no network and a stand-in API whose reply asked for one Bash call, had
+a PreToolUse hook see `FACTORYCTL_BUILD=m39` (2026-12-02). So **one build per server in this
+release**, and a config changes only when no build runs ([05](05-configuration.md)). The account
+rule across configs (E3): no account is the driver user of one config and the build user of
+another, and no build user is shared; the build user is never in `factoryctl-drivers` nor shares a
+group with the driver user, which `run` and the root step refuse at every session (R2-8).
 
 ### 6. The tamper check (before every session)
 
@@ -546,8 +808,19 @@ This closes the persistence gap (below).
   configuration lives in dot folders.
 - **Toolchains and caches** (.NET and its workloads, the Playwright browser, a pre-filled package
   cache) are root-owned and read-only to sessions, outside the home (for example under `/opt` or
-  `/var/cache/factoryctl/<build>/`), found through the template's settings (for example
-  `PLAYWRIGHT_BROWSERS_PATH`, or NuGet's fallback folder, whose setting's name is *to verify*). A
+  `/var/cache/factoryctl/<build>/`): Playwright's browsers through `[home]
+  playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02);
+  never the template's `env`, [below](#the-template-and-its-checks)); the root step at every
+  session and `doctor` refuse it unless the folder, the folders above it and everything in it are
+  root's and not writable by group or others, and every link in it stays inside it by its text,
+  read without the file system (an absolute text starts with the folder and holds no `.` or `..`;
+  a relative one holds `..` only as its leading parts, which never climb above the folder from
+  the link's own folder, and then only descends: a `..` after another part, such as `a/../b`, is
+  refused even when it resolves inside, because a link before it, such as `h -> .`, would make the
+  kernel climb from where that link leads), so no hop lies on a path a session could change, and then resolves inside it (a link otherwise, dangling or in a loop is refused,
+  naming the link and its text), so no session plants a
+  browser binary a later one runs ([05](05-configuration.md#home)). Others through the template's settings (NuGet's fallback
+  folder, whose setting's name is *to verify*). A
   session's own downloads go to a fresh writable cache in its home and vanish with it: a persistent
   writable cache would let a session plant a package the next session's build runs. Tools a session
   installs for itself (`pip --user`, `dotnet tool`, `npm -g`, `cargo install`) vanish too.
@@ -620,6 +893,34 @@ files the build user, the driver user, or any session controls:
 - **The template's `.claude.json` is fingerprinted as it is**, with no keys left out: a session's
   changes to its copy vanish, so Claude Code's own rewrites never churn the baseline (3b's list of
   skipped keys is gone).
+- **The template's Claude Code settings hold only reviewed keys** (**Decided**, decision 21, review
+  R3-5; 0.2.0, Task 12). A settings `env` value wins over the session's environment (as the plan
+  states it; *to verify* against Claude Code's settings docs), so the template
+  could set `CLAUDE_CODE_OAUTH_TOKEN` itself and run sessions under another account while `claude
+  auth status` still says `oauth_token`; a deny-list keeps missing new names. So the walk refuses
+  `.claude/settings.json` unless it is a JSON object whose every top-level key is on
+  `TEMPLATE_ALLOWED_KEYS` (`model`, a string) and whose `env`, if any, names only
+  `TEMPLATE_ALLOWED_ENV` (none); and `.claude.json` unless it is a JSON object holding only
+  `hasCompletedOnboarding` (a boolean) and `projects`, each entry only `hasTrustDialogAccepted` (a
+  boolean; the name *to verify*): the keys Claude Code writes for itself that name no login,
+  provider or server, as a template made by `setup`'s steps holds them. Both lists are in
+  `src/service/root_step.rs`; adding to one is a factoryctl change, reviewed like any other. A file
+  that is not JSON or not an object is refused, and so is a folder or a link at either name, or
+  `~/.claude` as a link (Claude Code would read where the check does not look). Any other JSON file
+  directly in `~/.claude/` (a file, folder or link) is refused too (fix round 1 of Task 12): Claude
+  Code's legacy `~/.claude/.config.json`, which it may read in place of `~/.claude.json` and which
+  could start an MCP server, and `~/.claude/settings.local.json` (whether Claude Code reads either
+  from the home is *to verify* on 2.1.330); files in its folders, such as the plugins' under
+  `~/.claude/plugins/`, are not. A refusal names the file and the keys, never a value, and says to
+  edit the staged copy down to the allowed keys; a plugin install adds `enabledPlugins`, which is
+  not needed (the build's managed settings enable the plugins) and is not allowed (decision 21:
+  additions need review). `~/.config/anthropic`, and anything in it, is refused as a login's folder
+  (Claude Code's own `.credentials.json` is refused by name, above). The root step applies it at
+  every session, so a template accepted under 0.1.0 whose baseline matches is refused too (R4-9);
+  `accept config` and the root step apply it to a staged copy, and `doctor` sees the root step's
+  refusal. `PLAYWRIGHT_BROWSERS_PATH` is not in the template: **Decided** (the owner, 2026-12-02), it is set in the
+  session's unit from `[home] playwright_browsers_path` ([05](05-configuration.md#home)), and
+  `TEMPLATE_ALLOWED_ENV` stays empty.
 - **Secret-looking files are refused** (the template must never hold one), naming the file, never
   showing it. The patterns are kept narrow: a line holding `-----BEGIN` and then `PRIVATE
   KEY-----` (a PEM private key of any kind); `-----BEGIN PGP PRIVATE KEY BLOCK-----` anywhere; a
@@ -634,10 +935,10 @@ files the build user, the driver user, or any session controls:
   and `config.worktree`) are read with a strict parser of git's syntax, not by running git as root,
   and checked against an **allow list**, below. A refusal's text never carries a URL's userinfo
   (`//user:pass@` is shown as `//…@`), so no token reaches the owner's terminal or the log.
-- **An accepted risk** (owner, plan 3c build): the template's `.claude/settings.json` `env` can set
-  variables that point git at another file (`GIT_CONFIG_GLOBAL`, `XDG_CONFIG_HOME`), which the
-  allow list then never parses. The template is the owner's, and every change to it is shown and
-  confirmed at `accept config`: a setting like that is the owner's to refuse there.
+- **An accepted risk** (owner, plan 3c build), **closed in 0.2.0** (Task 12): the template's
+  `.claude/settings.json` `env` could set variables that point git at another file
+  (`GIT_CONFIG_GLOBAL`, `XDG_CONFIG_HOME`), which the allow list then never parses. No `env` name
+  is allowed there now (above).
 
 **The git config allow list (Decided, plan 3b build).** A git config can make git run a program
 (`core.fsmonitor`, `core.sshCommand`, `core.pager`, a filter, a credential helper, an alias with
@@ -756,13 +1057,15 @@ cannot read, is kept and noted in the session log.
 runs ([04](04-commands.md#factoryctl-session)):
 
 - **checks every tool,** `claude`, `git`, `ssh`, `gh`, `gpg` and `/usr/bin/sh`, by its absolute path
-  (`/usr/local/bin/claude`, `/usr/bin/…`): each, and every folder on its way up to `/`, root-owned
+  (`/usr/bin/claude`, from the `claude-code` package; the others `/usr/bin/…`): each, and every folder on its way up to `/`, root-owned
   and not writable by group or others; a tool that is a link must be root's, at most 8 hops, each
   target and its folders checked the same way. `PATH` is `/usr/local/bin:/usr/bin`, so nothing in
   the home is ever run by name. **A tool must be a compiled program:** a file starting with `#!` is
-  refused, naming it, since its interpreter would run unchecked (**Decided**, plan 3c build, 2026-11-24). `claude` must be
-  root-owned outside the home (*to verify*: how its
-  native single binary is installed so, [10](10-open-questions.md#still-to-test));
+  refused, naming it, since its interpreter would run unchecked (**Decided**, plan 3c build, 2026-11-24). `claude` is
+  root-owned outside the home: Anthropic's `claude-code` apt package installs it at `/usr/bin/claude`,
+  pinned to a tested version and held (**Decided**, 2026-11-28; tested versions only, 2026-12-01;
+  `setup`'s step 7), and `doctor`'s `tools` row shows a `!` while a copy is left at
+  `/usr/local/bin/claude`, which `PATH` would find first;
 - **checks the home is the unit's tmpfs** (its file system type) and holds only the mount points,
   so a wrongly rendered unit never fills or runs in the real home;
 - **fills the home** from the template, by the link rule (no link into or above a persistent
@@ -800,11 +1103,124 @@ has not started. Denying them to the build user is a `setup` step (plan 4c) and 
 (the root half's `cron and at`, built in plan 4a); until they are denied, layer 6 does not protect
 against a session that plants one.
 
+#### The other ways out of the unit (re-checked 2026-12-02, 0.2.0 Task 7)
+
+With the guard in each build's sessions only (layer 5), a process a session starts **outside** its
+unit runs with no guard at all. Each way docs/06 names was tried again **from inside a session**, in
+the container test (row W, `tests/container/`; Ubuntu 26.04.1, systemd 259.9, the real session unit,
+a stub `claude`, no network), with the build user **not** in `/etc/cron.deny` or `/etc/at.deny`:
+
+| Way out | What the session got | Why |
+|---|---|---|
+| cron (`crontab -`) | exit 1, `/var/spool/cron/: mkstemp: Permission denied`; no crontab of the build user left | most likely `NoNewPrivileges=yes`, under which `crontab`'s set-group-id does not apply (*to verify*: the message does not say) |
+| `at` (`at now`) | exit 1, `You do not have permission to use at.`; no job queued, nothing ran | as above for `at`'s privileges (the same message as a deny file's: *to verify* on the server, where the build user is also in `/etc/at.deny`) |
+| SSH to the server as the build user | exit 255, `builder@localhost: Permission denied (publickey,password).` | the build user has no key the server accepts; on the server, setup's SSH step admits the driver user alone (Task 3) |
+| `sudo -n` | exit 1, `sudo: The "no new privileges" flag is set, which prevents sudo from running as root.` | the message names the flag `NoNewPrivileges=yes` sets; the build user also has no sudo rule in the container, so which of the two would refuse alone is *to verify* |
+| the session socket | exit 1, `socat[…] E connect(, AF=1 "/run/factoryctl/session-m39.sock", 34): Permission denied` | the socket is `0660 root:factoryctl-drivers`; the build user is not in the group |
+| `systemd-run` on the system manager | exit 1, `Failed to start transient service unit: Access denied` (Task 7, before Task 17); since Task 17, `Failed to connect to system scope bus via local transport: Operation not permitted` | before, most likely polkit's default, which does not let an unprivileged user start system units (*to verify*: the message did not say); now the session has no system bus at all (`InaccessiblePaths=-/run/dbus`) |
+
+None started a process outside the unit, and no process of the build user was left after the
+session. The container test asserts, for each way, that its program is installed, that it exited with
+a code other than 0, 127 (not found) or 124 (timed out), and that its output holds the text quoted
+above. Not re-checked here: the user manager, lingering and the system bus, closed by the session
+unit's three lines of Task 17 ([below](#no-user-manager-no-system-bus-no-other-process-020-task-17));
+covering `/etc/claude-code` with a user namespace, closed by the session unit too (below).
+
+**A session could cover the managed settings' folder with a user namespace.** Where the kernel lets
+an ordinary user make one, a session could make a user namespace, mount an empty folder over
+`/etc/claude-code` and start a second `claude` there, which would not see the managed settings and so
+would run without the guard (the container, plain commands, 2026-11-30). **Decided (the owner,
+2026-11-30):** the session unit has `RestrictNamespaces=~user`, always, with no config key to turn it
+off. systemd's filter stops new user namespaces for the session and everything it starts; the other
+kinds need a privilege the session does not have. In the container test (rows N0 to N3, Ubuntu 26.04,
+systemd 259.9): in a copy of the unit without the line the cover worked, in the session and in a
+child process; with the line `unshare` failed with `Operation not permitted`, and the folder still
+showed the build's own settings; git and a signed commit still worked.
+
+**This closes this one way, not every way.** A session can run any code, so it could still start an
+unguarded Claude some other way, such as a changed copy. The users, the tokens, the gate and the
+rulesets remain the main protection. Ubuntu's `kernel.apparmor_restrict_unprivileged_userns = 1` stays
+as a second layer: `setup` prints its check and `1` is expected, not proof. What the line costs:
+programs that need a user namespace do not work in a session
+([07](07-build-server.md#user-namespaces-stay-restricted)).
+
+#### No user manager, no system bus, no other process (0.2.0, Task 17)
+
+**What was found (review A2, then the second review's R2-1 and R2-2; tested 2026-12-01).** In a
+container with the server's polkit (`polkitd 127-2ubuntu1.1`, `libpam-systemd` and `systemd
+259.9-0ubuntu0.1`, `dbus-user-session 1.16.2-2ubuntu4`, the server's defaults: `set-self-linger`
+allowed for any user, no local rules), 0.1.0's real session unit and a stub `claude`:
+
+- a session ran `loginctl enable-linger <builder>` (exit 0). The build user's manager, `systemd
+  --user`, started in `user@<uid>.service`, outside the unit, without `NoNewPrivileges`, and outlived
+  the session; the next session reached it through `/run/user/<uid>/bus` and started `sleep 600`
+  with `systemd-run --user`, which outlived it the same way;
+- a user manager started by a login (`su <builder>`, through `pam_systemd`) was used the same way: a
+  session's `gpg-agent` ran in it;
+- with only `/run/user` and the system bus's socket hidden, another build-user process outside the
+  unit still opened both through its `/proc/<pid>/root`, and the socket's hiding was lost when
+  `dbus.socket` made the socket again during a session.
+
+0.1.0's driver stops before a session while any build-user process runs, but a login made during a
+session is not caught; and this page's old sentence, that a session cannot leave a lasting service
+behind, was wrong.
+
+**Decided (the owner, 2026-12-01, decisions 4 and 15), chosen by the tests.** The session unit has,
+always, with no config key to change them:
+
+    TemporaryFileSystem=/run/user:ro
+    InaccessiblePaths=-/run/dbus
+    PrivatePIDs=yes
+
+- `/run/user` empty and read-only: no user's runtime folder, so no user bus and no agent's socket;
+- the whole `/run/dbus` inaccessible, not only its socket, so a socket made again stays hidden (the
+  `-` allows a server with no system bus); with it, `loginctl enable-linger` has no bus to ask;
+- a PID namespace of its own: the session sees only its own processes, so no other process's
+  `/proc/<pid>/root`, and when its first process ends, the kernel ends every other one in it.
+
+`doctor` (its `user manager` row), `run` (before the loop and before each session, `user_manager`)
+and the root step refuse while `/var/lib/systemd/linger/<builder>` exists (`sudo loginctl
+disable-linger <builder>`) or `user@<uid>.service` is in any state but `inactive`, `failed` or not
+loaded (log out the build user's logins, then `sudo loginctl terminate-user <builder>`), and when
+either cannot be read. That check is a point in time; the unit's lines are what cover a login made
+during a session. A polkit rule was considered and not added: the lines close the way whatever
+polkit allows, and need no step on the server.
+
+**`factoryctl session` is the namespace's process 1** (decision 15; seen in row L9). The kernel
+ignores a signal sent to it with no handler, so it handles `SIGTERM`, `SIGINT` and `SIGHUP`: with
+`claude` running, as the hang-up does (`SIGTERM` to its process group, the grace, then `SIGKILL`);
+before, by ending at once. Orphans are given to it: it reaps them between its waits, peeking with
+`waitid(P_ALL, WNOWAIT)` and reaping a pid only when it is not `claude`'s or a running git
+capture's, so `claude`'s exit code, which decides what is marked, is never lost, and `claude`'s
+leader stays a zombie until its group's last signal.
+
+**Tested on the real unit (container rows L1 to L9, 2026-12-02; the raw lines in
+[reference/systemd-notes.md](../reference/systemd-notes.md)).** L7, the control, is a copy of the
+unit without the three lines: there lingering and the `/proc` route worked. With the lines: lingering
+was refused, with and without the name (L1); with a user manager and a job in it started before
+(L2, the root step replaced by a drop-in that only says ready, since it refuses that session) or
+during (L3) the session, the session saw no process outside its unit, no `/run/user/<uid>`, and no
+`/proc/<pid>/root` route, and nothing it started outlived it; with the bus's socket made again
+mid-session it still could not reach it (L4); `doctor`, `run` and the root step failed with the
+manager running and with the linger file, and passed once both were gone (L5); `gpg` signing worked,
+its agent inside the unit, and `systemctl stop`, `stop abort` and a hang-up ended the session and
+left no process (L6, X0 to X3); of systemd's other sockets (L8), logind's `CreateSession` with
+pam_systemd's parameters was refused (`Permission denied`), and `io.systemd.Manager.Reload` needed
+authentication; and a `SIGTERM` to process 1 alone ended `claude` and the session, an orphan given to
+it was reaped (L9).
+
+**What it costs:** nothing in a session can use the system bus or a user manager (`loginctl`,
+`systemctl --user`, `busctl`, desktop notifications), or see processes outside it (`ps` shows only
+the session's own). git, gh, ssh and gpg do not need them.
+
 #### The root step's decision
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
-runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that the build user has a
-home, and that every `read_only_binds` source and the template's path are root's all the way up
+runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that whoever connected
+is the build's driver user or root (`SO_PEERCRED`; 0.2.0, Task 16, review B4: before anything is
+acted on, a pending accept request included), that the build user has a
+home, shares no group with the driver user, and neither lingers nor has a user manager (0.2.0, Task
+17, [above](#no-user-manager-no-system-bus-no-other-process-020-task-17)), and that every `read_only_binds` source and the template's path are root's all the way up
 (each a refusal naming it); then it decides, in this order, the first that applies:
 
 | # | When | First line |
@@ -944,9 +1360,13 @@ starts. A comment is a way in for prompt injection. So:
 ### 10. The accounts
 
 - **Three accounts:** the admin user, the driver user and the build user. The driver user and the
-  build user have no sudo and no password, and cannot log in over SSH from outside. The driver user
-  is in the `factoryctl-drivers` group, which may open the session socket. The build user does not
-  linger.
+  build user have no sudo and no password. **Only the driver user has SSH** (**Decided**, the owner,
+  2026-11-28): from `localhost` only, reached through the admin's jump, with its key in a
+  root-owned file. **The build user has no SSH at all:** it is not in `AllowUsers` and has no key
+  file, so no login can be left open as it (one would stop the build), and `doctor`'s `ssh` row
+  fails unless sshd provably turns it away ([07](07-build-server.md#ssh)). The driver user is in the
+  `factoryctl-drivers` group, which may open the session socket. The build user does not linger,
+  and has no user manager while a build runs (`doctor`, `run` and the root step check it).
 - **The admin user** needs the SSH key, its password and a TOTP code.
 - **Deploy keys** are one per repository, held by the build user. A leaked key reaches one
   repository, and only as far as the rulesets allow.
@@ -959,6 +1379,42 @@ starts. A comment is a way in for prompt injection. So:
   something `doctor` can prove.
 
 See [07](07-build-server.md).
+
+### Failed sessions and the cap on waiting
+
+**Decided (the owner, 2026-12-01; 0.2.0, Task 11).** Why a session ended is read from its log
+([04](04-commands.md#why-a-session-ended)), and a session that ended on a usage limit, an outage or
+a sign-in failure without doing any work is not counted ([03](03-build-model.md), point 4). **The
+log alone is not trusted:** the session runs as the build user and can write any line in it, the
+exit line included. So:
+- **the driver's own timer decides "quick"**: a monotonic clock around the session call, never the
+  log's `duration_ms` nor the wall clock;
+- **every wait it causes is charged to the area's cap**, `limit_wait_hours`, kept across runs in the
+  driver's `sessions.toml`, where no session can write: slices of at most the fallback wait, each
+  charged before it starts (a stop or a crash can only charge too much, by one slice at most), and
+  a first slice for every session given back, even when the run then stops. A session that always
+  fakes a limit or an outage gives back at most the cap's minutes divided by a slice, then no
+  session starts (`wait_used_up`, exit 4) and the area's sessions are untouched;
+- **work counts**: one `assistant` object without an `error` (a subagent's included) and the
+  session is counted, whatever else the log says; a session gets nothing by claiming work;
+- **no message text is read**, apart from the one fixed stderr line of a session that never started
+  because the organisation's settings could not load (Task 13, [04](04-commands.md#why-a-session-ended));
+  only the checked kind, error name and times reach an event or a notice;
+- **nothing here makes a merge easier**: after every wait the loop starts again at its top, the stop
+  file and the gate first, and the gate makes every check.
+
+**Claude Code's own wait is not set** (`CLAUDE_CODE_RETRY_WATCHDOG=1`, tested on 2.1.330 through
+the stand-in, `tests/claude-api/`): it would not have helped the M39 night (a spend limit behind the
+weekly limit stops it at once, as the docs say), it keeps a session open with its credentials
+loaded, outside the driver's cap, and it can hide an outage for hours. Its one advantage is going
+on in the same conversation; with factoryctl's wait the next session starts from what was pushed.
+
+**What this does not catch:** a login or key that fails and works again within one session (the
+sessions' logins are checked after each session, Task 15, [04](04-commands.md#the-login-check)). A
+GitHub outage the driver meets itself is waited out within the same cap (Task 15,
+[layer 3](#3-the-gate-factoryctl)). `doctor`'s check before a stop
+cannot prove that the Claude token is accepted (`claude auth status` answers the same for a token
+the service refuses, Task 12).
 
 ## What factoryctl does not protect against
 
@@ -975,8 +1431,9 @@ See [07](07-build-server.md).
   the kernel lacks eBPF cgroup support (`systemd.resource-control(5)` of systemd 257, checked
   2026-11-26). Decided not v1 (question 29, [10](10-open-questions.md)); an allow-listing proxy is
   in `TODO/v2/network-limits.md`.
-- **Usage limits.** A session that hits one ends; factoryctl waits and retries, and stops after
-  `max_sessions`.
+- **Usage limits.** A session that hits one ends; factoryctl waits for the reset (or a fallback) and
+  tries again, within the area's cap on waiting, and stops after `max_sessions` counted sessions
+  ([above](#failed-sessions-and-the-cap-on-waiting)).
 
 ## Tests
 

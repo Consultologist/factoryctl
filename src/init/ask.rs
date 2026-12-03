@@ -47,6 +47,8 @@ pub enum Kind {
     Ids,
     /// A whole number of at least this much.
     Number(u32),
+    /// A whole number from the first to the second, both included.
+    Range(u32, u32),
     /// One of these words.
     Choice(&'static [&'static str]),
     /// `key = value` lines, an empty line ending them; each pair checked.
@@ -212,6 +214,20 @@ fn check_owner(s: &str, _: &Ctx) -> Result<(), String> {
     }
 }
 
+fn check_session_account(s: &str, c: &Ctx) -> Result<(), String> {
+    if !crate::config::validate::valid_github_login(s) {
+        return Err(format!(
+            "\"{s}\" is not a GitHub login (letters, digits and single hyphens, at most 39)."
+        ));
+    }
+    match c.answers.str("gate.owner") {
+        Some(owner) if owner.eq_ignore_ascii_case(s) => Err(format!(
+            "\"{s}\" is the owner's account: the sessions' token must be a machine account's."
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn check_branch(s: &str, _: &Ctx) -> Result<(), String> {
     if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         Err(format!("\"{s}\" is not a branch name: it holds a space."))
@@ -241,6 +257,11 @@ fn check_area_pattern(s: &str, _: &Ctx) -> Result<(), String> {
             "\"{s}\" must hold {{area}}, where the area's id goes."
         ))
     }
+}
+
+fn check_title_prefix(s: &str, c: &Ctx) -> Result<(), String> {
+    check_area_pattern(s, c)?;
+    crate::config::validate::check_title_prefix_form(s).map_err(|e| format!("{e}."))
 }
 
 fn check_nonempty_items(items: &[String], _: &Ctx) -> Result<(), String> {
@@ -438,6 +459,13 @@ fn check_ro_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(),
     config::check_read_only_bind(k, v, &home, &answered_binds(c, &home), &earlier).map(|_| ())
 }
 
+/// `home.playwright_browsers_path`, by the config loader's rule
+/// ([`config::check_playwright_browsers_path`]) against the build user's home answered.
+fn check_playwright_browsers_path(s: &str, c: &Ctx) -> Result<(), String> {
+    let home = build_home(c)?;
+    config::check_playwright_browsers_path(s, &home).map(|_| ())
+}
+
 /// The questions, in docs/04's order, with every required key of docs/05 covered.
 pub fn questions(build: &str) -> Vec<Question> {
     let d = |s: String| Default::Derived(s);
@@ -491,6 +519,21 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::Pairs(check_ro_pair),
         ),
         q(
+            "home.uses_playwright",
+            "Does the build run Playwright's browsers (a root-owned copy, set as PLAYWRIGHT_BROWSERS_PATH in the session's unit)",
+            Default::None,
+            Kind::Choice(&["yes", "no"]),
+        ),
+        Question {
+            only_if: Some(("home.uses_playwright", "yes")),
+            ..q(
+                "home.playwright_browsers_path",
+                "The folder of Playwright's browsers, absolute, root-owned, outside the build user's home (/opt/ms-playwright)",
+                Default::None,
+                Kind::Text(check_playwright_browsers_path),
+            )
+        },
+        q(
             "build.checkout",
             "The main checkout, absolute, in a persistent folder of the build user's home",
             Default::None,
@@ -536,7 +579,7 @@ pub fn questions(build: &str) -> Vec<Question> {
             "areas.issue_title_prefix",
             "What an area issue's title starts with, with {area}",
             Default::None,
-            Kind::Text(check_area_pattern),
+            Kind::Text(check_title_prefix),
         ),
         q(
             "labels.area",
@@ -567,6 +610,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             "The GitHub account whose comments are rulings",
             Default::None,
             Kind::Text(check_owner),
+        ),
+        q(
+            "gate.session_account",
+            "The GitHub account of the sessions' token, which posts their receipts (never the owner's)",
+            Default::None,
+            Kind::Text(check_session_account),
         ),
         q(
             "gate.required_checks",
@@ -651,6 +700,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             "Minutes to pause after a failed session",
             Default::None,
             Kind::Number(0),
+        ),
+        q(
+            "sessions.limit_wait_hours",
+            "Hours one area may wait on usage limits, outages and sign-in retries, in all, across runs (1 to 720; 192 is 8 days)",
+            Default::None,
+            Kind::Range(1, 720),
         ),
         q(
             "sessions.claude_args",
@@ -808,8 +863,13 @@ fn ask_one(
                 if name.is_empty() {
                     return Ok(toml::Value::Array(list));
                 }
+                // The name reaches events and notices (0.2.0, Task 15): asked again until it fits.
+                if let Err(e) = crate::config::validate::check_doctor_check_name(&name) {
+                    say(out, &format!("{e}.\n"))?;
+                    continue;
+                }
                 let mut t = toml::Table::new();
-                t.insert("name".into(), toml::Value::String(name));
+                t.insert("name".into(), toml::Value::String(name.clone()));
                 for (field, label) in [
                     ("command", "Command, run as the build user through sh -c"),
                     ("fix", "What to do when it fails"),
@@ -819,6 +879,14 @@ fn ask_one(
                         let l = read_line(input, out)?;
                         if l.is_empty() {
                             say(out, "An answer is needed.\n")?;
+                            continue;
+                        }
+                        // A fix is one line with no control character (0.2.0, Task 15, review
+                        // M4): asked again until it is.
+                        if field == "fix"
+                            && let Err(e) = crate::config::validate::check_doctor_fix(&name, &l)
+                        {
+                            say(out, &format!("{e}.\n"))?;
                             continue;
                         }
                         break l;
@@ -865,6 +933,13 @@ fn ask_one(
         {
             Ok(n) if n >= *min => Ok(toml::Value::Integer(i64::from(n))),
             Ok(_) => Err(format!("The number must be at least {min}.")),
+            Err(_) => Err(format!("\"{line}\" is not a whole number.")),
+        }),
+        Kind::Range(min, max) => ask_scalar(&prompt, &default, input, out, &|line| match line
+            .parse::<u32>()
+        {
+            Ok(n) if (*min..=*max).contains(&n) => Ok(toml::Value::Integer(i64::from(n))),
+            Ok(_) => Err(format!("The number must be from {min} to {max}.")),
             Err(_) => Err(format!("\"{line}\" is not a whole number.")),
         }),
         Kind::Ids => ask_scalar(&prompt, &default, input, out, &|line| {
@@ -983,6 +1058,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
         "gate",
         &[
             "owner",
+            "session_account",
             "required_checks",
             "accepted_conclusions",
             "merge_method",
@@ -992,10 +1068,24 @@ const LAYOUT: &[(&str, &[&str])] = &[
     ("tamper", &["folder_links", "submodules"]),
     ("protected", &["extra"]),
     ("guard", &["forbid_commands", "plugins"]),
-    ("sessions", &["max_sessions", "wait_minutes", "claude_args"]),
+    (
+        "sessions",
+        &[
+            "max_sessions",
+            "wait_minutes",
+            "limit_wait_hours",
+            "claude_args",
+        ],
+    ),
     (
         "home",
-        &["credentials", "deploy_keys", "binds", "read_only_binds"],
+        &[
+            "credentials",
+            "deploy_keys",
+            "binds",
+            "read_only_binds",
+            "playwright_browsers_path",
+        ],
     ),
     ("content_repositories", &[]),
     (
@@ -1016,7 +1106,10 @@ pub fn render(build: &str, a: &Answers) -> String {
             _ => None,
         })
         .collect();
-    let mut s = String::from("format = 1\n\n[accounts]\n");
+    let mut s = format!(
+        "format = {}\n\n[accounts]\n",
+        crate::commands::version::CONFIG_FORMAT
+    );
     for role in ["build", "driver"] {
         let mut t = toml::Table::new();
         for field in ["user", "home"] {

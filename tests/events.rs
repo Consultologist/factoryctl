@@ -38,9 +38,24 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![],
+                request_bytes: None,
+                send_buffer: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl"}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl)",
+        ),
+        (
+            "session_started_rulings",
+            Event::SessionStarted {
+                area: "07".into(),
+                session: 3,
+                log: "logs/area-07-x.jsonl".into(),
+                folder_links: vec![],
+                request_bytes: Some(4210),
+                send_buffer: Some(393216),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","request_bytes":4210,"send_buffer":393216}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), with the owner's unread rulings (a 4210-byte request, send buffer 393216)",
         ),
         (
             "session_started_folder_links",
@@ -49,6 +64,8 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
                 session: 3,
                 log: "logs/area-07-x.jsonl".into(),
                 folder_links: vec![".venv/lib64".into(), "web/dist".into()],
+                request_bytes: None,
+                send_buffer: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_started","area":"07","session":3,"log":"logs/area-07-x.jsonl","folder_links":[".venv/lib64","web/dist"]}"#,
             "2026-11-23 10:15:00Z  area 07: session 3 started (logs/area-07-x.jsonl), folder links accepted: .venv/lib64, web/dist",
@@ -139,6 +156,91 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             "2026-11-23 10:15:00Z  area 07: 3 more sessions granted",
         ),
         (
+            "session_wait_started",
+            Event::SessionWaitStarted {
+                area: "07".into(),
+                session: 3,
+                why: WaitWhy::UsageLimit,
+                counted: false,
+                kind: Some("seven_day".into()),
+                until: Some("2026-11-23T21:02:00Z".into()),
+                left_minutes: 11460,
+                detail: String::new(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_started","area":"07","session":3,"why":"usage_limit","counted":false,"kind":"seven_day","until":"2026-11-23T21:02:00Z","left_minutes":11460}"#,
+            "2026-11-23 10:15:00Z  area 07: session 3 ended on usage_limit (seven_day), not counted; waiting until 2026-11-23T21:02:00Z, 191 h of the area's waiting left",
+        ),
+        (
+            "session_wait_started_service",
+            Event::SessionWaitStarted {
+                area: "07".into(),
+                session: 4,
+                why: WaitWhy::Service,
+                counted: true,
+                kind: None,
+                until: None,
+                left_minutes: 75,
+                detail: String::new(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_started","area":"07","session":4,"why":"service","counted":true,"left_minutes":75}"#,
+            "2026-11-23 10:15:00Z  area 07: session 4 ended on service, counted; waiting, 1 h 15 min of the area's waiting left",
+        ),
+        // 0.2.0, Task 15: a GitHub outage the driver met itself, with what failed.
+        (
+            "session_wait_started_github",
+            Event::SessionWaitStarted {
+                area: "07".into(),
+                session: 2,
+                why: WaitWhy::Github,
+                counted: true,
+                kind: None,
+                until: Some("2026-11-23T10:30:00Z".into()),
+                left_minutes: 45,
+                detail: "finding the issue of area 07: GitHub: Bad Gateway (HTTP 502)".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_started","area":"07","session":2,"why":"github","counted":true,"until":"2026-11-23T10:30:00Z","left_minutes":45,"detail":"finding the issue of area 07: GitHub: Bad Gateway (HTTP 502)"}"#,
+            "2026-11-23 10:15:00Z  area 07: GitHub could not be reached or was busy: finding the issue of area 07: GitHub: Bad Gateway (HTTP 502); waiting until 2026-11-23T10:30:00Z, 45 min of the area's waiting left",
+        ),
+        (
+            "session_wait_ended",
+            Event::SessionWaitEnded {
+                area: "07".into(),
+                why: WaitWhy::Account,
+                notice_missed: false,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_ended","area":"07","why":"account"}"#,
+            "2026-11-23 10:15:00Z  area 07: the wait after account is over",
+        ),
+        (
+            "session_wait_ended_missed",
+            Event::SessionWaitEnded {
+                area: "07".into(),
+                why: WaitWhy::Github,
+                notice_missed: true,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"session_wait_ended","area":"07","why":"github","notice_missed":true}"#,
+            "2026-11-23 10:15:00Z  area 07: the wait after github is over (its start could not be notified)",
+        ),
+        (
+            "wait_granted",
+            Event::WaitGranted {
+                area: "07".into(),
+                hours: 24,
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"wait_granted","area":"07","hours":24}"#,
+            "2026-11-23 10:15:00Z  area 07: 24 more hours of waiting on limits granted",
+        ),
+        (
+            "run_ended_wait_used_up",
+            Event::RunEnded {
+                exit_code: 4,
+                reason: RunEndReason::WaitUsedUp,
+                detail: "area 07: used up".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"run_ended","exit_code":4,"reason":"wait_used_up","detail":"area 07: used up"}"#,
+            "2026-11-23 10:15:00Z  run ended, exit 4, wait_used_up: area 07: used up",
+        ),
+        (
             "config_accept_requested",
             Event::ConfigAcceptRequested {},
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accept_requested"}"#,
@@ -171,6 +273,15 @@ fn event_json_shape() {
     }
 }
 
+/// Task 17: `user_manager`'s advice names both fixes.
+#[test]
+fn user_manager_advice() {
+    let a = OwnerReason::UserManager.advice();
+    assert!(a.contains("sudo loginctl disable-linger"), "{a}");
+    assert!(a.contains("sudo loginctl terminate-user"), "{a}");
+    assert!(a.contains("log out"), "{a}");
+}
+
 #[test]
 fn reason_words() {
     let owner = [
@@ -184,12 +295,30 @@ fn reason_words() {
         (OwnerReason::StrayProcess, "stray_process"),
         (OwnerReason::Config, "config"),
         (OwnerReason::GithubError, "github_error"),
+        (OwnerReason::UserManager, "user_manager"),
+        (OwnerReason::CommentsChanged, "comments_changed"),
+        (OwnerReason::NoReceipt, "no_receipt"),
+        (OwnerReason::IssueAmbiguous, "issue_ambiguous"),
+        (OwnerReason::ClaudeAccount, "claude_account"),
+        (OwnerReason::SessionFailing, "session_failing"),
     ];
     for (r, w) in owner {
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             format!("\"{w}\""),
             "{w}"
+        );
+    }
+    for (r, w) in [
+        (WaitWhy::UsageLimit, "usage_limit"),
+        (WaitWhy::Service, "service"),
+        (WaitWhy::Account, "account"),
+        (WaitWhy::Github, "github"),
+    ] {
+        assert_eq!(serde_json::to_string(&r).unwrap(), format!("\"{w}\""));
+        assert_eq!(
+            serde_json::from_str::<WaitWhy>(&format!("\"{w}\"")).unwrap(),
+            r
         );
     }
     let wait = [
@@ -214,6 +343,7 @@ fn reason_words() {
         (RunEndReason::StopArea, "stop_area"),
         (RunEndReason::Owner, "owner"),
         (RunEndReason::SessionsUsedUp, "sessions_used_up"),
+        (RunEndReason::WaitUsedUp, "wait_used_up"),
         (RunEndReason::Setup, "setup"),
     ];
     for (r, w) in end {
@@ -226,7 +356,10 @@ fn reason_words() {
     let s = [
         (SessionEndReason::Finished, "finished"),
         (SessionEndReason::UsageLimit, "usage_limit"),
+        (SessionEndReason::Service, "service"),
+        (SessionEndReason::Account, "account"),
         (SessionEndReason::Failed, "failed"),
+        (SessionEndReason::Aborted, "aborted"),
     ];
     for (r, w) in s {
         assert_eq!(
@@ -334,11 +467,89 @@ fn advice_names_the_full_commands() {
         "{}",
         OwnerReason::ConfigChanged.advice()
     );
+    // Only tested versions run: the advice names the install line, never `accept claude-version`.
+    let advice = OwnerReason::ClaudeVersion.advice();
     assert!(
-        OwnerReason::ClaudeVersion
+        advice.contains(
+            "`sudo apt install claude-code=<version>` then `sudo apt-mark hold claude-code`"
+        ) && !advice.contains("accept claude-version"),
+        "{advice}"
+    );
+}
+
+/// One build per server in this release: the reason `run` stops with when a second config is
+/// installed, and its advice.
+#[test]
+fn several_builds_reason() {
+    let r: OwnerReason = serde_json::from_str("\"several_builds\"").unwrap();
+    assert_eq!(r, OwnerReason::SeveralBuilds);
+    assert_eq!(serde_json::to_string(&r).unwrap(), "\"several_builds\"");
+    let a = r.advice();
+    assert!(
+        a.contains("one build per server in this release")
+            && a.contains("move the others out of /etc/factoryctl/builds"),
+        "{a}"
+    );
+}
+
+/// 0.2.0, Task 14: the three new events, their JSON and their text; each is notified.
+#[test]
+fn comment_events() {
+    use factoryctl::events::{Envelope, Event, render_text};
+    use factoryctl::notify::notifies;
+    let rows = [
+        (
+            Event::CommentsUpdated {
+                area: "07".into(),
+                ids: vec![101, 102],
+            },
+            r#""event":"comments_updated","area":"07","ids":[101,102]"#,
+            "area 07: you edited comments 101, 102: unread until a session reads them",
+        ),
+        (
+            Event::CommentsAccepted {
+                area: "07".into(),
+                ids: vec!["101".into(), "D1".into(), "#47->#49".into()],
+            },
+            r##""event":"comments_accepted","area":"07","ids":["101","D1","#47->#49"]"##,
+            "area 07: comment changes accepted: 101, D1, #47->#49",
+        ),
+        (
+            Event::RulingsAfterMerge {
+                area: "07".into(),
+                ids: vec![102],
+                detail: String::new(),
+            },
+            r#""event":"rulings_after_merge","area":"07","ids":[102]}"#,
+            "area 07: built, but comment 102 was not read by a session",
+        ),
+    ];
+    for (event, json, text) in rows {
+        let env = Envelope {
+            format: 1,
+            time: "2026-12-01T10:00:00Z".into(),
+            build: "m39".into(),
+            run: "2026-12-01T09:00:00Z".into(),
+            event: event.clone(),
+        };
+        let line = serde_json::to_string(&env).unwrap();
+        assert!(line.contains(json), "{line}");
+        assert_eq!(serde_json::from_str::<Envelope>(&line).unwrap(), env);
+        assert!(render_text(&env).contains(text), "{}", render_text(&env));
+        assert!(notifies(&event), "{line}");
+    }
+    for r in [
+        OwnerReason::CommentsChanged,
+        OwnerReason::NoReceipt,
+        OwnerReason::IssueAmbiguous,
+        OwnerReason::ClaudeAccount,
+        OwnerReason::SessionFailing,
+    ] {
+        assert!(!r.advice().is_empty(), "{r:?}");
+    }
+    assert!(
+        OwnerReason::CommentsChanged
             .advice()
-            .contains("`sudo factoryctl accept claude-version <build>`"),
-        "{}",
-        OwnerReason::ClaudeVersion.advice()
+            .contains("accept comments")
     );
 }

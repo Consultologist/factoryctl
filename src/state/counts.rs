@@ -1,5 +1,8 @@
 //! `sessions.toml`: sessions used and granted per area, across runs.
-//! `[areas."<id>"]` with `used = n` and `granted = m`; either key may be omitted when 0.
+//! `[areas."<id>"]` with `used = n` and `granted = m`; either key may be omitted when 0. From
+//! 0.2.0 (Task 11) also `waited_minutes` (the minutes charged to waits on usage limits, outages
+//! and sign-in retries) and `wait_granted_minutes` (`grant wait`'s minutes), each omitted when 0,
+//! so a 0.1.0 file still loads.
 
 use super::{StateError, StatePaths, write_atomic};
 use nix::fcntl::{Flock, FlockArg};
@@ -15,6 +18,14 @@ struct AreaCounts {
     used: u32,
     #[serde(default)]
     granted: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    waited_minutes: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    wait_granted_minutes: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -80,6 +91,41 @@ impl Counts {
     pub fn grant(&mut self, area: &str, n: u32) {
         let a = self.areas.entry(area.to_string()).or_default();
         a.granted = a.granted.saturating_add(n);
+    }
+
+    /// A session that is not counted after all (0.2.0, Task 11): `used` less one, never below 0.
+    pub fn refund_session(&mut self, area: &str) {
+        let a = self.areas.entry(area.to_string()).or_default();
+        a.used = a.used.saturating_sub(1);
+    }
+
+    /// The minutes charged to `area`'s waits, across runs.
+    pub fn waited_minutes(&self, area: &str) -> u32 {
+        self.areas.get(area).map_or(0, |a| a.waited_minutes)
+    }
+
+    /// The minutes `grant wait` gave `area`, across runs.
+    pub fn wait_granted_minutes(&self, area: &str) -> u32 {
+        self.areas.get(area).map_or(0, |a| a.wait_granted_minutes)
+    }
+
+    /// Charges `minutes` to `area`'s waits (with saturation).
+    pub fn charge_wait(&mut self, area: &str, minutes: u32) {
+        let a = self.areas.entry(area.to_string()).or_default();
+        a.waited_minutes = a.waited_minutes.saturating_add(minutes);
+    }
+
+    /// Adds `minutes` to what `area` may wait (with saturation).
+    pub fn grant_wait(&mut self, area: &str, minutes: u32) {
+        let a = self.areas.entry(area.to_string()).or_default();
+        a.wait_granted_minutes = a.wait_granted_minutes.saturating_add(minutes);
+    }
+
+    /// What `area` may still wait, in minutes: `cap_hours × 60 + wait_granted_minutes −
+    /// waited_minutes`, never below 0.
+    pub fn wait_left(&self, area: &str, cap_hours: u32) -> u64 {
+        (u64::from(cap_hours) * 60 + u64::from(self.wait_granted_minutes(area)))
+            .saturating_sub(u64::from(self.waited_minutes(area)))
     }
 
     /// `used < max + granted`

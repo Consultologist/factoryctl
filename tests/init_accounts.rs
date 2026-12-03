@@ -122,9 +122,9 @@ fn run(sys: &Fake, answers: Option<&str>) -> (Result<(), String>, String) {
     let r = match answers {
         Some(a) => {
             let mut cur = Cursor::new(a.as_bytes().to_vec());
-            init_accounts(sys, &cfg, &mut Confirm::Ask(&mut cur), &mut out)
+            init_accounts(sys, &cfg, &[], &mut Confirm::Ask(&mut cur), &mut out)
         }
-        None => init_accounts(sys, &cfg, &mut Confirm::NoTerminal, &mut out),
+        None => init_accounts(sys, &cfg, &[], &mut Confirm::NoTerminal, &mut out),
     };
     (r, String::from_utf8(out).unwrap())
 }
@@ -429,4 +429,55 @@ fn join_of_an_existing_driver_says_to_restart_its_user_manager() {
     let (r, out) = run(&f, None);
     r.unwrap();
     assert!(!out.contains("user manager"), "{out}");
+}
+
+/// E3: `check_pair` across every config (read when several builds return): an account that is
+/// a driver user in one config and the build user in another, or a build user shared by two,
+/// is refused before anything changes; distinct accounts and a shared driver user are not.
+#[test]
+fn accounts_across_configs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build_declared(tmp.path());
+    let other = |build: &str, driver: &str| {
+        let mut c = cfg.clone();
+        c.name = "par".into();
+        c.build_user = build.into();
+        c.driver_user = driver.into();
+        c
+    };
+    let rows = [
+        ("distinct accounts", other("builder2", "driver2"), None),
+        ("a shared driver user", other("builder2", "driver"), None),
+        (
+            "this driver is par's build user",
+            other("driver", "driver2"),
+            Some("driver is the driver user of m39 and the build user of par"),
+        ),
+        (
+            "this build user is par's driver user",
+            other("builder2", "builder"),
+            Some("builder is the build user of m39 and the driver user of par"),
+        ),
+        (
+            "a shared build user",
+            other("builder", "driver2"),
+            Some("builder is the build user of both m39 and par"),
+        ),
+    ];
+    for (name, o, want) in rows {
+        let f = Fake::done();
+        let mut out = Vec::new();
+        let r = init_accounts(&f, &cfg, &[o], &mut Confirm::NoTerminal, &mut out);
+        match (r, want) {
+            (Ok(()), None) => {}
+            (Err(e), Some(w)) => {
+                assert!(
+                    e.contains(w) && e.contains("Nothing was changed"),
+                    "{name}: {e}"
+                );
+                assert!(f.calls().is_empty(), "{name}: {:?}", f.calls());
+            }
+            (r, _) => panic!("{name}: got {r:?}"),
+        }
+    }
 }

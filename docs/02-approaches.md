@@ -62,3 +62,17 @@ considered: an `apt.` subdomain (first proposed), `repo.consultologist.ai/apt/`,
 **Proposed:** `gh api` as a child process for the first version: parity with M39, and no secret
 ever passes through factoryctl's own code. Both use REST only: `gh`'s GraphQL commands fail on
 repositories that still carry Projects (classic) data (`gh pr edit`, `gh issue close`).
+
+**The one exception (Decided, the owner, 2026-12-01; 0.2.0):** whether the owner's rulings were
+changed by someone else is read with one read-only GraphQL query, `COMMENTS_QUERY`
+(`src/github/comments.rs`), through `gh api graphql`: REST names no editor of a comment and keeps no
+record of who deleted one, and GraphQL's `userContentEdits` and `CommentDeletedEvent` do
+([github-notes](../reference/github-notes.md#comments-edits-and-deletions-2026-12-01)). It is the
+only GraphQL factoryctl sends: the `Gh` trait has `comments_page` for that query alone, never a
+general GraphQL call. Every other call stays REST. A call moves only when GraphQL gives a safety
+check something REST cannot, as here: GraphQL's `PullRequestChangedFile` has only the new path of a
+renamed file (gate rule 5 needs the old one too), it has no whole file tree with a `truncated` mark
+(the tamper check) and no field for the repository's Actions workflow permissions, and some of its
+failures come as HTTP 200, or as data and errors together (both seen), so each call would need new
+fail-closed rules. The query's answer is a failed read when it holds any `errors`, whatever else it
+holds and whatever `gh`'s exit code.

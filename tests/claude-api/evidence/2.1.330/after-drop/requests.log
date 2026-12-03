@@ -1,0 +1,34 @@
+0.6s GET /api/claude_code/settings
+0.6s GET /api/claude_code/policy_limits
+0.7s POST /api/eval/sdk-zAZezfDKGoZuXXKe
+0.8s GET /api/claude_cli/bootstrap
+0.8s GET /api/directory/server-urls
+0.9s POST /v1/messages #1 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+1.0s POST /v1/messages #2 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+1.5s POST /v1/messages #3 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+2.7s POST /v1/messages #4 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+5.0s POST /v1/messages #5 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+9.1s POST /v1/messages #6 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+10.6s POST /api/event_logging/v2/batch
+11.2s POST /api/event_logging/v2/batch
+13.2s POST /api/event_logging/v2/batch
+17.2s POST /v1/messages #7 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+17.8s POST /api/event_logging/v2/batch
+25.8s POST /api/event_logging/v2/batch
+27.2s POST /api/event_logging/v2/batch
+36.2s POST /v1/messages #8 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+38.4s POST /api/event_logging/v2/batch
+46.2s POST /api/event_logging/v2/batch
+75.1s POST /v1/messages #9 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+85.1s POST /api/event_logging/v2/batch
+85.7s POST /api/event_logging/v2/batch
+87.7s POST /api/event_logging/v2/batch
+92.3s POST /api/event_logging/v2/batch
+100.3s POST /api/event_logging/v2/batch
+109.6s POST /v1/messages #10 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+112.9s POST /api/event_logging/v2/batch
+119.6s POST /api/event_logging/v2/batch
+130.9s POST /api/event_logging/v2/batch
+148.5s POST /v1/messages #11 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+181.1s POST /v1/messages #12 mode=after1 drop model=claude-sonnet-5-5 auth=bearer
+181.1s POST /api/event_logging/v2/batch

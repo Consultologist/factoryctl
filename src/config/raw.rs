@@ -64,6 +64,7 @@ pub struct RawLabels {
 #[serde(deny_unknown_fields)]
 pub struct RawGate {
     pub owner: String,
+    pub session_account: String,
     pub required_checks: Vec<String>,
     pub accepted_conclusions: Vec<String>,
     pub merge_method: RawMergeMethod,
@@ -116,6 +117,7 @@ pub struct RawGuard {
 pub struct RawSessions {
     pub max_sessions: u32,
     pub wait_minutes: u32,
+    pub limit_wait_hours: u32,
     pub claude_args: Vec<String>,
 }
 
@@ -165,4 +167,8 @@ pub struct RawHome {
     pub deploy_keys: BTreeMap<String, String>,
     /// `~/` target in the home -> absolute source.
     pub read_only_binds: BTreeMap<String, String>,
+    /// The root-owned folder of Playwright's browsers, set as `PLAYWRIGHT_BROWSERS_PATH` in the
+    /// session's unit; absent: the variable is not set.
+    #[serde(default)]
+    pub playwright_browsers_path: Option<String>,
 }

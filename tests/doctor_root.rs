@@ -29,6 +29,9 @@ struct RootRunner {
     gpg: Option<Ran>,
     homedirs: Mutex<Vec<PathBuf>>,
     key: PathBuf,
+    /// `sshd -T -C <spec>` for the build user, answered by the first entry, newest first, whose
+    /// text is a prefix of the spec: one answer serves every port and listening address.
+    sshd_c: Vec<(String, Ran)>,
 }
 
 impl Runner for RootRunner {
@@ -51,6 +54,19 @@ impl Runner for RootRunner {
                 .gpg
                 .clone()
                 .ok_or_else(|| "no gpg scripted".to_string());
+        }
+        if argv.len() == 4
+            && argv[..3] == ["/usr/sbin/sshd", "-T", "-C"]
+            && argv[3].starts_with("user=builder,")
+        {
+            self.inner.calls.lock().unwrap().push(argv.join(" "));
+            return self
+                .sshd_c
+                .iter()
+                .rev()
+                .find(|(prefix, _)| argv[3].starts_with(prefix.as_str()))
+                .map(|(_, ran)| ran.clone())
+                .ok_or_else(|| format!("no sshd answer for {}", argv[3]));
         }
         self.inner.run(argv)
     }
@@ -77,9 +93,15 @@ fn drivers_group_is_mine(mut users: FakeUsers) -> FakeUsers {
     users
 }
 
+/// `sshd -T` in sshd's own format (OpenSSH 10.2, Ubuntu 26.04): one listening address, the
+/// admin, and the driver user from localhost only.
 fn sshd_t() -> &'static str {
-    "port 22\nauthenticationmethods publickey,keyboard-interactive\nallowusers driver@127.0.0.1\nallowusers builder@localhost\n"
+    "port 22\nlistenaddress 0.0.0.0:22\nauthenticationmethods publickey,keyboard-interactive\nallowusers admin\nallowusers driver@127.0.0.1\nallowusers driver@::1\n"
 }
+
+/// `sshd -T -C` for the build user on a healthy server: the same `AllowUsers`, which does not
+/// name it.
+const BUILDER_TURNED_AWAY: &str = "port 22\nauthorizedkeysfile .ssh/authorized_keys\nallowusers admin\nallowusers driver@127.0.0.1\nallowusers driver@::1\n";
 
 fn gpg_line(expiry: &str) -> String {
     format!(
@@ -108,6 +130,7 @@ impl World {
                 gpg: None,
                 homedirs: Mutex::new(Vec::new()),
                 key,
+                sshd_c: vec![("user=builder,".to_string(), ok(BUILDER_TURNED_AWAY))],
             },
             now,
         };
@@ -122,19 +145,34 @@ impl World {
                 1,
                 &format!("User {u} is not allowed to run sudo on host.\n"),
             );
-            w.runner.inner.answer(
-                &format!("/usr/sbin/sshd -T -C user={u},addr=127.0.0.1,host=localhost"),
-                0,
-                "authorizedkeysfile /etc/ssh/authorized_keys/%u\n",
-            );
         }
+        w.runner.inner.answer(
+            "/usr/sbin/sshd -T -C user=driver,addr=127.0.0.1,host=localhost",
+            0,
+            "authorizedkeysfile /etc/ssh/authorized_keys/%u\n",
+        );
         // Every program the root half runs is checked before it runs: root-owned stand-ins.
         for tool in ["/usr/sbin/sshd", "/usr/bin/sudo", "/usr/bin/gpg"] {
             w.file(tool, "\x7fELF", 0o755);
         }
         w.runner.inner.answer("/usr/sbin/sshd -T", 0, sshd_t());
         w.file(
-            "/etc/ssh/authorized_keys/builder",
+            "/etc/ssh/sshd_config",
+            "Include /etc/ssh/sshd_config.d/*.conf\nKbdInteractiveAuthentication no\nUsePAM yes\n",
+            0o644,
+        );
+        w.file(
+            "/etc/ssh/sshd_config.d/04-driver-local.conf",
+            "Match User driver Address 127.0.0.1,::1\n    AuthorizedKeysFile /etc/ssh/authorized_keys/%u\n    AuthenticationMethods publickey\n",
+            0o644,
+        );
+        w.file(
+            "/etc/ssh/sshd_config.d/10-allow-users.conf",
+            "AllowUsers admin driver@127.0.0.1 driver@::1\n",
+            0o644,
+        );
+        w.file(
+            "/etc/ssh/authorized_keys/driver",
             "ssh-ed25519 AAAA\n",
             0o644,
         );
@@ -424,42 +462,376 @@ fn cloud_init_rule_warns() {
     assert!(lines[0].contains("sudo rm /etc/sudoers.d/90-cloud-init-users"));
 }
 
+/// The build user's `sshd -T -C` answer, for every evaluation whose spec starts with `prefix`.
+fn builder_answer(w: &mut World, prefix: &str, stdout: &str) {
+    w.runner
+        .sshd_c
+        .push((format!("user=builder,{prefix}"), ok(stdout)));
+}
+
 #[test]
-fn ssh_missing_warns() {
+fn ssh_missing_passes_saying_so() {
     let w = World::new();
     fs::remove_file(w.at("/usr/sbin/sshd")).unwrap();
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
-    assert_eq!(lines_of(&out, "ssh"), ["! ssh: sshd is not installed"]);
+    let lines = lines_of(&out, "ssh");
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].starts_with("✓ ssh: sshd is not installed"),
+        "{out}"
+    );
 }
 
+/// The build user is evaluated at 127.0.0.1, ::1 and an outside address, each with the local
+/// port and address of every listening pair `sshd -T` names (R1-1, R1-5, R4-6).
 #[test]
-fn ssh_allowusers_any_host_warns() {
+fn ssh_builder_evaluated_at_every_address_and_pair() {
     let mut w = World::new();
     w.runner.inner.answer(
         "/usr/sbin/sshd -T",
         0,
-        "authenticationmethods publickey,keyboard-interactive\nallowusers driver@127.0.0.1\nallowusers builder\n",
+        "port 22\nport 2222\nlistenaddress [::]:22\nlistenaddress 0.0.0.0:2222\nauthenticationmethods publickey,keyboard-interactive\nallowusers admin\nallowusers driver@127.0.0.1\n",
+    );
+    let (out, failed) = w.rows();
+    assert!(!failed, "{out}");
+    let mut calls: Vec<String> = w
+        .runner
+        .inner
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("/usr/sbin/sshd -T -C user=builder,"))
+        .collect();
+    calls.sort();
+    let mut want: Vec<String> = Vec::new();
+    for (addr, host) in [
+        ("127.0.0.1", "localhost"),
+        ("::1", "localhost"),
+        ("192.0.2.1", "example.invalid"),
+    ] {
+        for (laddr, lport) in [("::", "22"), ("0.0.0.0", "2222")] {
+            want.push(format!(
+                "/usr/sbin/sshd -T -C user=builder,addr={addr},host={host},lport={lport},laddr={laddr}"
+            ));
+        }
+    }
+    want.sort();
+    assert_eq!(calls, want);
+    assert!(lines_of(&out, "ssh")[0].starts_with("✓ ssh"), "{out}");
+}
+
+/// The `ssh` row's table for the build user (decision 3, 2026-12-01): it passes only when every
+/// answer has an `allowusers` in which no entry's user part matches the build user, or a
+/// `denyusers` entry naming it with no host part or host `*`. Answers are made up in `sshd -T`'s
+/// real format (OpenSSH 10.2: one `allowusers` line per entry).
+#[test]
+fn doctor_ssh_rows() {
+    // (what, the prefix of the specs answered, the answer, passes, a text the ✗ line holds)
+    let table: &[(&str, &str, &str, bool, &str)] = &[
+        ("healthy", "", BUILDER_TURNED_AWAY, true, ""),
+        (
+            "a leftover builder@::1",
+            "",
+            "allowusers admin\nallowusers driver@127.0.0.1\nallowusers builder@::1\n",
+            false,
+            "allowusers builder@::1",
+        ),
+        (
+            "Match Address ::1 holding AllowUsers builder",
+            "addr=::1,",
+            "allowusers builder\n",
+            false,
+            "allowusers builder",
+        ),
+        (
+            "DenyUsers builder@127.0.0.1 alone",
+            "",
+            "denyusers builder@127.0.0.1\n",
+            false,
+            "denyusers builder@127.0.0.1",
+        ),
+        ("DenyUsers builder", "", "denyusers builder\n", true, ""),
+        ("DenyUsers builder@*", "", "denyusers builder@*\n", true, ""),
+        ("DenyUsers by a pattern", "", "denyusers b*\n", true, ""),
+        (
+            "DenyUsers builder with a matching AllowUsers",
+            "",
+            "allowusers builder\ndenyusers builder\n",
+            true,
+            "",
+        ),
+        (
+            "neither AllowUsers nor DenyUsers",
+            "",
+            "port 22\n",
+            false,
+            "neither AllowUsers nor a DenyUsers",
+        ),
+        (
+            "DenyUsers of someone else only",
+            "",
+            "denyusers other\n",
+            false,
+            "neither AllowUsers nor a DenyUsers",
+        ),
+        (
+            "an entry for any user, from a CIDR",
+            "",
+            "allowusers admin\nallowusers *@10.0.0.0/8\n",
+            false,
+            "allowusers *@10.0.0.0/8",
+        ),
+        (
+            "a ? pattern",
+            "",
+            "allowusers build?r@127.0.0.1\n",
+            false,
+            "allowusers build?r@127.0.0.1",
+        ),
+        (
+            "the name in another letter case",
+            "",
+            "allowusers Builder@127.0.0.1\n",
+            false,
+            "allowusers Builder@127.0.0.1",
+        ),
+        (
+            "only from outside",
+            "addr=192.0.2.1,",
+            "allowusers builder@192.0.2.1\n",
+            false,
+            "allowusers builder@192.0.2.1",
+        ),
+        (
+            "only at one listening pair",
+            "addr=127.0.0.1,host=localhost,lport=22,laddr=0.0.0.0",
+            "allowusers *\n",
+            false,
+            "allowusers *",
+        ),
+    ];
+    for (what, prefix, answer, passes, says) in table {
+        let mut w = World::new();
+        builder_answer(&mut w, prefix, answer);
+        let (out, failed) = w.rows();
+        let lines = lines_of(&out, "ssh");
+        if *passes {
+            assert!(!failed, "{what}: {out}");
+            assert_eq!(lines.len(), 1, "{what}: {lines:?}");
+            assert!(lines[0].starts_with("✓ ssh"), "{what}: {lines:?}");
+        } else {
+            assert!(failed, "{what}: {out}");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("✗ ssh: ") && l.contains(says) && l.contains("builder")),
+                "{what}: {lines:?}"
+            );
+        }
+    }
+}
+
+/// `sshd -T -C` that cannot be run, or exits other than 0, leaves the build user unproven.
+#[test]
+fn ssh_builder_unproven_when_sshd_fails() {
+    let mut w = World::new();
+    w.runner.sshd_c.push((
+        "user=builder,addr=::1,".to_string(),
+        Ran {
+            code: Some(255),
+            stdout: String::new(),
+            stderr: "Bad Match condition\n".to_string(),
+        },
+    ));
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    let lines = lines_of(&out, "ssh");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("✗ ssh: ") && l.contains("exited 255: Bad Match condition")),
+        "{lines:?}"
+    );
+    // Plain `sshd -T` failing: no listening pair, nothing proved.
+    let mut w = World::new();
+    w.runner.inner.error("/usr/sbin/sshd -T", "cannot run");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert!(
+        lines_of(&out, "ssh")
+            .iter()
+            .any(|l| l.starts_with("✗ ssh: ")),
+        "{out}"
+    );
+}
+
+/// A `Match` on a criterion `sshd -T -C` cannot evaluate here fails (R4-6); `-T -C user=`
+/// resolves the user's real groups, so `Group` is evaluated.
+#[test]
+fn ssh_match_criteria() {
+    for (block, passes) in [
+        ("Match User admin\n    X11Forwarding no\n", true),
+        ("Match Group sudo\n    X11Forwarding no\n", true),
+        (
+            "Match LocalPort 22 LocalAddress 0.0.0.0\n    X11Forwarding no\n",
+            true,
+        ),
+        ("Match Host localhost\n    X11Forwarding no\n", true),
+        ("Match All\n    X11Forwarding no\n", true),
+        (
+            "match user=admin address=127.0.0.1\n    X11Forwarding no\n",
+            true,
+        ),
+        ("Match RDomain other\n    AllowUsers builder\n", false),
+        (
+            "Match User admin Version OpenSSH*\n    X11Forwarding no\n",
+            false,
+        ),
+        ("Match Invalid-User\n    X11Forwarding no\n", false),
+        ("  MATCH=PAMServiceName other\n", false),
+    ] {
+        let w = World::new();
+        w.file("/etc/ssh/sshd_config.d/20-extra.conf", block, 0o644);
+        let (out, failed) = w.rows();
+        let lines = lines_of(&out, "ssh");
+        if passes {
+            assert!(!failed, "{block}: {out}");
+        } else {
+            assert!(failed, "{block}: {out}");
+            assert!(
+                lines.iter().any(|l| l.starts_with("✗ ssh: ")
+                    && l.contains("/etc/ssh/sshd_config.d/20-extra.conf line ")
+                    && l.contains("builder")),
+                "{block}: {lines:?}"
+            );
+        }
+    }
+}
+
+/// A `Match` block that sets `AllowUsers` or `DenyUsers` on an address or host doctor does not
+/// evaluate cannot be proved by evaluation: it fails, unless its `User` list cannot name the
+/// build user.
+#[test]
+fn ssh_match_on_an_unevaluated_address() {
+    for (block, passes) in [
+        ("Match Address 10.0.0.0/8\n    AllowUsers builder\n", false),
+        ("Match Host *.example.com\n    DenyUsers nobody\n", false),
+        ("Match LocalAddress 203.0.113.5\n    AllowUsers *\n", false),
+        ("Match Address ::1,127.0.0.1\n    AllowUsers admin\n", true),
+        (
+            "Match User admin Address 10.0.0.0/8\n    AllowUsers admin\n",
+            true,
+        ),
+        (
+            "Match User !admin Address 10.0.0.0/8\n    AllowUsers admin\n",
+            false,
+        ),
+        ("Match Address 10.0.0.0/8\n    X11Forwarding no\n", true),
+    ] {
+        let w = World::new();
+        w.file("/etc/ssh/sshd_config.d/20-extra.conf", block, 0o644);
+        let (out, failed) = w.rows();
+        assert_eq!(failed, !passes, "{block}: {out}");
+        if !passes {
+            assert!(
+                lines_of(&out, "ssh")
+                    .iter()
+                    .any(|l| l.contains("20-extra.conf line 1") && l.contains("builder")),
+                "{block}: {out}"
+            );
+        }
+    }
+}
+
+/// Only the standard `Include` of `sshd_config.d/*.conf` is followed; any other leaves the
+/// `Match` blocks unread, and fails.
+#[test]
+fn ssh_include_elsewhere_fails() {
+    let w = World::new();
+    w.file(
+        "/etc/ssh/sshd_config",
+        "Include /etc/ssh/sshd_config.d/*.conf\nInclude /etc/ssh/other/*.conf\n",
+        0o644,
+    );
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert!(
+        lines_of(&out, "ssh")
+            .iter()
+            .any(|l| l
+                .starts_with("✗ ssh: /etc/ssh/sshd_config line 2: Include /etc/ssh/other/*.conf")),
+        "{out}"
+    );
+    // A configuration file someone else could have written is not trusted.
+    let w = World::new();
+    w.chmod("/etc/ssh/sshd_config.d/10-allow-users.conf", 0o666);
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert!(out.contains("10-allow-users.conf is writable"), "{out}");
+}
+
+/// When denial is proved the build user's key file is not checked: one left there is a `!`
+/// naming the line that removes it.
+#[test]
+fn ssh_builder_key_file_left_warns_with_rm() {
+    let w = World::new();
+    w.file(
+        "/etc/ssh/authorized_keys/builder",
+        "ssh-ed25519 AAAA\n",
+        0o666,
     );
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
     let lines = lines_of(&out, "ssh");
-    assert_eq!(lines.len(), 1, "{out}");
-    assert!(lines[0].starts_with("! ssh: "), "{out}");
-    assert!(lines[0].contains("allowusers builder"), "{out}");
-    assert!(lines[0].contains("builder@127.0.0.1"), "{out}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("! ssh: "), "{lines:?}");
+    assert!(
+        lines[0].contains("sudo rm -f /etc/ssh/authorized_keys/builder"),
+        "{lines:?}"
+    );
 }
 
+/// The driver user: today's checks, and `@127.0.0.1`, `@::1` and `@localhost` with no warning.
 #[test]
-fn ssh_no_allowusers_warns_for_each_user() {
+fn ssh_driver_from_localhost_only() {
     let mut w = World::new();
     w.runner.inner.answer(
         "/usr/sbin/sshd -T",
         0,
-        "authenticationmethods publickey,keyboard-interactive\n",
+        "listenaddress 0.0.0.0:22\nauthenticationmethods publickey,keyboard-interactive\nallowusers admin driver@127.0.0.1 driver@::1 driver@localhost\n",
     );
     let lines = w.row("ssh");
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("✓ ssh"), "{lines:?}");
+
+    w.runner.inner.answer(
+        "/usr/sbin/sshd -T",
+        0,
+        "listenaddress 0.0.0.0:22\nauthenticationmethods publickey,keyboard-interactive\nallowusers admin\nallowusers driver\n",
+    );
+    let (out, failed) = w.rows();
+    assert!(!failed, "a driver warning only: {out}");
+    let lines = lines_of(&out, "ssh");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("! ssh: "), "{lines:?}");
+    assert!(lines[0].contains("allowusers driver "), "{lines:?}");
+    assert!(lines[0].contains("driver@127.0.0.1"), "{lines:?}");
+}
+
+#[test]
+fn ssh_no_allowusers_warns_for_the_driver() {
+    let mut w = World::new();
+    w.runner.inner.answer(
+        "/usr/sbin/sshd -T",
+        0,
+        "listenaddress 0.0.0.0:22\nauthenticationmethods publickey,keyboard-interactive\n",
+    );
+    let lines = w.row("ssh");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("! ssh: sshd has no AllowUsers, so driver"),
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -468,7 +840,7 @@ fn ssh_methods_and_keys_file_warn() {
     w.runner.inner.answer(
         "/usr/sbin/sshd -T",
         0,
-        "authenticationmethods any\nallowusers driver@localhost builder@localhost\n",
+        "listenaddress 0.0.0.0:22\nauthenticationmethods any\nallowusers driver@localhost\n",
     );
     w.runner.inner.answer(
         "/usr/sbin/sshd -T -C user=driver,addr=127.0.0.1,host=localhost",
@@ -492,16 +864,16 @@ fn ssh_methods_and_keys_file_warn() {
 fn ssh_keys_file_link_warns_unfollowed() {
     let w = World::new();
     w.file("/etc/target-file", "x", 0o644);
-    fs::remove_file(w.at("/etc/ssh/authorized_keys/builder")).unwrap();
+    fs::remove_file(w.at("/etc/ssh/authorized_keys/driver")).unwrap();
     symlink(
         w.at("/etc/target-file"),
-        w.at("/etc/ssh/authorized_keys/builder"),
+        w.at("/etc/ssh/authorized_keys/driver"),
     )
     .unwrap();
     let lines = w.row("ssh");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].contains("/etc/ssh/authorized_keys/builder is a link"),
+        lines[0].contains("/etc/ssh/authorized_keys/driver is a link"),
         "{lines:?}"
     );
     assert!(!lines[0].contains("target-file"), "{lines:?}");
@@ -1190,12 +1562,13 @@ fn real_home_under_a_link_not_followed() {
 // ---- a program is checked before it runs ----
 
 /// A program the build user could have replaced (here group-writable) is never run as root:
-/// its row says it was not run (the ssh row stays a warning), and the runner records no call.
+/// its row says it was not run (the ssh row too: the build user is then not proved turned
+/// away), and the runner records no call.
 #[test]
 fn unverified_programs_are_not_run() {
     for (program, row, mark) in [
         ("/usr/bin/sudo", "sudo", "✗"),
-        ("/usr/sbin/sshd", "ssh", "!"),
+        ("/usr/sbin/sshd", "ssh", "✗"),
         ("/usr/bin/gpg", "signing key", "✗"),
     ] {
         let w = World::new();
