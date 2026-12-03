@@ -10,6 +10,10 @@ Installs the built `.deb` in a fresh `ubuntu:26.04` container and checks it row 
   at `/var/lib/factoryctl/x` (so that `rm -r` fails there) and runs one row.
 - `check.sh <deb> upgrade <0.1.0-deb>` installs 0.1.0, then checks that the new `preinst` refuses
   the upgrade while a factoryctl driver or session runs, and lets it through when none does.
+  Its last row, `upgrade_from_0_1_0`, upgrades a fresh 0.1.0 holding a build config, a
+  credentials file, a baseline, a group member and a server-wide
+  `/etc/claude-code/managed-settings.json`: the version must be 0.2.0, all of these unchanged
+  (contents, owners, modes) and `/etc/factoryctl/claude-code` there, `root:root 0755`.
 - `build-0.1.0.sh <out-dir>` builds the 0.1.0 package from the `v0.1.0` tag in a temporary git
   worktree and removes it. A cargo-deb build is not byte-identical to the released one; the rows
   test this build, and its SHA-256 is printed beside the released one for information.

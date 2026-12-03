@@ -47,7 +47,9 @@ signing key: a project holds no key and no write access to it.
   installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, reinstall, remove,
   purge, the folders' modes), so packaging breaks show before a release. A third container installs
   0.1.0, built from the `v0.1.0` tag by `tests/package/build-0.1.0.sh`, and checks that the upgrade
-  is refused while a driver or session runs and works when none does
+  is refused while a driver or session runs and works when none does, and (`upgrade_from_0_1_0`)
+  that a 0.1.0 server's build config, credentials, baseline, group and server-wide
+  `/etc/claude-code/managed-settings.json` come through the upgrade unchanged
 
 ## Releases
 
@@ -292,8 +294,8 @@ repeats this.
 0.2.0 changes what a build's config, its template and the server must hold. A 0.1.0 server that is
 upgraded without these steps is refused, never unguarded: a config 0.2.0 cannot load stops `run`,
 `doctor` and the guard (which then refuses every tool call), and a session is refused by its unit
-or the root step. Do them in this order. Each was checked against this branch's code; what is
-not yet built (the release's own Task 13) is marked.
+or the root step. Do them in this order; each was checked against 0.2.0's code. The release's
+changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats them.
 
 **Before `apt upgrade`** (0.1.0 still installed):
 
@@ -322,8 +324,8 @@ not yet built (the release's own Task 13) is marked.
      `[gate] owner`. A ruling counts as read only from a receipt this account posted.
    - `[sessions] limit_wait_hours`: from 1 to 720, the most one area waits in all on usage limits,
      outages and sign-in retries (fctest uses 192).
-   - `format = 2` (*to verify* when Task 13 sets it: this branch still reads `format = 1`, and
-     Task 13 makes a `format = 1` config refused with a message naming these keys).
+   - `format = 2`. 0.2.0 refuses a `format = 1` config with one message naming these two keys
+     and `format = 2`.
    - `[home] playwright_browsers_path`, only if the build uses Playwright (step 6).
    Then `sudo factoryctl doctor <build>`'s `config` row must pass.
 6. **`PLAYWRIGHT_BROWSERS_PATH` leaves the template.** 0.1.0's docs set it in the template's
@@ -339,16 +341,21 @@ not yet built (the release's own Task 13) is marked.
    no other `.json` file directly in `.claude/` and no `.config/anthropic/`. Then `factoryctl accept
    config <build>` (its root half needs the admin, as before). The root step refuses any other key,
    naming it, never its value.
-8. **Claude Code from Anthropic's apt package, a tested version, held** (setup's step 7; its new text
-   is Task 13's, *to verify* when built): 0.2.0 starts a session only when the installed `claude`
+8. **Claude Code from Anthropic's apt package, a tested version, held** (setup's step 7,
+   [07](07-build-server.md#claude-code)): 0.2.0 starts a session only when the installed `claude`
    is one of the versions it was tested with (`factoryctl version` lists them; the `claude_version`
    stop names the `sudo apt install claude-code=<version>` and `sudo apt-mark hold claude-code` to
    run). Remove `/usr/local/bin/claude` (`sudo rm`) if 0.1.0's step put a copy there and nothing
-   else uses it: the session's `PATH` puts `/usr/local/bin` first.
+   else uses it: the session's `PATH` puts `/usr/local/bin` first. Never name `claude-code` in `apt
+   install` or `apt upgrade` without `=<version>`: that upgrades it and drops the hold.
 9. **Each build's managed settings, then its units**, in that order (below): `sudo factoryctl init
-   settings <build>`, `sudo factoryctl init units <build>` (the units gain the settings' mount,
-   `RestrictNamespaces=~user`, the user-manager lines and `PLAYWRIGHT_BROWSERS_PATH`), then `sudo
-   systemctl daemon-reload`.
+   settings <build>`, which writes the build's own managed settings, now with
+   `forceRemoteSettingsRefresh: true` (`doctor`'s `managed settings` row fails until it is run);
+   `sudo factoryctl init units <build>` (the units gain the settings' mount,
+   `RestrictNamespaces=~user`, the user-manager lines and `PLAYWRIGHT_BROWSERS_PATH`); then `sudo
+   systemctl daemon-reload`. Until then the build's sessions are refused. If 0.1.0's managed
+   settings step (its step 11) was run, also remove factoryctl's keys from the server's
+   `/etc/claude-code/managed-settings.json` by hand ([below](#each-builds-managed-settings)).
 10. **SSH: only the driver user, from `localhost`** (setup's step 5). 0.2.0's `doctor` `ssh` row
     fails unless sshd provably turns the build user away (`AllowUsers` naming only
     `<driver>@127.0.0.1`, `<driver>@::1` or `<driver>@localhost`, or sshd not installed); a 0.1.0
@@ -387,3 +394,10 @@ build running:
 Until steps 1 and 2 are done, sessions are refused, never unguarded: a missing build file stops
 the unit (`226/NAMESPACE`), and an old unit without the mount is refused by the same-file check.
 The release's changelog entry repeats these steps.
+
+**Known limits, told with this release:** `limit_wait_hours` caps the minutes spent waiting, not
+the time sessions run, so a session that ends as an outage is not counted against
+`max_sessions` however long it ran (by design). And since Claude Code ends the same way
+when the organisation's settings cannot load and when the token is refused at that fetch, a revoked
+token is waited out as an outage, up to `limit_wait_hours`, before the run stops
+([06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).

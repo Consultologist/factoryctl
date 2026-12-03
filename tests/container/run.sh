@@ -85,7 +85,7 @@ cp "$REPO/target/release/factoryctl" "$CTX/factoryctl"
 # read-only binds: a toolchain folder (a non-dot folder) and a pre-filled package cache.
 cat >"$CTX/m39.toml" <<'EOF'
 # /etc/factoryctl/builds/m39.toml (the container test)
-format = 1
+format = 2
 
 [accounts]
 build = { user = "builder", home = "/home/builder" }

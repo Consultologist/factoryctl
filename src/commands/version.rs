@@ -19,13 +19,15 @@ pub const TESTED_CLAUDE_CODE: &[TestedClaude] = &[TestedClaude {
 }];
 // The list is never empty: `claude_version::newest` is its last entry.
 const _: () = assert!(!TESTED_CLAUDE_CODE.is_empty());
-/// The config file format this version reads (`format = 1`).
-pub const CONFIG_FORMAT: u32 = 1;
+/// The config file format this version reads (`format = 2` since 0.2.0, which added
+/// `[sessions] limit_wait_hours` and `[gate] session_account`; a `format = 1` config is refused
+/// with what to change).
+pub const CONFIG_FORMAT: u32 = 2;
 
 pub const COMMIT: &str = env!("FACTORYCTL_COMMIT");
 pub const DATE: &str = env!("FACTORYCTL_DATE");
 
-/// The one line: `factoryctl 0.1.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)`.
+/// The one line: `factoryctl 0.2.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)`.
 pub fn line() -> String {
     format!(
         "factoryctl {} ({COMMIT}, built {DATE}; tested with Claude Code {})",

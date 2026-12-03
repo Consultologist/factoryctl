@@ -861,7 +861,8 @@ read: its `Managed settings (remote)` line stayed `checking… (fetch in progres
 moment)` in a one-shot run with a Max account's token, although the fetch had written `{}` and its
 time about a second after start (Claude Code 2.1.330, 2026-12-02, [notes](../reference/claude-code-notes.md)).
 Neither file's content is ever printed, beyond "is not an empty object"; that a real session's
-`doctor` passes on the server is *to verify* (Task 13); `gh api user` 15 s, with the
+`doctor` passes on the server is *to verify* (fctest; it passed in the container with the
+owner's token, row 13, 2026-12-03); `gh api user` 15 s, with the
 session token as `GH_TOKEN`, its answer and its error read apart (0.2.0, Task 15, review C2: no
 `--jq`; it passes on exit 0 with the JSON login `[gate] session_account`, and a failure is read as
 the driver reads its own, [06](06-safety.md#3-the-gate-factoryctl); **Decided**, plan 3c build: `gh
@@ -1523,7 +1524,7 @@ signing key); a test pins that every such block has one.
 **Decided (2026-11-23).** One line, for scripts, bug reports and checking that an upgrade landed:
 
 ```text
-factoryctl 0.1.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)
+factoryctl 0.2.0 (<commit>, built <date>; tested with Claude Code <a>, <b>)
 ```
 
 The tested versions are listed oldest to newest; only they run

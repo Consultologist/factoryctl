@@ -1,3 +1,84 @@
+factoryctl (0.2.0-1) unstable; urgency=medium
+
+  * Breaking release: the config format is 2, and a 0.1.0 server needs the
+    steps below. The full list is in
+    /usr/share/doc/factoryctl/docs/08-distribution.md, "Upgrading from 0.1.0
+    to 0.2.0"; these notes follow it.
+  * Changes:
+    - Claude Code from Anthropic's claude-code apt package (stable channel),
+      pinned and held; only the versions this release was tested with run
+      (2.1.330, apt 2.1.330-1). accept claude-version is off.
+    - Each build's managed settings live in
+      /etc/factoryctl/claude-code/<build>/ and are mounted in its own
+      sessions only; they carry forceRemoteSettingsRefresh: true.
+    - One build per server; user namespaces and user managers kept out of
+      sessions; failed sessions counted and waited out (limit_wait_hours,
+      grant wait); the owner's rulings handed to the session on its stdin
+      and marked read only from a receipt (session_account, accept
+      comments); GitHub outages waited out; no upgrade while a build runs.
+  * Before the upgrade (0.1.0 still installed):
+    - Stop every build, as its driver user: factoryctl stop abort <build>,
+      then systemctl --user stop factoryctl-driver@<build> for a background
+      run. This package refuses to upgrade while a run, a session or an
+      active session unit is found.
+    - Keep one build's config in /etc/factoryctl/builds; move the others
+      out.
+    - Rename every [doctor] checks entry to 1 to 40 characters of a-z, 0-9
+      and -, none of factoryctl's own row names and none twice, each fix
+      one line. 0.1.0 accepts the new names; otherwise the config does not
+      load after the upgrade, and the guard refuses every call until fixed.
+    - Check issue_title_prefix, claude_args (no --bare, no --input-format)
+      and the read_only_binds sources against 0.2.0's rules.
+  * After the upgrade, before any build starts again:
+    - In the build's config: add limit_wait_hours under [sessions] and
+      session_account under [gate], and set format = 2. 0.2.0 refuses a
+      format = 1 config, naming these; 0.1.0 refused the new keys, so this
+      comes only now.
+    - Move PLAYWRIGHT_BROWSERS_PATH out of the template's
+      .claude/settings.json env into [home] playwright_browsers_path (a
+      root-owned folder outside the home).
+    - Trim the template through stage config and accept config: its
+      .claude/settings.json holds only model (no env, no enabledPlugins),
+      its .claude.json only hasCompletedOnboarding and
+      projects.<checkout>.hasTrustDialogAccepted.
+    - Install the tested Claude Code from Anthropic's apt package and hold
+      it (setup's step 7): sudo apt install claude-code=2.1.330-1, then
+      sudo apt-mark hold claude-code. Never name claude-code in apt install
+      or apt upgrade without =<version>: that upgrades it and drops the
+      hold. sudo rm /usr/local/bin/claude if 0.1.0's step put a copy there
+      and nothing else uses it.
+    - sudo factoryctl init settings <build>: it rewrites the build's managed
+      settings, now with forceRemoteSettingsRefresh: true; doctor's managed
+      settings row fails until then. Then sudo factoryctl init units
+      <build> and sudo systemctl daemon-reload. Until then sessions are
+      refused.
+    - If 0.1.0's managed settings step (its step 11) was run, remove
+      factoryctl's keys from /etc/claude-code/managed-settings.json by hand,
+      keeping any others (doctor's old settings row shows them).
+    - Setup's SSH step (5): doctor's ssh row fails unless sshd provably
+      turns the build user away.
+    - The read-only look sysctl kernel.apparmor_restrict_unprivileged_userns
+      of setup's units step applies to a server already set up too.
+    - If the build user lingers or has a user manager, end it: sudo
+      loginctl disable-linger <builder>, then sudo loginctl terminate-user
+      <builder>.
+    - Run sudo factoryctl doctor <build>; every row passes, then start the
+      build again.
+    - In a build already under way, every owner comment on an unbuilt
+      area's issue is unread again, so it needs one finished session with a
+      receipt. If someone else ever edited or deleted one of those
+      comments, the run stops until factoryctl accept comments.
+  * Known limits:
+    - limit_wait_hours caps the minutes spent waiting, not the time
+      sessions run: a session that ends as an outage is not counted
+      against max_sessions however long it ran (by design).
+    - Claude Code ends the same way when the organisation's settings
+      cannot be loaded and when its token is refused at that fetch, so a
+      revoked token is waited out as an outage, up to limit_wait_hours,
+      before the run stops.
+
+ -- Consultologist <noreply@consultologist.ai>  Thu, 03 Dec 2026 00:00:00 +0000
+
 factoryctl (0.1.0-1) unstable; urgency=medium
 
   * Initial package.

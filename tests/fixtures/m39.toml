@@ -1,5 +1,5 @@
 # /etc/factoryctl/builds/m39.toml
-format = 1
+format = 2
 
 [accounts]
 build = { user = "builder", home = "/home/builder" }

@@ -29,7 +29,7 @@ const FORBIDDEN_ARGS: &[&str] = &[
 
 /// Run every rule on the raw config with `{build}` already substituted.
 pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(), String> {
-    format_is_one(raw)?;
+    format_is_current(raw)?;
     repository_form(raw)?;
     area_ids_not_empty(raw)?;
     area_ids_safe(raw)?;
@@ -119,10 +119,11 @@ fn doctor_checks(raw: &Raw) -> Result<(), String> {
     Ok(())
 }
 
-fn format_is_one(raw: &Raw) -> Result<(), String> {
-    if raw.format != 1 {
+fn format_is_current(raw: &Raw) -> Result<(), String> {
+    let current = crate::commands::version::CONFIG_FORMAT;
+    if raw.format != current {
         return Err(format!(
-            "format must be 1, not {} (this factoryctl reads format 1)",
+            "format must be {current}, not {} (this factoryctl reads format {current})",
             raw.format
         ));
     }

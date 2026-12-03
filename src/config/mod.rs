@@ -396,10 +396,12 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
         });
     }
     let path = shown.to_path_buf();
-    refuse_old_user_keys(text).map_err(|problem| ConfigError::Invalid {
-        path: path.clone(),
-        problem,
-    })?;
+    refuse_old_user_keys(text)
+        .and_then(|()| refuse_format_1(text))
+        .map_err(|problem| ConfigError::Invalid {
+            path: path.clone(),
+            problem,
+        })?;
     let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.clone(),
         message: e.to_string(),
@@ -554,6 +556,26 @@ fn refuse_old_user_keys(text: &str) -> Result<(), String> {
                 "build.{key} is no longer a setting: [accounts] replaces it, with build = {{ user = \"<user>\", home = \"/home/<user>\" }} and driver = {{ … }}"
             ));
         }
+    }
+    Ok(())
+}
+
+/// A 0.1.0 config (`format = 1`) is refused with what to change, before the keys it lacks are
+/// reported one at a time as missing fields (0.2.0, Task 13, R1-29).
+fn refuse_format_1(text: &str) -> Result<(), String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    if table.get("format").and_then(|f| f.as_integer()) == Some(1) {
+        let current = crate::commands::version::CONFIG_FORMAT;
+        return Err(format!(
+            "format = 1 is factoryctl 0.1.0's config, and this factoryctl reads format = \
+             {current}: add [sessions] limit_wait_hours (1 to 720, the most one area waits in \
+             all) and [gate] session_account (the GitHub login of the sessions' token, never the \
+             owner), then set `format = {current}` \
+             (/usr/share/doc/factoryctl/docs/08-distribution.md, \"Upgrading from 0.1.0 to \
+             0.2.0\")"
+        ));
     }
     Ok(())
 }

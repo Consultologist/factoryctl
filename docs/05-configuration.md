@@ -320,7 +320,7 @@ when the driver user's `XDG_STATE_HOME` is set and the configured folder is not 
 
 ```toml
 # /etc/factoryctl/builds/m39.toml
-format = 1
+format = 2
 
 [accounts]
 build = { user = "builder", home = "/home/builder" }
@@ -398,7 +398,9 @@ The integration branch, the area branches and the three derived labels take thei
 ## Validation (proposed)
 
 - Required keys present, unknown keys refused.
-- `format = 1`.
+- `format = 2` (since 0.2.0, which added `[sessions] limit_wait_hours` and `[gate]
+  session_account`). A `format = 1` config, 0.1.0's, is refused with one message naming those two
+  keys and `format = 2` ([08](08-distribution.md#upgrading-from-010-to-020)).
 - `[areas] ids` not empty; each id and the build name match `[A-Za-z0-9][A-Za-z0-9._-]*` (they
   become file names).
 - An area id does not end in `.lock`, hold `..`, or equal `HEAD`: git renames such a worktree's

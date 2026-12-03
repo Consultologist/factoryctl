@@ -1,5 +1,6 @@
 #!/bin/bash
-# Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail
+# Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail, or
+# check.sh <deb> upgrade <0.1.0-deb>
 # Prints "PASS <row>" or "FAIL <row>: <why>"; exits 1 if any row failed.
 set -u
 deb=$(readlink -f "$1")
@@ -74,8 +75,8 @@ if [ "$mode" = upgrade ]; then
     old=$(readlink -f "$3")
     oldver=$(dpkg-deb -f "$old" Version)
     newver=$(dpkg-deb -f "$deb" Version)
-    # The version, the status and the installed binary's hash: while this branch's version is
-    # still 0.1.0 the versions match, and the binary tells the two packages apart.
+    # The version, the status and the installed binary's hash (the hash tells two builds of
+    # one version apart, as when this branch's version was still 0.1.0).
     binsum() { dpkg-deb --fsys-tarfile "$1" | tar -xO ./usr/bin/factoryctl | sha256sum | cut -c1-64; }
     want_old="$oldver ii  $(binsum "$old")"
     want_new="$newver ii  $(binsum "$deb")"
@@ -190,6 +191,47 @@ if [ "$mode" = upgrade ]; then
     elif out=$(apt-get install -y "$deb" 2>&1) && [ "$(installed)" = "$want_new" ]; then pass install_not_checked
     else fail install_not_checked "$out"; fi
     stop_fake
+
+    # upgrade_from_0_1_0: a 0.1.0 server's files, written before the upgrade, come through it
+    # unchanged (contents, owners, modes, the group's members), and the new version adds its
+    # settings folder without touching the server's own /etc/claude-code.
+    reset
+    if ! out=$(apt-get install -y "$old" 2>&1) || [ "$(installed)" != "$want_old" ]; then
+        fail upgrade_from_0_1_0 "0.1.0 did not install: $out"
+    else
+        mkdir -p /etc/factoryctl/credentials/u /var/lib/factoryctl/u /etc/claude-code
+        printf 'format = 1\n# a 0.1.0 build config\n' >/etc/factoryctl/builds/u.toml
+        chown root:factoryctl-drivers /etc/factoryctl/credentials/u && chmod 0710 /etc/factoryctl/credentials/u
+        printf 'not-a-real-token\n' >/etc/factoryctl/credentials/u/claude-token
+        chmod 0600 /etc/factoryctl/credentials/u/claude-token
+        printf '{"format":2,"fingerprint":"x","nonce":"00"}\n' >/var/lib/factoryctl/u/baseline.json
+        printf '{"hooks":{},"model":"admin-own"}\n' >/etc/claude-code/managed-settings.json
+        id tester >/dev/null 2>&1 || useradd -M tester
+        usermod -aG factoryctl-drivers tester
+        files="/etc/factoryctl/builds/u.toml /etc/factoryctl/credentials/u/claude-token
+            /var/lib/factoryctl/u/baseline.json /etc/claude-code/managed-settings.json"
+        dirs="/etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/credentials
+            /etc/factoryctl/credentials/u /var/lib/factoryctl /var/lib/factoryctl/u /etc/claude-code"
+        snap() {
+            # shellcheck disable=SC2086
+            { sha256sum $files; for f in $files $dirs; do echo "$f $(mode_of "$f")"; done
+              getent group factoryctl-drivers; } 2>&1
+        }
+        before=$(snap)
+        out=$(apt-get install -y "$deb" 2>&1); rc=$?
+        after=$(snap)
+        if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
+            fail upgrade_from_0_1_0 "the upgrade failed (status $rc, installed $(installed)): $out"
+        elif [ "${newver%%-*}" != 0.2.0 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.0 "; then
+            fail upgrade_from_0_1_0 "version $newver, '$(factoryctl version 2>&1)'"
+        elif [ "$before" != "$after" ] || ! has "$before" tester; then
+            fail upgrade_from_0_1_0 "changed: $before / $after"
+        elif [ "$(mode_of /etc/factoryctl/claude-code)" != "755 root:root" ]; then
+            fail upgrade_from_0_1_0 "/etc/factoryctl/claude-code: $(mode_of /etc/factoryctl/claude-code)"
+        else pass upgrade_from_0_1_0; fi
+    fi
+    reset
+    rm -rf /etc/claude-code
 
     echo "rows failed: $fails"
     [ "$fails" -eq 0 ]

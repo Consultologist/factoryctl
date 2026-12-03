@@ -1106,7 +1106,10 @@ pub fn render(build: &str, a: &Answers) -> String {
             _ => None,
         })
         .collect();
-    let mut s = String::from("format = 1\n\n[accounts]\n");
+    let mut s = format!(
+        "format = {}\n\n[accounts]\n",
+        crate::commands::version::CONFIG_FORMAT
+    );
     for role in ["build", "driver"] {
         let mut t = toml::Table::new();
         for field in ["user", "home"] {

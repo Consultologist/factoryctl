@@ -51,6 +51,39 @@ fn loads_m39() {
     );
 }
 
+/// 0.2.0 reads config format 2 (Task 13, R1-29): the fixture is a format 2 config and loads.
+#[test]
+fn format_2_loads() {
+    assert!(
+        FIXTURE.contains("\nformat = 2\n"),
+        "the fixture is not format 2"
+    );
+    assert_eq!(factoryctl::commands::version::CONFIG_FORMAT, 2);
+    load_text(FIXTURE).unwrap();
+}
+
+/// A 0.1.0 config (`format = 1`, without 0.2.0's required keys, or with them) is refused with one
+/// message naming what to add and to set `format = 2`, before any "missing field" error.
+#[test]
+fn format_1_refused_with_advice() {
+    let old = edit("format = 2", "format = 1")
+        .replace("session_account = \"session-bot\"\n", "")
+        .replace("limit_wait_hours = 192\n", "");
+    assert!(!old.contains("session_account") && !old.contains("limit_wait_hours"));
+    for text in [old, edit("format = 2", "format = 1")] {
+        let e = load_text(&text).unwrap_err().to_string();
+        for want in [
+            "format = 1",
+            "[sessions] limit_wait_hours",
+            "[gate] session_account",
+            "format = 2",
+        ] {
+            assert!(e.contains(want), "{want:?} missing from {e}");
+        }
+        assert!(!e.contains("missing field"), "{e}");
+    }
+}
+
 fn edit(from: &str, to: &str) -> String {
     assert!(FIXTURE.contains(from), "fixture lacks {from:?}");
     FIXTURE.replacen(from, to, 1)
@@ -276,8 +309,9 @@ fn invalid_configs() {
             ),
             "nested",
         ),
-        (edit("format = 1\n", ""), "format"),
-        (edit("format = 1", "format = 2"), "format"),
+        (edit("format = 2\n", ""), "format"),
+        (edit("format = 2", "format = 3"), "format"),
+        (edit("format = 2", "format = 0"), "format"),
         (
             edit(
                 "[tamper]\nfolder_links = \"refuse\"\nsubmodules = \"refuse\"\n",
