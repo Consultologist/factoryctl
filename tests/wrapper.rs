@@ -6,6 +6,7 @@ use factoryctl::service::MAX_CONTROL_LINE;
 mod runner;
 
 use factoryctl::service::home::{SYSTEM_TOOLS, place_credentials};
+use factoryctl::service::wrapper::kind_allowed;
 use factoryctl::service::wrapper::{
     Captured, ChildEnv, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SYSTEM_PATH, SystemRunner,
     WrapperEnv, check_request, claude_command, claude_logged_in, doctor, housekeeping, prompt,
@@ -14,6 +15,7 @@ use factoryctl::service::wrapper::{
 use factoryctl::service::wrapper::{
     Look, UNWATCHABLE, Watch, live_pgrp_of_stat, pgrp_of_stat, run_watched_by,
 };
+use factoryctl::service::{peer_allowed, peer_uid_of};
 use runner::*;
 use std::ffi::OsStr;
 use std::fs;
@@ -1399,10 +1401,15 @@ fn real_capture_drains_a_late_holder_with_a_wide_margin() {
 
 // ---- the wrapper ----
 
+/// The build's driver user's id in the wrapper's tests.
+const DRIVER_UID: u32 = 1002;
+
 struct Wrapped {
     code: u8,
     out: String,
     argvs: Vec<String>,
+    /// What the wrapper left unread of its input (once the writer is closed).
+    unread: Vec<u8>,
 }
 
 /// [`all_pass`] for command lines that name the tools under `tmp`.
@@ -1472,7 +1479,20 @@ fn wrap_full(
         .unwrap_or_else(|_| common::fixture_text(tmp));
     fs::write(dir.join("m39.toml"), text).unwrap();
     let homes = TestHomes(tmp.to_path_buf());
-    let uid_of = |user: &str| (user == "builder").then_some(1001);
+    let uid_of = |user: &str| match user {
+        "builder" => Some(1001),
+        "driver" => Some(DRIVER_UID),
+        _ => None,
+    };
+    // Who connected: the build's driver user, unless a test left another in `peer` (a user id,
+    // or `error <why>`).
+    let peer_uid = match fs::read_to_string(tmp.join("peer")) {
+        Err(_) => Ok(DRIVER_UID),
+        Ok(t) => match t.strip_prefix("error ") {
+            Some(why) => Err(why.to_string()),
+            None => Ok(t.trim().parse().unwrap()),
+        },
+    };
     let set = toolset(tmp);
     let tools = set.tools();
     let templates = tmp.join("templates");
@@ -1484,6 +1504,7 @@ fn wrap_full(
         .map(PathBuf::from)
         .unwrap_or_else(|_| settings_root.join("m39"));
     let env = WrapperEnv {
+        peer_uid,
         build: build.map(OsStr::new),
         config_dir: &dir,
         uid,
@@ -1502,10 +1523,13 @@ fn wrap_full(
     let mut out = Vec::new();
     let code = wrapper(&env, &mut reader, deadline, &mut out, fake);
     drop(kept);
+    let mut unread = Vec::new();
+    io::Read::read_to_end(&mut reader, &mut unread).unwrap();
     Wrapped {
         code,
         out: String::from_utf8(out).unwrap(),
         argvs: fake.argvs(),
+        unread,
     }
 }
 
@@ -1582,6 +1606,158 @@ fn request_deadline_refused() {
         ));
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Who connected (0.2.0, Task 16): the build's own driver user may send either request, root
+/// only `doctor`; another build's driver user, the build user, anyone else and a peer that
+/// cannot be told are refused before a byte of the request is read (it is all left unread),
+/// and nothing runs. Root's session request is refused once its line is read.
+#[test]
+fn peer_rows() {
+    enum Want {
+        Served,
+        RefusedUnread,
+        RefusedAfterLine,
+    }
+    let session: &[u8] = b"session m39 03\n";
+    let doctor: &[u8] = b"doctor m39\n";
+    let rows: Vec<(&str, &str, &[u8], Want)> = vec![
+        ("its own driver, session", "1002", session, Want::Served),
+        ("its own driver, doctor", "1002", doctor, Want::Served),
+        ("root, doctor", "0", doctor, Want::Served),
+        ("root, session", "0", session, Want::RefusedAfterLine),
+        (
+            "another build's driver, session",
+            "2002",
+            session,
+            Want::RefusedUnread,
+        ),
+        (
+            "another build's driver, doctor",
+            "2002",
+            doctor,
+            Want::RefusedUnread,
+        ),
+        (
+            "the build user, session",
+            "1001",
+            session,
+            Want::RefusedUnread,
+        ),
+        (
+            "the build user, doctor",
+            "1001",
+            doctor,
+            Want::RefusedUnread,
+        ),
+        (
+            "an error, session",
+            "error not a Unix socket",
+            session,
+            Want::RefusedUnread,
+        ),
+        (
+            "an error, doctor",
+            "error not a Unix socket",
+            doctor,
+            Want::RefusedUnread,
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (name, peer, input, want) in rows {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("peer"), peer).unwrap();
+        let fake = Fake::new(all_pass);
+        let w = wrap(tmp.path(), Some("m39"), 1001, input, &fake);
+        let refused = w.code == 1
+            && w.out.starts_with("factoryctl: refused ")
+            && w.out.matches('\n').count() == 1
+            && w.argvs.is_empty();
+        let ok = match want {
+            // Served: its work ran (a doctor's checks may fail here; that is not a refusal).
+            Want::Served => {
+                !w.out.starts_with("factoryctl: refused")
+                    && !w.argvs.is_empty()
+                    && w.unread.is_empty()
+            }
+            Want::RefusedUnread => refused && w.unread == input,
+            Want::RefusedAfterLine => {
+                refused
+                    && w.unread.is_empty()
+                    && w.out.contains("must come from this build's driver")
+            }
+        };
+        let named = match want {
+            Want::RefusedUnread if peer.starts_with("error") => {
+                w.out.contains("who connected cannot be told")
+            }
+            Want::RefusedUnread => w.out.contains(&format!("from user id {peer}")),
+            _ => true,
+        };
+        if !ok || !named {
+            bad.push(format!(
+                "{name}: exit {}, {:?}, ran {:?}, unread {:?}",
+                w.code,
+                w.out,
+                w.argvs,
+                String::from_utf8_lossy(&w.unread)
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The two checks of who connected, as a table: the driver or root may connect; a session
+/// request only from the driver.
+#[test]
+fn peer_and_kind_table() {
+    let session = session_req("m39", "03");
+    let doctor = Request::Doctor {
+        build: "m39".into(),
+    };
+    // (peer, peer_allowed, kind_allowed for session, for doctor)
+    let rows = [
+        (1002, true, true, true),
+        (0, true, false, true),
+        (2002, false, false, false),
+        (1001, false, false, false),
+        (u32::MAX, false, false, false),
+    ];
+    for (peer, any, s, d) in rows {
+        assert_eq!(peer_allowed(peer, 1002).is_ok(), any, "{peer}");
+        assert_eq!(
+            kind_allowed(&session, peer, 1002).is_ok(),
+            s,
+            "{peer} session"
+        );
+        assert_eq!(
+            kind_allowed(&doctor, peer, 1002).is_ok(),
+            d,
+            "{peer} doctor"
+        );
+    }
+}
+
+/// `SO_PEERCRED` on a Unix socket gives the connecting user's id; a pipe or a socket of another
+/// family is refused.
+#[test]
+fn peer_uid_of_reads_unix_sockets_only() {
+    use std::os::fd::AsFd;
+    let me = nix::unistd::geteuid().as_raw();
+    let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert_eq!(peer_uid_of(a.as_fd()), Ok(me));
+    let (r, _w) = io::pipe().unwrap();
+    let got = peer_uid_of(r.as_fd());
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("not a socket")),
+        "{got:?}"
+    );
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let got = peer_uid_of(udp.as_fd());
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("not a Unix socket")),
+        "{got:?}"
+    );
 }
 
 /// A refused request is one control line and exit 1, and nothing runs: no housekeeping, no

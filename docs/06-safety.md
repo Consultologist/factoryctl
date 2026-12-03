@@ -67,8 +67,16 @@ running the driver as root would make any bug in it a root bug
   ([04](04-commands.md#factoryctl-session), [07](07-build-server.md#the-session-service)). What this
   gives (the systemd docs *confirm* the mechanisms, and each was **tested** on 2026-11-21 in an
   Ubuntu 26.04 container running systemd 259, [07](07-build-server.md#the-session-service)):
-  - **no privilege rule:** no sudo, no polkit; the socket's group and mode are the whole permission
+  - **no privilege rule:** no sudo, no polkit; the socket's group and mode decide who may open it
     (`SocketMode=` defaults to `0666`, so `0660` is set explicitly);
+  - **only the build's own driver** (**Decided**, 0.2.0, Task 16): every build's driver user is in
+    `factoryctl-drivers`, so the mode alone lets one build's driver open another build's socket.
+    The service reads who connected (`SO_PEERCRED`) and allows only the build's `[accounts] driver`
+    user, or root for `doctor`: the root step before it acts on anything (a pending accept request
+    included, review B4), the wrapper before it reads a byte of the request, and a `session`
+    request from the driver user only. **Observed** on 2026-12-02 (Ubuntu 26.04, systemd 259.9),
+    in the unit with all its settings: the connecting user's id, in the root step
+    (`ExecStartPre=+`) and in the wrapper alike, root's included ([07](07-build-server.md#the-session-service));
   - **a clean environment:** the session starts from the service's own environment (`HOME`,
     `USER`, `LOGNAME`, `SHELL`, and a fixed system `PATH`), so nothing of the driver's (its token) can
     reach it;
@@ -1091,7 +1099,9 @@ the session's own). git, gh, ssh and gpg do not need them.
 #### The root step's decision
 
 **Decided (plan 3b build, 2026-11-23/24; plan 3c build, 2026-11-24).** It checks first that it
-runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that the build user has a
+runs as root, that `FACTORYCTL_BUILD` is set and the build's config loads, that whoever connected
+is the build's driver user or root (`SO_PEERCRED`; 0.2.0, Task 16, review B4: before anything is
+acted on, a pending accept request included), that the build user has a
 home, shares no group with the driver user, and neither lingers nor has a user manager (0.2.0, Task
 17, [above](#no-user-manager-no-system-bus-no-other-process-020-task-17)), and that every `read_only_binds` source and the template's path are root's all the way up
 (each a refusal naming it); then it decides, in this order, the first that applies:

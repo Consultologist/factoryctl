@@ -22,7 +22,9 @@ use crate::service::home::{
     CLAUDE_TOKEN_ID, GH_TOKEN_ID, SIGNING_KEY_ID, SYSTEM_TOOLS, SessionEnv, Tools,
     check_tool_owned_by, fill_home, home_is_private, place_credentials,
 };
-use crate::service::{MAX_CONTROL_LINE, build_from_env, control_line, escape_into};
+use crate::service::{
+    MAX_CONTROL_LINE, build_from_env, control_line, escape_into, peer_allowed, peer_uid_of,
+};
 use crate::session_settings::{
     SESSION_DIR, SETTINGS_FILE, SETTINGS_ROOT, check as check_settings, source_dir,
 };
@@ -233,6 +235,21 @@ pub fn read_request_within(
         },
     );
     read_request(&mut reader)
+}
+
+/// What the request asks of who connected (0.2.0, Task 16), once its line is read and before
+/// anything after it: a `session` request only from the build's driver user (`driver_uid`), a
+/// `doctor` request from it or root (`sudo factoryctl doctor`). [`peer_allowed`] has already
+/// refused everyone else.
+pub fn kind_allowed(req: &Request, peer_uid: u32, driver_uid: u32) -> Result<(), String> {
+    peer_allowed(peer_uid, driver_uid)?;
+    match req {
+        Request::Session { .. } if peer_uid != driver_uid => Err(format!(
+            "a session request must come from this build's driver user (user id {driver_uid}), \
+             not user id {peer_uid}"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The request names the service's own build (whose config is `cfg`), a configured area, and
@@ -1275,6 +1292,10 @@ pub fn doctor(
 
 /// What the wrapper runs in: the real values in [`wrapper_main`], test ones in tests.
 pub struct WrapperEnv<'a> {
+    /// The user id of the process that connected ([`peer_uid_of`] on the connection), read
+    /// once, first: before any byte of the request is read it must be the build's driver user
+    /// or root ([`peer_allowed`]), and the request's kind must fit it ([`kind_allowed`]).
+    pub peer_uid: Result<u32, String>,
     /// `FACTORYCTL_BUILD`.
     pub build: Option<&'a OsStr>,
     /// The build configurations (`/etc/factoryctl/builds`).
@@ -1335,7 +1356,9 @@ fn check_session_settings(env: &WrapperEnv, cfg: &BuildConfig, build: &str) -> R
 }
 
 /// Reads and checks the request, whose whole line must arrive within `deadline`, then serves
-/// it; its exit code. In order: the request and its checks; the session's managed settings
+/// it; its exit code. In order: the build's config; who connected ([`peer_allowed`]: the
+/// build's driver user or root), before any byte of the request is read; the request line and
+/// its kind against who connected ([`kind_allowed`]); the request's other checks; the session's managed settings
 /// (`check_session_settings`); [`check_tool_owned_by`] for every
 /// tool ([`Tools::all`]); `private_home` ([`home_is_private`]); [`fill_home`] from the build's
 /// template; [`place_credentials`]; then for a session, housekeeping and `claude` (with the
@@ -1349,10 +1372,20 @@ pub fn wrapper(
     r: &dyn Runner,
 ) -> u8 {
     let checked = (|| {
-        let req = read_request_within(input, deadline)?;
         let build = build_from_env(env.build)?;
         // One build per server in this release: a config added after the root step still refuses.
         let cfg = load_only(env.config_dir, &build).map_err(|e| e.to_string())?;
+        // Who connected, before any byte of the request is read (0.2.0, Task 16): the build's
+        // own driver user or root, nobody else.
+        let driver_uid = (env.uid_of)(&cfg.driver_user)
+            .ok_or_else(|| format!("the driver user {} has no account", cfg.driver_user))?;
+        let peer = env
+            .peer_uid
+            .clone()
+            .map_err(|e| format!("who connected cannot be told: {e}"))?;
+        peer_allowed(peer, driver_uid)?;
+        let req = read_request_within(input, deadline)?;
+        kind_allowed(&req, peer, driver_uid)?;
         check_accounts(&cfg, env.homes)?;
         let build_uid = (env.uid_of)(&cfg.build_user)
             .ok_or_else(|| format!("the build user {} has no account", cfg.build_user))?;
@@ -1427,6 +1460,8 @@ pub fn wrapper_main() -> ExitCode {
         let _ = io::stdout().write_all(line.as_bytes());
         return ExitCode::from(REFUSED);
     }
+    // Who connected, read once, before anything else of the connection.
+    let peer_uid = peer_uid_of(io::stdin().as_fd());
     let build = std::env::var_os("FACTORYCTL_BUILD");
     let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
     let uid_of = |user: &str| {
@@ -1436,6 +1471,7 @@ pub fn wrapper_main() -> ExitCode {
             .map(|u| u.uid.as_raw())
     };
     let env = WrapperEnv {
+        peer_uid,
         build: build.as_deref(),
         config_dir: Path::new(crate::guard::CONFIG_DIR),
         uid: nix::unistd::geteuid().as_raw(),

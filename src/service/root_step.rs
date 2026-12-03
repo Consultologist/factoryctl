@@ -23,7 +23,7 @@ use crate::fingerprint::{
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
-use crate::service::{build_from_env, control_line};
+use crate::service::{build_from_env, control_line, peer_allowed, peer_uid_of};
 use crate::session_settings::{
     SETTINGS_ROOT, check as check_settings, searchable_by_others, source_dir,
 };
@@ -620,6 +620,10 @@ fn exit_code(d: &RootDecision) -> ExitCode {
 pub struct RootEnv<'a> {
     /// The effective user id (it must be 0).
     pub euid: u32,
+    /// The user id of the process that connected ([`peer_uid_of`] on the connection), read
+    /// once, first: it must be the build's driver user or root ([`peer_allowed`]), before
+    /// anything is acted on.
+    pub peer_uid: Result<u32, String>,
     /// `FACTORYCTL_BUILD`.
     pub build: Option<&'a OsStr>,
     /// `ANTHROPIC_API_KEY` is set.
@@ -697,6 +701,23 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         Ok(c) => c,
         Err(e) => return Refuse(e.to_string()),
     };
+    // Who connected (0.2.0, Task 16; review B4): only the build's own driver user or root,
+    // checked before anything else is read or acted on, a pending accept request included. The
+    // socket is open to every build's driver user; another's could otherwise spend this build's
+    // accept request.
+    let Some(driver_uid) = (env.uid_of)(&cfg.driver_user) else {
+        return Refuse(format!(
+            "the driver user {} is not a user on this system",
+            cfg.driver_user
+        ));
+    };
+    let peer = match &env.peer_uid {
+        Ok(uid) => *uid,
+        Err(e) => return Refuse(format!("who connected cannot be told: {e}")),
+    };
+    if let Err(e) = peer_allowed(peer, driver_uid) {
+        return Refuse(e);
+    }
     if let Err(e) = check_accounts(&cfg, env.homes) {
         return Refuse(e);
     }
@@ -1570,8 +1591,14 @@ fn copy_file(
 /// `factoryctl session --fingerprint`: the root step with the real system, its line on stdout.
 pub fn root_main() -> ExitCode {
     let build = std::env::var_os("FACTORYCTL_BUILD");
+    // Who connected, first: the connection is the root step's stdin (`StandardInput=socket`).
+    let peer_uid = {
+        use std::os::fd::AsFd;
+        peer_uid_of(io::stdin().as_fd())
+    };
     let (line, code) = root_step(&RootEnv {
         euid: nix::unistd::geteuid().as_raw(),
+        peer_uid,
         build: build.as_deref(),
         env_api_key: std::env::var_os("ANTHROPIC_API_KEY").is_some(),
         config_dir: Path::new(crate::guard::CONFIG_DIR),

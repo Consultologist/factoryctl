@@ -663,6 +663,14 @@ for people, and not run from a shell: systemd starts it as the build user for ea
 the build's session socket, with the connection as its standard input and output
 ([06](06-safety.md#1-two-users-the-driver-and-the-sessions), [07](07-build-server.md#the-session-service)).
 
+- **Who may connect** (**Decided**, 0.2.0, Task 16): the socket is `root:factoryctl-drivers`
+  `0660`, so every build's driver user can open every build's socket. So the service reads who
+  connected (`SO_PEERCRED` on the connection) once, first, and allows only the build's own
+  `[accounts] driver` user, or root for `doctor` (`sudo factoryctl doctor`). The wrapper checks it
+  **before it reads a byte** of the request, then checks the request's kind against it (a `session`
+  request from the driver user only), and only then reads anything after the line. Any other user
+  id, an error reading it, or a connection that is not a Unix socket is refused (`factoryctl:
+  refused the connection is from user id <n>: …`). The socket's mode and group stay as they are.
 - It reads one request line from the socket and refuses anything but these two:
   - `session <build> <area>`: the home filled from the template and the credentials placed (plan
     3c), housekeeping in the checkout, then `claude -p` in the checkout with the fixed flags, the
@@ -684,7 +692,9 @@ the build's session socket, with the connection as its standard input and output
   ([06](06-safety.md#6-the-tamper-check-before-every-session)). It decides in a fixed order: not
   root, no build or config: refused; a config folder that holds anything but this build's one
   config (`factoryctl: refused several build configs …`, naming every file; one build per server in
-  this release), before it acts on a pending accept request; the build user in
+  this release), before it acts on a pending accept request; a connection from anyone but the
+  build's driver user or root, or one whose user cannot be told (0.2.0, Task 16; review B4: another
+  driver user could otherwise make it act on this build's pending accept request); the build user in
   `factoryctl-drivers` or sharing a group with the driver user (naming `sudo gpasswd -d`, R2-8); an `ANTHROPIC_API_KEY` in the service's environment; anything
   it cannot read; an accept request already used; instruction files above the checkout; no
   baseline (recorded with a request, refused without); a change (accepted with a request, refused

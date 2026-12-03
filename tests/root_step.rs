@@ -510,6 +510,8 @@ struct World {
     users: common::FakeUsers,
     /// The build user's lingering and user manager, as the root step reads them (none).
     manager: std::cell::RefCell<factoryctl::user_manager::Facts>,
+    /// Who connected, when not the driver user (the id `uid_of` gives it).
+    peer: std::cell::RefCell<Option<Result<u32, String>>>,
 }
 
 impl World {
@@ -526,6 +528,7 @@ impl World {
                 .unwrap(),
             users: common::healthy_users(),
             manager: std::cell::RefCell::new(common::no_user_manager()),
+            peer: std::cell::RefCell::new(None),
         };
         // Searchable by others, as `/` is: the build user reaches the settings from here.
         fs::set_permissions(w.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -627,8 +630,15 @@ impl World {
         let templates = self.templates();
         let settings_root = self.settings_root();
         let homes = TestHomes(self.tmp.path().to_path_buf());
+        // Who connected: the driver user (as `uid_of` names it), unless the test set another.
+        let peer_uid = self
+            .peer
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| uid_of("driver").ok_or_else(|| "no driver user".to_string()));
         root_step(&RootEnv {
             euid,
+            peer_uid,
             build: build.map(OsStr::new),
             env_api_key: key,
             config_dir: &etc,
@@ -1209,13 +1219,56 @@ fn accept_request_not_the_drivers_refused() {
         w.request(&NONCE.replace('0', "7"));
         spoil(&w);
         let got = w.run_uid(&move |u: &str| if u == "driver" { uid } else { None });
+        // A driver user with no account is refused first, before the request is looked at:
+        // who connected cannot be checked against it (0.2.0, Task 16).
         assert!(
-            got.0.starts_with("factoryctl: refused ") && got.0.contains("accept request"),
+            got.0.starts_with("factoryctl: refused ")
+                && (got.0.contains("accept request") || uid.is_none()),
             "{name}: {got:?}"
         );
         assert!(got.0.contains(part), "{name}: {got:?} lacks {part:?}");
         let b = read_baseline(&w.baseline_dir(), me).unwrap().unwrap();
         assert_eq!(b.nonce, NONCE, "{name}: nothing recorded");
+    }
+}
+
+/// Who connected (0.2.0, Task 16; review B4): with an accept request pending, the root step
+/// acts on it only for the build's own driver user or root. Another build's driver user, the
+/// build user, anyone else and a peer that cannot be told are refused before anything is acted
+/// on: the request stays where it is and the baseline is unchanged.
+#[test]
+fn peer_rows() {
+    let me = nix::unistd::geteuid().as_raw();
+    let rows: Vec<(&str, Result<u32, String>, bool)> = vec![
+        ("its own driver", Ok(me), true),
+        ("root", Ok(0), true),
+        ("another build's driver", Ok(me + 7), false),
+        ("the build user", Ok(me + 1), false),
+        ("an error", Err("not a Unix socket".to_string()), false),
+    ];
+    for (name, peer, acts) in rows {
+        let w = World::new().accepted();
+        let next = NONCE.replace('0', "7");
+        w.request(&next);
+        *w.peer.borrow_mut() = Some(peer.clone());
+        let got = w.run();
+        let b = read_baseline(&w.baseline_dir(), me).unwrap().unwrap();
+        let pending = w.state().join("accept-config").exists();
+        if acts {
+            assert!(
+                got.0.starts_with(&format!("factoryctl: accepted {next} ")),
+                "{name}: {got:?}"
+            );
+            assert_eq!(b.nonce, next, "{name}: recorded");
+        } else {
+            let part = match &peer {
+                Ok(uid) => format!("the connection is from user id {uid}"),
+                Err(_) => "who connected cannot be told: not a Unix socket".to_string(),
+            };
+            assert_refused(&got, &part);
+            assert_eq!(b.nonce, NONCE, "{name}: nothing recorded");
+            assert!(pending, "{name}: the request stays");
+        }
     }
 }
 

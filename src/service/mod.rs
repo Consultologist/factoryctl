@@ -9,6 +9,7 @@ pub mod root_step;
 pub mod wrapper;
 
 use std::ffi::OsStr;
+use std::os::fd::BorrowedFd;
 
 pub use crate::session::MAX_CONTROL_LINE;
 
@@ -24,6 +25,46 @@ pub fn build_from_env(value: Option<&OsStr>) -> Result<String, String> {
             .to_str()
             .map(str::to_string)
             .ok_or_else(|| "FACTORYCTL_BUILD is not UTF-8".to_string()),
+    }
+}
+
+/// The user id of the process at the other end of `fd`, the connection systemd accepted
+/// (`SO_PEERCRED`): the user that connected, as the kernel recorded it at `connect`. Read once,
+/// first, before any byte of the connection is read (0.2.0, Task 16). An error, or a descriptor
+/// that is not a Unix socket, is an `Err`: the connection is then refused.
+///
+/// Seen in the session unit with all its settings, in the root step (`ExecStartPre=+`) and in the
+/// wrapper alike (systemd 259.9, Ubuntu 26.04, 2026-12-02): the connecting user's id in both,
+/// root's included.
+pub fn peer_uid_of(fd: BorrowedFd<'_>) -> Result<u32, String> {
+    use nix::sys::socket::{
+        AddressFamily, SockaddrLike, SockaddrStorage, getsockname, getsockopt,
+        sockopt::PeerCredentials,
+    };
+    use std::os::fd::AsRawFd;
+    let local = getsockname::<SockaddrStorage>(fd.as_raw_fd())
+        .map_err(|e| format!("the connection is not a socket ({e})"))?;
+    if local.family() != Some(AddressFamily::Unix) {
+        return Err("the connection is not a Unix socket".to_string());
+    }
+    getsockopt(&fd, PeerCredentials)
+        .map(|c| c.uid())
+        .map_err(|e| format!("cannot read who connected (SO_PEERCRED): {e}"))
+}
+
+/// Who may use a build's session socket at all (0.2.0, Task 16): the build's own driver user
+/// (`driver_uid`), or root (`sudo factoryctl doctor`). The socket is `root:factoryctl-drivers`
+/// `0660`, so every build's driver user can open every build's socket: this is what keeps one
+/// build's driver from another's session. Checked by the root step before it acts on anything,
+/// and by the wrapper before it reads a byte.
+pub fn peer_allowed(peer_uid: u32, driver_uid: u32) -> Result<(), String> {
+    if peer_uid == driver_uid || peer_uid == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "the connection is from user id {peer_uid}: only this build's driver user (user id \
+             {driver_uid}) or root may use its session socket"
+        ))
     }
 }
 

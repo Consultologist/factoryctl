@@ -529,6 +529,33 @@ check "12. the same accept request again: refused, already used" \
 check "12. the same accept request again: no session" [ "$(runs)" = "$r0" ]
 withdraw
 
+# P1 to P4 (0.2.0, Task 16): only the build's own driver user (or root, for doctor) may use the
+# socket. other-driver is another build's driver user: in factoryctl-drivers, so it can open the
+# socket, but the root step refuses it before it acts on anything, a pending accept request
+# included, and the session never starts.
+as_root 'useradd -m -s /bin/bash -G factoryctl-drivers other-driver'
+other_uid=$(in_c id -u other-driver)
+baseline_before=$(in_c sha256sum /var/lib/factoryctl/m39/baseline.json)
+request=$(accept)
+r0=$(runs)
+connect other-driver 'session m39 00' p1
+check "P1. another build's driver user (in factoryctl-drivers), an accept request pending: refused by the root step, naming its user id" \
+    starts_with "$(first p1)" "factoryctl: refused the connection is from user id $other_uid: only this build's driver user"
+check "P1. another build's driver user: the session never starts (the stub never runs)" [ "$(runs)" = "$r0" ]
+check "P1. another build's driver user: the accept request is still pending and the baseline unchanged" \
+    sh -c "docker exec '$NAME' test -f $STATE/accept-config && [ \"\$(docker exec '$NAME' sha256sum /var/lib/factoryctl/m39/baseline.json)\" = '$baseline_before' ]"
+connect other-driver 'doctor m39' p2
+check "P2. another build's driver user's doctor request: refused by the root step, nothing run" \
+    starts_with "$(first p2)" "factoryctl: refused the connection is from user id $other_uid"
+check "P2. the accept request is still pending" in_c test -f "$STATE/accept-config"
+withdraw
+r0=$(runs)
+connect root 'session m39 00' p3
+check "P3. root's session request: the root step allows root (ready), the wrapper refuses the session kind" \
+    sh -c '[ "$(head -n1 "$1")" = "factoryctl: ready" ] && grep -qF "factoryctl: refused a session request must come from this build'"'"'s driver user" "$1"' _ "$WORK/p3.out"
+check "P3. root's session request: the stub never runs" [ "$(runs)" = "$r0" ]
+as_root 'loginctl terminate-user other-driver 2>/dev/null; userdel -r other-driver 2>/dev/null'
+
 # ---------------------------------------------------------------------------------------------
 # Session A: reports what it sees, does work in the persistent folders, then writes where
 # nothing may survive.
@@ -2735,9 +2762,11 @@ check "S6. sshd's files are put back as they were" \
 check "S6. no process of builder is left after the control's login" no_builder_processes
 
 # C5: the root step's time with ~/Projects holding a node_modules of 100,000 entries, the root
-# step run by hand as root (outside the unit: it reads the same real folders).
+# step run by hand as root (outside the unit: it reads the same real folders). Its stdin is a Unix
+# socket from socat, as root, since 0.2.0 (Task 16) refuses a connection it cannot tell the peer
+# of; the exit shown is socat's (0 when the step exited 0, 1 otherwise).
 root_step_time() {
-    in_c bash -c 't0=$(date +%s.%N); env -i FACTORYCTL_BUILD=m39 PATH=/usr/bin /usr/bin/factoryctl session --fingerprint > /tmp/rs.out 2>&1; rc=$?; t1=$(date +%s.%N);
+    in_c bash -c 't0=$(date +%s.%N); env -i FACTORYCTL_BUILD=m39 PATH=/usr/bin socat -t 30 - EXEC:"/usr/bin/factoryctl session --fingerprint",stderr < /dev/null > /tmp/rs.out 2>&1; rc=$?; t1=$(date +%s.%N);
         printf "%s exit %s: %s\n" "$(awk -v a=$t0 -v b=$t1 "BEGIN { printf \"%.2f s\", b - a }")" "$rc" "$(head -n1 /tmp/rs.out)"'
 }
 say "   the root step by hand, ~/Projects as it is: $(root_step_time); $(root_step_time); $(root_step_time)"
