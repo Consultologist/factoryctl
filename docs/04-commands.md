@@ -23,7 +23,7 @@ the details below unless marked.
   short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
   The only exceptions are `-h` and `-V`, which every Unix tool has ([below](#standard-options)).
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
-  config`, `accept claude-version`; `grant sessions`; `stage config` (plan 3c). A name of
+  config`, `accept claude-version`; `grant sessions`, `grant wait` (0.2.0); `stage config` (plan 3c). A name of
   several words inside one level takes a hyphen: `claude-version`.
 - Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`,
   `version`, `info`.
@@ -85,6 +85,7 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl accept claude-version <build>` | anyone; **off since 0.2.0**: refuses for everyone, exit 1 | no |
 | `factoryctl accept comments <build> <area>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …`; at a terminal; refused while a driver runs | the record of the owner's comments (`comments.json`), on confirmation |
 | `factoryctl grant sessions <build> <area> --count <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's session limit |
+| `factoryctl grant wait <build> <area> --hours <n>` | driver user; run as anyone else it changes nothing, exits 1 and prints `sudo -u <driver> factoryctl …` | the area's cap on waiting (0.2.0, Task 11) |
 | `factoryctl list [--json]` | anyone | no |
 | `factoryctl init config ask <build>` | root (`sudo`); needs a terminal | `/etc/factoryctl/builds/<build>.toml` |
 | `factoryctl init config file <build> <file>` | root (`sudo`) | the same, from a finished config |
@@ -233,10 +234,12 @@ cd <checkout> && claude -p "<prompt>" --dangerously-skip-permissions \
 ```
 The guard's hook comes from the managed settings, which every session reads
 ([06](06-safety.md#5-the-sessions-read-only-trusted-settings)); M39's `--settings <file>` is no longer
-needed. When a session fails, the driver reads the end of its stream-json output to tell a usage
-limit from another failure: `claude -p`'s exit code for a usage limit is not documented
-(*confirmed*), but the final `result` message and the `system/api_retry` events say why. A usage
-limit waits `wait_minutes`; anything else is logged with the reason. Standard output and error come
+needed. When a session fails, the driver reads Claude Code's own stream-json events in its log to
+tell why ([below](#why-a-session-ended)): `claude -p` exits 1 for every failure (Claude Code
+2.1.330, `tests/claude-api/`), but the last `assistant` object's `error` and the last
+`rate_limit_event` say why. A usage limit, an outage or a sign-in failure is waited out, and not
+counted when the session did no work; an account error stops for the owner; anything else waits
+`wait_minutes` (docs/03, point 4). Standard output and error come
 back over the socket, and the driver writes them to `<logs>/area-<area>-<UTC timestamp>.jsonl`, in
 the driver user's state. When the session ends, its service instance ends, and systemd stops
 anything it left running. The prompt is fixed by factoryctl, with the build's name, the area, the
@@ -254,8 +257,8 @@ that matter also go to the notifier.
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file (`stop session`, `area` or `abort`) |
 | 1 | the driver received SIGTERM or SIGINT (`run_ended` reason `interrupted`): it ended the running session first, as `stop abort` does, but this is not a stop asked for through `stop` (**Decided**, plan 4d) |
-| 3 | needs the owner: a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`) |
-| 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more) |
+| 3 | needs the owner: a session ended on an account error, or on `authentication_failed` twice in a row (`claude_account`), three quick failures in a row that named nothing (`session_failing`), a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`) |
+| 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more), or its waiting on usage limits, outages and sign-in retries is used up (`wait_used_up`: `limit_wait_hours`, across runs; `grant wait` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
 In `foreground` the code is the command's own. In `background` it is the service's exit status, and
@@ -289,6 +292,10 @@ Asks a running driver to stop, at a point the mode names. Replaces `build-stop`.
 | `abort` | at once: the running session is ended now, then the driver stops; in a wait (the gate, a usage limit, a retry) or between sessions, at once too | a session clearly going wrong, or a usage limit close: only the task in progress is lost, since sessions push after every task |
 | `clear` | (withdraws a pending stop) | resuming, or changing your mind |
 | `status` | (changes nothing) | is a stop pending, of which kind, and what is running now |
+
+**In a wait after a failed session** (a usage limit, an outage, a sign-in retry; 0.2.0, Task 11),
+`session` and `abort` (and a signal) act within a minute and start no session; `area` does not end
+the wait, and is obeyed when the area is merged, as always.
 
 **There is no default mode.** `factoryctl stop <build>` on its own prints the modes and does nothing,
 so nobody stops a build at a point they did not mean. Each mode prints exactly when it will take
@@ -414,12 +421,15 @@ follow` stay the way to read it as text.
   |---|---|
   | `run_started` | `version` (factoryctl's), `from_area`, `areas` (the list still to build) |
   | `session_started` | `area`, `session` (the area's session number, counted across runs), `log` (the session log's file), `folder_links` (the folder links the tamper check accepted, by repository path; omitted when none); with the owner's unread rulings (0.2.0, Task 16; R3-10): `request_bytes` (the whole request, line and body, of the first try) and `send_buffer` (the `SO_SNDBUF` the kernel gives a socket that asks for 196608; omitted when it cannot be told), both omitted without rulings. The rulings' text is never in an event |
-  | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `failed`, `aborted` (the driver ended it: `stop abort` or a signal); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
+  | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `service` (an outage, servers busy), `account` (an account or sign-in error), `failed` (anything else), `aborted` (the driver ended it: `stop abort` or a signal), from Claude Code's own events ([why a session ended](#why-a-session-ended)); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
   | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `comments_changed` (0.2.0, Task 14: someone other than the owner, or someone GitHub does not name, edited or deleted a comment of the owner's on an unbuilt area's issue, a recorded comment has gone whoever removed it, a comment changed with no edit in GitHub's history, has 100 edits or more, or an unbuilt area's recorded issue was replaced, closed or is gone; found at any look or by the gate; the detail names the area, the ids, what was found, who did it if GitHub says, and `factoryctl accept comments <build> <area>`), `no_receipt` (two finished sessions in a row, in one run and area, left no valid receipt although a ruling was unread; found where the next session would start), `issue_ambiguous` (more than one issue, open or closed, matches an area; the detail names the numbers and says to close or retitle all but one), `rulings_too_long` (0.2.0, Task 16: the owner's unread rulings on the area's issue would make a JSON body over 131072 bytes; nothing is cut, and the run stops before the session is counted, or at the retry's look; the detail names the ids and the size, never the text, and the owner edits the rulings shorter; deleting one stops the run too, until `factoryctl accept comments`), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
-  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `comments_changed` (0.2.0, Task 14: someone other than the owner, or someone GitHub does not name, edited or deleted a comment of the owner's on an unbuilt area's issue, a recorded comment has gone whoever removed it, a comment changed with no edit in GitHub's history, has 100 edits or more, or an unbuilt area's recorded issue was replaced, closed or is gone; found at any look or by the gate; the detail names the area, the ids, what was found, who did it if GitHub says, and `factoryctl accept comments <build> <area>`), `no_receipt` (two finished sessions in a row, in one run and area, left no valid receipt although a ruling was unread; found where the next session would start), `issue_ambiguous` (more than one issue, open or closed, matches an area; the detail names the numbers and says to close or retitle all but one), `rulings_too_long` (0.2.0, Task 16: the owner's unread rulings on the area's issue would make a JSON body over 131072 bytes; nothing is cut, and the run stops before the session is counted, or at the retry's look; the detail names the ids and the size, never the text, and the owner edits the rulings shorter; deleting one stops the run too, until `factoryctl accept comments`), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads), `claude_account` (0.2.0, Task 11: a session ended on `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `model_not_found`, `cloud_credential_error` or a limit's `credits_required`, at once; or on `authentication_failed` twice in a row; the detail names the error, what to do for it, whether the session was counted, and the build user's `doctor` checks that failed), `session_failing` (three sessions in a row, in one run and area, failed within 3 minutes without any work and named nothing; all three counted; the detail names the failed `doctor` checks); `detail` |
+  | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `wait_used_up` (0.2.0, Task 11: exit 4, the area's cap on waiting is used up; the `detail` names the area, what is left of `limit_wait_hours`, the reset Claude Code gave if any, and `factoryctl grant wait`), `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
+  | `session_wait_started` | `area`, `session`, `why`: `usage_limit`, `service`, `account` (and, from Task 15, `github`); `counted` (whether the session counts), `kind` (the limit's `rateLimitType`, omitted when none), `until` (when the wait ends), `left_minutes` (the area's waiting left once its first slice is charged). Notified, unless the area's previous session in this run was waited out for the same `why`; a notice that cannot be sent is tried again at each slice |
+  | `session_wait_ended` | `area`, `why`, `notice_missed` (`true` when the start's notice never went; omitted otherwise). Notified only when the start's was missed |
+  | `wait_granted` | `area`, `hours` (written by `grant wait`; same `run` rule; notified) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
   | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request) |
   | `config_accept_withdrawn` | none (an accept request was there after a session, but the root step did not use it; the driver removed it, and `accept config` must be given again) |
@@ -617,11 +627,21 @@ not in the config and a count that is not a positive number. The grant is kept i
 with the session counts, where a session cannot add to it, and is used up as those sessions run. It
 can be given before the area runs out, or after. The log and a notification record it.
 
+## `factoryctl grant wait <build> <area> --hours <n>`
+
+**Decided (2026-12-01, decision 13).** Gives an area `n` more hours (1 to 720) of waiting on usage
+limits, outages and sign-in retries beyond `limit_wait_hours`, typically after an exit 4 with
+`wait_used_up`, so an area already at the 720-hour key's limit can still go on. As the driver user,
+under the same lock and with the same refusals as `grant sessions`; it adds `n × 60` to the area's
+`wait_granted_minutes` in `sessions.toml` and writes `wait_granted`. It changes nothing else:
+`grant sessions` never changes the waiting, and `grant wait` never the sessions.
+
 ## `factoryctl list [--json]`
 
 Lists the configured builds (one per config file), with each one's repository and (**Decided**,
 2026-11-23) whether its driver is running (in the background or the foreground), its last exit code,
-and whether a stop is pending, and of which kind. What a user cannot read (another user's state)
+whether it is waiting out a failed session (0.2.0, Task 11: `waiting`, the `why`, and `wait_until`,
+from `driver.json`), and whether a stop is pending, and of which kind. What a user cannot read (another user's state)
 shows as "not readable as `<user>`". With `--json`, one object per build with the same fields.
 
 ## `factoryctl status <build> [--json]`
@@ -632,7 +652,9 @@ One table of the build's areas read from GitHub: built (with its PR and merge), 
 branch's last commit, how far it is behind the integration branch, its PR and checks), blocked
 (`needs-decision`), not started; and how far the integration branch is behind `main`. Above it, the
 driver: running or not, the running session, any pending stop, any pending `accept config` or
-`grant sessions`, and the last event and exit code. What the owner otherwise checks by hand
+`grant sessions`, a wait after a failed session and until when (0.2.0, Task 11), the minutes each
+area has waited on limits, outages and sign-in retries and has left (`waits`, with `--json`), and the
+last event and exit code. What the owner otherwise checks by hand
 each morning.
 
 The driver part also shows when the running session started and the driver's last log line. "Is it
@@ -758,7 +780,8 @@ argument runs as the build user, after the root step has sent the first line:
    (mode `0600`, `O_EXCL`, not through a link) in the unit's private `/tmp`, and removed when
    `claude` ends. `claude -p` reads it as the rest of its prompt: on the 2.1.333 stand-in
    (2026-12-01) one user message held the prompt, a newline, then the file's content, whole and
-   unchanged (*to verify* on 2.1.330, Task 13). The rulings are never in an argument (an argument's
+   unchanged; 2.1.330 does the same (tested against the stand-in with a 74-byte and a 131072-byte
+   body, `tests/claude-api/`, 2026-12-03). The rulings are never in an argument (an argument's
    size is limited, and other users may see it), the environment, an event, a notice or
    factoryctl's messages, and never go through a shell. The prompt is fixed, with the area, the
    build's title and name, the runbook path and `[gate] owner` filled in:
@@ -786,7 +809,8 @@ together at most 100 seconds, under the driver's 120 (a check left when the 100 
 `not run`): `claude auth status` 15 s, with the token as `CLAUDE_CODE_OAUTH_TOKEN` (**Decided**,
 0.2.0, Task 12: it passes only when it exits 0 and says `loggedIn` `true` with `authMethod`
 `oauth_token`, `apiProvider` missing or `firstParty`, which is what Claude Code 2.1.333 answered with
-a token from `claude setup-token`, 2026-12-01; what 2.1.330 answers is *to verify*. `claude.ai`
+a token from `claude setup-token`, 2026-12-01, and 2.1.330 with a fake token, 2026-12-03,
+`tests/claude-api/`; the server's version's answer is *to verify*. `claude.ai`
 fails: it means a stored login, not the token factoryctl places. **A pass means a token is set and
 is the right kind, not that the account accepts it:** 2.1.333 gave the same answer for a token the
 server refused or had revoked, and `doctor` sends no request of its own, which would use the plan's
@@ -854,8 +878,9 @@ Only the first line comes from a step the session cannot reach; the final line i
   closes with the request unread, and the kernel resets the connection (`Connection reset by
   peer`, seen in the container on every refusal; **Decided**, plan 3b build).
 - **The final exit line is advisory for everything but marking rulings read.** The session runs as
-  the same user as the `factoryctl session` wrapper, so it can write that line itself. The line
-  decides whether the driver waits `wait_minutes`, and the event's reason word; and, from 0.2.0
+  the same user as the `factoryctl session` wrapper, so it can write that line itself. The line,
+  with the log's own events, decides the event's reason word and how the driver goes on (a wait,
+  `wait_minutes`, or a stop for the owner; 0.2.0, Task 11, within a cap the log cannot raise); and, from 0.2.0
   (Task 14, decision 9), only `exit 0` lets the step after the session mark the owner's rulings
   read (with a receipt when one was unread). A session set on cheating can fake both: these checks
   catch honest failures (a crash, a limit, a lost login), and merging stays the gate's, from GitHub
@@ -867,12 +892,27 @@ Only the first line comes from a step the session cannot reach; the final line i
 - **Timeouts:** connecting gives up after 10 seconds; a session has no timeout, since it can run
   for hours. `doctor` gives up after 120 seconds without a byte, and a `doctor` reply without a
   final exit line is an error.
-- **Why a session ended:** exit 0 is `finished`. A non-zero exit is `usage_limit` when the log's
-  last `result` object failed (`is_error: true`, or a `subtype` other than `success`) and its
-  `result` or `subtype` mentions a limit, or when a `system` object with `subtype: "api_retry"` has
-  an `error` mentioning a limit; otherwise `failed`. A refusal and a closed connection are `failed`.
-  The field names are *to verify* ([claude-code-notes](../reference/claude-code-notes.md)); a wrong
-  answer only changes the event's reason word.
+- <a id="why-a-session-ended"></a>**Why a session ended** (0.2.0, Task 11; `session_stop`): read
+  from Claude Code's own events in the session's log with a bounded reader; **no message text is
+  ever searched**. Exit 0 is `finished`, whatever the log says; a reply that is not an exit line
+  (refused, a late refusal, closed) is `failed`, and one the driver ended `aborted`. A non-zero exit
+  is `usage_limit`, `service` or `account` only when the log's last `result` object has
+  `is_error: true` and a `terminal_reason` that is missing or `api_error`; the error is that of the
+  last main-session `assistant` object (its `parent_tool_use_id` missing or null) before that
+  `result`, and the event read is the last `rate_limit_event` before that `assistant` object:
+
+  | Reason | When |
+  |---|---|
+  | `usage_limit` | `rate_limit`, and the event has a valid `rateLimitType` (1 to 32 characters of `[a-z0-9_]`, its `kind`), `status: "rejected"`, `isUsingOverage` not `true`, `overageStatus` neither `allowed` nor `allowed_warning`, and no `errorCode: "credits_required"`; its `resetsAt` (Unix seconds) is the reset when it is a whole number of 0 or more |
+  | `service` | `server_error` or `overloaded`; or `rate_limit` whose event is missing, has no `rateLimitType`, or does not block (servers busy, extra usage in use) |
+  | `account` | `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `model_not_found` or `cloud_credential_error`; or `rate_limit` with `credits_required` |
+  | `failed` | everything else: another or unknown error, no error, no `result`, a `rateLimitType` that is not valid, a log that cannot be read |
+
+  A line that does not start with `{` is skipped (the log also holds `factoryctl: ready`, stderr and
+  the driver's notes); a line that does, but is not JSON or is longer than 1 MiB, makes it `failed`.
+  A subagent's `assistant` object never decides, but counts as work when it has no `error`. Checked
+  against Claude Code 2.1.330 through a stand-in for the service, `tests/claude-api/`
+  ([claude-code-notes](../reference/claude-code-notes.md)).
 
 ## `factoryctl guard`
 

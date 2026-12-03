@@ -691,7 +691,10 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   [04](04-commands.md#factoryctl-accept-claude-version-build)). Managed `requiredMinimumVersion` and
   `requiredMaximumVersion` can also pin the version Claude Code agrees to start with (**Proposed**:
   pin to the version factoryctl was tested with). Claude Code installed from a package manager does
-  not update itself (*confirmed*).
+  not update itself (*confirmed*). **Before a version is added to the tested list,** run
+  `tests/claude-api/run.sh <its claude binary>` (0.2.0, Task 11): it checks, against a stand-in for
+  the service with no network and a fake token, that the version still ends its sessions the way
+  factoryctl reads them; a failed row is a change to look at before the version goes on the list.
 - **Plugins:** the runbook's skills must be installed and enabled in the template (M39:
   superpowers). An update is a deliberate step between runs: `factoryctl stage config <build>`, the
   update made in the staged copy, then `factoryctl accept config <build>`
@@ -699,9 +702,26 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 - **Trust:** accepted once in the checkout. Since plan 3c a session's `~/.claude.json` is the
   template's, so the trust must be recorded there; whether a `-p` session needs it is *to verify*
   with a real `claude` (the container test's row 13).
-- **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode).
-  factoryctl waits `wait_minutes` and retries; `wait_minutes = 60` lets `max_sessions` span more than
-  one five-hour window.
+- **Usage limits:** a session that hits a limit ends (it does not wait, unlike interactive mode:
+  factoryctl does not set `CLAUDE_CODE_RETRY_WATCHDOG`, [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
+  **Decided (0.2.0, Task 11):** factoryctl waits until 2 minutes after the reset Claude Code gives
+  (or the fallback, `max(wait_minutes, 15)` minutes) and tries again; a short session that did no
+  work is not counted. Outages are waited out the same way, and sign-in failures once. All of it is
+  charged to the area's cap, `limit_wait_hours` (`192`, 8 days, covers a weekly limit). The owner
+  is told when a wait starts (`session_wait_started`, until when) and `status` shows it; `stop
+  session` and `stop abort` act within a minute. What to do for each stop:
+
+  | The run ended | What it means | What to do |
+  |---|---|---|
+  | exit 4, `wait_used_up` | the area waited on limits, outages and sign-in retries for all of `limit_wait_hours`, across runs | look at the account's usage and the service's status; then raise `limit_wait_hours`, or `factoryctl grant wait <build> <area> --hours <n>`, and run again |
+  | exit 3, `claude_account`, `authentication_failed` | two sign-in failures in a row: the token was refused | a new token from `claude setup-token`, saved as the build's `claude-token` credential (each session loads it again), then run again |
+  | exit 3, `claude_account`, `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `credits_required` | the Claude account refused the session | the Claude account: its organisation's settings, its standing, its billing or credits |
+  | exit 3, `claude_account`, `model_not_found` | the model is not available to the account | the model named in the template's settings or in `sessions.claude_args` |
+  | exit 3, `claude_account`, `cloud_credential_error` | the session tried a cloud provider | remove the provider's settings: a session should not use one at all |
+  | exit 3, `session_failing` | three quick failures in a row that named nothing (all counted) | the session logs (`factoryctl watch`) and the `doctor` checks the detail names; the rest of the area's sessions are kept |
+
+  A new run tries at once: no reset time is kept between runs, so a limit fixed early (more usage
+  bought) is used at once, and one still there costs one slice of the cap, not a session.
 
 ## Notifications
 

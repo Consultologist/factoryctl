@@ -1284,6 +1284,39 @@ starts. A comment is a way in for prompt injection. So:
 
 See [07](07-build-server.md).
 
+### Failed sessions and the cap on waiting
+
+**Decided (the owner, 2026-12-01; 0.2.0, Task 11).** Why a session ended is read from its log
+([04](04-commands.md#why-a-session-ended)), and a session that ended on a usage limit, an outage or
+a sign-in failure without doing any work is not counted ([03](03-build-model.md), point 4). **The
+log alone is not trusted:** the session runs as the build user and can write any line in it, the
+exit line included. So:
+- **the driver's own timer decides "quick"**: a monotonic clock around the session call, never the
+  log's `duration_ms` nor the wall clock;
+- **every wait it causes is charged to the area's cap**, `limit_wait_hours`, kept across runs in the
+  driver's `sessions.toml`, where no session can write: slices of at most the fallback wait, each
+  charged before it starts (a stop or a crash can only charge too much, by one slice at most), and
+  a first slice for every session given back, even when the run then stops. A session that always
+  fakes a limit or an outage gives back at most the cap's minutes divided by a slice, then no
+  session starts (`wait_used_up`, exit 4) and the area's sessions are untouched;
+- **work counts**: one `assistant` object without an `error` (a subagent's included) and the
+  session is counted, whatever else the log says; a session gets nothing by claiming work;
+- **no message text is read**, and only the checked kind, error name and times reach an event or a
+  notice;
+- **nothing here makes a merge easier**: after every wait the loop starts again at its top, the stop
+  file and the gate first, and the gate makes every check.
+
+**Claude Code's own wait is not set** (`CLAUDE_CODE_RETRY_WATCHDOG=1`, tested on 2.1.330 through
+the stand-in, `tests/claude-api/`): it would not have helped the M39 night (a spend limit behind the
+weekly limit stops it at once, as the docs say), it keeps a session open with its credentials
+loaded, outside the driver's cap, and it can hide an outage for hours. Its one advantage is going
+on in the same conversation; with factoryctl's wait the next session starts from what was pushed.
+
+**What this does not catch:** a login or key that fails in a session that still exits 0 (Tasks 14
+and 15), and a GitHub outage the driver meets itself (Task 15). `doctor`'s check before a stop
+cannot prove that the Claude token is accepted (`claude auth status` answers the same for a token
+the service refuses, Task 12).
+
 ## What factoryctl does not protect against
 
 - **A wrong but well-tested change.** The gate checks process, not judgement; the owner reviews the
@@ -1299,8 +1332,9 @@ See [07](07-build-server.md).
   the kernel lacks eBPF cgroup support (`systemd.resource-control(5)` of systemd 257, checked
   2026-11-26). Decided not v1 (question 29, [10](10-open-questions.md)); an allow-listing proxy is
   in `TODO/v2/network-limits.md`.
-- **Usage limits.** A session that hits one ends; factoryctl waits and retries, and stops after
-  `max_sessions`.
+- **Usage limits.** A session that hits one ends; factoryctl waits for the reset (or a fallback) and
+  tries again, within the area's cap on waiting, and stops after `max_sessions` counted sessions
+  ([above](#failed-sessions-and-the-cap-on-waiting)).
 
 ## Tests
 

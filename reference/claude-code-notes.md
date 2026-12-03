@@ -54,9 +54,11 @@ cd <checkout> && claude -p "<prompt>" --dangerously-skip-permissions \
 - `claude -p` draws from **the same plan limits** as interactive use (five-hour session limit,
   weekly limit). A support article on the Agent SDK says so; a separate pool for `-p` was announced
   for 2026-06-15 and then paused.
-- **A session that hits a limit ends.** Interactive mode can wait for the reset; `-p` cannot. The
-  docs do not state the exit code; the M39 driver treats any non-zero exit as "probably a limit" and
-  waits `wait_minutes` (60) before the next session.
+- **A session that hits a limit ends.** Interactive mode can wait for the reset; `-p` cannot
+  (unless `CLAUDE_CODE_RETRY_WATCHDOG=1`, which factoryctl does not set). The docs do not state the
+  exit code; it is 1 for every failure on 2.1.330 (below). The M39 driver treated any non-zero exit
+  as "probably a limit" and waited `wait_minutes` (60); factoryctl reads the stream-json events
+  instead (0.2.0, Task 11: "Failed sessions against a stand-in", below).
 - There is **no documented machine-readable way** to read remaining usage. `/usage` in an interactive
   session shows an estimate from local history only.
 - `claude auth status` prints JSON: `loggedIn`, `authMethod` (`"claude.ai"` for a stored
@@ -99,7 +101,7 @@ means the docs did not say; those are to test.
 | `syncClaudeAiPlugins: false` stops plugins synced from claude.ai | confirmed | [plugins/install](https://code.claude.com/docs/en/plugins/install) |
 | The claude.ai account's connectors are turned off by `disableClaudeAiConnectors: true` (v2.1.273 or later; any settings file, managed included; a `true` from any source wins) or `ENABLE_CLAUDEAI_MCP_SERVERS=false`; they load only with a claude.ai subscription login | confirmed (2026-11-22) | [env-vars](https://code.claude.com/docs/en/env-vars), [mcp](https://code.claude.com/docs/en/mcp), [managed-settings](https://code.claude.com/docs/en/managed-settings) |
 | Managed `allowManagedMcpServersOnly: true` makes only the managed `allowedMcpServers` count; `deniedMcpServers` merges from every source and can name a connector (`"claude.ai Slack"`) | confirmed (2026-11-22) | [managed-settings](https://code.claude.com/docs/en/managed-settings) |
-| `claude -p`'s exit code on a usage limit | not documented: read the stream-json `result` and `system/api_retry` events instead | [headless](https://code.claude.com/docs/en/headless) |
+| `claude -p`'s exit code on a usage limit | not documented: read the stream-json events instead (exit 1 for every failure on 2.1.330, tested 2026-12-03, below) | [headless](https://code.claude.com/docs/en/headless) |
 | Auto memory is turned off by `autoMemoryEnabled: false` in settings (also an environment variable, `CLAUDE_CODE_…DISABLE_AUTO_MEMORY`, whose full name was cut off in the fetch: to verify) | confirmed for the setting | [memory](https://code.claude.com/docs/en/memory) |
 
 Two of the notes above need correcting in the light of this: the hook's exit codes are as stated,
@@ -205,14 +207,16 @@ So a single `claude doctor` run cannot yet tell "no organisation policy" from "n
 
 Observed on a Claude Code **2.1.333** stand-in on 2026-12-01, with no network and a fake token
 (recorded in the 0.2.0 plan's Task 16; not re-run by the Task 16 implementer, who ran no real
-Claude Code). What **2.1.330**, the version factoryctl is tested with, does is *to verify* (Task 13,
-and Task 11's `tests/claude-api/`, which is to add these rows).
+Claude Code). **2.1.330**, the version factoryctl is tested with, does the same for a 74-byte and a
+131072-byte JSON body (`tests/claude-api/`, rows `stdin-small` and `stdin-large`, 2026-12-03): the
+prompt, a newline and the file are one text block of the first user message (Claude Code puts a
+`<system-reminder>` block of its own before it), and the file's text is not in the output.
 
 | Fact | Result | Source |
 |---|---|---|
-| `claude -p "<prompt>"` with a file as its stdin sends one user message: the prompt, a newline, then the file's content, whole and unchanged | observed, 2.1.333 (2026-12-01); 2.1.330 *to verify* | |
-| The same for contents from 102 bytes to 360 KB, quotes, newlines and non-ASCII included | observed, 2.1.333 (2026-12-01); 2.1.330 *to verify* | |
-| The stdin's text is not in the `stream-json` output | observed, 2.1.333 (2026-12-01); 2.1.330 *to verify* | |
+| `claude -p "<prompt>"` with a file as its stdin sends one user message: the prompt, a newline, then the file's content, whole and unchanged | observed, 2.1.333 (2026-12-01); **tested, 2.1.330 (2026-12-03)** | `tests/claude-api/` |
+| The same for contents from 102 bytes to 360 KB, quotes, newlines and non-ASCII included | observed, 2.1.333 (2026-12-01); 2.1.330: 74 bytes and 131072 bytes, escaped quotes, `\n` and non-ASCII, tested (2026-12-03) | `tests/claude-api/` |
+| The stdin's text is not in the `stream-json` output | observed, 2.1.333 (2026-12-01); **tested, 2.1.330 (2026-12-03)** | `tests/claude-api/` |
 
 So the session's rulings go on `claude`'s stdin from a file, never in an argument (whose size is
 limited, and which other users may see), and `--input-format` is refused in `claude_args`.
@@ -220,9 +224,10 @@ limited, and which other users may see), and `--input-format` is refused in `cla
 ## `claude auth status` with a long-lived token, 2026-12-01 (0.2.0, Task 12)
 
 Observed on a Claude Code **2.1.333** stand-in on 2026-12-01 (recorded in the 0.2.0 plan's Task 12;
-not re-run by the Task 12 implementer, who ran no real Claude Code). What **2.1.330**, the version
-factoryctl is tested with, answers is *to verify* (Task 13, Task 11's `tests/claude-api/`), and so
-is the server's own version's answer, with a fake token and a temporary home only.
+not re-run by the Task 12 implementer, who ran no real Claude Code). **2.1.330**, the version
+factoryctl is tested with, answers the same with a fake token and a temporary home, the stand-in up
+or no network at all, and `"loggedIn": false`, exit 1, with no token (`tests/claude-api/`,
+2026-12-03); the server's own version's answer is *to verify* (Task 13).
 
 | Fact | Result | Source |
 |---|---|---|
@@ -240,3 +245,61 @@ is the server's own version's answer, with a fake token and a temporary home onl
 So `doctor`'s `claude login` passes only `oauth_token` (with `apiProvider` missing or
 `firstParty`), and a pass means a token is set and is the right kind, not that the account accepts
 it.
+
+## Failed sessions against a stand-in, 2026-12-03 (0.2.0, Task 11)
+
+**Tested on Claude Code 2.1.330** (the binary of `claude-code_2.1.330-1`), with
+`tests/claude-api/run.sh`: in a container with **no network**, a **fake token only**, and a local
+stand-in for `api.anthropic.com` (TLS on `127.0.0.1:443`, the name in `/etc/hosts`). The stand-in's
+replies are made up, apart from the shape of a real plan limit (the
+`anthropic-ratelimit-unified-*` headers, from two M39 logs). The raw answers are in
+`tests/claude-api/evidence/2.1.330/`; they hold no account's details. The same tables were first
+seen on **2.1.333** on 2026-12-01 (most of that evidence was not saved); 2.1.330 gave the same
+answer on every row. The server's version, 2.1.311, was not run (its package needs a download,
+which needs the owner's yes).
+
+With Claude Code's default retries:
+
+| What the server answers | Last `assistant.error` and the event before it | Exit; time |
+|---|---|---|
+| a weekly or five-hour limit (429 with the plan's headers) | `rate_limit`; the `rate_limit_event` **has** `rateLimitType` (`seven_day`, `five_hour`) and `resetsAt` (Unix seconds), `status: "rejected"` | 1; 1 s |
+| the same with extra usage not set up, or a spend limit behind it | the same (the message text names a spend limit; only the event is read) | 1; 1 s |
+| **made up:** extra usage refused with no plan limit behind it (no claim, no reset) | `rate_limit`; the event `rejected`, with no `rateLimitType` (so `service`) | 1; 1 s |
+| **servers busy** (429 without the plan's headers: "not your usage limit") | `rate_limit`; the event `rejected`, but no `rateLimitType` or `resetsAt` | 1; 178 s |
+| 500; 529 | `server_error` for both (529 is `overloaded` only on `api_retry`) | 1; 183 s; 176 s |
+| connection refused; no DNS; connections dropped after a turn | `server_error`, `api_error_status` `null` | 1; 194 s; 205 s; 183 s |
+| 401; a revoked token (403) | `authentication_failed` (one retry) | 1; 3 s |
+| no token | `authentication_failed` (no request sent) | 1; 0.5 s |
+| the organisation does not allow subscriptions (403) | `oauth_org_not_allowed` | 1; 1 s |
+| **made up:** 403 "account is on hold" | `authentication_failed` (not `account_on_hold`) | 1; 1 s |
+| no credit (400) | `billing_error` | 1; 1 s |
+| the model is not available (404) | `model_not_found` (after a `model_fallback` system event) | 1; 1 s |
+| any of these after a turn of work (an `assistant` object with a tool call and no `error`) | the same error on the last `assistant` object | as above |
+
+- In every failure the last `result` had `subtype: "success"`, **`is_error: true`** and
+  `terminal_reason: "api_error"`; `api_error_status` was the HTTP status, or `null`. In a session
+  that worked: `is_error: false`, `terminal_reason: "completed"`, exit 0.
+- **`rejected` alone means nothing**: without `rateLimitType` it is not the plan's limit; and with
+  `isUsingOverage: true` a session goes on, on extra usage (a real M39 log).
+- `claude auth status` with the fake token: `"loggedIn": true, "authMethod": "oauth_token"`, exit
+  0, whether the stand-in is up or there is no network at all; with no token, `"loggedIn": false`,
+  `"authMethod": "none"`, exit 1.
+- The documented error names also include `account_on_hold`, `cloud_credential_error`,
+  `invalid_request`, `max_output_tokens` and `unknown` (not produced here), and a limit's event can
+  have `errorCode: "credits_required"` ([errors](https://code.claude.com/docs/en/errors), read
+  2026-12-01).
+
+Claude Code's own wait, `CLAUDE_CODE_RETRY_WATCHDOG=1` (factoryctl does not set it,
+[06](../docs/06-safety.md#failed-sessions-and-the-cap-on-waiting)):
+
+| Test | Result on 2.1.330 |
+|---|---|
+| a weekly limit, reset 30 s away | it waited (one `api_retry`), and went on in the same session: exit 0 after 29 s |
+| the same, with extra usage also refused (a spend limit) | it stopped after 1 s, as without the setting (the docs say it stops for a spend limit) |
+| the reset a day away, `CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=10000` | it stopped at once |
+| the reset a day away, then `SIGTERM` after 25 s | it ended, and no `claude` was left running |
+| servers busy; 500 | still retrying when ended after 25 s and 40 s |
+| 401 | it stopped, as without the setting |
+
+*To verify* for real: a five-hour limit, a limit with extra usage off, a spend limit with no plan
+limit behind it, `account_on_hold`, and how long a limit session takes through the real service.

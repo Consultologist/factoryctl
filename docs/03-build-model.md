@@ -94,9 +94,34 @@ the integration branch into `main`.
    merging) is labelled built then, and the area is done; with none, another session. After a
    failed merge call the driver waits one poll and looks at the area once more before giving it a
    session, so a merge that went through is found and marked.
-4. **Every session counts** against `max_sessions`, across runs: restarting the driver does not
-   reset the count. A failed session (non-zero exit, usually a usage limit) first waits
-   `wait_minutes`.
+4. **Sessions count** against `max_sessions`, across runs: restarting the driver does not reset
+   the count. A session is counted before it starts. **Decided (the owner, 2026-12-01; 0.2.0,
+   Task 11), changing "every session counts" (B2):** why a failed session ended is read from Claude
+   Code's own events in its log ([04](04-commands.md#why-a-session-ended)), and one that ended on a
+   usage limit, an outage or a sign-in failure without doing any work (no `assistant` object without
+   an `error`) is given back. Its time is the driver's own, on a monotonic clock, from just before
+   the session call until it returns:
+
+   | Ended by | Not counted when | Then |
+   |---|---|---|
+   | a usage limit | under 3 minutes, and no work | wait until 2 minutes after the reset when Claude Code gives a believable one (later than now, at most 8 days ahead), else the fallback wait |
+   | an outage (`service`) | no work, however long it took (a silent service can take many minutes before Claude Code gives up) | the fallback wait |
+   | `authentication_failed` | under 3 minutes, and no work | the owner is notified; after the fallback wait, one more try, in case it was a brief fault; **the second in a row stops for the owner** (`claude_account`) |
+   | any other account error | under 3 minutes, and no work | **stops for the owner at once** (`claude_account`) |
+   | anything else | never | `wait_minutes`, as before; **the third in a row** that took under 3 minutes and did no work stops for the owner (`session_failing`), so the rest of the sessions are kept |
+
+   The fallback wait is `max(wait_minutes, 15 minutes)`. A "row" is within one run and one area; a
+   session that ends any other way starts it again. Since a session can write its own log, **every
+   such wait is charged to the area's cap**, `[sessions] limit_wait_hours`, kept across runs, counted
+   sessions' waits included: in slices of at most the fallback wait, each charged before it starts,
+   and every session given back is charged a first slice (or what is left), even when the run then
+   stops. A wait longer than what is left does not start, and with nothing left no session starts:
+   the run ends (`wait_used_up`, exit 4), without using up the area's sessions; `grant wait` gives an
+   area more. After every wait the loop starts again at its top: the stop file, the gate, then every
+   check before a session. Before either stop for the owner, the driver asks the build user's
+   `doctor` once what else is broken and names the checks that failed. No reset time is kept between
+   runs: a new run tries at once. Claude Code's own wait (`CLAUDE_CODE_RETRY_WATCHDOG`) is not set
+   ([06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
 
 ## After a session
 

@@ -29,11 +29,11 @@ so the rule holds when several builds return. Several builds on one server are a
 | `/etc/factoryctl/claude-code/<build>/managed-settings.json` | root, `0644`, its folder root `0755` and **its folder's only entry** | the build's own Claude Code managed settings: the `PreToolUse` hook running `/usr/bin/factoryctl guard`, the reviewed keys and this build's `[guard] plugins`. The build's session unit mounts the folder read-only over `/etc/claude-code`, so only its sessions see it ([06](06-safety.md#5-the-sessions-read-only-trusted-settings); 0.2.0, Task 7). Written by `factoryctl init settings <build>`, which keeps the key order of a file it merges into; numbers may still be reformatted (a number is written as the JSON library prints it) |
 | `/etc/claude-code/managed-settings.json` | the server's, not factoryctl's | every other account's Claude Code reads it; factoryctl's sessions never see it. `doctor`'s `old settings` row warns while it still holds the guard's hook (0.1.0 wrote it), and nothing removes it for the admin |
 | `<state>/<build>/driver.log` | driver user | the events, one JSON object per line ([04](04-commands.md#factoryctl-events-build)) |
-| `<state>/<build>/driver.json` | driver user | what the driver is doing: the run, its mode, the area and session, `last_exit` |
+| `<state>/<build>/driver.json` | driver user | what the driver is doing: the run, its mode, the area and session, `last_exit`; from 0.2.0 (Task 11) `waiting` (why it is waiting out a failed session: `usage_limit`, `service`, `account`, from Task 15 `github`; or `null`) and `wait_until` (when that wait ends, or `null`), both optional in an older file |
 | `<state>/<build>/logs/area-<area>-<YYYYMMDDTHHMMSSZ>.jsonl` | driver user | one session's log |
 | `<state>/<build>/stop` | driver user | the stop file |
-| `<state>/<build>/sessions.toml` | driver user | sessions used **and granted** per area, across runs (B2) |
-| `<state>/<build>/sessions.toml.lock` | driver user | held while the driver or `grant sessions` updates the counts |
+| `<state>/<build>/sessions.toml` | driver user | sessions used **and granted** per area, across runs (B2); from 0.2.0 (Task 11) also `waited_minutes` (the minutes charged to the area's waits on limits, outages and sign-in retries) and `wait_granted_minutes` (`grant wait`'s), each omitted when 0, so a 0.1.0 file still loads |
+| `<state>/<build>/sessions.toml.lock` | driver user | held while the driver, `grant sessions` or `grant wait` updates the counts |
 | `<state>/<build>/accept-config` | driver user | `accept config`'s request (`nonce <hex>`, and `staged <hash>` when it accepts a staged copy), removed after the next session |
 | `<state>/<build>/home-next/` | driver user, `0700` | the staged copy of the template, made by `stage config` for the owner to edit, removed by the driver once the root step installed it ([04](04-commands.md#factoryctl-stage-config-build)) |
 | `<state>/<build>/from` | driver user | `run background --from`'s area, read and removed by the service |
@@ -218,12 +218,16 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `max_sessions` | sessions per area before giving up (exit 4), **counted across runs** (B2): a restart does not reset it | required | `8` (counted per run) |
-| `wait_minutes` | pause after a failed session | required | `60` (30 was the script's default; 60 was used) |
+| `wait_minutes` | pause after a failed session that named no limit, outage or sign-in failure; the fallback wait after one is `max(wait_minutes, 15)` minutes (0.2.0, Task 11) | required | `60` (30 was the script's default; 60 was used) |
+| `limit_wait_hours` | **0.2.0 (Task 11):** the most one area may wait on usage limits, outages and sign-in retries, **in all, across every run**, counted sessions' waits included: a whole number of hours from 1 to 720 ([03](03-build-model.md), point 4; [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)) | required | `192` (8 days: a weekly limit, with room) |
 | `claude_args` | extra arguments for `claude -p` (for example a model) | required | `[]` |
 
 `max_sessions` is counted in the driver's state. To give an area more sessions after exit 4, the
 owner runs `factoryctl grant sessions <build> <area> --count <n>` (**Decided**, question 20, in the sentence form of 2026-11-22), so the extra sessions are a deliberate
-choice that the log records.
+choice that the log records. What an area may still wait is `limit_wait_hours × 60 +
+wait_granted_minutes − waited_minutes` minutes, never below 0, in whole minutes (a part of a minute
+is charged as a whole one); after an exit 4 with `wait_used_up`, `factoryctl grant wait <build>
+<area> --hours <n>` gives it more, and `grant sessions` does not change it.
 
 ### `[content_repositories]`
 
@@ -359,6 +363,7 @@ plugins = ["superpowers@claude-plugins-official"]
 [sessions]
 max_sessions = 8
 wait_minutes = 60
+limit_wait_hours = 192
 claude_args = []
 
 [home]
