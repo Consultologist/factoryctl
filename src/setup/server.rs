@@ -286,20 +286,24 @@ fn claude_step() -> Step {
     // The key is fetched into a throwaway gpg home and imported there; only when that home holds
     // exactly one public key, with Anthropic's fingerprint, and no secret key, is gpg's own export
     // of that fingerprint installed, never the download itself (review R1-10; the security
-    // review of Task 13). Each stop says why, once; the folder goes whatever happened.
+    // review of Task 13). Each stop says why, once; the folder goes whatever happened, and the line's status is 0
+    // only when the key was installed (the last test, after the cleanup).
     let key = concat!(
         "g= why=\"gpg or curl is missing: sudo apt install curl gnupg\"",
         " && command -v gpg >/dev/null && command -v curl >/dev/null",
-        " && why=\"the download failed\" && g=$(mktemp -d)",
-        " && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+        " && why=\"no temporary folder could be made\" && g=$(mktemp -d)",
+        " && why=\"the download failed\" && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
         " && why=\"not Anthropic's key alone\"",
         " && gpg --batch --quiet --homedir \"$g\" --import \"$g/download\"",
         " && [ \"$(gpg --batch --homedir \"$g\" --list-keys --with-colons | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
         " && [ -z \"$(gpg --batch --homedir \"$g\" --list-secret-keys --with-colons)\" ]",
+        " && why=\"gpg could not export the key\"",
         " && gpg --batch --homedir \"$g\" --export --armor 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE > \"$g/claude-code.asc\"",
+        " && [ -s \"$g/claude-code.asc\" ]",
         " && why=\"the install failed\" && sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
         " && why=; [ -z \"$why\" ] || echo \"nothing installed: $why\" >&2;",
-        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; }",
+        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; };",
+        " [ -z \"$why\" ]",
     );
     Step {
         title: "Claude Code, from Anthropic's apt package".to_string(),
@@ -884,16 +888,19 @@ mod tests {
     const KEY_CHAIN: &str = concat!(
         "g= why=\"gpg or curl is missing: sudo apt install curl gnupg\"",
         " && command -v gpg >/dev/null && command -v curl >/dev/null",
-        " && why=\"the download failed\" && g=$(mktemp -d)",
-        " && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+        " && why=\"no temporary folder could be made\" && g=$(mktemp -d)",
+        " && why=\"the download failed\" && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
         " && why=\"not Anthropic's key alone\"",
         " && gpg --batch --quiet --homedir \"$g\" --import \"$g/download\"",
         " && [ \"$(gpg --batch --homedir \"$g\" --list-keys --with-colons | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
         " && [ -z \"$(gpg --batch --homedir \"$g\" --list-secret-keys --with-colons)\" ]",
+        " && why=\"gpg could not export the key\"",
         " && gpg --batch --homedir \"$g\" --export --armor 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE > \"$g/claude-code.asc\"",
+        " && [ -s \"$g/claude-code.asc\" ]",
         " && why=\"the install failed\" && sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
         " && why=; [ -z \"$why\" ] || echo \"nothing installed: $why\" >&2;",
-        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; }",
+        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; };",
+        " [ -z \"$why\" ]",
     );
 
     /// Step 7 (review D5): a look first, Anthropic's key checked before it is installed, the
@@ -1118,6 +1125,8 @@ mod tests {
                 .unwrap();
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!(dest.exists(), installed, "{src}: {err}");
+            // The line's own status: 0 only when the key was installed, after the cleanup.
+            assert_eq!(out.status.success(), installed, "{src}: {err}");
             if installed {
                 assert!(!err.contains("nothing installed"), "{src}: {err}");
                 // gpg's armoured export of the one key, not the binary download.
