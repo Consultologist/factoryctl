@@ -2287,23 +2287,54 @@ fn playwright_browsers_folder_checked_at_every_session() {
         .path()
         .join("home/builder/.cache/ms-playwright/chromium-1140");
     fs::create_dir_all(&outside).unwrap();
-    let rows: Vec<(&str, String, &str)> = vec![
+    // Fix round 3 (R2-I1): a link's text is held to the folder too, every hop, so no path a
+    // session could change lies on its route; then it is resolved (the second line).
+    let root = fs::canonicalize(&browsers).unwrap();
+    let r = root.display();
+    // A hop through the build user's home that leads back in: it resolves inside.
+    symlink(&browsers, w.tmp.path().join("home/builder/hop")).unwrap();
+    const LEAVES: &str = "whose text leaves the folder";
+    let rows: Vec<(&str, String, Option<&str>)> = vec![
+        ("an absolute text inside", format!("{r}/chromium-1"), None),
+        (
+            "a relative a/../b inside",
+            "chromium-1/../alias".to_string(),
+            None,
+        ),
         (
             "an absolute link out",
             outside.display().to_string(),
-            "outside the folder",
+            Some(LEAVES),
         ),
         (
             "a relative .. link out",
             "../../home/builder/.cache".to_string(),
-            "outside the folder",
+            Some(LEAVES),
         ),
         (
-            "a chain ending outside",
-            "../hop".to_string(),
-            "outside the folder",
+            "out and back in by ..",
+            "../ms-playwright/chromium-1".to_string(),
+            Some(LEAVES),
         ),
-        ("a dangling link", "missing".to_string(), "does not resolve"),
+        (
+            "an absolute text through the build user's home, resolving inside",
+            format!(
+                "{}/chromium-1",
+                w.tmp.path().join("home/builder/hop").display()
+            ),
+            Some(LEAVES),
+        ),
+        (
+            "an absolute text with .. that resolves inside",
+            format!("{r}/chromium-1/../chromium-1"),
+            Some(LEAVES),
+        ),
+        ("a chain ending outside", "../hop".to_string(), Some(LEAVES)),
+        (
+            "a dangling link",
+            "missing".to_string(),
+            Some("does not resolve"),
+        ),
     ];
     // A chain: the link leads to another link, outside the folder, that leads out.
     symlink(&outside, w.tmp.path().join("opt/hop")).unwrap();
@@ -2311,13 +2342,22 @@ fn playwright_browsers_folder_checked_at_every_session() {
         let link = browsers.join("chromium-1140");
         symlink(&target, &link).unwrap();
         let got = w.run();
-        assert!(
-            got.0
-                .contains(&format!("chromium-1140 is a link to {target}"))
-                && got.0.contains(part),
-            "{name}: {got:?}"
-        );
-        assert_refused(&got, part);
+        match part {
+            None => assert_eq!(
+                got,
+                ("factoryctl: ready\n".into(), ExitCode::SUCCESS),
+                "{name}"
+            ),
+            Some(part) => {
+                assert!(
+                    got.0
+                        .contains(&format!("chromium-1140 is a link to {target}"))
+                        && got.0.contains(part),
+                    "{name}: {got:?}"
+                );
+                assert_refused(&got, part);
+            }
+        }
         fs::remove_file(&link).unwrap();
     }
     assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));

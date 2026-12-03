@@ -502,7 +502,7 @@ fn playwright_browsers_row() {
         "playwright browsers",
         &[
             "/opt/ms-playwright/chromium-1140 is a link to",
-            "outside the folder",
+            "whose text leaves the folder",
         ],
     );
     fs::remove_file(w.at("/opt/ms-playwright/chromium-1140")).unwrap();

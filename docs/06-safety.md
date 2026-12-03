@@ -610,8 +610,11 @@ This closes the persistence gap (below).
   playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02);
   never the template's `env`, [below](#the-template-and-its-checks)); the root step at every
   session and `doctor` refuse it unless the folder, the folders above it and everything in it are
-  root's and not writable by group or others, and every link in it resolves inside it (a link
-  out, dangling or in a loop is refused, naming the link and its target), so no session plants a
+  root's and not writable by group or others, and every link in it stays inside it by its text,
+  read without the file system (an absolute text starts with the folder and holds no `.` or `..`;
+  a relative one never climbs above the folder, part by part), so no hop lies on a path a session
+  could change, and then resolves inside it (a link otherwise, dangling or in a loop is refused,
+  naming the link and its text), so no session plants a
   browser binary a later one runs ([05](05-configuration.md#home)). Others through the template's settings (NuGet's fallback
   folder, whose setting's name is *to verify*). A
   session's own downloads go to a fresh writable cache in its home and vanish with it: a persistent

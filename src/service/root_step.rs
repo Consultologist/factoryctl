@@ -1215,7 +1215,8 @@ pub fn check_read_only_source(source: &Path, owner: u32, stop: &Path) -> Result<
 /// by `doctor`: it and every folder above it up to `stop` as [`check_read_only_source`] wants
 /// them (root's, not writable by group or others, not links), then everything in it, walked
 /// without following a link: each entry `owner`'s and, but for a link, not writable by group or
-/// others; a link only when its fully resolved target lies inside the (resolved) folder, which
+/// others; a link only when its text stays inside the folder ([`link_text_inside`]: no hop a
+/// session could change) and its fully resolved target lies inside the (resolved) folder, which
 /// the walk covers (a link out, a dangling link, a loop or any error resolving it is refused,
 /// naming the link and its target). So the build user can plant no browser binary that a later
 /// session runs. At most
@@ -1257,6 +1258,20 @@ pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(),
                 let text = fs::read_link(&at)
                     .map(|t| t.display().to_string())
                     .unwrap_or_else(|e| format!("(unreadable: {e})"));
+                // First, by its text alone: every hop stays inside the folder, so no path a
+                // session could change lies on its route.
+                let from = at.parent().and_then(|d| d.strip_prefix(path).ok());
+                if !from.is_some_and(|from| link_text_inside(&text, from, &resolved)) {
+                    return Err(format!(
+                        "{what}: {} is a link to {text}, whose text leaves the folder (an \
+                         absolute text must start with {} and hold no . or .., a relative one \
+                         must never climb above the folder): a session could change a path on \
+                         its way",
+                        at.display(),
+                        resolved.display()
+                    ));
+                }
+                // Then, as the kernel resolves it.
                 match fs::canonicalize(&at) {
                     Ok(t) if t.starts_with(&resolved) => {}
                     Ok(t) => {
@@ -1293,6 +1308,27 @@ pub fn check_browsers_folder(path: &Path, owner: u32, stop: &Path) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Whether a link's `text`, read in its folder `from` (relative to the browsers folder, whose
+/// resolved path is `root`), stays inside the folder by its text alone, the file system never
+/// touched: an absolute text holds no `.` or `..` part and starts, by whole components, with
+/// `root`; a relative one, applied part by part from `from`, never climbs above the folder.
+fn link_text_inside(text: &str, from: &Path, root: &Path) -> bool {
+    let parts = || text.split('/').filter(|p| !p.is_empty());
+    if text.starts_with('/') {
+        return parts().all(|p| p != "." && p != "..") && Path::new(text).starts_with(root);
+    }
+    let mut depth = from.components().count();
+    for part in parts() {
+        match part {
+            "." => {}
+            ".." if depth == 0 => return false,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+    }
+    true
 }
 
 /// `path` (absolute, named `what`) exists, and it and every folder above it up to `stop` are
