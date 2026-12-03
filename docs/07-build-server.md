@@ -408,9 +408,10 @@ fresh build:
 | toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions | found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 
 - **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
-  nothing about the login lives in the home. Its validity (about a year) is *to verify*; the owner
-  renews it, and `doctor`'s root half warns when the token file is older than 330 days, its age
-  standing in for its expiry (plan 4a, ruling R8).
+  nothing about the login lives in the home. Claude Code's authentication page says the command
+  makes "a one-year OAuth token" (read 2026-12-01); the owner renews it, and `doctor`'s root half
+  warns when the token file is older than 330 days, its age standing in for its expiry (plan 4a,
+  ruling R8). `doctor` cannot tell a working token from a cancelled one (below).
 - **The tools are checked on every session:** `/usr/bin/claude`, `/usr/bin/git`,
   `/usr/bin/ssh`, `/usr/bin/gh`, `/usr/bin/gpg` and `/usr/bin/sh`, and every folder up to `/`, are
   root-owned and not writable by group or others (on Ubuntu 26.04 `/usr/local` and `/usr/local/bin`
@@ -629,13 +630,26 @@ the key's expiry date**: an expired key stops every commit, and so the build.
 
 - **Logged in with the subscription,** through a long-lived token from `claude setup-token` in the
   credentials folder (since plan 3c, [above](#the-sessions-home-and-its-credentials)), given to
-  `claude` as `CLAUDE_CODE_OAUTH_TOKEN`. What `claude auth status` says with it (`loggedIn`,
-  `authMethod`) is *to verify* with a real token. `claude -p` draws from the same plan limits as
-  interactive use.
-- **No `ANTHROPIC_API_KEY`** in `<builder>`'s environment: in `-p` mode it always takes precedence
-  and moves billing to the API.
+  `claude` as `CLAUDE_CODE_OAUTH_TOKEN`. With it, Claude Code 2.1.333 (the stand-in, 2026-12-01)
+  answers `claude auth status` with `"loggedIn": true, "authMethod": "oauth_token",
+  "apiProvider": "firstParty"`, exit 0, and with no token `"loggedIn": false, "authMethod":
+  "none"`, exit 1; `doctor`'s `claude login` passes only the first (**Decided**, 0.2.0, Task 12;
+  [04](04-commands.md#factoryctl-session)). What 2.1.330, the version factoryctl is tested with,
+  answers is *to verify* (Task 13), and so is the server's own. The answer was the same for a token
+  the server refused or had revoked: a pass says a token is set and is the right kind, not that the
+  account accepts it. `claude -p` draws from the same plan limits as interactive use.
+- **No other login, provider or server** (**Decided**, 0.2.0, Task 12, review C6): `authMethod`
+  `oauth_token` alone does not prove the token is factoryctl's (with `ANTHROPIC_AUTH_TOKEN` or
+  `ANTHROPIC_BASE_URL` set, a session used those and `auth status` said the same). The session's
+  unit sets none of `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+  `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` (only
+  `FACTORYCTL_BUILD` and `PATH`), and the wrapper gives `claude` only its own variables; the managed
+  settings allow no other `env` name (Task 7); the template's Claude Code settings hold only reviewed
+  keys ([06](06-safety.md#the-template-and-its-checks)); `--bare`, which does not read
+  `CLAUDE_CODE_OAUTH_TOKEN`, is refused in `claude_args`. In `-p` mode `ANTHROPIC_API_KEY` always
+  takes precedence and moves billing to the API.
 - **The model** is set in the template's `.claude/settings.json`, the only settings file sessions
-  read besides the managed settings.
+  read besides the managed settings, and since 0.2.0 the only key that file may hold.
 - **Managed settings, one set per build (0.2.0, Task 7):**
   `/etc/factoryctl/claude-code/<build>/managed-settings.json`, root `0644` in a root `0755` folder
   that holds nothing else, mounted by the build's session unit read-only over `/etc/claude-code`

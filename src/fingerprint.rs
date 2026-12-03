@@ -18,6 +18,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::service::root_step::{check_template_claude_file, template_entry_refused};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
@@ -913,7 +914,17 @@ impl Walker {
         if self.full {
             return;
         }
-        match kind(&dir.fd, name) {
+        let found = kind(&dir.fd, name);
+        // A place in the template refused whatever it holds (a login's folder; a folder where
+        // Claude Code reads its settings), before it is read. A link there: in `link`, after
+        // the link rules.
+        if let (Some(path), Ok(k)) = (below_template(&key), &found)
+            && matches!(k, Kind::File | Kind::Dir(_))
+            && let Some(why) = template_entry_refused(path, matches!(k, Kind::File), false)
+        {
+            return self.fail(why);
+        }
+        match found {
             Err(e) => self.fail(format!("{}: cannot read: {e}", shown(&key))),
             Ok(Kind::Missing) if top => self.record(key, Entry::Absent),
             Ok(Kind::Missing) => self.fail(format!("{}: vanished while it was read", shown(&key))),
@@ -931,7 +942,12 @@ impl Walker {
                              never hold",
                             shown(&key)
                         )),
-                        _ => self.record(key, entry),
+                        // Claude Code's settings in the template: only reviewed keys.
+                        Some(path) => match check_template_claude_file(path, &bytes) {
+                            Ok(()) => self.record(key, entry),
+                            Err(why) => self.fail(why),
+                        },
+                        None => self.record(key, entry),
                     }
                 }
                 Err(e) => self.fail(format!("{}: {e}", shown(&key))),
@@ -1037,6 +1053,9 @@ impl Walker {
                  would follow where no check looked",
                 shown(&key)
             ));
+        }
+        if let Some(why) = below.and_then(|p| template_entry_refused(p, false, true)) {
+            return self.fail(why);
         }
         self.record(key, Entry::Link { target });
     }

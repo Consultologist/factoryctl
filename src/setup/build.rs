@@ -395,7 +395,9 @@ pub fn template(v: &Values) -> Step {
     lines.push(text(&format!(".ssh/config: {}.", hosts.join("; "))));
     lines.push(text(".ssh/known_hosts: from gh api meta, as in step 9."));
     lines.push(text(".config/gh/config.yml: git_protocol: ssh."));
-    lines.push(text(".claude/settings.json: with the model."));
+    lines.push(text(
+        ".claude/settings.json: the model alone (\"model\"); the root step refuses any other key and any env name (docs/06, The template and its checks).",
+    ));
     if !v.plugins.is_empty() {
         lines.push(text(&format!(
             "The plugins named by [guard] plugins, installed: {}.",
@@ -403,7 +405,7 @@ pub fn template(v: &Values) -> Step {
         )));
     }
     lines.push(text(
-        ".claude.json: with the checkout trusted (whether -p needs it is to verify).",
+        ".claude.json: with the checkout trusted (whether -p needs it is to verify), and nothing but hasCompletedOnboarding and projects.<checkout>.hasTrustDialogAccepted (the root step refuses any other key).",
     ));
     lines.push(text("Then, still as the driver user:"));
     lines.push(cmd(format!("factoryctl accept config {n}")));

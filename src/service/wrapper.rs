@@ -996,12 +996,28 @@ impl Budget {
     }
 }
 
-/// `claude auth status` says it is logged in with the subscription.
-fn claude_logged_in(code: i32, output: &[u8]) -> bool {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(output) else {
+/// `claude auth status` (run with `CLAUDE_CODE_OAUTH_TOKEN` set to the build's token) says the
+/// login is that token's: exit 0, `loggedIn` the JSON `true`, `authMethod` `oauth_token`, and
+/// `apiProvider` missing or `firstParty`. Claude Code 2.1.333 (the stand-in, 2026-12-01) answers
+/// exactly so with a token from `claude setup-token`. Anything else fails, `claude.ai` (a stored
+/// login, not the token factoryctl places) included, and output that is not a JSON object.
+///
+/// A pass means a token is set and is the right kind, **not that the account accepts it**:
+/// Claude Code gave the same answer for a token the server refused or had revoked, and never
+/// sent it to the messages API. Only a session's own request shows a refused token.
+pub fn claude_logged_in(code: i32, output: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(v)) = serde_json::from_slice::<serde_json::Value>(output)
+    else {
         return false;
     };
-    code == 0 && v["loggedIn"] == true && v["authMethod"] == "claude.ai"
+    let provider_ok = match v.get("apiProvider") {
+        None => true,
+        Some(p) => p == "firstParty",
+    };
+    code == 0
+        && v.get("loggedIn") == Some(&serde_json::Value::Bool(true))
+        && v.get("authMethod").and_then(serde_json::Value::as_str) == Some("oauth_token")
+        && provider_ok
 }
 
 /// A temporary folder of our own, created `0700` (never one that was there before).
@@ -1136,8 +1152,10 @@ pub fn doctor(
     let creds = cfg.credentials_dir();
     let creds = creds.display();
 
-    // To verify (Task 10, in the container): what `claude auth status` says when logged in with
-    // CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token` (loggedIn, and which authMethod).
+    // `claude auth status` with the build's token alone ([`claude_logged_in`]): it shows the
+    // token is set and of the right kind, not that the account accepts it, which only a
+    // session's own request shows (doctor sends none: it would use the plan's allowance). Seen on
+    // Claude Code 2.1.333 (2026-12-01); what 2.1.330 answers is to verify (Task 13).
     let env = ChildEnv::system().with(CLAUDE_TOKEN_VAR, session.claude_token.as_str());
     let got = b.capture(
         r,
@@ -1152,8 +1170,12 @@ pub fn doctor(
         judge(got, &claude_logged_in),
         &format!(
             "check the credential {CLAUDE_TOKEN_ID} ({creds}/{CLAUDE_TOKEN_ID}, a long-lived \
-             token from `claude setup-token`): `claude auth status` with it must say loggedIn, \
-             authMethod claude.ai"
+             token from `claude setup-token`): `claude auth status` with it as \
+             CLAUDE_CODE_OAUTH_TOKEN must exit 0 and say loggedIn true, authMethod oauth_token \
+             (apiProvider firstParty or none); authMethod claude.ai means a stored login is in \
+             use, not the token: find and remove it (a .credentials.json the session's home \
+             reaches). A pass says a token is set and is the right kind, not that the \
+             account accepts it"
         ),
     );
 

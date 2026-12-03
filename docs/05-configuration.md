@@ -262,7 +262,8 @@ everything else a session writes there vanishes when it ends
   ([06](06-safety.md#the-template-and-its-checks)).
 - **Caches and toolchains** are pointed at root-owned folders outside the home through the
   template's settings, not bound under `~/.cache`: for example `PLAYWRIGHT_BROWSERS_PATH` in the
-  template's `.claude/settings.json` `env`, or NuGet's fallback folder in its `NuGet.Config` (the
+  template's `.claude/settings.json` `env` (since 0.2.0 refused until reviewed into
+  `TEMPLATE_ALLOWED_ENV`, **Open**, [06](06-safety.md#the-template-and-its-checks)), or NuGet's fallback folder in its `NuGet.Config` (the
   setting's name is *to verify*). A session's own cache in its home is writable and vanishes.
 
 ### `[notify]`
@@ -398,7 +399,8 @@ The integration branch, the area branches and the three derived labels take thei
 - `[accounts]` has `build` and `driver` and no other role; the users are valid names, different,
   and neither is root; the homes are absolute, different, neither inside the other, and neither is
   `/` or `/root`.
-- `claude_args` refuses anything that would override the safety flags (B8): `--settings`,
+- `claude_args` refuses anything that would override the safety flags (B8): `--bare` (it does not
+  read `CLAUDE_CODE_OAUTH_TOKEN`; 0.2.0, Task 12), `--settings`,
   `--setting-sources`, `--permission-mode`, `--dangerously-skip-permissions`,
   `--allowedTools`/`--disallowedTools`, `--mcp-config`, `--strict-mcp-config`, `--add-dir`, `-p`
   and `--output-format`, in any spelling (`--x=y` and `--x y`).

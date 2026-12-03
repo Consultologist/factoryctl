@@ -71,7 +71,7 @@ impl Fx {
         let t = fx.template();
         fs::create_dir_all(t.join(".claude/rules")).unwrap();
         fs::write(t.join(".claude.json"), "{}").unwrap();
-        fs::write(t.join(".claude/settings.json"), "{\"a\":1}\n").unwrap();
+        fs::write(t.join(".claude/settings.json"), "{\"model\":\"a\"}\n").unwrap();
         fs::write(t.join(".gitconfig"), "[user]\n\tname = builder\n").unwrap();
         fs::write(t.join(".claude/statusline.sh"), "#!/bin/sh\necho hi\n").unwrap();
         fs::set_permissions(
@@ -155,7 +155,7 @@ fn stage_copies_template() {
     assert_eq!(mode(&s), 0o700);
     assert_eq!(
         fs::read_to_string(s.join(".claude/settings.json")).unwrap(),
-        "{\"a\":1}\n"
+        "{\"model\":\"a\"}\n"
     );
     assert_eq!(fs::read_to_string(s.join(".claude.json")).unwrap(), "{}");
     assert_eq!(mode(&s.join(".claude/statusline.sh")), 0o755);
@@ -219,7 +219,7 @@ fn accept_shows_differences() {
     let fx = Fx::new();
     fx.stage().unwrap();
     let s = fx.staged();
-    fs::write(s.join(".claude/settings.json"), "{\"b\":2}\n").unwrap();
+    fs::write(s.join(".claude/settings.json"), "{\"model\":\"b\"}\n").unwrap();
     fs::write(s.join(".claude/rules/new.md"), "a rule\n").unwrap();
     fs::remove_file(s.join(".gitconfig")).unwrap();
     fs::write(s.join(".claude/tool.bin"), [0u8, 159, 146, 150, 0xff]).unwrap();
@@ -236,8 +236,8 @@ fn accept_shows_differences() {
     assert_eq!(err, "");
     for want in [
         "changed  ~/.claude/settings.json",
-        "    - {\"a\":1}",
-        "    + {\"b\":2}",
+        "    - {\"model\":\"a\"}",
+        "    + {\"model\":\"b\"}",
         "added    ~/.claude/rules/new.md",
         "    + a rule",
         "removed  ~/.gitconfig",
@@ -346,15 +346,14 @@ fn accept_refuses_foreign_or_hard_linked_entries() {
 fn accept_refuses_link_into_a_bind() {
     let fx = Fx::new();
     fx.stage().unwrap();
-    let at = fx.staged().join(".claude/settings.json");
-    fs::remove_file(&at).unwrap();
-    symlink("../Projects/evil/settings.json", &at).unwrap();
+    let at = fx.staged().join(".claude/keybindings.json");
+    symlink("../Projects/evil/keybindings.json", &at).unwrap();
     let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
     let e = r.unwrap_err();
     assert!(
         e.contains(
-            "~/.claude/settings.json: a link in the template that reaches the persistent folder \
-             ~/Projects"
+            "~/.claude/keybindings.json: a link in the template that reaches the persistent \
+             folder ~/Projects"
         ),
         "{e}"
     );
@@ -472,7 +471,11 @@ fn accept_needs_confirmation() {
     for (name, answer, accepted) in rows {
         let fx = Fx::new();
         fx.stage().unwrap();
-        fs::write(fx.staged().join(".claude.json"), "{\"x\":1}").unwrap();
+        fs::write(
+            fx.staged().join(".claude.json"),
+            "{\"hasCompletedOnboarding\":true}",
+        )
+        .unwrap();
         let mut input = io::Cursor::new(answer.unwrap_or("").as_bytes().to_vec());
         let confirm = match answer {
             None => Confirm::NoTerminal,
@@ -596,7 +599,11 @@ fn accept_skips_persistent_folders_the_driver_cannot_read() {
     }
     let fx = Fx::new();
     fx.stage().unwrap();
-    fs::write(fx.staged().join(".claude/settings.json"), "{\"a\":2}\n").unwrap();
+    fs::write(
+        fx.staged().join(".claude/settings.json"),
+        "{\"model\":\"b\"}\n",
+    )
+    .unwrap();
     let home = fx.tmp.path().join("home/builder");
     fs::set_permissions(&home, fs::Permissions::from_mode(0o600)).unwrap();
     let (r, out, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));

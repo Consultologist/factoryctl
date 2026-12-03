@@ -25,7 +25,7 @@ settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 
 and I0, N0 to N3, and L1 to L9), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-12-02, 337 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
+**Last run: 2026-12-02, 339 rows pass and 1 skipped (X5's Node), on Ubuntu 26.04 with systemd
 259.9 and OpenSSH 10.2p1, and the server's `polkitd`, `libpam-systemd` and `dbus-user-session`
 (Task 17 added them to the image; the script's own logins as the build user use `setpriv`, not `su`,
 so no PAM session starts a user manager, and the temporary users' cleanup runs `loginctl
@@ -86,7 +86,9 @@ and fails its row.
   stream-json lines (the first with its uid, user and folder), counts its runs in
   `~builder/Projects/.stub-runs.log`, runs `/etc/stub-claude-actions` (root's, written by `run.sh`
   for each row) with `/usr/bin/sh`, as Claude Code's Bash tool would, and exits with the code in
-  `/etc/stub-claude-exit` (0 when absent); for `claude auth status` it says it is not logged in;
+  `/etc/stub-claude-exit` (0 when absent); for `claude auth status` it answers as Claude Code
+  2.1.333 did (2026-12-01): logged in, `authMethod` `oauth_token`, `apiProvider` `firstParty`,
+  exit 0, with `CLAUDE_CODE_OAUTH_TOKEN` set, and not logged in (`none`, exit 1) without it;
   for `claude --version` (doctor's check) it prints `2.1.330 (Claude Code)` and does nothing else;
 - made by `run.sh` at the start:
   - the credentials folder `/etc/factoryctl/credentials/m39/` (root `0700`, files `0600`):

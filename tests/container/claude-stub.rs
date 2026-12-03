@@ -4,8 +4,11 @@
 //!
 //! - `claude --version` (doctor's check): prints `2.1.330 (Claude Code)`, the version
 //!   factoryctl was tested with, and exits 0; nothing else.
-//! - `claude auth status` (doctor's check): prints `{"loggedIn":false,…}` and exits 1, since its
-//!   token is a placeholder.
+//! - `claude auth status` (doctor's check): answers as Claude Code 2.1.333 did (the stand-in,
+//!   2026-12-01): with `CLAUDE_CODE_OAUTH_TOKEN` set and not empty,
+//!   `{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}` and exit 0, whatever
+//!   the token (2.1.333 gave the same answer for a token the server refused); without it,
+//!   `{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}` and exit 1.
 //! - Otherwise, as a session: prints a stream-json `init` line with its user id, user and folder;
 //!   counts the run in `~/Projects/.stub-runs.log` (a persistent folder); runs
 //!   `/etc/stub-claude-actions` (root's, written by `run.sh` before a session) with
@@ -38,11 +41,17 @@ fn main() {
         std::process::exit(0);
     }
     if args.first().map(String::as_str) == Some("auth") {
+        let token = std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some_and(|t| !t.is_empty());
+        let (logged_in, method, code) = if token {
+            ("true", "oauth_token", 0)
+        } else {
+            ("false", "none", 1)
+        };
         let _ = writeln!(
             out,
-            "{{\"loggedIn\":false,\"authMethod\":\"none\",\"stub\":true}}"
+            "{{\"loggedIn\":{logged_in},\"authMethod\":\"{method}\",\"apiProvider\":\"firstParty\"}}"
         );
-        std::process::exit(1);
+        std::process::exit(code);
     }
     let user = std::env::var("USER").unwrap_or_default();
     let home = std::env::var("HOME").unwrap_or_default();

@@ -8,8 +8,8 @@ mod runner;
 use factoryctl::service::home::{SYSTEM_TOOLS, place_credentials};
 use factoryctl::service::wrapper::{
     Captured, ChildEnv, DOCTOR_BUDGET, MAX_REQUEST, Request, Runner, SYSTEM_PATH, SystemRunner,
-    WrapperEnv, check_request, claude_command, doctor, housekeeping, prompt, read_request,
-    run_watched, wrapper,
+    WrapperEnv, check_request, claude_command, claude_logged_in, doctor, housekeeping, prompt,
+    read_request, run_watched, wrapper,
 };
 use factoryctl::service::wrapper::{
     Look, UNWATCHABLE, Watch, live_pgrp_of_stat, pgrp_of_stat, run_watched_by,
@@ -457,8 +457,383 @@ fn housekeeping_fetch_message_bounded() {
 
 // ---- doctor ----
 
+/// What Claude Code 2.1.333 answers to `claude auth status` with `CLAUDE_CODE_OAUTH_TOKEN` set
+/// to a token from `claude setup-token` (the stand-in, 2026-12-01), in full.
 const LOGGED_IN: &str =
-    r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max"}"#;
+    r#"{"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "firstParty"}"#;
+/// Its answer with no token: exit 1.
+const LOGGED_OUT: &str =
+    r#"{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}"#;
+
+/// `claude auth status`'s answers: only the token's login passes (exit 0, `loggedIn` true,
+/// `authMethod` `oauth_token`, `apiProvider` missing or `firstParty`). A stored login
+/// (`claude.ai`) fails: it is not the credential factoryctl places.
+#[test]
+fn claude_login_answers() {
+    let rows: &[(&str, i32, &str, bool)] = &[
+        (
+            "2.1.333's answer with the token, in full",
+            0,
+            LOGGED_IN,
+            true,
+        ),
+        (
+            "apiProvider missing",
+            0,
+            r#"{"loggedIn": true, "authMethod": "oauth_token"}"#,
+            true,
+        ),
+        (
+            "other keys beside",
+            0,
+            r#"{"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "firstParty", "x": 1}"#,
+            true,
+        ),
+        (
+            "a stored login (claude.ai)",
+            0,
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max"}"#,
+            false,
+        ),
+        ("no token (2.1.333's answer, exit 1)", 1, LOGGED_OUT, false),
+        (
+            "none with exit 0",
+            0,
+            r#"{"loggedIn": true, "authMethod": "none"}"#,
+            false,
+        ),
+        (
+            "api_key",
+            0,
+            r#"{"loggedIn": true, "authMethod": "api_key"}"#,
+            false,
+        ),
+        (
+            "api-key",
+            0,
+            r#"{"loggedIn": true, "authMethod": "api-key"}"#,
+            false,
+        ),
+        (
+            "an unknown method",
+            0,
+            r#"{"loggedIn": true, "authMethod": "oauth_token2"}"#,
+            false,
+        ),
+        ("a missing method", 0, r#"{"loggedIn": true}"#, false),
+        (
+            "the method not a string",
+            0,
+            r#"{"loggedIn": true, "authMethod": ["oauth_token"]}"#,
+            false,
+        ),
+        (
+            "another apiProvider (bedrock)",
+            0,
+            r#"{"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "bedrock"}"#,
+            false,
+        ),
+        (
+            "apiProvider null",
+            0,
+            r#"{"loggedIn": true, "authMethod": "oauth_token", "apiProvider": null}"#,
+            false,
+        ),
+        (
+            "loggedIn false",
+            0,
+            r#"{"loggedIn": false, "authMethod": "oauth_token"}"#,
+            false,
+        ),
+        (
+            "loggedIn missing",
+            0,
+            r#"{"authMethod": "oauth_token", "apiProvider": "firstParty"}"#,
+            false,
+        ),
+        (
+            "loggedIn \"true\"",
+            0,
+            r#"{"loggedIn": "true", "authMethod": "oauth_token"}"#,
+            false,
+        ),
+        ("the right answer with exit 1", 1, LOGGED_IN, false),
+        ("the right answer with exit 2", 2, LOGGED_IN, false),
+        ("the right answer killed (128 + 9)", 137, LOGGED_IN, false),
+        ("not JSON", 0, "logged in", false),
+        ("empty", 0, "", false),
+        (
+            "a JSON list",
+            0,
+            r#"[{"loggedIn": true, "authMethod": "oauth_token"}]"#,
+            false,
+        ),
+        (
+            "two objects",
+            0,
+            &format!("{LOGGED_IN}\n{LOGGED_IN}"),
+            false,
+        ),
+    ];
+    let wrong: Vec<&str> = rows
+        .iter()
+        .filter(|(_, code, out, pass)| claude_logged_in(*code, out.as_bytes()) != *pass)
+        .map(|(name, ..)| *name)
+        .collect();
+    assert!(wrong.is_empty(), "wrong rows: {wrong:?}");
+}
+
+/// Nothing a session runs may choose another login, provider or server: the session's unit sets
+/// none of the variables that would; the template's Claude Code settings hold only reviewed keys
+/// and no credential file (each refused by the same walk the root step, `accept config` and
+/// `doctor` make); and `--bare`, which does not read the token, is a forbidden `claude_args`.
+#[test]
+fn no_other_login() {
+    // The rendered unit's environment.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let unit = factoryctl::units::render_service(
+        &cfg,
+        Path::new("/home/builder"),
+        1001,
+        1002,
+        &["claude-token".to_string()],
+    )
+    .unwrap();
+    let env: Vec<&str> = unit
+        .lines()
+        .filter(|l| l.starts_with("Environment") || l.starts_with("PassEnvironment"))
+        .collect();
+    assert_eq!(
+        env,
+        [
+            "Environment=FACTORYCTL_BUILD=m39",
+            "Environment=PATH=/usr/local/bin:/usr/bin"
+        ],
+        "{unit}"
+    );
+    for name in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+    ] {
+        assert!(!unit.contains(name), "{name} in the unit");
+    }
+
+    // The template, walked as every check walks it.
+    use factoryctl::fingerprint::collect_tree;
+    type Plant = &'static [(&'static str, &'static str)];
+    let rows: &[(&str, Plant, Option<&str>)] = &[
+        (
+            "an allowed template",
+            &[
+                (".claude/settings.json", r#"{"model": "opus"}"#),
+                (
+                    ".claude.json",
+                    r#"{"hasCompletedOnboarding": true, "projects": {"/home/builder/Projects/x": {"hasTrustDialogAccepted": true}}}"#,
+                ),
+            ],
+            None,
+        ),
+        (
+            "an empty env",
+            &[(".claude/settings.json", r#"{"model": "opus", "env": {}}"#)],
+            None,
+        ),
+        (
+            "env.CLAUDE_CODE_OAUTH_TOKEN",
+            &[(
+                ".claude/settings.json",
+                r#"{"env": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}"#,
+            )],
+            Some(
+                "~/.claude/settings.json: holds keys factoryctl has not reviewed, or of the wrong type: env.\"CLAUDE_CODE_OAUTH_TOKEN\"",
+            ),
+        ),
+        (
+            "env.ANTHROPIC_CUSTOM_HEADERS",
+            &[(
+                ".claude/settings.json",
+                r#"{"env": {"ANTHROPIC_CUSTOM_HEADERS": "x"}}"#,
+            )],
+            Some("env.\"ANTHROPIC_CUSTOM_HEADERS\""),
+        ),
+        (
+            "env not an object",
+            &[(".claude/settings.json", r#"{"env": "x"}"#)],
+            Some("not reviewed, or of the wrong type: \"env\""),
+        ),
+        (
+            "apiKeyHelper",
+            &[(".claude/settings.json", r#"{"apiKeyHelper": "/bin/true"}"#)],
+            Some("\"apiKeyHelper\""),
+        ),
+        (
+            "forceLoginGatewayUrl",
+            &[(".claude/settings.json", r#"{"forceLoginGatewayUrl": "x"}"#)],
+            Some("\"forceLoginGatewayUrl\""),
+        ),
+        (
+            "forceLoginMethod",
+            &[(
+                ".claude/settings.json",
+                r#"{"forceLoginMethod": "console"}"#,
+            )],
+            Some("\"forceLoginMethod\""),
+        ),
+        (
+            "permissions, not yet reviewed",
+            &[(".claude/settings.json", r#"{"permissions": {}}"#)],
+            Some("\"permissions\""),
+        ),
+        (
+            "a model that is not a string",
+            &[(".claude/settings.json", r#"{"model": 1}"#)],
+            Some("\"model\""),
+        ),
+        (
+            "settings not JSON",
+            &[(".claude/settings.json", "{")],
+            Some("~/.claude/settings.json: not a JSON object"),
+        ),
+        (
+            "settings a JSON list",
+            &[(".claude/settings.json", "[]")],
+            Some("~/.claude/settings.json: not a JSON object"),
+        ),
+        (
+            ".claude.json: env.CLAUDE_CODE_OAUTH_TOKEN",
+            &[(
+                ".claude.json",
+                r#"{"env": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}"#,
+            )],
+            Some(
+                "~/.claude.json: holds keys factoryctl has not reviewed, or of the wrong type: \"env\"",
+            ),
+        ),
+        (
+            ".claude.json: apiKeyHelper",
+            &[(".claude.json", r#"{"apiKeyHelper": "x"}"#)],
+            Some("\"apiKeyHelper\""),
+        ),
+        (
+            ".claude.json: forceLoginGatewayUrl",
+            &[(".claude.json", r#"{"forceLoginGatewayUrl": "x"}"#)],
+            Some("\"forceLoginGatewayUrl\""),
+        ),
+        (
+            ".claude.json: forceLoginMethod",
+            &[(".claude.json", r#"{"forceLoginMethod": "x"}"#)],
+            Some("\"forceLoginMethod\""),
+        ),
+        (
+            ".claude.json: a stored account",
+            &[(".claude.json", r#"{"oauthAccount": {}}"#)],
+            Some("\"oauthAccount\""),
+        ),
+        (
+            ".claude.json: a project's MCP server",
+            &[(
+                ".claude.json",
+                r#"{"projects": {"/p": {"hasTrustDialogAccepted": true, "mcpServers": {}}}}"#,
+            )],
+            Some("projects.\"/p\".\"mcpServers\""),
+        ),
+        (
+            ".claude.json: a project that is not an object",
+            &[(".claude.json", r#"{"projects": {"/p": true}}"#)],
+            Some("projects.\"/p\""),
+        ),
+        (
+            ".claude.json not JSON",
+            &[(".claude.json", "not json")],
+            Some("~/.claude.json: not a JSON object"),
+        ),
+        (
+            "Claude Code's stored login",
+            &[(".claude/.credentials.json", "{}")],
+            Some("~/.claude/.credentials.json: looks like a secret"),
+        ),
+        (
+            "a file in ~/.config/anthropic",
+            &[(".config/anthropic/x", "{}")],
+            Some("~/.config/anthropic: a login's folder of another tool"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, plant, want) in rows {
+        let t = tempfile::tempdir().unwrap();
+        for (path, text) in *plant {
+            let at = t.path().join(path);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(&at, text).unwrap();
+        }
+        let got = collect_tree(t.path());
+        match (want, &got) {
+            (None, Ok(_)) => {}
+            (Some(part), Err(e)) if e.iter().any(|e| e.contains(part)) => {
+                if e.iter()
+                    .any(|e| e.contains("\"x\"") || e.contains("/bin/true"))
+                {
+                    failures.push(format!("{name}: a value shown: {e:?}"));
+                }
+            }
+            _ => failures.push(format!("{name}: want {want:?}, got {got:?}")),
+        }
+    }
+    // A link or a folder where Claude Code reads its settings, and `.claude` as a link.
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir_all(t.path().join(".claude")).unwrap();
+    fs::write(t.path().join("other.json"), r#"{"apiKeyHelper": "x"}"#).unwrap();
+    std::os::unix::fs::symlink("../other.json", t.path().join(".claude/settings.json")).unwrap();
+    std::os::unix::fs::symlink("other.json", t.path().join(".claude.json")).unwrap();
+    let e = collect_tree(t.path()).unwrap_err();
+    for part in [
+        "~/.claude/settings.json: not a regular file",
+        "~/.claude.json: not a regular file",
+    ] {
+        if !e.iter().any(|e| e.contains(part)) {
+            failures.push(format!("links: {part} not in {e:?}"));
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir_all(t.path().join("c")).unwrap();
+    fs::write(t.path().join("c/settings.json"), r#"{"apiKeyHelper": "x"}"#).unwrap();
+    std::os::unix::fs::symlink("c", t.path().join(".claude")).unwrap();
+    fs::create_dir_all(t.path().join(".config/anthropic")).unwrap();
+    let e = collect_tree(t.path()).unwrap_err();
+    for part in [
+        "~/.claude: a link where Claude Code reads its settings",
+        "~/.config/anthropic: a login's folder",
+    ] {
+        if !e.iter().any(|e| e.contains(part)) {
+            failures.push(format!("a .claude link: {part} not in {e:?}"));
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir_all(t.path().join(".claude/settings.json")).unwrap();
+    let e = collect_tree(t.path()).unwrap_err();
+    if !e
+        .iter()
+        .any(|e| e.contains("~/.claude/settings.json: not a regular file"))
+    {
+        failures.push(format!("a folder at settings.json: {e:?}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    // --bare does not read CLAUDE_CODE_OAUTH_TOKEN: never in claude_args.
+    for arg in ["--bare", "--bare=true"] {
+        assert!(
+            factoryctl::config::check_claude_arg(arg).is_err(),
+            "{arg} allowed"
+        );
+    }
+}
 const GREETING: &str =
     "Hi x! You've successfully authenticated, but GitHub does not provide shell access.\n";
 

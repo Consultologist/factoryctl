@@ -184,6 +184,10 @@ fn invalid_configs() {
             edit("claude_args = []", "claude_args = [\"-p\"]"),
             "claude_args",
         ),
+        (
+            edit("claude_args = []", "claude_args = [\"--bare\"]"),
+            "claude_args",
+        ),
         (edit("extra = []", "extra = [\"src/*.rs\"]"), "extra"),
         (
             edit(

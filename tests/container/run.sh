@@ -291,7 +291,9 @@ seed Repo.x
 # The template: root's, folders 0755, files 0644; no secret. Its .ssh/config names each deploy
 # key by its host alias; its known_hosts holds the ssh server's key.
 install -d -m 0755 /etc/factoryctl/templates "$T" "$T/.claude" "$T/.claude/rules" "$T/.ssh"
-printf '{\n  "env": { "DISABLE_AUTOUPDATER": "1" }\n}\n' > "$T/.claude/settings.json"
+# Its Claude Code settings hold only reviewed keys (0.2.0, Task 12): the model alone. The
+# managed settings set DISABLE_AUTOUPDATER.
+printf '{\n  "model": "container-test"\n}\n' > "$T/.claude/settings.json"
 printf '# House rules of the container test\n' > "$T/.claude/rules/house.md"
 printf '{ "hasCompletedOnboarding": true }\n' > "$T/.claude.json"
 # The package manager pointed at the pre-filled cache directly (root's, read-only to a session):
@@ -717,7 +719,7 @@ as_driver 'factoryctl stage config m39' >"$WORK/stage1.out" 2>&1 || true
 say "   stage config: $(cat "$WORK/stage1.out")"
 check "4. stage config copies the template to the staging folder (driver 0700)" \
     [ "$(as_driver "stat -c '%U %a' $STATE/home-next")" = "driver 700" ]
-as_driver "printf '{\n  \"env\": { \"DISABLE_AUTOUPDATER\": \"1\", \"FACTORYCTL_TEST\": \"staged\" }\n}\n' > $STATE/home-next/.claude/settings.json"
+as_driver "printf '{\n  \"model\": \"factoryctl-test-staged\"\n}\n' > $STATE/home-next/.claude/settings.json"
 accept_staged y accept-staged
 check "4. accept config shows the difference and asks; answered y: exit 0" \
     sh -c "[ '$ACC_RC' = 0 ] && grep -q 'settings.json' '$WORK/accept-staged.out' && grep -q 'Accept these changes' '$WORK/accept-staged.out'"
@@ -729,8 +731,8 @@ check "4. the request holds the nonce and the staged hash" \
 session staged
 check "4. the next session: accepted <the nonce> naming ~/.claude/settings.json" \
     sh -c "head -n1 '$WORK/staged.out' | grep -qF 'factoryctl: accepted $nonce ' && head -n1 '$WORK/staged.out' | grep -qF '~/.claude/settings.json'"
-check "4. the session has the new setting" glob "$(act staged settings)" '*"FACTORYCTL_TEST": "staged"*'
-installed=$(in_c sh -c "stat -c '%U %a' $TEMPLATE/.claude/settings.json; grep -c FACTORYCTL_TEST $TEMPLATE/.claude/settings.json" | tr '\n' ' ')
+check "4. the session has the new setting" glob "$(act staged settings)" '*"model": "factoryctl-test-staged"*'
+installed=$(in_c sh -c "stat -c '%U %a' $TEMPLATE/.claude/settings.json; grep -c factoryctl-test-staged $TEMPLATE/.claude/settings.json" | tr '\n' ' ')
 check "4. the template is installed: root's 0644, the setting in it" [ "$installed" = "root 644 1 " ]
 withdraw
 unstage
@@ -751,7 +753,7 @@ withdraw
 unstage
 
 # Row 5: a direct root edit of the template.
-as_root "printf '{\n  \"env\": { \"DISABLE_AUTOUPDATER\": \"1\", \"FACTORYCTL_TEST\": \"root\" }\n}\n' > $TEMPLATE/.claude/settings.json"
+as_root "printf '{\n  \"model\": \"factoryctl-test-root\"\n}\n' > $TEMPLATE/.claude/settings.json"
 r0=$(runs)
 session root-edit
 check "5. a direct root edit of the template: refused naming the file" \
@@ -763,7 +765,7 @@ session root-edit-accept
 withdraw
 check "5. accept config without a staged copy, then: accepted <nonce> naming it" \
     sh -c "head -n1 '$WORK/root-edit-accept.out' | grep -qF 'factoryctl: accepted $nonce ' && head -n1 '$WORK/root-edit-accept.out' | grep -qF '~/.claude/settings.json'"
-check "5. the session has the root's setting" glob "$(act root-edit-accept settings)" '*"FACTORYCTL_TEST": "root"*'
+check "5. the session has the root's setting" glob "$(act root-edit-accept settings)" '*"model": "factoryctl-test-root"*'
 
 # Row 6: a secret-looking file, and something at a mount point.
 as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
@@ -814,6 +816,13 @@ check "6. a staged file holding an sk-ant- token: refused (exit 1), naming the f
     sh -c "[ '$ACC_RC' = 1 ] && grep -qF '~/.claude/settings.json: looks like a secret' '$WORK/accept-token.out'"
 check "6. the token: never printed, and no request written" \
     sh -c "! grep -q Zq7x '$WORK/accept-token.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
+unstage
+# Only reviewed keys (0.2.0, Task 12): an env name, even with no secret in it, is refused.
+as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
+as_driver "printf '{\n  \"env\": { \"ANTHROPIC_BASE_URL\": \"http://placeholder.invalid\" }\n}\n' > $STATE/home-next/.claude/settings.json"
+accept_staged y accept-env
+check "6. a staged env name not reviewed (ANTHROPIC_BASE_URL): refused (exit 1), naming it, not its value, no request written" \
+    sh -c "[ '$ACC_RC' = 1 ] && grep -qF 'env.\"ANTHROPIC_BASE_URL\"' '$WORK/accept-env.out' && ! grep -q placeholder.invalid '$WORK/accept-env.out' && ! docker exec '$NAME' test -e $STATE/accept-config"
 unstage
 as_driver 'factoryctl stage config m39' >/dev/null 2>&1 || true
 as_driver "printf '# a staged rule\n' > $STATE/home-next/.claude/rules/staged.md"
@@ -928,11 +937,15 @@ check "12. nothing sent: then the exit line" [ "$(last deadline)" = "factoryctl:
 check "12. nothing sent: no session" [ "$(runs)" = "$r0" ]
 
 # ---------------------------------------------------------------------------------------------
-# doctor over the socket, in the same fresh home. Only the signing check can pass here (no
-# network, placeholder tokens, a stand-in server that greets nobody as GitHub does).
+# doctor over the socket, in the same fresh home. Only the signing check and the stub's claude
+# login can pass here (no network, placeholder tokens, a stand-in server that greets nobody as
+# GitHub does).
 connect driver 'doctor m39' doctor
 check "C4. doctor over the socket: signing with the imported key passes" has doctor "✓ signing"
 check "F3. doctor over the socket: gh login fails with a placeholder token and no network" has doctor "✗ gh login: "
+# The stub answers `claude auth status` as Claude Code 2.1.333 does with a token set (0.2.0,
+# Task 12): a pass says a token is set and is the right kind, not that the account accepts it.
+check "F3. doctor over the socket: claude login passes on 2.1.333's answer with the token set" has doctor "✓ claude login"
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4a, Task 9: `doctor` itself (D rows). As root (the root half, then the driver half in a

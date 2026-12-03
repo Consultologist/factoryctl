@@ -34,8 +34,10 @@ pub const ROOT_ROWS: &[&str] = &[
     "real home",
 ];
 
-/// A Claude Code token (`claude setup-token`) is valid for about a year (*to verify*): warn
-/// when the file holding it was written longer ago than this (ruling R8).
+/// A Claude Code token from `claude setup-token` is "a one-year OAuth token" (Claude Code's
+/// authentication page, read 2026-12-01): warn when the file holding it was written longer ago
+/// than this (ruling R8). Its age is all `doctor` can tell: `claude auth status` gives the same
+/// answer for a token the server refused or revoked.
 pub const TOKEN_WARN_DAYS: i64 = 330;
 /// Warn when the signing key expires within this many days.
 pub const KEY_WARN_DAYS: i64 = 30;

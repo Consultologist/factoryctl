@@ -607,7 +607,9 @@ This closes the persistence gap (below).
 - **Toolchains and caches** (.NET and its workloads, the Playwright browser, a pre-filled package
   cache) are root-owned and read-only to sessions, outside the home (for example under `/opt` or
   `/var/cache/factoryctl/<build>/`), found through the template's settings (for example
-  `PLAYWRIGHT_BROWSERS_PATH`, or NuGet's fallback folder, whose setting's name is *to verify*). A
+  `PLAYWRIGHT_BROWSERS_PATH`, which since 0.2.0 the template's `env` may hold only once reviewed
+  into `TEMPLATE_ALLOWED_ENV`, **Open**, [below](#the-template-and-its-checks); or NuGet's fallback
+  folder, whose setting's name is *to verify*). A
   session's own downloads go to a fresh writable cache in its home and vanish with it: a persistent
   writable cache would let a session plant a package the next session's build runs. Tools a session
   installs for itself (`pip --user`, `dotnet tool`, `npm -g`, `cargo install`) vanish too.
@@ -680,6 +682,25 @@ files the build user, the driver user, or any session controls:
 - **The template's `.claude.json` is fingerprinted as it is**, with no keys left out: a session's
   changes to its copy vanish, so Claude Code's own rewrites never churn the baseline (3b's list of
   skipped keys is gone).
+- **The template's Claude Code settings hold only reviewed keys** (**Decided**, decision 21, review
+  R3-5; 0.2.0, Task 12). A settings `env` value wins over the session's environment, so the template
+  could set `CLAUDE_CODE_OAUTH_TOKEN` itself and run sessions under another account while `claude
+  auth status` still says `oauth_token`; a deny-list keeps missing new names. So the walk refuses
+  `.claude/settings.json` unless it is a JSON object whose every top-level key is on
+  `TEMPLATE_ALLOWED_KEYS` (`model`, a string) and whose `env`, if any, names only
+  `TEMPLATE_ALLOWED_ENV` (none); and `.claude.json` unless it is a JSON object holding only
+  `hasCompletedOnboarding` (a boolean) and `projects`, each entry only `hasTrustDialogAccepted` (a
+  boolean; the name *to verify*): the keys Claude Code writes for itself that name no login,
+  provider or server, as a template made by `setup`'s steps holds them. Both lists are in
+  `src/service/root_step.rs`; adding to one is a factoryctl change, reviewed like any other. A file
+  that is not JSON or not an object is refused, and so is a folder or a link at either name, or
+  `~/.claude` as a link (Claude Code would read where the check does not look). A refusal names the
+  keys, never a value. `~/.config/anthropic`, and anything in it, is refused as a login's folder
+  (Claude Code's own `.credentials.json` is refused by name, above). The root step applies it at
+  every session, so a template accepted under 0.1.0 whose baseline matches is refused too (R4-9);
+  `accept config` and the root step apply it to a staged copy, and `doctor` sees the root step's
+  refusal. **Open:** docs/05 and the toolchain bullet above name `PLAYWRIGHT_BROWSERS_PATH` in the
+  template's `env`, which this refuses until the owner reviews it into `TEMPLATE_ALLOWED_ENV`.
 - **Secret-looking files are refused** (the template must never hold one), naming the file, never
   showing it. The patterns are kept narrow: a line holding `-----BEGIN` and then `PRIVATE
   KEY-----` (a PEM private key of any kind); `-----BEGIN PGP PRIVATE KEY BLOCK-----` anywhere; a
@@ -694,10 +715,10 @@ files the build user, the driver user, or any session controls:
   and `config.worktree`) are read with a strict parser of git's syntax, not by running git as root,
   and checked against an **allow list**, below. A refusal's text never carries a URL's userinfo
   (`//user:pass@` is shown as `//…@`), so no token reaches the owner's terminal or the log.
-- **An accepted risk** (owner, plan 3c build): the template's `.claude/settings.json` `env` can set
-  variables that point git at another file (`GIT_CONFIG_GLOBAL`, `XDG_CONFIG_HOME`), which the
-  allow list then never parses. The template is the owner's, and every change to it is shown and
-  confirmed at `accept config`: a setting like that is the owner's to refuse there.
+- **An accepted risk** (owner, plan 3c build), **closed in 0.2.0** (Task 12): the template's
+  `.claude/settings.json` `env` could set variables that point git at another file
+  (`GIT_CONFIG_GLOBAL`, `XDG_CONFIG_HOME`), which the allow list then never parses. No `env` name
+  is allowed there now (above).
 
 **The git config allow list (Decided, plan 3b build).** A git config can make git run a program
 (`core.fsmonitor`, `core.sshCommand`, `core.pager`, a filter, a credential helper, an alias with

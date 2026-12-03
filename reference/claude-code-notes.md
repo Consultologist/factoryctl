@@ -59,8 +59,10 @@ cd <checkout> && claude -p "<prompt>" --dangerously-skip-permissions \
   waits `wait_minutes` (60) before the next session.
 - There is **no documented machine-readable way** to read remaining usage. `/usage` in an interactive
   session shows an estimate from local history only.
-- `claude auth status` prints JSON: `loggedIn`, `authMethod` (`"claude.ai"` for the subscription),
-  `subscriptionType` (`"max"`), and (from 2.1.318) when the login expires.
+- `claude auth status` prints JSON: `loggedIn`, `authMethod` (`"claude.ai"` for a stored
+  subscription login), `subscriptionType` (`"max"`), and (from 2.1.318) when the login expires.
+  With a `claude setup-token` token in `CLAUDE_CODE_OAUTH_TOKEN` the answer differs: see "`claude
+  auth status` with a long-lived token" below.
 
 ## Sessions and issue comments
 
@@ -198,3 +200,25 @@ container with no network (a placeholder token, a fresh home, no terminal).
 
 So a single `claude doctor` run cannot yet tell "no organisation policy" from "not fetched". The
 `organisation policy` row (decision 19) waits on the owner's decision about how to judge it.
+
+## `claude auth status` with a long-lived token, 2026-12-01 (0.2.0, Task 12)
+
+Observed on a Claude Code **2.1.333** stand-in on 2026-12-01 (recorded in the 0.2.0 plan's Task 12;
+not re-run by the Task 12 implementer, who ran no real Claude Code). What **2.1.330**, the version
+factoryctl is tested with, answers is *to verify* (Task 13, Task 11's `tests/claude-api/`), and so
+is the server's own version's answer, with a fake token and a temporary home only.
+
+| Fact | Result | Source |
+|---|---|---|
+| With `CLAUDE_CODE_OAUTH_TOKEN` set to a token from `claude setup-token`: `{"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "firstParty"}`, exit 0 | observed, 2.1.333 (2026-12-01) | |
+| The same answer, exit 0, when the server refused the token (401) or said it was revoked; `auth status` never sent it to the messages API | observed, 2.1.333 (2026-12-01) | |
+| With no token: `"loggedIn": false`, `"authMethod": "none"`, exit 1 | observed, 2.1.333 (2026-12-01) | |
+| With a fake `ANTHROPIC_AUTH_TOKEN`, or `ANTHROPIC_BASE_URL` pointing elsewhere, a session used those, and `auth status` gave the same `oauth_token` answer (review C6) | observed, 2.1.333 (2026-12-01) | |
+| `claude setup-token` makes "a one-year OAuth token" | confirmed (2026-12-01) | [authentication](https://code.claude.com/docs/en/authentication) |
+| A settings file's `env` value wins over the process environment (so a template's `env.CLAUDE_CODE_OAUTH_TOKEN` would replace the build's token) | as the plan states it (review R3-5); *to verify* against the settings docs | [settings](https://code.claude.com/docs/en/settings) |
+| `--bare` does not read `CLAUDE_CODE_OAUTH_TOKEN` | as the plan states it; *to verify* | [cli-reference](https://code.claude.com/docs/en/cli-reference) |
+| The template's `.claude.json` trust is `projects.<path>.hasTrustDialogAccepted` | *to verify* (Task 13) | |
+
+So `doctor`'s `claude login` passes only `oauth_token` (with `apiProvider` missing or
+`firstParty`), and a pass means a token is set and is the right kind, not that the account accepts
+it.

@@ -706,8 +706,14 @@ argument runs as the build user, after the root step has sent the first line:
 **`doctor` over the socket.** One line per check, `✓ <name>` or `✗ <name>: <fix>`, written as each
 ends; exit 0 when every check passed, 1 otherwise. Each check has its own timeout, and all of them
 together at most 100 seconds, under the driver's 120 (a check left when the 100 s are spent says
-`not run`): `claude auth status` 15 s, with the token (it passes when it exits 0 and says `loggedIn`
-with `authMethod` `claude.ai`; what it says with a long-lived token is *to verify*); `gh api user
+`not run`): `claude auth status` 15 s, with the token as `CLAUDE_CODE_OAUTH_TOKEN` (**Decided**,
+0.2.0, Task 12: it passes only when it exits 0 and says `loggedIn` `true` with `authMethod`
+`oauth_token`, `apiProvider` missing or `firstParty`, which is what Claude Code 2.1.333 answered with
+a token from `claude setup-token`, 2026-12-01; what 2.1.330 answers is *to verify*. `claude.ai`
+fails: it means a stored login, not the token factoryctl places. **A pass means a token is set and
+is the right kind, not that the account accepts it:** 2.1.333 gave the same answer for a token the
+server refused or had revoked, and `doctor` sends no request of its own, which would use the plan's
+allowance; only a session's own request shows a refused token); `gh api user
 --jq .login` 15 s, with the session token as `GH_TOKEN` (it passes on exit 0 with a login printed;
 **Decided**, plan 3c build: `gh auth status` exited 0 with an invalid token, gh 2.46.0; that a
 valid machine-account token passes is *to verify*); signing 20 s in all (an empty commit signed with

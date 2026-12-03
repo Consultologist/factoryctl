@@ -56,6 +56,171 @@ const MAX_NAMED: usize = 20;
 /// The exit code of a refusal: the session does not start.
 const REFUSED: u8 = 3;
 
+/// The top-level keys the template's `.claude/settings.json` may hold (decision 21; review
+/// R3-5): `model` alone, a string. A settings key can choose what a session may do or which login,
+/// provider or server it uses (`apiKeyHelper`, `forceLoginMethod`, `permissions`, …), and a
+/// deny-list keeps missing new names, so only reviewed keys pass. Adding one is a factoryctl
+/// change, reviewed like any other.
+pub const TEMPLATE_ALLOWED_KEYS: &[&str] = &["model"];
+/// The `env` names the template's `.claude/settings.json` may set: none. A settings `env` value
+/// wins over the session's environment, so `env.CLAUDE_CODE_OAUTH_TOKEN` would run sessions under
+/// another account while `claude auth status` still says `oauth_token`. `env` itself passes only
+/// as an object whose every name is on this list (so, for now, only empty).
+pub const TEMPLATE_ALLOWED_ENV: &[&str] = &[];
+/// The top-level keys the template's `.claude.json` may hold: what Claude Code writes for itself
+/// that names no login, provider or server, and that a template made by `setup`'s steps holds:
+/// `hasCompletedOnboarding` (a boolean; the container suite's template) and `projects` (the
+/// checkout trusted, `setup`'s step; each entry holds only [`TEMPLATE_PROJECT_KEYS`]).
+pub const TEMPLATE_CLAUDE_JSON_KEYS: &[&str] = &["hasCompletedOnboarding", "projects"];
+/// The keys of one entry of the template's `.claude.json` `projects`: the trust alone
+/// (`hasTrustDialogAccepted`, a boolean; the key's name is to verify against a real Claude Code,
+/// Task 13). A project's own `mcpServers`, `allowedTools` or `env` is refused.
+pub const TEMPLATE_PROJECT_KEYS: &[&str] = &["hasTrustDialogAccepted"];
+/// The template's files whose JSON is checked ([`check_template_claude_file`]), relative to the
+/// template (the session's home).
+pub const TEMPLATE_CLAUDE_FILES: &[&str] = &[".claude/settings.json", ".claude.json"];
+/// Folders of the template that hold a login of another tool's own and are refused whatever
+/// they hold (Claude Code's stored login, `.credentials.json`, is refused by name anywhere).
+pub const TEMPLATE_CREDENTIAL_FOLDERS: &[&str] = &[".config/anthropic"];
+/// The most characters of a key's name shown in a refusal.
+const MAX_KEY_SHOWN: usize = 64;
+
+/// A key's name as shown in a refusal: quoted, escaped, at most [`MAX_KEY_SHOWN`] characters.
+fn key_shown(k: &str) -> String {
+    let cut: String = k.chars().take(MAX_KEY_SHOWN).collect();
+    let more = if cut.len() < k.len() { "…" } else { "" };
+    format!("\"{}{more}\"", cut.escape_debug())
+}
+
+/// The template's file at `path` (relative to the template, as `.claude/settings.json`) holding
+/// `bytes`: for one of [`TEMPLATE_CLAUDE_FILES`], whether it is a JSON object holding only the
+/// reviewed keys ([`TEMPLATE_ALLOWED_KEYS`] and [`TEMPLATE_ALLOWED_ENV`]; [`TEMPLATE_CLAUDE_JSON_KEYS`]
+/// and [`TEMPLATE_PROJECT_KEYS`]), each of its type. Any other path passes. The error names the
+/// keys, never a value. Text that is not JSON, or JSON that is not an object, is refused.
+pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    use serde_json::Value;
+    let settings = path == TEMPLATE_CLAUDE_FILES[0];
+    if !TEMPLATE_CLAUDE_FILES.contains(&path) {
+        return Ok(());
+    }
+    let fix = "only reviewed keys may be there, since a key could choose another login, provider \
+               or server, or what a session may do: remove it, or have it reviewed into \
+               factoryctl";
+    let Ok(Value::Object(top)) = serde_json::from_slice::<Value>(bytes) else {
+        return Err(format!(
+            "~/{path}: not a JSON object, which Claude Code would read in a way no check saw"
+        ));
+    };
+    let mut refused = Vec::new();
+    for (k, v) in &top {
+        let ok = if settings {
+            match k.as_str() {
+                "env" => match v {
+                    Value::Object(env) => {
+                        for name in env.keys() {
+                            if !TEMPLATE_ALLOWED_ENV.contains(&name.as_str()) {
+                                refused.push(format!("env.{}", key_shown(name)));
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                k if TEMPLATE_ALLOWED_KEYS.contains(&k) => k != "model" || v.is_string(),
+                _ => false,
+            }
+        } else {
+            match k.as_str() {
+                k if !TEMPLATE_CLAUDE_JSON_KEYS.contains(&k) => false,
+                "hasCompletedOnboarding" => v.is_boolean(),
+                "projects" => match v {
+                    Value::Object(projects) => {
+                        for (dir, entry) in projects {
+                            match entry {
+                                Value::Object(entry) => {
+                                    for (pk, pv) in entry {
+                                        let ok = TEMPLATE_PROJECT_KEYS.contains(&pk.as_str())
+                                            && pv.is_boolean();
+                                        if !ok {
+                                            refused.push(format!(
+                                                "projects.{}.{}",
+                                                key_shown(dir),
+                                                key_shown(pk)
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => refused.push(format!("projects.{}", key_shown(dir))),
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
+        if !ok {
+            refused.push(key_shown(k));
+        }
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let allowed = if settings {
+        format!(
+            "{} (a string), and env with only these names: {}",
+            TEMPLATE_ALLOWED_KEYS.join(", "),
+            if TEMPLATE_ALLOWED_ENV.is_empty() {
+                "none".to_string()
+            } else {
+                TEMPLATE_ALLOWED_ENV.join(", ")
+            }
+        )
+    } else {
+        format!(
+            "{} (hasCompletedOnboarding a boolean; projects, each with only {}, a boolean)",
+            TEMPLATE_CLAUDE_JSON_KEYS.join(", "),
+            TEMPLATE_PROJECT_KEYS.join(", ")
+        )
+    };
+    Err(format!(
+        "~/{path}: holds keys factoryctl has not reviewed, or of the wrong type: {} (allowed: \
+         {allowed}); {fix}",
+        named(&refused, ", ")
+    ))
+}
+
+/// Why the template's entry at `path` (relative to the template), whatever it holds, is refused
+/// before it is read: one of [`TEMPLATE_CREDENTIAL_FOLDERS`] or below one; or, when it is not a
+/// regular file (`file` false: a folder or a link), one of [`TEMPLATE_CLAUDE_FILES`] or the
+/// `.claude` folder as a link, which Claude Code would read through where
+/// [`check_template_claude_file`] does not look.
+pub fn template_entry_refused(path: &str, file: bool, link: bool) -> Option<String> {
+    if TEMPLATE_CREDENTIAL_FOLDERS
+        .iter()
+        .any(|f| path == *f || path.strip_prefix(f).is_some_and(|r| r.starts_with('/')))
+    {
+        return Some(format!(
+            "~/{path}: a login's folder of another tool, which the template must never hold"
+        ));
+    }
+    if !file && TEMPLATE_CLAUDE_FILES.contains(&path) {
+        return Some(format!(
+            "~/{path}: not a regular file where Claude Code reads its settings, which the check \
+             would not have read"
+        ));
+    }
+    if link && path == ".claude" {
+        return Some(
+            "~/.claude: a link where Claude Code reads its settings, which the check would not \
+             have read"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// The baseline the owner accepted, and the accept request's nonce it was accepted with (so a
 /// request left behind is never accepted twice).
 #[derive(Debug, Clone, PartialEq, Eq)]

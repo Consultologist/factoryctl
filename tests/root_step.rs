@@ -539,7 +539,7 @@ impl World {
         let template = w.template();
         fs::create_dir_all(template.join(".claude/rules")).unwrap();
         fs::write(template.join(".claude.json"), "{}").unwrap();
-        fs::write(template.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
+        fs::write(template.join(".claude/settings.json"), r#"{"model":"a"}"#).unwrap();
         fs::write(template.join(".gitconfig"), "[user]\n").unwrap();
         let git = w.checkout().join(".git");
         fs::create_dir_all(git.join("hooks")).unwrap();
@@ -1058,7 +1058,7 @@ fn changed_settings_refused() {
     let w = World::new().accepted();
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     assert_refused(&w.run(), "~/.claude/settings.json (changed)");
@@ -1101,7 +1101,7 @@ fn changed_with_request_accepted() {
     let w = World::new().accepted();
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     fs::write(w.template().join(".claude/rules/new.md"), "x").unwrap();
@@ -1143,7 +1143,7 @@ fn used_nonce_refused() {
     let w = World::new().accepted();
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     // The request the first baseline was accepted with, left behind.
@@ -1203,7 +1203,7 @@ fn accept_request_not_the_drivers_refused() {
         let w = World::new().accepted();
         fs::write(
             w.template().join(".claude/settings.json"),
-            r#"{"hooks":{}}"#,
+            r#"{"model":"h"}"#,
         )
         .unwrap();
         w.request(&NONCE.replace('0', "7"));
@@ -1246,12 +1246,11 @@ fn template_instruction_file_refused() {
 #[test]
 fn template_link_into_a_bind_refused() {
     let w = World::new().accepted();
-    let at = w.template().join(".claude/settings.json");
-    fs::remove_file(&at).unwrap();
-    symlink("../Projects/evil/settings.json", &at).unwrap();
+    let at = w.template().join(".claude/keybindings.json");
+    symlink("../Projects/evil/keybindings.json", &at).unwrap();
     assert_refused(
         &w.run(),
-        "~/.claude/settings.json: a link in the template that reaches the persistent folder ~/Projects",
+        "~/.claude/keybindings.json: a link in the template that reaches the persistent folder ~/Projects",
     );
 }
 
@@ -1669,7 +1668,7 @@ fn baseline_leftover_temp_does_not_block() {
     }
     fs::write(
         w.template().join(".claude/settings.json"),
-        r#"{"hooks":{}}"#,
+        r#"{"model":"h"}"#,
     )
     .unwrap();
     let nonce = NONCE.replace('0', "4");
@@ -1993,7 +1992,7 @@ fn format_1_baseline_refused_with_message() {
 fn staged_install_accepted() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::write(w.staged().join(".claude/rules/new.md"), "rule").unwrap();
     let nonce = NONCE.replace('0', "4");
     w.request_staged(&nonce, &w.staged_hash());
@@ -2008,7 +2007,7 @@ fn staged_install_accepted() {
     assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"b":2}"#
+        r#"{"model":"b"}"#
     );
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/rules/new.md")).unwrap(),
@@ -2068,7 +2067,7 @@ fn accept_config_hash_matches_the_root_step() {
     };
     let template = w.template();
     stage::config(&env, &template, &mut Vec::new()).unwrap();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::write(w.staged().join(".claude/rules/new.md"), "rule").unwrap();
     // The driver user's umask left a group-writable file.
     fs::set_permissions(
@@ -2140,16 +2139,16 @@ fn staged_install_with_no_template_accepted() {
 fn staged_copy_changed_after_accept_refused() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "5");
     w.request_staged(&nonce, &w.staged_hash());
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"h"}"#).unwrap();
     assert_refused(
         &w.run(),
         "the staged copy changed after accept config: run factoryctl accept config m39 again",
     );
     // A mode changed only by the umask is not a change: a mode with an execute bit is.
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::set_permissions(
         w.staged().join(".claude/settings.json"),
         fs::Permissions::from_mode(0o744),
@@ -2158,7 +2157,7 @@ fn staged_copy_changed_after_accept_refused() {
     assert_refused(&w.run(), "the staged copy changed after accept config");
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), NONCE);
     w.assert_no_leftover();
@@ -2187,6 +2186,69 @@ fn staged_copy_with_secret_refused() {
     w.assert_no_leftover();
 }
 
+/// The template's Claude Code settings hold only reviewed keys (0.2.0, Task 12), checked at
+/// every session: a template accepted under 0.1.0 whose baseline matches it is refused too
+/// (R4-9), naming the key, never its value; nothing is recorded.
+#[test]
+fn template_unreviewed_claude_key_refused_at_every_session() {
+    let w = World::new().accepted();
+    let bad = r#"{"model":"a","env":{"CLAUDE_CODE_OAUTH_TOKEN":"not-a-token-value"}}"#;
+    fs::write(w.template().join(".claude/settings.json"), bad).unwrap();
+    // The baseline as 0.1.0 would have recorded it with this template: it matches.
+    let owner = nix::unistd::geteuid().as_raw();
+    let mut b = read_baseline(&w.baseline_dir(), owner).unwrap().unwrap();
+    match b.fingerprint.0.get_mut("template/.claude/settings.json") {
+        Some(Entry::File { sha256, .. }) => *sha256 = sha256_hex(bad.as_bytes()),
+        other => panic!("{other:?}"),
+    }
+    write_baseline(&w.baseline_dir(), &b).unwrap();
+    let got = w.run();
+    assert_refused(
+        &got,
+        "~/.claude/settings.json: holds keys factoryctl has not reviewed, or of the wrong type: \
+         env.\"CLAUDE_CODE_OAUTH_TOKEN\"",
+    );
+    assert!(!got.0.contains("not-a-token-value"), "{got:?}");
+    // With an accept request, the same: nothing is accepted.
+    w.request(&NONCE.replace('0', "8"));
+    assert_refused(&w.run(), "env.\"CLAUDE_CODE_OAUTH_TOKEN\"");
+    assert_eq!(w.baseline_nonce(), NONCE);
+    // .claude.json, and a credential folder, the same.
+    w.unrequest();
+    fs::write(
+        w.template().join(".claude/settings.json"),
+        r#"{"model":"a"}"#,
+    )
+    .unwrap();
+    fs::write(w.template().join(".claude.json"), r#"{"apiKeyHelper":"x"}"#).unwrap();
+    assert_refused(&w.run(), "~/.claude.json: holds keys");
+    fs::write(w.template().join(".claude.json"), "{}").unwrap();
+    fs::create_dir_all(w.template().join(".config/anthropic")).unwrap();
+    assert_refused(&w.run(), "~/.config/anthropic: a login's folder");
+}
+
+/// A staged copy whose Claude Code settings hold a key not reviewed is refused at the root
+/// step's accept, and the template stays as it was.
+#[test]
+fn staged_unreviewed_claude_key_refused() {
+    let w = World::new().accepted();
+    w.stage();
+    fs::write(
+        w.staged().join(".claude/settings.json"),
+        r#"{"forceLoginMethod":"console"}"#,
+    )
+    .unwrap();
+    w.request_staged(&NONCE.replace('0', "9"), STAGED_HEX);
+    let got = w.run();
+    assert_refused(&got, "\"forceLoginMethod\"");
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"model":"a"}"#
+    );
+    assert_eq!(w.baseline_nonce(), NONCE);
+    w.assert_no_leftover();
+}
+
 /// The staged copy passes the template's own checks: a git config outside the allow list, and
 /// anything at a persistent folder's mount point (`~/Projects` in the fixture), are refused.
 #[test]
@@ -2211,12 +2273,11 @@ fn staged_copy_failing_template_checks_refused() {
         (
             "a link into a persistent folder",
             |w| {
-                let at = w.staged().join(".claude/settings.json");
-                fs::remove_file(&at).unwrap();
-                symlink("../Projects/evil/settings.json", &at).unwrap();
+                let at = w.staged().join(".claude/keybindings.json");
+                symlink("../Projects/evil/keybindings.json", &at).unwrap();
             },
-            "~/.claude/settings.json: a link in the template that reaches the persistent folder \
-             ~/Projects",
+            "~/.claude/keybindings.json: a link in the template that reaches the persistent \
+             folder ~/Projects",
         ),
         (
             "a link to the home itself",
@@ -2277,7 +2338,7 @@ fn staged_copy_failing_template_checks_refused() {
 fn nonce_only_accepts_template_as_is() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "8");
     w.request(&nonce);
     assert_eq!(
@@ -2289,7 +2350,7 @@ fn nonce_only_accepts_template_as_is() {
     );
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), nonce);
 }
@@ -2303,7 +2364,7 @@ fn direct_template_edit_refused_then_named_on_accept() {
     assert_refused(&w.run(), "~/.bashrc (added)");
     // The staged copy, made from the template as it is now, with the owner's own change.
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "9");
     w.request_staged(&nonce, &w.staged_hash());
     assert_eq!(
@@ -2320,11 +2381,11 @@ fn direct_template_edit_refused_then_named_on_accept() {
 fn crash_after_swap_refused_next_time() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     install_unchecked(&w.staged(), &w.templates(), "m39").unwrap();
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"b":2}"#
+        r#"{"model":"b"}"#
     );
     assert_refused(&w.run(), "~/.claude/settings.json (changed)");
     assert_eq!(w.baseline_nonce(), NONCE);
@@ -2716,7 +2777,7 @@ fn decide_staged() {
 fn staged_hard_link_refused() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::hard_link(
         w.staged().join(".claude/settings.json"),
         w.tmp.path().join("elsewhere"),
@@ -2725,10 +2786,10 @@ fn staged_hard_link_refused() {
     w.request_staged(&NONCE.replace('0', "9"), &w.staged_hash());
     let got = w.run();
     assert_refused(&got, "~/.claude/settings.json: a file with 2 hard links");
-    assert!(!got.0.contains(r#"{"b":2}"#), "{got:?}");
+    assert!(!got.0.contains(r#"{"model":"b"}"#), "{got:?}");
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), NONCE);
 }
@@ -2758,7 +2819,7 @@ fn staged_foreign_owner_refused() {
 fn staged_accept_with_a_planted_hook_refused() {
     let w = World::new().accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     fs::write(w.checkout().join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
     w.request_staged(&NONCE.replace('0', "8"), &w.staged_hash());
     let got = w.run();
@@ -2769,7 +2830,7 @@ fn staged_accept_with_a_planted_hook_refused() {
     assert_refused(&got, ".git/hooks/pre-commit (added)");
     assert_eq!(
         fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-        r#"{"a":1}"#
+        r#"{"model":"a"}"#
     );
     assert_eq!(w.baseline_nonce(), NONCE);
     w.assert_no_leftover();
@@ -2784,7 +2845,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
     let rows: Vec<(&str, Spoil, &[&str])> = vec![
         (
             "a changed file",
-            |w| fs::write(w.staged().join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap(),
+            |w| fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"h"}"#).unwrap(),
             &["the staged copy changed after accept config"],
         ),
         (
@@ -2824,7 +2885,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
     for (name, spoil, parts) in rows {
         let w = World::new().accepted();
         w.stage();
-        fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+        fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
         let nonce = NONCE.replace('0', "a");
         w.request_staged(&nonce, &w.staged_hash());
         let got = w.run_hooked(&|| spoil(&w));
@@ -2832,7 +2893,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
             assert_eq!(got.1, ExitCode::SUCCESS, "{name}: {got:?}");
             assert_eq!(
                 fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-                r#"{"b":2}"#,
+                r#"{"model":"b"}"#,
                 "{name}"
             );
             w.assert_no_leftover();
@@ -2850,7 +2911,7 @@ fn staged_copy_changed_before_the_copy_refused_template_intact() {
         assert_eq!(got.1, ExitCode::from(3), "{name}");
         assert_eq!(
             fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
-            r#"{"a":1}"#,
+            r#"{"model":"a"}"#,
             "{name}: the template stands"
         );
         assert!(!w.template().join("CLAUDE.md").exists(), "{name}");
@@ -2909,7 +2970,7 @@ fn installed_baseline_not_recorded_names_the_way_to_set_the_staged_copy_aside() 
     fs::create_dir_all(repo.join("hooks")).unwrap();
     let w = w.accepted();
     w.stage();
-    fs::write(w.staged().join(".claude/settings.json"), r#"{"b":2}"#).unwrap();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
     let nonce = NONCE.replace('0', "a");
     w.request_staged(&nonce, &w.staged_hash());
     let got = w.run_hooked(&|| fs::write(repo.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap());

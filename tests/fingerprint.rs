@@ -24,7 +24,7 @@ impl Fixture {
         let template = f.template();
         fs::create_dir_all(template.join(".claude/rules")).unwrap();
         fs::write(template.join(".claude.json"), "{}").unwrap();
-        fs::write(template.join(".claude/settings.json"), r#"{"a":1}"#).unwrap();
+        fs::write(template.join(".claude/settings.json"), r#"{"model":"a"}"#).unwrap();
         fs::write(template.join(".claude/rules/style.md"), "be brief").unwrap();
         fs::write(template.join(".gitconfig"), "[user]\n").unwrap();
         let git = f.checkout().join(".git");
@@ -133,8 +133,8 @@ fn same_tree_same_fingerprint() {
     match &a.0["template/.claude/settings.json"] {
         Entry::File { sha256, .. } => assert_eq!(
             sha256,
-            // sha256 of {"a":1}
-            "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+            // sha256 of {"model":"a"}
+            "31f7a0fc545a9a5dc5fb3e087d3843c4fcb1e6047567b021c866fc5141ba6a61"
         ),
         other => panic!("not a file: {other:?}"),
     }
@@ -144,7 +144,11 @@ fn same_tree_same_fingerprint() {
 fn file_change_detected() {
     let f = Fixture::new();
     let before = f.collect();
-    fs::write(f.template().join(".claude/settings.json"), r#"{"a":2}"#).unwrap();
+    fs::write(
+        f.template().join(".claude/settings.json"),
+        r#"{"model":"b"}"#,
+    )
+    .unwrap();
     let after = f.collect();
     assert_eq!(
         compare(&before, &after),
@@ -221,8 +225,12 @@ fn symlink_not_followed() {
         f.template().join(".claude/agents/a.md"),
     )
     .unwrap();
-    fs::remove_file(f.template().join(".claude/settings.json")).unwrap();
-    symlink("rules/style.md", f.template().join(".claude/settings.json")).unwrap();
+    // (not at `.claude/settings.json`: a link there is refused, as Claude Code reads it)
+    symlink(
+        "rules/style.md",
+        f.template().join(".claude/keybindings.json"),
+    )
+    .unwrap();
     symlink(".claude/rules/style.md", f.template().join("top")).unwrap();
     let got = f.collect();
     for (key, target) in [
@@ -233,7 +241,7 @@ fn symlink_not_followed() {
         ("template/.claude/plugins/p/q/l", "../../r"),
         // The template is one item: a link may cross its folders.
         ("template/.claude/agents/a.md", "../rules/style.md"),
-        ("template/.claude/settings.json", "rules/style.md"),
+        ("template/.claude/keybindings.json", "rules/style.md"),
         ("template/top", ".claude/rules/style.md"),
     ] {
         assert_eq!(
@@ -1900,27 +1908,27 @@ fn harmless_git_config_passes() {
 }
 
 /// The template's `.claude.json` is fingerprinted as it is: a session's changes to its copy
-/// vanish, so no key is left out, and its form counts too.
+/// vanish, so no key is left out, and its form counts too. Since 0.2.0 it holds only reviewed
+/// keys (`no_other_login` in tests/wrapper.rs): a key that is not, and text that is not JSON,
+/// are refused.
 #[test]
 fn claude_json_fingerprinted_as_is() {
     let base = serde_json::json!({
-        "numStartups": 1,
-        "cachedFeatureFlagsAt": 100,
-        "theme": "dark",
-        "projects": { "/p": { "lastCost": 1.5, "allowedTools": [] } },
+        "hasCompletedOnboarding": true,
+        "projects": { "/p": { "hasTrustDialogAccepted": true } },
     });
     let write = |f: &Fixture, v: &[u8]| fs::write(f.template().join(".claude.json"), v).unwrap();
     type Edit = fn(&mut serde_json::Value);
     let rows: Vec<(&str, Edit)> = vec![
-        ("a counter", |v| v["numStartups"] = 2.into()),
-        ("a timestamp", |v| v["cachedFeatureFlagsAt"] = 200.into()),
-        ("a project's last cost", |v| {
-            v["projects"]["/p"]["lastCost"] = 9.into()
+        ("an existing key", |v| {
+            v["hasCompletedOnboarding"] = false.into()
         }),
-        ("mcpServers", |v| {
-            v["mcpServers"] = serde_json::json!({"x": {"command": "x"}})
+        ("a project's trust", |v| {
+            v["projects"]["/p"]["hasTrustDialogAccepted"] = false.into()
         }),
-        ("an existing key", |v| v["theme"] = "light".into()),
+        ("another project", |v| {
+            v["projects"]["/q"] = serde_json::json!({ "hasTrustDialogAccepted": true })
+        }),
     ];
     let mut failures = Vec::new();
     for (name, edit) in rows {
@@ -1935,7 +1943,7 @@ fn claude_json_fingerprinted_as_is() {
             failures.push(format!("{name}: got {got:?}"));
         }
     }
-    // A new form of the same JSON is a change; text that is not JSON is fingerprinted too.
+    // A new form of the same JSON is a change.
     let f = Fixture::new();
     write(&f, &serde_json::to_vec_pretty(&base).unwrap());
     let before = f.collect();
@@ -1943,9 +1951,17 @@ fn claude_json_fingerprinted_as_is() {
     if compare(&before, &f.collect()).is_empty() {
         failures.push("reformatted: not a change".to_string());
     }
-    write(&f, b"{not json");
-    if let Err(errors) = collect(&f.sources()) {
-        failures.push(format!("not JSON: {}", joined(&errors)));
+    // A key not reviewed (a session's own, `mcpServers`), and text that is not JSON: refused.
+    for (name, text) in [
+        ("mcpServers", r#"{"mcpServers": {"x": {"command": "x"}}}"#),
+        ("a counter", r#"{"numStartups": 2}"#),
+        ("not JSON", "{not json"),
+    ] {
+        write(&f, text.as_bytes());
+        match collect(&f.sources()) {
+            Err(errors) if errors.iter().any(|e| e.starts_with("~/.claude.json: ")) => {}
+            got => failures.push(format!("{name}: {got:?}")),
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
