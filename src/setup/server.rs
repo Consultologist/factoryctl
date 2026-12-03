@@ -283,14 +283,23 @@ pub fn steps(v: &Values) -> Vec<Step> {
 /// (apt 3.2.1, Ubuntu 26.04; reference/claude-code-notes.md).
 fn claude_step() -> Step {
     let apt = crate::claude_version::newest().apt;
-    // The key is fetched to a file and installed only when gpg shows exactly one primary key
-    // there, with Anthropic's fingerprint (review R1-10): a second key, another key alone or an
-    // empty file stops the chain before `install`.
+    // The key is fetched into a throwaway gpg home and imported there; only when that home holds
+    // exactly one public key, with Anthropic's fingerprint, and no secret key, is gpg's own export
+    // of that fingerprint installed, never the download itself (review R1-10; the security
+    // review of Task 13). Each stop says why, once; the folder goes whatever happened.
     let key = concat!(
-        "k=$(mktemp) && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$k\"",
-        " && [ \"$(gpg --show-keys --with-colons \"$k\" | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\"",
-        " = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
-        " && sudo install -m 0644 \"$k\" /etc/apt/keyrings/claude-code.asc",
+        "g= why=\"gpg or curl is missing: sudo apt install curl gnupg\"",
+        " && command -v gpg >/dev/null && command -v curl >/dev/null",
+        " && why=\"the download failed\" && g=$(mktemp -d)",
+        " && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+        " && why=\"not Anthropic's key alone\"",
+        " && gpg --batch --quiet --homedir \"$g\" --import \"$g/download\"",
+        " && [ \"$(gpg --batch --homedir \"$g\" --list-keys --with-colons | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
+        " && [ -z \"$(gpg --batch --homedir \"$g\" --list-secret-keys --with-colons)\" ]",
+        " && gpg --batch --homedir \"$g\" --export --armor 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE > \"$g/claude-code.asc\"",
+        " && why=\"the install failed\" && sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
+        " && why=; [ -z \"$why\" ] || echo \"nothing installed: $why\" >&2;",
+        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; }",
     );
     Step {
         title: "Claude Code, from Anthropic's apt package".to_string(),
@@ -300,12 +309,12 @@ fn claude_step() -> Step {
                 crate::claude_version::tested_list()
             )),
             text("A look first: is Anthropic's repository listed already?"),
-            cmd("grep -rn downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/".to_string()),
+            cmd("grep -rns downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/".to_string()),
             text(
                 "If a line for the stable channel with signed-by=/etc/apt/keyrings/claude-code.asc is there already, keep it and skip the next two commands; any other line for that repository (another channel, or another signed-by) is removed first: a second one with another signed-by stops apt reading its sources.",
             ),
             text(
-                "Anthropic's signing key, fetched to a file and installed only if it holds that one key and no other: 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE, the only fingerprint Anthropic's setup page allows. If nothing is installed, the file is not that key: stop there.",
+                "Anthropic's signing key, fetched into a throwaway gpg folder and checked there: only if it holds that one public key and nothing else (31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE, the only fingerprint Anthropic's setup page allows) is gpg's own export of it installed, never the download. If it stops, it says why (nothing installed: ...): stop there. The folder is removed either way.",
             ),
             cmd(key.to_string()),
             text("The repository, on the stable channel, as Anthropic's setup page gives it."),
@@ -869,12 +878,22 @@ mod tests {
             .expect("the Claude Code step")
     }
 
-    /// The key's chain, as printed: fetched, checked to be Anthropic's one key, then installed.
+    /// The key's chain, as printed: fetched into a throwaway gpg home, checked there to be
+    /// Anthropic's one public key and no secret key, then only gpg's own export of it installed;
+    /// it says why when it stops, and removes the folder whatever happened.
     const KEY_CHAIN: &str = concat!(
-        "k=$(mktemp) && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$k\"",
-        " && [ \"$(gpg --show-keys --with-colons \"$k\" | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\"",
-        " = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
-        " && sudo install -m 0644 \"$k\" /etc/apt/keyrings/claude-code.asc",
+        "g= why=\"gpg or curl is missing: sudo apt install curl gnupg\"",
+        " && command -v gpg >/dev/null && command -v curl >/dev/null",
+        " && why=\"the download failed\" && g=$(mktemp -d)",
+        " && curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+        " && why=\"not Anthropic's key alone\"",
+        " && gpg --batch --quiet --homedir \"$g\" --import \"$g/download\"",
+        " && [ \"$(gpg --batch --homedir \"$g\" --list-keys --with-colons | awk -F: '$1==\"pub\"{n++;getline;f=$10} END{if(n==1)print f}')\" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE ]",
+        " && [ -z \"$(gpg --batch --homedir \"$g\" --list-secret-keys --with-colons)\" ]",
+        " && gpg --batch --homedir \"$g\" --export --armor 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE > \"$g/claude-code.asc\"",
+        " && why=\"the install failed\" && sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
+        " && why=; [ -z \"$why\" ] || echo \"nothing installed: $why\" >&2;",
+        " [ -z \"$g\" ] || { gpgconf --homedir \"$g\" --kill all 2>/dev/null; rm -rf \"$g\"; }",
     );
 
     /// Step 7 (review D5): a look first, Anthropic's key checked before it is installed, the
@@ -887,7 +906,7 @@ mod tests {
             assert_eq!(
                 commands(&s),
                 [
-                    "grep -rn downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/",
+                    "grep -rns downloads.claude.ai /etc/apt/sources.list /etc/apt/sources.list.d/",
                     KEY_CHAIN,
                     "echo \"deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main\" | sudo tee /etc/apt/sources.list.d/claude-code.list",
                     "sudo apt update && apt-cache madison claude-code",
@@ -909,7 +928,7 @@ mod tests {
             };
             // The rule for a line already there comes after the look and before the key.
             let rule = at("keep it and skip the next two commands");
-            assert!(at("grep -rn downloads.claude.ai") < rule && rule < at("k=$(mktemp)"));
+            assert!(at("grep -rns downloads.claude.ai") < rule && rule < at("g=$(mktemp -d)"));
             let r = &all[rule];
             for n in [
                 "stable",
@@ -953,13 +972,21 @@ mod tests {
     /// Runs the printed key chain on files made here: the download becomes a copy of a test file,
     /// the install a copy to a test path. Anthropic's key cannot be made here, so the key made
     /// for "Anthropic's" has its fingerprint put in the chain's place (after checking the printed
-    /// chain names Anthropic's).
+    /// chain names Anthropic's). The test keys are binary, so an armoured file installed is
+    /// gpg's export, not the download.
     #[test]
     fn key_check_rows() {
+        use std::os::unix::fs::PermissionsExt;
         let printed = commands(&claude_step(&fixture_values()))[1].to_string();
         assert_eq!(printed, KEY_CHAIN);
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
+        let private_home = |name: &str| {
+            let home = d.join(name);
+            std::fs::create_dir(&home).unwrap();
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+            home
+        };
         let gnupg = |home: &std::path::Path, args: &[&str]| {
             let out = std::process::Command::new("gpg")
                 .env("GNUPGHOME", home)
@@ -970,13 +997,24 @@ mod tests {
             assert!(out.status.success(), "gpg {args:?}: {out:?}");
             out.stdout
         };
-        // Two keys, each in its own keyring, exported armoured.
+        let show = |file: &std::path::Path| -> Vec<String> {
+            let out = std::process::Command::new("gpg")
+                .env("GNUPGHOME", d.join("gshow"))
+                .args(["--batch", "--show-keys", "--with-colons"])
+                .arg(file)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.starts_with("pub:") || l.starts_with("sec:") || l.starts_with("fpr:"))
+                .map(String::from)
+                .collect()
+        };
+        private_home("gshow");
+        // Two keys, each in its own keyring, exported binary; and the first one's secret key.
         let mut fprs = Vec::new();
         for name in ["a", "b"] {
-            let home = d.join(format!("g{name}"));
-            std::fs::create_dir(&home).unwrap();
-            std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .unwrap();
+            let home = private_home(&format!("g{name}"));
             gnupg(
                 &home,
                 &[
@@ -987,8 +1025,14 @@ mod tests {
                     "never",
                 ],
             );
-            let armoured = gnupg(&home, &["--export", "--armor"]);
-            std::fs::write(d.join(format!("{name}.asc")), &armoured).unwrap();
+            std::fs::write(d.join(format!("{name}.gpg")), gnupg(&home, &["--export"])).unwrap();
+            if name == "a" {
+                std::fs::write(
+                    d.join("a-secret.gpg"),
+                    gnupg(&home, &["--export-secret-keys"]),
+                )
+                .unwrap();
+            }
             let cols = String::from_utf8(gnupg(&home, &["--list-keys", "--with-colons"])).unwrap();
             let fpr = cols
                 .lines()
@@ -999,58 +1043,114 @@ mod tests {
             fprs.push(fpr);
             let _ = std::process::Command::new("gpgconf")
                 .env("GNUPGHOME", &home)
-                .args(["--kill", "gpg-agent"])
+                .args(["--kill", "all"])
                 .status();
         }
         let both = [
-            std::fs::read(d.join("a.asc")).unwrap(),
-            std::fs::read(d.join("b.asc")).unwrap(),
+            std::fs::read(d.join("a.gpg")).unwrap(),
+            std::fs::read(d.join("b.gpg")).unwrap(),
         ]
         .concat();
-        std::fs::write(d.join("both.asc"), both).unwrap();
-        std::fs::write(d.join("empty.asc"), "").unwrap();
-        let check_home = d.join("gcheck");
-        std::fs::create_dir(&check_home).unwrap();
-        std::fs::set_permissions(
-            &check_home,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
+        std::fs::write(d.join("both.gpg"), both).unwrap();
+        std::fs::write(d.join("empty.gpg"), "").unwrap();
 
         let chain = printed
+            .replace("command -v curl >/dev/null", "true")
             .replace(
-                "curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$k\"",
-                "cp \"$SRC\" \"$k\"",
+                "curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o \"$g/download\"",
+                "cp \"$SRC\" \"$g/download\" && echo \"$g\" > \"$DEST.tmp\"",
             )
             .replace(
-                "sudo install -m 0644 \"$k\" /etc/apt/keyrings/claude-code.asc",
-                "cp \"$k\" \"$DEST\"",
+                "sudo install -m 0644 \"$g/claude-code.asc\" /etc/apt/keyrings/claude-code.asc",
+                "cp \"$g/claude-code.asc\" \"$DEST\"",
             )
             .replace("31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE", &fprs[0]);
         assert!(
-            !chain.contains("sudo") && !chain.contains("curl"),
+            !chain.contains("sudo install") && !chain.contains("curl -fsSL"),
             "{chain}"
         );
-        for (src, installed) in [
-            ("a.asc", true),
-            ("both.asc", false),
-            ("b.asc", false),
-            ("empty.asc", false),
+        assert!(!chain.contains("31DDDE24"), "{chain}");
+        // A folder with only `rm` in it: the chain finds no gpg.
+        let no_gpg = d.join("bin");
+        std::fs::create_dir(&no_gpg).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/rm", no_gpg.join("rm")).unwrap();
+        let system_path = std::env::var("PATH").unwrap_or_default();
+        for (src, path, installed, why) in [
+            ("a.gpg", system_path.as_str(), true, ""),
+            (
+                "both.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "b.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "a-secret.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "empty.gpg",
+                system_path.as_str(),
+                false,
+                "nothing installed: not Anthropic's key alone",
+            ),
+            (
+                "a.gpg",
+                no_gpg.to_str().unwrap(),
+                false,
+                "nothing installed: gpg or curl is missing: sudo apt install curl gnupg",
+            ),
         ] {
-            let dest = d.join(format!("installed-{src}"));
-            let st = std::process::Command::new("/usr/bin/sh")
+            let dest = d.join(format!("installed-{src}-{installed}-{}", why.len()));
+            let out = std::process::Command::new("/usr/bin/sh")
                 .args(["-c", &chain])
-                .env("GNUPGHOME", &check_home)
+                .env("PATH", path)
                 .env("SRC", d.join(src))
                 .env("DEST", &dest)
-                .status()
+                .output()
                 .unwrap();
-            assert_eq!(st.success(), installed, "{src}");
-            assert_eq!(dest.exists(), installed, "{src}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(dest.exists(), installed, "{src}: {err}");
+            if installed {
+                assert!(!err.contains("nothing installed"), "{src}: {err}");
+                // gpg's armoured export of the one key, not the binary download.
+                let body = std::fs::read_to_string(&dest).unwrap();
+                assert!(
+                    body.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+                    "{body}"
+                );
+                let rows = show(&dest);
+                assert_eq!(
+                    rows.iter().filter(|l| l.starts_with("pub:")).count(),
+                    1,
+                    "{rows:?}"
+                );
+                assert!(!rows.iter().any(|l| l.starts_with("sec:")), "{rows:?}");
+                assert!(rows.iter().any(|l| l.contains(&fprs[0])), "{rows:?}");
+            } else {
+                assert_eq!(err.matches("nothing installed").count(), 1, "{src}: {err}");
+                assert!(err.contains(why), "{src}: {err}");
+            }
+            // The throwaway folder is gone, whatever happened.
+            if let Ok(g) = std::fs::read_to_string(format!("{}.tmp", dest.display())) {
+                assert!(!std::path::Path::new(g.trim()).exists(), "{src}: {g} left");
+            } else {
+                assert!(
+                    !installed && path != system_path,
+                    "{src}: the folder was not recorded"
+                );
+            }
         }
         let _ = std::process::Command::new("gpgconf")
-            .env("GNUPGHOME", &check_home)
-            .args(["--kill", "gpg-agent"])
+            .env("GNUPGHOME", d.join("gshow"))
+            .args(["--kill", "all"])
             .status();
     }
 }

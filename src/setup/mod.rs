@@ -730,7 +730,7 @@ mod tests {
             "email=",
             "(umask ",
             "sysctl ",
-            "k=",
+            "g= ",
         ];
         for v in [fixture_values(), Values::placeholders()] {
             for step in steps(&v) {
