@@ -889,6 +889,23 @@ fn managed_force_remote_settings_refresh_missing_fails() {
     );
 }
 
+/// Only the JSON `true` passes: a string or a number does not (review Minor 1).
+#[test]
+fn managed_force_remote_settings_refresh_not_a_bool_fails() {
+    for value in [serde_json::json!("true"), serde_json::json!(1)] {
+        let w = World::new();
+        w.managed(|v| {
+            v["forceRemoteSettingsRefresh"] = value.clone();
+        });
+        let (out, _) = w.rows();
+        assert_fail(
+            &out,
+            "managed settings",
+            &["forceRemoteSettingsRefresh", "true"],
+        );
+    }
+}
+
 #[test]
 fn managed_force_remote_settings_refresh_false_fails() {
     let w = World::new();

@@ -41,8 +41,14 @@ if [ -n "$REAL_TOKEN" ]; then
 fi
 
 if [ -n "$REAL_TOKEN" ]; then
-    # What the replies are searched for: the token alone, without blanks.
-    tr -d '[:space:]' <"$REAL_TOKEN" >"$WORK/real-token"
+    # What the replies are searched for: the token alone, without blanks; and, on a line of its
+    # own, 20 characters of it after its first 13 (`sk-ant-oat01-`), so a token cut short in a
+    # tool's output is withheld too (review Minor 2).
+    (
+        umask 077
+        tr -d '[:space:]' <"$REAL_TOKEN" >"$WORK/real-token"
+        printf '\n%s\n' "$(cut -c14-33 "$WORK/real-token")" >>"$WORK/real-token"
+    )
     chmod 0600 "$WORK/real-token"
 fi
 
@@ -3168,7 +3174,8 @@ for line in io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace
             if isinstance(c, list):
                 c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
             name, inp = calls.get(b.get("tool_use_id"), ("?", "?"))
-            out.append(f"call {name} {inp} => {bool(b.get("is_error"))} {str(c)}".replace("\n", " ")[:600])
+            failed = bool(b.get("is_error"))  # outside the f-string: no nested quotes (Python before 3.12)
+            out.append(f"call {name} {inp} => {failed} {str(c)}".replace("\n", " ")[:600])
     if e.get("type") == "result":
         out.append("result " + str(e.get("result")).replace("\n", " "))
 print("\n".join(out))
