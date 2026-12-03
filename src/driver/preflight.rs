@@ -441,6 +441,17 @@ impl Gh for Watched<'_> {
         }
         answer
     }
+
+    fn comments_page(
+        &self,
+        vars: &crate::github::comments::CommentsVars,
+    ) -> Result<serde_json::Value, GhError> {
+        let answer = self.gh.comments_page(vars);
+        if answer.is_err() {
+            self.failed.set(true);
+        }
+        answer
+    }
 }
 
 /// Runs the checks. `Ok` with the run lock held when every check passed (and the integration

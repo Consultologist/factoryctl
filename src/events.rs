@@ -83,6 +83,9 @@ reason_enum!(OwnerReason {
     ClaudeVersion => "claude_version",
     SeveralBuilds => "several_builds",
     UserManager => "user_manager",
+    CommentsChanged => "comments_changed",
+    NoReceipt => "no_receipt",
+    IssueAmbiguous => "issue_ambiguous",
 });
 
 impl OwnerReason {
@@ -139,6 +142,21 @@ impl OwnerReason {
                 "Turn the build user's lingering off (`sudo loginctl disable-linger <builder>`), \
                  log out its logins and end its user manager (`sudo loginctl terminate-user \
                  <builder>`), then run the build again."
+            }
+            OwnerReason::CommentsChanged => {
+                "Someone other than you changed or removed your comments (the detail names them): \
+                 if you did not expect it, look at what the session did and put the comment \
+                 right, then run `factoryctl accept comments <build> <area>` as the driver user, \
+                 then run the build again."
+            }
+            OwnerReason::NoReceipt => {
+                "Two finished sessions in a row left no valid receipt for your unread rulings: read \
+                 their logs (`factoryctl watch`, the session logs) to see why (often a runbook or \
+                 prompt step not followed), then run the build again."
+            }
+            OwnerReason::IssueAmbiguous => {
+                "More than one issue is the area's: close or retitle all but one, then run the \
+                 build again."
             }
             OwnerReason::Unknown(_) => "",
         }
@@ -219,6 +237,19 @@ pub enum Event {
     /// An accept request was there after a session call, but the root step did not use it:
     /// the driver removed it, and `accept config` must be given again.
     ConfigAcceptWithdrawn {},
+    /// The owner edited these comments on the area's issue: each is now an unread ruling.
+    CommentsUpdated { area: String, ids: Vec<u64> },
+    /// `accept comments` accepted these changes (comment ids, deletion event ids, issue numbers
+    /// as `#<n>`).
+    CommentsAccepted { area: String, ids: Vec<String> },
+    /// The area was marked built, and these owner comments were not marked read: posted after
+    /// the gate's last read, or never read. `detail` says why none could be listed.
+    RulingsAfterMerge {
+        area: String,
+        ids: Vec<u64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +373,17 @@ pub fn read_events(path: &Path) -> io::Result<(Vec<Envelope>, usize)> {
     Ok((events, skipped))
 }
 
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+fn id_list(ids: &[u64]) -> String {
+    ids.iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn pr_text(pr: Option<u64>) -> String {
     pr.map(|n| format!(" (PR #{n})")).unwrap_or_default()
 }
@@ -462,6 +504,33 @@ pub fn render_text(e: &Envelope) -> String {
         Event::ConfigAcceptWithdrawn {} => {
             "the accept request was not used and was withdrawn: give `accept config` again"
                 .to_string()
+        }
+        Event::CommentsUpdated { area, ids } => format!(
+            "area {area}: you edited comment{} {}: unread until a session reads {}",
+            plural(ids.len()),
+            id_list(ids),
+            if ids.len() == 1 { "it" } else { "them" }
+        ),
+        Event::CommentsAccepted { area, ids } => {
+            format!("area {area}: comment changes accepted: {}", ids.join(", "))
+        }
+        Event::RulingsAfterMerge { area, ids, detail } => {
+            if ids.is_empty() {
+                format!(
+                    "area {area}: built; whether a ruling came after the gate's last read is not \
+                     known{}",
+                    detail_text(detail)
+                )
+            } else {
+                format!(
+                    "area {area}: built, but comment{} {} {} not read by a session (posted after \
+                     the gate's last read, or never read){}",
+                    plural(ids.len()),
+                    id_list(ids),
+                    if ids.len() == 1 { "was" } else { "were" },
+                    detail_text(detail)
+                )
+            }
         }
     };
     format!("{when}  {what}")

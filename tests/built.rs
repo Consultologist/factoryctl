@@ -24,6 +24,7 @@ fn issue(cfg: &factoryctl::config::BuildConfig, labels: &[&str]) -> AreaIssue {
     AreaIssue {
         number: 7,
         labels: labels.iter().map(|s| s.to_string()).collect(),
+        open: true,
     }
 }
 

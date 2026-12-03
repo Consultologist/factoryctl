@@ -1,8 +1,10 @@
-//! GitHub, only through `gh api` (REST). Everything that talks to GitHub takes a `&dyn Gh`,
-//! so tests use `fake::FakeGh` and never run `gh`.
+//! GitHub, through `gh api` (REST), with one exception: the read of an issue's comments and
+//! their history ([`comments::COMMENTS_QUERY`], GraphQL, docs/02). Everything that talks to
+//! GitHub takes a `&dyn Gh`, so tests use `fake::FakeGh` and never run `gh`.
 
 pub mod area;
 pub mod cli;
+pub mod comments;
 pub mod fake;
 pub mod writes;
 
@@ -51,6 +53,19 @@ fn status_suffix(status: &Option<u16>) -> String {
 /// `fields` are string fields (`-f key=value`).
 pub trait Gh {
     fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError>;
+
+    /// One page of [`comments::COMMENTS_QUERY`], the only GraphQL factoryctl sends: no other
+    /// query can be given. The answer is GraphQL's whole JSON (`data`, and `errors` if any),
+    /// which [`comments::look`] checks. A client that cannot send it fails, never answers empty.
+    fn comments_page(&self, vars: &comments::CommentsVars) -> Result<Value, GhError> {
+        Err(GhError {
+            status: None,
+            message: format!(
+                "this GitHub client cannot read issue #{}'s comments' history",
+                vars.number
+            ),
+        })
+    }
 }
 
 /// Percent-encodes everything but the RFC 3986 unreserved characters.

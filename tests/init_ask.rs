@@ -37,6 +37,7 @@ fn m39() -> BTreeMap<String, String> {
         ("labels.built", "m39-built"),
         ("labels.needs_decision", "needs-decision"),
         ("gate.owner", "owner"),
+        ("gate.session_account", "session-bot"),
         ("gate.required_checks", "test\n\n"),
         ("gate.accepted_conclusions", "success\nskipped\nneutral\n\n"),
         ("gate.merge_method", "merge"),
@@ -165,6 +166,7 @@ fn required_paths() -> Vec<Vec<&'static str>> {
             "gate",
             vec![
                 "owner",
+                "session_account",
                 "required_checks",
                 "accepted_conclusions",
                 "merge_method",
@@ -919,4 +921,38 @@ fn playwright_asked_only_on_yes() {
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok(), "{out}");
     assert!(out.contains("An answer is needed."), "{out}");
+}
+
+/// 0.2.0, Task 14: the sessions' account must be a GitHub login and never the owner's (in any
+/// letters); an issue title prefix must not end with {area} nor follow it with a letter, digit,
+/// `_` or `-`. Each is asked again.
+#[test]
+fn session_account_and_title_prefix_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "gate.session_account".into(),
+        "OWNER\nbad--name\nsession-bot".into(),
+    );
+    a.insert(
+        "areas.issue_title_prefix".into(),
+        "Area {area}\nArea {area}-x\nArea {area}:".into(),
+    );
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let r = r.unwrap();
+    assert_eq!(
+        r.get("gate.session_account").and_then(|v| v.as_str()),
+        Some("session-bot")
+    );
+    assert_eq!(
+        r.get("areas.issue_title_prefix").and_then(|v| v.as_str()),
+        Some("Area {area}:")
+    );
+    for want in [
+        "is the owner's account",
+        "is not a GitHub login",
+        "must not end with {area}",
+        "the character after {area}",
+    ] {
+        assert!(out.contains(want), "no {want:?} in {out}");
+    }
 }

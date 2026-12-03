@@ -6,7 +6,7 @@ use crate::config::BuildConfig;
 use crate::events::{Envelope, FORMAT, render_text};
 use crate::gate::built::{Built, is_built};
 use crate::github::area::{
-    CheckRuns, area_branch, area_issue, area_pr, check_runs, pr_detail, repo, str_of,
+    CheckRuns, area_branch, area_issues, area_pr, check_runs, numbers, pr_detail, repo, str_of,
 };
 use crate::github::{Gh, GhError, Method, enc, parse_time};
 use crate::state::{Counts, DriverStatus, Mode, read_stop};
@@ -260,7 +260,16 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         behind_error: None,
         error: None,
     };
-    let Some(issue) = area_issue(gh, cfg, area)? else {
+    let issues = area_issues(gh, cfg, area)?;
+    if issues.len() > 1 {
+        part.state = "unreadable";
+        part.error = Some(format!(
+            "more than one issue is the area's ({}): close or retitle all but one",
+            numbers(&issues)
+        ));
+        return Ok(part);
+    }
+    let Some(issue) = issues.into_iter().next() else {
         return Ok(part);
     };
     part.issue = Some(issue.number);

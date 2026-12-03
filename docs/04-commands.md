@@ -413,12 +413,15 @@ follow` stay the way to read it as text.
   | `session_ended` | `area`, `session`, `exit_code` (`-1` when the session gave none: refused, closed, ended by the driver, or never started), `reason`: `finished`, `usage_limit`, `failed`, `aborted` (the driver ended it: `stop abort` or a signal); `detail` when the driver noted something (an unverified last-line refusal, a withdrawn accept request, a failure after connecting; omitted when empty) |
   | `gate_waiting` | `area`, `pr` (or `null`), `reason`: `no_pr`, `draft`, `checks`, `ruling_unread`, `changed`, `checks_failed`, `merge_failed`; `detail` |
   | `area_built` | `area`, `pr`, `merge_sha` (the merge commit), `head_sha` (the head that was checked) |
-  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
+  | `stopped_for_owner` | `area`, `pr` (or `null`), `reason`: `needs_decision`, `wrong_branches`, `short_file_list`, `protected_path`, `label_without_merge`, `config_changed`, `tamper`, `user_manager` (0.2.0, Task 17: the build user lingers, or `user@<uid>.service` is in an active state, or either cannot be read; checked before every session, before the version and the processes; the detail names `sudo loginctl disable-linger <builder>` or `sudo loginctl terminate-user <builder>`), `stray_process` (a process of the build user is running, or the check cannot tell: `/proc` unreadable, `hidepid=`, unknown user), `config` (a file of the driver's state cannot be read or written, the gate has no required checks, the session socket cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, or an `accepted` first line whose nonce is not the one of the request the driver removed, or with no request there or one it cannot read), `claude_version` (the installed Claude Code is not one of the versions this factoryctl was tested with, equal as a string, newer or older, or its version cannot be read: checked before every session; the detail names the installed version, the tested ones and `sudo apt install claude-code=<apt version of the newest tested>` then `sudo apt-mark hold claude-code`), `several_builds` (one build per server in this release: another build's config is in `/etc/factoryctl/builds`, or this build's is gone, at the start of the run or before a session is counted; the detail names the files, and the owner moves the others out while no build runs), `comments_changed` (0.2.0, Task 14: someone other than the owner, or someone GitHub does not name, edited or deleted a comment of the owner's on an unbuilt area's issue, a recorded comment has gone whoever removed it, a comment changed with no edit in GitHub's history, has 100 edits or more, or an unbuilt area's recorded issue was replaced, closed or is gone; found at any look or by the gate; the detail names the area, the ids, what was found, who did it if GitHub says, and `factoryctl accept comments <build> <area>`), `no_receipt` (two finished sessions in a row, in one run and area, left no valid receipt although a ruling was unread; found where the next session would start), `issue_ambiguous` (more than one issue, open or closed, matches an area; the detail names the numbers and says to close or retitle all but one), `github_error` (a GitHub read or write that kept failing: three tries a minute apart for the driver's own lookups, the whole of `check_minutes` for the gate's reads); `detail` |
   | `run_ended` | `exit_code`, `reason`: `built`, `stop_session`, `stop_area`, `stop_abort`, `interrupted` (SIGTERM or SIGINT, exit 1), `owner`, `sessions_used_up`, `setup`; the last event of every run; with `setup` and a `detail` naming the problems when the checks before the loop fail after the lock is taken |
   | `sessions_granted` | `area`, `count` (written by `grant sessions`; its `run` is the running driver's, or the command's own time when none runs) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
   | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request) |
   | `config_accept_withdrawn` | none (an accept request was there after a session, but the root step did not use it; the driver removed it, and `accept config` must be given again) |
+  | `comments_updated` | `area`, `ids` (0.2.0: the owner edited these comments; each is an unread ruling until a session reads it; notified once) |
+  | `comments_accepted` | `area`, `ids` (written by `accept comments`: the comment ids, deletion event ids and issue numbers, `#<n>`, it accepted; ids only, never text) |
+  | `rulings_after_merge` | `area`, `ids`, `detail` when the comments could not be read (the area was marked built and these owner comments were not marked read: posted after the gate's last read, or never read; notified) |
 
   A new `reason` word or a new field is added without a new `format`
   ([08](08-distribution.md#what-counts-as-breaking)); a program meeting a word it does not know
@@ -611,9 +614,15 @@ that is normal, not an error. (From `TODO/2026-11-23-check-github-proposal.md`, 
 
 **Decided (2026-11-23, approved by the owner).**
 
-The owner's comments on each area issue (or one area's), oldest first, each marked **read** or
-**not yet read**: not yet read when its `updated_at` is later than the start of the area's last
-session (an edited ruling counts as new), and whether a driver is running to start that session. The gate holds such an area's merge until a session has read it
+The owner's comments on each area issue (or one area's), by id, each with its first line and its
+state, by the same comparison the gate makes (**Decided**, 0.2.0, Task 14: exact comments against
+the record, `comments.json`, never times): **read** (the same as one a finished session read),
+**not yet read**, **edited by you, not yet read**, **changed by <login>** or **changed, not known by
+whom** (someone else edited it: the run stops), and **gone** for a recorded comment that is no
+longer there; the deletion events that stop on lines of their own; **unknown whether read** when the
+record cannot be read. Then whether the gate holds the merge, and whether a driver is running to
+start the session that reads it; or that the run stops for the owner, with the `accept comments`
+command. The gate holds such an area's merge until a session has read it
 ([06](06-safety.md#3-the-gate-factoryctl)), so this shows why an area is waiting. Read-only:
 factoryctl never posts a ruling; rulings are the owner's
 (`TODO/2026-11-23-check-github-proposal.md`, items 2 and 5).
@@ -776,10 +785,13 @@ Only the first line comes from a step the session cannot reach; the final line i
   refused, a read error is the refused session's end, not a failure, and is not noted: the service
   closes with the request unread, and the kernel resets the connection (`Connection reset by
   peer`, seen in the container on every refusal; **Decided**, plan 3b build).
-- **The final exit line is advisory.** The session runs as the same user as the `factoryctl session`
-  wrapper, so it can write that line itself. The line decides only whether the driver waits
-  `wait_minutes`, and the event's reason word; nothing that affects safety reads it (merging is the
-  gate's, from GitHub).
+- **The final exit line is advisory for everything but marking rulings read.** The session runs as
+  the same user as the `factoryctl session` wrapper, so it can write that line itself. The line
+  decides whether the driver waits `wait_minutes`, and the event's reason word; and, from 0.2.0
+  (Task 14, decision 9), only `exit 0` lets the step after the session mark the owner's rulings
+  read (with a receipt when one was unread). A session set on cheating can fake both: these checks
+  catch honest failures (a crash, a limit, a lost login), and merging stays the gate's, from GitHub
+  ([06](06-safety.md#rulings)).
 - **A control line anywhere other than the places above is output**: logged and ignored.
 - **The log** gets every line, in order, except the final control line. Output is written as it
   arrives; a control-shaped line is held until the next line arrives, and reaches the log then.

@@ -37,6 +37,8 @@ so the rule holds when several builds return. Several builds on one server are a
 | `<state>/<build>/accept-config` | driver user | `accept config`'s request (`nonce <hex>`, and `staged <hash>` when it accepts a staged copy), removed after the next session |
 | `<state>/<build>/home-next/` | driver user, `0700` | the staged copy of the template, made by `stage config` for the owner to edit, removed by the driver once the root step installed it ([04](04-commands.md#factoryctl-stage-config-build)) |
 | `<state>/<build>/from` | driver user | `run background --from`'s area, read and removed by the service |
+| `<state>/<build>/comments.json` | driver user, `0600` | **0.2.0, Task 14:** per unbuilt area, its issue's number and the owner's comments as last seen (id, full text, `lastEditedAt`, edit ids, read or not), and the deletion events the owner accepted ([06](06-safety.md#rulings)). **It must not be lost:** without it every owner comment is unread again and every edit and deletion in GitHub's history is checked anew (a long history may then pass Task 16's limit). A file that cannot be read or saved stops the run for the owner. A build is not upgraded in the middle of an area |
+| `<state>/<build>/after-session.json` | driver user, `0600` | **0.2.0, Task 14:** the snapshot of the owner's comments taken before a session and that session's exit, for the step after it ([03](03-build-model.md#after-a-session)); cleared once the step is done, kept when the driver ended the session or died |
 | `/run/user/<driver uid>/factoryctl/<build>.lock` | driver user | held while a driver runs, so a second `run` of the same build refuses (B5). **Decided (2026-11-23):** in the driver user's runtime folder (the place `XDG_RUNTIME_DIR` names), not in `<state>`; see below |
 | `/etc/systemd/system/factoryctl-session-<build>.socket` and `factoryctl-session-<build>@.service` | root, `0644` | the build's session socket and service, written by `factoryctl init units` (plan 4b), rendered from the config as `doctor` renders them ([07](07-build-server.md#the-session-service)); the admin then runs `daemon-reload` and enables the socket (printed by `setup`, plan 4c) |
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the folder of the build's baseline, made by the root step if missing |
@@ -152,7 +154,7 @@ and the message says `[accounts]` replaces it.
 |---|---|---|---|
 | `ids` | the areas, in order | required | `["00", "01", …, "13"]` |
 | `branch` | an area's branch | `"{build}-area-{area}"` | `"m39-area-{area}"` |
-| `issue_title_prefix` | an area issue's title starts with this | required | `"M39 build, area {area}:"` |
+| `issue_title_prefix` | an area issue's title starts with this; the character after `{area}` must be there and not a letter, digit, `_` or `-`, and no area's prefix may begin another's (0.2.0, decision 17: one issue per area) | required | `"M39 build, area {area}:"` |
 
 ### `[labels]`
 
@@ -167,7 +169,8 @@ and the message says `[accounts]` replaces it.
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
-| `owner` | the GitHub account whose comments are rulings: the gate holds a merge for a newer one, and sessions follow only this account's comments ([06](06-safety.md#3-the-gate-factoryctl)) | required | `"<owner>"` |
+| `owner` | the GitHub account whose comments are rulings: the gate holds a merge until a finished session has read each, exactly as it stands, and sessions follow only this account's comments ([06](06-safety.md#rulings)) | required | `"<owner>"` |
+| `session_account` | **0.2.0, Task 14:** the GitHub login of the sessions' token (`gh-token`): only a receipt it posted counts, and the build user's `gh login` doctor row requires it. Never the owner's (refused in any letters); the driver cannot learn it from its own token, which may be another account's | required, no default | `"<session-account>"` |
 | `required_checks` | check runs that must exist on the PR's head and conclude `success` | required, not empty | `["test"]` |
 | `accepted_conclusions` | conclusions that count as passing for the **other** check runs | required | `["success", "skipped", "neutral"]` |
 | `merge_method` | `merge`, `squash` or `rebase` | required | `"merge"` |
@@ -336,6 +339,7 @@ needs_decision = "needs-decision"
 
 [gate]
 owner = "<owner>"
+session_account = "<session-account>"
 required_checks = ["test"]
 accepted_conclusions = ["success", "skipped", "neutral"]
 merge_method = "merge"
@@ -396,6 +400,11 @@ The integration branch, the area branches and the three derived labels take thei
   admin folder.
 - Area ids unique; `--from` must name one of them.
 - Every pattern that should hold `{area}` does.
+- One issue per area (0.2.0, decision 17): the character after each `{area}` of
+  `issue_title_prefix` is there and is not a letter, digit, `_` or `-`; and no area's expanded prefix
+  is a prefix of another's (area `1`'s `Area 1` and area `10`'s `Area 10`).
+- `[gate] session_account` is a GitHub login (1 to 39 letters, digits and single hyphens, neither
+  first nor last) and not `[gate] owner` in any letters.
 - The integration branch is not the base branch.
 - `required_checks` is not empty: a gate that requires no check would merge on an empty list.
 - `[accounts]` has `build` and `driver` and no other role; the users are valid names, different,

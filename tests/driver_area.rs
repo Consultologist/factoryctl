@@ -10,9 +10,10 @@ use factoryctl::config::BuildConfig;
 use factoryctl::driver::{Next, area_pass};
 use factoryctl::events::{OwnerReason, WaitReason};
 use factoryctl::gate::run::Clock;
-use factoryctl::github::fake::FakeGh;
+use factoryctl::github::fake::{FakeGh, comment, comments_answer, first_page};
 use factoryctl::github::{GhError, Method, parse_time};
 use factoryctl::protected::Protected;
+use factoryctl::state::comments::{AreaRecord, Known};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -24,11 +25,9 @@ const FILES: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/files?p
 const MERGE: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/merge";
 const LABELS: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/labels";
 const COMMENT: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments";
-const COMMENTS_SINCE_START: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=2026-11-20T10%3A00%3A00Z&per_page=100&page=1";
 const MERGED_DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/22";
 const MERGE_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 const REPAIRED_HEAD: &str = "1111111111111111111111111111111111111111";
-const COMMENTS_SINCE_EPOCH: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=1970-01-01T00%3A00%3A00Z&per_page=100&page=1";
 
 /// A clock whose `sleep` advances `now` and is logged.
 struct FakeClock {
@@ -61,8 +60,12 @@ impl Clock for FakeClock {
     }
 }
 
-fn started() -> Option<OffsetDateTime> {
-    Some(parse_time("2026-11-20T10:00:00Z").unwrap())
+/// What the driver knows of area 03's comments: issue #5, none yet.
+fn record() -> AreaRecord {
+    AreaRecord {
+        issue: Some(5),
+        ..AreaRecord::default()
+    }
 }
 
 fn m39() -> (tempfile::TempDir, BuildConfig, Protected) {
@@ -93,7 +96,7 @@ fn runs_path() -> String {
 fn issue(cfg: &BuildConfig, extra: &[&str]) -> Value {
     let mut labels = vec![json!({"name": cfg.labels.area})];
     labels.extend(extra.iter().map(|l| json!({"name": l})));
-    json!([{"number": 5, "title": "M39 build, area 03: the thing", "labels": labels}])
+    json!([{"number": 5, "title": "M39 build, area 03: the thing", "labels": labels, "state": "open"}])
 }
 
 fn detail(cfg: &BuildConfig) -> Value {
@@ -113,8 +116,9 @@ fn runs(conclusion: &str) -> Value {
     ]})
 }
 
-fn owner_comment(at: &str) -> Value {
-    json!([{"user": {"login": "owner"}, "updated_at": at}])
+/// The owner's comment 11 on issue #5.
+fn owner_comment() -> Value {
+    comments_answer(vec![comment(11, Some("owner"), "a ruling")], vec![])
 }
 
 type Answer = Result<Value, GhError>;
@@ -134,7 +138,7 @@ struct Script {
     open: Answer,
     files: Answer,
     runs: Answer,
-    comments: (&'static str, Answer),
+    comments: Answer,
     merge: Answer,
     label: Answer,
     comment: Answer,
@@ -148,7 +152,7 @@ impl Script {
             open: Ok(json!([{"number": 12}])),
             files: Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
             runs: Ok(runs("success")),
-            comments: (COMMENTS_SINCE_START, Ok(json!([]))),
+            comments: Ok(comments_answer(vec![], vec![])),
             merge: Ok(json!({"sha": "merge-commit", "merged": true})),
             label: Ok(json!([])),
             comment: Ok(json!({"id": 1})),
@@ -163,7 +167,7 @@ impl Script {
         gh.on(Method::Get, DETAIL, Ok(detail(cfg)));
         gh.on(Method::Get, FILES, self.files);
         gh.on(Method::Get, &runs_path(), self.runs);
-        gh.on(Method::Get, self.comments.0, self.comments.1);
+        gh.on_comments(&first_page(5), self.comments);
         gh.on(Method::Put, MERGE, self.merge);
         gh.on(Method::Post, LABELS, self.label);
         gh.on(Method::Post, COMMENT, self.comment);
@@ -172,7 +176,7 @@ impl Script {
 }
 
 fn pass(gh: &FakeGh, cfg: &BuildConfig, protected: &Protected) -> Next {
-    area_pass(gh, &FakeClock::new(), cfg, protected, AREA, started())
+    area_pass(gh, &FakeClock::new(), cfg, protected, AREA, &record())
 }
 
 /// A call FakeGh logged: method, path, fields.
@@ -346,22 +350,45 @@ fn mark_built_failure_needs_owner() {
     assert_eq!(puts, 1, "the merge was made once");
 }
 
+/// A ruling not in the record, or recorded and not read: another session (`ruling_unread`).
 #[test]
 fn ruling_means_session() {
     let (_t, cfg, protected) = m39();
     let mut script = Script::good(&cfg);
-    script.comments = (
-        COMMENTS_SINCE_START,
-        Ok(owner_comment("2026-11-20T11:00:00Z")),
-    );
+    script.comments = Ok(owner_comment());
     let gh = script.fake(&cfg);
     let got = pass(&gh, &cfg, &protected);
-    session(
-        &got,
-        WaitReason::RulingUnread,
-        Some(12),
-        "a ruling was posted",
-    );
+    session(&got, WaitReason::RulingUnread, Some(12), "comment 11");
+    assert!(writes(&gh).is_empty());
+    let mut unread = record();
+    unread.comments.push(Known {
+        id: 11,
+        body: "a ruling".into(),
+        last_edited_at: None,
+        edits: vec![],
+        read: false,
+    });
+    let got = area_pass(&gh, &FakeClock::new(), &cfg, &protected, AREA, &unread);
+    session(&got, WaitReason::RulingUnread, Some(12), "comment 11");
+    let mut read = unread.clone();
+    read.comments[0].read = true;
+    let got = area_pass(&gh, &FakeClock::new(), &cfg, &protected, AREA, &read);
+    assert!(matches!(got, Next::Merged { .. }), "got {got:?}");
+}
+
+/// One issue per area (decision 17): two matching issues stop the pass for the owner, with no
+/// session.
+#[test]
+fn two_issues_need_owner() {
+    let (_t, cfg, protected) = m39();
+    let mut script = Script::good(&cfg);
+    script.issues = Ok(json!([
+        {"number": 5, "title": "M39 build, area 03: the thing", "labels": [], "state": "open"},
+        {"number": 8, "title": "M39 build, area 03: again", "labels": [], "state": "closed"}
+    ]));
+    let gh = script.fake(&cfg);
+    let got = pass(&gh, &cfg, &protected);
+    owner(&got, OwnerReason::IssueAmbiguous, None, "#5, #8");
     assert!(writes(&gh).is_empty());
 }
 
@@ -373,26 +400,6 @@ fn red_checks_mean_session() {
     let gh = script.fake(&cfg);
     let got = pass(&gh, &cfg, &protected);
     session(&got, WaitReason::ChecksFailed, Some(12), "test=failure");
-    assert!(writes(&gh).is_empty());
-}
-
-/// No session has started yet: every owner comment counts as unread.
-#[test]
-fn no_session_yet_counts_every_ruling() {
-    let (_t, cfg, protected) = m39();
-    let mut script = Script::good(&cfg);
-    script.comments = (
-        COMMENTS_SINCE_EPOCH,
-        Ok(owner_comment("2020-01-01T00:00:00Z")),
-    );
-    let gh = script.fake(&cfg);
-    let got = area_pass(&gh, &FakeClock::new(), &cfg, &protected, AREA, None);
-    session(
-        &got,
-        WaitReason::RulingUnread,
-        Some(12),
-        "a ruling was posted",
-    );
     assert!(writes(&gh).is_empty());
 }
 
@@ -576,7 +583,7 @@ fn area_lookup_retried_then_ok() {
     let mut gh = script.fake(&cfg);
     gh.on(Method::Get, &issues_path(&cfg), Ok(issue(&cfg, &[])));
     let clock = FakeClock::new();
-    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, started());
+    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, &record());
     assert_eq!(
         got,
         Next::Merged {
@@ -596,7 +603,7 @@ fn area_lookup_three_failures_needs_owner() {
     script.issues = http(502, "Bad Gateway");
     let gh = script.fake(&cfg);
     let clock = FakeClock::new();
-    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, started());
+    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, &record());
     assert_eq!(
         got,
         Next::NeedsOwner(

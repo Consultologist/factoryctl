@@ -113,6 +113,61 @@ fn invalid_configs() {
             edit("check_minutes = 120", "check_minutes = 0"),
             "check_minutes",
         ),
+        // 0.2.0, Task 14: the sessions' account, required, a login, never the owner's.
+        (
+            edit("session_account = \"session-bot\"\n", ""),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"\"",
+            ),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"bad name\"",
+            ),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"-bot\"",
+            ),
+            "session_account",
+        ),
+        (
+            edit(
+                "session_account = \"session-bot\"",
+                "session_account = \"OWNER\"",
+            ),
+            "the owner's account",
+        ),
+        // One issue per area (decision 17): no prefix may begin another area's.
+        (
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                "issue_title_prefix = \"M39 build, area {area}\"",
+            ),
+            "must not end with {area}",
+        ),
+        (
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                "issue_title_prefix = \"Area {area}-x\"",
+            ),
+            "the character after {area}",
+        ),
+        (
+            edit(
+                "issue_title_prefix = \"M39 build, area {area}:\"",
+                "issue_title_prefix = \"Area {area}a:\"",
+            ),
+            "the character after {area}",
+        ),
         (
             edit(
                 "base_branch = \"main\"\n",
@@ -1441,4 +1496,30 @@ fn playwright_browsers_path_rows() {
             "{row}: {e}"
         );
     }
+}
+
+/// One issue per area (decision 17): area `1`'s expanded prefix beginning area `10`'s is refused,
+/// even when the character after `{area}` is allowed (here `.`, with areas `1` and `1.b`).
+#[test]
+fn overlapping_title_prefixes_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("etc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = common::fixture_text(tmp.path())
+        .replace(
+            "ids = [\"00\", \"01\", \"02\", \"03\", \"04\", \"05\", \"06\", \"07\", \"08\", \"09\", \"10\", \"11\", \"12\", \"13\"]",
+            "ids = [\"1\", \"1.b\"]",
+        )
+        .replace(
+            "issue_title_prefix = \"M39 build, area {area}:\"",
+            "issue_title_prefix = \"Area {area}.\"",
+        );
+    std::fs::write(dir.join("m39.toml"), text).unwrap();
+    let err = factoryctl::config::load_build(&dir, "m39")
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("begins area")),
+        "{err:?}"
+    );
 }

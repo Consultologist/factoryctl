@@ -47,7 +47,11 @@ pub fn ensure_labels(gh: &dyn Gh, cfg: &BuildConfig) -> Result<Vec<String>, GhEr
 }
 
 /// The sha a branch points at. `Ok(None)` only for a 404.
-fn branch_sha(gh: &dyn Gh, cfg: &BuildConfig, branch: &str) -> Result<Option<String>, GhError> {
+pub(crate) fn branch_sha(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    branch: &str,
+) -> Result<Option<String>, GhError> {
     let encoded: Vec<String> = branch.split('/').map(enc).collect();
     let path = format!("{}/git/ref/heads/{}", repo(cfg), encoded.join("/"));
     match gh.call(Method::Get, &path, &[]) {

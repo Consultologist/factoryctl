@@ -20,7 +20,7 @@ use factoryctl::events::{
     Envelope, Event, EventLog, OwnerReason, RunEndReason, SessionEndReason, read_events,
 };
 use factoryctl::gate::run::Clock;
-use factoryctl::github::fake::FakeGh;
+use factoryctl::github::fake::{FakeGh, comments_answer, first_page};
 use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
@@ -89,26 +89,6 @@ impl Clock for FakeClock {
         } else {
             None
         }
-    }
-}
-
-/// `FakeGh`, with every `comments?since=<time>` query answered as `comments?since=*`: the
-/// time is the last session's start, which the loop picks.
-struct AnySince(FakeGh);
-
-fn any_since(path: &str) -> String {
-    const KEY: &str = "/comments?since=";
-    let Some(i) = path.find(KEY) else {
-        return path.to_string();
-    };
-    let rest = &path[i + KEY.len()..];
-    let tail = rest.find('&').map_or("", |j| &rest[j..]);
-    format!("{}{KEY}*{tail}", &path[..i])
-}
-
-impl Gh for AnySince {
-    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
-        self.0.call(method, &any_since(path), fields)
     }
 }
 
@@ -284,13 +264,87 @@ fn pr_no(area: &str) -> u64 {
 fn issue(cfg: &BuildConfig, area: &str, extra: &[&str]) -> Value {
     let mut labels = vec![json!({"name": cfg.labels.area})];
     labels.extend(extra.iter().map(|l| json!({"name": l})));
-    json!({"number": issue_no(area), "title": format!("M39 build, area {area}: the thing"), "labels": labels})
+    json!({"number": issue_no(area), "title": format!("M39 build, area {area}: the thing"), "labels": labels, "state": "open"})
 }
 
-/// The issue list's answers, one per `area_pass`, in order (the last repeats).
+/// The issue list's answers by how many sessions have run: the first before any, the second
+/// after the first, and so on (the last repeats). Every look and every `area_pass` reads it, so
+/// it changes with the sessions, not with the reads ([`Staged`]). Every issue in them has no
+/// comments, unless scripted before.
 fn issues(gh: &mut FakeGh, cfg: &BuildConfig, lists: Vec<Vec<Value>>) {
-    for list in lists {
-        gh.on(Method::Get, &issues_path(cfg), Ok(Value::Array(list)));
+    let mut seen = std::collections::BTreeSet::new();
+    for (stage, list) in lists.into_iter().enumerate() {
+        for i in &list {
+            if let Some(n) = i.get("number").and_then(Value::as_u64)
+                && seen.insert(n)
+                && !gh.has_comments(&first_page(n))
+            {
+                gh.on_comments(&first_page(n), Ok(comments_answer(vec![], vec![])));
+            }
+        }
+        gh.on(
+            Method::Get,
+            &format!("{}#{stage}", issues_path(cfg)),
+            Ok(Value::Array(list)),
+        );
+    }
+}
+
+/// `FakeGh`, answering the issue list as [`issues`] scripted it for the sessions run so far;
+/// a list scripted without a stage is answered as it is.
+struct Staged<'a> {
+    gh: &'a dyn Gh,
+    fake: &'a FakeGh,
+    sessions: &'a Cell<usize>,
+}
+
+impl Gh for Staged<'_> {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        if method == Method::Get && path.starts_with(&format!("{R}/issues?labels=")) {
+            for s in (0..=self.sessions.get()).rev() {
+                let key = format!("{path}#{s}");
+                if self.fake.has(Method::Get, &key) {
+                    return self.gh.call(method, &key, fields);
+                }
+            }
+        }
+        self.gh.call(method, path, fields)
+    }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        let key = factoryctl::github::fake::comments_key(vars);
+        for s in (0..=self.sessions.get()).rev() {
+            let staged = format!("{key}#{s}");
+            if self.fake.has_comments(&staged) {
+                return self.fake.comments_by_key(&staged);
+            }
+        }
+        self.gh.comments_page(vars)
+    }
+}
+
+/// A starter that counts its session calls in `sessions`.
+struct CountSessions<'a> {
+    inner: &'a dyn SessionStarter,
+    sessions: &'a Cell<usize>,
+}
+
+impl SessionStarter for CountSessions<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+    ) -> Result<SessionRun, StartError> {
+        let r = self.inner.session(build, area, log, watch);
+        self.sessions.set(self.sessions.get() + 1);
+        r
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
     }
 }
 
@@ -350,11 +404,9 @@ fn gate(
             {"id": 1, "name": "test", "status": "completed", "conclusion": conclusion}
         ]})),
     );
-    gh.on(
-        Method::Get,
-        &format!("{R}/issues/{n}/comments?since=*&per_page=100&page=1"),
-        Ok(json!([])),
-    );
+    if !gh.has_comments(&first_page(n)) {
+        gh.on_comments(&first_page(n), Ok(comments_answer(vec![], vec![])));
+    }
     for m in merge {
         gh.on(Method::Put, &format!("{R}/pulls/{pr}/merge"), m);
     }
@@ -437,12 +489,21 @@ fn run(
     parts: &Parts,
     from: Option<&str>,
 ) -> RunEnd {
-    let gh = AnySince(gh);
     let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
-    let d = Driver {
+    let sessions = Cell::new(0);
+    let staged = Staged {
         gh: &gh,
+        fake: &gh,
+        sessions: &sessions,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
         clock: &w.clock,
-        starter,
+        starter: &starter,
         notifier: &parts.notifier,
         probe: &parts.probe,
         tamper: &parts.tamper,
@@ -1156,7 +1217,6 @@ fn events_in_order() {
         vec![
             vec![],
             vec![issue(&w.cfg, "07", &[])],
-            vec![issue(&w.cfg, "07", &[&w.cfg.labels.built])],
             vec![
                 issue(&w.cfg, "07", &[&w.cfg.labels.built]),
                 issue(&w.cfg, "08", &[]),
@@ -1165,6 +1225,7 @@ fn events_in_order() {
     );
     gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
     gate_passes(&mut gh, &w.cfg, "08", vec![merged_ok()]);
+    built_on_github(&mut gh, &w.cfg, "07");
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     starter.push_session(exited(0), &[]);
@@ -2693,7 +2754,7 @@ fn signal_at_loop_top() {
 
 /// `FakeGh`, counting the calls made after the first session started.
 struct CountingGh {
-    inner: AnySince,
+    inner: FakeGh,
     in_session: Cell<bool>,
     after: Cell<usize>,
 }
@@ -2701,7 +2762,7 @@ struct CountingGh {
 impl CountingGh {
     fn new(gh: FakeGh) -> Self {
         CountingGh {
-            inner: AnySince(gh),
+            inner: gh,
             in_session: Cell::new(false),
             after: Cell::new(0),
         }
@@ -2717,6 +2778,15 @@ impl Gh for CountingGh {
             self.after.set(self.after.get() + 1);
         }
         self.inner.call(method, path, fields)
+    }
+    fn comments_page(
+        &self,
+        vars: &factoryctl::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        if self.in_session.get() {
+            self.after.set(self.after.get() + 1);
+        }
+        self.inner.comments_page(vars)
     }
 }
 
@@ -2746,10 +2816,20 @@ impl SessionStarter for Marking<'_> {
 fn run_counting(w: &World, gh: &CountingGh, starter: &dyn SessionStarter, parts: &Parts) -> RunEnd {
     let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
     let marking = Marking { inner: starter, gh };
-    let d = Driver {
+    let sessions = Cell::new(0);
+    let staged = Staged {
         gh,
+        fake: &gh.inner,
+        sessions: &sessions,
+    };
+    let counted = CountSessions {
+        inner: &marking,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
         clock: &w.clock,
-        starter: &marking,
+        starter: &counted,
         notifier: &parts.notifier,
         probe: &parts.probe,
         tamper: &parts.tamper,
@@ -2854,5 +2934,909 @@ fn abort_never_hides_a_merge() {
             "row {name}: the owner is notified"
         );
         assert!(starter.calls().is_empty(), "row {name}");
+    }
+}
+
+// ---- 0.2.0, Task 14: rulings are read by exact comment and a receipt, never by time ----
+
+use factoryctl::github::fake::{
+    comment as gq_comment, deletion as gq_deletion, edited as gq_edited,
+};
+use factoryctl::state::after::{self as after_file, AfterSession, Snapshot};
+use factoryctl::state::comments::{AreaRecord, Known, Record};
+
+/// A call `FakeGh` logged: method, path, fields.
+type GhCall = (Method, String, Vec<(String, String)>);
+
+/// The owner's ruling on area 07's issue (#47).
+const RULING: u64 = 101;
+
+fn ruling() -> Value {
+    gq_comment(RULING, Some("owner"), "Use the second design.")
+}
+
+/// The session account's receipt for `ids`, at `head`.
+fn receipt(id: u64, head: &str, ids: &str) -> Value {
+    gq_comment(
+        id,
+        Some("session-bot"),
+        &format!("Done.\nfactoryctl receipt: area 07 head {head} rulings {ids}\n"),
+    )
+}
+
+/// Area 07's comments after `stage` sessions.
+fn comments_at(gh: &mut FakeGh, stage: usize, comments: Vec<Value>, deletions: Vec<Value>) {
+    gh.on_comments(
+        &format!("{}#{stage}", first_page(47)),
+        Ok(comments_answer(comments, deletions)),
+    );
+}
+
+/// The area branch's head on GitHub.
+fn branch_head(gh: &mut FakeGh, sha: Option<&str>) {
+    let path = format!("{R}/git/ref/heads/m39-area-07");
+    match sha {
+        Some(s) => gh.on(Method::Get, &path, Ok(json!({"object": {"sha": s}}))),
+        None => gh.on(
+            Method::Get,
+            &path,
+            Err(GhError {
+                status: Some(404),
+                message: "Not Found".into(),
+            }),
+        ),
+    };
+}
+
+/// Area 07 with an open issue and an open PR that passes every other rule; the owner's ruling
+/// on it from the start.
+fn ruled(w: &World) -> FakeGh {
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![ruling()], vec![]);
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    gh
+}
+
+/// Whether a merge was called.
+fn merged(gh_calls: &[GhCall]) -> bool {
+    gh_calls
+        .iter()
+        .any(|(m, p, _)| *m == Method::Put && p.ends_with("/merge"))
+}
+
+fn wait_reasons(w: &World) -> Vec<String> {
+    events(w)
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::GateWaiting { reason, .. } => Some(reason.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `run`, keeping the `FakeGh` for its calls.
+fn run_keep(w: &World, gh: &FakeGh, starter: &dyn SessionStarter, parts: &Parts) -> RunEnd {
+    let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
+    let sessions = Cell::new(0);
+    let staged = Staged {
+        gh,
+        fake: gh,
+        sessions: &sessions,
+    };
+    let starter = CountSessions {
+        inner: starter,
+        sessions: &sessions,
+    };
+    let d = Driver {
+        gh: &staged,
+        clock: &w.clock,
+        starter: &starter,
+        notifier: &parts.notifier,
+        probe: &parts.probe,
+        tamper: &parts.tamper,
+        cfg: &w.cfg,
+        protected: &w.protected,
+        paths: &w.paths,
+        log: &log,
+        mode: Mode::Foreground,
+        config_dir: &w.config_dir,
+    };
+    run_driver(&d, None)
+}
+
+/// Only a session that finished can mark a ruling read: after one that failed, was refused,
+/// closed, aborted, or whose driver died, the gate holds the PR it would otherwise merge
+/// (`ruling_unread`), in the same run and after a restart, though each left a log and a valid
+/// receipt. After `Exited(0)` with a valid receipt it merges. The clock, an hour or ten years
+/// ahead or behind, changes nothing.
+#[test]
+fn only_a_finished_session_reads_a_ruling() {
+    let endings: Vec<(&str, SessionReply)> = vec![
+        ("exit 1", SessionReply::Exited(1)),
+        ("exit 143", SessionReply::Exited(143)),
+        ("exit -1", SessionReply::Exited(-1)),
+        ("refused", SessionReply::Refused("changed".into())),
+        ("late refused", SessionReply::LateRefused("no".into())),
+        ("closed", SessionReply::Closed),
+        ("stop abort", SessionReply::Interrupted(Interrupt::Abort)),
+    ];
+    let offsets: [i64; 5] = [0, 3600, -3600, 10 * 365 * 86400, -10 * 365 * 86400];
+    for (name, reply) in endings {
+        for offset in offsets {
+            let mut w = world(&["07"]);
+            w.cfg.sessions.max_sessions = 1;
+            w.clock
+                .now
+                .set(w.clock.now() + time::Duration::seconds(offset));
+            let mut gh = ruled(&w);
+            comments_at(
+                &mut gh,
+                1,
+                vec![ruling(), receipt(200, HEAD, "101")],
+                vec![],
+            );
+            let starter = FakeStarter::new();
+            starter.push_session(
+                SessionRun {
+                    reply: reply.clone(),
+                    accepted: None,
+                },
+                &["{\"type\":\"result\"}"],
+            );
+            let first = run_keep(&w, &gh, &starter, &Parts::good());
+            assert!(
+                !merged(&gh.calls()),
+                "{name} {offset}: merged in the same run"
+            );
+            // A restart: the step after the session (when its file was kept) marks nothing.
+            let gh2 = {
+                let mut g = ruled(&w);
+                comments_at(&mut g, 0, vec![ruling(), receipt(200, HEAD, "101")], vec![]);
+                g
+            };
+            let second = run_keep(&w, &gh2, &FakeStarter::new(), &Parts::good());
+            assert!(
+                !merged(&gh2.calls()),
+                "{name} {offset}: merged after a restart ({first:?}, {second:?})"
+            );
+            assert!(
+                wait_reasons(&w).contains(&"ruling_unread".to_string()),
+                "{name} {offset}: {:?}",
+                names(&w)
+            );
+            assert!(!w.paths.after_session().exists(), "{name} {offset}");
+        }
+    }
+    // The driver killed while the session ran: its file has no exit.
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        0,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    after_file::save(
+        &w.paths,
+        &AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                owner: vec![Known {
+                    id: RULING,
+                    body: "Use the second design.".into(),
+                    last_edited_at: None,
+                    edits: vec![],
+                    read: false,
+                }],
+                all_ids: vec![RULING],
+            },
+            exit: None,
+        },
+    )
+    .unwrap();
+    run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert!(!merged(&gh.calls()), "driver killed: merged");
+    assert!(!w.paths.after_session().exists());
+    // Exited(0) with a valid receipt: merged.
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        1,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(merged(&gh.calls()));
+}
+
+/// A saved exit of 0 found at the next start is a finished session: with a valid receipt the
+/// ruling is read, and the area merges without another session.
+#[test]
+fn saved_exit_0_marks_at_the_next_start() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        0,
+        vec![ruling(), receipt(200, HEAD, "101")],
+        vec![],
+    );
+    after_file::save(
+        &w.paths,
+        &AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                owner: vec![Known {
+                    id: RULING,
+                    body: "Use the second design.".into(),
+                    last_edited_at: None,
+                    edits: vec![],
+                    read: false,
+                }],
+                all_ids: vec![RULING],
+            },
+            exit: Some(0),
+        },
+    )
+    .unwrap();
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(starter.calls().is_empty());
+    assert!(merged(&gh.calls()));
+    assert!(!w.paths.after_session().exists());
+}
+
+/// The snapshot and the exit are saved: during the session the file holds the area, the session
+/// number, the owner's comments and every comment id, and no exit; the record is saved before
+/// the session is counted.
+#[test]
+fn saved_before_use() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let gh = ruled(&w);
+    struct Peek<'a> {
+        paths: &'a StatePaths,
+        seen: RefCell<Option<(AfterSession, Record)>>,
+    }
+    impl SessionStarter for Peek<'_> {
+        fn session(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Path,
+            _: &dyn Fn() -> Option<Interrupt>,
+        ) -> Result<SessionRun, StartError> {
+            *self.seen.borrow_mut() = Some((
+                after_file::load(self.paths).unwrap().unwrap(),
+                Record::load(self.paths).unwrap(),
+            ));
+            Ok(exited(1))
+        }
+        fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {
+            Err("no".into())
+        }
+    }
+    let peek = Peek {
+        paths: &w.paths,
+        seen: RefCell::new(None),
+    };
+    run_keep(&w, &gh, &peek, &Parts::good());
+    let (after, record) = peek.seen.borrow().clone().unwrap();
+    assert_eq!(after.area, "07");
+    assert_eq!(after.session, 1);
+    assert_eq!(after.exit, None);
+    assert_eq!(after.snapshot.issue, Some(47));
+    assert_eq!(after.snapshot.all_ids, [RULING]);
+    assert_eq!(after.snapshot.unread(), [RULING]);
+    assert_eq!(record.area("07").comments[0].id, RULING);
+    assert!(!record.area("07").comments[0].read);
+}
+
+/// A ruling posted after the snapshot is held, even when the receipt names it.
+#[test]
+fn a_ruling_after_the_snapshot_is_held() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = ruled(&w);
+    comments_at(
+        &mut gh,
+        1,
+        vec![
+            ruling(),
+            gq_comment(150, Some("owner"), "And one more thing."),
+            receipt(200, HEAD, "101,150"),
+        ],
+        vec![],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert!(!merged(&gh.calls()));
+    let record = Record::load(&w.paths).unwrap();
+    let read: Vec<(u64, bool)> = record
+        .area("07")
+        .comments
+        .iter()
+        .map(|k| (k.id, k.read))
+        .collect();
+    assert_eq!(read, [(RULING, true), (150, false)]);
+}
+
+/// Each change that stops (an edit by another account, a recorded comment gone with and without
+/// an event, a deletion by another account, the issue replaced or closed), found at the start,
+/// in a pass, before a session or after one (with a valid receipt): no session and no merge,
+/// exit 3 `comments_changed`, and the same after a restart. A missing comment or an issue in
+/// doubt is read again twice, a minute apart, first.
+#[test]
+fn a_changed_comment_stops() {
+    type Rows = Vec<(&'static str, Vec<Value>, Vec<Value>, Vec<Value>, usize)>;
+    let forged = gq_edited(
+        RULING,
+        Some("owner"),
+        "Use the first design.",
+        Some("2026-11-23T13:00:00Z"),
+        &[("e1", Some("owner")), ("e2", Some("bot"))],
+    );
+    let rows: Rows = vec![
+        (
+            "edited by another account",
+            vec![forged.clone()],
+            vec![],
+            vec![issue_v(47, true)],
+            0,
+        ),
+        ("gone, no event", vec![], vec![], vec![issue_v(47, true)], 2),
+        (
+            "gone, an event naming the owner",
+            vec![],
+            vec![gq_deletion("D1", Some("owner"), Some("owner"))],
+            vec![issue_v(47, true)],
+            2,
+        ),
+        (
+            "gone, an event naming another account",
+            vec![],
+            vec![gq_deletion("D1", Some("bot"), Some("owner"))],
+            vec![issue_v(47, true)],
+            0,
+        ),
+        (
+            "a deletion by nobody named",
+            vec![ruling()],
+            vec![gq_deletion("D1", None, Some("owner"))],
+            vec![issue_v(47, true)],
+            0,
+        ),
+        (
+            "the issue replaced",
+            vec![],
+            vec![],
+            vec![issue_v(49, true)],
+            2,
+        ),
+        (
+            "the issue closed",
+            vec![ruling()],
+            vec![],
+            vec![issue_v(47, false)],
+            2,
+        ),
+    ];
+    for (name, comments, deletions, list, rereads) in rows {
+        // Found after a session that finished with a valid receipt.
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 2;
+        let mut gh = FakeGh::new();
+        comments_at(&mut gh, 0, vec![ruling()], vec![]);
+        let mut after = comments.clone();
+        after.push(receipt(200, HEAD, "101"));
+        comments_at(&mut gh, 1, after, deletions.clone());
+        gh.on_comments(
+            &format!("{}#1", first_page(49)),
+            Ok(comments_answer(vec![], vec![])),
+        );
+        issues(&mut gh, &w.cfg, vec![vec![], list.clone()]);
+        gh.on(
+            Method::Get,
+            &format!("{}#0", issues_path(&w.cfg)),
+            Ok(json!([issue_v(47, true)])),
+        );
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        branch_head(&mut gh, Some(HEAD));
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        assert_eq!(owner_event(&w).0, OwnerReason::CommentsChanged, "{name}");
+        assert!(!merged(&gh.calls()), "{name}: merged");
+        assert_eq!(starter.calls().len(), 1, "{name}: a second session");
+        assert_eq!(
+            w.clock.sleeps(),
+            vec![MINUTE; rereads],
+            "{name}: the re-reads"
+        );
+        // The step's file is kept: the next run does the step again, and stops again, with
+        // nothing saved.
+        assert!(w.paths.after_session().exists(), "{name}");
+        let record_before = std::fs::read(w.paths.comments()).unwrap();
+        let mut gh2 = FakeGh::new();
+        comments_at(&mut gh2, 0, comments.clone(), deletions.clone());
+        gh2.on_comments(
+            &format!("{}#0", first_page(49)),
+            Ok(comments_answer(vec![], vec![])),
+        );
+        issues(&mut gh2, &w.cfg, vec![list.clone()]);
+        let starter2 = FakeStarter::new();
+        let got = run_keep(&w, &gh2, &starter2, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}: restart");
+        assert!(
+            starter2.calls().is_empty() && !merged(&gh2.calls()),
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(w.paths.comments()).unwrap(),
+            record_before,
+            "{name}"
+        );
+    }
+}
+
+/// Area 07's issue `n`, open or closed.
+fn issue_v(n: u64, open: bool) -> Value {
+    json!({"number": n, "title": "M39 build, area 07: the thing", "labels": [{"name": "m39-area"}],
+           "state": if open { "open" } else { "closed" }})
+}
+
+/// The change found at the run's start, in the first look: no session, no merge; on a built
+/// area nothing stops.
+#[test]
+fn a_changed_comment_stops_at_the_start_not_when_built() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let mut gh = FakeGh::new();
+    comments_at(
+        &mut gh,
+        0,
+        vec![gq_edited(
+            RULING,
+            Some("owner"),
+            "x",
+            Some("t"),
+            &[("e1", Some("bot"))],
+        )],
+        vec![],
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::CommentsChanged);
+    assert!(
+        detail.contains("comment 101 was edited by bot")
+            && detail.contains("factoryctl accept comments m39 07"),
+        "{detail}"
+    );
+    assert!(starter.calls().is_empty() && !merged(&gh.calls()));
+    // Built: not watched, nothing stops, and the record of it is dropped.
+    let w2 = world(&["07"]);
+    record.save(&w2.paths).unwrap();
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![], vec![]);
+    issues(
+        &mut gh,
+        &w2.cfg,
+        vec![vec![issue(&w2.cfg, "07", &[&w2.cfg.labels.built])]],
+    );
+    built_on_github(&mut gh, &w2.cfg, "07");
+    let got = run_keep(&w2, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(Record::load(&w2.paths).unwrap().areas.is_empty());
+}
+
+/// The owner's own edit (one that withdraws the ruling included) does not stop: it is unread,
+/// notified once (`comments_updated`), holds the merge until a session leaves a receipt for it.
+#[test]
+fn the_owners_own_edits_do_not_stop() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let withdrawn = gq_edited(
+        RULING,
+        Some("owner"),
+        "Withdrawn: ignore this ruling.",
+        Some("2026-11-23T13:00:00Z"),
+        &[("e1", Some("owner")), ("e2", Some("owner"))],
+    );
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![withdrawn.clone()], vec![]);
+    comments_at(
+        &mut gh,
+        1,
+        vec![withdrawn, receipt(200, HEAD, "101")],
+        vec![],
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1, "a session read it first");
+    assert!(merged(&gh.calls()));
+    let updated: Vec<_> = events(&w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::CommentsUpdated { area, ids } => Some((area, ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updated, [("07".to_string(), vec![RULING])], "notified once");
+    assert_eq!(wait_reasons(&w), ["ruling_unread"]);
+    let notes = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        notes
+            .iter()
+            .any(|(_, m)| m.contains("you edited comment 101")),
+        "{notes:?}"
+    );
+}
+
+/// No unread ruling: a finished session needs no receipt, and the area merges.
+#[test]
+fn no_unread_ruling_needs_no_receipt() {
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![vec![], vec![issue(&w.cfg, "07", &[])]],
+    );
+    gh.on_comments(
+        &first_page(47),
+        Ok(comments_answer(
+            vec![gq_comment(5, Some("bot"), "hi")],
+            vec![],
+        )),
+    );
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+}
+
+/// Two finished sessions in a row that left no receipt although one was needed stop the run
+/// (`no_receipt`) where the next session would start; a failed session between them changes
+/// nothing; each missing receipt is read again twice, a minute apart, first.
+#[test]
+fn the_second_missing_receipt_stops() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    // Receipts that do not count: a stranger's, and one for another head.
+    let stranger = gq_comment(
+        201,
+        Some("someone"),
+        &format!("factoryctl receipt: area 07 head {HEAD} rulings 101"),
+    );
+    comments_at(&mut gh, 1, vec![ruling(), stranger.clone()], vec![]);
+    comments_at(
+        &mut gh,
+        3,
+        vec![
+            ruling(),
+            stranger,
+            receipt(203, "1111111111111111111111111111111111111111", "101"),
+        ],
+        vec![],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(1), &[]);
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::NoReceipt);
+    assert_eq!(starter.calls().len(), 3);
+    assert!(!merged(&gh.calls()));
+    // Two re-reads per missing receipt, and the wait after the failed session.
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE, HOUR, MINUTE, MINUTE]);
+    // The stop comes after the pass: the gate was seen first.
+    let names = names(&w);
+    let stop = names.iter().position(|n| n == "stopped_for_owner").unwrap();
+    assert_eq!(names[stop - 1], "gate_waiting");
+}
+
+/// A label or a merge after the second missing receipt is seen first.
+#[test]
+fn a_label_after_the_second_missing_receipt_is_seen_first() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    issues(
+        &mut gh,
+        &w.cfg,
+        vec![
+            vec![issue(&w.cfg, "07", &[])],
+            vec![issue(&w.cfg, "07", &[])],
+            vec![issue(&w.cfg, "07", &["needs-decision"])],
+        ],
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::NeedsDecision);
+}
+
+/// A receipt or a head GitHub is slow to show is accepted on the second read.
+#[test]
+fn slow_receipt_and_head() {
+    let w = world(&["07"]);
+    let mut gh = ruled(&w);
+    // After the session: the look sees no receipt; the first re-read sees it.
+    let key = format!("{}#1", first_page(47));
+    gh.on_comments(&key, Ok(comments_answer(vec![ruling()], vec![])));
+    gh.on_comments(
+        &key,
+        Ok(comments_answer(
+            vec![ruling(), receipt(200, HEAD, "101")],
+            vec![],
+        )),
+    );
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(w.clock.sleeps(), [MINUTE]);
+    assert!(merged(&gh.calls()));
+}
+
+/// An interrupted re-read is its own result: it saves nothing and the run obeys the stop.
+#[test]
+fn interrupted_reread() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let before = std::fs::read(w.paths.comments()).unwrap();
+    let mut gh = FakeGh::new();
+    comments_at(&mut gh, 0, vec![], vec![]);
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    w.clock.interrupt.set(Some(Interrupt::Abort));
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::StopAbort));
+    assert!(!names(&w).contains(&"stopped_for_owner".to_string()));
+    assert_eq!(std::fs::read(w.paths.comments()).unwrap(), before);
+}
+
+/// Every unbuilt area is watched, whatever is being built (decision 7): with area 02 being
+/// built, area 05's issue with a ruling replaced, closed, or its ruling edited by another
+/// account, found before the next session and after a failed one, stops the run.
+#[test]
+fn later_areas_are_watched() {
+    let five = |n: u64, open: bool| {
+        json!({"number": n, "title": "M39 build, area 05: later", "labels": [{"name": "m39-area"}],
+               "state": if open { "open" } else { "closed" }})
+    };
+    let rows: Vec<(&str, Value, Vec<Value>)> = vec![
+        ("replaced", five(60, true), vec![]),
+        (
+            "closed",
+            five(45, false),
+            vec![gq_comment(500, Some("owner"), "later ruling")],
+        ),
+        (
+            "its ruling edited by another account",
+            five(45, true),
+            vec![gq_edited(
+                500,
+                Some("owner"),
+                "x",
+                Some("t"),
+                &[("e1", Some("bot"))],
+            )],
+        ),
+    ];
+    for (name, later, comments) in rows {
+        let mut w = world(&["02", "05"]);
+        w.cfg.sessions.max_sessions = 3;
+        let mut gh = FakeGh::new();
+        gh.on_comments(
+            &format!("{}#0", first_page(45)),
+            Ok(comments_answer(
+                vec![gq_comment(500, Some("owner"), "later ruling")],
+                vec![],
+            )),
+        );
+        gh.on_comments(
+            &format!("{}#1", first_page(45)),
+            Ok(comments_answer(comments, vec![])),
+        );
+        gh.on_comments(&first_page(60), Ok(comments_answer(vec![], vec![])));
+        issues(&mut gh, &w.cfg, vec![vec![five(45, true)], vec![later]]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &[]);
+        starter.push_session(exited(1), &[]);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::CommentsChanged, "{name}");
+        assert!(detail.contains("area 05"), "{name}: {detail}");
+        assert_eq!(starter.calls(), [("m39".into(), "02".into())], "{name}");
+    }
+}
+
+/// The known limit (decision 7), pinned so a change shows: an issue made, ruled on and
+/// replaced within one session is never recorded, so it stops nothing.
+#[test]
+fn an_issue_swapped_within_one_session_is_not_seen() {
+    let mut w = world(&["02", "05"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    let five = json!({"number": 60, "title": "M39 build, area 05: swapped", "labels": [{"name": "m39-area"}], "state": "open"});
+    gh.on_comments(&first_page(60), Ok(comments_answer(vec![], vec![])));
+    issues(&mut gh, &w.cfg, vec![vec![], vec![five]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(1), &[]);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+}
+
+/// One issue per area (decision 17): a second matching issue, higher or lower, open or closed,
+/// stops the run at the first look (`issue_ambiguous`), naming the numbers.
+#[test]
+fn one_issue_per_area() {
+    for (name, list) in [
+        ("higher", vec![issue_v(47, true), issue_v(52, true)]),
+        ("lower", vec![issue_v(30, true), issue_v(47, true)]),
+        ("closed", vec![issue_v(47, true), issue_v(52, false)]),
+    ] {
+        let w = world(&["07"]);
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![list]);
+        let starter = FakeStarter::new();
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::IssueAmbiguous, "{name}");
+        assert!(
+            detail.contains("close or retitle all but one"),
+            "{name}: {detail}"
+        );
+        assert!(starter.calls().is_empty(), "{name}");
+    }
+}
+
+/// A comment posted between the gate's read and the merge is reported, by id, in the notified
+/// `rulings_after_merge`.
+#[test]
+fn ruling_after_merge() {
+    let w = world(&["07"]);
+    let mut record = Record::default();
+    record.areas.insert(
+        "07".into(),
+        AreaRecord {
+            issue: Some(47),
+            comments: vec![Known {
+                id: RULING,
+                body: "Use the second design.".into(),
+                last_edited_at: None,
+                edits: vec![],
+                read: true,
+            }],
+            accepted_deletions: vec![],
+        },
+    );
+    record.save(&w.paths).unwrap();
+    let mut gh = FakeGh::new();
+    let key = format!("{}#0", first_page(47));
+    // The start look, the pass's look, the gate; then the look after the merge.
+    for _ in 0..3 {
+        gh.on_comments(&key, Ok(comments_answer(vec![ruling()], vec![])));
+    }
+    gh.on_comments(
+        &key,
+        Ok(comments_answer(
+            vec![ruling(), gq_comment(102, Some("owner"), "Wait!")],
+            vec![],
+        )),
+    );
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let after: Vec<_> = events(&w)
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::RulingsAfterMerge { area, ids, .. } => Some((area, ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after, [("07".to_string(), vec![102])]);
+    let notes = parts.notifier.sent.lock().unwrap().clone();
+    assert!(notes.iter().any(|(_, m)| m.contains("102")), "{notes:?}");
+}
+
+/// The retry after an unreachable socket looks again and saves the new snapshot: a ruling
+/// posted between the two calls must be in the receipt too.
+#[test]
+fn the_retry_takes_a_new_snapshot() {
+    for (ids, merges) in [("101", false), ("101,150", true)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = ruled(&w);
+        let later = gq_comment(150, Some("owner"), "Also this.");
+        comments_at(&mut gh, 1, vec![ruling(), later.clone()], vec![]);
+        comments_at(
+            &mut gh,
+            2,
+            vec![ruling(), later, receipt(200, HEAD, ids)],
+            vec![],
+        );
+        let starter = FakeStarter::new();
+        starter.push_session_err("cannot connect to the session socket");
+        starter.push_session(exited(0), &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(merged(&gh.calls()), merges, "receipt naming {ids}");
     }
 }

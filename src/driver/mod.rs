@@ -8,6 +8,7 @@ mod area;
 mod preflight;
 mod probe;
 pub mod signals;
+mod watch;
 
 pub use area::{Next, area_pass};
 pub use preflight::{
@@ -36,11 +37,13 @@ use crate::protected::Protected;
 use crate::session::{
     Interrupt, SessionReply, SessionRun, SessionStarter, StartError, end_reason, socket_path,
 };
+use crate::state::after::{self, AfterSession};
 use crate::state::{
     AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
     read_accept_request, read_stop,
 };
 use crate::tamper::TamperFailure;
+use watch::{Looked, Marked, after_step, look_all, rulings_after_merge, snapshot_of};
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
 pub const NO_EXIT_CODE: i32 = -1;
@@ -198,6 +201,27 @@ fn drive(d: &Driver, from: Option<&str>, status: &mut DriverStatus) -> Step {
     {
         return owner(d, first, reason, why);
     }
+    // The owner's comments, at the start of a run: the step after the last run's session when
+    // its file is still there (it was interrupted, or the driver died), else a look. The stop
+    // file and an interrupt are obeyed first, as at the top of every step.
+    if let Some(first) = todo.first() {
+        top_of_step(d, first, true)?;
+        match after::load(d.paths) {
+            Err(e) => {
+                return owner(
+                    d,
+                    first,
+                    OwnerReason::Config,
+                    format!("the step after the last session cannot be read: {e}"),
+                );
+            }
+            // The count of missing receipts starts again with each run.
+            Ok(Some(last)) => {
+                after_step(d, &last)?;
+            }
+            Ok(None) => looked(d, first)?,
+        }
+    }
     for area in todo {
         run_area(d, area, status)?;
     }
@@ -220,29 +244,34 @@ fn only_this_build(d: &Driver) -> Result<(), (OwnerReason, String)> {
     }
 }
 
+/// A look at every unbuilt area: the record as saved, or the run ends.
+fn looked(d: &Driver, area: &str) -> Step {
+    look_record(d, area).map(|_| ())
+}
+
+/// A look at every unbuilt area: what is recorded of `area`, or the run ends.
+fn look_record(d: &Driver, area: &str) -> Step<crate::state::comments::AreaRecord> {
+    match look_all(d, area)? {
+        Looked::Clean { record, .. } => Ok(record.area(area)),
+        Looked::Stop(a, reason, detail) => owner_or_interrupt(d, &a, reason, detail),
+        Looked::Interrupted(i) => interrupt(d, i),
+    }
+}
+
 /// One area, until it is built (`Ok`) or the run ends.
 fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     status.area = Some(area.to_string());
     let mut starting = true;
     let mut merge_retried = false;
+    // Finished sessions in a row, in this run and area, that left no valid receipt although one
+    // was needed: at two, the run stops where the next session would start.
+    let mut missing = 0u32;
     loop {
-        // A signal, or an abort the watch saw (in a wait it cut short).
-        if let Some(i) = d.clock.interrupted() {
-            return interrupt(d, i);
-        }
-        // The stop file, at the top of every step: after a session and after every wait.
-        match read_stop(d.paths) {
-            Ok(None) => {}
-            Ok(Some(StopMode::Session)) => return obey(d, RunEndReason::StopSession),
-            Ok(Some(StopMode::Abort)) => return obey(d, RunEndReason::StopAbort),
-            // An `area` stop waits for the area to be merged (or to block).
-            Ok(Some(StopMode::Area)) if starting => return obey(d, RunEndReason::StopArea),
-            Ok(Some(StopMode::Area)) => {}
-            Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
-        }
+        top_of_step(d, area, starting)?;
         starting = false;
-        let last = d.paths.last_session_start(area);
-        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, last);
+        // The look of each pass, every unbuilt area, before anything else.
+        let record = look_record(d, area)?;
+        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record);
         // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
         // that might have cleared): the run ends on the interrupt instead. A merge whose marking
         // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
@@ -275,6 +304,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                         head_sha,
                     },
                 )?;
+                rulings_after_merge(d, area, &record)?;
                 return Ok(());
             }
             Next::NeedsOwner(r, pr, text) => return owner_pr(d, area, r, pr, text),
@@ -303,13 +333,30 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
             }
         }
         merge_retried = false;
-        session(d, area, status)?;
+        session(d, area, status, &mut missing)?;
+    }
+}
+
+/// The top of every step: a signal, or an abort the watch saw (in a wait it cut short), then
+/// the stop file, after a session and after every wait. An `area` stop waits for the area to be
+/// merged (or to block), so it is obeyed only when `starting` an area.
+fn top_of_step(d: &Driver, area: &str, starting: bool) -> Step {
+    if let Some(i) = d.clock.interrupted() {
+        return interrupt(d, i);
+    }
+    match read_stop(d.paths) {
+        Ok(None) => Ok(()),
+        Ok(Some(StopMode::Session)) => obey(d, RunEndReason::StopSession),
+        Ok(Some(StopMode::Abort)) => obey(d, RunEndReason::StopAbort),
+        Ok(Some(StopMode::Area)) if starting => obey(d, RunEndReason::StopArea),
+        Ok(Some(StopMode::Area)) => Ok(()),
+        Err(e) => owner(d, area, OwnerReason::Config, e.to_string()),
     }
 }
 
 /// Stops on the stop file: removes it, so the next `run` starts cleanly. A signal is not the
 /// stop file's: `Interrupted` leaves it as it is.
-fn obey(d: &Driver, reason: RunEndReason) -> Step {
+fn obey<T>(d: &Driver, reason: RunEndReason) -> Step<T> {
     if reason == RunEndReason::Interrupted {
         return Err(Halt::End(reason));
     }
@@ -329,13 +376,13 @@ fn interrupt_reason(i: Interrupt) -> RunEndReason {
 }
 
 /// Ends the run on an interrupt.
-fn interrupt(d: &Driver, i: Interrupt) -> Step {
+fn interrupt<T>(d: &Driver, i: Interrupt) -> Step<T> {
     obey(d, interrupt_reason(i))
 }
 
 /// As [`owner`], except that a GitHub error found while an interrupt is pending (a wait cut
 /// short ends with its last error) ends the run on the interrupt instead.
-fn owner_or_interrupt(d: &Driver, area: &str, reason: OwnerReason, detail: String) -> Step {
+fn owner_or_interrupt<T>(d: &Driver, area: &str, reason: OwnerReason, detail: String) -> Step<T> {
     if reason == OwnerReason::GithubError
         && let Some(i) = d.clock.interrupted()
     {
@@ -369,8 +416,24 @@ fn owner_pr<T>(
     Err(Halt::End(RunEndReason::Owner))
 }
 
-/// One session of `area`, after its checks: `Ok` to go round again.
-fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
+/// One session of `area`, after its checks: `Ok` to go round again. `missing` counts the
+/// finished sessions in a row of this run and area that left no receipt although one was needed.
+fn session(d: &Driver, area: &str, status: &mut DriverStatus, missing: &mut u32) -> Step {
+    // Two in a row: the run stops here, where the next session would start, so a label or a
+    // built area is still seen first.
+    if *missing >= 2 {
+        return owner(
+            d,
+            area,
+            OwnerReason::NoReceipt,
+            format!(
+                "two finished sessions in a row left no valid receipt (`factoryctl receipt: area \
+                 {area} head ... rulings ...`, posted by {} on the area's issue) for the owner's \
+                 unread rulings, so the rulings stay unread",
+                d.cfg.gate.session_account
+            ),
+        );
+    }
     // 1. the limit, counted across runs, with grants (re-read: a grant may have come in).
     // Checked first, so a used-up area ends the run before the other checks; checked again
     // below, under the counts lock, where the session is recorded.
@@ -405,6 +468,33 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     if let Err((reason, why)) = only_this_build(d) {
         return owner(d, area, reason, why);
     }
+    // The look just before the session is counted: every unbuilt area, and the snapshot the step
+    // after the session marks from.
+    let snapshot = match look_all(d, area)? {
+        Looked::Clean { record, looks } => snapshot_of(&record, &looks, area),
+        Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
+        Looked::Interrupted(i) => return interrupt(d, i),
+    };
+    // Every check that can stop comes before the save below. Task 16 puts its
+    // `rulings_too_long` check here, then Task 11 its cap check.
+    let next_session = match Counts::load(d.paths) {
+        Ok(c) => c.used(area).saturating_add(1),
+        Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
+    };
+    let mut after = AfterSession {
+        area: area.to_string(),
+        session: next_session,
+        snapshot,
+        exit: None,
+    };
+    if let Err(e) = after::save(d.paths, &after) {
+        return owner(
+            d,
+            area,
+            OwnerReason::Config,
+            format!("the snapshot before the session cannot be saved: {e}"),
+        );
+    }
     // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
     // and the record are one update under the counts lock, so a grant written meanwhile is
     // kept.
@@ -417,30 +507,62 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
     });
     let n = match take {
         Ok(n) => n,
-        Err(Take::UsedUp) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
-        Err(Take::State(e)) => return owner(d, area, OwnerReason::Config, e.to_string()),
+        Err(Take::UsedUp) => {
+            unsaved(d.paths);
+            return Err(Halt::End(RunEndReason::SessionsUsedUp));
+        }
+        Err(Take::State(e)) => {
+            unsaved(d.paths);
+            return owner(d, area, OwnerReason::Config, e.to_string());
+        }
     };
+    after.session = n;
     let started = d.clock.now();
     let log = d.paths.session_log(area, started);
     // 5. driver.json. From here every path out, an event that cannot be written included,
     // leaves `driver.json` showing no session.
     status.session = Some(n);
     status.session_started = Some(rfc3339(started));
-    let out = announced(d, area, n, &log, folder_links, status);
+    let mut run = Run {
+        area,
+        n,
+        log: &log,
+        after: &mut after,
+        missing,
+    };
+    let out = announced(d, &mut run, folder_links, status);
     session_over(d, status);
     out
 }
 
-/// Steps 5 to 7 of session `n`: `driver.json` written, `session_started`, the session.
+/// The snapshot saved for a session that is not counted after all: removed (a failure only
+/// printed: the next run's step then looks, and marks nothing, as the exit is unknown).
+fn unsaved(paths: &StatePaths) {
+    if let Err(e) = after::clear(paths) {
+        eprintln!("factoryctl: {e}");
+    }
+}
+
+/// One counted session: its area and number, its log, its saved state for the step after it,
+/// and the run's count of missing receipts.
+struct Run<'r> {
+    area: &'r str,
+    n: u32,
+    log: &'r Path,
+    after: &'r mut AfterSession,
+    missing: &'r mut u32,
+}
+
+/// Steps 5 to 7 of a session: `driver.json` written, `session_started`, the session.
 fn announced(
     d: &Driver,
-    area: &str,
-    n: u32,
-    log: &Path,
+    run: &mut Run,
     folder_links: Vec<String>,
     status: &mut DriverStatus,
 ) -> Step {
+    let (area, n, log) = (run.area, run.n, run.log);
     if let Err(e) = status.write(d.paths) {
+        unsaved(d.paths);
         return owner(d, area, OwnerReason::Config, e.to_string());
     }
     // 6. session_started.
@@ -454,7 +576,30 @@ fn announced(
         },
     )?;
     // 7. the session.
-    run_session(d, area, n, log, status)
+    run_session(d, run, status)
+}
+
+/// The step after session `run` (docs/03, "After a session"): its exit saved at once (`Some`
+/// for an exit line), then the look, and after an exit of 0 the marking; the count of missing
+/// receipts follows a finished session only.
+fn after_session(d: &Driver, run: &mut Run, exit: Option<i32>) -> Step {
+    run.after.exit = exit;
+    if exit.is_some()
+        && let Err(e) = after::save(d.paths, run.after)
+    {
+        return owner(
+            d,
+            run.area,
+            OwnerReason::Config,
+            format!("the session's exit cannot be saved: {e}"),
+        );
+    }
+    match after_step(d, run.after)? {
+        Marked::Missing => *run.missing += 1,
+        Marked::Valid | Marked::NotNeeded => *run.missing = 0,
+        Marked::NotFinished => {}
+    }
+    Ok(())
 }
 
 /// What the stop file and the checks say before the one retry after an unreachable socket.
@@ -463,35 +608,52 @@ enum Retry {
     Go,
     /// The stop file says stop now (`session`).
     Stop(RunEndReason),
-    /// The owner is needed.
-    Owner((OwnerReason, String)),
+    /// The owner is needed, for the area named.
+    Owner((String, OwnerReason, String)),
 }
 
 /// Before the retry: an interrupt, then the stop file, exactly as at the top of the loop (an
 /// `area` stop is not obeyed mid-area; `abort` is as `session`), then the process check and the
-/// tamper check again.
-fn before_retry(d: &Driver) -> Retry {
+/// tamper check again, then a look, whose snapshot replaces the saved one.
+fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
+    let area = run.area.to_string();
     if let Some(i) = d.clock.interrupted() {
-        return Retry::Stop(interrupt_reason(i));
+        return Ok(Retry::Stop(interrupt_reason(i)));
     }
     match read_stop(d.paths) {
         Ok(None) | Ok(Some(StopMode::Area)) => {}
-        Ok(Some(StopMode::Session)) => return Retry::Stop(RunEndReason::StopSession),
-        Ok(Some(StopMode::Abort)) => return Retry::Stop(RunEndReason::StopAbort),
-        Err(e) => return Retry::Owner((OwnerReason::Config, e.to_string())),
+        Ok(Some(StopMode::Session)) => return Ok(Retry::Stop(RunEndReason::StopSession)),
+        Ok(Some(StopMode::Abort)) => return Ok(Retry::Stop(RunEndReason::StopAbort)),
+        Err(e) => return Ok(Retry::Owner((area, OwnerReason::Config, e.to_string()))),
     }
     if let Err(why) = claude_version_ok(d) {
-        return Retry::Owner((OwnerReason::ClaudeVersion, why));
+        return Ok(Retry::Owner((area, OwnerReason::ClaudeVersion, why)));
     }
-    match before_session(d) {
-        Ok(_) => Retry::Go,
-        Err(why) => Retry::Owner(why),
+    if let Err((reason, why)) = before_session(d) {
+        return Ok(Retry::Owner((area, reason, why)));
+    }
+    match look_all(d, &area)? {
+        Looked::Clean { record, looks } => {
+            run.after.snapshot = snapshot_of(&record, &looks, &area);
+            if let Err(e) = after::save(d.paths, run.after) {
+                return Ok(Retry::Owner((
+                    area,
+                    OwnerReason::Config,
+                    format!("the snapshot before the session cannot be saved: {e}"),
+                )));
+            }
+            Ok(Retry::Go)
+        }
+        Looked::Stop(a, reason, detail) => Ok(Retry::Owner((a, reason, detail))),
+        Looked::Interrupted(i) => Ok(Retry::Stop(interrupt_reason(i))),
     }
 }
 
 /// Session `n` of `area`, counted and announced: the call (and its one retry), the accept
-/// request spent after each call, and `session_ended`.
-fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverStatus) -> Step {
+/// request spent after each call, `session_ended`, and the step after it (none when the driver
+/// ended the session: the file is kept for the next run).
+fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
+    let (area, n, log) = (run.area, run.n, run.log);
     let ended_with =
         |exit_code: i32, reason: SessionEndReason, detail: String| Event::SessionEnded {
             area: area.to_string(),
@@ -510,6 +672,7 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
             session_over(d, status);
             let (code, reason) = result_end(&result, log);
             emit(d, ended_with(code, reason, String::new()))?;
+            after_session(d, run, None)?;
             return owner(d, area, OwnerReason::Config, e);
         }
     };
@@ -524,10 +687,12 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
     // Nothing reached the service: once more a minute later, after the stop file and the
     // checks again, still as this one session; twice is the owner's. A failure after
     // connecting may come from a session that ran: never retried.
-    let mut stop: Option<(OwnerReason, String)> = None;
+    let mut stop: Option<(String, OwnerReason, String)> = None;
     match &result {
         Ok(_) => {}
-        Err(StartError::AfterConnect(e)) => stop = Some((OwnerReason::Config, after(e))),
+        Err(StartError::AfterConnect(e)) => {
+            stop = Some((area.to_string(), OwnerReason::Config, after(e)));
+        }
         Err(StartError::NotConnected(e)) => {
             note(
                 log,
@@ -536,7 +701,7 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
                 ),
             );
             d.clock.sleep(RETRY);
-            match before_retry(d) {
+            match before_retry(d, run)? {
                 Retry::Owner(why) => stop = Some(why),
                 Retry::Stop(reason) => {
                     let why = if reason == RunEndReason::Interrupted {
@@ -561,16 +726,18 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
                             session_over(d, status);
                             let (code, reason) = result_end(&result, log);
                             emit(d, ended_with(code, reason, String::new()))?;
+                            after_session(d, run, None)?;
                             return owner(d, area, OwnerReason::Config, e);
                         }
                     }
                     match &result {
                         Ok(_) => {}
                         Err(StartError::AfterConnect(e)) => {
-                            stop = Some((OwnerReason::Config, after(e)));
+                            stop = Some((area.to_string(), OwnerReason::Config, after(e)));
                         }
                         Err(StartError::NotConnected(e)) => {
                             stop = Some((
+                                area.to_string(),
                                 OwnerReason::Config,
                                 format!(
                                     "the session socket {} could not be reached, twice a minute \
@@ -604,22 +771,33 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
                 d,
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
             )?;
-            let (reason, why) =
-                stop.unwrap_or((OwnerReason::Config, "the session did not run".to_string()));
-            return owner_or_interrupt(d, area, reason, why);
+            // A signal or `stop abort` while the session call ran: the file is kept, as for an
+            // interrupted session.
+            if d.clock.interrupted().is_none() {
+                after_session(d, run, None)?;
+            }
+            let (a, reason, why) = stop.unwrap_or((
+                area.to_string(),
+                OwnerReason::Config,
+                "the session did not run".to_string(),
+            ));
+            return owner_or_interrupt(d, &a, reason, why);
         }
     };
     match reply {
         SessionReply::Refused(why) => {
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Failed))?;
+            after_session(d, run, None)?;
             owner(d, area, OwnerReason::ConfigChanged, why)
         }
+        // Only a session that finished can mark rulings read (decision 9: it relies on the
+        // exit line, which a session set on cheating could fake).
         SessionReply::Exited(0) => {
             emit(d, ended(0, SessionEndReason::Finished))?;
-            Ok(())
+            after_session(d, run, Some(0))
         }
         // Ended by the driver (`stop abort`, a signal): counted, and no gate pass on its work;
-        // the next run gates the area as usual.
+        // the next run does the step after it first, then gates the area as usual.
         SessionReply::Interrupted(i) => {
             emit(d, ended(NO_EXIT_CODE, SessionEndReason::Aborted))?;
             interrupt(d, i)
@@ -633,12 +811,18 @@ fn run_session(d: &Driver, area: &str, n: u32, log: &Path, status: &mut DriverSt
                 d,
                 ended_with(NO_EXIT_CODE, SessionEndReason::Failed, detail),
             )?;
+            after_session(d, run, None)?;
             wait(d);
             Ok(())
         }
         other => {
             let (code, reason) = ended_as(&other, log);
             emit(d, ended(code, reason))?;
+            let exit = match other {
+                SessionReply::Exited(c) => Some(c),
+                _ => None,
+            };
+            after_session(d, run, exit)?;
             wait(d);
             Ok(())
         }

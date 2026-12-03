@@ -10,12 +10,68 @@
 //! stays failed until GitHub stops listing it.
 
 pub mod built;
+pub mod receipt;
 pub mod run;
+
+pub use receipt::{Receipt, parse_receipt, receipt_ok};
 
 use crate::config::{Gate, Labels};
 use crate::events::{OwnerReason, WaitReason};
-use crate::github::area::{CheckRun, PrDetail, PrFile};
+use crate::github::area::{AreaIssue, CheckRun, PrDetail, PrFile, numbers};
+use crate::github::comments::IssueLook;
 use crate::protected::Protected;
+use crate::state::comments::{AreaRecord, Change, describe};
+
+/// What the owner's comments on the area's issue say about a merge, against the record: the same
+/// comparison the driver's looks and `factoryctl rulings` make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rulings {
+    /// Every owner comment is the same as one marked read.
+    Read,
+    /// These owner comments are not marked read: new ones, or ones the owner edited.
+    Unread(Vec<u64>),
+    /// Changed or removed by someone else, or the issue replaced, gone or closed
+    /// (`comments_changed`); `rereads` when every change is one read again before it stops.
+    Changed { detail: String, rereads: bool },
+    /// More than one issue is the area's (`issue_ambiguous`).
+    Ambiguous(String),
+}
+
+/// The rulings of an area whose issues are `issues` (as GitHub lists them now) and whose first
+/// issue's comments are `look`, against `record`.
+pub fn rulings_of(
+    record: &AreaRecord,
+    issues: &[AreaIssue],
+    look: &IssueLook,
+    owner: &str,
+) -> Rulings {
+    if issues.len() > 1 {
+        return Rulings::Ambiguous(format!(
+            "issues {} all match the area; close or retitle all but one, then run again",
+            numbers(issues)
+        ));
+    }
+    let issue = issues.first();
+    if let Some(i) = issue
+        && !i.open
+    {
+        let change = Change::IssueClosed { issue: i.number };
+        return Rulings::Changed {
+            detail: change.describe(),
+            rereads: true,
+        };
+    }
+    match record.compare(issue.map(|i| i.number), look, owner) {
+        Ok(next) => match next.unread() {
+            ids if ids.is_empty() => Rulings::Read,
+            ids => Rulings::Unread(ids),
+        },
+        Err(changes) => Rulings::Changed {
+            detail: describe(&changes),
+            rereads: changes.iter().all(Change::rereads),
+        },
+    }
+}
 
 /// What the gate knows about an area's pull request, all read for one head SHA.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,8 +85,8 @@ pub struct GateFacts {
     /// How many check runs GitHub says the head has (`total_count`); more than `runs` holds
     /// means some were not listed.
     pub runs_total: u64,
-    /// The owner commented on the area issue after the last session started.
-    pub newer_owner_comment: bool,
+    /// The owner's comments on the area's issue, against the record.
+    pub rulings: Rulings,
     /// The PR's base must be this: the build's integration branch.
     pub expected_base: String,
     /// The PR's head branch must be this: the area's branch.
@@ -70,6 +126,18 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
                 pr.head_ref, pr.base, facts.expected_head, facts.expected_base
             ),
         );
+    }
+
+    // 1c. the owner's comments changed by someone else, or the area's issue in doubt: the owner
+    // first, before anything that would only wait.
+    match &facts.rulings {
+        Rulings::Ambiguous(text) => {
+            return GateStep::NeedsOwner(OwnerReason::IssueAmbiguous, text.clone());
+        }
+        Rulings::Changed { detail, .. } => {
+            return GateStep::NeedsOwner(OwnerReason::CommentsChanged, detail.clone());
+        }
+        Rulings::Read | Rulings::Unread(_) => {}
     }
 
     // 2. not a draft
@@ -212,11 +280,17 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         );
     }
 
-    // 9. no ruling newer than the last session
-    if facts.newer_owner_comment {
+    // 9. every owner comment is the same as one a finished session read: never by time
+    if let Rulings::Unread(ids) = &facts.rulings {
+        let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
         return GateStep::NotYet(
             WaitReason::RulingUnread,
-            "a ruling was posted after the session started".to_string(),
+            format!(
+                "the owner's comment{} {} on the area's issue {} not read by a finished session",
+                if ids.len() == 1 { "" } else { "s" },
+                ids.join(", "),
+                if ids.len() == 1 { "is" } else { "are" }
+            ),
         );
     }
 

@@ -387,9 +387,22 @@ impl Default for BoundedGh {
 
 impl Gh for BoundedGh {
     fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.run(&gh_cli_args(method, path, fields))
+    }
+
+    fn comments_page(
+        &self,
+        vars: &crate::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        self.run(&crate::github::comments::graphql_args(vars))
+    }
+}
+
+impl BoundedGh {
+    fn run(&self, args: &[String]) -> Result<Value, GhError> {
         let ran = run_bounded(
             &self.program,
-            &gh_cli_args(method, path, fields),
+            args,
             "gh",
             ChildEnv::Keep,
             self.timeout,
@@ -438,6 +451,19 @@ impl Gh for DoctorGh {
     fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
         match self {
             DoctorGh::Bounded(gh) => gh.call(method, path, fields),
+            DoctorGh::NotRun(why) => Err(GhError {
+                status: None,
+                message: why.clone(),
+            }),
+        }
+    }
+
+    fn comments_page(
+        &self,
+        vars: &crate::github::comments::CommentsVars,
+    ) -> Result<Value, GhError> {
+        match self {
+            DoctorGh::Bounded(gh) => gh.comments_page(vars),
             DoctorGh::NotRun(why) => Err(GhError {
                 status: None,
                 message: why.clone(),

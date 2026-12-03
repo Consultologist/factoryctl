@@ -1074,7 +1074,8 @@ fn issue_json(fx: &Fx, area: &str, number: u64, labels: &[&str]) -> Value {
     json!({
         "number": number,
         "title": format!("M39 build, area {area}: something"),
-        "labels": all.iter().map(|n| json!({"name": n})).collect::<Vec<_>>()
+        "labels": all.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+        "state": "open"
     })
 }
 
@@ -1341,8 +1342,40 @@ fn status_checks_summary_table() {
 
 // ---- rulings ----
 
-fn comment(user: &str, created: &str, updated: &str, body: &str) -> Value {
-    json!({"user": {"login": user}, "created_at": created, "updated_at": updated, "body": body})
+use factoryctl::github::fake::{
+    comment as gq_comment, comments_answer, deletion as gq_deletion, edited as gq_edited,
+    first_page,
+};
+use factoryctl::state::comments::{AreaRecord, Known, Record};
+
+/// A comment of `user` (a `User`), never edited.
+fn comment(user: &str, id: u64, body: &str) -> Value {
+    gq_comment(id, Some(user), body)
+}
+
+fn known(id: u64, body: &str, read: bool) -> Known {
+    Known {
+        id,
+        body: body.into(),
+        last_edited_at: None,
+        edits: vec![],
+        read,
+    }
+}
+
+/// Saves the record of area 03: issue #9 and these comments.
+fn record_03(fx: &Fx, comments: Vec<Known>) {
+    fx.paths.ensure().unwrap();
+    let mut r = Record::default();
+    r.areas.insert(
+        "03".into(),
+        AreaRecord {
+            issue: Some(9),
+            comments,
+            accepted_deletions: vec![],
+        },
+    );
+    r.save(&fx.paths).unwrap();
 }
 
 fn rulings_out(fx: &Fx, gh: &FakeGh, running: Result<bool, String>, area: Option<&str>) -> String {
@@ -1351,100 +1384,222 @@ fn rulings_out(fx: &Fx, gh: &FakeGh, running: Result<bool, String>, area: Option
     string(out)
 }
 
-fn rulings_gh(fx: &Fx, comments: Vec<Value>) -> FakeGh {
+fn rulings_gh_with(fx: &Fx, comments: Vec<Value>, deletions: Vec<Value>) -> FakeGh {
     let mut gh = FakeGh::new();
     gh.on(
         Method::Get,
         &issues_path(fx),
         Ok(json!([issue_json(fx, "03", 9, &[])])),
     );
-    gh.on(
-        Method::Get,
-        &format!("{REPO}/issues/9/comments?per_page=100&page=1"),
-        Ok(json!(comments)),
-    );
+    gh.on_comments(&first_page(9), Ok(comments_answer(comments, deletions)));
     gh
 }
 
+fn rulings_gh(fx: &Fx, comments: Vec<Value>) -> FakeGh {
+    rulings_gh_with(fx, comments, vec![])
+}
+
+/// Each owner comment by id, with its state by exact comparison with the record: read, not yet
+/// read, edited by you, changed by another account; recorded ones that are gone; others' comments
+/// left out. Never by time.
 #[test]
 fn rulings_marks_unread() {
     let fx = status_fx();
-    write_session_log(&fx, "03", "20261123T100000Z", &[EDIT]);
-    // Another area's later session does not count.
-    write_session_log(&fx, "02", "20261123T110000Z", &[EDIT]);
+    record_03(
+        &fx,
+        vec![
+            known(11, "read one", true),
+            known(12, "unread one", false),
+            known(13, "before your edit", true),
+            known(16, "gone one", true),
+        ],
+    );
     let gh = rulings_gh(
         &fx,
         vec![
-            comment(
-                "someone-else",
-                "2026-11-23T11:00:00Z",
-                "2026-11-23T11:00:00Z",
-                "chatter",
+            comment("someone-else", 10, "chatter"),
+            comment("owner", 11, "read one"),
+            comment("owner", 12, "unread one"),
+            gq_edited(
+                13,
+                Some("Owner"),
+                "after your edit",
+                Some("2026-11-23T10:30:00Z"),
+                &[("e1", Some("owner")), ("e2", Some("OWNER"))],
             ),
-            comment(
-                "owner",
-                "2026-11-23T11:30:00Z",
-                "2026-11-23T11:30:00Z",
-                "after\nsecond line",
-            ),
-            comment(
-                "owner",
-                "2026-11-23T09:00:00Z",
-                "2026-11-23T09:30:00Z",
-                "before the session",
-            ),
-            comment(
-                "Owner",
-                "2026-11-23T08:00:00Z",
-                "2026-11-23T10:30:00Z",
-                "edited after",
-            ),
+            comment("owner", 14, "new\nsecond line"),
         ],
     );
     let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
     let lines: Vec<&str> = out.lines().collect();
     assert!(lines[0].starts_with("Area 03 (issue #9)"), "{out}");
-    // Oldest first, by creation.
-    assert!(
-        lines[1].contains("2026-11-23T08:00:00Z")
-            && lines[1].contains("not yet read")
-            && lines[1].contains("edited after"),
+    assert_eq!(lines[1], "  11  read  read one", "{out}");
+    assert_eq!(lines[2], "  12  not yet read  unread one", "{out}");
+    assert_eq!(
+        lines[3], "  13  edited by you, not yet read  after your edit",
         "{out}"
     );
-    assert!(
-        lines[2].contains("2026-11-23T09:00:00Z")
-            && lines[2].contains("  read  ")
-            && lines[2].contains("before the session"),
-        "{out}"
-    );
-    assert!(
-        lines[3].contains("not yet read") && lines[3].ends_with("after"),
-        "{out}"
-    );
+    assert_eq!(lines[4], "  14  not yet read  new", "{out}");
+    assert_eq!(lines[5], "  16  gone  gone one", "{out}");
     assert!(
         !out.contains("chatter") && !out.contains("second line"),
         "{out}"
     );
-    assert!(out.contains("no driver is running"), "{out}");
+    assert!(out.contains("accept comments m39 03"), "{out}");
 }
 
 #[test]
 fn rulings_without_a_session_are_all_unread() {
     let fx = status_fx();
-    let gh = rulings_gh(
-        &fx,
-        vec![comment(
-            "owner",
-            "2026-11-20T09:00:00Z",
-            "2026-11-20T09:00:00Z",
-            "early",
-        )],
-    );
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, "early")]);
     let out = rulings_out(&fx, &gh, Ok(true), Some("03"));
     assert!(
-        out.contains("not yet read") && out.contains("a driver is running"),
+        out.contains("11  not yet read  early") && out.contains("a driver is running"),
         "{out}"
     );
+}
+
+/// A record that cannot be read: "unknown whether read", never "read".
+#[test]
+fn rulings_unreadable_record_is_unknown() {
+    let fx = status_fx();
+    fx.paths.ensure().unwrap();
+    std::fs::write(fx.paths.comments(), "not json").unwrap();
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, "early")]);
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("11  unknown whether read ("), "{out}");
+    assert!(!out.contains("  read  "), "{out}");
+}
+
+/// Edits and deletions by other accounts: "changed by <login>", "changed, not known by whom",
+/// and the deletion events that stop on lines of their own.
+#[test]
+fn rulings_names_who_changed() {
+    let fx = status_fx();
+    record_03(&fx, vec![known(11, "one", true), known(12, "two", true)]);
+    let gh = rulings_gh_with(
+        &fx,
+        vec![
+            gq_edited(
+                11,
+                Some("owner"),
+                "forged",
+                Some("t"),
+                &[("e1", Some("owner")), ("e2", Some("bot"))],
+            ),
+            gq_edited(12, Some("owner"), "two", Some("t"), &[("e3", None)]),
+        ],
+        vec![gq_deletion("D1", Some("bot"), Some("owner"))],
+    );
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("  11  changed by bot  forged"), "{out}");
+    assert!(
+        out.contains("  12  changed, not known by whom  two"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  bot deleted a comment of owner (event D1)"),
+        "{out}"
+    );
+    assert!(out.contains("the run stops for the owner"), "{out}");
+}
+
+/// `rulings` gives the gate's answer for every row: it says the merge is held exactly when the
+/// gate's comparison says unread, and that the run stops exactly when it says changed.
+#[test]
+fn rulings_gives_the_gates_answer() {
+    use factoryctl::gate::{Rulings, rulings_of};
+    use factoryctl::github::area::AreaIssue;
+    use factoryctl::github::comments::{Actor, Comment, Edit, IssueLook};
+    let fx = status_fx();
+    let c = |id: u64, by: &str, body: &str, edits: &[(&str, Option<&str>)]| Comment {
+        id,
+        author: Some(Actor {
+            login: by.into(),
+            kind: "User".into(),
+        }),
+        body: body.into(),
+        last_edited_at: (!edits.is_empty()).then(|| "t".to_string()),
+        edits: edits
+            .iter()
+            .map(|(e, w)| Edit {
+                id: e.to_string(),
+                editor: w.map(|w| Actor {
+                    login: w.into(),
+                    kind: "User".into(),
+                }),
+            })
+            .collect(),
+        edits_total: edits.len() as u64,
+    };
+    let rows: Vec<(&str, Vec<Known>, Vec<Comment>)> = vec![
+        (
+            "all read",
+            vec![known(11, "a", true)],
+            vec![c(11, "owner", "a", &[])],
+        ),
+        ("new", vec![], vec![c(11, "owner", "a", &[])]),
+        (
+            "recorded unread",
+            vec![known(11, "a", false)],
+            vec![c(11, "owner", "a", &[])],
+        ),
+        (
+            "edited by you",
+            vec![known(11, "a", true)],
+            vec![c(11, "owner", "b", &[("e1", Some("owner"))])],
+        ),
+        (
+            "edited by another",
+            vec![known(11, "a", true)],
+            vec![c(11, "owner", "b", &[("e1", Some("bot"))])],
+        ),
+        ("gone", vec![known(11, "a", true)], vec![]),
+        ("someone else's", vec![], vec![c(12, "bot", "x", &[])]),
+    ];
+    for (name, recorded, now) in rows {
+        record_03(&fx, recorded.clone());
+        let rec = AreaRecord {
+            issue: Some(9),
+            comments: recorded,
+            accepted_deletions: vec![],
+        };
+        let look = IssueLook {
+            comments: now.clone(),
+            deletions: vec![],
+        };
+        let issue = AreaIssue {
+            number: 9,
+            labels: vec![],
+            open: true,
+        };
+        let gate = rulings_of(&rec, &[issue], &look, "owner");
+        let values: Vec<Value> = now
+            .iter()
+            .map(|x| {
+                gq_edited(
+                    x.id,
+                    x.author.as_ref().map(|a| a.login.as_str()),
+                    &x.body,
+                    x.last_edited_at.as_deref(),
+                    &x.edits
+                        .iter()
+                        .map(|e| (e.id.as_str(), e.editor.as_ref().map(|a| a.login.as_str())))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let gh = rulings_gh(&fx, values);
+        let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+        let held = out.contains("holds this area's merge");
+        let stops = out.contains("the run stops for the owner");
+        match gate {
+            Rulings::Read => assert!(!held && !stops, "{name}: {out}"),
+            Rulings::Unread(_) => assert!(held && !stops, "{name}: {out}"),
+            Rulings::Changed { .. } => assert!(stops && !held, "{name}: {out}"),
+            Rulings::Ambiguous(_) => panic!("{name}"),
+        }
+    }
 }
 
 #[test]
@@ -1468,7 +1623,6 @@ fn rulings_refuses_an_unknown_area() {
 
 use factoryctl::commands::run;
 use factoryctl::driver::{Driver, ProcessProbe, Refusal, Tamper};
-use factoryctl::github::{Gh, GhError};
 use factoryctl::protected::Protected;
 use factoryctl::session::{SessionReply, SessionRun};
 
@@ -1557,22 +1711,6 @@ impl Clock for WiringClock {
     fn sleep(&self, _: std::time::Duration) {}
 }
 
-struct AnySince(FakeGh);
-impl Gh for AnySince {
-    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
-        let key = "/comments?since=";
-        let path = match path.find(key) {
-            Some(i) => {
-                let rest = &path[i + key.len()..];
-                let tail = rest.find('&').map_or("", |j| &rest[j..]);
-                format!("{}{key}*{tail}", &path[..i])
-            }
-            None => path.to_string(),
-        };
-        self.0.call(method, &path, fields)
-    }
-}
-
 struct NoProc;
 impl ProcessProbe for NoProc {
     fn build_user_processes(&self, _: &str) -> Result<Vec<u32>, String> {
@@ -1608,7 +1746,7 @@ fn foreground_wiring() {
         cfg.labels.area
     );
     let issue = json!({"number": 47, "title": "M39 build, area 07: the thing",
-        "labels": [{"name": cfg.labels.area}]});
+        "labels": [{"name": cfg.labels.area}], "state": "open"});
     gh.on(Method::Get, &issues, Ok(json!([])));
     gh.on(Method::Get, &issues, Ok(json!([issue])));
     gh.on(
@@ -1639,11 +1777,7 @@ fn foreground_wiring() {
         Ok(json!({"total_count": 1, "check_runs": [
             {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}]})),
     );
-    gh.on(
-        Method::Get,
-        &format!("{R}/issues/47/comments?since=*&per_page=100&page=1"),
-        Ok(json!([])),
-    );
+    gh.on_comments(&first_page(47), Ok(comments_answer(vec![], vec![])));
     gh.on(
         Method::Put,
         &format!("{R}/pulls/17/merge"),
@@ -1659,7 +1793,6 @@ fn foreground_wiring() {
         &format!("{R}/issues/47/comments"),
         Ok(json!({"id": 1})),
     );
-    let gh = AnySince(gh);
     let starter = common::FakeStarter::new();
     starter.push_session(
         SessionRun {
@@ -1964,15 +2097,7 @@ fn text_views_never_print_a_control_character_from_outside() {
     );
     assert!(text.contains("boom \u{241b}"), "{text:?}");
     // rulings: a comment's first line and a GitHub error.
-    let gh = rulings_gh(
-        &fx,
-        vec![comment(
-            "owner",
-            "2026-11-23T11:30:00Z",
-            "2026-11-23T11:30:00Z",
-            &format!("rule {OSC}"),
-        )],
-    );
+    let gh = rulings_gh(&fx, vec![comment("owner", 11, &format!("rule {OSC}"))]);
     let text = rulings_out(&fx, &gh, Ok(false), Some("03"));
     assert!(
         !text.contains('\u{1b}') && !text.contains('\u{7}') && text.contains("rule \u{241b}"),

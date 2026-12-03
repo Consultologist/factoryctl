@@ -194,6 +194,9 @@ fn reason_words() {
         (OwnerReason::Config, "config"),
         (OwnerReason::GithubError, "github_error"),
         (OwnerReason::UserManager, "user_manager"),
+        (OwnerReason::CommentsChanged, "comments_changed"),
+        (OwnerReason::NoReceipt, "no_receipt"),
+        (OwnerReason::IssueAmbiguous, "issue_ambiguous"),
     ];
     for (r, w) in owner {
         assert_eq!(
@@ -366,5 +369,65 @@ fn several_builds_reason() {
         a.contains("one build per server in this release")
             && a.contains("move the others out of /etc/factoryctl/builds"),
         "{a}"
+    );
+}
+
+/// 0.2.0, Task 14: the three new events, their JSON and their text; each is notified.
+#[test]
+fn comment_events() {
+    use factoryctl::events::{Envelope, Event, render_text};
+    use factoryctl::notify::notifies;
+    let rows = [
+        (
+            Event::CommentsUpdated {
+                area: "07".into(),
+                ids: vec![101, 102],
+            },
+            r#""event":"comments_updated","area":"07","ids":[101,102]"#,
+            "area 07: you edited comments 101, 102: unread until a session reads them",
+        ),
+        (
+            Event::CommentsAccepted {
+                area: "07".into(),
+                ids: vec!["101".into(), "D1".into(), "#47->#49".into()],
+            },
+            r##""event":"comments_accepted","area":"07","ids":["101","D1","#47->#49"]"##,
+            "area 07: comment changes accepted: 101, D1, #47->#49",
+        ),
+        (
+            Event::RulingsAfterMerge {
+                area: "07".into(),
+                ids: vec![102],
+                detail: String::new(),
+            },
+            r#""event":"rulings_after_merge","area":"07","ids":[102]}"#,
+            "area 07: built, but comment 102 was not read by a session",
+        ),
+    ];
+    for (event, json, text) in rows {
+        let env = Envelope {
+            format: 1,
+            time: "2026-12-01T10:00:00Z".into(),
+            build: "m39".into(),
+            run: "2026-12-01T09:00:00Z".into(),
+            event: event.clone(),
+        };
+        let line = serde_json::to_string(&env).unwrap();
+        assert!(line.contains(json), "{line}");
+        assert_eq!(serde_json::from_str::<Envelope>(&line).unwrap(), env);
+        assert!(render_text(&env).contains(text), "{}", render_text(&env));
+        assert!(notifies(&event), "{line}");
+    }
+    for r in [
+        OwnerReason::CommentsChanged,
+        OwnerReason::NoReceipt,
+        OwnerReason::IssueAmbiguous,
+    ] {
+        assert!(!r.advice().is_empty(), "{r:?}");
+    }
+    assert!(
+        OwnerReason::CommentsChanged
+            .advice()
+            .contains("accept comments")
     );
 }

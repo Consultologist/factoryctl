@@ -235,7 +235,6 @@ fn parse_time_rfc3339() {
 mod area_lookups {
     use super::*;
     use factoryctl::github::area::*;
-    use time::OffsetDateTime;
 
     const R: &str = "repos/Consultologist/Consultologist-Blazor";
 
@@ -264,49 +263,57 @@ mod area_lookups {
             &mut gh,
             &issues_path(&cfg),
             json!([
-                {"number": 3, "title": "M39 build, area 00: x", "pull_request": {}, "labels": []},
-                {"number": 4, "title": "M39 build, area 01: x", "labels": []},
-                {"number": 5, "title": "M39 build, area 00: Setup", "labels": [{"name": "m39-area"}, {"name": "needs-decision"}]}
+                {"number": 3, "title": "M39 build, area 00: x", "pull_request": {}, "labels": [], "state": "open"},
+                {"number": 4, "title": "M39 build, area 01: x", "labels": [], "state": "open"},
+                {"number": 5, "title": "M39 build, area 00: Setup", "labels": [{"name": "m39-area"}, {"name": "needs-decision"}], "state": "open"}
             ]),
         );
-        let i = area_issue(&gh, &cfg, "00").unwrap().unwrap();
-        assert_eq!(i.number, 5);
-        assert_eq!(i.labels, ["m39-area", "needs-decision"]);
+        let found = area_issues(&gh, &cfg, "00").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].number, 5);
+        assert!(found[0].open);
+        assert_eq!(found[0].labels, ["m39-area", "needs-decision"]);
     }
 
     #[test]
-    fn no_issue_is_none() {
+    fn no_issue_is_empty() {
         let (_t, cfg) = cfg();
         let mut gh = FakeGh::new();
         ok(&mut gh, &issues_path(&cfg), json!([]));
-        assert!(area_issue(&gh, &cfg, "00").unwrap().is_none());
+        assert!(area_issues(&gh, &cfg, "00").unwrap().is_empty());
     }
 
+    /// One issue per area (decision 17): every match is returned, open or closed, by number;
+    /// none is chosen.
     #[test]
-    fn two_matching_issues_lowest_wins() {
+    fn two_matching_issues_both_returned() {
         let (_t, cfg) = cfg();
         let mut gh = FakeGh::new();
         ok(
             &mut gh,
             &issues_path(&cfg),
             json!([
-                {"number": 9, "title": "M39 build, area 00: b", "labels": []},
-                {"number": 7, "title": "M39 build, area 00: a", "labels": []}
+                {"number": 9, "title": "M39 build, area 00: b", "labels": [], "state": "closed"},
+                {"number": 7, "title": "M39 build, area 00: a", "labels": [], "state": "open"}
             ]),
         );
-        assert_eq!(area_issue(&gh, &cfg, "00").unwrap().unwrap().number, 7);
+        let found = area_issues(&gh, &cfg, "00").unwrap();
+        let got: Vec<(u64, bool)> = found.iter().map(|i| (i.number, i.open)).collect();
+        assert_eq!(got, [(7, true), (9, false)]);
     }
 
     #[test]
-    fn issue_without_title_is_error() {
+    fn issue_without_title_or_state_is_error() {
         let (_t, cfg) = cfg();
-        let mut gh = FakeGh::new();
-        ok(
-            &mut gh,
-            &issues_path(&cfg),
-            json!([{"number": 1, "labels": []}]),
-        );
-        assert!(area_issue(&gh, &cfg, "00").is_err());
+        for item in [
+            json!({"number": 1, "labels": [], "state": "open"}),
+            json!({"number": 1, "title": "M39 build, area 00: x", "labels": []}),
+            json!({"number": 1, "title": "M39 build, area 00: x", "labels": [], "state": "odd"}),
+        ] {
+            let mut gh = FakeGh::new();
+            ok(&mut gh, &issues_path(&cfg), json!([item]));
+            assert!(area_issues(&gh, &cfg, "00").is_err(), "{item}");
+        }
     }
 
     fn pulls_path(cfg: &factoryctl::config::BuildConfig, state: &str) -> String {
@@ -521,65 +528,6 @@ mod area_lookups {
         assert!(area_pr(&gh, &cfg, "00").is_err());
         assert!(merged_area_pr(&gh, &cfg, "00").is_err());
         assert!(gh.calls().is_empty());
-    }
-
-    #[test]
-    fn owner_comment_newer() {
-        let (_t, cfg) = cfg();
-        let since = parse_time("2026-11-20T10:00:00Z").unwrap();
-        let path =
-            format!("{R}/issues/5/comments?since=2026-11-20T10%3A00%3A00Z&per_page=100&page=1");
-        let cases: [(&str, &str, &str, bool); 5] = [
-            ("owner newer", "owner", "2026-11-20T11:00:00Z", true),
-            ("other user", "someone", "2026-11-20T11:00:00Z", false),
-            ("owner older", "owner", "2026-11-20T09:00:00Z", false),
-            ("case", "OWNER", "2026-11-20T11:00:00Z", true),
-            ("same instant", "owner", "2026-11-20T10:00:00Z", false),
-        ];
-        for (row, login, at, want) in cases {
-            let mut gh = FakeGh::new();
-            ok(
-                &mut gh,
-                &path,
-                json!([{"user": {"login": login}, "updated_at": at, "created_at": "2026-11-01T00:00:00Z"}]),
-            );
-            assert_eq!(
-                owner_comment_since(&gh, &cfg, 5, since).unwrap(),
-                want,
-                "row {row}"
-            );
-        }
-        // A deleted account's comment has a null user; an absent user is read the same way:
-        // not the owner. A user without a text login is unreadable.
-        let users: [(&str, Value, Option<bool>); 5] = [
-            ("null user", json!({"user": null}), Some(false)),
-            ("absent user", json!({}), Some(false)),
-            ("user without login", json!({"user": {}}), None),
-            ("null login", json!({"user": {"login": null}}), None),
-            ("login not text", json!({"user": {"login": 7}}), None),
-        ];
-        for (row, mut c, want) in users {
-            c["updated_at"] = json!("2026-11-20T11:00:00Z");
-            let mut gh = FakeGh::new();
-            ok(&mut gh, &path, json!([c]));
-            let got = owner_comment_since(&gh, &cfg, 5, since);
-            match want {
-                Some(w) => assert_eq!(got.ok(), Some(w), "row {row}"),
-                None => assert!(got.is_err(), "row {row}: {got:?}"),
-            }
-        }
-        // A null user does not hide the owner's comment beside it.
-        let mut both = FakeGh::new();
-        ok(
-            &mut both,
-            &path,
-            json!([
-                {"user": null, "updated_at": "2026-11-20T11:00:00Z"},
-                {"user": {"login": "owner"}, "updated_at": "2026-11-20T11:00:00Z"}
-            ]),
-        );
-        assert!(owner_comment_since(&both, &cfg, 5, since).unwrap());
-        let _: OffsetDateTime = since;
     }
 
     #[test]

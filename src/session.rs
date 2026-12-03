@@ -8,9 +8,13 @@
 //! echoes the accept request's, so the driver can check the request it removes is the one the
 //! root step used; `<paths>` is never blank (it may be `no change`). The last line (`exit <n>`,
 //! or `refused`) is **advisory**: the session runs as the same user as the `factoryctl session`
-//! wrapper and could write it. It decides only whether the driver waits `wait_minutes` and the
-//! event's reason word; nothing that affects safety reads it (merging is the gate's, from
-//! GitHub). Every other line, control-shaped or not, is output and goes to the log as it is.
+//! wrapper and could write it. It decides whether the driver waits `wait_minutes` and the event's
+//! reason word, and, from 0.2.0 (Task 14, decision 9), whether the owner's rulings can be marked
+//! read: only `exit 0` (with a receipt when a ruling was unread) marks them. That relies on the
+//! line: a session set on cheating could fake it (and its receipt), so it catches honest failures
+//! (a crash, a limit, a lost login), not cheating, which the gate's other checks and the owner's
+//! review still face. Merging stays the gate's, from GitHub. Every other line, control-shaped or
+//! not, is output and goes to the log as it is.
 
 use crate::events::SessionEndReason;
 use crate::state::is_nonce;
@@ -78,7 +82,8 @@ pub const MAX_CONTROL_LINE: usize = 4096;
 /// How a session's reply ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionReply {
-    /// The last line was `factoryctl: exit <n>`.
+    /// The last line was `factoryctl: exit <n>`. Only `Exited(0)` can mark rulings read (0.2.0,
+    /// decision 9): the session could write the line itself.
     Exited(i32),
     /// The root step refused: the first line, sent before the session starts, so trusted.
     Refused(String),

@@ -1,7 +1,7 @@
 //! A build's configuration: loaded from TOML, validated, paths resolved.
 
 mod raw;
-mod validate;
+pub mod validate;
 
 pub use validate::{
     check_claude_arg, check_deploy_key_entry, check_deploy_keys, check_deploy_keys_cover,
@@ -238,6 +238,9 @@ pub struct Labels {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gate {
     pub owner: String,
+    /// The GitHub account of the sessions' token (`[gate] session_account`): a receipt counts
+    /// only when this account posted it. Never the owner's.
+    pub session_account: String,
     pub required_checks: Vec<String>,
     pub accepted_conclusions: Vec<String>,
     pub merge_method: MergeMethod,
@@ -626,6 +629,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
         },
         gate: Gate {
             owner: raw.gate.owner.clone(),
+            session_account: raw.gate.session_account.clone(),
             required_checks: raw.gate.required_checks.clone(),
             accepted_conclusions: raw.gate.accepted_conclusions.clone(),
             merge_method: match raw.gate.merge_method {

@@ -45,6 +45,8 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
         .collect();
     check_deploy_keys(&repositories, &keys, &raw.home.credentials)?;
     area_placeholders(raw, area_branch)?;
+    title_prefixes(raw)?;
+    session_account(raw)?;
     integration_differs(raw, integration_branch)?;
     required_checks_not_empty(raw)?;
     check_minutes_above_zero(raw)?;
@@ -253,6 +255,85 @@ fn area_placeholders(raw: &Raw, area_branch: &str) -> Result<(), String> {
     }
     if !raw.areas.issue_title_prefix.contains("{area}") {
         return Err("areas.issue_title_prefix must contain {area}".to_string());
+    }
+    Ok(())
+}
+
+/// One issue per area (0.2.0, decision 17): the character after each `{area}` of
+/// `issue_title_prefix` must be there and not a letter, digit, `_` or `-`, so `Area 1` cannot
+/// begin `Area 10`; and no area's expanded prefix may begin another's.
+fn title_prefixes(raw: &Raw) -> Result<(), String> {
+    let prefix = &raw.areas.issue_title_prefix;
+    check_title_prefix_form(prefix).map_err(|e| format!("areas.issue_title_prefix {e}"))?;
+    let expanded: Vec<(&String, String)> = raw
+        .areas
+        .ids
+        .iter()
+        .map(|id| (id, prefix.replace("{area}", id)))
+        .collect();
+    for (a, pa) in &expanded {
+        for (b, pb) in &expanded {
+            if a != b && pb.starts_with(pa.as_str()) {
+                return Err(format!(
+                    "areas.issue_title_prefix: area {a}'s title prefix \"{pa}\" begins area {b}'s \
+                     \"{pb}\", so one area's issue would be taken for the other's"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The character after each `{area}` of an issue title prefix is there and is not a letter,
+/// digit, `_` or `-` (the wizard asks this as the answer is given).
+pub fn check_title_prefix_form(prefix: &str) -> Result<(), String> {
+    for (i, _) in prefix.match_indices("{area}") {
+        match prefix[i + "{area}".len()..].chars().next() {
+            None => {
+                return Err(format!(
+                    "\"{prefix}\" must not end with {{area}}: area 1's title would begin area \
+                     10's; follow it with a character such as \":\""
+                ));
+            }
+            Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => {
+                return Err(format!(
+                    "\"{prefix}\": the character after {{area}} must not be a letter, digit, _ \
+                     or -, or one area's title could begin another's; use one such as \":\""
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Is `login` a GitHub login as GitHub allows it: 1 to 39 letters, digits and single hyphens,
+/// neither first nor last?
+pub fn valid_github_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 39
+        && login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+}
+
+/// `[gate] session_account`: required, a GitHub login, and never the owner's (in any case).
+fn session_account(raw: &Raw) -> Result<(), String> {
+    let account = &raw.gate.session_account;
+    if !valid_github_login(account) {
+        return Err(format!(
+            "gate.session_account must be the GitHub login of the sessions' token (letters, \
+             digits and single hyphens, at most 39), not \"{account}\""
+        ));
+    }
+    if account.eq_ignore_ascii_case(&raw.gate.owner) {
+        return Err(format!(
+            "gate.session_account \"{account}\" is the owner's account (gate.owner): the \
+             sessions' token must be a machine account's, never the owner's"
+        ));
     }
     Ok(())
 }

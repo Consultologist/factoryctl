@@ -1,0 +1,407 @@
+//! The driver's looks at the owner's comments, and the step after a session (0.2.0, Task 14;
+//! docs/03, "After a session"; docs/06, "Rulings").
+//!
+//! A look reads every unbuilt area's issue and its comments, compares them with `comments.json`
+//! ([`AreaRecord::compare`]) and saves the record before anything counts it or acts on it. A stop
+//! found in any area wins over everything else in that look; it saves nothing. A missing comment,
+//! an unexplained change or an issue in doubt is read again twice, a minute apart, first.
+//!
+//! Only a session that finished (`Exited(0)`) can mark rulings read, and with a ruling unread
+//! only when it left a valid receipt: no time is ever compared.
+
+use std::collections::BTreeMap;
+
+use super::area::tried;
+use super::{Driver, RETRY, Step, emit, interrupt, owner, owner_or_interrupt};
+use crate::events::{Event, OwnerReason};
+use crate::gate::receipt_ok;
+use crate::github::area::{area_head, issues_by_area, merged_area_pr, numbers};
+use crate::github::comments::{IssueLook, is_owner, look};
+use crate::session::Interrupt;
+use crate::state::after::{self, AfterSession, Snapshot};
+use crate::state::comments::{AreaRecord, Change, Record, describe};
+
+/// What a look found.
+pub(super) enum Looked {
+    /// Nothing stops: the record, as saved, and what was read of each watched area's issue (its
+    /// number and comments).
+    Clean {
+        record: Record,
+        looks: BTreeMap<String, (u64, IssueLook)>,
+    },
+    /// Stop for the owner, naming the area where it was found.
+    Stop(String, OwnerReason, String),
+    /// Interrupted while reading again: nothing saved; the run obeys the interrupt.
+    Interrupted(Interrupt),
+}
+
+/// One read of every area, before any re-read.
+enum Once {
+    Clean {
+        record: Record,
+        looks: BTreeMap<String, (u64, IssueLook)>,
+        /// The owner's edits per area: what `comments_updated` names.
+        edited: Vec<(String, Vec<u64>)>,
+    },
+    Stop {
+        area: String,
+        reason: OwnerReason,
+        detail: String,
+        /// Read again before it stops.
+        rereads: bool,
+    },
+}
+
+/// How many times a change that may be GitHub's late answer is read again before it stops.
+const REREADS: u32 = 2;
+
+/// A look at every unbuilt area of the config, whatever `run --from` names. `area` is the one
+/// being built, named by a stop that belongs to no area (a record or GitHub that cannot be read).
+/// What does not stop is saved before it is returned, and the owner's own edits are notified.
+pub(super) fn look_all(d: &Driver, area: &str) -> Step<Looked> {
+    let record = match Record::load(d.paths) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(Looked::Stop(
+                area.to_string(),
+                OwnerReason::Config,
+                format!(
+                    "the record of the owner's comments cannot be read: {e}; no session starts \
+                     and no merge is made until it can"
+                ),
+            ));
+        }
+    };
+    let mut rereads = 0;
+    loop {
+        match look_once(d, &record) {
+            Err(e) => return Ok(Looked::Stop(area.to_string(), OwnerReason::GithubError, e)),
+            Ok(Once::Stop { rereads: true, .. }) if rereads < REREADS => {
+                d.clock.sleep(RETRY);
+                if let Some(i) = d.clock.interrupted() {
+                    return Ok(Looked::Interrupted(i));
+                }
+                rereads += 1;
+            }
+            Ok(Once::Stop {
+                area,
+                reason,
+                detail,
+                ..
+            }) => return Ok(Looked::Stop(area, reason, detail)),
+            Ok(Once::Clean {
+                record: next,
+                looks,
+                edited,
+            }) => {
+                if next != record
+                    && let Err(e) = next.save(d.paths)
+                {
+                    return Ok(Looked::Stop(
+                        area.to_string(),
+                        OwnerReason::Config,
+                        format!(
+                            "the record of the owner's comments cannot be saved: {e}; no session \
+                             starts and no merge is made until it can"
+                        ),
+                    ));
+                }
+                for (a, ids) in edited {
+                    emit(d, Event::CommentsUpdated { area: a, ids })?;
+                }
+                return Ok(Looked::Clean {
+                    record: next,
+                    looks,
+                });
+            }
+        }
+    }
+}
+
+/// One read of every area against `record`. A GitHub read that fails three times, a minute
+/// apart, is the `Err`.
+fn look_once(d: &Driver, record: &Record) -> Result<Once, String> {
+    let (gh, cfg, clock) = (d.gh, d.cfg, d.clock);
+    let owner = &cfg.gate.owner;
+    let by_area = tried(clock, || issues_by_area(gh, cfg))
+        .map_err(|e| format!("finding the areas' issues: {e}"))?;
+    let mut next = Record::default();
+    let mut looks = BTreeMap::new();
+    let mut edited = Vec::new();
+    let mut ambiguous: Vec<(String, String)> = Vec::new();
+    let mut changes: Vec<(String, Option<u64>, Vec<Change>)> = Vec::new();
+    for area in &cfg.areas.ids {
+        let found = by_area.get(area).map(Vec::as_slice).unwrap_or(&[]);
+        if found.len() > 1 {
+            ambiguous.push((area.clone(), numbers(found)));
+            continue;
+        }
+        let issue = found.first();
+        // Built (its label, with its merged PR behind it): no longer watched, its record dropped.
+        if let Some(i) = issue
+            && i.labels.contains(&cfg.labels.built)
+            && tried(clock, || merged_area_pr(gh, cfg, area))
+                .map_err(|e| format!("looking for a merged PR of area {area}: {e}"))?
+                .is_some()
+        {
+            continue;
+        }
+        let rec = record.area(area);
+        if let Some(i) = issue
+            && !i.open
+        {
+            changes.push((
+                area.clone(),
+                Some(i.number),
+                vec![Change::IssueClosed { issue: i.number }],
+            ));
+            continue;
+        }
+        let now = match issue {
+            Some(i) => tried(clock, || look(gh, cfg, i.number))
+                .map_err(|e| format!("reading the comments on issue #{}: {e}", i.number))?,
+            None => IssueLook::default(),
+        };
+        match rec.compare(issue.map(|i| i.number), &now, owner) {
+            Ok(r) => {
+                let e = rec.edited_in(&r);
+                if !e.is_empty() {
+                    edited.push((area.clone(), e));
+                }
+                if r != AreaRecord::default() {
+                    next.areas.insert(area.clone(), r);
+                }
+                if let Some(i) = issue {
+                    looks.insert(area.clone(), (i.number, now));
+                }
+            }
+            Err(c) => changes.push((area.clone(), issue.map(|i| i.number), c)),
+        }
+    }
+    // A stop in any area wins over everything else in this look.
+    if let Some((first, _)) = ambiguous.first() {
+        let text: Vec<String> = ambiguous
+            .iter()
+            .map(|(a, n)| format!("area {a}: issues {n} all match"))
+            .collect();
+        return Ok(Once::Stop {
+            area: first.clone(),
+            reason: OwnerReason::IssueAmbiguous,
+            detail: format!(
+                "{}; close or retitle all but one, then run again",
+                text.join("; ")
+            ),
+            rereads: false,
+        });
+    }
+    if let Some((first, _, _)) = changes.first() {
+        let rereads = changes
+            .iter()
+            .all(|(_, _, c)| c.iter().all(Change::rereads));
+        let text: Vec<String> = changes
+            .iter()
+            .map(|(a, n, c)| {
+                let on = n.map(|n| format!(" (issue #{n})")).unwrap_or_default();
+                let accept = if c.iter().all(Change::acceptable) {
+                    format!(
+                        "; if you accept it: `factoryctl accept comments {} {a}`",
+                        cfg.name
+                    )
+                } else {
+                    String::new()
+                };
+                format!("area {a}{on}: {}{accept}", describe(c))
+            })
+            .collect();
+        return Ok(Once::Stop {
+            area: first.clone(),
+            reason: OwnerReason::CommentsChanged,
+            detail: text.join("; "),
+            rereads,
+        });
+    }
+    Ok(Once::Clean {
+        record: next,
+        looks,
+        edited,
+    })
+}
+
+/// The snapshot of `area` a look gives just before its session: the owner's comments as
+/// recorded, and the ids of every comment on the issue.
+pub(super) fn snapshot_of(
+    record: &Record,
+    looks: &BTreeMap<String, (u64, IssueLook)>,
+    area: &str,
+) -> Snapshot {
+    let seen = looks.get(area);
+    Snapshot {
+        issue: seen.map(|(n, _)| *n),
+        owner: record.area(area).comments,
+        all_ids: seen
+            .map(|(_, l)| l.comments.iter().map(|c| c.id).collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// What the marking found, for the run's count of missing receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Marked {
+    /// The session did not finish: nothing could be marked, and the count is unchanged.
+    NotFinished,
+    /// It finished, and no ruling was unread.
+    NotNeeded,
+    /// It finished and left a valid receipt: the rulings are read.
+    Valid,
+    /// It finished and left none (or a wrong one), although one was needed.
+    Missing,
+}
+
+/// The step after a session (or, at a run's start, after the last run's): the look, every area;
+/// after an exit of 0, the marking; then `after-session.json` is cleared. A stop found in the step
+/// ends the run with the file kept, so the next run does the step again.
+pub(super) fn after_step(d: &Driver, after: &AfterSession) -> Step<Marked> {
+    let area = after.area.as_str();
+    let record = match look_all(d, area)? {
+        Looked::Clean { record, looks } => {
+            if after.exit == Some(0) {
+                Some((record, looks))
+            } else {
+                None
+            }
+        }
+        Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
+        Looked::Interrupted(i) => return interrupt(d, i),
+    };
+    let marked = match record {
+        None => Marked::NotFinished,
+        Some((record, looks)) => mark(d, after, record, looks)?,
+    };
+    if let Err(e) = after::clear(d.paths) {
+        return owner(
+            d,
+            area,
+            OwnerReason::Config,
+            format!("the step after the session is done, but its file cannot be removed: {e}"),
+        );
+    }
+    Ok(marked)
+}
+
+/// After an exit of 0 and a look that did not stop: the snapshot's comments that are still the
+/// same are marked read, when none was unread or the session left a valid receipt. A missing or
+/// wrong receipt is read again twice, a minute apart (GitHub may be slow to show the comment or
+/// the push), before it counts as missing.
+fn mark(
+    d: &Driver,
+    after: &AfterSession,
+    mut record: Record,
+    looks: BTreeMap<String, (u64, IssueLook)>,
+) -> Step<Marked> {
+    let area = after.area.as_str();
+    if after.snapshot.unread().is_empty() {
+        return Ok(Marked::NotNeeded);
+    }
+    let Some(issue) = after.snapshot.issue else {
+        return Ok(Marked::NotNeeded);
+    };
+    let mut seen = looks
+        .get(area)
+        .filter(|(n, _)| *n == issue)
+        .map(|(_, l)| l.comments.clone());
+    let mut tries = 0;
+    loop {
+        let comments = match seen.take() {
+            Some(c) => c,
+            None => match tried(d.clock, || look(d.gh, d.cfg, issue)) {
+                Ok(l) => l.comments,
+                Err(e) => {
+                    return owner_or_interrupt(
+                        d,
+                        area,
+                        OwnerReason::GithubError,
+                        format!("reading the comments on issue #{issue} for the receipt: {e}"),
+                    );
+                }
+            },
+        };
+        let head = match tried(d.clock, || area_head(d.gh, d.cfg, area)) {
+            Ok(h) => h,
+            Err(e) => {
+                return owner_or_interrupt(
+                    d,
+                    area,
+                    OwnerReason::GithubError,
+                    format!("reading area {area}'s branch for the receipt: {e}"),
+                );
+            }
+        };
+        if receipt_ok(
+            &after.snapshot,
+            &comments,
+            &d.cfg.gate.session_account,
+            area,
+            head.as_deref(),
+        ) {
+            if let Some(rec) = record.areas.get_mut(area) {
+                for k in rec.comments.iter_mut() {
+                    if after.snapshot.owner.iter().any(|s| s.same_version(k)) {
+                        k.read = true;
+                    }
+                }
+            }
+            if let Err(e) = record.save(d.paths) {
+                return owner(
+                    d,
+                    area,
+                    OwnerReason::Config,
+                    format!("the rulings read cannot be saved: {e}"),
+                );
+            }
+            return Ok(Marked::Valid);
+        }
+        tries += 1;
+        if tries > REREADS {
+            return Ok(Marked::Missing);
+        }
+        d.clock.sleep(RETRY);
+        if let Some(i) = d.clock.interrupted() {
+            return interrupt(d, i);
+        }
+    }
+}
+
+/// Once `area` is marked built: its comments looked at once more, and any owner comment not
+/// marked read in `record` (posted after the gate's last read, or never read) reported in
+/// `rulings_after_merge`, before the next look drops the area's record.
+pub(super) fn rulings_after_merge(d: &Driver, area: &str, record: &AreaRecord) -> Step {
+    let Some(issue) = record.issue else {
+        return Ok(());
+    };
+    let (ids, detail) = match tried(d.clock, || look(d.gh, d.cfg, issue)) {
+        Ok(now) => (
+            now.comments
+                .iter()
+                .filter(|c| is_owner(&c.author, &d.cfg.gate.owner))
+                .filter(|c| !record.comments.iter().any(|k| k.read && k.same(c)))
+                .map(|c| c.id)
+                .collect::<Vec<u64>>(),
+            String::new(),
+        ),
+        Err(e) => (
+            Vec::new(),
+            format!("the comments on issue #{issue} could not be read: {e}"),
+        ),
+    };
+    if ids.is_empty() && detail.is_empty() {
+        return Ok(());
+    }
+    emit(
+        d,
+        Event::RulingsAfterMerge {
+            area: area.to_string(),
+            ids,
+            detail,
+        },
+    )
+}

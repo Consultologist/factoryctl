@@ -12,18 +12,25 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use super::{GateFacts, GateStep, decide};
+use super::{GateFacts, GateStep, Rulings, decide, rulings_of};
 use crate::config::BuildConfig;
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{
-    PrDetail, area_branch, area_pr, check_runs, owner_comment_since, pr_detail, pr_files,
+    PrDetail, area_branch, area_issues, area_pr, check_runs, pr_detail, pr_files,
 };
+use crate::github::comments::{IssueLook, look};
 use crate::github::{Gh, Method};
 use crate::protected::Protected;
 use crate::session::{Interrupt, WATCH_EVERY};
+use crate::state::comments::AreaRecord;
 
 /// The time between two reads of the check runs (M39's).
 const POLL: Duration = Duration::from_secs(60);
+
+/// How many times a change to the owner's comments that may be GitHub's late answer (a comment
+/// missing, a change with no edit, the issue in doubt) is read again, a poll apart, before the
+/// gate stops for the owner.
+const REREADS: u32 = 2;
 
 /// The time, and waiting. Tests use a clock whose `sleep` advances `now`.
 pub trait Clock {
@@ -95,23 +102,24 @@ pub enum GateOutcome {
     NeedsOwner(OwnerReason, String),
 }
 
-/// Runs the gate for `area`, whose issue is `issue`, after a session that started at
-/// `session_started`.
+/// Runs the gate for `area`, against `record`, what the driver knows of the owner's comments on
+/// the area's issue: it merges only when every owner comment is the same as one marked read. It
+/// reads the comments itself on every poll and never writes the record.
 pub fn run_gate(
     gh: &dyn Gh,
     clock: &dyn Clock,
     cfg: &BuildConfig,
     protected: &Protected,
     area: &str,
-    issue: u64,
-    session_started: OffsetDateTime,
+    record: &AreaRecord,
 ) -> GateOutcome {
     let limit = time::Duration::minutes(i64::from(cfg.gate.check_minutes));
     let t0 = clock.now();
+    let mut rereads = 0;
     loop {
         // The facts are gathered fresh each time, so a moved head is read at its new SHA. `t0`
         // stays: a head that keeps moving, like checks that never finish, ends in `NotYet`.
-        let waiting = match gather(gh, cfg, area, issue, session_started) {
+        let waiting = match gather(gh, cfg, area, record) {
             Err(read) => Waiting::Read(read),
             Ok(Pass::Moved(n)) => Waiting::Gate(
                 WaitReason::Changed,
@@ -127,6 +135,15 @@ pub fn run_gate(
                     Err(read) => Waiting::Read(read),
                 },
                 GateStep::NotYet(r, s) => return GateOutcome::NotYet(r, s),
+                // A change GitHub may only be late to show: everything is gathered afresh at the
+                // next poll, twice, before it stops.
+                GateStep::NeedsOwner(OwnerReason::CommentsChanged, s)
+                    if matches!(facts.rulings, Rulings::Changed { rereads: true, .. })
+                        && rereads < REREADS =>
+                {
+                    rereads += 1;
+                    Waiting::Changed(s)
+                }
                 GateStep::NeedsOwner(r, s) => return GateOutcome::NeedsOwner(r, s),
                 GateStep::WaitForChecks(_) => {
                     let n = facts.pr.as_ref().map_or(0, |p| p.number);
@@ -145,7 +162,15 @@ pub fn run_gate(
         }
         clock.sleep(POLL);
         // Interrupted during the wait: the outcome the wait has so far, as if the time ran out.
+        // An interrupted re-read is its own result: no stop for the owner, the run obeys the
+        // interrupt.
         if clock.interrupted().is_some() {
+            if let Waiting::Changed(s) = waiting {
+                return GateOutcome::NotYet(
+                    WaitReason::RulingUnread,
+                    format!("interrupted while reading the owner's comments again: {s}"),
+                );
+            }
             return waiting.outcome();
         }
     }
@@ -157,6 +182,8 @@ enum Waiting {
     Gate(WaitReason, String),
     /// A GitHub read failed (the text names it): the owner is needed when the time runs out.
     Read(String),
+    /// The owner's comments changed in a way read again before it stops (`comments_changed`).
+    Changed(String),
 }
 
 impl Waiting {
@@ -165,6 +192,7 @@ impl Waiting {
         match self {
             Waiting::Gate(reason, text) => GateOutcome::NotYet(reason, text),
             Waiting::Read(read) => GateOutcome::NeedsOwner(OwnerReason::GithubError, read),
+            Waiting::Changed(text) => GateOutcome::NeedsOwner(OwnerReason::CommentsChanged, text),
         }
     }
 }
@@ -193,19 +221,13 @@ fn read_detail(gh: &dyn Gh, cfg: &BuildConfig, n: u64) -> Result<PrDetail, Strin
 /// detail is read before and after them: only if both reads agree are the facts one head's. The
 /// expected base and head come from the config, never from the PR. An error names what was being
 /// read.
-fn gather(
-    gh: &dyn Gh,
-    cfg: &BuildConfig,
-    area: &str,
-    issue: u64,
-    session_started: OffsetDateTime,
-) -> Result<Pass, String> {
+fn gather(gh: &dyn Gh, cfg: &BuildConfig, area: &str, record: &AreaRecord) -> Result<Pass, String> {
     let mut facts = GateFacts {
         pr: None,
         files: Vec::new(),
         runs: Vec::new(),
         runs_total: 0,
-        newer_owner_comment: false,
+        rulings: Rulings::Read,
         expected_base: cfg.integration_branch.clone(),
         expected_head: area_branch(cfg, area),
     };
@@ -221,14 +243,31 @@ fn gather(
         .map_err(|e| format!("reading the check runs of PR #{n} at {}: {e}", pr.head_sha))?;
     facts.runs = runs.runs;
     facts.runs_total = runs.total;
-    facts.newer_owner_comment = owner_comment_since(gh, cfg, issue, session_started)
-        .map_err(|e| format!("reading the comments on issue #{issue}: {e}"))?;
+    facts.rulings = read_rulings(gh, cfg, area, record)?;
     let after = read_detail(gh, cfg, n)?;
     if !unchanged(&pr, &after, &pr.head_sha) {
         return Ok(Pass::Moved(n));
     }
     facts.pr = Some(pr);
     Ok(Pass::Read(Box::new(facts)))
+}
+
+/// The owner's comments on the area's issue against `record`, read now: the area's issues, then
+/// the comments of the one there is (none: nothing to read).
+pub fn read_rulings(
+    gh: &dyn Gh,
+    cfg: &BuildConfig,
+    area: &str,
+    record: &AreaRecord,
+) -> Result<Rulings, String> {
+    let issues =
+        area_issues(gh, cfg, area).map_err(|e| format!("finding the issue of area {area}: {e}"))?;
+    let now = match issues.as_slice() {
+        [one] => look(gh, cfg, one.number)
+            .map_err(|e| format!("reading the comments on issue #{}: {e}", one.number))?,
+        _ => IssueLook::default(),
+    };
+    Ok(rulings_of(record, &issues, &now, &cfg.gate.owner))
 }
 
 /// Merges PR `n` at `sha`, once. The PR is read again first: if its head or branches moved since

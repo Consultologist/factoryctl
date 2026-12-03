@@ -22,6 +22,7 @@ needs_decision = "needs-decision"
 
 [gate]
 owner = "owner"
+session_account = "session-bot"
 required_checks = ["test"]
 accepted_conclusions = ["success", "skipped", "neutral"]
 merge_method = "merge"

@@ -10,7 +10,9 @@ From building and running the M39 driver (November 2026). Re-check against GitHu
 gh api -X PATCH repos/<org>/<repo>/pulls/<n> -F body=@body.md
 gh api -X PATCH repos/<org>/<repo>/issues/<n> -f state=closed
 ```
-The M39 driver uses `gh api` (REST) for every call. The design keeps that ([02](../docs/02-approaches.md#calling-github)).
+The M39 driver uses `gh api` (REST) for every call. The design keeps that ([02](../docs/02-approaches.md#calling-github)),
+with one exception since 0.2.0: the read of an issue's comments and their history, `gh api graphql`
+with one fixed query (below, [Comments: edits and deletions](#comments-edits-and-deletions-2026-12-01)).
 
 ## Calls the driver makes
 
@@ -26,6 +28,8 @@ The M39 driver uses `gh api` (REST) for every call. The design keeps that ([02](
 | check runs on the head | `GET repos/<repo>/commits/<sha>/check-runs` (paginate): `name`, `status`, `conclusion` |
 | merge exactly what was checked | `PUT repos/<repo>/pulls/<pr>/merge` `merge_method=merge`, **`sha=<head sha>`** (GitHub refuses if the head moved) |
 | label and comment | `POST repos/<repo>/issues/<n>/labels` `labels[]=…`; `POST …/issues/<n>/comments` `body=…` |
+| the owner's comments, who edited and who deleted them (0.2.0) | `gh api graphql -f query=<COMMENTS_QUERY>`: the issue's `comments` (`fullDatabaseId`, `author { login __typename }`, `body`, `lastEditedAt`, `userContentEdits(first: 100) { totalCount nodes { id editor { login __typename } } }`) and its `timelineItems(itemTypes: [COMMENT_DELETED_EVENT])` (`id`, `actor`, `deletedCommentAuthor`), each list paged with its own cursor |
+| an area branch's head (the receipt) | `GET repos/<repo>/git/ref/heads/<branch>` → `.object.sha`; 404 when it does not exist |
 | sub-issues (the runbook, step 2) | `POST repos/<repo>/issues/<parent>/sub_issues` `-F sub_issue_id=<the issue's id, not its number>` |
 
 Accepted check conclusions: `success`, `skipped`, `neutral`. The required check must exist among the
@@ -141,3 +145,47 @@ Read-only calls, `gh` 2.46.0 on the laptop, logged in as the owner.
 | GitHub's form for a fine-grained token offers no "Checks" permission: searching "Checks" under Add permissions answers "No items available" | seen by the owner, 2026-11-29 |
 | `GET repos/<repo>/commits/<sha>/check-runs` on the public `Consultologist/fctest-sandbox` answers `200` with the `test` run, with no login; the real driver token, approved, with no Checks permission, read it too (`test success` in the list) | run, 2026-11-29 |
 | The same request with a fine-grained token on a **private** repository | *to verify* (if GitHub refuses it, the gate cannot read a private repository's checks) |
+
+## Comments: edits and deletions, 2026-12-01
+
+Read 2026-12-01 on public issues with the owner's login on the laptop, then tried on a throwaway
+`fctest-sandbox` issue as the owner in the browser and as the build's bot account with the driver's
+fine-grained token (which also read the results). M39 was not touched. No ids are kept here.
+
+**GitHub's docs:** the Write role, and a token with Issues: write, can **edit and delete anyone's
+comments** on an issue. The edit history (`userContentEdits`) keeps at most 100 edits and drops the
+oldest ones in between; deleting an edit's text from the history still shows who made it and when.
+
+| | REST | GraphQL |
+|---|---|---|
+| who edited a comment | no | yes, for each edit (`userContentEdits`: `id`, `editor`) |
+| a comment deleted by another account | the `comment_deleted` event, with who did it | `CommentDeletedEvent`, with who did it **and whose comment it was** (`deletedCommentAuthor`); neither gives the comment's id |
+| a comment deleted by its own author | nothing | nothing |
+| a comment's id | `id` | `fullDatabaseId` (a `BigInt`, as text), the same number |
+
+Each edited comment had an editor on every edit, and at least 2 entries (the original under its
+author, then each edit); an unedited one had none. Reading it all cost 1 of the 5,000 points an hour.
+
+The throwaway issue had five comments by the owner:
+
+| Done | GraphQL's record |
+|---|---|
+| the bot edited one twice, a second apart | the original under the owner, and both edits under the bot |
+| the owner edited one | the original and the edit, both under the owner |
+| the bot edited one, then the owner did | the original, the bot and the owner, each right |
+| the bot deleted one | one `CommentDeletedEvent`: the bot as the actor, and the owner as its author |
+| **the owner deleted one** | **nothing**, nor in REST's events or timeline, nor on the page, 5 minutes later |
+
+No name was null. Each was tried once, as a short list without paging. *Not tried:* a later event,
+the owner deleting someone else's comment, or other roles. So since 0.2.0 a recorded comment of the
+owner's that has gone stops the run whoever deleted it, whatever an event says
+([06](../docs/06-safety.md#rulings)).
+
+**Seen in the same checks:** some GraphQL failures come as HTTP 200, and an answer can hold data and
+errors together, so factoryctl takes any `errors` as a failed read. GraphQL's
+`PullRequestChangedFile` has only the new path of a renamed file (REST gives both); it has no whole
+file tree with a `truncated` mark and no field for the repository's Actions workflow permissions. So
+REST stays the main API ([02](../docs/02-approaches.md#calling-github)).
+
+*To verify* on fctest: factoryctl's own query (`src/github/comments.rs`) as written, with both lists
+paged past 100 entries, the `@include(if:)` switches and the `-F` booleans through `gh api graphql`.

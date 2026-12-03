@@ -212,6 +212,20 @@ fn check_owner(s: &str, _: &Ctx) -> Result<(), String> {
     }
 }
 
+fn check_session_account(s: &str, c: &Ctx) -> Result<(), String> {
+    if !crate::config::validate::valid_github_login(s) {
+        return Err(format!(
+            "\"{s}\" is not a GitHub login (letters, digits and single hyphens, at most 39)."
+        ));
+    }
+    match c.answers.str("gate.owner") {
+        Some(owner) if owner.eq_ignore_ascii_case(s) => Err(format!(
+            "\"{s}\" is the owner's account: the sessions' token must be a machine account's."
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn check_branch(s: &str, _: &Ctx) -> Result<(), String> {
     if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         Err(format!("\"{s}\" is not a branch name: it holds a space."))
@@ -241,6 +255,11 @@ fn check_area_pattern(s: &str, _: &Ctx) -> Result<(), String> {
             "\"{s}\" must hold {{area}}, where the area's id goes."
         ))
     }
+}
+
+fn check_title_prefix(s: &str, c: &Ctx) -> Result<(), String> {
+    check_area_pattern(s, c)?;
+    crate::config::validate::check_title_prefix_form(s).map_err(|e| format!("{e}."))
 }
 
 fn check_nonempty_items(items: &[String], _: &Ctx) -> Result<(), String> {
@@ -558,7 +577,7 @@ pub fn questions(build: &str) -> Vec<Question> {
             "areas.issue_title_prefix",
             "What an area issue's title starts with, with {area}",
             Default::None,
-            Kind::Text(check_area_pattern),
+            Kind::Text(check_title_prefix),
         ),
         q(
             "labels.area",
@@ -589,6 +608,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             "The GitHub account whose comments are rulings",
             Default::None,
             Kind::Text(check_owner),
+        ),
+        q(
+            "gate.session_account",
+            "The GitHub account of the sessions' token, which posts their receipts (never the owner's)",
+            Default::None,
+            Kind::Text(check_session_account),
         ),
         q(
             "gate.required_checks",
@@ -1005,6 +1030,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
         "gate",
         &[
             "owner",
+            "session_account",
             "required_checks",
             "accepted_conclusions",
             "merge_method",

@@ -5,6 +5,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use super::comments::{CommentsVars, graphql_args};
 use super::{Gh, GhError, Method};
 
 pub struct GhCli;
@@ -76,10 +77,10 @@ fn errors_text(errors: Option<&Value>) -> Vec<String> {
     }
 }
 
-impl Gh for GhCli {
-    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+impl GhCli {
+    fn run(&self, args: Vec<String>) -> Result<Value, GhError> {
         let output = Command::new("gh")
-            .args(gh_cli_args(method, path, fields))
+            .args(args)
             .output()
             .map_err(|e| GhError {
                 status: None,
@@ -100,5 +101,15 @@ impl Gh for GhCli {
                 stdout.chars().take(200).collect::<String>()
             ),
         })
+    }
+}
+
+impl Gh for GhCli {
+    fn call(&self, method: Method, path: &str, fields: &[(&str, &str)]) -> Result<Value, GhError> {
+        self.run(gh_cli_args(method, path, fields))
+    }
+
+    fn comments_page(&self, vars: &CommentsVars) -> Result<Value, GhError> {
+        self.run(graphql_args(vars))
     }
 }

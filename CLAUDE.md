@@ -160,7 +160,9 @@ placeholders (`<admin>`, `<builder>`, `<driver>`, `<host>`) as the design does; 
   `time` for GitHub's timestamps; `tempfile` in tests.
 - **GitHub through `gh api` (REST) as a child process,** never `gh pr`/`gh issue` or GraphQL, and no
   `--slurp` (paging is done in the code) ([02](docs/02-approaches.md)); tests use the scripted
-  `FakeGh`, never the network.
+  `FakeGh`, never the network. **The one exception** (0.2.0): the read of an issue's comments and
+  who edited or deleted them, one read-only `gh api graphql` query (`COMMENTS_QUERY`, sent only
+  through `Gh::comments_page`); any `errors` in its answer is a failed read.
 - **No `unwrap` or `expect` on input from outside the process** (GitHub's answers, files on disk,
   the config).
 - **CI actions are pinned to full commit SHAs:** the organisation requires it, and allows only

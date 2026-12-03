@@ -85,8 +85,10 @@ the M39 test samples pass.
   config either user can write, and holds a lock.
 - The tamper check also covers the area's worktree and the build user's `~/.claude/`.
 - The gate: required checks must be `success` (M39 accepted `skipped` and `neutral`); a file list
-  shorter than `changed_files` stops the build; a newer owner comment holds the merge; a `built`
-  label needs a merged PR behind it.
+  shorter than `changed_files` stops the build; an owner comment not yet read by a session that
+  finished (and left a receipt, 0.2.0) holds the merge, by exact comment, never by time; a change
+  to the owner's comments by anyone else stops the build; a `built` label needs a merged PR behind
+  it.
 - Sessions follow only the owner's comments.
 - The guard keeps its own deadline inside a short hook `timeout` (a timed-out hook does not block);
   managed `permissions.deny` rules back it up.

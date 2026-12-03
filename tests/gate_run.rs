@@ -9,9 +9,10 @@ use std::time::Duration;
 use factoryctl::config::{BuildConfig, MergeMethod};
 use factoryctl::events::{OwnerReason, WaitReason};
 use factoryctl::gate::run::{Clock, GateOutcome, run_gate};
-use factoryctl::github::fake::FakeGh;
+use factoryctl::github::fake::{FakeGh, comment, comments_answer, edited, first_page};
 use factoryctl::github::{GhError, Method, parse_time};
 use factoryctl::protected::Protected;
+use factoryctl::state::comments::{AreaRecord, Known};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -52,10 +53,6 @@ impl Clock for FakeClock {
     }
 }
 
-fn started() -> OffsetDateTime {
-    parse_time("2026-11-20T10:00:00Z").unwrap()
-}
-
 fn m39() -> (tempfile::TempDir, BuildConfig, Protected) {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = common::fixture_build(tmp.path());
@@ -73,7 +70,33 @@ fn pulls_path(cfg: &BuildConfig) -> String {
 const DETAIL: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12";
 const FILES: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/files?per_page=100&page=1";
 const MERGE: &str = "repos/Consultologist/Consultologist-Blazor/pulls/12/merge";
-const COMMENTS: &str = "repos/Consultologist/Consultologist-Blazor/issues/5/comments?since=2026-11-20T10%3A00%3A00Z&per_page=100&page=1";
+const ISSUES: &str = "repos/Consultologist/Consultologist-Blazor/issues?labels=m39-area&state=all&per_page=100&page=1";
+
+/// Area 03's issue, #5.
+fn issue(n: u64, open: bool) -> Value {
+    json!({"number": n, "title": "M39 build, area 03: the thing", "labels": [{"name": "m39-area"}],
+           "state": if open { "open" } else { "closed" }})
+}
+
+/// What the driver knows: issue #5, with the owner's comment 11 read.
+fn record() -> AreaRecord {
+    AreaRecord {
+        issue: Some(ISSUE),
+        comments: vec![Known {
+            id: 11,
+            body: "ruling".into(),
+            last_edited_at: None,
+            edits: vec![],
+            read: true,
+        }],
+        accepted_deletions: vec![],
+    }
+}
+
+/// The owner's comment 11, as recorded.
+fn ruling() -> Value {
+    comment(11, Some("owner"), "ruling")
+}
 
 fn runs_path(sha: &str) -> String {
     format!("{R}/commits/{sha}/check-runs?per_page=100&page=1")
@@ -116,7 +139,8 @@ struct Script {
     details: Vec<Answer>,
     files: Answer,
     runs: Vec<(String, Answer)>,
-    comments: Answer,
+    issues: Vec<Answer>,
+    comments: Vec<Answer>,
     merge: Vec<Answer>,
 }
 
@@ -128,7 +152,8 @@ impl Script {
             details: vec![Ok(detail(cfg, HEAD))],
             files: Ok(json!([{"filename": "src/a.rs"}, {"filename": "src/b.rs"}])),
             runs: vec![(runs_path(HEAD), Ok(green()))],
-            comments: Ok(json!([])),
+            issues: vec![Ok(json!([issue(ISSUE, true)]))],
+            comments: vec![Ok(comments_answer(vec![ruling()], vec![]))],
             merge: vec![Ok(merged())],
         }
     }
@@ -143,7 +168,12 @@ impl Script {
         for (path, r) in self.runs {
             gh.on(Method::Get, &path, r);
         }
-        gh.on(Method::Get, COMMENTS, self.comments);
+        for i in self.issues {
+            gh.on(Method::Get, ISSUES, i);
+        }
+        for c in self.comments {
+            gh.on_comments(&first_page(ISSUE), c);
+        }
         for m in self.merge {
             gh.on(Method::Put, MERGE, m);
         }
@@ -171,7 +201,7 @@ fn fields(method: &str, sha: &str) -> Vec<(String, String)> {
 }
 
 fn run(gh: &FakeGh, clock: &FakeClock, cfg: &BuildConfig, protected: &Protected) -> GateOutcome {
-    run_gate(gh, clock, cfg, protected, AREA, ISSUE, started())
+    run_gate(gh, clock, cfg, protected, AREA, &record())
 }
 
 fn not_yet(got: &GateOutcome, reason: WaitReason, want: &str) {
@@ -368,7 +398,12 @@ fn api_error_never_merges() {
 fn every_read_error_never_merges() {
     let (_t, cfg, protected) = m39();
     type Edit = fn(&mut Script);
-    let rows: [(&str, Edit, &str); 5] = [
+    let rows: [(&str, Edit, &str); 6] = [
+        (
+            "issues",
+            |s| s.issues = vec![http(403, "rate limit")],
+            "finding the issue of area 03",
+        ),
         (
             "pr lookup",
             |s| s.prs = http(403, "rate limit"),
@@ -391,7 +426,7 @@ fn every_read_error_never_merges() {
         ),
         (
             "comments",
-            |s| s.comments = http(403, "rate limit"),
+            |s| s.comments = vec![http(403, "rate limit")],
             "reading the comments on issue #5",
         ),
     ];
@@ -859,4 +894,250 @@ fn watched_clock_sleeps_in_slices_and_stops_early() {
     clock.sleep(Duration::from_secs(3600));
     assert_eq!(inner.sleeps(), [WATCH_EVERY, WATCH_EVERY]);
     assert_eq!(clock.interrupted(), Some(Interrupt::Abort));
+}
+
+// ---- 0.2.0, Task 14: rulings by exact comment, never by time ----
+
+fn with_comments(cfg: &BuildConfig, answers: Vec<Answer>) -> FakeGh {
+    let mut script = Script::good(cfg);
+    script.comments = answers;
+    script.fake(cfg)
+}
+
+/// The gate merges only when every owner comment is the same as one marked read: a new
+/// comment, or one the owner edited, holds the merge (`ruling_unread`), and no merge is called.
+#[test]
+fn unread_rulings_hold_the_merge() {
+    let (_t, cfg, protected) = m39();
+    let rows: Vec<(&str, Vec<Value>, &str)> = vec![
+        (
+            "a new comment",
+            vec![ruling(), comment(12, Some("owner"), "another")],
+            "12",
+        ),
+        (
+            "the ruling edited by the owner",
+            vec![edited(
+                11,
+                Some("owner"),
+                "ruling, changed",
+                Some("2026-11-20T11:00:00Z"),
+                &[("e1", Some("owner")), ("e2", Some("owner"))],
+            )],
+            "11",
+        ),
+        (
+            "the owner's login in other letters",
+            vec![ruling(), comment(13, Some("OWNER"), "shouted")],
+            "13",
+        ),
+    ];
+    for (name, comments, id) in rows {
+        let gh = with_comments(&cfg, vec![Ok(comments_answer(comments, vec![]))]);
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match &got {
+            GateOutcome::NotYet(WaitReason::RulingUnread, s) if s.contains(id) => {}
+            other => panic!("{name}: want ruling_unread naming {id}, got {other:?}"),
+        }
+        assert!(puts(&gh).is_empty(), "{name}: no merge call");
+    }
+}
+
+/// Comments by others, by a bot, an organisation, or nobody named are not rulings: the merge goes
+/// on.
+#[test]
+fn others_comments_are_not_rulings() {
+    let (_t, cfg, protected) = m39();
+    let org = json!({"fullDatabaseId": "20", "author": {"login": "owner", "__typename": "Organization"},
+        "body": "x", "lastEditedAt": null, "userContentEdits": {"totalCount": 0, "nodes": []}});
+    let bot = json!({"fullDatabaseId": "21", "author": {"login": "owner", "__typename": "Bot"},
+        "body": "x", "lastEditedAt": null, "userContentEdits": {"totalCount": 0, "nodes": []}});
+    let gh = with_comments(
+        &cfg,
+        vec![Ok(comments_answer(
+            vec![
+                ruling(),
+                comment(14, Some("someone"), "hi"),
+                comment(15, None, "ghost"),
+                org,
+                bot,
+            ],
+            vec![],
+        ))],
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Merged { .. }), "got {got:?}");
+}
+
+/// A change by someone else stops for the owner at once (`comments_changed`), with no merge
+/// call; a missing comment or an issue in doubt is read again twice, a poll apart, first.
+#[test]
+fn changed_comments_stop_the_gate() {
+    let (_t, cfg, protected) = m39();
+    let rows: Vec<(&str, Vec<Answer>, &str, usize)> = vec![
+        (
+            "edited by another account",
+            vec![Ok(comments_answer(
+                vec![edited(
+                    11,
+                    Some("owner"),
+                    "forged",
+                    Some("2026-11-20T11:00:00Z"),
+                    &[("e1", Some("owner")), ("e2", Some("bot"))],
+                )],
+                vec![],
+            ))],
+            "comment 11 was edited by bot",
+            1,
+        ),
+        (
+            "gone, three reads",
+            vec![Ok(comments_answer(vec![], vec![]))],
+            "comment 11 is gone",
+            3,
+        ),
+        (
+            "a deletion by another account",
+            vec![Ok(comments_answer(
+                vec![ruling()],
+                vec![factoryctl::github::fake::deletion(
+                    "D1",
+                    Some("bot"),
+                    Some("owner"),
+                )],
+            ))],
+            "bot deleted a comment of owner (event D1)",
+            1,
+        ),
+    ];
+    for (name, answers, want, reads) in rows {
+        let gh = with_comments(&cfg, answers);
+        let clock = FakeClock::new();
+        let got = run(&gh, &clock, &cfg, &protected);
+        match &got {
+            GateOutcome::NeedsOwner(OwnerReason::CommentsChanged, s) if s.contains(want) => {}
+            other => panic!("{name}: want comments_changed with {want:?}, got {other:?}"),
+        }
+        assert!(puts(&gh).is_empty(), "{name}: no merge call");
+        assert_eq!(gh.comment_reads().len(), reads, "{name}: reads");
+    }
+}
+
+/// A missing comment that is back, the same, on the second read: no stop, and the merge goes on.
+#[test]
+fn missing_then_back_merges() {
+    let (_t, cfg, protected) = m39();
+    let gh = with_comments(
+        &cfg,
+        vec![
+            Ok(comments_answer(vec![], vec![])),
+            Ok(comments_answer(vec![ruling()], vec![])),
+        ],
+    );
+    let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+    assert!(matches!(got, GateOutcome::Merged { .. }), "got {got:?}");
+}
+
+/// The time of a comment changes nothing: the driver's clock ten years ahead or behind.
+#[test]
+fn clock_does_not_matter() {
+    let (_t, cfg, protected) = m39();
+    for now in ["2016-11-20T12:00:00Z", "2036-11-20T12:00:00Z"] {
+        let clock = FakeClock::new();
+        clock.now.set(parse_time(now).unwrap());
+        let gh = good(&cfg);
+        let got = run(&gh, &clock, &cfg, &protected);
+        assert!(matches!(got, GateOutcome::Merged { .. }), "{now}: {got:?}");
+        let gh = with_comments(
+            &cfg,
+            vec![Ok(comments_answer(
+                vec![ruling(), comment(12, Some("owner"), "new")],
+                vec![],
+            ))],
+        );
+        let got = run(&gh, &clock, &cfg, &protected);
+        assert!(
+            matches!(got, GateOutcome::NotYet(WaitReason::RulingUnread, _)),
+            "{now}: {got:?}"
+        );
+    }
+}
+
+/// One issue per area (decision 17): a second matching issue, higher or lower, open or closed,
+/// stops the gate (`issue_ambiguous`); the recorded issue closed or replaced stops it
+/// (`comments_changed`).
+#[test]
+fn one_issue_per_area_in_the_gate() {
+    let (_t, cfg, protected) = m39();
+    let rows: Vec<(&str, Value, OwnerReason)> = vec![
+        (
+            "a higher one",
+            json!([issue(5, true), issue(9, true)]),
+            OwnerReason::IssueAmbiguous,
+        ),
+        (
+            "a lower one",
+            json!([issue(2, true), issue(5, true)]),
+            OwnerReason::IssueAmbiguous,
+        ),
+        (
+            "a closed one",
+            json!([issue(5, true), issue(9, false)]),
+            OwnerReason::IssueAmbiguous,
+        ),
+        (
+            "the recorded one closed",
+            json!([issue(5, false)]),
+            OwnerReason::CommentsChanged,
+        ),
+        (
+            "replaced",
+            json!([issue(9, true)]),
+            OwnerReason::CommentsChanged,
+        ),
+    ];
+    for (name, issues, reason) in rows {
+        let mut script = Script::good(&cfg);
+        script.issues = vec![Ok(issues)];
+        let mut gh = script.fake(&cfg);
+        gh.on_comments(&first_page(9), Ok(comments_answer(vec![], vec![])));
+        let got = run(&gh, &FakeClock::new(), &cfg, &protected);
+        match &got {
+            GateOutcome::NeedsOwner(r, _) if *r == reason => {}
+            other => panic!("{name}: want {reason:?}, got {other:?}"),
+        }
+        assert!(puts(&gh).is_empty(), "{name}: no merge call");
+    }
+}
+
+/// An interrupted re-read is its own result: not a stop for the owner.
+#[test]
+fn interrupted_reread_is_no_stop() {
+    struct Interrupting(FakeClock);
+    impl Clock for Interrupting {
+        fn now(&self) -> OffsetDateTime {
+            self.0.now()
+        }
+        fn sleep(&self, d: Duration) {
+            self.0.sleep(d)
+        }
+        fn interrupted(&self) -> Option<factoryctl::session::Interrupt> {
+            (!self.0.sleeps().is_empty()).then_some(factoryctl::session::Interrupt::Abort)
+        }
+    }
+    let (_t, cfg, protected) = m39();
+    let gh = with_comments(&cfg, vec![Ok(comments_answer(vec![], vec![]))]);
+    let got = run_gate(
+        &gh,
+        &Interrupting(FakeClock::new()),
+        &cfg,
+        &protected,
+        AREA,
+        &record(),
+    );
+    assert!(
+        matches!(&got, GateOutcome::NotYet(WaitReason::RulingUnread, s) if s.contains("interrupted")),
+        "got {got:?}"
+    );
+    assert!(puts(&gh).is_empty());
 }

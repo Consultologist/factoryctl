@@ -8,16 +8,18 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use time::OffsetDateTime;
 
 use crate::config::BuildConfig;
 use crate::events::{OwnerReason, WaitReason};
 use crate::gate::built::{Built, is_built};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
-use crate::github::area::{area_branch, area_issue, area_pr, merged_area_pr, repo, str_of};
+use crate::github::area::{
+    area_branch, area_issues, area_pr, merged_area_pr, numbers, repo, str_of,
+};
 use crate::github::writes::mark_built;
 use crate::github::{Gh, GhError, Method};
 use crate::protected::Protected;
+use crate::state::comments::AreaRecord;
 
 /// How many times each of `area_pass`'s own lookups is tried before the owner is needed.
 const TRIES: u32 = 3;
@@ -26,7 +28,10 @@ const TRIES: u32 = 3;
 const RETRY: Duration = Duration::from_secs(60);
 
 /// `read`, tried up to [`TRIES`] times with [`RETRY`] between; the last error if all fail.
-fn tried<T>(clock: &dyn Clock, mut read: impl FnMut() -> Result<T, GhError>) -> Result<T, GhError> {
+pub(super) fn tried<T>(
+    clock: &dyn Clock,
+    mut read: impl FnMut() -> Result<T, GhError>,
+) -> Result<T, GhError> {
     let mut tries = 1;
     loop {
         match read() {
@@ -93,22 +98,37 @@ pub enum Next {
     Session(Option<(WaitReason, Option<u64>, String)>),
 }
 
-/// One pass over `area`. `last_session_start` is when the area's last session started; `None`
-/// (no session yet) is the Unix epoch, so every owner comment counts as an unread ruling.
+/// One pass over `area`. `record` is what the driver knows of the owner's comments on the
+/// area's issue (the look just before this pass saved it): the gate merges only when every owner
+/// comment is the same as one marked read there.
 pub fn area_pass(
     gh: &dyn Gh,
     clock: &dyn Clock,
     cfg: &BuildConfig,
     protected: &Protected,
     area: &str,
-    last_session_start: Option<OffsetDateTime>,
+    record: &AreaRecord,
 ) -> Next {
     let github = |what: String| Next::NeedsOwner(OwnerReason::GithubError, None, what);
 
-    // 1. no issue yet: the runbook's first session creates it, as in M39.
-    let issue = match tried(clock, || area_issue(gh, cfg, area)) {
-        Ok(Some(issue)) => issue,
-        Ok(None) => return Next::Session(None),
+    // 1. no issue yet: the runbook's first session creates it, as in M39. More than one is the
+    // owner's to settle (decision 17).
+    let issue = match tried(clock, || area_issues(gh, cfg, area)) {
+        Ok(found) if found.len() > 1 => {
+            return Next::NeedsOwner(
+                OwnerReason::IssueAmbiguous,
+                None,
+                format!(
+                    "issues {} all match area {area}; close or retitle all but one, then run \
+                     again",
+                    numbers(&found)
+                ),
+            );
+        }
+        Ok(found) => match found.into_iter().next() {
+            Some(issue) => issue,
+            None => return Next::Session(None),
+        },
         Err(e) => return github(format!("finding the issue of area {area}: {e}")),
     };
     let n = issue.number;
@@ -150,8 +170,7 @@ pub fn area_pass(
     };
 
     // 5. the gate.
-    let since = last_session_start.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    match run_gate(gh, clock, cfg, protected, area, n, since) {
+    match run_gate(gh, clock, cfg, protected, area, record) {
         GateOutcome::Merged {
             pr,
             merge_sha,

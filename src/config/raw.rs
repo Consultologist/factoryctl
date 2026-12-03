@@ -64,6 +64,7 @@ pub struct RawLabels {
 #[serde(deny_unknown_fields)]
 pub struct RawGate {
     pub owner: String,
+    pub session_account: String,
     pub required_checks: Vec<String>,
     pub accepted_conclusions: Vec<String>,
     pub merge_method: RawMergeMethod,

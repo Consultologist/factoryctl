@@ -152,7 +152,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
 | every required check is among them | (keeps waiting) |
 | every **required** check concluded `success` (**new, A7a**) | another session |
 | every other check concluded in `accepted_conclusions` | another session |
-| the area issue has no comment from the owner newer than the start of the last session (**new, B1**) | another session, which reads the ruling |
+| the area's one issue (decision 17) has no comment of the owner's changed or removed by anyone else (**0.2.0, Task 14**) | stop: the owner is needed (`comments_changed`, `issue_ambiguous`) |
+| every comment of the owner's on the area issue is **the same**, exactly, as one a session that finished has read (**0.2.0, Task 14**, replacing B1's "no owner comment newer than the last session's start") | another session, which reads the ruling |
 | GitHub merges **exactly the head SHA that was checked** (`sha=` on the merge call) | another session |
 
 - **The head SHA:** a push between the check and the merge makes GitHub refuse the merge, rather
@@ -163,7 +164,8 @@ factoryctl merges an area's pull request only when **all** of these hold:
   Just before merging it reads the PR once more and re-applies the draft and `needs-decision`
   rules. A head forced away and back between two reads is not seen: the guard refuses force pushes
   (layer 4). An owner comment posted in the seconds between the last reading and the merge is not
-  seen either. A PR retargeted to another base is not found by the lookup, which filters on base
+  seen either; since 0.2.0 the driver looks at the comments once more when it marks the area built
+  and reports any owner comment not marked read in a notified `rulings_after_merge` event (R3-7). A PR retargeted to another base is not found by the lookup, which filters on base
   and head, and counts as no open PR.
 - **Renames** were an M39 review finding: a PR that moves a protected file elsewhere changes it as
   surely as one that edits it.
@@ -184,8 +186,9 @@ factoryctl merges an area's pull request only when **all** of these hold:
   repositories grants `checks: write` (a step `setup` prints).
 - **Rulings:** the owner posts rulings as comments on the area issue; a session reads them only when
   it starts ([m39-run-lessons](../reference/m39-run-lessons.md#rulings-and-timing)). The gate holds the
-  merge while a newer owner comment exists, so the next session applies it. *The owner* is the
-  account named in the config (`[gate] owner`).
+  merge until every owner comment is the same as one a finished session read, so the next session
+  applies it ([Rulings](#rulings) below). *The owner* is the account named in the config (`[gate]
+  owner`).
   The tokens belong to machine accounts, never the owner's (**Decided**, question 25): a session's
   own comment (the runbook has it post the PR's link on the issue) would otherwise count as a ruling
   and hold every merge, and a session could write rulings the next session follows. `run` refuses a
@@ -199,6 +202,82 @@ factoryctl merges an area's pull request only when **all** of these hold:
   (`github_error`). A failed merge call is followed, after one poll, by one more pass, so a merge
   that went through is found and marked rather than given a session. A PR found merged without the
   `built` label is labelled then (repaired) and logged as `area_built`.
+
+### Rulings
+
+**Decided (the owner, 2026-12-01; 0.2.0, Task 14).** 0.1.0 held a merge for an owner comment newer
+than the area's newest session log. Any session makes a log, so one that failed, was aborted or died
+with the driver counted as having read the rulings before it; the rule also compared the server's
+clock with GitHub's. And GitHub's docs say the Write role, and a token with Issues: write, can **edit
+and delete anyone's comments**: the driver's own token did both to the owner's comments on
+2026-12-01 ([github-notes](../reference/github-notes.md#comments-edits-and-deletions-2026-12-01)).
+So:
+
+1. **Only a session that finished can mark rulings read.** No times are compared: exact comments
+   are. A comment is the same only when its id, text, `lastEditedAt` and edit ids all match.
+2. **With a ruling unread, the session must also leave a receipt** ([03](03-build-model.md#after-a-session)).
+3. **GitHub's record of who made a change decides** (one read-only GraphQL query, the one exception
+   to REST, [02](02-approaches.md#calling-github)). The owner's own **edit** makes an unread ruling
+   and does not stop the run (`comments_updated`, notified once). A change to the owner's comment by
+   **anyone else, or by someone GitHub does not name,** stops the run before the next session or
+   merge (`comments_changed`), until the owner confirms it with `factoryctl accept comments`.
+4. **A recorded comment of the owner's that has gone stops the run, whoever deleted it:** GitHub kept
+   no event when the owner deleted their own comment (Step 0), and a missing event proves nothing.
+   To withdraw a ruling without a stop, the owner **edits** it to say so: an unread ruling like any
+   other.
+5. **Every unbuilt area is watched (decision 7).** The first session files every area's issue, so a
+   later area's issue, with a ruling on it, could be retitled and replaced before its area is
+   reached. Every unbuilt area's issue and its owner comments are recorded at the start of a run and
+   at every look, after failed sessions too; a recorded issue that is replaced, closed or no longer
+   the area's stops the run, at every look, whatever `run --from` names.
+6. **One issue per area (decision 17).** More than one issue matching an area, open or closed,
+   stops the run (`issue_ambiguous`) at every look and in the gate; the config refuses title
+   prefixes where one area's could begin another's ([05](05-configuration.md#validation-proposed)).
+
+The record is `comments.json` in the driver's state ([05](05-configuration.md#where-the-files-live)):
+
+| Found | Then |
+|---|---|
+| a new comment with no edits, or only the owner's | added, unread |
+| a recorded comment with new edits, all by the owner | the new version replaces it, **unread** |
+| an edit by anyone else or not named, not accepted, on a new **or** a recorded comment, even if the owner edited it afterwards | **stops** |
+| **a recorded comment is missing,** with or without a deletion event, whoever an event names | **stops** |
+| a deletion event, not accepted, of the owner's comment **or one whose author is not named**, by anyone else or not named, even if the comment was never recorded | **stops** |
+| any other deletion event, by itself (someone else's comment, or the owner as the one who deleted it) | nothing |
+| **unexplained:** a recorded comment differs with no new edit, or `lastEditedAt` is set with no edits | **stops** |
+| 100 edits or more, or fewer listed than `totalCount` | **stops**, and cannot be accepted: the owner posts a new comment, deletes that one, and accepts that it has gone |
+| another issue for the area (or none, once one is recorded), or the recorded one closed, retitled or gone | **stops** |
+
+- **When it is looked at:** every unbuilt area, each time: at the start of a run; in each area pass,
+  before anything else; just before each session is counted; and after **every** session, finished
+  or not. Every look that does not stop is saved before anything counts it or acts on it; a stop
+  found in any area wins over everything else in that look and saves nothing. A missing comment, an
+  unexplained change or an issue in doubt is read again twice, a minute apart, first (GitHub's answer
+  may be late); any other stop is at once. A re-read can be cut short by `stop abort` or a signal: it
+  saves nothing and the run obeys the stop.
+- **The stop** (`comments_changed`) names the area, the ids, what was found, who did it if known, and
+  `factoryctl accept comments <build> <area>`. An event names no comment, so the events and the
+  missing comments are listed apart, never matched; with no event it says that GitHub keeps none
+  when an author deletes their own comment.
+- **No `comments.json`:** every owner comment is unread, and every edit and deletion in GitHub's
+  history is checked. A file that cannot be read or saved stops the run for the owner.
+- **The gate** reads the comments itself on each poll, never writes the record, and merges only when
+  every owner comment is the same as one marked read (`ruling_unread` otherwise); whatever stops in
+  the table stops the gate too. `factoryctl rulings` uses the same comparison.
+
+**What this does not catch:**
+- A receipt cannot prove that the ruling was understood or followed, or that all the work was
+  committed. It does not cover the content repositories' pushes.
+- A changed or forged text that a session reads before the next look: the run stops before the next
+  session or merge, but that session has already followed it.
+- Anyone who can use the owner's own account. And it trusts GitHub's record (the edit history, the
+  deletion events) to be complete; GitHub keeps at most 100 edits of a comment.
+- An issue made, ruled on and replaced inside one session is never recorded (decision 7).
+- **A session that fakes a clean exit or a receipt on purpose (decision 9).** The session runs as
+  the same user as the wrapper, so it can write the final exit line, and its token can post a
+  receipt. Accepted: these checks catch honest failures (a crash, a limit, a lost login), not a
+  session set on cheating, which the gate's other checks and the owner's review still face. From
+  0.2.0, marking rulings read relies on the exit line's `exit 0`.
 
 ### 4. The guard (`factoryctl guard`, a Claude Code hook)
 
