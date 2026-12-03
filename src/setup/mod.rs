@@ -61,6 +61,8 @@ pub struct Values {
     pub labels: [String; 4],
     pub required_checks: Vec<String>,
     pub owner: String,
+    /// `[gate] session_account`: the sessions' machine account, whose receipts count.
+    pub session_account: String,
     pub plugins: Vec<String>,
     pub notify: Notice,
 }
@@ -135,6 +137,7 @@ impl Values {
             ],
             required_checks: vec![s("<check>")],
             owner: s("<owner-login>"),
+            session_account: s("<session-account-login>"),
             plugins: vec![s("<plugin>@<marketplace>")],
             notify: Notice::Placeholder,
         }
@@ -196,6 +199,7 @@ impl Values {
             ],
             required_checks: cfg.gate.required_checks.clone(),
             owner: cfg.gate.owner.clone(),
+            session_account: cfg.gate.session_account.clone(),
             plugins: cfg.plugins.clone(),
             notify: match &cfg.notify {
                 Notify::None => Notice::None,

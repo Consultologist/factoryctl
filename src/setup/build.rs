@@ -155,6 +155,10 @@ fn credentials_step(v: &Values) -> Step {
     lines.push(text(
         "Session token: Issues and Pull requests read and write; Contents and Metadata read.",
     ));
+    lines.push(text(&format!(
+        "The session token is the account {} (gate.session_account): its receipts for the owner's rulings count, no other's, and the build user's doctor checks the token answers with that login.",
+        v.session_account
+    )));
     lines.push(text(
         "Driver token: Contents, Issues and Pull requests read and write; Metadata read; Administration, Secrets and Actions read only.",
     ));
