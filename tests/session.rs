@@ -884,6 +884,131 @@ fn session_stop_rows() {
         SessionStop::Finished,
         true,
     ));
+    // The organisation's settings could not load (0.2.0, Task 13): with
+    // `forceRemoteSettingsRefresh`, Claude Code 2.1.330 exits 1 before any request, with this
+    // one line on stderr and no stream-json at all (tests/claude-api, rows `settings-500`,
+    // `settings-stall`). Only that ending, its first sentence at the start of a line, is an
+    // outage; a near miss, or the sentence in a session that started, changes nothing.
+    let refused = "Your organization requires remote managed settings to load, but they could not be loaded. Run `claude auth login` to re-authenticate, check your network connection, or contact your administrator.\n";
+    let alone = |line: &str| format!("factoryctl: ready\n{line}factoryctl: exit 1\n");
+    rows.push((
+        "the organisation's settings could not load".into(),
+        SessionReply::Exited(1),
+        alone(refused),
+        SessionStop::Service,
+        false,
+    ));
+    rows.push((
+        "the same, other advice after the sentence".into(),
+        SessionReply::Exited(1),
+        alone("Your organization requires remote managed settings to load, but they could not be loaded. Ask someone.\n"),
+        SessionStop::Service,
+        false,
+    ));
+    rows.push((
+        "the same, no exit line or ready line".into(),
+        SessionReply::Exited(1),
+        refused.to_string(),
+        SessionStop::Service,
+        false,
+    ));
+    for (name, line) in [
+        (
+            "the sentence cut short",
+            "Your organization requires remote managed settings to load.\n",
+        ),
+        (
+            "the sentence's first half only",
+            "Your organization requires remote managed settings to load, but\n",
+        ),
+        (
+            "the sentence in lower case",
+            "your organization requires remote managed settings to load, but they could not be loaded.\n",
+        ),
+        (
+            "the sentence spelt otherwise",
+            "Your organisation requires remote managed settings to load, but they could not be loaded.\n",
+        ),
+        ("the sentence indented", &format!("  {refused}")),
+        ("the sentence after a prefix", &format!("Error: {refused}")),
+        (
+            "another start-up failure",
+            "Error: could not read the managed settings\n",
+        ),
+        ("nothing at all", ""),
+    ] {
+        rows.push((
+            format!("near miss: {name}"),
+            SessionReply::Exited(1),
+            alone(line),
+            SessionStop::Other,
+            false,
+        ));
+    }
+    let near: Vec<(&str, SessionReply, String, SessionStop, bool)> = vec![
+        (
+            "the sentence, then a session that started",
+            SessionReply::Exited(1),
+            format!("factoryctl: ready\n{refused}{INIT}\nfactoryctl: exit 1\n"),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence in a session that worked and failed otherwise",
+            SessionReply::Exited(1),
+            logged(&(refused.to_string() + &work(1) + &failed("invalid_request"))),
+            SessionStop::Other,
+            true,
+        ),
+        (
+            "the sentence in a tool's result",
+            SessionReply::Exited(1),
+            format!(
+                "factoryctl: ready\n{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"content\":\"{}\"}}]}}}}\nfactoryctl: exit 1\n",
+                refused.trim_end().replace('`', "")
+            ),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, exit 2",
+            SessionReply::Exited(2),
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, exit 0",
+            SessionReply::Exited(0),
+            alone(refused),
+            SessionStop::Finished,
+            false,
+        ),
+        (
+            "the sentence, closed",
+            SessionReply::Closed,
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, late refused",
+            SessionReply::LateRefused("no".into()),
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+        (
+            "the sentence, interrupted",
+            SessionReply::Interrupted(Interrupt::Abort),
+            alone(refused),
+            SessionStop::Other,
+            false,
+        ),
+    ];
+    for (name, reply, log, want, worked) in near {
+        rows.push((name.into(), reply, log, want, worked));
+    }
     // An over-long line that does not start with `{` is skipped.
     rows.push((
         "an over-long stderr line, skipped".into(),

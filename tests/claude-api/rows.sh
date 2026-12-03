@@ -35,6 +35,17 @@ server_off() {
     if [ -n "$SERVER" ]; then kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null; SERVER=; fi
 }
 
+# forced <settings mode>: managed settings that require the organisation's settings to load
+# (`forceRemoteSettingsRefresh`, as `factoryctl init settings` writes it, 0.2.0 Task 13), and the
+# stand-in answering their fetch as <settings mode> (server.py); unforced undoes both.
+forced() {
+    install -d -m 0755 /etc/claude-code
+    printf '%s\n' '{"forceRemoteSettingsRefresh": true}' >/etc/claude-code/managed-settings.json
+    chmod 0644 /etc/claude-code/managed-settings.json
+    echo "$1" >/tmp/settings-mode
+}
+unforced() { rm -f /etc/claude-code/managed-settings.json /tmp/settings-mode; }
+
 # run_row <row> <limit seconds> <mode…> -- <env…>: one `claude -p` session.
 run_row() {
     local row=$1 limit=$2
@@ -144,6 +155,11 @@ for row in "$@"; do
     auth-status-ok) auth_status auth-status-ok "$FAKE_TOKEN" ;;
     auth-status-nonet) server_off; hosts_off; auth_status auth-status-nonet "$FAKE_TOKEN" ;;
     auth-status-notoken) auth_status auth-status-notoken '' ;;
+    settings-500) forced 500; run_row settings-500 180 ok --; unforced ;;
+    settings-401) forced 401; run_row settings-401 180 401 --; unforced ;;
+    settings-notoken) forced 404; TOKEN='' run_row settings-notoken 60 ok --; unforced ;;
+    settings-ok) forced 404; run_row settings-ok 60 ok --; unforced ;;
+    settings-stall) forced stall; run_row settings-stall 300 ok --; unforced ;;
     stdin-small) STDIN=/tmp/stdin-small.txt run_row stdin-small 60 ok -- ;;
     stdin-large) STDIN=/tmp/stdin-large.txt run_row stdin-large 60 ok -- ;;
     w1) run_row w1 100 weekly "$(soon)" overage_not_provisioned -- $W ;;

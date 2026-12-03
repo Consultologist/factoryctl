@@ -1,0 +1,6 @@
+mode: 401
+env: 
+exit: 1
+seconds: 0.3
+limit: 180
+claude processes left: 0

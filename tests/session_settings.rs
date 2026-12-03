@@ -275,6 +275,20 @@ fn check_refuses() {
             &["allowManagedHooksOnly must be true"],
         ),
         (
+            "forceRemoteSettingsRefresh missing",
+            Box::new(|_, d| {
+                edited(d, |v| {
+                    v.as_object_mut()
+                        .unwrap()
+                        .remove("forceRemoteSettingsRefresh");
+                })
+            }),
+            None,
+            false,
+            "etc/m39/managed-settings.json",
+            &["forceRemoteSettingsRefresh must be true"],
+        ),
+        (
             "another build's plugin enabled",
             Box::new(|_, d| edited(d, |v| v["enabledPlugins"]["other@m"] = json!(true))),
             None,

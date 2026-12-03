@@ -30,6 +30,7 @@ pub const GUARD_HOOK_KEYS: &[&str] = &["type", "command", "timeout", "onFailure"
 pub const ALLOWED_KEYS: &[&str] = &[
     "hooks",
     "allowManagedHooksOnly",
+    "forceRemoteSettingsRefresh",
     "autoMemoryEnabled",
     "syncClaudeAiPlugins",
     "disableClaudeAiConnectors",
@@ -256,6 +257,12 @@ pub fn managed_settings_problems(v: &Value, plugins: &BTreeSet<String>) -> Vec<S
         &mut out,
         "allowManagedHooksOnly",
         v.get("allowManagedHooksOnly"),
+        Value::Bool(true),
+    );
+    want(
+        &mut out,
+        "forceRemoteSettingsRefresh",
+        v.get("forceRemoteSettingsRefresh"),
         Value::Bool(true),
     );
     want(

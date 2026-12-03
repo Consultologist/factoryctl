@@ -55,6 +55,7 @@ const GOOD_MANAGED: &str = r#"{
     ]
   },
   "allowManagedHooksOnly": true,
+  "forceRemoteSettingsRefresh": true,
   "autoMemoryEnabled": false,
   "syncClaudeAiPlugins": false,
   "disableClaudeAiConnectors": true,
@@ -869,6 +870,36 @@ fn managed_mcp_unlisted_server_fails() {
         &out,
         "managed settings",
         &["allowedMcpServers", "slack", "github"],
+    );
+}
+
+#[test]
+fn managed_force_remote_settings_refresh_missing_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v.as_object_mut()
+            .unwrap()
+            .remove("forceRemoteSettingsRefresh");
+    });
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["forceRemoteSettingsRefresh", "true"],
+    );
+}
+
+#[test]
+fn managed_force_remote_settings_refresh_false_fails() {
+    let w = World::new();
+    w.managed(|v| {
+        v["forceRemoteSettingsRefresh"] = serde_json::json!(false);
+    });
+    let (out, _) = w.rows();
+    assert_fail(
+        &out,
+        "managed settings",
+        &["forceRemoteSettingsRefresh", "true"],
     );
 }
 

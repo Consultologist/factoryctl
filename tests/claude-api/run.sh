@@ -30,10 +30,10 @@ fi
 
 FAST=(ok weekly fivehour weekly-extra-off spend spend-alone 401 revoked notoken orgoff hold credit
     model after-ok after-weekly after-401 after-credit auth-status-ok auth-status-nonet auth-status-notoken
-    stdin-small stdin-large
+    stdin-small stdin-large settings-ok settings-500 settings-401 settings-notoken
     w1 w2 w3 w4 w5 w6 w7)
 SLOW_A=(busy 500 529)
-SLOW_B=(refused nodns)
+SLOW_B=(refused nodns settings-stall)
 SLOW_C=(after-500 after-drop)
 if [ $# -gt 0 ]; then ROWS=("$@"); else ROWS=("${FAST[@]}" "${SLOW_A[@]}" "${SLOW_B[@]}" "${SLOW_C[@]}"); fi
 
@@ -173,6 +173,14 @@ out = open(d + '/stdout.jsonl', encoding='utf-8', errors='replace').read()
 sys.exit(0 if block == 'say hello\n' + stdin and marker not in out else 1)
 PY2
 }
+# settings_refused <row>: Claude Code would not start without the organisation's settings: exit
+# 1, no request for a model, nothing on stdout (no stream-json at all), and its sentence at the
+# start of a line on stderr (factoryctl::session::SETTINGS_NOT_LOADED)
+settings_refused() {
+    exit_is "$1" 1 && ! grep -q '/v1/messages' "$OUT/$1/requests.log" && [ ! -s "$OUT/$1/stdout.jsonl" ] &&
+        grep -q '^Your organization requires remote managed settings to load, but they could not be loaded\.' \
+            "$OUT/$1/stderr.txt"
+}
 no_token_anywhere() { ! grep -rqF -e sk-ant-oat01-fake-token-for-the-stand-in "$OUT"; }
 
 L='UsageLimit \{ resets_at: Some\([0-9]+\), kind: "seven_day" \}'
@@ -206,6 +214,11 @@ for r in "${ROWS[@]}"; do
     auth-status-ok) row auth-status-ok "auth status, the service up" - logged_in auth-status-ok ;;
     auth-status-nonet) row auth-status-nonet "auth status, no network: still logged in (no request needed)" - logged_in auth-status-nonet ;;
     auth-status-notoken) row auth-status-notoken "auth status, no token: not logged in, exit 1" - logged_out auth-status-notoken ;;
+    settings-ok) row settings-ok "the organisation's settings required (Task 13), their fetch answered 404: the control" 'stop=Finished worked=true' quick_ok settings-ok ;;
+    settings-500) row settings-500 "the same, their fetch answered 500: an outage" 'stop=Service worked=false' settings_refused settings-500 ;;
+    settings-stall) row settings-stall "the same, their fetch never answered: an outage" 'stop=Service worked=false' settings_refused settings-stall ;;
+    settings-401) row settings-401 "the same, the token refused (401) at their fetch: the same ending, so an outage too" 'stop=Service worked=false' settings_refused settings-401 ;;
+    settings-notoken) row settings-notoken "the same, no token: no fetch, the usual ending" 'stop=Account \{ error: AuthenticationFailed \} worked=false' quick settings-notoken ;;
     stdin-small) row stdin-small "a file on stdin (Task 16): sent after the prompt and a newline, whole; not in the output" 'stop=Finished worked=true' stdin_sent stdin-small ;;
     stdin-large) row stdin-large "a 131072-byte file on stdin, the same" 'stop=Finished worked=true' stdin_sent stdin-large ;;
     esac

@@ -1,0 +1,2 @@
+1.0s GET /api/directory/server-urls
+1.0s POST /api/event_logging/v2/batch

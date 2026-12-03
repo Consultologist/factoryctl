@@ -45,7 +45,7 @@ running user's name or home, and fails the run.
 |---|---|
 | `run.sh` | the runner: the containers, then the checks, `PASS` or `FAIL` per row |
 | `rows.sh` | inside a container: the stand-in started, and each row's session |
-| `server.py` | the stand-in for `api.anthropic.com`: answers `/v1/messages` as `/tmp/mode` says |
+| `server.py` | the stand-in for `api.anthropic.com`: answers `/v1/messages` as `/tmp/mode` says, and the organisation's settings as `/tmp/settings-mode` says (404 when absent) |
 | `show.py` | prints the lines of a saved answer that decide (for reading the evidence) |
 | `evidence/` | the saved answers, by Claude Code version |
 
@@ -77,6 +77,10 @@ The first table: how each session ends, with Claude Code's default retries.
 | `after-…` | a turn of work (one Bash call), then the answer, a weekly limit, a 401, a 500, lost connections, a credit refusal | as above, with `worked` |
 | `auth-status-ok`, `auth-status-nonet` | `claude auth status`, the service up; no network at all | logged in (`oauth_token`) both times, exit 0 |
 | `auth-status-notoken` | `claude auth status` with no token | not logged in (`none`), exit 1 |
+| `settings-ok` | the managed settings require the organisation's settings to load (`forceRemoteSettingsRefresh`, Task 13); their fetch answered 404 (none) | `Finished` |
+| `settings-500`, `settings-stall` | the same; the fetch answered 500; it never answered | `Service`: exit 1, no request for a model, nothing on stdout, and the one stderr line starting `Your organization requires remote managed settings to load, but they could not be loaded.` |
+| `settings-401` | the same; the fetch answered 401 (the token refused) | `Service`, the same ending (so a refused token is read as an outage here) |
+| `settings-notoken` | the same, with no token: no fetch | `Account`, `authentication_failed`, as `notoken` |
 | `stdin-small`, `stdin-large` | the answer; the session has a file on its stdin, as factoryctl hands it the owner's rulings (Task 16): a short JSON body with escaped quotes, a `\n` and non-ASCII; one of 131072 bytes | `Finished`; a text block of the first request's user message is exactly the prompt, a newline, then the file; the file's text is not in the output |
 
 The second table: Claude Code's own wait, `CLAUDE_CODE_RETRY_WATCHDOG=1` (factoryctl does not set
@@ -96,6 +100,7 @@ it; docs/06).
 | Date | Claude Code | Result |
 |---|---|---|
 | 2026-12-03 | 2.1.330 (`claude-code_2.1.330-1`) | every row passed; see `evidence/2.1.330/` |
+| 2026-12-03 | 2.1.330, with Task 13's `settings-…` rows added | 43 of 43 passed; only the new rows' evidence was kept (the others' differed in times and ids only) |
 
 The server's version, 2.1.311, was not run: its package would have to be downloaded, which needs
 the owner's yes.

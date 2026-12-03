@@ -25,6 +25,7 @@ fn entries_to_add(plugins: &BTreeSet<String>) -> String {
     let v = json!({
         "hooks": {"PreToolUse": [guard_entry()]},
         "allowManagedHooksOnly": true,
+        "forceRemoteSettingsRefresh": true,
         "autoMemoryEnabled": false,
         "syncClaudeAiPlugins": false,
         "disableClaudeAiConnectors": true,
@@ -94,6 +95,11 @@ pub fn merge(old: Option<&str>, plugins: &BTreeSet<String>) -> Result<String, St
     *pre = kept;
     for (k, v) in [
         ("allowManagedHooksOnly", true),
+        // Claude Code honours a stored copy of the organisation's settings (any
+        // remote-settings.json the build user wrote, in any CLAUDE_CONFIG_DIR or HOME) until its
+        // fetch succeeds, its disableAllHooks included: a nested claude whose fetch fails would
+        // run without the guard. With this key it refuses to start instead (2.1.330, Task 13).
+        ("forceRemoteSettingsRefresh", true),
         ("autoMemoryEnabled", false),
         ("syncClaudeAiPlugins", false),
         ("disableClaudeAiConnectors", true),

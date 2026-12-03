@@ -37,6 +37,7 @@ fn without_r10_keys(v: &Value) -> Value {
     let root = v.as_object_mut().unwrap();
     for k in [
         "allowManagedHooksOnly",
+        "forceRemoteSettingsRefresh",
         "autoMemoryEnabled",
         "syncClaudeAiPlugins",
         "disableClaudeAiConnectors",

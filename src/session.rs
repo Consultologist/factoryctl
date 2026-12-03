@@ -1151,7 +1151,9 @@ pub enum SessionStop {
         kind: String,
     },
     /// The service failed or was unreachable (`server_error`, `overloaded`), or refused with a
-    /// `rate_limit` that is not the plan's limit (servers busy, extra usage in use).
+    /// `rate_limit` that is not the plan's limit (servers busy, extra usage in use); or Claude
+    /// Code would not start because the organisation's settings could not be loaded
+    /// ([`SETTINGS_NOT_LOADED`]).
     Service,
     /// An account error: the owner must act.
     Account { error: AccountError },
@@ -1176,13 +1178,22 @@ struct Turn {
     event: Option<serde_json::Value>,
 }
 
+/// The first sentence of the one line Claude Code prints, on stderr, when it will not start
+/// because the organisation's settings could not be loaded: their fetch failed, stalled or was
+/// refused, with `forceRemoteSettingsRefresh` in the managed settings (2.1.330, against
+/// `tests/claude-api/`, rows `settings-500`, `settings-stall`, `settings-401`). It exits 1
+/// before any request for a model, and prints no stream-json.
+pub const SETTINGS_NOT_LOADED: &str =
+    "Your organization requires remote managed settings to load, but they could not be loaded.";
+
 /// Why session `reply` ended, from its `log` ([`session_end`]'s `stop`).
 pub fn session_stop(reply: &SessionReply, log: &Path) -> SessionStop {
     session_end(reply, log).stop
 }
 
 /// Why a session ended, and whether it worked, from Claude Code's own events in its `log`
-/// (docs/04, "Why a session ended"). No message text is ever searched.
+/// (docs/04, "Why a session ended"). No message text is ever searched, apart from one ending
+/// that has no events: [`SETTINGS_NOT_LOADED`].
 ///
 /// `Exited(0)` is `Finished`; every other reply that is not `Exited` is `Other` (its log is still
 /// read for `worked`). A non-zero exit
@@ -1195,6 +1206,11 @@ pub fn session_stop(reply: &SessionReply, log: &Path) -> SessionStop {
 /// stderr and the exit line). A line that does, but is not a JSON object or is longer than
 /// [`MAX_LOG_LINE`], and a log that cannot be read, make it `Other`. The shapes are those Claude
 /// Code wrote against a stand-in for the service (`tests/claude-api/`, which reruns them).
+///
+/// `Exited(1)` with no line starting with `{` at all (Claude Code never started a session) and a
+/// line starting with [`SETTINGS_NOT_LOADED`] is `Service`: the organisation's settings could not
+/// be loaded, which `forceRemoteSettingsRefresh` makes an ending (0.2.0, Task 13). No tool can
+/// have run to write that line.
 pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
     let other = |worked| SessionEnd {
         stop: SessionStop::Other,
@@ -1223,6 +1239,9 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
     let mut last_turn: Option<Turn> = None;
     // The last `result`, and the turn that came before it.
     let mut last_result: Option<(serde_json::Value, Option<Turn>)> = None;
+    // Whether a line started with `{`, and whether one started with SETTINGS_NOT_LOADED.
+    let mut events = false;
+    let mut settings_not_loaded = false;
     loop {
         let line = match bounded_line(&mut reader) {
             LogLine::End => break,
@@ -1233,14 +1252,19 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
             LogLine::TooLong(first) => {
                 if first == Some(b'{') {
                     broken = true;
+                    events = true;
                 }
                 continue;
             }
             LogLine::Line(l) => l,
         };
         if line.first() != Some(&b'{') {
+            if line.starts_with(SETTINGS_NOT_LOADED.as_bytes()) {
+                settings_not_loaded = true;
+            }
             continue;
         }
+        events = true;
         let Ok(serde_json::Value::Object(object)) = serde_json::from_slice(&line) else {
             broken = true;
             continue;
@@ -1281,6 +1305,12 @@ pub fn session_end(reply: &SessionReply, log: &Path) -> SessionEnd {
     }
     if broken {
         return other(worked);
+    }
+    if code == Some(1) && !events && settings_not_loaded {
+        return SessionEnd {
+            stop: SessionStop::Service,
+            worked,
+        };
     }
     let Some((result, turn)) = last_result else {
         return other(worked);

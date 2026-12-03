@@ -3,7 +3,8 @@
 # by rows.sh. Started from the 2026-12-01 probe's server. Its replies are made up, apart from the
 # shape of a real plan limit (the unified rate-limit headers), which two M39 logs showed.
 #
-# /tmp/mode: `[after1] <kind> [<reset> [<overage-disabled-reason>]]`. With `after1`, the first
+# /tmp/mode: `[after1] <kind> [<reset> [<overage-disabled-reason>]]`; /tmp/settings-mode, if
+# there, how the organisation's settings are answered (see do_GET). With `after1`, the first
 # request of the row is answered with one Bash tool call (a turn of work), the rest as <kind>.
 # Every request is logged to /tmp/requests.log (time, path, kind, the model asked for); for the
 # stdin rows the one text block that holds the stdin goes to /tmp/stdin-block-<n>.txt. The token
@@ -82,7 +83,26 @@ class H(BaseHTTPRequestHandler):
         self.send(code, {'type': 'error', 'error': {'type': typ, 'message': msg}, 'request_id': 'req_fake'}, headers)
 
     def do_GET(self):
-        log('GET ' + self.path.split('?')[0])
+        p = self.path.split('?')[0]
+        # The organisation's settings (/api/claude_code/settings, and policy_limits read with
+        # them): 404, as for an account without any, unless /tmp/settings-mode says `500`, `401`
+        # or `stall` (an answer that never comes).
+        try:
+            with open('/tmp/settings-mode') as f:
+                sm = f.read().strip()
+        except FileNotFoundError:
+            sm = '404'
+        if p not in ('/api/claude_code/settings', '/api/claude_code/policy_limits'):
+            sm = '404'
+        log('GET ' + p + ('' if sm == '404' else ' settings-mode=' + sm))
+        if sm == '500':
+            return self.err(500, 'api_error', 'Internal server error')
+        if sm == '401':
+            return self.err(401, 'authentication_error', 'Invalid bearer token')
+        if sm == 'stall':
+            time.sleep(300)
+            self.close_connection = True
+            return
         self.send(404, {'type': 'error', 'error': {'type': 'not_found_error', 'message': 'x'}})
 
     def do_POST(self):

@@ -1,0 +1,4 @@
+0.7s GET /api/claude_code/settings settings-mode=401
+0.7s GET /api/claude_code/policy_limits settings-mode=401
+0.7s GET /api/claude_code/settings settings-mode=401
+0.8s POST /api/event_logging/v2/batch
