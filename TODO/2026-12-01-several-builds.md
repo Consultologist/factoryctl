@@ -57,6 +57,13 @@ rules, and answers each finding below before it does.
 - **E5:** even a valid new config changed running builds (the guard loaded them all).
 - **E6:** a fine-grained token covers one owner only.
 - **E7:** restarting `user@` stops every build of a shared driver user.
+- **The guard's build name (0.2.0's final review, M3):** the guard applies the config named by
+  `FACTORYCTL_BUILD`, which the session unit sets. A session that writes `env.FACTORYCTL_BUILD` into
+  its home's `~/.claude/settings.json` (if Claude Code reloads it, or for a nested `claude`) changes
+  the build the guard applies. Harmless with one config per server (any other name refuses
+  everything); with several builds it would let a session be guarded by another build's rules. Before
+  several builds return: pin the variable in the build's managed settings `env` (managed outranks the
+  user's; *to verify*), or derive the build from the mounted settings file instead.
 
 ## Test rows from the earlier Task 8 plan (several builds, decided 2026-11-30, then moved here)
 
