@@ -129,7 +129,7 @@ fn full_check(v: &Values) -> Step {
             text(&format!("As {d} (machinectl shell {d}@):", d = v.driver)),
             cmd(format!("factoryctl run background {n}")),
             text(
-                "Every row passes but session service, which waits for the first session to apply step 13's accept; run doctor again after the first session.",
+                "Every row passes but session service, which waits for the first session to apply the accept of the step \"The template, and its first baseline\"; run doctor again after the first session.",
             ),
         ],
         check: Check::Not("this is the check".to_string()),
@@ -307,5 +307,29 @@ mod tests {
         assert!(s.lines.contains(&Line::Text(
             "As driver (machinectl shell driver@):".to_string()
         )));
+    }
+
+    /// The template step's number depends on whether the caches step is printed, so the full
+    /// check names it by its title, never by a number.
+    #[test]
+    fn full_check_names_the_template_step_by_title() {
+        let s = full_check(&fixture_values());
+        let texts: Vec<&str> = s
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let all = texts.join("\n");
+        assert!(
+            all.contains("\"The template, and its first baseline\""),
+            "{all}"
+        );
+        assert!(
+            !regex::Regex::new(r"step \d").unwrap().is_match(&all),
+            "{all}"
+        );
     }
 }

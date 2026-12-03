@@ -334,7 +334,8 @@ changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats them.
    writable by group or others), name it in `[home] playwright_browsers_path`, and step 9 writes it
    into the session's unit as `PLAYWRIGHT_BROWSERS_PATH`. `doctor`'s `playwright browsers` row checks
    it.
-7. **Trim the template** (setup's template step, 13): as the driver user, `factoryctl stage config
+7. **Trim the template** (setup's step "The template, and its first baseline", 12, or 13 when
+   the caches step is printed): as the driver user, `factoryctl stage config
    <build>`, then in the staged copy leave in `.claude/settings.json` only `model` (a string), with no
    `env` and no `enabledPlugins` (the build's managed settings enable `[guard] plugins`); in
    `.claude.json` only `hasCompletedOnboarding` and `projects.<checkout>.hasTrustDialogAccepted`;
@@ -346,8 +347,10 @@ changelog entry (`/usr/share/doc/factoryctl/changelog.Debian.gz`) repeats them.
    is one of the versions it was tested with (`factoryctl version` lists them; the `claude_version`
    stop names the `sudo apt install claude-code=<version>` and `sudo apt-mark hold claude-code` to
    run). Remove `/usr/local/bin/claude` (`sudo rm`) if 0.1.0's step put a copy there and nothing
-   else uses it: the session's `PATH` puts `/usr/local/bin` first. Never name `claude-code` in `apt
-   install` or `apt upgrade` without `=<version>`: that upgrades it and drops the hold.
+   else uses it: the session's `PATH` puts `/usr/local/bin` first. Naming `claude-code` in `apt
+   install` or `apt upgrade`, with or without `=<version>`, asks once and then changes it and drops
+   the hold (seen in a container, 2026-12-03): never name it without `=<version>` of a listed
+   version, and after any deliberate change hold it again, `sudo apt-mark hold claude-code`.
 9. **Each build's managed settings, then its units**, in that order (below): `sudo factoryctl init
    settings <build>`, which writes the build's own managed settings, now with
    `forceRemoteSettingsRefresh: true` (`doctor`'s `managed settings` row fails until it is run);

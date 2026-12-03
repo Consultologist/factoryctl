@@ -636,9 +636,11 @@ the key's expiry date**: an expired key stops every commit, and so the build.
   then `sudo apt install claude-code=<apt version>` of the newest version `factoryctl version`
   lists, and `sudo apt-mark hold claude-code`. The package puts the compiled binary at
   `/usr/bin/claude`, root's, and does not update itself. **Never run `apt install claude-code` or
-  `apt upgrade claude-code` without `=<version>`:** naming a held package upgrades it after one
-  question and drops the hold, while a plain `apt upgrade` leaves it (seen in a container, apt
-  3.2.1, 2026-12-03, [notes](../reference/claude-code-notes.md)). A newer Claude Code runs only
+  `apt upgrade claude-code` without `=<version>`:** naming a held package, with or without
+  `=<version>`, changes it after one question and drops the hold, while a plain `apt upgrade`
+  leaves it (seen in a container, apt 3.2.1, 2026-12-03,
+  [notes](../reference/claude-code-notes.md)); after any deliberate change, hold it again with
+  `sudo apt-mark hold claude-code`. A newer Claude Code runs only
   with a factoryctl release that lists it; `run`, `doctor` and the driver before every session
   refuse any other, naming the commands. Remove a copy left at `/usr/local/bin/claude` by 0.1.0's
   step (`doctor`'s `tools` row shows a `!`): the session's `PATH` finds it first.

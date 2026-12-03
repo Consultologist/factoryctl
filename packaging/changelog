@@ -43,10 +43,12 @@ factoryctl (0.2.0-1) unstable; urgency=medium
       projects.<checkout>.hasTrustDialogAccepted.
     - Install the tested Claude Code from Anthropic's apt package and hold
       it (setup's step 7): sudo apt install claude-code=2.1.330-1, then
-      sudo apt-mark hold claude-code. Never name claude-code in apt install
-      or apt upgrade without =<version>: that upgrades it and drops the
-      hold. sudo rm /usr/local/bin/claude if 0.1.0's step put a copy there
-      and nothing else uses it.
+      sudo apt-mark hold claude-code. Naming claude-code in apt install or
+      apt upgrade, with or without =<version>, asks once, then changes it
+      and drops the hold: never name it without =<version> of a listed
+      version, and after any deliberate change hold it again (sudo
+      apt-mark hold claude-code). sudo rm /usr/local/bin/claude if 0.1.0's
+      step put a copy there and nothing else uses it.
     - sudo factoryctl init settings <build>: it rewrites the build's managed
       settings, now with forceRemoteSettingsRefresh: true; doctor's managed
       settings row fails until then. Then sudo factoryctl init units
