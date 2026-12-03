@@ -973,7 +973,11 @@ its GitHub token or a deploy key failed. So the step after every session
 ([03](03-build-model.md#after-a-session)) begins with a check of the sessions' logins, before
 anything is marked read, merged, or another session starts: the build user must have no process,
 as before a session, and then the driver sends the `doctor` request above (a new unit with fresh
-copies of the same credentials, never in a session's home). A pending accept request goes with it,
+copies of the same credentials, never in a session's home). **After a session that never started
+because the organisation's settings could not be loaded** (`SETTINGS_NOT_LOADED`, [Why a session
+ended](#why-a-session-ended)), only the process check is made, and the outage's capped wait
+follows (0.2.0, Task 13, fix round 1): that `doctor` would meet the same failing fetch, and its
+`organisation policy` row, unclear three times, would stop the run within minutes. A pending accept request goes with it,
 as with a session start (decision 16): its `accepted <nonce>` first line is spent exactly as a
 session's is (the nonce matched: `config_accepted`, and the staged copy is removed; a mismatch stops
 for the owner). Each row's word is read:

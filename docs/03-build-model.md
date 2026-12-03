@@ -136,10 +136,18 @@ the integration branch into `main`.
    (`forceRemoteSettingsRefresh`, [06](06-safety.md#5-the-sessions-read-only-trusted-settings)), so
    when that fetch fails or stalls a session exits 1 before any request (after about 17 s on a 500,
    80 s on a fetch that never answers, Claude Code 2.1.330), with no result line. It is read as an
-   outage (`service`): no work, so not counted, and the fallback wait. A token refused at that fetch
-   (a 401 from the stand-in) ends the same way, after under a second, so with the key a revoked
-   token is likely waited out as an outage within the cap, not stopped as `authentication_failed`
-   (what the real service answers a revoked token there is *to verify*)
+   outage (`service`): no work, so not counted, and the fallback wait. **The step after such a
+   session skips its login check's `doctor` request** (the process check still runs): that
+   `doctor`'s `claude doctor` would meet the same failing fetch, write nothing, and leave
+   `organisation policy` unclear, and three unclear checks would stop the run in about three
+   minutes instead of waiting (fix round 1, 2026-12-03; [04](04-commands.md#the-login-check)). So
+   each such session is followed by the fallback wait, charged to the area's cap, and once the cap
+   is used up the run ends `wait_used_up` (exit 4), as for any outage. **A revoked token ends the
+   same way:** a token refused at that fetch (a 401 from the stand-in) gives the same line, after
+   0.3 s, so a revoked or expired Claude token is waited out up to `limit_wait_hours` and then
+   stops at the cap (`wait_used_up`), not on the second `authentication_failed`; the owner learns
+   of it from the wait notice and the cap's stop, which do not name the token. What the real service
+   answers a revoked token at that fetch is *to verify*
    ([04](04-commands.md#why-a-session-ended)).
 
 ## After a session

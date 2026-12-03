@@ -582,9 +582,22 @@ connection, for example; not tried against the real service). So the managed set
 **`forceRemoteSettingsRefresh: true`**: Claude Code then exits 1 before any request when the fetch
 fails or stalls, the stored copy never used. `init settings` writes it, and `doctor`'s `managed
 settings` row, the root step and the wrapper require it. **The cost:** an outage of that fetch ends
-every session at once (exit 1, no result line); the driver reads that ending as an outage, waited
-out within the area's cap ([03](03-build-model.md), point 4;
-[04](04-commands.md#why-a-session-ended)). **A session's own `~/.claude/settings.json`** (Task 12's
+every session at once (exit 1, no result line); the driver reads that ending as an outage, skips
+the login check's `doctor` after it, and waits it out within the area's cap, then stops at the cap
+(`wait_used_up`) ([03](03-build-model.md), point 4; [04](04-commands.md#why-a-session-ended)). A
+revoked Claude token gives the same ending, so it too is waited out up to the cap rather than
+stopped as `authentication_failed`. **A session cannot use this to turn its failure into a free
+wait:** no session ran to make it (Claude Code exits before any tool), and the fetch's failure at
+the next session's start would need something outside the session to make it fail (a persistent
+bind, say, which the root step fingerprints); even then the waits are charged to the cap, and each
+such session gives back its count only within it (review Minor 4). The build user's `doctor` under
+the key was checked against the stand-in the same day: `claude auth status` passes whatever the
+fetch answers (it needs no settings), and `claude doctor` writes `{}` and a fresh time on a 404
+(the row passes) and nothing on a 500 (exit 1 after about 17 s; the row is unclear, never a
+pass) ([notes](../reference/claude-code-notes.md#the-pre-release-checks-on-21330-2026-12-03-020-task-13)).
+An older race was found on the way, with or without the key: `claude auth status`, run first in the
+same home, may leave `remote-settings.json` there, which fails the row (open in
+[10](10-open-questions.md)). **A session's own `~/.claude/settings.json`** (Task 12's
 M5, a session writing it mid-session) **cannot turn managed hooks off**: checked the same day, its
 `disableAllHooks`, `allowManagedHooksOnly: false` and `hooks` were all ignored, and only its `model`
 was used, which `--setting-sources user` allows anyway. The variables

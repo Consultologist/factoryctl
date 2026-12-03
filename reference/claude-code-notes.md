@@ -342,7 +342,7 @@ file, never printed); the rest ran offline against the stand-in for `api.anthrop
   enable-linger` cannot reach the system bus. A signed commit works. Rulings on stdin (7769 bytes)
   reach the model whole. Outside a session, `/etc/claude-code` holds no factoryctl hook.
 - **The stand-in's rows:** all 38 rows of `tests/claude-api/` pass (2.1.330, apt 2.1.330-1); with
-  the `settings-…` rows below added, 43 of 43.
+  the `settings-…` and `doctor-…` rows below added, 48 of 48 (fix round 1).
 - **`COMMENTS_QUERY`** (gh 2.46.0): it read 231 comments in 3 pages, equal to REST; the history
   test issue read as recorded; no errors; about 1 point per 6 calls. Deletion events and edit
   histories past 100 could not be tried (*to verify*, fctest).
@@ -385,6 +385,32 @@ exit 1, no JSON line and a line starting with that line's first sentence as an o
 (`SETTINGS_NOT_LOADED`, [04](../docs/04-commands.md#why-a-session-ended)). A refused token ends the
 same way, so with the key a revoked token is read as an outage too; what the real service answers a
 revoked token at that fetch is *to verify*.
+
+**The build user's `doctor` under the key** (rows `doctor-…`, run as `src/service/wrapper.rs` runs
+them: from `/`, stdin `/dev/null`, the token and the system `PATH`, the managed settings holding
+only the key; read with factoryctl's own `claude_logged_in` and `organisation_policy_after`):
+
+| Call | Settings fetch | What it did | factoryctl's row |
+|---|---|---|---|
+| `claude auth status` | 404 | exit 0 in 0.3 s, `loggedIn: true`, `authMethod: oauth_token`, `apiProvider: firstParty`; it fetched the settings and wrote `remote-settings.json` | `claude login` passes |
+| `claude auth status` | 500 | the same answer, exit 0 in 0.3 s; it fetched, nothing written | `claude login` passes |
+| `claude doctor` (no key: the control) | 404 | exit 0 in 0.4 s; `remote-settings.json` `{}` and a fresh `.synced-at` | `organisation policy` passes |
+| `claude doctor` | 404 | the same, exit 0 in 0.4 to 0.9 s, 12 of 12 repeated runs (in a home holding a stale `.claude.json.lock`, left by an earlier `claude auth status` whose fetch got a 500, it wrote neither file, key or not: a test artifact, since the doctor's home is fresh) | passes |
+| `claude doctor` | 500 | exit 1 after 16 to 19 s (under the row's 30 s), the same stderr line, nothing written | unclear |
+
+So the key does not stop the doctor's own calls from working when the service answers, and a failed
+fetch never passes the row.
+
+**Found on the way, not caused by the key:** `claude auth status` also fetches the organisation's
+settings, and in the same home it may leave `~/.claude/remote-settings.json` behind (no
+`.synced-at`): 8 of 12 runs without the key, 4 of 12 with it, against the stand-in. The doctor runs
+`claude auth status` and then `claude doctor` in the same home (the unit's `HOME`), and the
+`organisation policy` row requires that neither file be there before `claude doctor` runs, so on
+such a run the row **fails** and the login check stops the run (`session_login`). Not seen with
+the real service (row 13 and the checks' doctor runs passed), where the fetch may take longer
+than `auth status`; *to verify*, and a fix is for the owner (open in
+[10](../docs/10-open-questions.md)). `claude doctor`'s line still says nothing reliable ("Managed settings
+(remote): none configured for this organization" on a 404).
 
 ## Anthropic's apt repository, and a held `claude-code`, 2026-12-03 (0.2.0, Task 13)
 
