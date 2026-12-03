@@ -1491,7 +1491,9 @@ fn signing(r: &dyn Runner, git: &str, b: &mut Budget) -> Option<Found> {
 /// with the build's Claude token and `home` as `HOME`, then the files its fetch wrote judged by
 /// [`org_policy`](crate::service::org_policy); its output is never read. Either file there before
 /// fails without running it. A run that times out, cannot start or is not run for the budget is
-/// `unclear`; any other result but the pass is `failed`.
+/// `unclear`, and so is one (any exit) after which neither file was written: the fetch did not
+/// happen, an outage the driver waits out. Anything written but wrong, and a failed exit with
+/// files written, is `failed`; never `unreachable`.
 fn organisation_policy(
     r: &dyn Runner,
     tools: &Tools,
@@ -1500,16 +1502,20 @@ fn organisation_policy(
     creds: &str,
     b: &mut Budget,
 ) -> Row {
-    use crate::service::org_policy::{Finding, absent_before, judge_files, now_ms};
+    use crate::service::org_policy::{Finding, absent_before, judge_files, now_ms, written};
     let fix = format!(
         "a Team or Enterprise organisation's policy may be in force for the sessions' token (the \
          credential {CLAUDE_TOKEN_ID}, {creds}/{CLAUDE_TOKEN_ID}), and it would outrank the \
          build's managed settings; or Claude Code's fetch of it did not finish while `claude \
          doctor` ran. A Max or Pro account's token from `claude setup-token` brings none"
     );
+    let not_fetched = "the organisation policy fetch did not happen while `claude doctor` ran: \
+         neither ~/.claude/remote-settings.json nor its .synced-at was written (no network, or \
+         Claude Code's service did not answer); the check runs again";
     let found = |f: Finding| match f {
         Finding::Fails(what) => (DoctorRowReason::Failed, format!("{what}. {fix}")),
         Finding::CannotCheck(why) => (DoctorRowReason::Unclear, why),
+        Finding::NothingWritten => (DoctorRowReason::Unclear, not_fetched.to_string()),
     };
     absent_before(home).map_err(found)?;
     let clock = || {
@@ -1529,15 +1535,18 @@ fn organisation_policy(
         &env,
         ORG_POLICY_TIMEOUT,
     );
-    match got {
-        Some(Step::Ran(0, _)) => {}
-        Some(Step::Ran(code, _)) => {
-            return Err((
-                DoctorRowReason::Failed,
-                format!("claude doctor exited {code}. {fix}"),
-            ));
-        }
+    // Ran, whatever its exit: nothing written is `unclear` (an outage is waited out, Task 15);
+    // anything written is judged, and a failed exit with files written fails.
+    let code = match got {
+        Some(Step::Ran(code, _)) => code,
         other => return Err(unfinished(other, DoctorRowReason::Unclear)),
+    };
+    written(home).map_err(found)?;
+    if code != 0 {
+        return Err((
+            DoctorRowReason::Failed,
+            format!("claude doctor exited {code}. {fix}"),
+        ));
     }
     let now = now_ms().ok_or_else(clock)?;
     judge_files(home, before, now).map_err(found)

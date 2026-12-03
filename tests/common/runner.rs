@@ -58,6 +58,10 @@ pub enum Org {
     SettingsDir,
     /// `remote-settings.json` an empty object padded with spaces past 64 KiB.
     SettingsBig,
+    /// No `~/.claude` at all.
+    NoFolder,
+    /// `~/.claude` a link to a folder holding `{}` and the time now.
+    ClaudeLink,
 }
 
 /// The milliseconds since the epoch, now.
@@ -71,6 +75,22 @@ pub fn now_ms() -> i64 {
 /// Leaves what `org` says in `<home>/.claude/`.
 pub fn leave_org(home: &Path, org: Org) {
     let dir = home.join(".claude");
+    match org {
+        Org::NoFolder => return,
+        Org::ClaudeLink => {
+            let real = home.join("elsewhere");
+            fs::create_dir_all(&real).unwrap();
+            fs::write(real.join("remote-settings.json"), "{}").unwrap();
+            fs::write(
+                real.join("remote-settings.json.synced-at"),
+                now_ms().to_string(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("elsewhere", &dir).unwrap();
+            return;
+        }
+        _ => {}
+    }
     fs::create_dir_all(&dir).unwrap();
     let settings = dir.join("remote-settings.json");
     let synced = dir.join("remote-settings.json.synced-at");
@@ -104,6 +124,7 @@ pub fn leave_org(home: &Path, org: Org) {
             (None, Some(now))
         }
         Org::SettingsBig => (Some(format!("{{{}}}", " ".repeat(70 * 1024))), Some(now)),
+        Org::NoFolder | Org::ClaudeLink => (None, None),
     };
     if let Some(s) = s {
         fs::write(&settings, s).unwrap();

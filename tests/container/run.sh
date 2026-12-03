@@ -1025,8 +1025,8 @@ check "OP2. a non-empty object: [failed], named, its content not printed" \
 check "OP2. the fix names a Team or Enterprise policy, an unfinished fetch and claude setup-token" \
     sh -c "grep -F '✗ organisation policy' '$WORK/org-object.out' | grep -F 'Team or Enterprise' | grep -F 'did not finish' | grep -qF 'claude setup-token'"
 org_row none org-none
-check "OP3. no file, the line saying Loaded: [failed], the file missing" \
-    has org-none "✗ organisation policy [failed]: ~/.claude/remote-settings.json is missing"
+check "OP3. nothing written, the line saying Loaded: [unclear], the fetch did not happen (an outage, waited out), no policy named" \
+    sh -c "grep -qF '✗ organisation policy [unclear]: the organisation policy fetch did not happen' '$WORK/org-none.out' && ! grep -F '✗ organisation policy' '$WORK/org-none.out' | grep -qF 'Team or Enterprise'"
 org_row stale org-stale
 check "OP4. a time an hour old: [failed]" \
     has org-stale "✗ organisation policy [failed]: ~/.claude/remote-settings.json.synced-at holds a time from before claude doctor ran"

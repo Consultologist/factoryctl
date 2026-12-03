@@ -1190,14 +1190,40 @@ fn organisation_policy_rows() {
             Ans::Org(Org::SyncedOffset(50_000), 0, ""),
             None,
         ),
+        // Fix round 1: nothing written (any exit) is an outage, unclear; never a pass.
         (
             "the line saying loaded, no file",
             Ans::Org(Org::Nothing, 0, LOADED),
-            Some("[failed]: "),
+            Some("[unclear]: the organisation policy fetch did not happen"),
         ),
         (
             "no file",
             Ans::Org(Org::Nothing, 0, CHECKING),
+            Some("[unclear]: the organisation policy fetch did not happen"),
+        ),
+        (
+            "no file, exit 1",
+            Ans::Org(Org::Nothing, 1, ""),
+            Some("[unclear]: the organisation policy fetch did not happen"),
+        ),
+        (
+            "no ~/.claude at all, exit 0",
+            Ans::Org(Org::NoFolder, 0, ""),
+            Some("[unclear]: the organisation policy fetch did not happen"),
+        ),
+        (
+            "no ~/.claude at all, exit 1",
+            Ans::Org(Org::NoFolder, 1, ""),
+            Some("[unclear]: the organisation policy fetch did not happen"),
+        ),
+        (
+            "~/.claude a link",
+            Ans::Org(Org::ClaudeLink, 0, ""),
+            Some("[failed]: ~/.claude is not a folder"),
+        ),
+        (
+            "only the settings, exit 1",
+            Ans::Org(Org::OnlySettings, 1, ""),
             Some("[failed]: "),
         ),
         (
@@ -1258,12 +1284,12 @@ fn organisation_policy_rows() {
         (
             "only the settings",
             Ans::Org(Org::OnlySettings, 0, ""),
-            Some("[failed]: "),
+            Some("[failed]: ~/.claude/remote-settings.json.synced-at is missing"),
         ),
         (
             "only the time",
             Ans::Org(Org::OnlySynced, 0, ""),
-            Some("[failed]: "),
+            Some("[failed]: ~/.claude/remote-settings.json is missing"),
         ),
         (
             "a stale time",
@@ -1353,6 +1379,13 @@ fn organisation_policy_rows() {
         };
         if !ok {
             bad.push(format!("{name}: exit {code}, {line:?}"));
+        }
+        // An unclear row never says a policy is in force; a failed one always says it may be.
+        if line.contains("[unclear]") && line.contains("Team or Enterprise") {
+            bad.push(format!("{name}: unclear names a policy: {line}"));
+        }
+        if line.contains("[failed]") && !line.contains("Team or Enterprise") {
+            bad.push(format!("{name}: failed without the fix: {line}"));
         }
         // Never the files' contents, never the token.
         if out.contains("hooks") || out.contains("\"x\"") || out.contains(CLAUDE_TOKEN) {

@@ -556,9 +556,14 @@ and `~/.claude/remote-settings.json.synced-at` as a time from that run, neither 
 (**Decided**, the owner, 2026-12-02, option A; the rule in full in
 [04](04-commands.md#factoryctl-session)). `claude doctor`'s own lines are not read: in a one-shot
 run with a Max account's token its remote-settings line stayed `checking…` even after the fetch had
-completed (Claude Code 2.1.330, [notes](../reference/claude-code-notes.md)). A fetch that has not
-finished when `claude doctor` exits fails the row as a policy does, and the run stops for the owner:
-the row never waits or tries again, so it never passes on what it could not see.
+completed (Claude Code 2.1.330, [notes](../reference/claude-code-notes.md)). The row never waits
+or tries again, so it never passes on what it could not see. When `claude doctor` wrote neither file,
+the fetch did not happen (no network, or the service did not answer): the row is `unclear`, and the
+driver treats it as Task 15 treats an outage (waited out within the cap, three in a row a stop).
+Anything written but not exactly `{}` and a fresh time fails, and the run stops for the owner.
+What Claude Code 2.1.330 writes after a fetch that fails (no network, an invalid token) is *to
+verify* before the release (Task 13), so whether such a fetch can leave files that pass is not yet
+known.
 Managed hooks fire under `--setting-sources user`: **tested** (2026-11-22, Claude Code 2.1.330, in a
 container with a managed settings file), and they still fired with `disableAllHooks: true` in the
 user's own settings.

@@ -14,7 +14,7 @@
 //!   (fetch in progress; re-run in a moment)`, writes `~/.claude/remote-settings.json` as `{}` and
 //!   `~/.claude/remote-settings.json.synced-at` as the time in milliseconds, and exits 0. The word
 //!   in `/etc/stub-claude-doctor` (root's, written by `run.sh`) changes that: `object` writes
-//!   `{"x":1}`; `none` writes neither file and prints `Organization policy: Loaded from
+//!   `{"x":1}`; `none` writes neither file (a fetch that did not happen) and prints `Organization policy: Loaded from
 //!   api.anthropic.com`; `stale` writes a time an hour old; `link` makes `remote-settings.json` a
 //!   link to a file holding `{}`.
 //! - Otherwise, as a session: prints a stream-json `init` line with its user id, user and folder;

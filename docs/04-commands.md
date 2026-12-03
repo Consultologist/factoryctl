@@ -827,15 +827,21 @@ server refused or had revoked, and `doctor` sends no request of its own, which w
 allowance; only a session's own request shows a refused token); `organisation policy` (0.2.0, Task
 7, decision 19: **Decided**, the owner, 2026-12-02, option A) right after it: `claude doctor` 30 s,
 with the same token as `CLAUDE_CODE_OAUTH_TOKEN` and the doctor's own fresh home as `HOME`, then the
-two files Claude Code's fetch of the organisation's settings writes there. The row passes only when
+two files Claude Code's fetch of the organisation's settings writes there. When `claude doctor` ran
+(whatever its exit) and wrote neither file (nor `~/.claude`), the fetch did not happen (no network,
+or the service did not answer): the row is `unclear`, never `unreachable`, its text saying so and
+naming no policy, so the login check waits as for an outage (with another row `unreachable`, the
+capped wait; alone, again a minute apart, the third in a row a stop). The row passes only when
 neither `~/.claude/remote-settings.json` nor `~/.claude/remote-settings.json.synced-at` was there
 before `claude doctor` ran (otherwise it fails without running it), `claude doctor` exited 0, and
-afterwards `remote-settings.json` is a regular file (not a link), at most 64 KiB, that is exactly an
+afterwards `~/.claude` is a real folder (not a link), `remote-settings.json` is a regular file (not a link), at most 64 KiB, that is exactly an
 empty JSON object (whitespace around it allowed; `null`, `[]`, an object with any key or invalid JSON
 fail) and `remote-settings.json.synced-at` is a regular file, at most 64 KiB, holding one decimal
 integer (whitespace around it allowed), a time in milliseconds no earlier than 1 s before
 `claude doctor` was started and no later than a minute after the check. Its timeout and a `claude
-doctor` that cannot run are `unclear`; anything else is `failed`, whose fix says a Team or Enterprise
+doctor` that cannot run are `unclear`; anything else written but wrong (only one of the two files, a
+non-empty object, invalid JSON, a link, a time out of the window, or a failed exit with files
+written) is `failed`, whose fix says a Team or Enterprise
 organisation's policy may be in force for the sessions' token, or the fetch did not finish, and
 names `claude setup-token` for a Max or Pro account's token. `claude doctor`'s own lines are never
 read: its `Managed settings (remote)` line stayed `checking… (fetch in progress; re-run in a
@@ -961,7 +967,7 @@ for the owner). Each row's word is read:
 | `gh login` | `gh`'s `rejected` | `unreachable` or `busy`; its timeout | another login than `session_account` | anything else |
 | `deploy key <repo>` | `Permission denied (publickey` (seen) | exit 255 with a known connection failure (`Could not resolve hostname` and `Connection refused`, seen; timed out, reset, closed, no route, network unreachable); its timeout | | anything else, such as a changed host key |
 | `signing`, `claude login`, the config's checks | | | the check's own failure | its timeout, cannot run |
-| `organisation policy` (Task 7) | | | anything but its pass | its timeout, cannot run |
+| `organisation policy` (Task 7) | | | files written but not the pass's, or a failed exit with files written | its timeout, cannot run, nothing written (the fetch did not happen) |
 
 A row not run because the time was spent is `unclear`. The driver takes the answer only when it has
 each row the config makes exactly once (`organisation policy` among them, since the build user's

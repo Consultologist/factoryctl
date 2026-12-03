@@ -289,8 +289,9 @@ with a Max account's token (2026-12-02), and prints the `checking…` line; the 
 - **OP2** `object` (`{"x":1}`): `✗ organisation policy [failed]: ~/.claude/remote-settings.json is not
   an empty object`, the content not printed, the fix naming a Team or Enterprise policy, a fetch that
   did not finish, and `claude setup-token`.
-- **OP3** `none` (no file; the stub prints `Organization policy: Loaded from api.anthropic.com`):
-  `[failed]`, the file missing. The line's wording is not read.
+- **OP3** `none` (neither file written; the stub prints `Organization policy: Loaded from
+  api.anthropic.com`): `[unclear]`, the fetch did not happen (fix round 1: an outage is waited out,
+  not a stop), and the line names no policy. The line's wording is not read.
 - **OP4** `stale` (a time an hour old): `[failed]`.
 - **OP5** `link` (`remote-settings.json` a link to a file holding `{}`): `[failed]`.
 - **OP6** the next `doctor` passes again: each unit's home is fresh, so the last run's files are gone.

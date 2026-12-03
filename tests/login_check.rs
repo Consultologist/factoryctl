@@ -163,6 +163,19 @@ fn organisation_policy_row() {
         judge_login(&twice, 0, &expected()),
         LoginVerdict::Unclear(_)
     ));
+    // Fix round 1: nothing written by `claude doctor` is `unclear`; beside an `unreachable` row it
+    // waits (rule 2), never stops.
+    assert_eq!(
+        judge_login(
+            &answer(&[
+                (ORGANISATION_POLICY, "unclear"),
+                ("gh login", "unreachable")
+            ]),
+            1,
+            &expected()
+        ),
+        LoginVerdict::Unreachable("gh login unreachable".into())
+    );
     // Its only words are failed and unclear.
     for word in ["rejected", "unreachable"] {
         assert!(

@@ -6851,6 +6851,65 @@ fn login_check_network() {
     assert!(ruling_read(&w));
 }
 
+/// Task 7's fix round 1: `claude doctor` wrote nothing (an outage), so `organisation policy` is
+/// `unclear`. Beside `gh login` `unreachable` the check waits within the cap (`github`) and goes
+/// on once it passes; alone, three in a row stop for the owner (`session_login`); a `failed` row
+/// (something written but wrong) stops at once.
+#[test]
+fn login_check_organisation_policy_outage() {
+    let org = factoryctl::driver::ORGANISATION_POLICY;
+    // With gh unreachable: the capped wait, then the check again, which passes.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[
+        (org, "unclear"),
+        ("gh login", "unreachable"),
+    ]));
+    let parts = Parts::good();
+    let got = run_keep(&w, &gh, &starter, &parts);
+    assert_eq!(got, end(0, RunEndReason::Built));
+    let ws = waits(&w);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert_eq!(ws[0].1, WaitWhy::Github);
+    assert!(ruling_read(&w));
+    assert!(merged(&gh.calls()));
+
+    // Alone, three in a row: a minute apart, then the stop.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    for _ in 0..3 {
+        starter.push_doctor_run(login_answer(&[(org, "unclear")]));
+    }
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(
+        detail.contains("3 times in a row: organisation policy unclear"),
+        "{detail}"
+    );
+    assert_eq!(w.clock.sleeps(), [MINUTE, MINUTE]);
+    assert!(!ruling_read(&w));
+    assert!(!merged(&gh.calls()));
+
+    // Something written but wrong: failed, a stop at once.
+    let w = world(&["07"]);
+    let gh = ruled_with_receipt(&w);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    starter.push_doctor_run(login_answer(&[(org, "failed")]));
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::SessionLogin);
+    assert!(detail.contains("organisation policy failed"), "{detail}");
+    assert!(!merged(&gh.calls()));
+}
+
 /// A restart, `stop abort`, `stop session` or a signal in the login check's wait ends the run
 /// with the rulings unread and the check owed; the next run checks first, then reads them.
 #[test]

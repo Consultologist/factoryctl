@@ -206,10 +206,12 @@ So a single `claude doctor` run cannot tell "no organisation policy" from "not f
 line. The `organisation policy` row (decision 19; **Decided**, the owner, 2026-12-02, option A;
 built in 0.2.0's Task 7) therefore reads the two files instead, in the doctor's own fresh home: it
 passes only on `{}` and a time from that run, neither file there before `claude doctor` ran, and
-never reads the line ([04](../docs/04-commands.md#factoryctl-session)). What the files hold when an
-organisation *does* have a policy, and whether 2.1.330 writes them when the fetch fails, were not
-seen (*to verify*); the row fails on anything but `{}` and a fresh time, so neither can pass it.
-The pass on the server's real session is *to verify* (Task 13).
+never reads the line ([04](../docs/04-commands.md#factoryctl-session)). When neither file is written
+the row is `unclear` (an outage, waited out; Task 7's fix round 1). What the files hold when an
+organisation *does* have a policy was not seen (*to verify*). What 2.1.330 writes after a failed
+fetch (no network, an invalid token) was not seen either (*to verify*, Task 13's pre-release runs):
+the offline probe above saw only `claude doctor`'s line, not the files. The pass on the server's
+real session is *to verify* (Task 13).
 
 ## `claude -p` with a file as its stdin, 2026-12-01 (0.2.0, Task 16)
 

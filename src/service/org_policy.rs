@@ -41,6 +41,15 @@ pub enum Finding {
     Fails(String),
     /// Nothing can be told (a file that cannot be looked at).
     CannotCheck(String),
+    /// `claude doctor` ran but neither file was written (nor `~/.claude`): the fetch did not
+    /// happen (no network, or the service did not answer). `unclear`, never a pass (Task 7's fix
+    /// round 1: an outage is waited out as Task 15 waits, not a stop).
+    NothingWritten,
+}
+
+/// The one wording for a path that cannot be looked at: `~/<rel> cannot be checked: <why>`.
+fn cannot_check(rel: &str, e: &dyn std::fmt::Display) -> String {
+    format!("~/{rel} cannot be checked: {e}")
 }
 
 /// Neither file is in `home` before `claude doctor` runs.
@@ -54,9 +63,7 @@ pub fn absent_before(home: &Path) -> Result<(), Finding> {
                 )));
             }
             Err(e) => {
-                return Err(Finding::CannotCheck(format!(
-                    "~/{rel} cannot be checked: {e}"
-                )));
+                return Err(Finding::CannotCheck(cannot_check(rel, &e)));
             }
         }
     }
@@ -68,9 +75,10 @@ pub fn absent_before(home: &Path) -> Result<(), Finding> {
 fn read_bounded(home: &Path, rel: &str) -> Result<Vec<u8>, Finding> {
     let path = home.join(rel);
     let fails = |what: &str| Finding::Fails(format!("~/{rel} {what}"));
+    let unreadable = |e: &dyn std::fmt::Display| Finding::Fails(cannot_check(rel, e));
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(fails("is missing")),
-        Err(e) => return Err(fails(&format!("cannot be read: {e}"))),
+        Err(e) => return Err(unreadable(&e)),
         Ok(m) if m.file_type().is_symlink() => return Err(fails("is a link")),
         Ok(m) if !m.file_type().is_file() => return Err(fails("is not a regular file")),
         Ok(_) => {}
@@ -79,15 +87,15 @@ fn read_bounded(home: &Path, rel: &str) -> Result<Vec<u8>, Finding> {
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
         .open(&path)
-        .map_err(|e| fails(&format!("cannot be read: {e}")))?;
-    let st = fstat(&file).map_err(|e| fails(&format!("cannot be read: {e}")))?;
+        .map_err(|e| unreadable(&e))?;
+    let st = fstat(&file).map_err(|e| unreadable(&e))?;
     if SFlag::from_bits_truncate(st.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFREG {
         return Err(fails("is not a regular file"));
     }
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| fails(&format!("cannot be read: {e}")))?;
+        .map_err(|e| unreadable(&e))?;
     if bytes.len() as u64 > MAX_FILE {
         return Err(fails(&format!("is larger than {} KiB", MAX_FILE / 1024)));
     }
@@ -102,12 +110,10 @@ pub fn now_ms() -> Option<u128> {
         .map(|d| d.as_millis())
 }
 
-/// After `claude doctor` ran (started at `before_ms`; `now_ms` is now): `~/.claude` is a folder,
-/// not a link; [`REMOTE_SETTINGS`] is exactly an empty JSON object (whitespace around it
-/// allowed); [`REMOTE_SYNCED_AT`] holds one decimal integer (whitespace around it allowed), no
-/// earlier than [`SLACK_BEFORE_MS`] before `before_ms` and no later than [`SLACK_AFTER_MS`]
-/// after `now_ms`.
-pub fn judge_files(home: &Path, before_ms: u128, now_ms: u128) -> Result<(), Finding> {
+/// Whether `claude doctor` wrote anything: [`Finding::NothingWritten`] when `~/.claude` is
+/// missing, or is a real folder holding neither file; a `~/.claude` that is not a real folder
+/// (a link) fails; a path that cannot be looked at fails, with [`cannot_check`]'s words.
+pub fn written(home: &Path) -> Result<(), Finding> {
     match fs::symlink_metadata(home.join(".claude")) {
         Ok(m) if m.file_type().is_dir() => {}
         Ok(_) => {
@@ -115,11 +121,31 @@ pub fn judge_files(home: &Path, before_ms: u128, now_ms: u128) -> Result<(), Fin
                 "~/.claude is not a folder (a link, or another kind of file)".to_string(),
             ));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(Finding::Fails(format!("~/{REMOTE_SETTINGS} is missing")));
-        }
-        Err(e) => return Err(Finding::Fails(format!("~/.claude cannot be read: {e}"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Finding::NothingWritten),
+        Err(e) => return Err(Finding::Fails(cannot_check(".claude", &e))),
     }
+    let mut any = false;
+    for rel in [REMOTE_SETTINGS, REMOTE_SYNCED_AT] {
+        match fs::symlink_metadata(home.join(rel)) {
+            Ok(_) => any = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Finding::Fails(cannot_check(rel, &e))),
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        Err(Finding::NothingWritten)
+    }
+}
+
+/// After `claude doctor` ran (started at `before_ms`; `now_ms` is now): first [`written`]; then
+/// [`REMOTE_SETTINGS`] is exactly an empty JSON object (whitespace around it allowed), a regular
+/// file; [`REMOTE_SYNCED_AT`] a regular file holding one decimal integer (whitespace around it
+/// allowed), no earlier than [`SLACK_BEFORE_MS`] before `before_ms` and no later than
+/// [`SLACK_AFTER_MS`] after `now_ms`. Only one of the two written fails.
+pub fn judge_files(home: &Path, before_ms: u128, now_ms: u128) -> Result<(), Finding> {
+    written(home)?;
     let settings = read_bounded(home, REMOTE_SETTINGS)?;
     match serde_json::from_slice::<serde_json::Value>(&settings) {
         Ok(serde_json::Value::Object(m)) if m.is_empty() => {}
