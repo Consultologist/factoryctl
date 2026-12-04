@@ -1,0 +1,8 @@
+# CodeQL's configuration for this repository (issues #43 and #44).
+# The tests are not shipped and print user ids and fixed nonces on purpose, so they are not scanned.
+# Everything under src/ is, with the same query suite the default setup used.
+name: factoryctl
+queries:
+  - uses: security-extended
+paths-ignore:
+  - tests
