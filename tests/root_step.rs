@@ -106,6 +106,8 @@ fn clean() -> RootInputs {
         env_api_key: false,
         above: Ok(vec![]),
         now: Ok(base()),
+        // The checkout's config's bytes as `format_2()` recorded them.
+        now_raw: [("checkout/.git/config".to_string(), "raw".to_string())].into(),
         baseline: baseline(base()),
         request: Ok(None),
         staged: None,
@@ -136,6 +138,11 @@ fn format_2() -> Fingerprint {
         ("template/.claude/settings.json", file("aa")),
         ("checkout/.git/config", file("raw")),
     ])
+}
+
+/// A staged copy holding `base()`'s template.
+fn staged_same() -> Fingerprint {
+    fp(&[("template/.claude/settings.json", file("aa"))])
 }
 
 /// A nonce-only accept request.
@@ -316,6 +323,43 @@ fn decide_table() {
             Want::Accept(&[
                 "checkout/.git/config (changed)",
                 "checkout/.git/config (rehashed for format 3)",
+            ]),
+        ),
+        (
+            "format_2_baseline_config_bytes_changed_named",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                now_raw: [("checkout/.git/config".to_string(), "other".to_string())].into(),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["checkout/.git/config (changed)"]),
+        ),
+        (
+            "format_2_baseline_config_bytes_unknown_named",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                now_raw: Default::default(),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["checkout/.git/config (changed)"]),
+        ),
+        (
+            "format_2_baseline_config_bytes_changed_staged_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                now_raw: [("checkout/.git/config".to_string(), "other".to_string())].into(),
+                request: Ok(Some(AcceptRequest {
+                    nonce: NONCE.into(),
+                    staged: Some(content_hash(&normalised(&staged_same()))),
+                })),
+                staged: Some(Ok(staged_same())),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "changes outside the template were not part of the staged copy",
+                "checkout/.git/config (changed)",
             ]),
         ),
         (
@@ -2292,9 +2336,69 @@ fn format_2_baseline_names_other_changes() {
     assert_eq!(
         w.run(),
         (
-            format!("factoryctl: accepted {nonce} checkout/.git/hooks/x (added), {REHASHED}\n"),
+            // The config's bytes changed since the 0.2.0 baseline: a change, not a rehash.
+            format!(
+                "factoryctl: accepted {nonce} checkout/.git/config (changed), \
+                 checkout/.git/hooks/x (added)\n"
+            ),
             ExitCode::SUCCESS
         )
+    );
+}
+
+/// The checkout's config with a key added since the 0.2.0 baseline (`fetch.prune`).
+fn add_fetch_prune(w: &World) {
+    let path = w.checkout().join(".git/config");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("[fetch]\n\tprune = true\n");
+    fs::write(&path, text).unwrap();
+}
+
+/// A format-2 baseline and a plain request, the checkout's config changed since (its bytes no
+/// longer the recorded ones): named as a change, never taken as rehashed, and accepted as one.
+#[test]
+fn format_2_git_config_changed_named() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    add_fetch_prune(&w);
+    let nonce = NONCE.replace('0', "3");
+    w.request(&nonce);
+    assert_eq!(
+        w.run(),
+        (
+            format!("factoryctl: accepted {nonce} checkout/.git/config (changed)\n"),
+            ExitCode::SUCCESS
+        )
+    );
+    let text = fs::read_to_string(w.baseline_dir().join("baseline.json")).unwrap();
+    assert!(text.contains(r#""format":3"#), "{text}");
+    w.unrequest();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+/// The same change with a staged request: a change outside the staged copy, refused as with a
+/// current baseline; nothing installed or recorded.
+#[test]
+fn format_2_git_config_changed_staged_refused() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    let before = fs::read(w.baseline_dir().join("baseline.json")).unwrap();
+    add_fetch_prune(&w);
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
+    w.request_staged(&NONCE.replace('0', "4"), &w.staged_hash());
+    assert_refused(
+        &w.run(),
+        "changes outside the template were not part of the staged copy: checkout/.git/config \
+         (changed)",
+    );
+    assert_eq!(
+        fs::read(w.baseline_dir().join("baseline.json")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"model":"a"}"#
     );
 }
 

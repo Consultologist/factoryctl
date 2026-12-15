@@ -16,10 +16,10 @@ use crate::config::{
     template_dir_in,
 };
 use crate::fingerprint::{
-    self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
-    collect_tree, collect_tree_in, content_hash, kind, list, normalised, open_canonical_dir,
-    open_dir, open_source, sha256_hex, shown, template_file_mode, template_link_into,
-    worktree_git_file,
+    self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, RawHashes, Sources,
+    TEMPLATE_DIR_MODE, collect_tree, collect_tree_in, content_hash, kind, list, normalised,
+    open_canonical_dir, open_dir, open_source, sha256_hex, shown, template_file_mode,
+    template_link_into, worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
@@ -338,6 +338,10 @@ pub struct RootInputs {
     pub above: Result<Vec<PathBuf>, Vec<String>>,
     /// The build user's configuration now.
     pub now: Result<Fingerprint, Vec<String>>,
+    /// The bytes' SHA-256 of each git dir's config read for `now`, by key
+    /// ([`fingerprint::RawHashes`]): a format-2 baseline's entry is moved to format 3 only when
+    /// it matches ([`rehashed`]). Empty when `now` could not be read.
+    pub now_raw: RawHashes,
     /// The accepted baseline (`None`: none recorded yet).
     pub baseline: Result<Option<Baseline>, BaselineError>,
     /// The driver's accept request (`None`: no request).
@@ -385,6 +389,7 @@ pub fn decide(i: RootInputs) -> RootDecision {
         );
     }
     let mut errors = Vec::new();
+    let now_raw = i.now_raw;
     let above = i.above.map_err(|e| errors.extend(e)).ok();
     let now = i.now.map_err(|e| errors.extend(e)).ok();
     // An older baseline is compared (format 2) or replaced (format 1) when a request is there,
@@ -479,7 +484,7 @@ pub fn decide(i: RootInputs) -> RootDecision {
         (None, Some((format, _, None))) => Prior::Replaced(format),
         (None, None) => Prior::None,
     };
-    let (compared_with, paths) = compared(&prior, &now, &shape);
+    let (compared_with, paths) = compared(&prior, &now, &now_raw, &shape);
     let Some(baseline) = compared_with else {
         return match nonce {
             Some(nonce) => Accept {
@@ -586,7 +591,12 @@ enum Prior {
 
 /// The fingerprint `prior` is compared with `now` as (`None`: there is none), and the paths an
 /// accept names: `first baseline` with none before, the changes, or `no change`.
-fn compared(prior: &Prior, now: &Fingerprint, shape: &Shape) -> (Option<Fingerprint>, Vec<String>) {
+fn compared(
+    prior: &Prior,
+    now: &Fingerprint,
+    now_raw: &RawHashes,
+    shape: &Shape,
+) -> (Option<Fingerprint>, Vec<String>) {
     let paths = |baseline: &Fingerprint, rehashed: &[String]| {
         let mut paths = changes(baseline, now, shape);
         paths.extend(
@@ -609,7 +619,7 @@ fn compared(prior: &Prior, now: &Fingerprint, shape: &Shape) -> (Option<Fingerpr
         ),
         Prior::Current(fp) => (Some(fp.clone()), paths(fp, &[])),
         Prior::Format2(fp) => {
-            let (fp, keys) = rehashed(fp, now);
+            let (fp, keys) = rehashed(fp, now, now_raw);
             let named = paths(&fp, &keys);
             (Some(fp), named)
         }
@@ -617,10 +627,17 @@ fn compared(prior: &Prior, now: &Fingerprint, shape: &Shape) -> (Option<Fingerpr
 }
 
 /// A format-2 fingerprint made comparable with `now`: each git dir's config
-/// ([`fingerprint::hashed_as_keys`]) that is a file in both and whose hash differs takes `now`'s
-/// hash, its mode, owner and group kept (so a change to them is still one); and those keys. Every
-/// other entry, a git dir's config added or removed included, is compared as it is.
-fn rehashed(old: &Fingerprint, now: &Fingerprint) -> (Fingerprint, Vec<String>) {
+/// ([`fingerprint::hashed_as_keys`]) that is a file in both, whose hash differs, and whose bytes
+/// are still the ones the format-2 baseline hashed (`now_raw`, read in the same walk as `now`,
+/// equal to the recorded hash) takes `now`'s hash, its mode, owner and group kept (so a change to
+/// them is still one); and those keys. A config whose bytes changed keeps its old hash, so it is
+/// a change, named and, with a staged copy, refused as any other. Every other entry, a git dir's
+/// config added or removed included, is compared as it is.
+fn rehashed(
+    old: &Fingerprint,
+    now: &Fingerprint,
+    now_raw: &RawHashes,
+) -> (Fingerprint, Vec<String>) {
     let mut fp = old.clone();
     let mut keys = Vec::new();
     for (key, entry) in fp.0.iter_mut() {
@@ -630,6 +647,7 @@ fn rehashed(old: &Fingerprint, now: &Fingerprint) -> (Fingerprint, Vec<String>) 
         if let (Entry::File { sha256, .. }, Some(Entry::File { sha256: new, .. })) =
             (entry, now.0.get(key))
             && sha256 != new
+            && now_raw.get(key) == Some(sha256)
         {
             sha256.clone_from(new);
             keys.push(key.clone());
@@ -981,16 +999,19 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                     repositories,
                 };
                 if template_absent {
-                    fingerprint::collect_template_absent(&sources)
+                    fingerprint::collect_template_absent_with_raw(&sources)
                 } else {
-                    fingerprint::collect(&sources)
+                    fingerprint::collect_with_raw(&sources)
                 }
-                .and_then(|fp| without_links_into_binds(fp, &points))
+                .and_then(|(fp, raw)| without_links_into_binds(fp, &points).map(|fp| (fp, raw)))
             }
             (w, r) => Err(w.err().into_iter().chain(r.err()).flatten().collect()),
         }
     };
-    let now = collect_now(first_template);
+    let (now, now_raw) = match collect_now(first_template) {
+        Ok((fp, raw)) => (Ok(fp), raw),
+        Err(e) => (Err(e), RawHashes::new()),
+    };
     // The baseline the installed template is compared with, after the install.
     let prior = match (&staged_hash, &baseline) {
         (Some(_), Ok(Some(b))) => Prior::Current(b.fingerprint.clone()),
@@ -1012,6 +1033,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         env_api_key: env.env_api_key,
         above,
         now,
+        now_raw,
         baseline,
         request,
         staged,
@@ -1081,7 +1103,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                     "the staged copy could not be installed as the template: {e}"
                 ));
             }
-            let installed = match collect_now(false) {
+            let (installed, installed_raw) = match collect_now(false) {
                 Ok(f) => f,
                 Err(e) => {
                     return Refuse(format!(
@@ -1106,7 +1128,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                 worktrees: &cfg.worktrees,
             };
             // What changed outside the template while the copy was installed was not seen either.
-            let (compared_with, named) = compared(&prior, &installed, &shape);
+            let (compared_with, named) = compared(&prior, &installed, &installed_raw, &shape);
             if let Some(prior) = &compared_with
                 && let Some(refused) =
                     unseen_changes(prior, &installed, &shape, &cfg.name, &staged_path)

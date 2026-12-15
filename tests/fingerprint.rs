@@ -2860,3 +2860,18 @@ fn git_remote_without_url_by_bytes() {
         Err(e) => assert!(e.contains("has no url in this file"), "{e}"),
     }
 }
+
+/// With the fingerprint, the walk gives the bytes' SHA-256 of each git dir's config it hashed as
+/// its keys (what a format-2 baseline recorded), and of nothing else.
+#[test]
+fn raw_hashes_of_git_dir_configs() {
+    let f = Fixture::new();
+    let (fp, raw) = factoryctl::fingerprint::collect_with_raw(&f.sources()).unwrap();
+    assert_eq!(fp, f.collect());
+    let want: std::collections::BTreeMap<String, String> = [(
+        "checkout/.git/config".to_string(),
+        factoryctl::fingerprint::sha256_hex(b"[core]\n"),
+    )]
+    .into();
+    assert_eq!(raw, want);
+}

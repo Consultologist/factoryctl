@@ -502,6 +502,7 @@ fn new_repository_in_binds_refused() {
         env_api_key: false,
         above: Ok(vec![]),
         now: Ok(after),
+        now_raw: Default::default(),
         baseline: Ok(Some(Baseline {
             fingerprint: baseline,
             nonce: "0".repeat(32),

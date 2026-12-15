@@ -429,8 +429,9 @@ refuses every session of the build. With **no build running**:
    accept request is pending, by design (it does not connect then).
 5. Start the build (`factoryctl run ...`). Its first session's root step compares the 0.2.0
    baseline with the current state, lists every git dir config (the checkout's and each
-   worktree's `.git/config`) as `<path> (rehashed for format 3)`, names any other change since
-   the last accept as usual, and records a format-3 baseline. Its exact rules are in
+   worktree's `.git/config`) whose bytes are unchanged since the last accept as `<path>
+   (rehashed for format 3)`, names any other change since the last accept as usual (a git dir
+   config whose bytes changed included, as `<path> (changed)`), and records a format-3 baseline. Its exact rules are in
    [06](06-safety.md#the-template-and-its-checks); they are not repeated here. Then `doctor`
    passes again (with the same possible `!` rows).
 

@@ -136,8 +136,19 @@ impl TryFrom<RawEntry> for Entry {
     }
 }
 
+/// The SHA-256 (lower-case hex) of each git dir's config's bytes ([`hashed_as_keys`]), by key, as
+/// read in the walk that hashed it as its keys: what a format-2 baseline recorded for it, so the
+/// root step can tell an unchanged file from a changed one when it moves a format-2 baseline to
+/// format 3. Never stored in a baseline.
+pub type RawHashes = BTreeMap<String, String>;
+
 /// The fingerprint of everything in `s`, or every problem met, each naming the key and why.
 pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
+    collect_with_raw(s).map(|(fp, _)| fp)
+}
+
+/// [`collect`], with the bytes' hash of each git dir's config ([`RawHashes`]).
+pub fn collect_with_raw(s: &Sources) -> Result<(Fingerprint, RawHashes), Vec<String>> {
     let mut w = Walker {
         template_owner: Some(s.template_owner),
         ..Walker::default()
@@ -145,17 +156,24 @@ pub fn collect(s: &Sources) -> Result<Fingerprint, Vec<String>> {
     w.tree(&s.template);
     w.checkouts(&s.checkouts);
     w.repositories(&s.home, &s.repositories);
-    w.finish()
+    w.finish_with_raw()
 }
 
 /// The fingerprint of everything in `s` but the template, which does not exist yet: recorded
 /// as absent (`template`), for the root step installing the first template.
 pub fn collect_template_absent(s: &Sources) -> Result<Fingerprint, Vec<String>> {
+    collect_template_absent_with_raw(s).map(|(fp, _)| fp)
+}
+
+/// [`collect_template_absent`], with the bytes' hash of each git dir's config ([`RawHashes`]).
+pub fn collect_template_absent_with_raw(
+    s: &Sources,
+) -> Result<(Fingerprint, RawHashes), Vec<String>> {
     let mut w = Walker::default();
     w.record(TEMPLATE.to_string(), Entry::Absent);
     w.checkouts(&s.checkouts);
     w.repositories(&s.home, &s.repositories);
-    w.finish()
+    w.finish_with_raw()
 }
 
 /// The fingerprint of the folder `root` walked as the template is (same keys, `template/…`, and
@@ -445,6 +463,8 @@ impl Folder {
 #[derive(Default)]
 struct Walker {
     entries: BTreeMap<String, Entry>,
+    /// The bytes' hash of each git dir's config recorded in `entries` ([`RawHashes`]).
+    raw: RawHashes,
     errors: Vec<String>,
     /// Set once the entry limit is passed: nothing more is recorded.
     full: bool,
@@ -495,8 +515,12 @@ impl Walker {
     }
 
     fn finish(self) -> Result<Fingerprint, Vec<String>> {
+        self.finish_with_raw().map(|(fp, _)| fp)
+    }
+
+    fn finish_with_raw(self) -> Result<(Fingerprint, RawHashes), Vec<String>> {
         if self.errors.is_empty() {
-            Ok(Fingerprint(self.entries))
+            Ok((Fingerprint(self.entries), self.raw))
         } else {
             Err(self.errors)
         }
@@ -931,7 +955,14 @@ impl Walker {
             Ok(Kind::Link) => self.link(dir, name, key, item),
             Ok(Kind::Other(what)) => self.fail(format!("{}: {what}, never read", shown(&key))),
             Ok(Kind::File) => match hash_regular(&dir.fd, name, Treat::of(&key)) {
-                Ok((entry, bytes)) => {
+                Ok((entry, bytes, raw)) => {
+                    // Kept only with the entry: `record` may refuse it (past the limit), and an
+                    // error ends the walk with no fingerprint at all.
+                    if let Some(raw) = raw
+                        && !self.full
+                    {
+                        self.raw.insert(key.clone(), raw);
+                    }
                     if let Entry::File { mode, uid, .. } = &entry {
                         self.check_owned(&key, *uid, *mode);
                     }
@@ -1394,8 +1425,12 @@ fn is_git_config(key: &str) -> bool {
 /// The entry of the regular file `name` in `dir`, its contents hashed as they are read (a git
 /// dir's config: its checked keys, [`git_dir_config_digest`]); and, for a file `treat` must look
 /// into, its contents (read whole within the same bound; a git config checked), otherwise
-/// nothing.
-fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<(Entry, Vec<u8>), String> {
+/// nothing; and, for a git dir's config, the SHA-256 of the same bytes ([`RawHashes`]).
+fn hash_regular(
+    dir: &OwnedFd,
+    name: &OsStr,
+    treat: Treat,
+) -> Result<(Entry, Vec<u8>, Option<String>), String> {
     let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
     let too_large = || format!("too large to fingerprint (over {MAX_FILE} bytes)");
     if st.st_size as u64 > MAX_FILE {
@@ -1422,13 +1457,16 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<(Entry, Vec
             kept.extend_from_slice(&buf[..n]);
         }
     }
-    let sha256 = match treat {
-        Treat::GitDirConfig => git_dir_config_digest(&git_config_check(&kept)?),
+    let (sha256, raw) = match treat {
+        Treat::GitDirConfig => (
+            git_dir_config_digest(&git_config_check(&kept)?),
+            Some(hex(&hasher.finalize())),
+        ),
         Treat::GitConfig => {
             git_config_check(&kept)?;
-            hex(&hasher.finalize())
+            (hex(&hasher.finalize()), None)
         }
-        Treat::Plain | Treat::Template => hex(&hasher.finalize()),
+        Treat::Plain | Treat::Template => (hex(&hasher.finalize()), None),
     };
     let entry = Entry::File {
         mode: st.st_mode & 0o7777,
@@ -1436,7 +1474,7 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<(Entry, Vec
         gid: st.st_gid,
         sha256,
     };
-    Ok((entry, kept))
+    Ok((entry, kept, raw))
 }
 
 /// JSON with every object's keys sorted, whatever order the map keeps them in.

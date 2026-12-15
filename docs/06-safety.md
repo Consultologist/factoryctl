@@ -1012,11 +1012,14 @@ list of keys the allow list's parser read, in the order written, every key but
   A format-2 baseline (0.2.0 or earlier) hashed these configs as bytes, so without an accept
   request it is refused with `the baseline was recorded by factoryctl 0.2.0 or earlier: run
   factoryctl accept config <build>`. With one, it is read as strictly as a current baseline and
-  compared as one, every entry but each git dir's config that is a file both then and now: that
-  one is taken as it is now and named `<path> (rehashed for format 3)` (a change of its mode or
-  owner still counts, and one added or removed is named as usual). Every other change is named as
-  against a current baseline, and a staged accept is still refused for a change outside the
-  template. So after the upgrade, every build's next session waits for `factoryctl accept config
+  compared as one. A git dir's config that is a file both then and now is moved to format 3 only
+  if its bytes are unchanged: the walk that hashes it as its keys also hashes its bytes (the same
+  read, through the same safe open; never stored in a baseline), and when that equals the hash the
+  format-2 baseline recorded, the config is taken as it is now and named `<path> (rehashed for
+  format 3)`. A config whose bytes changed since keeps its old hash, so it is named `<path>
+  (changed)` like any other change (a change of its mode or owner counts too, and one added or
+  removed is named as usual). Every change is named as against a current baseline, and a staged
+  accept is refused for any change outside the template, a git dir's config included. So after the upgrade, every build's next session waits for `factoryctl accept config
   <build>`. A format-1 baseline (before plan 3c, its template elsewhere) is replaced by an accept
   request as no baseline is: `first baseline (replacing a format-1 baseline)`.
 
@@ -1266,7 +1269,7 @@ home, shares no group with the driver user, and neither lingers nor has a user m
 | # | When | First line |
 |---|---|---|
 | 1 | `ANTHROPIC_API_KEY` is set in the service's environment | `refused` |
-| 2 | anything cannot be read or fails its check: the template, the repositories in the persistent folders, the folders above, the baseline (a format-1 baseline: `the baseline was recorded before plan 3c: run factoryctl stage config <build> and factoryctl accept config <build>`; a format-2 one: `the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl accept config <build>`; with an accept request, a sound format-2 baseline is compared, its git dir configs `rehashed for format 3` (compared as in rows 7 and 8 below; the rule is in [The template and its checks](#the-template-and-its-checks)), and a sound format-1 one is no baseline (row 6), **Decided** (owner, 2026-12-15, 0.2.1)), the accept request, the staged copy it names; or the accept request is not the driver user's (not owned by the driver account of `[accounts]`, writable by group or others, or in a folder that is a link or writable by group or others) | `refused`, naming every problem |
+| 2 | anything cannot be read or fails its check: the template, the repositories in the persistent folders, the folders above, the baseline (a format-1 baseline: `the baseline was recorded before plan 3c: run factoryctl stage config <build> and factoryctl accept config <build>`; a format-2 one: `the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl accept config <build>`; with an accept request, a sound format-2 baseline is compared, its git dir configs whose bytes are unchanged `rehashed for format 3` (compared as in rows 7 and 8 below; the rule is in [The template and its checks](#the-template-and-its-checks)), and a sound format-1 one is no baseline (row 6), **Decided** (owner, 2026-12-15, 0.2.1)), the accept request, the staged copy it names; or the accept request is not the driver user's (not owned by the driver account of `[accounts]`, writable by group or others, or in a folder that is a link or writable by group or others) | `refused`, naming every problem |
 | 3 | the accept request's nonce is the one the baseline records | `refused this accept request was already used (the driver withdraws it when the session ends): run factoryctl accept config <build> again` |
 | 4 | instruction files above the checkout, or in or above the worktrees folder, as the session sees them | `refused`, naming them |
 | 5 | the request names a staged copy whose hash is not the request's | `refused the staged copy changed after accept config: run factoryctl accept config <build> again` |
