@@ -282,6 +282,18 @@ fn user_manager_advice() {
     assert!(a.contains("log out"), "{a}");
 }
 
+/// 0.2.1, Task 1 (#50): a block is answered on the area's issue, the only place the driver reads
+/// the owner's rulings from; the advice never sends the owner to the pull request.
+#[test]
+fn needs_decision_advice_names_the_issue() {
+    assert_eq!(
+        OwnerReason::NeedsDecision.advice(),
+        "Answer on the area's issue (only your comments there are read as rulings), remove the \
+         label, then run the build again."
+    );
+    assert!(!OwnerReason::NeedsDecision.advice().contains("pull request"));
+}
+
 #[test]
 fn reason_words() {
     let owner = [
