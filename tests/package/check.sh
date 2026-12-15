@@ -17,9 +17,17 @@ has() { grep -qF -- "$2" <<<"$1"; }
 
 # The image drops man pages and docs from packages; the rows need them.
 rm -f /etc/dpkg/dpkg.cfg.d/excludes /etc/dpkg/dpkg.cfg.d/docker-*
-apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq gh git openssh-client procps systemd debconf lintian man-db >/dev/null 2>&1 \
-    || { fail setup "apt-get could not install the tools"; exit 1; }
+# Twice, a minute apart: one try failed on 2026-12-15 (probably a mirror mid-update; apt's output
+# was hidden then, so that is to verify). A failure now shows apt's last lines.
+tools() {
+    apt-get update -qq 2>&1 \
+        && apt-get install -y -qq gh git openssh-client procps systemd debconf lintian man-db 2>&1
+}
+if ! tout=$(tools) && ! { sleep 60; tout=$(tools); }; then
+    printf '%s\n' "$tout" | tail -n 20
+    fail setup "apt-get could not install the tools"
+    exit 1
+fi
 # The minimised image diverts man to a stub; the real man-db binary is wanted.
 if [ -n "$(dpkg-divert --list /usr/bin/man)" ]; then rm -f /usr/bin/man; dpkg-divert --quiet --remove --rename /usr/bin/man; fi
 
