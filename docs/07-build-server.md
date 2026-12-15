@@ -581,6 +581,11 @@ for ten repositories, and printed the REST calls that register each key. `factor
 same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 14 for the repository settings); the
 script stays the reference for what M39 did.
 
+**Each clone's origin uses its deploy-key alias** (**Decided (owner, 2026-12-15, 0.2.1)**, issue #46).
+`git clone git@github.com:<repo>.git` leaves the origin on `github.com`, but `doctor`'s `remote` row expects
+`git@<alias>:<repo>.git`. So the checkouts step prints, directly after each clone and before the temporary key is
+removed, `sudo -u <builder> git -C <checkout> remote set-url origin git@<alias>:<repo>.git`.
+
 ### The two tokens' permissions
 
 Both are fine-grained tokens of a machine account, never the owner's (question 25). For each:
