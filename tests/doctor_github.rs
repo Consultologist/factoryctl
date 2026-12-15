@@ -538,6 +538,58 @@ fn workflow_permissions_write_warns() {
     assert_line(&out, "!", "workflow permissions", &["write", "read"]);
 }
 
+fn workflow_error(code: u16, message: &str) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &format!("{R}/actions/permissions/workflow"),
+        Err(GhError {
+            status: Some(code),
+            message: message.to_string(),
+            kind: factoryctl::github::GhErrorKind::Other,
+        }),
+    );
+    defaults(&mut gh);
+    gh
+}
+
+#[test]
+fn workflow_permissions_read_passes() {
+    let mut gh = FakeGh::new();
+    defaults(&mut gh);
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    assert_line(&out, "✓", "workflow permissions", &[]);
+}
+
+/// Seen with the real driver token on an account with the Write role (2026-12-14).
+#[test]
+fn workflow_permissions_token_refusal_warns() {
+    let gh = workflow_error(403, "Resource not accessible by personal access token");
+    let (out, failed) = report(&gh);
+    assert!(!failed, "{out}");
+    let owner = cfg().gate.owner;
+    assert_line(
+        &out,
+        "!",
+        "workflow permissions",
+        &[
+            "GitHub does not let the driver token read them",
+            &owner,
+            "gh api repos/Consultologist/Consultologist-Blazor/actions/permissions/workflow",
+            "the default should be read",
+        ],
+    );
+}
+
+#[test]
+fn workflow_permissions_other_403_fails() {
+    let gh = workflow_error(403, "API rate limit exceeded");
+    let (out, failed) = report(&gh);
+    assert!(failed, "{out}");
+    assert_line(&out, "✗", "workflow permissions", &["HTTP 403"]);
+}
+
 // ---- checks: write ----
 
 #[test]

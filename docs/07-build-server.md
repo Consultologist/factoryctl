@@ -601,6 +601,8 @@ only the build's repositories (its content repositories too), and there is an ex
 | **Any other repository permission** | none | none | this includes Commit statuses, which is not a substitute for Checks |
 | **Any organisation permission** | none | none | |
 
+**Decided (owner, 2026-12-15, 0.2.1):** Administration: read no longer lets a driver token whose account has only the Write role read the workflow permissions or the interaction limits (GitHub answers 403, 2026-12-14), so the owner checks both by hand; `doctor` shows each as a `!`, not a `✗`.
+
 **Checks:** GitHub's form for a fine-grained token has no such permission (seen on 2026-11-29:
 searching "Checks" under **Add permissions** gives "No items available"). The gate reads check
 runs (`GET /repos/<owner>/<repo>/commits/<sha>/check-runs`). On a public repository that request

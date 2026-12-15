@@ -34,7 +34,7 @@ pub fn driver_rows(gh: &dyn Gh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut 
     secrets(gh, cfg, &all, r);
     environments(gh, cfg, &all, r);
     interaction_limits(gh, cfg, &main, now, r);
-    workflow_permissions(gh, &main, r);
+    workflow_permissions(gh, cfg, &main, r);
     checks_write(gh, cfg, &main, r);
     integration_branch(gh, cfg, &main, r);
     labels(gh, cfg, &main, r);
@@ -344,12 +344,25 @@ fn is_private_answer(message: &str) -> bool {
         .contains("interaction limits are not available for private repositories")
 }
 
-fn workflow_permissions(gh: &dyn Gh, repo: &str, r: &mut Report) {
+fn workflow_permissions(gh: &dyn Gh, cfg: &BuildConfig, repo: &str, r: &mut Report) {
     let name = "workflow permissions";
     let path = format!("{repo}/actions/permissions/workflow");
-    let v = match get(gh, &path) {
+    let v = match gh.call(Method::Get, &path, &[]) {
         Ok(v) => v,
-        Err(e) => return r.fail(name, &e),
+        // The driver token of an account with the Write role gets this 403 although
+        // Administration: read is granted (2026-12-14), as for the interaction limits.
+        Err(e) if e.status == Some(403) && is_token_refusal(&e.message) => {
+            return r.warn(
+                name,
+                &format!(
+                    "GitHub does not let the driver token read them, so doctor cannot see \
+                     them. Check them as {owner} (gh api {path}, or Settings, Actions, \
+                     General, Workflow permissions): the default should be read.",
+                    owner = cfg.gate.owner
+                ),
+            );
+        }
+        Err(e) => return r.fail(name, &read_failed(&path, &e)),
     };
     match v
         .get("default_workflow_permissions")
