@@ -416,16 +416,23 @@ and `.merge`, no longer counts), so the baseline's format is now 3, and a 0.2.0 
 refused until the owner accepts the config once. Never unguarded: until then the root step
 refuses every session of the build. With **no build running**:
 
-1. **Stop every build** ([above](#upgrading-stop-every-build-first)); the `preinst` refuses the
-   upgrade while a `run`, a `session` or an active session unit is found.
+1. **No build running** ([stop every build](#upgrading-stop-every-build-first)); the `preinst`
+   refuses the upgrade while a `run`, a `session` or an active session unit is found.
 2. `sudo apt update && sudo apt install factoryctl`. `claude-code` stays held at `2.1.330-1`:
    0.2.1 tests the same single version.
-3. As the driver user, **`factoryctl accept config <build>` once.** The next session's root step
-   compares the 0.2.0 baseline with the current state, lists every git dir config (the
-   checkout's and each worktree's `.git/config`) as `<path> (rehashed for format 3)`, names any
-   other change since the last accept as usual, and records a format-3 baseline. Its exact rules
-   are in [06](06-safety.md#the-template-and-its-checks); they are not repeated here.
-4. `sudo factoryctl doctor <build>`: every row passes, then start the build again.
+3. `sudo factoryctl doctor <build>`: every row passes except `session service`, which is
+   **expected to fail** with the root step's refusal, `the baseline was recorded by factoryctl
+   0.2.0 or earlier: run factoryctl accept config <build>`. Where GitHub refuses the driver
+   token, `workflow permissions` and `interaction limits` may warn (`!`): check those as the owner.
+4. As the driver user, **`factoryctl accept config <build>` once.** Do **not** run `doctor` now
+   and do **not** remove the pending request: `doctor`'s `session service` row fails while an
+   accept request is pending, by design (it does not connect then).
+5. Start the build (`factoryctl run ...`). Its first session's root step compares the 0.2.0
+   baseline with the current state, lists every git dir config (the checkout's and each
+   worktree's `.git/config`) as `<path> (rehashed for format 3)`, names any other change since
+   the last accept as usual, and records a format-3 baseline. Its exact rules are in
+   [06](06-safety.md#the-template-and-its-checks); they are not repeated here. Then `doctor`
+   passes again (with the same possible `!` rows).
 
 Two outputs change, nothing to do: `rulings` shows a built area's rulings as built, not unread,
 and `doctor`'s `workflow permissions` row warns (`!`) when the token's own permissions refuse the

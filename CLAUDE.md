@@ -37,10 +37,12 @@ recommendation) or **Open**. The work goes plan by plan: each is written with th
 | 0.2.1 | the five fixes from the first fctest run: the `needs_decision` advice names the area's issue (#50), `rulings` shows a built area as built (#49), `doctor`'s workflow-permissions row warns on a token refusal (#47), `setup` prints each clone's `remote set-url origin` with its deploy-key alias (#46), and the fingerprint leaves a branch's upstream out of a git dir's config (baseline format 3, the upgrade rehashes, the runbook adds worktrees with `--no-track`) (#48) | built (subagent-driven), reviewed, not yet merged (plan: `docs/superpowers/plans/2026-12-15-0.2.1-fctest-fixes.md`; package test `upgrade_from_0_2_0`) |
 
 What each plan leaves for the next is in `TODO/<date>-plan-<n>-carried.md`. The newest is
-`TODO/2026-11-28-plan-5-carried.md`: the owner's steps to the first release (in full in
-`docs/08-distribution.md`), what is still to verify, and the rulings made during the build. The 4d
-note's server checks run at the first install from `packages.consultologist.ai`; it also carries
-every item still open from the earlier notes. The design's checks
+`TODO/2026-12-15-0.2.1-carried.md`: logging, the server check after the release, fctest-sandbox's
+fixes and the interaction-limits expiry. The earlier
+`TODO/2026-11-28-plan-5-carried.md` holds the owner's steps to the first release (in full in
+`docs/08-distribution.md`), what is still to verify, and the rulings made during the build; the 4d
+note's server checks run at the first install from `packages.consultologist.ai`, and the notes
+together carry every item still open from the earlier ones. The design's checks
 still to run are in `docs/10-open-questions.md`; the ones left need the server, the adapter, or
 GitHub Enterprise.
 

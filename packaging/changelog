@@ -14,9 +14,12 @@ factoryctl (0.2.1-1) unstable; urgency=medium
       permissions refuse the read; rulings shows a built area as built; the
       needs_decision advice names the area's issue.
   * Upgrade, with no build running: apt install factoryctl (claude-code stays
-    held at 2.1.330-1); then, as the driver user, factoryctl accept config
-    <build> once. Until then the root step refuses every session of the
-    build, never unguarded. Then sudo factoryctl doctor <build>.
+    held at 2.1.330-1); sudo factoryctl doctor <build> (only session service
+    fails, as expected; workflow permissions and interaction limits may warn);
+    as the driver user, factoryctl accept config <build> once, then no doctor
+    and the request stays; start the build, whose first session records the
+    new baseline; then doctor passes. Until then the root step refuses every
+    session of the build, never unguarded.
 
  -- Consultologist <noreply@consultologist.ai>  Tue, 15 Dec 2026 00:00:00 +0000
 
