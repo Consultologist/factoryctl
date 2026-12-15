@@ -7,8 +7,8 @@ use factoryctl::fingerprint::{
     Entry, Fingerprint, collect_tree, content_hash, normalised, sha256_hex,
 };
 use factoryctl::service::root_step::{
-    Baseline, BaselineWriteError, RootDecision, RootEnv, RootInputs, check_read_only_source,
-    decide, install_from, read_baseline, render, root_step, write_baseline,
+    Baseline, BaselineError, BaselineWriteError, RootDecision, RootEnv, RootInputs,
+    check_read_only_source, decide, install_from, read_baseline, render, root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
 use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
@@ -87,7 +87,7 @@ fn changed() -> Fingerprint {
     ])
 }
 
-fn baseline(f: Fingerprint) -> Result<Option<Baseline>, String> {
+fn baseline(f: Fingerprint) -> Result<Option<Baseline>, BaselineError> {
     Ok(Some(Baseline {
         fingerprint: f,
         nonce: OTHER.into(),
@@ -110,6 +110,17 @@ fn clean() -> RootInputs {
         request: Ok(None),
         staged: None,
         staged_path: PathBuf::from(STAGED),
+    }
+}
+
+/// A format-2 baseline recorded with `nonce`, as `read_baseline` reports it.
+fn old_baseline(nonce: &str) -> BaselineError {
+    BaselineError::Old {
+        format: 2,
+        nonce: nonce.into(),
+        message: "the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl \
+                  accept config m39"
+            .into(),
     }
 }
 
@@ -232,6 +243,47 @@ fn decide_table() {
                 ..clean()
             },
             Want::Refuse(&["/x/CLAUDE.md: Permission denied"]),
+        ),
+        (
+            "old_format_baseline_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "recorded by factoryctl 0.2.0 or earlier",
+                "accept config m39",
+            ]),
+        ),
+        (
+            "old_format_baseline_with_request_records_first",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["first baseline (replacing a format-2 baseline)"]),
+        ),
+        (
+            "old_format_baseline_with_used_request_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(NONCE)),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Refuse(&["this accept request was already used"]),
+        ),
+        (
+            "old_format_baseline_with_unreadable_request_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                request: Err("the accept request: not the driver's".into()),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "recorded by factoryctl 0.2.0 or earlier",
+                "the accept request: not the driver's",
+            ]),
         ),
         (
             "unreadable_baseline_refused",
@@ -1679,11 +1731,42 @@ fn baseline_folder_checked() {
             v["extra"] = 1.into();
             fs::write(&f, v.to_string()).unwrap();
         }),
-        ("format_3", |w| {
+        ("format_4", |w| {
             let f = w.baseline_dir().join("baseline.json");
             let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
-            v["format"] = 3.into();
+            v["format"] = 4.into();
             fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("not_json", |w| {
+            fs::write(w.baseline_dir().join("baseline.json"), "{\"format\":3,").unwrap();
+        }),
+        ("bad_nonce", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["nonce"] = "x".into();
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        // An old format is replaced by an accept request only when the file is otherwise sound.
+        ("format_2_bad_nonce", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["format"] = 2.into();
+            v["nonce"] = "x".into();
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("format_2_no_nonce", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["format"] = 2.into();
+            v.as_object_mut().unwrap().remove("nonce");
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("format_2_mode_0644", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["format"] = 2.into();
+            fs::write(&f, v.to_string()).unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
         }),
         ("no_nonce", |w| {
             let f = w.baseline_dir().join("baseline.json");
@@ -2020,26 +2103,91 @@ fn request_third_line_refused() {
 
 const FORMAT_1: &str = "the baseline was recorded before plan 3c: run factoryctl stage config m39 \
                         and factoryctl accept config m39";
+const FORMAT_2: &str =
+    "the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl accept config m39";
 
-#[test]
-fn format_1_baseline_refused_with_message() {
-    let w = World::new().accepted();
+/// The accepted baseline file rewritten with the format `old` (its other fields as recorded).
+fn old_format(w: &World, old: u32) {
     let file = w.baseline_dir().join("baseline.json");
     let text = fs::read_to_string(&file).unwrap();
-    assert!(text.contains(r#""format":2"#), "{text}");
-    fs::write(&file, text.replace(r#""format":2"#, r#""format":1"#)).unwrap();
-    assert_eq!(
-        read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw()),
-        Err(FORMAT_1.to_string())
-    );
-    assert_refused(&w.run(), FORMAT_1);
-    // Even with a request: the owner must stage and accept again, the old baseline is not used.
+    assert!(text.contains(r#""format":3"#), "{text}");
+    fs::write(
+        &file,
+        text.replace(r#""format":3"#, &format!(r#""format":{old}"#)),
+    )
+    .unwrap();
+}
+
+/// A baseline of an older format (1 before plan 3c, 2 up to 0.2.0): refused with what to run,
+/// and replaced by an accept request as a first baseline is (#48: a format-2 baseline hashed a
+/// git dir's config as its bytes, so it cannot be compared with a format-3 fingerprint).
+#[test]
+fn baseline_format_2_names_accept() {
+    for (old, message) in [(1, FORMAT_1), (2, FORMAT_2)] {
+        let w = World::new().accepted();
+        old_format(&w, old);
+        let got = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw());
+        assert_eq!(got.map_err(|e| e.to_string()), Err(message.to_string()));
+        assert_refused(&w.run(), message);
+        // A request records a fresh baseline in the current format, as a first baseline.
+        let nonce = NONCE.replace('0', "3");
+        w.request(&nonce);
+        assert_eq!(
+            w.run(),
+            (
+                format!(
+                    "factoryctl: accepted {nonce} first baseline (replacing a format-{old} baseline)\n"
+                ),
+                ExitCode::SUCCESS
+            ),
+            "format {old}"
+        );
+        let text = fs::read_to_string(w.baseline_dir().join("baseline.json")).unwrap();
+        assert!(text.contains(r#""format":3"#), "format {old}: {text}");
+        let b = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw()).unwrap();
+        assert_eq!(b.map(|b| b.nonce), Some(nonce.clone()), "format {old}");
+        // The request is used: the driver withdraws it; the next session is ready.
+        assert_refused(&w.run(), "this accept request was already used");
+        w.unrequest();
+        assert_eq!(
+            w.run(),
+            ("factoryctl: ready\n".into(), ExitCode::SUCCESS),
+            "format {old}"
+        );
+    }
+}
+
+/// An old baseline recorded with the request's own nonce: the request was already used, and is
+/// not used again to replace it.
+#[test]
+fn old_format_baseline_with_its_own_nonce_refused() {
+    let w = World::new().accepted();
+    old_format(&w, 2);
+    w.request(NONCE);
+    assert_refused(&w.run(), "this accept request was already used");
+}
+
+/// Any format but 1, 2 and 3 is refused, with or without a request.
+#[test]
+fn unknown_baseline_format_refused() {
+    let w = World::new().accepted();
+    old_format(&w, 4);
+    assert_refused(&w.run(), "format 4, not 3");
     w.request(&NONCE.replace('0', "3"));
-    assert_refused(&w.run(), FORMAT_1);
-    // Any other format is refused too.
-    fs::write(&file, text.replace(r#""format":2"#, r#""format":3"#)).unwrap();
-    w.unrequest();
-    assert_refused(&w.run(), "format 3, not 2");
+    assert_refused(&w.run(), "format 4, not 3");
+    old_format_from(&w, 4, 0);
+    assert_refused(&w.run(), "format 0, not 3");
+}
+
+/// The baseline file's format rewritten from `from` to `to`.
+fn old_format_from(w: &World, from: u32, to: u32) {
+    let file = w.baseline_dir().join("baseline.json");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace(&format!(r#""format":{from}"#), &format!(r#""format":{to}"#)),
+    )
+    .unwrap();
 }
 
 #[test]

@@ -980,6 +980,34 @@ The list is *to verify* against the build server's real config, the checkout's
 silent pass. A real clone over ssh (`git@<alias>:<org>/<repo>.git`) passed it in the container on
 2026-11-24.
 
+**A git dir's config is hashed as its keys, a branch's upstream left out** (**Decided** (owner,
+2026-12-15, 0.2.1), #48). On the first real build, a session's `git worktree add -b <area branch>
+<path> origin/<integration>` (git's `branch.autoSetupMerge`) and `git push -u` wrote `[branch
+"<area branch>"] remote = origin` and `merge = refs/heads/<area branch>` into the checkout's
+`.git/config`, and the build stopped after every area's first session (`config_changed`): the
+fingerprint hashed the file's bytes. So a git dir's `config` and `config.worktree` (the checkout's,
+a worktree's, each `.git/worktrees/<n>/`, and a persistent folder's repository's) are hashed as the
+list of keys the allow list's parser read, in the order written, every key but
+`branch.<name>.remote` and `branch.<name>.merge`:
+
+- **Why those two may change unseen:** git writes them for ordinary branch work; they are on the
+  allow list; and they cannot run anything or send a push elsewhere: a branch's `remote` must still
+  be a plain name with a `url` in the same file (above), checked at every session as before, and
+  `merge` names only the remote branch `git pull` takes. Every other key, its value, and their
+  order (git's last value wins) still count, so a rewrite, a remote's `url`, `fetch.prune` or
+  `pull.ff` added or changed is a change the owner accepts.
+- **Canonical:** blanks, comments, a key's or section's case, how a section header is written and a
+  header left with no key no longer count; a key written alone (`gpgsign`, true) and with an empty
+  value (`gpgsign =`, false) differ. The hash is SHA-256 over `factoryctl git-dir-config 1\n` and,
+  for each key, its section, whether it has a subsection, the subsection, the key, whether it has an
+  `=`, and the value, each field as a 64-bit big-endian length and its bytes.
+- **The template's** `.gitconfig` and `.config/git/config` are still hashed as their bytes, as is
+  everything in the template: `accept config` shows their lines.
+- **The baseline's format is 3.** A format-2 baseline (0.2.0 or earlier) hashed these configs as
+  bytes and cannot be compared, so it is refused with `the baseline was recorded by factoryctl 0.2.0
+  or earlier: run factoryctl accept config <build>`; the accept request then records a fresh
+  baseline, as a first baseline is ([the root step's decision](#the-root-steps-decision), row 2).
+
 #### The repositories in the persistent folders
 
 **Decided (plan 3c build, 2026-11-24).** A persistent folder outlives every session, so a hook or a
@@ -1032,7 +1060,7 @@ config left in any git repository there would run in a later session. The root s
    staged copy changed after accept config");
 4. **swaps it in atomically** (`renameat2` with `RENAME_EXCHANGE`), syncs, collects the
    configuration again and checks the installed template's hash once more;
-5. **records the baseline** (format 2), and names the changes against the earlier baseline, so an
+5. **records the baseline** (format 3), and names the changes against the earlier baseline, so an
    admin's direct edit of the template that rode along is still named to the owner.
 
 **A staged accept takes the template's change alone** (**Decided**, plan 3c build, 2026-11-24); stricter than the
@@ -1226,11 +1254,11 @@ home, shares no group with the driver user, and neither lingers nor has a user m
 | # | When | First line |
 |---|---|---|
 | 1 | `ANTHROPIC_API_KEY` is set in the service's environment | `refused` |
-| 2 | anything cannot be read or fails its check: the template, the repositories in the persistent folders, the folders above, the baseline (a format-1 baseline: `the baseline was recorded before plan 3c: run factoryctl stage config <build> and factoryctl accept config <build>`), the accept request, the staged copy it names; or the accept request is not the driver user's (not owned by the driver account of `[accounts]`, writable by group or others, or in a folder that is a link or writable by group or others) | `refused`, naming every problem |
+| 2 | anything cannot be read or fails its check: the template, the repositories in the persistent folders, the folders above, the baseline (a format-1 baseline: `the baseline was recorded before plan 3c: run factoryctl stage config <build> and factoryctl accept config <build>`; a format-2 one: `the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl accept config <build>`; either, otherwise sound, is no baseline when an accept request is there, row 6, **Decided** (owner, 2026-12-15, 0.2.1)), the accept request, the staged copy it names; or the accept request is not the driver user's (not owned by the driver account of `[accounts]`, writable by group or others, or in a folder that is a link or writable by group or others) | `refused`, naming every problem |
 | 3 | the accept request's nonce is the one the baseline records | `refused this accept request was already used (the driver withdraws it when the session ends): run factoryctl accept config <build> again` |
 | 4 | instruction files above the checkout, or in or above the worktrees folder, as the session sees them | `refused`, naming them |
 | 5 | the request names a staged copy whose hash is not the request's | `refused the staged copy changed after accept config: run factoryctl accept config <build> again` |
-| 6 | no baseline: with an accept request, it is recorded | `accepted <nonce> first baseline` |
+| 6 | no baseline: with an accept request, it is recorded | `accepted <nonce> first baseline` (`first baseline (replacing a format-<n> baseline)` for an older format's, its nonce checked as in row 3) |
 | 6 | no baseline, no request | ``refused no baseline: run `factoryctl accept config <build>` `` |
 | 7 | a change outside the template, with an accept request naming a staged copy (**Decided**, plan 3c build) | `refused changes outside the template were not part of the staged copy: <list>; accept them first with factoryctl accept config <build> (no staged copy)` |
 | 7 | a change, with an accept request (a staged copy is installed first, [above](#installing-a-staged-template)) | `accepted <nonce> <the changed paths>` |
@@ -1273,9 +1301,10 @@ home, shares no group with the driver user, and neither lingers nor has a user m
   `/var/lib/factoryctl/<build>/` a root-owned folder, not a link, mode
   `0700` (created so if missing). `baseline.json` is read without following a link, must
   be a regular file owned by root that no one else can read or write, at most a bound derived from
-  the 100,000 entries, and hold exactly `{"format": 2, "fingerprint": …, "nonce": "<32 hex>"}`
-  (format 2 since plan 3c; a format-1 baseline is refused with the message in row 2); anything else
-  is a refusal. It is written atomically: a new temporary file in the same folder
+  the 100,000 entries, and hold exactly `{"format": 3, "fingerprint": …, "nonce": "<32 hex>"}`
+  (format 2 since plan 3c, 3 since 0.2.1; a format-1 or format-2 baseline with a valid nonce is
+  refused with the message in row 2, and replaced by an accept request); anything else is a
+  refusal, with an accept request or without. It is written atomically: a new temporary file in the same folder
   (never one that exists, never through a link; named with 16 random bytes from `/dev/urandom`,
   so a file a crashed run left behind never blocks a later one, and is left alone), `0600`,
   written and synced, renamed over the

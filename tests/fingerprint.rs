@@ -930,6 +930,9 @@ fn hooks_and_git_config_covered() {
         if key.ends_with("/.git") {
             // Its line can only be the one git writes: its mode changes instead.
             set_mode(&path, 0o600);
+        } else if key.ends_with("config") && !key.starts_with("template/") {
+            // A git dir's config is hashed as its keys: a comment alone does not change it.
+            fs::write(&path, [old.as_slice(), b"[pull]\n\tff = only\n"].concat()).unwrap();
         } else {
             fs::write(&path, [old.as_slice(), b"# more\n"].concat()).unwrap();
         }
@@ -2531,4 +2534,260 @@ fn template_link_chain_refused() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ---- 0.2.1 (#48): a git dir's config hashed as its parsed keys, a branch's upstream left out ----
+
+/// A git dir's config as `git clone` writes it, with a deploy-key alias.
+const GIT_DIR_BASE: &str = "[core]\n\
+     \trepositoryformatversion = 0\n\
+     \tfilemode = true\n\
+     \tbare = false\n\
+     \tlogallrefupdates = true\n\
+     [remote \"origin\"]\n\
+     \turl = git@github-x:o/x.git\n\
+     \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
+     [branch \"main\"]\n\
+     \tremote = origin\n\
+     \tmerge = refs/heads/main\n\
+     [commit]\n\
+     \tgpgsign = true\n\
+     [url \"git@github-x:o/x\"]\n\
+     \tinsteadOf = https://github.com/o/x\n\
+     \tinsteadOf = git@github.com:o/x\n";
+
+/// What a row expects of the changed config against the base.
+#[derive(Debug, PartialEq)]
+enum Hash {
+    Same,
+    Different,
+    /// Refused, the error naming this.
+    Refused(&'static str),
+}
+
+/// The entry of `checkout/.git/config` with `contents`, or the errors.
+fn git_dir_entry(contents: &str) -> Result<Entry, String> {
+    let f = Fixture::new();
+    fs::write(f.checkout().join(".git/config"), contents).unwrap();
+    match collect(&f.sources()) {
+        Ok(fp) => Ok(fp.0["checkout/.git/config"].clone()),
+        Err(errors) => Err(joined(&errors)),
+    }
+}
+
+#[test]
+fn git_dir_config_digest_table() {
+    let base = GIT_DIR_BASE;
+    let upstream = "[branch \"fctest-area-00\"]\n\
+                    \tremote = origin\n\
+                    \tmerge = refs/heads/fctest-area-00\n";
+    let rows: Vec<(&str, String, Hash)> = vec![
+        (
+            "a branch's upstream added",
+            format!("{base}{upstream}"),
+            Hash::Same,
+        ),
+        (
+            "the upstream's merge changed",
+            format!(
+                "{base}{}",
+                upstream.replace("heads/fctest-area-00", "heads/fctest-build")
+            ),
+            Hash::Same,
+        ),
+        (
+            "the section left empty once its keys are removed",
+            format!("{base}[branch \"fctest-area-00\"]\n"),
+            Hash::Same,
+        ),
+        (
+            "the main branch's upstream removed",
+            base.replace("\tremote = origin\n\tmerge = refs/heads/main\n", ""),
+            Hash::Same,
+        ),
+        (
+            "blanks, comments and key case only",
+            base.replace(
+                "\tfilemode = true\n",
+                "  FileMode=true   # a comment\n; another\n",
+            )
+            .replace("[core]\n", "# top\n[Core]\n"),
+            Hash::Same,
+        ),
+        (
+            "a dotted, upper-case branch subsection",
+            format!("{base}[Branch.Topic]\n\tRemote = origin\n\tMERGE = refs/heads/topic\n"),
+            Hash::Same,
+        ),
+        (
+            "fetch.prune added",
+            format!("{base}[fetch]\n\tprune = true\n"),
+            Hash::Different,
+        ),
+        (
+            "remote.origin.url changed",
+            base.replace("o/x.git", "o/y.git"),
+            Hash::Different,
+        ),
+        (
+            "pull.ff added",
+            format!("{base}[pull]\n\tff = only\n"),
+            Hash::Different,
+        ),
+        (
+            "two insteadOf lines reordered",
+            base.replace(
+                "\tinsteadOf = https://github.com/o/x\n\tinsteadOf = git@github.com:o/x\n",
+                "\tinsteadOf = git@github.com:o/x\n\tinsteadOf = https://github.com/o/x\n",
+            ),
+            Hash::Different,
+        ),
+        (
+            // git reads `gpgsign` alone as true and `gpgsign =` as false.
+            "a key with no value made empty",
+            base.replace("\tgpgsign = true\n", "\tgpgsign\n"),
+            Hash::Different,
+        ),
+        (
+            "a key with no value made empty, the other way",
+            base.replace("\tgpgsign = true\n", "\tgpgsign =\n"),
+            Hash::Different,
+        ),
+        (
+            "a branch's rebase, outside the allow list",
+            format!("{base}[branch \"x\"]\n\trebase = true\n"),
+            Hash::Refused("branch.x.rebase is not a git setting"),
+        ),
+    ];
+    let before = git_dir_entry(base).unwrap();
+    // `gpgsign` alone and `gpgsign =` differ from each other too.
+    let alone = git_dir_entry(&base.replace("\tgpgsign = true\n", "\tgpgsign\n")).unwrap();
+    let empty = git_dir_entry(&base.replace("\tgpgsign = true\n", "\tgpgsign =\n")).unwrap();
+    assert_ne!(alone, empty);
+    let mut failures = Vec::new();
+    for (name, changed, want) in rows {
+        let got = match git_dir_entry(&changed) {
+            Ok(e) if e == before => Hash::Same,
+            Ok(_) => Hash::Different,
+            Err(e) => match want {
+                Hash::Refused(what) if e.contains(what) => Hash::Refused(what),
+                _ => {
+                    failures.push(format!("{name}: refused: {e}"));
+                    continue;
+                }
+            },
+        };
+        if got != want {
+            failures.push(format!("{name}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every git dir config is hashed canonically: a worktree's and a persistent repository's too.
+#[test]
+fn git_dir_configs_all_canonical() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.checkout().join(".git/worktrees/w1")).unwrap();
+    fs::write(f.checkout().join(".git/worktrees/w1/commondir"), "../..\n").unwrap();
+    fs::write(
+        f.checkout().join(".git/worktrees/w1/config.worktree"),
+        "[core]\n",
+    )
+    .unwrap();
+    fs::write(f.checkout().join(".git/config.worktree"), "[core]\n").unwrap();
+    let repo = f.repo("x");
+    let before = collect(&f.with_repos(std::slice::from_ref(&repo))).unwrap();
+    for path in [
+        f.checkout().join(".git/config"),
+        f.checkout().join(".git/config.worktree"),
+        f.checkout().join(".git/worktrees/w1/config.worktree"),
+        repo.join(".git/config"),
+    ] {
+        fs::write(&path, "[core]\n# a comment\n").unwrap();
+    }
+    let after = collect(&f.with_repos(std::slice::from_ref(&repo))).unwrap();
+    assert_eq!(compare(&before, &after), Vec::<String>::new());
+}
+
+/// The checks of a git dir's config still apply to a branch's upstream, though it is not hashed.
+#[test]
+fn branch_remote_still_checked() {
+    let rows: Vec<(&str, String, &str)> = vec![
+        (
+            "a branch's remote `.`",
+            format!("{GIT_DIR_BASE}[branch \"x\"]\n\tremote = .\n"),
+            "branch.x.remote is not a git setting",
+        ),
+        (
+            "a branch's remote `..`",
+            format!("{GIT_DIR_BASE}[branch \"x\"]\n\tremote = ..\n"),
+            "branch.x.remote is not a git setting",
+        ),
+        (
+            "a branch's remote with no url in the file",
+            format!("{GIT_DIR_BASE}[branch \"x\"]\n\tremote = nosuch\n"),
+            "branch.x.remote is not a git setting",
+        ),
+        (
+            "a branch's remote a path",
+            format!("{GIT_DIR_BASE}[branch \"x\"]\n\tremote = /tmp/r\n"),
+            "branch.x.remote is not a git setting",
+        ),
+        (
+            "core.fsmonitor beside a branch section",
+            format!(
+                "{GIT_DIR_BASE}[branch \"x\"]\n\tremote = origin\n[core]\n\tfsmonitor = /bin/x\n"
+            ),
+            "core.fsmonitor is not a git setting",
+        ),
+        (
+            "core.hooksPath after a branch's full upstream",
+            format!(
+                "{GIT_DIR_BASE}[branch \"x\"]\n\tremote = origin\n\tmerge = refs/heads/x\n[core]\n\thooksPath = /tmp\n"
+            ),
+            "core.hookspath is not a git setting",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, contents, want) in rows {
+        match git_dir_entry(&contents) {
+            Ok(_) => failures.push(format!("{name}: accepted")),
+            Err(e) if !e.contains(want) || !e.contains("checkout/.git/config") => {
+                failures.push(format!("{name}: {e}"))
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The template's git configs are still hashed as their bytes: a comment changes them.
+#[test]
+fn template_gitconfig_still_raw() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.template().join(".config/git")).unwrap();
+    fs::write(f.template().join(".config/git/config"), "[user]\n").unwrap();
+    let before = f.collect();
+    fs::write(f.template().join(".gitconfig"), "[user]\n# a comment\n").unwrap();
+    fs::write(
+        f.template().join(".config/git/config"),
+        "[user]\n# a comment\n",
+    )
+    .unwrap();
+    assert_eq!(
+        compare(&before, &f.collect()),
+        vec![
+            "template/.config/git/config (changed)".to_string(),
+            "template/.gitconfig (changed)".to_string(),
+        ]
+    );
+    // And the hash is the bytes' SHA-256, as before.
+    let Entry::File { sha256, .. } = &f.collect().0["template/.gitconfig"] else {
+        panic!("not a file");
+    };
+    assert_eq!(
+        sha256,
+        &factoryctl::fingerprint::sha256_hex(b"[user]\n# a comment\n")
+    );
 }

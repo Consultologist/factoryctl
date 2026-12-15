@@ -42,8 +42,9 @@ use std::process::ExitCode;
 pub const BASELINE_ROOT: &str = "/var/lib/factoryctl";
 /// The baseline's file in a build's baseline folder.
 pub const BASELINE_FILE: &str = "baseline.json";
-/// The baseline file's format: 2 since plan 3c (the template under `/etc/factoryctl/templates`).
-const BASELINE_FORMAT: u32 = 2;
+/// The baseline file's format: 2 since plan 3c (the template under `/etc/factoryctl/templates`),
+/// 3 since 0.2.1 (a git dir's config hashed as its keys, a branch's upstream left out, #48).
+const BASELINE_FORMAT: u32 = 3;
 /// The most bytes one entry of the baseline file takes: its key and a link's target are paths,
 /// each at most PATH_MAX (4096) bytes, and its other fields (kind, mode, owner, group, a 64-digit
 /// hash, the JSON around them) under 256 bytes: 2 * 4096 + 256 = 8448, rounded up to 8 KiB + 256.
@@ -265,6 +266,49 @@ struct BaselineFormat {
     format: u32,
 }
 
+/// An older baseline file's nonce, read only to tell whether the accept request replacing it was
+/// already used: its other fields are never used.
+#[derive(Deserialize)]
+struct OldBaselineIn {
+    nonce: String,
+}
+
+/// Why there is no baseline to compare with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineError {
+    /// A sound baseline file recorded by an older factoryctl (format 1 or 2), whose fingerprint
+    /// cannot be compared with this one's: replaced by an accept request as no baseline is,
+    /// refused with `message` without one. `nonce` is the nonce it was accepted with.
+    Old {
+        format: u32,
+        nonce: String,
+        message: String,
+    },
+    /// Anything else: refused, with a request or without.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for BaselineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BaselineError::Old { message, .. } => f.write_str(message),
+            BaselineError::Unreadable(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for BaselineError {
+    fn from(why: String) -> Self {
+        BaselineError::Unreadable(why)
+    }
+}
+
+impl From<&str> for BaselineError {
+    fn from(why: &str) -> Self {
+        BaselineError::Unreadable(why.to_string())
+    }
+}
+
 /// The baseline file as read: strictly, an unknown field refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -291,7 +335,7 @@ pub struct RootInputs {
     /// The build user's configuration now.
     pub now: Result<Fingerprint, Vec<String>>,
     /// The accepted baseline (`None`: none recorded yet).
-    pub baseline: Result<Option<Baseline>, String>,
+    pub baseline: Result<Option<Baseline>, BaselineError>,
     /// The driver's accept request (`None`: no request).
     pub request: Result<Option<AcceptRequest>, String>,
     /// The staged copy's fingerprint, read (and checked as the template is) when the request
@@ -323,7 +367,8 @@ pub enum RootDecision {
 
 /// The decision, in this order: an API key in the service's environment; anything that could
 /// not be read (the staged copy, when the request names one, included: it is checked as the
-/// template is); an accept request already used; instruction files above the checkout; a staged
+/// template is; a baseline of an older format, unless an accept request replaces it); an accept
+/// request already used; instruction files above the checkout; a staged
 /// copy whose hash is not the request's; no baseline; with a staged copy, a change outside the
 /// template ([`unseen_changes`]); a changed configuration; none of these.
 pub fn decide(i: RootInputs) -> RootDecision {
@@ -338,7 +383,28 @@ pub fn decide(i: RootInputs) -> RootDecision {
     let mut errors = Vec::new();
     let above = i.above.map_err(|e| errors.extend(e)).ok();
     let now = i.now.map_err(|e| errors.extend(e)).ok();
-    let baseline = i.baseline.map_err(|e| errors.push(e)).ok();
+    // An older baseline is no baseline when a request replaces it, and unreadable otherwise.
+    let mut replaced: Option<(u32, String)> = None;
+    let baseline = match i.baseline {
+        Ok(b) => Some(b),
+        Err(BaselineError::Old {
+            format,
+            nonce,
+            message,
+        }) => {
+            if matches!(i.request, Ok(Some(_))) {
+                replaced = Some((format, nonce));
+                Some(None)
+            } else {
+                errors.push(message);
+                None
+            }
+        }
+        Err(BaselineError::Unreadable(e)) => {
+            errors.push(e);
+            None
+        }
+    };
     let request = i.request.map_err(|e| errors.push(e)).ok();
     let staged = match i.staged {
         Some(Err(e)) => {
@@ -361,8 +427,12 @@ pub fn decide(i: RootInputs) -> RootDecision {
     if !errors.is_empty() {
         return cannot(&errors);
     }
-    if let (Some(b), Some(r)) = (&baseline, &request)
-        && b.nonce == r.nonce
+    let used = baseline
+        .as_ref()
+        .map(|b| &b.nonce)
+        .or(replaced.as_ref().map(|(_, nonce)| nonce));
+    if let (Some(used), Some(r)) = (used, &request)
+        && *used == r.nonce
     {
         return Refuse(format!(
             "this accept request was already used (the driver withdraws it when the session \
@@ -401,7 +471,12 @@ pub fn decide(i: RootInputs) -> RootDecision {
         return match nonce {
             Some(nonce) => Accept {
                 nonce,
-                paths: accepted_paths(None, &now, &shape),
+                paths: match replaced {
+                    Some((format, _)) => vec![format!(
+                        "first baseline (replacing a format-{format} baseline)"
+                    )],
+                    None => accepted_paths(None, &now, &shape),
+                },
                 new: now,
                 install,
             },
@@ -778,7 +853,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let dir = ensure_baseline_dir(env.baseline_root, &cfg.name, owner);
     let baseline = dir
         .as_ref()
-        .map_err(String::clone)
+        .map_err(|e| BaselineError::Unreadable(e.clone()))
         .and_then(|d| read_baseline(d, owner));
 
     let state = StatePaths::for_build(&cfg);
@@ -1774,12 +1849,13 @@ fn check_dir(path: &Path, owner: u32, mode_ok: fn(u32) -> bool, want: &str) -> R
 
 /// The baseline in `dir` (`None`: no baseline file). Opened without following a link; it must
 /// be a regular file owned by `owner` that no one else can read or write, and hold exactly the
-/// format-2 fields, the nonce a nonce. A format-1 file (before plan 3c) is refused with what to
-/// run.
-pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String> {
+/// format-3 fields, the nonce a nonce. A format-1 file (before plan 3c) or format-2 file (up to
+/// 0.2.0), otherwise sound and with a nonce, is [`BaselineError::Old`], naming what to run.
+pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, BaselineError> {
     use nix::fcntl::OFlag;
     let path = dir.join(BASELINE_FILE);
-    let err = |why: String| format!("the baseline {}: {why}", path.display());
+    let err =
+        |why: String| BaselineError::Unreadable(format!("the baseline {}: {why}", path.display()));
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -1810,15 +1886,31 @@ pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String>
         return Err(err(format!("more than {MAX_BASELINE} bytes")));
     }
     let format: BaselineFormat = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
-    if format.format == 1 {
+    if format.format == 1 || format.format == 2 {
+        let old: OldBaselineIn = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
+        if !is_nonce(&old.nonce) {
+            return Err(err("its nonce is not 32 lowercase hex characters".into()));
+        }
         let build = dir.file_name().map_or_else(
             || "<build>".to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        return Err(format!(
-            "the baseline was recorded before plan 3c: run factoryctl stage config {build} and \
-             factoryctl accept config {build}"
-        ));
+        let message = if format.format == 1 {
+            format!(
+                "the baseline was recorded before plan 3c: run factoryctl stage config {build} \
+                 and factoryctl accept config {build}"
+            )
+        } else {
+            format!(
+                "the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl \
+                 accept config {build}"
+            )
+        };
+        return Err(BaselineError::Old {
+            format: format.format,
+            nonce: old.nonce,
+            message,
+        });
     }
     if format.format != BASELINE_FORMAT {
         return Err(err(format!(

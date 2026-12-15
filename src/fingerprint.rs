@@ -1327,22 +1327,33 @@ fn open_regular<P: AsRef<OsStr> + ?Sized>(
     Ok((File::from(fd), st))
 }
 
-/// How a file's contents are taken. Every file is hashed as it is.
+/// How a file's contents are taken. Every file is hashed as it is, but a git dir's config.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Treat {
     /// Hashed only.
     Plain,
     /// In the template: also kept, to be checked for a secret ([`secret_looking`]).
     Template,
-    /// A git config: also refused if it sets a key a build may not use ([`git_config_check`]),
-    /// and kept when in the template.
+    /// The template's git config (`~/.gitconfig`, `~/.config/git/config`): also refused if it
+    /// sets a key a build may not use ([`git_config_check`]), and kept.
     GitConfig,
+    /// A git dir's `config` or `config.worktree` (the checkout's, a worktree's, a persistent
+    /// repository's): refused as [`Treat::GitConfig`] is, and hashed as its parsed keys
+    /// ([`git_dir_config_digest`]), a branch's upstream left out (#48; decided by the owner,
+    /// 2026-12-15, 0.2.1).
+    GitDirConfig,
 }
 
 impl Treat {
     fn of(key: &str) -> Treat {
         if is_git_config(key) {
-            Treat::GitConfig
+            // Everything in the template is hashed as its bytes: `accept config` shows a
+            // template file's lines only while they still hash to its entry.
+            if key.starts_with("template/") {
+                Treat::GitConfig
+            } else {
+                Treat::GitDirConfig
+            }
         } else if key.starts_with("template/") {
             Treat::Template
         } else {
@@ -1376,9 +1387,10 @@ fn is_git_config(key: &str) -> bool {
     }
 }
 
-/// The entry of the regular file `name` in `dir`, its contents hashed as they are read; and, for a
-/// file `treat` must look into, its contents (read whole within the same bound; a git config
-/// checked), otherwise nothing.
+/// The entry of the regular file `name` in `dir`, its contents hashed as they are read (a git
+/// dir's config: its checked keys, [`git_dir_config_digest`]); and, for a file `treat` must look
+/// into, its contents (read whole within the same bound; a git config checked), otherwise
+/// nothing.
 fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<(Entry, Vec<u8>), String> {
     let (file, st) = open_regular(dir, name).map_err(|e| format!("cannot open: {e}"))?;
     let too_large = || format!("too large to fingerprint (over {MAX_FILE} bytes)");
@@ -1406,14 +1418,19 @@ fn hash_regular(dir: &OwnedFd, name: &OsStr, treat: Treat) -> Result<(Entry, Vec
             kept.extend_from_slice(&buf[..n]);
         }
     }
-    if treat == Treat::GitConfig {
-        git_config_check(&kept)?;
-    }
+    let sha256 = match treat {
+        Treat::GitDirConfig => git_dir_config_digest(&git_config_check(&kept)?),
+        Treat::GitConfig => {
+            git_config_check(&kept)?;
+            hex(&hasher.finalize())
+        }
+        Treat::Plain | Treat::Template => hex(&hasher.finalize()),
+    };
     let entry = Entry::File {
         mode: st.st_mode & 0o7777,
         uid: st.st_uid,
         gid: st.st_gid,
-        sha256: hex(&hasher.finalize()),
+        sha256,
     };
     Ok((entry, kept))
 }
@@ -1571,12 +1588,14 @@ struct PendingKey {
 /// to read it). A `branch.<x>.remote` must name a `remote.<name>` with a `url` in the same file:
 /// git reads a name it does not know as a URL or a path. And every `remote.<name>` with a key
 /// must have a `url` in the same file: git reads a remote without one as a path of its own name.
-fn git_config_check(content: &[u8]) -> Result<(), String> {
+/// The keys it checked, in the order written, when it refuses none.
+fn git_config_check(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
     let mut found = Vec::new();
     let mut remotes = BTreeSet::new();
     let mut named_remotes = BTreeSet::new();
     let mut branch_remotes = Vec::new();
-    for k in parse_git_config(content)? {
+    let keys = parse_git_config(content)?;
+    for k in &keys {
         let allowed = git_key_allowed(&k.section, k.sub.as_deref(), &k.key)
             && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &k.value);
         if k.section == "remote"
@@ -1586,12 +1605,12 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
         }
         if !allowed {
             found.push(not_allowed(&k.shown));
-        } else if let Some(sub) = k.sub {
+        } else if let Some(sub) = &k.sub {
             match (k.section.as_str(), k.key.as_str()) {
                 ("remote", "url") => {
-                    remotes.insert(sub);
+                    remotes.insert(sub.clone());
                 }
-                ("branch", "remote") => branch_remotes.push((k.shown, k.value.clone())),
+                ("branch", "remote") => branch_remotes.push((k.shown.clone(), k.value.clone())),
                 _ => {}
             }
         }
@@ -1608,10 +1627,44 @@ fn git_config_check(content: &[u8]) -> Result<(), String> {
         ));
     }
     if found.is_empty() {
-        Ok(())
+        Ok(keys)
     } else {
         Err(found.join("; "))
     }
+}
+
+/// What a git dir's config is hashed as (lower-case hex SHA-256): its keys, as
+/// [`git_config_check`] read them, in the order written (git's last value wins, so order counts),
+/// each key but a branch's upstream (`branch.<name>.remote` and `branch.<name>.merge`, which git
+/// writes for ordinary branch work: `git worktree add` from a remote branch, `git push -u`). So
+/// blanks, comments, a key's case and how a section is written do not count, nor a section
+/// header left with no key.
+///
+/// SHA-256 over `factoryctl git-dir-config 1\n`, then, for each key, these fields, each a u64
+/// big-endian length followed by its bytes: the section; `0` or `1` (no subsection or a
+/// subsection); the subsection (empty when there is none); the key; `0` or `1` (written with no
+/// `=` or with one: git reads `key` alone as true, `key =` as an empty value, so the two differ);
+/// the value.
+fn git_dir_config_digest(keys: &[GitConfigKey]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"factoryctl git-dir-config 1\n");
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    };
+    for k in keys {
+        if k.section == "branch" && k.sub.is_some() && matches!(k.key.as_str(), "remote" | "merge")
+        {
+            continue;
+        }
+        field(k.section.as_bytes());
+        field(if k.sub.is_some() { b"1" } else { b"0" });
+        field(k.sub.as_deref().unwrap_or_default().as_bytes());
+        field(k.key.as_bytes());
+        field(if k.assigned { b"1" } else { b"0" });
+        field(&k.value);
+    }
+    hex(&hasher.finalize())
 }
 
 /// One key of a git config, as [`parse_git_config`] reads it.
@@ -1624,6 +1677,9 @@ pub struct GitConfigKey {
     pub sub: Option<String>,
     /// The key, lower case.
     pub key: String,
+    /// Whether the key was written with an `=`: git reads `key` alone as true, and `key =` as
+    /// an empty value. Without one, `value` is empty.
+    pub assigned: bool,
     /// The value, quotes and escapes taken away.
     pub value: Vec<u8>,
 }
@@ -1636,6 +1692,7 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
     let mut section: Option<(String, Option<String>)> = None;
     let mut value = ValueState::default();
     let mut pending: Option<PendingKey> = None;
+    let mut assigned = false;
     let mut keys = Vec::new();
     for (n, line) in content.split(|b| *b == b'\n').enumerate() {
         let bad = || format!("line {} cannot be parsed as git config", n + 1);
@@ -1659,9 +1716,13 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
                     let (key, rest) = key_name(line).ok_or_else(bad)?;
                     let rest = trim_start(rest);
                     value = ValueState::default();
+                    assigned = false;
                     match rest.first() {
                         None | Some(b'#') | Some(b';') => {}
-                        Some(b'=') => value.read(&rest[1..]).map_err(|_| bad())?,
+                        Some(b'=') => {
+                            assigned = true;
+                            value.read(&rest[1..]).map_err(|_| bad())?
+                        }
                         Some(_) => return Err(bad()),
                     }
                     let shown = match sub {
@@ -1685,6 +1746,7 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
                 section: k.section,
                 sub: k.sub,
                 key: k.key,
+                assigned,
                 value: value.text.clone(),
             });
         }
