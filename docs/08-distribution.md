@@ -382,31 +382,6 @@ In a build already under way, every owner comment on an unbuilt area's issue is 
 of those comments, the run stops (`comments_changed`) until `factoryctl accept comments <build>
 <area>`.
 
-### Upgrading from 0.2.0 to 0.2.1
-
-**Decided** (owner, 2026-12-15, 0.2.1). 0.2.1 changes no config key (`format` stays 2) and no unit.
-It changes how a git dir's config is fingerprinted (a branch's upstream, `branch.<name>.remote`
-and `.merge`, no longer counts), so the baseline's format is now 3, and a 0.2.0 baseline is
-refused until the owner accepts the config once. Never unguarded: until then the root step
-refuses every session of the build. With **no build running**:
-
-1. **Stop every build** ([above](#upgrading-stop-every-build-first)); the `preinst` refuses the
-   upgrade while a `run`, a `session` or an active session unit is found.
-2. `sudo apt update && sudo apt install factoryctl`. `claude-code` stays held at `2.1.330-1`:
-   0.2.1 tests the same single version.
-3. As the driver user, **`factoryctl accept config <build>` once.** The next session's root step
-   compares the 0.2.0 baseline with the current state, lists every git dir config (the
-   checkout's and each worktree's `.git/config`) as `<path> (rehashed for format 3)`, names any
-   other change since the last accept as usual, and records a format-3 baseline. Its exact rules
-   are in [06](06-safety.md#the-template-and-its-checks); they are not repeated here.
-4. `sudo factoryctl doctor <build>`: every row passes, then start the build again.
-
-Two outputs change, nothing to do: `rulings` shows a built area's rulings as built, not unread,
-and `doctor`'s `workflow permissions` row warns (`!`) when the token's own permissions refuse the
-read, so the owner checks it by hand. `setup` prints a `git remote set-url origin
-git@<alias>:<repo>.git` after each clone, and the runbook skeleton adds worktrees with `git
-worktree add --no-track` and pushes with `git push origin HEAD`.
-
 #### Each build's managed settings
 
 0.2.0 moves the guard's hook from the server's `/etc/claude-code/managed-settings.json` into each
@@ -432,3 +407,28 @@ the time sessions run, so a session that ends as an outage is not counted agains
 when the organisation's settings cannot load and when the token is refused at that fetch, a revoked
 token is waited out as an outage, up to `limit_wait_hours`, before the run stops
 ([06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
+
+### Upgrading from 0.2.0 to 0.2.1
+
+**Decided** (owner, 2026-12-15, 0.2.1). 0.2.1 changes no config key (`format` stays 2) and no unit.
+It changes how a git dir's config is fingerprinted (a branch's upstream, `branch.<name>.remote`
+and `.merge`, no longer counts), so the baseline's format is now 3, and a 0.2.0 baseline is
+refused until the owner accepts the config once. Never unguarded: until then the root step
+refuses every session of the build. With **no build running**:
+
+1. **Stop every build** ([above](#upgrading-stop-every-build-first)); the `preinst` refuses the
+   upgrade while a `run`, a `session` or an active session unit is found.
+2. `sudo apt update && sudo apt install factoryctl`. `claude-code` stays held at `2.1.330-1`:
+   0.2.1 tests the same single version.
+3. As the driver user, **`factoryctl accept config <build>` once.** The next session's root step
+   compares the 0.2.0 baseline with the current state, lists every git dir config (the
+   checkout's and each worktree's `.git/config`) as `<path> (rehashed for format 3)`, names any
+   other change since the last accept as usual, and records a format-3 baseline. Its exact rules
+   are in [06](06-safety.md#the-template-and-its-checks); they are not repeated here.
+4. `sudo factoryctl doctor <build>`: every row passes, then start the build again.
+
+Two outputs change, nothing to do: `rulings` shows a built area's rulings as built, not unread,
+and `doctor`'s `workflow permissions` row warns (`!`) when the token's own permissions refuse the
+read, so the owner checks it by hand. `setup` prints a `git remote set-url origin
+git@<alias>:<repo>.git` after each clone, and the runbook skeleton adds worktrees with `git
+worktree add --no-track` and pushes with `git push origin HEAD`.
