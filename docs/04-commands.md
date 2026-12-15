@@ -682,6 +682,11 @@ command. The gate holds such an area's merge until a session has read it
 factoryctl never posts a ruling; rulings are the owner's
 (`TODO/2026-11-23-check-github-proposal.md`, items 2 and 5).
 
+For a built area (the built label and a merged pull request, the driver's own test) `rulings` shows
+`built (PR #<n>); no longer watched` and the owner's comments with no state, since the driver has
+dropped the area's record; if the merged pull request cannot be read it says `could not tell whether
+built`. **Decided (owner, 2026-12-15, 0.2.1).**
+
 ## `factoryctl session`
 
 **Decided (question 17):** how the driver user starts work as the build user, with no sudo rule. Not

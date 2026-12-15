@@ -1535,6 +1535,102 @@ fn rulings_gh(fx: &Fx, comments: Vec<Value>) -> FakeGh {
     rulings_gh_with(fx, comments, vec![])
 }
 
+/// A gh whose area 03 issue (#9) has `labels`, one owner comment 21, and the closed-PR read as
+/// given; no record is saved.
+fn rulings_built_gh(
+    fx: &Fx,
+    labels: &[&str],
+    closed: Result<Value, factoryctl::github::GhError>,
+) -> FakeGh {
+    let mut gh = FakeGh::new();
+    gh.on(
+        Method::Get,
+        &issues_path(fx),
+        Ok(json!([issue_json(fx, "03", 9, labels)])),
+    );
+    gh.on_comments(
+        &first_page(9),
+        Ok(comments_answer(
+            vec![comment("owner", 21, "a ruling\nmore")],
+            vec![],
+        )),
+    );
+    gh.on(Method::Get, &prs_path("closed", "03"), closed);
+    gh
+}
+
+#[test]
+fn rulings_built_area_says_built() {
+    let fx = status_fx();
+    let built = fx.cfg.labels.built.clone();
+    let gh = rulings_built_gh(
+        &fx,
+        &[&built],
+        Ok(json!([{"number": 16, "merged_at": "2026-11-22T10:00:00Z"}])),
+    );
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(
+        out.contains("  built (PR #16); no longer watched\n"),
+        "{out}"
+    );
+    assert!(out.contains("\n  21  a ruling\n"), "{out}");
+    assert!(
+        !out.contains("not yet read") && !out.contains("the gate holds"),
+        "{out}"
+    );
+}
+
+#[test]
+fn rulings_unbuilt_area_without_record_still_unread() {
+    let fx = status_fx();
+    let gh = rulings_built_gh(&fx, &[], Ok(json!([])));
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("not yet read"), "{out}");
+    assert!(
+        out.contains("the gate holds this area's merge until read"),
+        "{out}"
+    );
+}
+
+#[test]
+fn rulings_built_label_without_merged_pr_is_unbuilt() {
+    let fx = status_fx();
+    let built = fx.cfg.labels.built.clone();
+    let gh = rulings_built_gh(
+        &fx,
+        &[&built],
+        Ok(json!([{"number": 16, "merged_at": null}])),
+    );
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("not yet read"), "{out}");
+    assert!(
+        out.contains("the gate holds this area's merge until read"),
+        "{out}"
+    );
+    assert!(!out.contains("built (PR"), "{out}");
+}
+
+#[test]
+fn rulings_merged_pr_read_failure_says_unknown() {
+    let fx = status_fx();
+    let built = fx.cfg.labels.built.clone();
+    let gh = rulings_built_gh(
+        &fx,
+        &[&built],
+        Err(factoryctl::github::GhError {
+            status: Some(502),
+            message: "bad gateway".into(),
+            kind: factoryctl::github::GhErrorKind::Other,
+        }),
+    );
+    let out = rulings_out(&fx, &gh, Ok(false), Some("03"));
+    assert!(out.contains("could not tell whether built ("), "{out}");
+    assert!(
+        !out.contains("built (PR") && !out.contains("not yet read"),
+        "{out}"
+    );
+}
+
 /// Each owner comment by id, with its state by exact comparison with the record: read, not yet
 /// read, edited by you, changed by another account; recorded ones that are gone; others' comments
 /// left out. Never by time.
