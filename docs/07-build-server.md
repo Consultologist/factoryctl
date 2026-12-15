@@ -581,6 +581,11 @@ for ten repositories, and printed the REST calls that register each key. `factor
 same steps (plan 4c, step 9 for the clones, step 8 for the keys and registering them, step 14 for the repository settings); the
 script stays the reference for what M39 did.
 
+**Each clone's origin uses its deploy-key alias** (**Decided (owner, 2026-12-15, 0.2.1)**, issue #46).
+`git clone git@github.com:<repo>.git` leaves the origin on `github.com`, but `doctor`'s `remote` row expects
+`git@<alias>:<repo>.git`. So the checkouts step prints, directly after each clone and before the temporary key is
+removed, `sudo -u <builder> git -C <checkout> remote set-url origin git@<alias>:<repo>.git`.
+
 ### The two tokens' permissions
 
 Both are fine-grained tokens of a machine account, never the owner's (question 25). For each:
@@ -600,6 +605,8 @@ only the build's repositories (its content repositories too), and there is an ex
 | **Checks** | not offered | not offered | see below |
 | **Any other repository permission** | none | none | this includes Commit statuses, which is not a substitute for Checks |
 | **Any organisation permission** | none | none | |
+
+**Decided (owner, 2026-12-15, 0.2.1):** Administration: read no longer lets a driver token whose account has only the Write role read the workflow permissions or the interaction limits (GitHub answers 403, 2026-12-14), so the owner checks both by hand; `doctor` shows each as a `!`, not a `✗`.
 
 **Checks:** GitHub's form for a fine-grained token has no such permission (seen on 2026-11-29:
 searching "Checks" under **Add permissions** gives "No items available"). The gate reads check

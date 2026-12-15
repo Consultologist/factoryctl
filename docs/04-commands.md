@@ -257,7 +257,7 @@ that matter also go to the notifier.
 |---|---|
 | 0 | every area is built, or the build stopped on the stop file (`stop session`, `area` or `abort`) |
 | 1 | the driver received SIGTERM or SIGINT (`run_ended` reason `interrupted`): it ended the running session first, as `stop abort` does, but this is not a stop asked for through `stop` (**Decided**, plan 4d) |
-| 3 | needs the owner: a session ended on an account error, or on `authentication_failed` twice in a row (`claude_account`), three quick failures in a row that named nothing (`session_failing`), a block (`needs-decision`), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`) |
+| 3 | needs the owner: a session ended on an account error, or on `authentication_failed` twice in a row (`claude_account`), three quick failures in a row that named nothing (`session_failing`), a block (`needs-decision`, answered on the area's issue: **Decided (owner, 2026-12-15, 0.2.1)**, #50), a pull request the gate refused (protected paths, `needs-decision` on the PR, a file list cut short), a `built` label without a merged PR, a changed build-user configuration, the tamper check failed mid-run, the build user lingering or with a user manager running (or the check cannot tell, `user_manager`), a process of the build user running (or the check cannot tell), a state file of the driver's that cannot be read, a GitHub error that lasts, a session socket that cannot be reached, a failure after connecting to the session service, an accept request that cannot be removed, an `accepted` first line whose nonce is not the one of the request the driver removed (or no request was there, or it cannot be read; the new baseline is already recorded, so the owner checks the paths it names), another build's config installed (one build per server in this release, `several_builds`) |
 | 4 | an area is still unfinished after its sessions, counted across runs (`grant sessions` gives it more), or its waiting on usage limits, outages and sign-in retries is used up (`wait_used_up`: `limit_wait_hours`, across runs; `grant wait` gives it more) |
 | 5 | the setup is wrong (any check before the loop) |
 
@@ -681,6 +681,11 @@ command. The gate holds such an area's merge until a session has read it
 ([06](06-safety.md#3-the-gate-factoryctl)), so this shows why an area is waiting. Read-only:
 factoryctl never posts a ruling; rulings are the owner's
 (`TODO/2026-11-23-check-github-proposal.md`, items 2 and 5).
+
+For a built area (the built label and a merged pull request, the driver's own test) `rulings` shows
+`built (PR #<n>); no longer watched` and the owner's comments with no state, since the driver has
+dropped the area's record; if the merged pull request cannot be read it says `could not tell whether
+built`. **Decided (owner, 2026-12-15, 0.2.1).**
 
 ## `factoryctl session`
 
@@ -1405,6 +1410,15 @@ build has content repositories, the other repositories. It ends with a line nami
 path and telling the owner to replace every `<...>` before committing it. The output passes through
 the same control-character escaping as `setup`'s. The model is the M39 runbook
 (`reference/m39/BUILD-RUNBOOK.md`).
+
+**Worktrees with no upstream** (**Decided** (owner, 2026-12-15, 0.2.1), #48). The session's step 3
+makes the area's worktree with `git worktree add --no-track -b <area branch> <worktrees>/<area
+branch> origin/<integration>`, and a standing rule says never to change the checkout's git
+configuration: push with `git push origin HEAD`, never with `-u` or `--set-upstream`, and never run
+`git branch --set-upstream-to` or `git config`. git otherwise writes the branch's upstream into the
+checkout's `.git/config`; the root step no longer counts a branch's upstream
+([06](06-safety.md#the-template-and-its-checks)), so this keeps the checkout's config as the owner
+accepted it rather than guarding the build.
 
 ## `factoryctl setup [<build>]`
 

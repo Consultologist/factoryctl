@@ -73,10 +73,10 @@ pub fn render(cfg: &BuildConfig) -> String {
         l.area, l.parent, l.built, l.needs_decision, l.parent, l.area
     ));
     p(&format!(
-        "3. **Make the worktree** under `{}`, on the area branch `{}`, based on the latest `origin/{}`. Work only inside it from here on.",
-        cfg.worktrees.display(),
-        a.branch,
-        cfg.integration_branch
+        "3. **Make the worktree** under `{wt}`, on the area branch `{branch}`, based on the latest `origin/{int}`, with no upstream: `git worktree add --no-track -b {branch} {wt}/{branch} origin/{int}`. Work only inside it from here on.",
+        wt = cfg.worktrees.display(),
+        branch = a.branch,
+        int = cfg.integration_branch
     ));
     p(
         "4. **Plan** the area, and save the plan in the area's worktree as the branch's first commit. Push.",
@@ -121,6 +121,11 @@ pub fn render(cfg: &BuildConfig) -> String {
         cfg.gate.owner, cfg.gate.owner
     ));
     p("- Never merge, tag, release or deploy. Never edit protected paths.");
+    // git writes a branch's upstream into the checkout's config, a change the root step would
+    // otherwise see (#48).
+    p(
+        "- Never change the checkout's git configuration: push with `git push origin HEAD`, never with `-u` or `--set-upstream`, and never run `git branch --set-upstream-to` or `git config`.",
+    );
     p(&format!(
         "- You own the area branches and worktrees, the area issues and their pull requests. `{}`, tags, releases and deploys belong to {} and the driver.",
         cfg.base_branch, cfg.gate.owner

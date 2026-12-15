@@ -46,10 +46,13 @@ signing key: a project holds no key and no write access to it.
 - the `package` job: `scripts/build-deb.sh` builds the `.deb` (cargo-deb 3.8.0), and `tests/package/`
   installs it in a fresh `ubuntu:26.04` container and checks it row by row (install, reinstall, remove,
   purge, the folders' modes), so packaging breaks show before a release. A third container installs
-  0.1.0, built from the `v0.1.0` tag by `tests/package/build-0.1.0.sh`, and checks that the upgrade
+  0.1.0, built from the `v0.1.0` tag by `tests/package/build-release.sh v0.1.0`, and checks that the upgrade
   is refused while a driver or session runs and works when none does, and (`upgrade_from_0_1_0`)
   that a 0.1.0 server's build config, credentials, baseline, group and server-wide
-  `/etc/claude-code/managed-settings.json` come through the upgrade unchanged
+  `/etc/claude-code/managed-settings.json` come through the upgrade unchanged. A fourth container
+  installs 0.2.0 (`build-release.sh v0.2.0`), checks the same refusal and (`upgrade_from_0_2_0`) that a
+  0.2.0 server's format-2 build config, credentials folder, baseline and build managed settings
+  come through to 0.2.1 unchanged
 
 ## Releases
 
@@ -404,3 +407,36 @@ the time sessions run, so a session that ends as an outage is not counted agains
 when the organisation's settings cannot load and when the token is refused at that fetch, a revoked
 token is waited out as an outage, up to `limit_wait_hours`, before the run stops
 ([06](06-safety.md#failed-sessions-and-the-cap-on-waiting)).
+
+### Upgrading from 0.2.0 to 0.2.1
+
+**Decided** (owner, 2026-12-15, 0.2.1). 0.2.1 changes no config key (`format` stays 2) and no unit.
+It changes how a git dir's config is fingerprinted (a branch's upstream, `branch.<name>.remote`
+and `.merge`, no longer counts), so the baseline's format is now 3, and a 0.2.0 baseline is
+refused until the owner accepts the config once. Never unguarded: until then the root step
+refuses every session of the build. With **no build running**:
+
+1. **No build running** ([stop every build](#upgrading-stop-every-build-first)); the `preinst`
+   refuses the upgrade while a `run`, a `session` or an active session unit is found.
+2. `sudo apt update && sudo apt install factoryctl`. `claude-code` stays held at `2.1.330-1`:
+   0.2.1 tests the same single version.
+3. `sudo factoryctl doctor <build>`: every row passes except `session service`, which is
+   **expected to fail** with the root step's refusal, `the baseline was recorded by factoryctl
+   0.2.0 or earlier: run factoryctl accept config <build>`. Where GitHub refuses the driver
+   token, `workflow permissions` and `interaction limits` may warn (`!`): check those as the owner.
+4. As the driver user, **`factoryctl accept config <build>` once.** Do **not** run `doctor` now
+   and do **not** remove the pending request: `doctor`'s `session service` row fails while an
+   accept request is pending, by design (it does not connect then).
+5. Start the build (`factoryctl run ...`). Its first session's root step compares the 0.2.0
+   baseline with the current state, lists every git dir config (the checkout's and each
+   worktree's `.git/config`) whose bytes are unchanged since the last accept as `<path>
+   (rehashed for format 3)`, names any other change since the last accept as usual (a git dir
+   config whose bytes changed included, as `<path> (changed)`), and records a format-3 baseline. Its exact rules are in
+   [06](06-safety.md#the-template-and-its-checks); they are not repeated here. Then `doctor`
+   passes again (with the same possible `!` rows).
+
+Two outputs change, nothing to do: `rulings` shows a built area's rulings as built, not unread,
+and `doctor`'s `workflow permissions` row warns (`!`) when the token's own permissions refuse the
+read, so the owner checks it by hand. `setup` prints a `git remote set-url origin
+git@<alias>:<repo>.git` after each clone, and the runbook skeleton adds worktrees with `git
+worktree add --no-track` and pushes with `git push origin HEAD`.

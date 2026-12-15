@@ -6,7 +6,7 @@ use super::{Read, plain};
 use crate::config::BuildConfig;
 use crate::gate::{Rulings, rulings_of};
 use crate::github::Gh;
-use crate::github::area::{area_issues, numbers};
+use crate::github::area::{area_issues, merged_area_pr, numbers};
 use crate::github::comments::{IssueLook, is_owner, look};
 use crate::state::StatePaths;
 use crate::state::comments::{AreaRecord, Change, Record};
@@ -82,6 +82,25 @@ pub fn run(
             }
         };
         writeln!(out, "Area {a} (issue #{}):", issue.number).map_err(io)?;
+        // The driver's own test of a built area (`driver/watch.rs`): it no longer watches the
+        // area and has dropped its record, so there is nothing to compare the comments with.
+        if issue.labels.contains(&cfg.labels.built) {
+            let note = match merged_area_pr(gh, cfg, a) {
+                Ok(Some(n)) => Some(format!("built (PR #{n}); no longer watched")),
+                Ok(None) => None,
+                Err(e) => Some(format!(
+                    "could not tell whether built ({})",
+                    plain(&e.to_string())
+                )),
+            };
+            if let Some(note) = note {
+                writeln!(out, "  {note}").map_err(io)?;
+                for c in now.comments.iter().filter(|c| is_owner(&c.author, owner)) {
+                    writeln!(out, "  {}  {}", c.id, first_line(&c.body)).map_err(io)?;
+                }
+                continue;
+            }
+        }
         let rec = match &record {
             Ok(r) => r.area(a),
             Err(why) => {

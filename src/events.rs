@@ -110,7 +110,8 @@ impl OwnerReason {
     pub fn advice(&self) -> &'static str {
         match self {
             OwnerReason::NeedsDecision => {
-                "Answer on the pull request, remove the label, then run the build again."
+                "Answer on the area's issue (only your comments there are read as rulings), remove \
+                 the label, then run the build again."
             }
             OwnerReason::WrongBranches => {
                 "Look at the pull request, close or retarget it, then run the build again."

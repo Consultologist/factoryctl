@@ -16,10 +16,10 @@ use crate::config::{
     template_dir_in,
 };
 use crate::fingerprint::{
-    self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, Sources, TEMPLATE_DIR_MODE,
-    collect_tree, collect_tree_in, content_hash, kind, list, normalised, open_canonical_dir,
-    open_dir, open_source, sha256_hex, shown, template_file_mode, template_link_into,
-    worktree_git_file,
+    self, Entry, Fingerprint, Kind, MAX_DEPTH, MAX_ENTRIES, MAX_FILE, RawHashes, Sources,
+    TEMPLATE_DIR_MODE, collect_tree, collect_tree_in, content_hash, kind, list, normalised,
+    open_canonical_dir, open_dir, open_source, sha256_hex, shown, template_file_mode,
+    template_link_into, worktree_git_file,
 };
 use crate::service::above::instruction_files_above;
 use crate::service::repos::find_repositories;
@@ -42,8 +42,9 @@ use std::process::ExitCode;
 pub const BASELINE_ROOT: &str = "/var/lib/factoryctl";
 /// The baseline's file in a build's baseline folder.
 pub const BASELINE_FILE: &str = "baseline.json";
-/// The baseline file's format: 2 since plan 3c (the template under `/etc/factoryctl/templates`).
-const BASELINE_FORMAT: u32 = 2;
+/// The baseline file's format: 2 since plan 3c (the template under `/etc/factoryctl/templates`),
+/// 3 since 0.2.1 (a git dir's config hashed as its keys, a branch's upstream left out, #48).
+const BASELINE_FORMAT: u32 = 3;
 /// The most bytes one entry of the baseline file takes: its key and a link's target are paths,
 /// each at most PATH_MAX (4096) bytes, and its other fields (kind, mode, owner, group, a 64-digit
 /// hash, the JSON around them) under 256 bytes: 2 * 4096 + 256 = 8448, rounded up to 8 KiB + 256.
@@ -265,6 +266,53 @@ struct BaselineFormat {
     format: u32,
 }
 
+/// A format-1 baseline file's nonce, read only to tell whether the accept request replacing it
+/// was already used: its other fields are never used.
+#[derive(Deserialize)]
+struct OldBaselineIn {
+    nonce: String,
+}
+
+/// Why there is no baseline to compare with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaselineError {
+    /// A sound baseline file recorded by an older factoryctl (format 1 or 2): refused with
+    /// `message` without an accept request. With one, a format-2 baseline (`fingerprint`, read as
+    /// strictly as a current one) is compared as a current one is but for each git dir's config,
+    /// whose hash changed in format 3 ([`Prior::Format2`]); a format-1 baseline (`fingerprint`
+    /// `None`: its template was elsewhere) is replaced as no baseline is. `nonce` is the nonce it
+    /// was accepted with.
+    Old {
+        format: u32,
+        nonce: String,
+        fingerprint: Option<Fingerprint>,
+        message: String,
+    },
+    /// Anything else: refused, with a request or without.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for BaselineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BaselineError::Old { message, .. } => f.write_str(message),
+            BaselineError::Unreadable(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for BaselineError {
+    fn from(why: String) -> Self {
+        BaselineError::Unreadable(why)
+    }
+}
+
+impl From<&str> for BaselineError {
+    fn from(why: &str) -> Self {
+        BaselineError::Unreadable(why.to_string())
+    }
+}
+
 /// The baseline file as read: strictly, an unknown field refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -290,8 +338,12 @@ pub struct RootInputs {
     pub above: Result<Vec<PathBuf>, Vec<String>>,
     /// The build user's configuration now.
     pub now: Result<Fingerprint, Vec<String>>,
+    /// The bytes' SHA-256 of each git dir's config read for `now`, by key
+    /// ([`fingerprint::RawHashes`]): a format-2 baseline's entry is moved to format 3 only when
+    /// it matches ([`rehashed`]). Empty when `now` could not be read.
+    pub now_raw: RawHashes,
     /// The accepted baseline (`None`: none recorded yet).
-    pub baseline: Result<Option<Baseline>, String>,
+    pub baseline: Result<Option<Baseline>, BaselineError>,
     /// The driver's accept request (`None`: no request).
     pub request: Result<Option<AcceptRequest>, String>,
     /// The staged copy's fingerprint, read (and checked as the template is) when the request
@@ -323,7 +375,8 @@ pub enum RootDecision {
 
 /// The decision, in this order: an API key in the service's environment; anything that could
 /// not be read (the staged copy, when the request names one, included: it is checked as the
-/// template is); an accept request already used; instruction files above the checkout; a staged
+/// template is; a baseline of an older format, unless an accept request replaces it); an accept
+/// request already used; instruction files above the checkout; a staged
 /// copy whose hash is not the request's; no baseline; with a staged copy, a change outside the
 /// template ([`unseen_changes`]); a changed configuration; none of these.
 pub fn decide(i: RootInputs) -> RootDecision {
@@ -336,9 +389,33 @@ pub fn decide(i: RootInputs) -> RootDecision {
         );
     }
     let mut errors = Vec::new();
+    let now_raw = i.now_raw;
     let above = i.above.map_err(|e| errors.extend(e)).ok();
     let now = i.now.map_err(|e| errors.extend(e)).ok();
-    let baseline = i.baseline.map_err(|e| errors.push(e)).ok();
+    // An older baseline is compared (format 2) or replaced (format 1) when a request is there,
+    // and unreadable otherwise.
+    let mut old: Option<(u32, String, Option<Fingerprint>)> = None;
+    let baseline = match i.baseline {
+        Ok(b) => Some(b),
+        Err(BaselineError::Old {
+            format,
+            nonce,
+            fingerprint,
+            message,
+        }) => {
+            if matches!(i.request, Ok(Some(_))) {
+                old = Some((format, nonce, fingerprint));
+                Some(None)
+            } else {
+                errors.push(message);
+                None
+            }
+        }
+        Err(BaselineError::Unreadable(e)) => {
+            errors.push(e);
+            None
+        }
+    };
     let request = i.request.map_err(|e| errors.push(e)).ok();
     let staged = match i.staged {
         Some(Err(e)) => {
@@ -361,8 +438,12 @@ pub fn decide(i: RootInputs) -> RootDecision {
     if !errors.is_empty() {
         return cannot(&errors);
     }
-    if let (Some(b), Some(r)) = (&baseline, &request)
-        && b.nonce == r.nonce
+    let used = baseline
+        .as_ref()
+        .map(|b| &b.nonce)
+        .or(old.as_ref().map(|(_, nonce, _)| nonce));
+    if let (Some(used), Some(r)) = (used, &request)
+        && *used == r.nonce
     {
         return Refuse(format!(
             "this accept request was already used (the driver withdraws it when the session \
@@ -397,11 +478,18 @@ pub fn decide(i: RootInputs) -> RootDecision {
         checkout: &i.checkout,
         worktrees: &i.worktrees,
     };
-    let Some(baseline) = baseline else {
+    let prior = match (baseline, old) {
+        (Some(b), _) => Prior::Current(b.fingerprint),
+        (None, Some((_, _, Some(fp)))) => Prior::Format2(fp),
+        (None, Some((format, _, None))) => Prior::Replaced(format),
+        (None, None) => Prior::None,
+    };
+    let (compared_with, paths) = compared(&prior, &now, &now_raw, &shape);
+    let Some(baseline) = compared_with else {
         return match nonce {
             Some(nonce) => Accept {
                 nonce,
-                paths: accepted_paths(None, &now, &shape),
+                paths,
                 new: now,
                 install,
             },
@@ -411,22 +499,16 @@ pub fn decide(i: RootInputs) -> RootDecision {
             )),
         };
     };
-    let changes = changes(&baseline.fingerprint, &now, &shape);
+    let changes = changes(&baseline, &now, &shape);
     if install
-        && let Some(refused) = unseen_changes(
-            &baseline.fingerprint,
-            &now,
-            &shape,
-            &i.build,
-            &i.staged_path,
-        )
+        && let Some(refused) = unseen_changes(&baseline, &now, &shape, &i.build, &i.staged_path)
     {
         return Refuse(refused);
     }
     match (nonce, changes.is_empty()) {
         (Some(nonce), _) => Accept {
             nonce,
-            paths: accepted_paths(Some(&baseline.fingerprint), &now, &shape),
+            paths,
             new: now,
             install,
         },
@@ -491,17 +573,87 @@ fn is_template_key(key: &str) -> bool {
     key == "template" || key.starts_with("template/")
 }
 
-/// The paths an accept names: `first baseline` with none before, the changes, or `no change`.
-fn accepted_paths(baseline: Option<&Fingerprint>, new: &Fingerprint, shape: &Shape) -> Vec<String> {
-    let Some(baseline) = baseline else {
-        return vec!["first baseline".into()];
+/// What an accept compares the configuration with.
+#[derive(Debug, Clone)]
+enum Prior {
+    /// No baseline: `first baseline`.
+    None,
+    /// A format-1 baseline (before plan 3c, its template elsewhere), replaced as no baseline is:
+    /// `first baseline (replacing a format-1 baseline)`.
+    Replaced(u32),
+    /// A baseline of the current format.
+    Current(Fingerprint),
+    /// A format-2 baseline (0.2.0 or earlier): compared as a current one, but each git dir's
+    /// config, hashed as its bytes then and as its keys now, is taken as it is now and named
+    /// `<path> (rehashed for format 3)` ([`rehashed`]). Decided (owner, 2026-12-15, 0.2.1).
+    Format2(Fingerprint),
+}
+
+/// The fingerprint `prior` is compared with `now` as (`None`: there is none), and the paths an
+/// accept names: `first baseline` with none before, the changes, or `no change`.
+fn compared(
+    prior: &Prior,
+    now: &Fingerprint,
+    now_raw: &RawHashes,
+    shape: &Shape,
+) -> (Option<Fingerprint>, Vec<String>) {
+    let paths = |baseline: &Fingerprint, rehashed: &[String]| {
+        let mut paths = changes(baseline, now, shape);
+        paths.extend(
+            rehashed
+                .iter()
+                .map(|k| format!("{} (rehashed for format 3)", shown(k))),
+        );
+        if paths.is_empty() {
+            paths.push("no change".into());
+        }
+        paths
     };
-    let changes = changes(baseline, new, shape);
-    if changes.is_empty() {
-        vec!["no change".into()]
-    } else {
-        changes
+    match prior {
+        Prior::None => (None, vec!["first baseline".into()]),
+        Prior::Replaced(format) => (
+            None,
+            vec![format!(
+                "first baseline (replacing a format-{format} baseline)"
+            )],
+        ),
+        Prior::Current(fp) => (Some(fp.clone()), paths(fp, &[])),
+        Prior::Format2(fp) => {
+            let (fp, keys) = rehashed(fp, now, now_raw);
+            let named = paths(&fp, &keys);
+            (Some(fp), named)
+        }
     }
+}
+
+/// A format-2 fingerprint made comparable with `now`: each git dir's config
+/// ([`fingerprint::hashed_as_keys`]) that is a file in both, whose hash differs, and whose bytes
+/// are still the ones the format-2 baseline hashed (`now_raw`, read in the same walk as `now`,
+/// equal to the recorded hash) takes `now`'s hash, its mode, owner and group kept (so a change to
+/// them is still one); and those keys. A config whose bytes changed keeps its old hash, so it is
+/// a change, named and, with a staged copy, refused as any other. Every other entry, a git dir's
+/// config added or removed included, is compared as it is.
+fn rehashed(
+    old: &Fingerprint,
+    now: &Fingerprint,
+    now_raw: &RawHashes,
+) -> (Fingerprint, Vec<String>) {
+    let mut fp = old.clone();
+    let mut keys = Vec::new();
+    for (key, entry) in fp.0.iter_mut() {
+        if !fingerprint::hashed_as_keys(key) {
+            continue;
+        }
+        if let (Entry::File { sha256, .. }, Some(Entry::File { sha256: new, .. })) =
+            (entry, now.0.get(key))
+            && sha256 != new
+            && now_raw.get(key) == Some(sha256)
+        {
+            sha256.clone_from(new);
+            keys.push(key.clone());
+        }
+    }
+    (fp, keys)
 }
 
 /// The fingerprint keys of a worktree named `<n>`: `worktree:<n>/…` (seen from its folder), and
@@ -778,7 +930,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
     let dir = ensure_baseline_dir(env.baseline_root, &cfg.name, owner);
     let baseline = dir
         .as_ref()
-        .map_err(String::clone)
+        .map_err(|e| BaselineError::Unreadable(e.clone()))
         .and_then(|d| read_baseline(d, owner));
 
     let state = StatePaths::for_build(&cfg);
@@ -847,20 +999,31 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                     repositories,
                 };
                 if template_absent {
-                    fingerprint::collect_template_absent(&sources)
+                    fingerprint::collect_template_absent_with_raw(&sources)
                 } else {
-                    fingerprint::collect(&sources)
+                    fingerprint::collect_with_raw(&sources)
                 }
-                .and_then(|fp| without_links_into_binds(fp, &points))
+                .and_then(|(fp, raw)| without_links_into_binds(fp, &points).map(|fp| (fp, raw)))
             }
             (w, r) => Err(w.err().into_iter().chain(r.err()).flatten().collect()),
         }
     };
-    let now = collect_now(first_template);
+    let (now, now_raw) = match collect_now(first_template) {
+        Ok((fp, raw)) => (Ok(fp), raw),
+        Err(e) => (Err(e), RawHashes::new()),
+    };
     // The baseline the installed template is compared with, after the install.
     let prior = match (&staged_hash, &baseline) {
-        (Some(_), Ok(Some(b))) => Some(b.fingerprint.clone()),
-        _ => None,
+        (Some(_), Ok(Some(b))) => Prior::Current(b.fingerprint.clone()),
+        (
+            Some(_),
+            Err(BaselineError::Old {
+                fingerprint: Some(fp),
+                ..
+            }),
+        ) => Prior::Format2(fp.clone()),
+        (Some(_), Err(BaselineError::Old { format, .. })) => Prior::Replaced(*format),
+        _ => Prior::None,
     };
 
     let mut d = decide(RootInputs {
@@ -870,6 +1033,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
         env_api_key: env.env_api_key,
         above,
         now,
+        now_raw,
         baseline,
         request,
         staged,
@@ -939,7 +1103,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                     "the staged copy could not be installed as the template: {e}"
                 ));
             }
-            let installed = match collect_now(false) {
+            let (installed, installed_raw) = match collect_now(false) {
                 Ok(f) => f,
                 Err(e) => {
                     return Refuse(format!(
@@ -964,7 +1128,8 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                 worktrees: &cfg.worktrees,
             };
             // What changed outside the template while the copy was installed was not seen either.
-            if let Some(prior) = &prior
+            let (compared_with, named) = compared(&prior, &installed, &installed_raw, &shape);
+            if let Some(prior) = &compared_with
                 && let Some(refused) =
                     unseen_changes(prior, &installed, &shape, &cfg.name, &staged_path)
             {
@@ -973,7 +1138,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                      recorded: {refused}"
                 ));
             }
-            *paths = accepted_paths(prior.as_ref(), &installed, &shape);
+            *paths = named;
             *new = installed;
         }
         // `dir` is Ok here: an error reading the baseline is a refusal.
@@ -1774,12 +1939,13 @@ fn check_dir(path: &Path, owner: u32, mode_ok: fn(u32) -> bool, want: &str) -> R
 
 /// The baseline in `dir` (`None`: no baseline file). Opened without following a link; it must
 /// be a regular file owned by `owner` that no one else can read or write, and hold exactly the
-/// format-2 fields, the nonce a nonce. A format-1 file (before plan 3c) is refused with what to
-/// run.
-pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String> {
+/// format-3 fields, the nonce a nonce. A format-1 file (before plan 3c) or format-2 file (up to
+/// 0.2.0), otherwise sound and with a nonce, is [`BaselineError::Old`], naming what to run.
+pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, BaselineError> {
     use nix::fcntl::OFlag;
     let path = dir.join(BASELINE_FILE);
-    let err = |why: String| format!("the baseline {}: {why}", path.display());
+    let err =
+        |why: String| BaselineError::Unreadable(format!("the baseline {}: {why}", path.display()));
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
@@ -1810,15 +1976,41 @@ pub fn read_baseline(dir: &Path, owner: u32) -> Result<Option<Baseline>, String>
         return Err(err(format!("more than {MAX_BASELINE} bytes")));
     }
     let format: BaselineFormat = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
-    if format.format == 1 {
+    if format.format == 1 || format.format == 2 {
+        // A format-2 file is read as strictly as a current one: its fingerprint is compared. A
+        // format-1 file's fingerprint is never used (its template was elsewhere): its nonce only.
+        let (nonce, fingerprint) = if format.format == 2 {
+            let b: BaselineIn = serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
+            (b.nonce, Some(b.fingerprint))
+        } else {
+            let b: OldBaselineIn =
+                serde_json::from_slice(&bytes).map_err(|e| err(e.to_string()))?;
+            (b.nonce, None)
+        };
+        if !is_nonce(&nonce) {
+            return Err(err("its nonce is not 32 lowercase hex characters".into()));
+        }
         let build = dir.file_name().map_or_else(
             || "<build>".to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        return Err(format!(
-            "the baseline was recorded before plan 3c: run factoryctl stage config {build} and \
-             factoryctl accept config {build}"
-        ));
+        let message = if format.format == 1 {
+            format!(
+                "the baseline was recorded before plan 3c: run factoryctl stage config {build} \
+                 and factoryctl accept config {build}"
+            )
+        } else {
+            format!(
+                "the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl \
+                 accept config {build}"
+            )
+        };
+        return Err(BaselineError::Old {
+            format: format.format,
+            nonce,
+            fingerprint,
+            message,
+        });
     }
     if format.format != BASELINE_FORMAT {
         return Err(err(format!(

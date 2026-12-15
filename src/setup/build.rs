@@ -235,7 +235,7 @@ fn checkouts_step(v: &Values) -> Step {
         )),
         cmd(format!("sudo -u {b} test -s {known_q}")),
         text(
-            "Each checkout is cloned as the build user with its own deploy key, copied to a temporary file and removed.",
+            "Each checkout is cloned as the build user with its own deploy key, copied to a temporary file and removed; its origin is then set to the key's alias, as doctor's remote row expects.",
         ),
     ];
     // A path with a quote or a space needs its own quoting inside the command string git runs.
@@ -260,6 +260,11 @@ fn checkouts_step(v: &Values) -> Step {
             "sudo -u {b} env {ssh_cmd} git clone git@github.com:{}.git {}",
             v.q(&k.repository),
             v.q(&k.checkout)
+        )));
+        lines.push(cmd(format!(
+            "sudo -u {b} git -C {} remote set-url origin {}",
+            v.q(&k.checkout),
+            v.q(&format!("git@{}:{}.git", k.alias, k.repository))
         )));
         lines.push(cmd(format!("sudo -u {b} rm \"$key\"")));
     }
@@ -793,6 +798,57 @@ mod tests {
             .unwrap();
         let got = String::from_utf8(out.stdout).unwrap();
         let want = "ssh\n-i\n/tmp/k\n-o\nIdentitiesOnly=yes\n-o\nStrictHostKeyChecking=yes\n-o\nUserKnownHostsFile=/home/a b'c/.ssh/known_hosts.setup\n";
+        assert_eq!(got, want, "{script}");
+    }
+
+    #[test]
+    fn clone_sets_remote_to_alias() {
+        let v = fixture_values();
+        let s = step9(&v);
+        let cmds = commands(&s);
+        assert!(!v.deploy_keys.is_empty());
+        let mut n = 0;
+        for k in &v.deploy_keys {
+            let i = cmds
+                .iter()
+                .position(|c| c.contains("git clone") && c.ends_with(&v.q(&k.checkout)))
+                .unwrap();
+            assert_eq!(
+                cmds[i + 1],
+                format!(
+                    "sudo -u builder git -C {} remote set-url origin {}",
+                    v.q(&k.checkout),
+                    v.q(&format!("git@{}:{}.git", k.alias, k.repository))
+                )
+            );
+            assert_eq!(cmds[i + 2], "sudo -u builder rm \"$key\"");
+            n += 1;
+        }
+        assert_eq!(n, v.deploy_keys.len());
+    }
+
+    #[test]
+    fn set_url_round_trips_through_sh() {
+        let mut v = fixture_values();
+        v.deploy_keys[0].checkout = "/home/a b'c/x".to_string();
+        v.deploy_keys[0].alias = "blazor".to_string();
+        let repo = v.deploy_keys[0].repository.clone();
+        let s = step9(&v);
+        let line = commands(&s)
+            .into_iter()
+            .find(|c| c.contains("remote set-url") && c.contains("a b"))
+            .unwrap()
+            .strip_prefix("sudo -u builder ")
+            .unwrap()
+            .to_string();
+        let script = format!("git() {{ printf '%s\\n' git \"$@\"; }}; {line}");
+        let out = std::process::Command::new("/usr/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let got = String::from_utf8(out.stdout).unwrap();
+        let want =
+            format!("git\n-C\n/home/a b'c/x\nremote\nset-url\norigin\ngit@blazor:{repo}.git\n");
         assert_eq!(got, want, "{script}");
     }
 

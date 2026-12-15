@@ -51,6 +51,10 @@ names; **Proposed:** `factoryctl init` writes them into a runbook skeleton, see
 | `<build>-built` | the area's pull request was merged into the integration branch | **factoryctl**, after a merge; trusted only with a merged PR behind it ([06](06-safety.md#3-the-gate-factoryctl)) |
 | `needs-decision` | the session hit something only the owner can decide | the session (on the issue) |
 
+The owner answers a block on the **area issue**, never on the pull request: the driver reads rulings
+only from that issue's comments (**Decided (owner, 2026-12-15, 0.2.1)**, #50). Then they remove the
+label and run the build again.
+
 factoryctl creates the labels if they are missing. Area issues stay **open** until the owner merges
 the integration branch into `main`.
 

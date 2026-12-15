@@ -4,11 +4,11 @@ use common::no_watch;
 
 use common::TestHomes;
 use factoryctl::fingerprint::{
-    Entry, Fingerprint, collect_tree, content_hash, normalised, sha256_hex,
+    Entry, Fingerprint, collect_tree, content_hash, hashed_as_keys, normalised, sha256_hex,
 };
 use factoryctl::service::root_step::{
-    Baseline, BaselineWriteError, RootDecision, RootEnv, RootInputs, check_read_only_source,
-    decide, install_from, read_baseline, render, root_step, write_baseline,
+    Baseline, BaselineError, BaselineWriteError, RootDecision, RootEnv, RootInputs,
+    check_read_only_source, decide, install_from, read_baseline, render, root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
 use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
@@ -87,7 +87,7 @@ fn changed() -> Fingerprint {
     ])
 }
 
-fn baseline(f: Fingerprint) -> Result<Option<Baseline>, String> {
+fn baseline(f: Fingerprint) -> Result<Option<Baseline>, BaselineError> {
     Ok(Some(Baseline {
         fingerprint: f,
         nonce: OTHER.into(),
@@ -106,11 +106,43 @@ fn clean() -> RootInputs {
         env_api_key: false,
         above: Ok(vec![]),
         now: Ok(base()),
+        // The checkout's config's bytes as `format_2()` recorded them.
+        now_raw: [("checkout/.git/config".to_string(), "raw".to_string())].into(),
         baseline: baseline(base()),
         request: Ok(None),
         staged: None,
         staged_path: PathBuf::from(STAGED),
     }
+}
+
+/// A format-2 baseline recorded with `nonce`, as `read_baseline` reports it.
+fn old_baseline(nonce: &str) -> BaselineError {
+    old_baseline_of(2, nonce, Some(format_2()))
+}
+
+/// An older baseline of `format` recorded with `nonce` and `fingerprint`.
+fn old_baseline_of(format: u32, nonce: &str, fingerprint: Option<Fingerprint>) -> BaselineError {
+    BaselineError::Old {
+        format,
+        nonce: nonce.into(),
+        fingerprint,
+        message: "the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl \
+                  accept config m39"
+            .into(),
+    }
+}
+
+/// `base()` as a format-2 baseline recorded it: the checkout's config hashed as its bytes.
+fn format_2() -> Fingerprint {
+    fp(&[
+        ("template/.claude/settings.json", file("aa")),
+        ("checkout/.git/config", file("raw")),
+    ])
+}
+
+/// A staged copy holding `base()`'s template.
+fn staged_same() -> Fingerprint {
+    fp(&[("template/.claude/settings.json", file("aa"))])
 }
 
 /// A nonce-only accept request.
@@ -232,6 +264,142 @@ fn decide_table() {
                 ..clean()
             },
             Want::Refuse(&["/x/CLAUDE.md: Permission denied"]),
+        ),
+        (
+            "old_format_baseline_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "recorded by factoryctl 0.2.0 or earlier",
+                "accept config m39",
+            ]),
+        ),
+        (
+            "old_format_baseline_with_request_records_first",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["checkout/.git/config (rehashed for format 3)"]),
+        ),
+        (
+            "format_2_baseline_with_request_names_other_changes",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                now: Ok(changed()),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&[
+                "~/.claude/settings.json (changed)",
+                "checkout/.git/config (rehashed for format 3)",
+            ]),
+        ),
+        (
+            "format_2_baseline_git_config_mode_still_counts",
+            || RootInputs {
+                baseline: Err(old_baseline_of(
+                    2,
+                    OTHER,
+                    Some(fp(&[
+                        ("template/.claude/settings.json", file("aa")),
+                        (
+                            "checkout/.git/config",
+                            Entry::File {
+                                mode: 0o600,
+                                uid: 1000,
+                                gid: 1000,
+                                sha256: "raw".into(),
+                            },
+                        ),
+                    ])),
+                )),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&[
+                "checkout/.git/config (changed)",
+                "checkout/.git/config (rehashed for format 3)",
+            ]),
+        ),
+        (
+            "format_2_baseline_config_bytes_changed_named",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                now_raw: [("checkout/.git/config".to_string(), "other".to_string())].into(),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["checkout/.git/config (changed)"]),
+        ),
+        (
+            "format_2_baseline_config_bytes_unknown_named",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                now_raw: Default::default(),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["checkout/.git/config (changed)"]),
+        ),
+        (
+            "format_2_baseline_config_bytes_changed_staged_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                now_raw: [("checkout/.git/config".to_string(), "other".to_string())].into(),
+                request: Ok(Some(AcceptRequest {
+                    nonce: NONCE.into(),
+                    staged: Some(content_hash(&normalised(&staged_same()))),
+                })),
+                staged: Some(Ok(staged_same())),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "changes outside the template were not part of the staged copy",
+                "checkout/.git/config (changed)",
+            ]),
+        ),
+        (
+            "format_2_baseline_unchanged_hash_no_change",
+            || RootInputs {
+                baseline: Err(old_baseline_of(2, OTHER, Some(base()))),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["no change"]),
+        ),
+        (
+            "format_1_baseline_with_request_records_first",
+            || RootInputs {
+                baseline: Err(old_baseline_of(1, OTHER, None)),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Accept(&["first baseline (replacing a format-1 baseline)"]),
+        ),
+        (
+            "old_format_baseline_with_used_request_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(NONCE)),
+                request: Ok(Some(req(NONCE))),
+                ..clean()
+            },
+            Want::Refuse(&["this accept request was already used"]),
+        ),
+        (
+            "old_format_baseline_with_unreadable_request_refused",
+            || RootInputs {
+                baseline: Err(old_baseline(OTHER)),
+                request: Err("the accept request: not the driver's".into()),
+                ..clean()
+            },
+            Want::Refuse(&[
+                "recorded by factoryctl 0.2.0 or earlier",
+                "the accept request: not the driver's",
+            ]),
         ),
         (
             "unreadable_baseline_refused",
@@ -1679,11 +1847,42 @@ fn baseline_folder_checked() {
             v["extra"] = 1.into();
             fs::write(&f, v.to_string()).unwrap();
         }),
-        ("format_3", |w| {
+        ("format_4", |w| {
             let f = w.baseline_dir().join("baseline.json");
             let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
-            v["format"] = 3.into();
+            v["format"] = 4.into();
             fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("not_json", |w| {
+            fs::write(w.baseline_dir().join("baseline.json"), "{\"format\":3,").unwrap();
+        }),
+        ("bad_nonce", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["nonce"] = "x".into();
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        // An old format is replaced by an accept request only when the file is otherwise sound.
+        ("format_2_bad_nonce", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["format"] = 2.into();
+            v["nonce"] = "x".into();
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("format_2_no_nonce", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["format"] = 2.into();
+            v.as_object_mut().unwrap().remove("nonce");
+            fs::write(&f, v.to_string()).unwrap();
+        }),
+        ("format_2_mode_0644", |w| {
+            let f = w.baseline_dir().join("baseline.json");
+            let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&f).unwrap()).unwrap();
+            v["format"] = 2.into();
+            fs::write(&f, v.to_string()).unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
         }),
         ("no_nonce", |w| {
             let f = w.baseline_dir().join("baseline.json");
@@ -2020,26 +2219,284 @@ fn request_third_line_refused() {
 
 const FORMAT_1: &str = "the baseline was recorded before plan 3c: run factoryctl stage config m39 \
                         and factoryctl accept config m39";
+const FORMAT_2: &str =
+    "the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl accept config m39";
 
-#[test]
-fn format_1_baseline_refused_with_message() {
-    let w = World::new().accepted();
+/// The accepted baseline file rewritten with the format `old` (its other fields as recorded).
+fn old_format(w: &World, old: u32) {
     let file = w.baseline_dir().join("baseline.json");
     let text = fs::read_to_string(&file).unwrap();
-    assert!(text.contains(r#""format":2"#), "{text}");
-    fs::write(&file, text.replace(r#""format":2"#, r#""format":1"#)).unwrap();
+    assert!(text.contains(r#""format":3"#), "{text}");
+    fs::write(
+        &file,
+        text.replace(r#""format":3"#, &format!(r#""format":{old}"#)),
+    )
+    .unwrap();
+}
+
+/// The accepted baseline file rewritten as 0.2.0 recorded it: format 2, each git dir's config
+/// hashed as its bytes (its file read from the checkout now).
+fn as_format_2(w: &World) {
+    let file = w.baseline_dir().join("baseline.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(v["format"], 3);
+    v["format"] = 2.into();
+    let entries = v["fingerprint"].as_object_mut().unwrap();
+    let mut rewritten = 0;
+    for (key, entry) in entries.iter_mut() {
+        if !hashed_as_keys(key) || entry["kind"] != "file" {
+            continue;
+        }
+        let rel = key.strip_prefix("checkout/").unwrap();
+        entry["sha256"] = sha256_hex(&fs::read(w.checkout().join(rel)).unwrap()).into();
+        rewritten += 1;
+    }
+    assert_eq!(rewritten, 1, "the world has one git dir config");
+    fs::write(&file, v.to_string()).unwrap();
+}
+
+const REHASHED: &str = "checkout/.git/config (rehashed for format 3)";
+
+/// A format-1 baseline (before plan 3c): refused with what to run, and replaced by an accept
+/// request as a first baseline is (its template was elsewhere).
+#[test]
+fn format_1_baseline_replaced_by_a_request() {
+    let w = World::new().accepted();
+    old_format(&w, 1);
+    let got = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw());
+    assert_eq!(got.map_err(|e| e.to_string()), Err(FORMAT_1.to_string()));
+    assert_refused(&w.run(), FORMAT_1);
+    let nonce = NONCE.replace('0', "3");
+    w.request(&nonce);
     assert_eq!(
-        read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw()),
-        Err(FORMAT_1.to_string())
+        w.run(),
+        (
+            format!(
+                "factoryctl: accepted {nonce} first baseline (replacing a format-1 baseline)\n"
+            ),
+            ExitCode::SUCCESS
+        )
     );
-    assert_refused(&w.run(), FORMAT_1);
-    // Even with a request: the owner must stage and accept again, the old baseline is not used.
-    w.request(&NONCE.replace('0', "3"));
-    assert_refused(&w.run(), FORMAT_1);
-    // Any other format is refused too.
-    fs::write(&file, text.replace(r#""format":2"#, r#""format":3"#)).unwrap();
+    let text = fs::read_to_string(w.baseline_dir().join("baseline.json")).unwrap();
+    assert!(text.contains(r#""format":3"#), "{text}");
+    assert_eq!(w.baseline_nonce(), nonce);
     w.unrequest();
-    assert_refused(&w.run(), "format 3, not 2");
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+/// (d) A format-2 baseline (0.2.0 or earlier), no request: refused, naming accept config.
+#[test]
+fn baseline_format_2_names_accept() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    let got = read_baseline(&w.baseline_dir(), nix::unistd::geteuid().as_raw());
+    assert_eq!(got.map_err(|e| e.to_string()), Err(FORMAT_2.to_string()));
+    assert_refused(&w.run(), FORMAT_2);
+    assert_refused(&w.run(), "factoryctl accept config m39");
+}
+
+/// (c) A format-2 baseline and a request, nothing changed: only the git dir's config is named,
+/// rehashed; the baseline is then format 3, and the next session ready.
+#[test]
+fn format_2_baseline_rehashed_only() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    let nonce = NONCE.replace('0', "3");
+    w.request(&nonce);
+    assert_eq!(
+        w.run(),
+        (
+            format!("factoryctl: accepted {nonce} {REHASHED}\n"),
+            ExitCode::SUCCESS
+        )
+    );
+    let text = fs::read_to_string(w.baseline_dir().join("baseline.json")).unwrap();
+    assert!(text.contains(r#""format":3"#), "{text}");
+    assert_eq!(w.baseline_nonce(), nonce);
+    assert_refused(&w.run(), "this accept request was already used");
+    w.unrequest();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+/// (a) A format-2 baseline and a request, the checkout's config gaining a branch's upstream and a
+/// hook added since: the hook is named as with a current baseline, the config as rehashed.
+#[test]
+fn format_2_baseline_names_other_changes() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    let git = w.checkout().join(".git");
+    fs::write(
+        git.join("config"),
+        "[core]\n[remote \"origin\"]\n\turl = git@h:o/x.git\n[branch \"a\"]\n\tremote = origin\n\tmerge = refs/heads/a\n",
+    )
+    .unwrap();
+    fs::write(git.join("hooks/x"), "#!/bin/sh\n").unwrap();
+    let nonce = NONCE.replace('0', "3");
+    w.request(&nonce);
+    assert_eq!(
+        w.run(),
+        (
+            // The config's bytes changed since the 0.2.0 baseline: a change, not a rehash.
+            format!(
+                "factoryctl: accepted {nonce} checkout/.git/config (changed), \
+                 checkout/.git/hooks/x (added)\n"
+            ),
+            ExitCode::SUCCESS
+        )
+    );
+}
+
+/// The checkout's config with a key added since the 0.2.0 baseline (`fetch.prune`).
+fn add_fetch_prune(w: &World) {
+    let path = w.checkout().join(".git/config");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("[fetch]\n\tprune = true\n");
+    fs::write(&path, text).unwrap();
+}
+
+/// A format-2 baseline and a plain request, the checkout's config changed since (its bytes no
+/// longer the recorded ones): named as a change, never taken as rehashed, and accepted as one.
+#[test]
+fn format_2_git_config_changed_named() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    add_fetch_prune(&w);
+    let nonce = NONCE.replace('0', "3");
+    w.request(&nonce);
+    assert_eq!(
+        w.run(),
+        (
+            format!("factoryctl: accepted {nonce} checkout/.git/config (changed)\n"),
+            ExitCode::SUCCESS
+        )
+    );
+    let text = fs::read_to_string(w.baseline_dir().join("baseline.json")).unwrap();
+    assert!(text.contains(r#""format":3"#), "{text}");
+    w.unrequest();
+    assert_eq!(w.run(), ("factoryctl: ready\n".into(), ExitCode::SUCCESS));
+}
+
+/// The same change with a staged request: a change outside the staged copy, refused as with a
+/// current baseline; nothing installed or recorded.
+#[test]
+fn format_2_git_config_changed_staged_refused() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    let before = fs::read(w.baseline_dir().join("baseline.json")).unwrap();
+    add_fetch_prune(&w);
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
+    w.request_staged(&NONCE.replace('0', "4"), &w.staged_hash());
+    assert_refused(
+        &w.run(),
+        "changes outside the template were not part of the staged copy: checkout/.git/config \
+         (changed)",
+    );
+    assert_eq!(
+        fs::read(w.baseline_dir().join("baseline.json")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"model":"a"}"#
+    );
+}
+
+/// (b) A format-2 baseline and a staged request, with a change outside the template since:
+/// refused as with a current baseline, nothing installed or recorded.
+#[test]
+fn format_2_baseline_staged_unseen_change_refused() {
+    let w = World::new().accepted();
+    as_format_2(&w);
+    let before = fs::read(w.baseline_dir().join("baseline.json")).unwrap();
+    fs::write(w.checkout().join(".git/hooks/x"), "#!/bin/sh\n").unwrap();
+    w.stage();
+    fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
+    w.request_staged(&NONCE.replace('0', "4"), &w.staged_hash());
+    assert_refused(
+        &w.run(),
+        "changes outside the template were not part of the staged copy: checkout/.git/hooks/x (added)",
+    );
+    assert_eq!(
+        fs::read(w.baseline_dir().join("baseline.json")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+        r#"{"model":"a"}"#
+    );
+}
+
+/// A staged accept over an older baseline keeps its labels once the copy is installed: the
+/// template's change and the rehashed config (format 2), or the replaced first baseline (format
+/// 1).
+#[test]
+fn staged_accept_over_old_baseline_keeps_labels() {
+    for (old, want) in [
+        (2, format!("~/.claude/settings.json (changed), {REHASHED}")),
+        (
+            1,
+            "first baseline (replacing a format-1 baseline)".to_string(),
+        ),
+    ] {
+        let w = World::new().accepted();
+        if old == 2 {
+            as_format_2(&w);
+        } else {
+            old_format(&w, 1);
+        }
+        w.stage();
+        fs::write(w.staged().join(".claude/settings.json"), r#"{"model":"b"}"#).unwrap();
+        let nonce = NONCE.replace('0', "4");
+        w.request_staged(&nonce, &w.staged_hash());
+        assert_eq!(
+            w.run(),
+            (
+                format!("factoryctl: accepted {nonce} {want}\n"),
+                ExitCode::SUCCESS
+            ),
+            "format {old}"
+        );
+        assert_eq!(
+            fs::read_to_string(w.template().join(".claude/settings.json")).unwrap(),
+            r#"{"model":"b"}"#,
+            "format {old}"
+        );
+        assert_eq!(w.baseline_nonce(), nonce, "format {old}");
+    }
+}
+
+/// An old baseline recorded with the request's own nonce: the request was already used, and is
+/// not used again to replace it.
+#[test]
+fn old_format_baseline_with_its_own_nonce_refused() {
+    let w = World::new().accepted();
+    old_format(&w, 2);
+    w.request(NONCE);
+    assert_refused(&w.run(), "this accept request was already used");
+}
+
+/// Any format but 1, 2 and 3 is refused, with or without a request.
+#[test]
+fn unknown_baseline_format_refused() {
+    let w = World::new().accepted();
+    old_format(&w, 4);
+    assert_refused(&w.run(), "format 4, not 3");
+    w.request(&NONCE.replace('0', "3"));
+    assert_refused(&w.run(), "format 4, not 3");
+    old_format_from(&w, 4, 0);
+    assert_refused(&w.run(), "format 0, not 3");
+}
+
+/// The baseline file's format rewritten from `from` to `to`.
+fn old_format_from(w: &World, from: u32, to: u32) {
+    let file = w.baseline_dir().join("baseline.json");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace(&format!(r#""format":{from}"#), &format!(r#""format":{to}"#)),
+    )
+    .unwrap();
 }
 
 #[test]
