@@ -1,3 +1,25 @@
+factoryctl (0.2.1-1) unstable; urgency=medium
+
+  * The fixes from the first fctest run (#46 to #50). The config format stays
+    2. The full upgrade is in /usr/share/doc/factoryctl/docs/08-distribution.md,
+    "Upgrading from 0.2.0 to 0.2.1".
+  * Changes:
+    - The baseline's format is 3: a branch's upstream (branch.<name>.remote
+      and .merge) in a git dir's config no longer counts, so a session that
+      sets one no longer stops the build.
+    - setup prints git remote set-url origin git@<alias>:<repo>.git after
+      each clone; the runbook skeleton adds worktrees with --no-track and
+      pushes with git push origin HEAD.
+    - doctor's workflow permissions row warns when the token's own
+      permissions refuse the read; rulings shows a built area as built; the
+      needs_decision advice names the area's issue.
+  * Upgrade, with no build running: apt install factoryctl (claude-code stays
+    held at 2.1.330-1); then, as the driver user, factoryctl accept config
+    <build> once. Until then the root step refuses every session of the
+    build, never unguarded. Then sudo factoryctl doctor <build>.
+
+ -- Consultologist <noreply@consultologist.ai>  Tue, 15 Dec 2026 00:00:00 +0000
+
 factoryctl (0.2.0-1) unstable; urgency=medium
 
   * Breaking release: the config format is 2, and a 0.1.0 server needs the
