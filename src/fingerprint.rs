@@ -1346,20 +1346,24 @@ enum Treat {
 
 impl Treat {
     fn of(key: &str) -> Treat {
-        if is_git_config(key) {
-            // Everything in the template is hashed as its bytes: `accept config` shows a
-            // template file's lines only while they still hash to its entry.
-            if key.starts_with("template/") {
-                Treat::GitConfig
-            } else {
-                Treat::GitDirConfig
-            }
+        if hashed_as_keys(key) {
+            Treat::GitDirConfig
+        } else if is_git_config(key) {
+            Treat::GitConfig
         } else if key.starts_with("template/") {
             Treat::Template
         } else {
             Treat::Plain
         }
     }
+}
+
+/// Whether the file at `key` is a git dir's config, hashed as its keys
+/// ([`git_dir_config_digest`]) since baseline format 3 (0.2.1): every git config but the
+/// template's. Everything in the template is hashed as its bytes: `accept config` shows a template
+/// file's lines only while they still hash to its entry.
+pub fn hashed_as_keys(key: &str) -> bool {
+    is_git_config(key) && !key.starts_with("template/")
 }
 
 /// The folders of the template on the way to a config git reads (`~/.config/git/config`): a link
@@ -1578,6 +1582,7 @@ struct PendingKey {
     shown: String,
     section: String,
     sub: Option<String>,
+    sub_bytes: Option<Vec<u8>>,
     key: String,
 }
 
@@ -1598,14 +1603,16 @@ fn git_config_check(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
     for k in &keys {
         let allowed = git_key_allowed(&k.section, k.sub.as_deref(), &k.key)
             && git_value_allowed(&k.section, k.sub.as_deref(), &k.key, &k.value);
+        // Remotes by their bytes, as git tells them apart: two names that differ only in bytes
+        // that are not UTF-8 are two remotes.
         if k.section == "remote"
-            && let Some(sub) = &k.sub
+            && let Some(sub) = &k.sub_bytes
         {
             named_remotes.insert(sub.clone());
         }
         if !allowed {
             found.push(not_allowed(&k.shown));
-        } else if let Some(sub) = &k.sub {
+        } else if let Some(sub) = &k.sub_bytes {
             match (k.section.as_str(), k.key.as_str()) {
                 ("remote", "url") => {
                     remotes.insert(sub.clone());
@@ -1616,14 +1623,14 @@ fn git_config_check(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
         }
     }
     for (shown, name) in branch_remotes {
-        if !remotes.contains(String::from_utf8_lossy(&name).as_ref()) {
+        if !remotes.contains(&name) {
             found.push(not_allowed(&shown));
         }
     }
     for name in named_remotes.difference(&remotes) {
         found.push(format!(
             "remote.{} has no url in this file, so git would use its name as a path",
-            without_userinfo(name)
+            without_userinfo(&String::from_utf8_lossy(name))
         ));
     }
     if found.is_empty() {
@@ -1642,7 +1649,8 @@ fn git_config_check(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
 ///
 /// SHA-256 over `factoryctl git-dir-config 1\n`, then, for each key, these fields, each a u64
 /// big-endian length followed by its bytes: the section; `0` or `1` (no subsection or a
-/// subsection); the subsection (empty when there is none); the key; `0` or `1` (written with no
+/// subsection); the subsection's bytes as git reads them (empty when there is none; never the
+/// lossy text, which would make `\xff` and `\xfe` the same); the key; `0` or `1` (written with no
 /// `=` or with one: git reads `key` alone as true, `key =` as an empty value, so the two differ);
 /// the value.
 fn git_dir_config_digest(keys: &[GitConfigKey]) -> String {
@@ -1659,7 +1667,7 @@ fn git_dir_config_digest(keys: &[GitConfigKey]) -> String {
         }
         field(k.section.as_bytes());
         field(if k.sub.is_some() { b"1" } else { b"0" });
-        field(k.sub.as_deref().unwrap_or_default().as_bytes());
+        field(k.sub_bytes.as_deref().unwrap_or_default());
         field(k.key.as_bytes());
         field(if k.assigned { b"1" } else { b"0" });
         field(&k.value);
@@ -1673,8 +1681,13 @@ pub struct GitConfigKey {
     pub shown: String,
     /// The section, lower case.
     pub section: String,
-    /// The subsection, as written for `[name "sub"]`.
+    /// The subsection, as written for `[name "sub"]` (escapes taken away), shown as UTF-8 (a
+    /// byte that is not, as U+FFFD): for checks and messages.
     pub sub: Option<String>,
+    /// The subsection's bytes exactly as git reads them (escapes taken away; lower case for the
+    /// dotted `[name.sub]`): what [`git_dir_config_digest`] hashes, so two subsections git tells
+    /// apart never hash the same.
+    pub sub_bytes: Option<Vec<u8>>,
     /// The key, lower case.
     pub key: String,
     /// Whether the key was written with an `=`: git reads `key` alone as true, and `key =` as
@@ -1689,7 +1702,7 @@ pub struct GitConfigKey {
 /// parsed, a control character other than a tab, or a value left open.
 pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
     let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
-    let mut section: Option<(String, Option<String>)> = None;
+    let mut section: Option<(String, Option<String>, Option<Vec<u8>>)> = None;
     let mut value = ValueState::default();
     let mut pending: Option<PendingKey> = None;
     let mut assigned = false;
@@ -1710,7 +1723,7 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
                 None | Some(b'#') | Some(b';') => {}
                 Some(b'[') => section = Some(section_header(line).ok_or_else(bad)?),
                 Some(_) => {
-                    let Some((sec, sub)) = &section else {
+                    let Some((sec, sub, sub_bytes)) = &section else {
                         return Err(bad());
                     };
                     let (key, rest) = key_name(line).ok_or_else(bad)?;
@@ -1733,6 +1746,7 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
                         shown,
                         section: sec.clone(),
                         sub: sub.clone(),
+                        sub_bytes: sub_bytes.clone(),
                         key,
                     });
                 }
@@ -1745,6 +1759,7 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
                 shown: k.shown,
                 section: k.section,
                 sub: k.sub,
+                sub_bytes: k.sub_bytes,
                 key: k.key,
                 assigned,
                 value: value.text.clone(),
@@ -1859,7 +1874,7 @@ fn trim_start(line: &[u8]) -> &[u8] {
 /// The section of a `[...]` line, lower case, and its subsection: as written for
 /// `[name "sub"]` (escapes taken away), lower case for the dotted `[name.sub]`. Only blanks or a
 /// comment may follow the `]`.
-fn section_header(line: &[u8]) -> Option<(String, Option<String>)> {
+fn section_header(line: &[u8]) -> Option<(String, Option<String>, Option<Vec<u8>>)> {
     let rest = line.strip_prefix(b"[")?;
     let end = rest
         .iter()
@@ -1873,6 +1888,8 @@ fn section_header(line: &[u8]) -> Option<(String, Option<String>)> {
         Some((base, sub)) => (base.to_string(), Some(sub.to_string())),
         None => (lower, None),
     };
+    // The dotted name is ASCII (letters, digits, `-`, `.`), so its text is its bytes.
+    let mut sub_bytes = sub.as_ref().map(|s| s.as_bytes().to_vec());
     if rest.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
         // `[name "subsection"]`: the dotted form takes no quoted subsection.
         if sub.is_some() {
@@ -1895,13 +1912,14 @@ fn section_header(line: &[u8]) -> Option<(String, Option<String>)> {
             }
         }
         sub = Some(String::from_utf8_lossy(&text).into_owned());
+        sub_bytes = Some(text);
         rest = &rest[i + 1..];
     }
     let rest = trim_start(rest.strip_prefix(b"]")?);
     if !matches!(rest.first(), None | Some(b'#') | Some(b';')) {
         return None;
     }
-    Some((base, sub))
+    Some((base, sub, sub_bytes))
 }
 
 /// A key's name, lower case, and what follows it: a letter, then letters, digits and `-`.

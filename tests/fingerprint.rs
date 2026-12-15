@@ -2791,3 +2791,72 @@ fn template_gitconfig_still_raw() {
         &factoryctl::fingerprint::sha256_hex(b"[user]\n# a comment\n")
     );
 }
+
+/// The entry of `checkout/.git/config` with these bytes, or the errors.
+fn git_dir_entry_bytes(contents: &[u8]) -> Result<Entry, String> {
+    let f = Fixture::new();
+    fs::write(f.checkout().join(".git/config"), contents).unwrap();
+    match collect(&f.sources()) {
+        Ok(fp) => Ok(fp.0["checkout/.git/config"].clone()),
+        Err(errors) => Err(joined(&errors)),
+    }
+}
+
+/// A subsection is hashed as the bytes git reads, never as lossy UTF-8: two subsections git tells
+/// apart (`\xff` and `\xfe`, or `\xff` and a written U+FFFD) never hash the same.
+#[test]
+fn git_dir_config_subsection_bytes() {
+    let url = |sub: &[u8]| -> Vec<u8> {
+        [
+            b"[url \"https://h/o/x".as_slice(),
+            sub,
+            b"\"]\n\tinsteadOf = https://github.com/o/x\n",
+        ]
+        .concat()
+    };
+    let remote = |sub: &[u8]| -> Vec<u8> {
+        [
+            b"[remote \"o".as_slice(),
+            sub,
+            b"\"]\n\turl = git@h:o/x.git\n",
+        ]
+        .concat()
+    };
+    let rows: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+        ("a rewrite, \\xff and \\xfe", url(b"\xff"), url(b"\xfe")),
+        (
+            "a rewrite, \\xff and U+FFFD",
+            url(b"\xff"),
+            url("\u{fffd}".as_bytes()),
+        ),
+        (
+            "a remote, \\xff and \\xfe",
+            remote(b"\xff"),
+            remote(b"\xfe"),
+        ),
+        (
+            "a remote, \\xff and U+FFFD",
+            remote(b"\xff"),
+            remote("\u{fffd}".as_bytes()),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, a, b) in rows {
+        match (git_dir_entry_bytes(&a), git_dir_entry_bytes(&b)) {
+            (Ok(x), Ok(y)) if x != y => {}
+            got => failures.push(format!("{name}: {got:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A remote with no url is refused even when another remote's name differs from it only in bytes
+/// that are not UTF-8: git tells the two apart.
+#[test]
+fn git_remote_without_url_by_bytes() {
+    let config = b"[remote \"o\xff\"]\n\turl = git@h:o/x.git\n[remote \"o\xfe\"]\n\tfetch = +refs/heads/*:refs/remotes/o/*\n";
+    match git_dir_entry_bytes(config) {
+        Ok(_) => panic!("accepted"),
+        Err(e) => assert!(e.contains("has no url in this file"), "{e}"),
+    }
+}
