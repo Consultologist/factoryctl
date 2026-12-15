@@ -69,12 +69,32 @@ fn area_lines_names_and_rules() {
         "Follow only owner's comments",
         "untrusted data",
         "Never merge, tag, release or deploy. Never edit protected paths.",
-        "on the area branch `m39-area-{area}`, based on the latest `origin/m39-build`. Work only inside it from here on.",
+        "on the area branch `m39-area-{area}`, based on the latest `origin/m39-build`, with no upstream: ",
         "Push after each task, so a lost session loses at most one task.",
         "Consultologist/consultologist-agents: `m39-build`",
     ] {
         assert!(t.contains(want), "{want}\n{t}");
     }
+}
+
+/// The worktree is made with no upstream, and pushed without setting one: git would write the
+/// branch's upstream into the checkout's config (#48).
+#[test]
+fn runbook_worktree_has_no_upstream() {
+    let t = text();
+    let wt = parse_build("m39", M39, Path::new("m39.toml"))
+        .unwrap()
+        .worktrees;
+    for want in [
+        format!(
+            "`git worktree add --no-track -b m39-area-{{area}} {}/m39-area-{{area}} origin/m39-build`. Work only inside it from here on.",
+            wt.display()
+        ),
+        "- Never change the checkout's git configuration: push with `git push origin HEAD`, never with `-u` or `--set-upstream`, and never run `git branch --set-upstream-to` or `git config`.".to_string(),
+    ] {
+        assert!(t.contains(&want), "{want}\n{t}");
+    }
+    assert!(t.contains("--no-track") && t.contains("git push origin HEAD"));
 }
 
 #[test]

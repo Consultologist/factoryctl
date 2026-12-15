@@ -1411,6 +1411,15 @@ path and telling the owner to replace every `<...>` before committing it. The ou
 the same control-character escaping as `setup`'s. The model is the M39 runbook
 (`reference/m39/BUILD-RUNBOOK.md`).
 
+**Worktrees with no upstream** (**Decided** (owner, 2026-12-15, 0.2.1), #48). The session's step 3
+makes the area's worktree with `git worktree add --no-track -b <area branch> <worktrees>/<area
+branch> origin/<integration>`, and a standing rule says never to change the checkout's git
+configuration: push with `git push origin HEAD`, never with `-u` or `--set-upstream`, and never run
+`git branch --set-upstream-to` or `git config`. git otherwise writes the branch's upstream into the
+checkout's `.git/config`; the root step no longer counts a branch's upstream
+([06](06-safety.md#the-template-and-its-checks)), so this keeps the checkout's config as the owner
+accepted it rather than guarding the build.
+
 ## `factoryctl setup [<build>]`
 
 **Decided:** prints the one-time setup steps and never performs them. Built in plan 4c
