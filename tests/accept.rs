@@ -454,6 +454,25 @@ fn accept_refuses_instruction_file_above_the_checkout() {
     assert_eq!(fx.request(), None);
 }
 
+/// A staged `model` still a placeholder (`<model>`, setup's, #57): `accept config` refuses it,
+/// naming the key and not the value, and writes nothing.
+#[test]
+fn accept_refuses_model_placeholder() {
+    let fx = Fx::new();
+    fx.stage().unwrap();
+    fs::create_dir_all(fx.staged().join(".claude")).unwrap();
+    fs::write(
+        fx.staged().join(".claude/settings.json"),
+        r#"{"model":"<model>"}"#,
+    )
+    .unwrap();
+    let (r, _, _) = fx.accept(Confirm::Ask(&mut io::Cursor::new(b"y\n")));
+    let e = r.unwrap_err();
+    assert!(e.contains("\"model\" is still a placeholder"), "{e}");
+    assert!(!e.contains("<model>"), "{e}");
+    assert_eq!(fx.request(), None);
+}
+
 /// With a staged copy: on a terminal it asks, and writes only on `y`; with no terminal it
 /// refuses (there is no `--yes`: every acceptance is confirmed at a terminal). Nothing is
 /// written unless accepted.

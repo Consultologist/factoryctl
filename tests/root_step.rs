@@ -8,7 +8,8 @@ use factoryctl::fingerprint::{
 };
 use factoryctl::service::root_step::{
     Baseline, BaselineError, BaselineWriteError, RootDecision, RootEnv, RootInputs,
-    check_read_only_source, decide, install_from, read_baseline, render, root_step, write_baseline,
+    check_read_only_source, check_template_claude_file, decide, install_from, read_baseline,
+    render, root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
 use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
@@ -1445,6 +1446,32 @@ fn peer_rows() {
 fn api_key_refused() {
     let w = World::new().accepted();
     assert_refused(&w.run_as(0, Some("m39"), true), "ANTHROPIC_API_KEY");
+}
+
+/// A `model` still a `<…>` placeholder (setup's `<model>`, #57) is refused; anything else that is
+/// a string passes, an empty string included (unchanged).
+#[test]
+fn template_model_placeholder() {
+    let settings = ".claude/settings.json";
+    let refused = check_template_claude_file(settings, br#"{"model":"<model>"}"#).unwrap_err();
+    assert!(
+        refused.contains("\"model\" is still a placeholder"),
+        "{refused}"
+    );
+    assert!(!refused.contains("<model>"), "{refused}");
+    for ok in [
+        r#"{"model":"<a b>"}"#,
+        r#"{"model":"a<b"}"#,
+        r#"{"model":"opus"}"#,
+        r#"{"model":"fable"}"#,
+        r#"{"model":""}"#,
+    ] {
+        assert_eq!(
+            check_template_claude_file(settings, ok.as_bytes()),
+            Ok(()),
+            "{ok}"
+        );
+    }
 }
 
 #[test]

@@ -96,6 +96,21 @@ fn key_shown(k: &str) -> String {
     format!("\"{}{more}\"", cut.escape_debug())
 }
 
+/// Whether a settings `model` is still a placeholder such as setup's `<model>` (#57): a string
+/// starting with `<`, ending with `>`, with at least one character between them and no whitespace.
+/// A value like `<a b>` or `a<b` is a real string, and so is an empty one.
+fn is_placeholder(v: &serde_json::Value) -> bool {
+    match v.as_str() {
+        Some(s) => {
+            s.len() >= 3
+                && s.starts_with('<')
+                && s.ends_with('>')
+                && !s.chars().any(char::is_whitespace)
+        }
+        None => false,
+    }
+}
+
 /// The template's file at `path` (relative to the template, as `.claude/settings.json`) holding
 /// `bytes`: for one of [`TEMPLATE_CLAUDE_FILES`], whether it is a JSON object holding only the
 /// reviewed keys ([`TEMPLATE_ALLOWED_KEYS`] and [`TEMPLATE_ALLOWED_ENV`]; [`TEMPLATE_CLAUDE_JSON_KEYS`]
@@ -118,6 +133,7 @@ pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String
         ));
     };
     let mut refused = Vec::new();
+    let mut placeholder = false;
     for (k, v) in &top {
         let ok = if settings {
             match k.as_str() {
@@ -132,6 +148,10 @@ pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String
                     }
                     _ => false,
                 },
+                "model" if is_placeholder(v) => {
+                    placeholder = true;
+                    true
+                }
                 k if TEMPLATE_ALLOWED_KEYS.contains(&k) => k != "model" || v.is_string(),
                 _ => false,
             }
@@ -170,8 +190,13 @@ pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String
             refused.push(key_shown(k));
         }
     }
+    let placeholder_note = "\"model\" is still a placeholder; fill it in";
     if refused.is_empty() {
-        return Ok(());
+        return if placeholder {
+            Err(format!("~/{path}: {placeholder_note}"))
+        } else {
+            Ok(())
+        };
     }
     let allowed = if settings {
         format!(
@@ -190,9 +215,14 @@ pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String
             TEMPLATE_PROJECT_KEYS.join(", ")
         )
     };
+    let also = if placeholder {
+        format!("; ~/{path}: {placeholder_note}")
+    } else {
+        String::new()
+    };
     Err(format!(
         "~/{path}: holds keys factoryctl has not reviewed, or of the wrong type: {} (allowed: \
-         {allowed}); {fix}",
+         {allowed}); {fix}{also}",
         named(&refused, ", ")
     ))
 }
