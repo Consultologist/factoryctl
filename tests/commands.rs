@@ -1356,7 +1356,7 @@ fn status_built_area_without_branch_ok() {
     let a = &got["areas"][0];
     assert_eq!(a["state"], "built");
     assert_eq!(a["error"], Value::Null);
-    // An in-progress area with no branch yet is not an error either.
+    // An area with an issue but no branch and no PR is not started, and not an error.
     let mut gh = FakeGh::new();
     gh.on(
         Method::Get,
@@ -1366,9 +1366,101 @@ fn status_built_area_without_branch_ok() {
     gh.on(Method::Get, &prs_path("open", "01"), Ok(json!([])));
     let got = status_json(&fx, gh);
     let a = &got["areas"][1];
-    assert_eq!(a["state"], "in_progress");
+    assert_eq!(a["state"], "not_started");
     assert_eq!(a["last_commit"], Value::Null);
     assert_eq!(a["error"], Value::Null);
+}
+
+/// An area's state by what GitHub shows of it (0.2.2, #55): an issue alone is "not started".
+#[test]
+fn status_area_states() {
+    let fx = status_fx();
+    let pr_gh = |with_pr: bool, with_branch: bool| {
+        let mut gh = FakeGh::new();
+        gh.on(
+            Method::Get,
+            &issues_path(&fx),
+            Ok(json!([issue_json(&fx, "01", 6, &[])])),
+        );
+        gh.on(
+            Method::Get,
+            &prs_path("open", "01"),
+            Ok(if with_pr {
+                json!([{"number": 14}])
+            } else {
+                json!([])
+            }),
+        );
+        if with_pr {
+            gh.on(
+                Method::Get,
+                &format!("{REPO}/pulls/14"),
+                Ok(json!({
+                    "number": 14, "draft": false, "labels": [], "changed_files": 3,
+                    "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
+                    "base": {"ref": "m39-build"}
+                })),
+            );
+            gh.on(
+                Method::Get,
+                &format!("{REPO}/commits/abc1234def5678/check-runs?per_page=100&page=1"),
+                Ok(json!({"total_count": 1, "check_runs": [
+                    {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+                ]})),
+            );
+        }
+        if with_branch {
+            gh.on(
+                Method::Get,
+                &format!("{REPO}/branches/m39-area-01"),
+                Ok(json!({"commit": {"sha": "abc1234def5678",
+                    "commit": {"committer": {"date": "2026-11-23T09:30:00Z"}}}})),
+            );
+        }
+        gh
+    };
+    let cases: Vec<(&str, FakeGh, &str, &str)> = vec![
+        (
+            "issue only",
+            pr_gh(false, false),
+            "not_started",
+            "01  not started",
+        ),
+        (
+            "issue and branch",
+            pr_gh(false, true),
+            "in_progress",
+            "01  in progress: no PR yet; last commit abc1234 at 2026-11-23T09:30:00Z",
+        ),
+        (
+            "PR, branch deleted",
+            pr_gh(true, false),
+            "in_progress",
+            "01  in progress: PR #14, checks passing; no branch yet",
+        ),
+    ];
+    for (name, gh, state, text) in cases {
+        let mut out = Vec::new();
+        status::run(&fx.env(), &gh, "tester", true, PLAIN, &mut out).unwrap();
+        let got: Value = serde_json::from_slice(&out).unwrap();
+        let a = got["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["area"] == "01")
+            .unwrap();
+        assert_eq!(a["state"], state, "{name}: {got}");
+        let mut out = Vec::new();
+        // the scripted answers are consumed by the first run: build the same fake again
+        let gh2 = match name {
+            "issue only" => pr_gh(false, false),
+            "issue and branch" => pr_gh(false, true),
+            _ => pr_gh(true, false),
+        };
+        status::run(&fx.env(), &gh2, "tester", false, PLAIN, &mut out).unwrap();
+        let t = string(out);
+        assert!(t.contains(text), "{name}: missing {text:?} in\n{t}");
+    }
 }
 
 #[test]
@@ -2372,6 +2464,12 @@ fn status_compare_paths_keep_slashes_between_segments() {
         Method::Get,
         &format!("{REPO}/pulls?state=open&base=build%2Fm39&head=Consultologist%3Abuild%2Fm39-area-01&per_page=100&page=1"),
         Ok(json!([])),
+    );
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/branches/build%2Fm39-area-01"),
+        Ok(json!({"commit": {"sha": "abc1234def5678",
+            "commit": {"committer": {"date": "2026-11-23T09:30:00Z"}}}})),
     );
     gh.on(
         Method::Get,

@@ -658,6 +658,10 @@ area has waited on limits, outages and sign-in retries and has left (`waits`, wi
 last event and exit code. What the owner otherwise checks by hand
 each morning.
 
+An area is "not started" when it has no branch and no pull request, whether or not it has an
+issue (a session files the issues of the areas after its own, so an issue alone is not work begun).
+**Decided (owner, 2026-12-16, 0.2.2).**
+
 The driver part also shows when the running session started and the driver's last log line. "Is it
 still running?" is answered from the driver's lock and state, never by looking for processes (in
 M39 the driver ran as a `/tmp` copy and Claude Code renames its process, so `pgrep` missed both). An
