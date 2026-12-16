@@ -239,14 +239,10 @@ fn template(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     };
     match check_read_only_source(&real, sys.owner, sys.root) {
         Ok(()) => r.pass("template", ""),
-        Err(e) if e.ends_with("does not exist") => r.fail(
-            "template",
-            &format!(
-                "{}. Make it: factoryctl stage config {b}, then factoryctl accept config {b}.",
-                named(e),
-                b = cfg.name
-            ),
-        ),
+        Err(e) if e.ends_with("does not exist") => {
+            let advice = missing_template_advice(sys, cfg);
+            r.fail("template", &format!("{}. {advice}", named(e)))
+        }
         Err(e) => r.fail(
             "template",
             &format!(
@@ -255,6 +251,38 @@ fn template(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 named(e)
             ),
         ),
+    }
+}
+
+/// What to do when the template folder is missing, by what the state folder holds: a staged copy
+/// (with or without an accept request) is waiting, or nothing yet. Neither path is followed.
+fn missing_template_advice(sys: &Sys, cfg: &BuildConfig) -> String {
+    let b = &cfg.name;
+    let paths = crate::state::StatePaths::for_build(cfg);
+    let exists = |p: std::path::PathBuf| {
+        let real = sys.at(&p.to_string_lossy());
+        match fs::symlink_metadata(real) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let unreadable =
+        |e: std::io::Error| format!("could not tell whether a staged copy is waiting ({e})");
+    match exists(paths.home_next()) {
+        Err(e) => unreadable(e),
+        Ok(false) => {
+            format!("Make it: factoryctl stage config {b}, then factoryctl accept config {b}.")
+        }
+        Ok(true) => match exists(paths.accept_config()) {
+            Err(e) => unreadable(e),
+            Ok(true) => "no template yet: the staged copy is installed at the build's first \
+                         session (an accept request is pending)."
+                .to_string(),
+            Ok(false) => format!(
+                "no template yet: a staged copy is waiting; run factoryctl accept config {b}."
+            ),
+        },
     }
 }
 
