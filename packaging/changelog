@@ -1,3 +1,30 @@
+factoryctl (0.2.2-1) unstable; urgency=medium
+
+  * The small fixes (milestone 0.2.2: #53 to #61 and #67). The config format
+    stays 2 and the baseline's 3: no new format, so no accept config. The
+    upgrade is in /usr/share/doc/factoryctl/docs/08-distribution.md,
+    "Upgrading from 0.2.1 to 0.2.2".
+  * Changes:
+    - setup clones the checkout on the base branch, and doctor's new checkout
+      branch row checks it (#53).
+    - A clean child (info, doctor) gets a temporary home and runs from /, so
+      gh leaves nothing in the current folder (#54).
+    - status shows an area with no branch and no pull request as not started
+      (#55).
+    - doctor's template row says to stage and accept again while the first
+      template is pending (#56); a template model left as <model> is refused
+      (#57).
+    - The log says when the accepted baseline was recorded, with the session's
+      end time (#58).
+    - Docs: Playwright's browsers copied in (#59), the minor findings from
+      0.2.1's reviews (#60), GitHub's automatic branch deletion (#61) and the
+      base branch during a build (#67).
+  * Upgrade, with no build running: apt install factoryctl (claude-code stays
+    held at 2.1.330-1); sudo factoryctl doctor <build>, where the checkout
+    branch row appears.
+
+ -- Consultologist <noreply@consultologist.ai>  Wed, 16 Dec 2026 00:00:00 +0000
+
 factoryctl (0.2.1-1) unstable; urgency=medium
 
   * The fixes from the first fctest run (#46 to #50). The config format stays
