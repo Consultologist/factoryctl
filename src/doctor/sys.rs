@@ -569,26 +569,28 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn stub(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+    /// Writes a script and returns the arguments that run it as `/usr/bin/sh <script>`: the
+    /// script is only read, never executed, so a write descriptor leaked into a child forked by
+    /// another test thread cannot make the exec fail with ETXTBSY.
+    fn stub(dir: &Path, body: &str) -> Vec<String> {
         let p = dir.join("stub.sh");
-        std::fs::write(&p, format!("#!/usr/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
+        std::fs::write(&p, format!("{body}\n")).unwrap();
+        vec![p.display().to_string()]
     }
 
     #[test]
     fn clean_child_gets_a_temporary_home() {
         let root = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
-        let prog = stub(
+        let args = stub(
             tools.path(),
             "mkdir -p \"$HOME/.local/state/x\" && touch \"$HOME/.local/state/x/id\"\n\
-             echo \"$HOME\"; echo \"$XDG_STATE_HOME\"; pwd",
+             echo \"$HOME\"; echo \"$XDG_STATE_HOME\"; \\
+             echo \"$XDG_CONFIG_HOME\"; echo \"$XDG_CACHE_HOME\"; pwd",
         );
         let ran = run_bounded_apart(
-            &prog,
-            &[],
+            Path::new("/usr/bin/sh"),
+            &args,
             "stub",
             ChildEnv::Clean,
             Duration::from_secs(10),
@@ -598,10 +600,12 @@ mod tests {
         .ok()
         .unwrap();
         let lines: Vec<&str> = ran.stdout.lines().collect();
-        assert_eq!(lines.len(), 3, "{:?} {:?}", ran.stdout, ran.stderr);
+        assert_eq!(lines.len(), 5, "{:?} {:?}", ran.stdout, ran.stderr);
         assert!(Path::new(lines[0]).starts_with(root.path()));
-        assert!(Path::new(lines[1]).starts_with(lines[0]));
-        assert_eq!(lines[2], "/");
+        assert_eq!(Path::new(lines[1]), Path::new(lines[0]).join("state"));
+        assert_eq!(Path::new(lines[2]), Path::new(lines[0]).join("config"));
+        assert_eq!(Path::new(lines[3]), Path::new(lines[0]).join("cache"));
+        assert_eq!(lines[4], "/");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
@@ -609,11 +613,11 @@ mod tests {
     fn clean_child_home_unmakeable_fails() {
         let tools = tempfile::tempdir().unwrap();
         let marker = tools.path().join("ran");
-        let prog = stub(tools.path(), &format!("touch '{}'", marker.display()));
+        let args = stub(tools.path(), &format!("touch '{}'", marker.display()));
         let missing = tools.path().join("no-such-folder");
         let err = run_bounded_apart(
-            &prog,
-            &[],
+            Path::new("/usr/bin/sh"),
+            &args,
             "stub",
             ChildEnv::Clean,
             Duration::from_secs(10),
