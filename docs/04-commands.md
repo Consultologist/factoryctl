@@ -690,8 +690,8 @@ factoryctl never posts a ruling; rulings are the owner's
 
 For a built area (the built label and a merged pull request, the driver's own test) `rulings` shows
 `built (PR #<n>); no longer watched` and the owner's comments with no state, since the driver has
-dropped the area's record; if the merged pull request cannot be read it says `could not tell whether
-built`. **Decided (owner, 2026-12-15, 0.2.1).**
+dropped the area's record; if the merged pull request cannot be read it says
+`could not tell whether built`. **Decided (owner, 2026-12-15, 0.2.1).**
 
 ## `factoryctl session`
 

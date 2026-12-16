@@ -75,7 +75,8 @@ if [ "$mode" = rmfail ]; then
 fi
 
 if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ]; then
-    # check.sh <deb> upgrade <0.1.0-deb>: the new preinst refuses an upgrade while a factoryctl
+    # check.sh <deb> upgrade <0.1.0-deb> and check.sh <deb> upgrade-0.2.0 <0.2.0-deb> (both modes
+    # run this block): the new preinst refuses an upgrade while a factoryctl
     # driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
     # (a FIFO); the other fakes are a copied bash running a script named after their first
     # argument, started from a /usr/bin/factoryctl that is then put back, so their executable

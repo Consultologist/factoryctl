@@ -1755,6 +1755,7 @@ fn rulings_merged_pr_read_failure_says_unknown() {
         !out.contains("built (PR") && !out.contains("not yet read"),
         "{out}"
     );
+    assert!(out.contains("\n  21  a ruling\n"), "{out}");
 }
 
 /// Each owner comment by id, with its state by exact comparison with the record: read, not yet

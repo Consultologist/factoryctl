@@ -309,7 +309,8 @@ pub enum BaselineError {
     /// A sound baseline file recorded by an older factoryctl (format 1 or 2): refused with
     /// `message` without an accept request. With one, a format-2 baseline (`fingerprint`, read as
     /// strictly as a current one) is compared as a current one is but for each git dir's config,
-    /// whose hash changed in format 3 ([`Prior::Format2`]); a format-1 baseline (`fingerprint`
+    /// whose hash changed in format 3 and which is rehashed only if its raw bytes are unchanged,
+    /// else named `(changed)` ([`Prior::Format2`]); a format-1 baseline (`fingerprint`
     /// `None`: its template was elsewhere) is replaced as no baseline is. `nonce` is the nonce it
     /// was accepted with.
     Old {
@@ -511,7 +512,7 @@ pub fn decide(i: RootInputs) -> RootDecision {
     let prior = match (baseline, old) {
         (Some(b), _) => Prior::Current(b.fingerprint),
         (None, Some((_, _, Some(fp)))) => Prior::Format2(fp),
-        (None, Some((format, _, None))) => Prior::Replaced(format),
+        (None, Some((_, _, None))) => Prior::Replaced,
         (None, None) => Prior::None,
     };
     let (compared_with, paths) = compared(&prior, &now, &now_raw, &shape);
@@ -608,14 +609,16 @@ fn is_template_key(key: &str) -> bool {
 enum Prior {
     /// No baseline: `first baseline`.
     None,
-    /// A format-1 baseline (before plan 3c, its template elsewhere), replaced as no baseline is:
+    /// A format-1 baseline (before plan 3c, its template elsewhere; the only format that reaches
+    /// here), replaced as no baseline is:
     /// `first baseline (replacing a format-1 baseline)`.
-    Replaced(u32),
+    Replaced,
     /// A baseline of the current format.
     Current(Fingerprint),
     /// A format-2 baseline (0.2.0 or earlier): compared as a current one, but each git dir's
     /// config, hashed as its bytes then and as its keys now, is taken as it is now and named
-    /// `<path> (rehashed for format 3)` ([`rehashed`]). Decided (owner, 2026-12-15, 0.2.1).
+    /// `<path> (rehashed for format 3)` only if its raw bytes are unchanged since then; if they
+    /// changed it is named `<path> (changed)` ([`rehashed`]). Decided (owner, 2026-12-15, 0.2.1).
     Format2(Fingerprint),
 }
 
@@ -641,11 +644,9 @@ fn compared(
     };
     match prior {
         Prior::None => (None, vec!["first baseline".into()]),
-        Prior::Replaced(format) => (
+        Prior::Replaced => (
             None,
-            vec![format!(
-                "first baseline (replacing a format-{format} baseline)"
-            )],
+            vec!["first baseline (replacing a format-1 baseline)".into()],
         ),
         Prior::Current(fp) => (Some(fp.clone()), paths(fp, &[])),
         Prior::Format2(fp) => {
@@ -1052,7 +1053,7 @@ fn gather_and_decide(env: &RootEnv) -> RootDecision {
                 ..
             }),
         ) => Prior::Format2(fp.clone()),
-        (Some(_), Err(BaselineError::Old { format, .. })) => Prior::Replaced(*format),
+        (Some(_), Err(BaselineError::Old { .. })) => Prior::Replaced,
         _ => Prior::None,
     };
 

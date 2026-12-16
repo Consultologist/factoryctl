@@ -1026,9 +1026,10 @@ list of keys the allow list's parser read, in the order written, every key but
   format 3)`. A config whose bytes changed since keeps its old hash, so it is named `<path>
   (changed)` like any other change (a change of its mode or owner counts too, and one added or
   removed is named as usual). Every change is named as against a current baseline, and a staged
-  accept is refused for any change outside the template, a git dir's config included. So after the upgrade, every build's next session waits for `factoryctl accept config
-  <build>`. A format-1 baseline (before plan 3c, its template elsewhere) is replaced by an accept
-  request as no baseline is: `first baseline (replacing a format-1 baseline)`.
+  accept is refused for any change outside the template, a git dir's config included. So after the
+  upgrade, every build's next session waits for
+  `factoryctl accept config <build>`. A format-1 baseline (before plan 3c, its template
+  elsewhere) is replaced by an accept request as no baseline is: `first baseline (replacing a format-1 baseline)`.
 
 #### The repositories in the persistent folders
 
