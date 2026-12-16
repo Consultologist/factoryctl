@@ -701,7 +701,14 @@ group-readable) and compares them with GitHub's copy:
   GitHub, the same way. A nested `CLAUDE.md` written there would be read by the next session
   working in that worktree before the gate ever saw it. (If the owner changes a protected file on
   the integration branch while an area is in progress, the area's worktree no longer matches and
-  the build stops for the owner: on purpose, it fails safe.)
+  the build stops for the owner: on purpose, it fails safe.) **Not built yet** (found reading the
+  code, 2026-12-16, #67): the driver's tamper check reads the checkout against the
+  base branch only (`RealTamper`, `driver::probe`), so no worktree is compared today.
+
+What a merge of the base branch into the integration branch during a build does to these checks, when
+it is safe, and how to recover from the stop a protected change on the base branch brings:
+[03, Bringing the base branch into the integration branch](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)
+(**Decided (owner, 2026-12-16, 0.2.2)**, #67).
 
 Limits, all failing closed: GitHub's tree response holds at most 100,000 entries or 7 MB and says
 when it is `truncated` (*confirmed*); a truncated tree, a file or folder the driver cannot read, a

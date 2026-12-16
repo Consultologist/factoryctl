@@ -430,9 +430,10 @@ pub fn template(v: &Values) -> Step {
             "After the plugin install, edit .claude/settings.json and .claude.json back to only the keys above: an install may add enabledPlugins (and .claude.json keys), which the root step and accept config refuse; the build's managed settings already enable the plugins. Leave no other .json file directly in .claude/; the plugins' own files under .claude/plugins/ stay.",
         ));
     }
-    lines.push(text(
-        "Playwright's browsers, if the build needs them: never in the template's env. A root-owned folder outside the home (for example /opt/ms-playwright, nothing in it writable by group or others), named by home.playwright_browsers_path in the build's config; the session's unit sets it as PLAYWRIGHT_BROWSERS_PATH, and doctor's playwright browsers row checks it.",
-    ));
+    lines.push(text(&format!(
+        "Playwright's browsers, if the build needs them: never in the template's env. A root-owned folder outside the home (for example /opt/ms-playwright, nothing in it writable by group or others), named by home.playwright_browsers_path in the build's config; the session's unit sets it as PLAYWRIGHT_BROWSERS_PATH, and doctor's playwright browsers row checks it. If the server can't download them, see {} (\"Playwright's browsers when the server cannot download them\").",
+        doc("07-build-server.md")
+    )));
     lines.push(text(
         ".claude.json: with the checkout trusted (whether -p needs it is to verify), and nothing but hasCompletedOnboarding and projects.<checkout>.hasTrustDialogAccepted (the root step refuses any other key).",
     ));
@@ -701,6 +702,18 @@ mod tests {
             "url.\"git@blazor:Consultologist/Consultologist-Blazor\".insteadOf"
         ));
         assert!(has(&s, "factoryctl accept config m39"));
+    }
+
+    #[test]
+    fn template_playwright_line_names_the_copy_route() {
+        let s = template(&fixture_values());
+        let line = all(&s)
+            .into_iter()
+            .find(|l| l.starts_with("Playwright's browsers"))
+            .expect("the Playwright line");
+        assert!(line.contains("If the server can't download them, see "));
+        assert!(line.contains(&doc("07-build-server.md")));
+        assert!(line.contains("Playwright's browsers when the server cannot download them"));
     }
 
     #[test]

@@ -228,6 +228,110 @@ The M39 runbook (`BUILD-RUNBOOK.md` in Consultologist-Blazor) is the reference e
 | label `built` | ✓ | | |
 | label `needs-decision` | | ✓ | removes it after deciding |
 | content repositories' integration branches | | ✓ (push directly) | merges them at release |
+| merge `main` into the integration branch during a build ([below](#bringing-the-base-branch-into-the-integration-branch)) | | | ✓ |
 | merge the integration branch into `main` | | | ✓ |
 | tags, releases, deploys, pins | | | ✓ |
 | close the area issues | | | ✓ |
+
+## Bringing the base branch into the integration branch
+
+**Decided (owner, 2026-12-16, 0.2.2)**, issue #67. A long build's base branch moves: fixes are
+released, planning documents merged, and sometimes a protected file changes (a workflow, the
+runbook). The owner brings those changes into the integration branch by a pull request. Three checks
+decide when that is safe, and each compares something different:
+
+| Check | Compares | The owner's merge into the integration branch |
+|---|---|---|
+| **the tamper check**, before every session and at `run`'s start (`tamper`; called from `driver::probe` as `RealTamper` and from `driver::preflight`) | the build's checkout (protected paths, and every symbolic link at any path) with the **base branch** on GitHub ([06](06-safety.md#6-the-tamper-check-before-every-session)) | is not seen: the check never reads the integration branch. A change on the base branch is ([below](#a-protected-change-on-the-base-branch)) |
+| **the gate's protected-path rule** (`gate::decide`, rule 5) | the file list of the area's pull request ([06](06-safety.md#3-the-gate-factoryctl)) | is not seen: GitHub shows a pull request's diff as a three-dot comparison, from the merge base, so the changes the base branch brings in after the area branch left are not the area's (GitHub's "About comparing branches in pull requests", read 2026-12-16). That the REST file list (`pulls/<n>/files`) follows the same comparison when the base moves is *to verify* |
+| **housekeeping**, at the start of each session, *after* the tamper check (`service::wrapper::housekeeping`) | nothing: `git fetch --prune origin`, then a fast-forward of the checkout to `origin/<base>` when it is on the base branch and clean | brings the checkout up to the base branch, but only once a session starts |
+
+The root fingerprint step reads what git reads in the checkout and the worktrees (configuration,
+hooks; since 0.2.1 not a branch's upstream), never a branch's files, so a merge changes nothing it
+reads. **The area's worktree is not compared with the integration branch in this release:** the
+worktree check that 06 describes (B10) is not built; `RealTamper` checks the checkout against the
+base branch only.
+
+### When
+
+- **Between runs:** safe, by the steps below.
+- **During a run:** the merge itself stops nothing, but the clean moment is one where no area is in
+  progress: no area pull request open, and no area branch with work not yet merged. The next area's
+  session then makes its worktree from the latest `origin/<integration>` (the runbook's step 3) and
+  starts on the merged code. The driver goes from one area's merge straight to the next area's
+  session, so to have that moment, `factoryctl stop area <build>` first
+  ([04](04-commands.md#factoryctl-stop-mode-build) names this use), merge, then `run` again. This is
+  what the owner did on the test build on 2026-12-15 (fctest-sandbox #22, between areas, no area pull
+  request open), and the next areas built normally; Milestone 39 did it twice (Consultologist-Blazor
+  #1517, #1528).
+
+### How
+
+1. `factoryctl status <build>` says whether it is needed: "Integration branch `<integration>`: *n*
+   behind and *m* ahead of `<base>`" (GitHub's compare of the two).
+2. Open a pull request from `<base>` into `<integration>`, and merge it with **a merge commit**, not a
+   squash or a rebase: only a merge commit makes the base branch's commits part of the integration
+   branch. After a squash or a rebase, the compare still counts them as behind, and the final merge of
+   the integration branch into the base branch meets the same changes twice.
+3. The integration branch's ruleset needs nothing new. Its rules (a pull request, the required checks,
+   no force push, no deletion) apply to this pull request as to any: the required checks must pass on
+   it, and the ruleset's allowed merge methods must include merge (the test build's allowed all three,
+   with the required checks not required to be up to date). With "Automatically delete head branches"
+   on, whether GitHub keeps the base branch, this pull request's head, is the same open question as for
+   the integration branch ([07](07-build-server.md#github-access)): *to verify*.
+4. If the base branch's change touched a protected path or a symbolic link, bring the checkout up to
+   date before the next session ([below](#a-protected-change-on-the-base-branch)).
+5. `factoryctl run`.
+
+### A protected change on the base branch
+
+This is the stop the owner will see, and it comes from the base branch, not from the merge into the
+integration branch. Once a change to a protected path is on the base branch on GitHub, the checkout
+no longer matches it, and the tamper check before the next session runs before housekeeping could
+fast-forward the checkout (`driver::before_session`, then the session's `housekeeping`). So the next
+session stops for the owner, `tamper` (exit 3), naming "`<path>` differs from `<base>` on GitHub" (or
+"is missing from the checkout", for a new file), and `run` refuses to start with the same `tamper`
+row. It does not matter whether an area is in progress, nor whether the merge into the integration
+branch has happened yet. The same holds for a symbolic link the base branch removes or changes, at any
+path (the tamper check compares every link in the checkout).
+
+To recover, fast-forward the checkout's `<base>` to GitHub's, as the build user, then check with
+`doctor`'s `tamper` row and `run` again. The checkout's origin uses the deploy-key alias, which only a
+session's home knows, so the fetch uses the deploy key the way `setup`'s checkouts step does (a
+temporary copy of the key, named in `GIT_SSH_COMMAND`, and `git@github.com:<repo>.git`), then `git -C
+<checkout> merge --ff-only FETCH_HEAD`; the exact commands are *to verify*. To avoid the stop, merge
+protected changes into the base branch between runs (or after `stop area`), and bring the checkout up
+to date before `run`.
+
+### If an area is in progress
+
+Nothing in factoryctl compares the area's branch or worktree with the integration branch, so the merge
+does not stop the area by itself. What can follow:
+
+- **No conflict:** the gate merges the area's pull request when its checks are green, as usual (the
+  rulesets do not require the area branch to be up to date). Its checks ran before the base branch's
+  changes came in, so the two are first tested together by a later check run. To test them before
+  the gate merges, bring the integration branch into the area branch (GitHub's "Update branch" on the
+  pull request); a session working in the worktree then has to fetch that commit before it pushes.
+- **A conflict:** the gate does not read whether the pull request can be merged; GitHub refuses the
+  merge call, the gate makes one fresh pass, and the same head refused again stops the run,
+  `merge_refused` (`gate::run::merge_failed`, `driver::run_area`). That GitHub answers a conflicting
+  pull request's merge call this way, and whether the project's checks run while it conflicts, is *to
+  verify*. A new run refuses the same head again, so the head must change: resolve the conflict on the
+  area branch (GitHub's "Update branch", or a ruling on the area's issue asking the next session to
+  merge `origin/<integration>` into its branch), then `run`.
+- **A protected path in the area's pull request:** if the area branch takes in the base branch's
+  changes some other way than from the integration branch (merging `origin/<base>` directly, or
+  resolving a conflict in a protected file), its file list holds protected paths and the gate stops,
+  `protected_path` (`gate::decide`, rule 5). The runbook has a session take the integration branch once,
+  when it makes the worktree (step 3, `runbook`); whether a session brings it in again unasked is not
+  settled.
+
+### Changes to no protected path
+
+A merge into the integration branch that touches no protected path never stops a build: the tamper
+check does not read the integration branch, the gate reads only the area's pull request, and the
+fingerprint reads no branch's files. On the base branch, a change to no protected path does not stop
+either (the tamper check compares only protected paths and symbolic links, `tamper::compare`), with one
+exception: removing or changing a symbolic link the checkout still holds, as above. A conflict with an
+area in progress is not about protection, and stops only as `merge_refused`.

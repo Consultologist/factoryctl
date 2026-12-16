@@ -651,7 +651,9 @@ shows as "not readable as `<user>`". With `--json`, one object per build with th
 
 One table of the build's areas read from GitHub: built (with its PR and merge), in progress (its
 branch's last commit, how far it is behind the integration branch, its PR and checks), blocked
-(`needs-decision`), not started; and how far the integration branch is behind `main`. Above it, the
+(`needs-decision`), not started; and how far the integration branch is behind `main` (when and how
+to bring `main` in: [03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch),
+**Decided (owner, 2026-12-16, 0.2.2)**, #67). Above it, the
 driver: running or not, the running session, any pending stop, any pending `accept config` or
 `grant sessions`, a wait after a failed session and until when (0.2.0, Task 11), the minutes each
 area has waited on limits, outages and sign-in retries and has left (`waits`, with `--json`), and the
