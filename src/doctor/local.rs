@@ -764,8 +764,8 @@ fn head_branch(real: &Path, shown: &str) -> Result<Result<String, String>, Strin
     ))
 }
 
-/// The build's own checkout is on `base_branch`: a session branches from it, and `setup` clones
-/// it there. Read from `.git/HEAD` as data (see [`head_branch`]). The content repositories are
+/// The build's own checkout is on `base_branch`: the tamper check compares it with the base
+/// branch on GitHub, housekeeping fast-forwards it only there, and `setup` clones it there. Read from `.git/HEAD` as data (see [`head_branch`]). The content repositories are
 /// not checked.
 fn checkout_branch(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     const NAME: &str = "checkout branch";

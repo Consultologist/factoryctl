@@ -460,5 +460,5 @@ needs no new record. It adds one `doctor` row, `checkout branch`. With **no buil
    `setup` did before 0.2.2): switch it to `base_branch` as the message says.
 
 Then start the build as usual. Other outputs change, nothing to do: `status` shows an area with no
-branch and no pull request as not started, the log's accepted-baseline line carries the session's
-end time, and `info` and `doctor` leave no `.local/state/gh/` in the current folder.
+branch and no pull request as not started, the log's accepted-baseline line says the root step recorded
+it before the session, with the time its reply arrived, and `info` and `doctor` leave no `.local/state/gh/` in the current folder.

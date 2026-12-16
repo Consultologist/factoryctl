@@ -11,11 +11,11 @@ factoryctl (0.2.2-1) unstable; urgency=medium
       gh leaves nothing in the current folder (#54).
     - status shows an area with no branch and no pull request as not started
       (#55).
-    - doctor's template row says to stage and accept again while the first
-      template is pending (#56); a template model left as <model> is refused
-      (#57).
-    - The log says when the accepted baseline was recorded, with the session's
-      end time (#58).
+    - doctor's template row says when a staged copy is already waiting, and
+      whether its accept request is pending, instead of saying to stage and
+      accept again (#56); a template model left as <model> is refused (#57).
+    - The accepted-baseline line in the log says the root step recorded it
+      before the session, with the time its reply arrived (#58).
     - Docs: Playwright's browsers copied in (#59), the minor findings from
       0.2.1's reviews (#60), GitHub's automatic branch deletion (#61) and the
       base branch during a build (#67).

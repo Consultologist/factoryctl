@@ -625,8 +625,9 @@ script stays the reference for what M39 did.
 removed, `sudo -u <builder> git -C <checkout> remote set-url origin git@<alias>:<repo>.git`.
 
 **The build's own checkout is cloned on `base_branch`** (**Decided (owner, 2026-12-16, 0.2.2)**, issue #53). A
-plain `git clone` leaves the checkout on the remote's default branch, which need not be the base branch a session
-branches from. So the checkouts step prints `git clone --branch <base_branch> git@github.com:<repo>.git <checkout>`
+plain `git clone` leaves the checkout on the remote's default branch, which need not be the base branch. The checkout must be on the base branch
+because the tamper check compares it with the base branch on GitHub, and housekeeping fast-forwards it only when it
+is on the base branch (a session branches from `origin/<integration>`, runbook step 3). So the checkouts step prints `git clone --branch <base_branch> git@github.com:<repo>.git <checkout>`
 for the build's own repository (the content repositories are cloned as they are), and `doctor`'s `checkout branch`
 row reads `<checkout>/.git/HEAD` as data and fails when the checkout is on another branch or detached, naming
 `git -C <checkout> switch <base_branch>`.
