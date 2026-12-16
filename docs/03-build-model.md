@@ -262,14 +262,16 @@ base branch only.
   session, so to have that moment, `factoryctl stop area <build>` first
   ([04](04-commands.md#factoryctl-stop-mode-build) names this use), merge, then `run` again. This is
   what the owner did on the test build on 2026-12-15 (fctest-sandbox #22, between areas, no area pull
-  request open), and the next areas built normally; Milestone 39 did it twice (Consultologist-Blazor
-  #1517, #1528).
+  request open), and the next areas built normally. Milestone 39 did it twice (Consultologist-Blazor
+  #1517, #1528), each time from a helper branch made from `main` (`m39-main-macro-fixes`,
+  `m39-main-e2e`) rather than from `main` itself.
 
 ### How
 
 1. `factoryctl status <build>` says whether it is needed: "Integration branch `<integration>`: *n*
    behind and *m* ahead of `<base>`" (GitHub's compare of the two).
-2. Open a pull request from `<base>` into `<integration>`, and merge it with **a merge commit**, not a
+2. Open a pull request from `<base>` into `<integration>` (or from a helper branch made from
+   `<base>`, as Milestone 39 did), and merge it with **a merge commit**, not a
    squash or a rebase: only a merge commit makes the base branch's commits part of the integration
    branch. After a squash or a rebase, the compare still counts them as behind, and the final merge of
    the integration branch into the base branch meets the same changes twice.
@@ -278,9 +280,10 @@ base branch only.
    it, and the ruleset's allowed merge methods must include merge (the test build's allowed all three,
    with the required checks not required to be up to date). With "Automatically delete head branches"
    on, whether GitHub keeps the base branch, this pull request's head, is the same open question as for
-   the integration branch ([07](07-build-server.md#github-access)): *to verify*.
-4. If the base branch's change touched a protected path or a symbolic link, bring the checkout up to
-   date before the next session ([below](#a-protected-change-on-the-base-branch)).
+   the integration branch ([07](07-build-server.md#github-access)): *to verify*. A pull request from a
+   helper branch sidesteps it: the helper branch is the head, and deleting it loses nothing.
+4. If the base branch's change touched a protected path or changed or removed a symbolic link, bring
+   the checkout up to date before the next session ([below](#a-protected-change-on-the-base-branch)).
 5. `factoryctl run`.
 
 ### A protected change on the base branch
@@ -289,11 +292,25 @@ This is the stop the owner will see, and it comes from the base branch, not from
 integration branch. Once a change to a protected path is on the base branch on GitHub, the checkout
 no longer matches it, and the tamper check before the next session runs before housekeeping could
 fast-forward the checkout (`driver::before_session`, then the session's `housekeeping`). So the next
-session stops for the owner, `tamper` (exit 3), naming "`<path>` differs from `<base>` on GitHub" (or
-"is missing from the checkout", for a new file), and `run` refuses to start with the same `tamper`
-row. It does not matter whether an area is in progress, nor whether the merge into the integration
-branch has happened yet. The same holds for a symbolic link the base branch removes or changes, at any
-path (the tamper check compares every link in the checkout).
+session stops for the owner, `tamper` (exit 3), naming "`<path>` differs from `<base>` on GitHub" (a
+changed file), "`<path>` is missing from the checkout" (a new one) or "`<path>` is not in `<base>` on
+GitHub" (one the base branch deleted), and `run` refuses to start with the same `tamper` row. It does
+not matter whether an area is in progress, nor whether the merge into the integration branch has
+happened yet.
+
+**Symbolic links** (`tamper::compare`, which compares every link in the checkout, at any path):
+
+- a link the base branch **changes** (its target, or a link turned into a file) stops, at any path:
+  "differs from `<base>` on GitHub";
+- a link the base branch **removes**, still in the checkout, at a protected path stops;
+- a link the base branch **removes** at an unprotected path stops only when `compare` refuses it as a
+  link GitHub does not have: it leads to a folder and `[tamper] folder_links` is `refuse`; it leads to
+  a folder inside the checkout and a protected pattern lies under it; or its target is refused (outside
+  the checkout, in a `.git`, a protected file, a fifo, socket or device, missing) or was not followed.
+  A removed link to a regular file inside the checkout (unprotected, not in a `.git`), or under `/usr`
+  or `/opt`, is accepted, and so is one to a folder inside the checkout under `folder_links =
+  "inside-checkout"` with no protected pattern under it;
+- a link the base branch **adds**, at an unprotected path, is not compared until the checkout has it.
 
 To recover, fast-forward the checkout's `<base>` to GitHub's, as the build user, then check with
 `doctor`'s `tamper` row and `run` again. The checkout's origin uses the deploy-key alias, which only a
@@ -308,18 +325,25 @@ to date before `run`.
 Nothing in factoryctl compares the area's branch or worktree with the integration branch, so the merge
 does not stop the area by itself. What can follow:
 
-- **No conflict:** the gate merges the area's pull request when its checks are green, as usual (the
-  rulesets do not require the area branch to be up to date). Its checks ran before the base branch's
-  changes came in, so the two are first tested together by a later check run. To test them before
-  the gate merges, bring the integration branch into the area branch (GitHub's "Update branch" on the
-  pull request); a session working in the worktree then has to fetch that commit before it pushes.
-- **A conflict:** the gate does not read whether the pull request can be merged; GitHub refuses the
-  merge call, the gate makes one fresh pass, and the same head refused again stops the run,
-  `merge_refused` (`gate::run::merge_failed`, `driver::run_area`). That GitHub answers a conflicting
-  pull request's merge call this way, and whether the project's checks run while it conflicts, is *to
-  verify*. A new run refuses the same head again, so the head must change: resolve the conflict on the
-  area branch (GitHub's "Update branch", or a ruling on the area's issue asking the next session to
-  merge `origin/<integration>` into its branch), then `run`.
+- **No conflict, and the branch ruleset does not require branches to be up to date before merging**
+  (as the test build's did not; factoryctl neither checks nor requires that setting, `repo_checks`
+  checks only that the rules exist): the gate merges the area's pull request when its checks are
+  green, as usual. Its checks ran before the base branch's changes came in, so the two are first
+  tested together by a later check run. To test them before the gate merges, bring the integration
+  branch into the area branch (GitHub's "Update branch" on the pull request); a session working in the
+  worktree then has to fetch that commit before it pushes.
+- **No conflict, but the ruleset requires branches to be up to date:** GitHub refuses the gate's merge
+  call until the area branch is updated, as for a conflict below.
+- **A conflict, or a branch not up to date where the ruleset requires it:** the gate does not read
+  whether the pull request can be merged; GitHub refuses the merge call. What the owner then sees
+  depends on how GitHub answers (`gate::run::merge_failed`): a 405, or a 409 that is not "Head branch
+  was modified", is a refused merge: the gate makes one fresh pass, and the same pull request at the
+  same head refused again stops the run, `merge_refused` (`driver::run_area`), the detail holding
+  GitHub's message; a 403 (not a rate limit) is read as a refused login and stops at once,
+  `github_error`. Which status GitHub gives in each case, and whether the project's checks run while
+  the pull request conflicts, is *to verify*. A new run refuses the same head again, so the head must
+  change: update the area branch (GitHub's "Update branch", resolving any conflict, or a ruling on the
+  area's issue asking the next session to merge `origin/<integration>` into its branch), then `run`.
 - **A protected path in the area's pull request:** if the area branch takes in the base branch's
   changes some other way than from the integration branch (merging `origin/<base>` directly, or
   resolving a conflict in a protected file), its file list holds protected paths and the gate stops,
@@ -332,6 +356,8 @@ does not stop the area by itself. What can follow:
 A merge into the integration branch that touches no protected path never stops a build: the tamper
 check does not read the integration branch, the gate reads only the area's pull request, and the
 fingerprint reads no branch's files. On the base branch, a change to no protected path does not stop
-either (the tamper check compares only protected paths and symbolic links, `tamper::compare`), with one
-exception: removing or changing a symbolic link the checkout still holds, as above. A conflict with an
-area in progress is not about protection, and stops only as `merge_refused`.
+either (the tamper check compares only protected paths and symbolic links, `tamper::compare`), except
+for a symbolic link the checkout still holds that the base branch changes, or removes where `compare`
+refuses it ([above](#a-protected-change-on-the-base-branch)). A conflict with an area in progress, or
+an area branch not up to date where the ruleset requires it, is not about protection: it stops as
+`merge_refused` (or `github_error`, as above).

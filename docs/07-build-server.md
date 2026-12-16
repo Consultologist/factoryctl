@@ -443,8 +443,10 @@ passed:
    `PLAYWRIGHT_BROWSERS_PATH`. For a headless build it downloads `chromium_headless_shell-<rev>` and
    `ffmpeg-<rev>`.
 2. **Check the folder:** no symbolic link in it leads outside it (`find <folder> -type l` and read each
-   target), and the shell runs:
-   `<folder>/chromium_headless_shell-<rev>/chrome-headless-shell-linux64/chrome-headless-shell --version`.
+   target), and the shell runs: `<shell> --version`. For Playwright 1.65.1 `<shell>` is
+   `<folder>/chromium_headless_shell-<rev>/chrome-headless-shell-linux64/chrome-headless-shell`; the
+   path depends on the Playwright version, so otherwise find it with
+   `find <folder> -name chrome-headless-shell -type f`.
 3. **Pack it, copy it and compare:** `tar -C <folder> -czf <archive> .`, copy `<archive>` to the
    server, and compare `sha256sum <archive>` on both sides.
 4. **On the server, root's throughout:**
@@ -455,9 +457,10 @@ passed:
    sudo chmod -R go-w <path>
    ```
    `<path>` is `[home] playwright_browsers_path`.
-5. **Its libraries:**
-   `ldd <path>/chromium_headless_shell-<rev>/chrome-headless-shell-linux64/chrome-headless-shell | grep 'not found'`
-   prints nothing. A line it prints names a system library to install with apt.
+5. **Its libraries:** `ldd <shell> | grep 'not found'` prints nothing, `<shell>` now under `<path>`
+   (for Playwright 1.65.1,
+   `<path>/chromium_headless_shell-<rev>/chrome-headless-shell-linux64/chrome-headless-shell`; otherwise
+   `find <path> -name chrome-headless-shell -type f`). A line it prints names a system library to install with apt.
 6. **`sudo factoryctl doctor <build>`:** the `playwright browsers` row passes.
 
 Playwright's installer also writes a `.links` folder beside the browsers. It holds plain files, not
@@ -640,7 +643,11 @@ setting would delete it too, and whether the ruleset's `deletion` rule keeps it 
 does not, the integration branch is deleted, an open area pull request into it is closed with it
 (GitHub's handling of that is *to verify* too), and the owner has to reopen the work (`run` recreates the branch from the base branch, check 7, but not the
 pull request). **Until it is verified, don't merge the integration branch into the base branch in the
-middle of a build with the setting on**; at the end of a build it does not matter.
+middle of a build with the setting on**; at the end of a build it does not matter. The owner's pull
+request the other way, bringing the base branch into the integration branch, has the base branch as
+its head, the same open question; opening it from a helper branch made from the base branch, as
+Milestone 39 did (Consultologist-Blazor #1517, #1528), sidesteps it
+([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)).
 
 ### The two tokens' permissions
 

@@ -84,7 +84,10 @@ the M39 test samples pass.
   `factoryctl run`/`stop`/`session`.
 - `run` also requires the `deletion` rule and a tag ruleset, refuses `ANTHROPIC_API_KEY` and a
   config either user can write, and holds a lock.
-- The tamper check also covers the area's worktree and the build user's `~/.claude/`.
+- The tamper check also covers the area's worktree and the build user's `~/.claude/`. **Not built yet**
+  for the worktree (found reading the code, 2026-12-16, #67): the driver's tamper check reads the
+  checkout against the base branch only (`RealTamper`, `driver::probe`), so no worktree is compared
+  today ([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)).
 - The gate: required checks must be `success` (M39 accepted `skipped` and `neutral`); a file list
   shorter than `changed_files` stops the build; an owner comment not yet read by a session that
   finished (and left a receipt, 0.2.0) holds the merge, by exact comment, never by time; a change
