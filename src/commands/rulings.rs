@@ -95,24 +95,14 @@ pub fn run(
             };
             if let Some(note) = note {
                 writeln!(out, "  {note}").map_err(io)?;
-                for c in now.comments.iter().filter(|c| is_owner(&c.author, owner)) {
-                    writeln!(out, "  {}  {}", c.id, first_line(&c.body)).map_err(io)?;
-                }
+                owner_comments(out, &now, owner, "")?;
                 continue;
             }
         }
         let rec = match &record {
             Ok(r) => r.area(a),
             Err(why) => {
-                for c in now.comments.iter().filter(|c| is_owner(&c.author, owner)) {
-                    writeln!(
-                        out,
-                        "  {}  unknown whether read ({why})  {}",
-                        c.id,
-                        first_line(&c.body)
-                    )
-                    .map_err(io)?;
-                }
+                owner_comments(out, &now, owner, &format!("unknown whether read ({why})  "))?;
                 writeln!(
                     out,
                     "  the gate holds this area's merge until the record can be read"
@@ -141,6 +131,21 @@ pub fn run(
             }
             Rulings::Ambiguous(text) => writeln!(out, "  {}", plain(&text)).map_err(io)?,
         }
+    }
+    Ok(())
+}
+
+/// One line per owner comment on the issue (id, `state`, first line) with no comparison against
+/// a record: the built-area and record-error paths have none to make. `state` is empty or ends
+/// in two spaces.
+fn owner_comments(
+    out: &mut dyn Write,
+    now: &IssueLook,
+    owner: &str,
+    state: &str,
+) -> Result<(), String> {
+    for c in now.comments.iter().filter(|c| is_owner(&c.author, owner)) {
+        writeln!(out, "  {}  {state}{}", c.id, first_line(&c.body)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

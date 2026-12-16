@@ -46,6 +46,10 @@ fn repository_step(v: &Values, repo: &str, i: usize, n: usize) -> Step {
             "- no workflow on {} granting checks: write or write-all.",
             v.base
         )),
+        text(&format!(
+            "\"Automatically delete head branches\" may be on: area branches are not needed after their merge. Whether the deletion rule keeps {} when it is merged into {} is to verify, so until then don't merge {} into {} in the middle of a build with it on.",
+            v.integration, v.base, v.integration, v.base
+        )),
     ]);
     if i == 0 {
         lines.push(text(
@@ -190,6 +194,21 @@ mod tests {
             &all[0],
             "https://github.com/Consultologist/Consultologist-Blazor/settings/rules"
         ));
+    }
+
+    #[test]
+    fn github_step_names_automatic_branch_deletion() {
+        let v = fixture_values();
+        for s in steps(&v).iter().take(4) {
+            assert!(has(s, "\"Automatically delete head branches\" may be on"));
+            assert!(has(
+                s,
+                &format!(
+                    "don't merge {} into {} in the middle of a build",
+                    v.integration, v.base
+                )
+            ));
+        }
     }
 
     #[test]

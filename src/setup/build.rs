@@ -256,8 +256,14 @@ fn checkouts_step(v: &Values) -> Step {
                 shell_quote(&known_q)
             )
         };
+        // The build's own checkout is cloned on the base branch, whatever the remote's default is.
+        let branch = if v.repositories.first() == Some(&k.repository) {
+            format!("--branch {} ", v.q(&v.base))
+        } else {
+            String::new()
+        };
         lines.push(cmd(format!(
-            "sudo -u {b} env {ssh_cmd} git clone git@github.com:{}.git {}",
+            "sudo -u {b} env {ssh_cmd} git clone {branch}git@github.com:{}.git {}",
             v.q(&k.repository),
             v.q(&k.checkout)
         )));
@@ -298,7 +304,12 @@ fn checkouts_step(v: &Values) -> Step {
     Step {
         title: "The checkouts, and the driver user's read access".to_string(),
         lines,
-        check: Check::Rows(vec!["checkout", "checkout paths", "tamper"]),
+        check: Check::Rows(vec![
+            "checkout",
+            "checkout paths",
+            "checkout branch",
+            "tamper",
+        ]),
     }
 }
 
@@ -419,9 +430,10 @@ pub fn template(v: &Values) -> Step {
             "After the plugin install, edit .claude/settings.json and .claude.json back to only the keys above: an install may add enabledPlugins (and .claude.json keys), which the root step and accept config refuse; the build's managed settings already enable the plugins. Leave no other .json file directly in .claude/; the plugins' own files under .claude/plugins/ stay.",
         ));
     }
-    lines.push(text(
-        "Playwright's browsers, if the build needs them: never in the template's env. A root-owned folder outside the home (for example /opt/ms-playwright, nothing in it writable by group or others), named by home.playwright_browsers_path in the build's config; the session's unit sets it as PLAYWRIGHT_BROWSERS_PATH, and doctor's playwright browsers row checks it.",
-    ));
+    lines.push(text(&format!(
+        "Playwright's browsers, if the build needs them: never in the template's env. A root-owned folder outside the home (for example /opt/ms-playwright, nothing in it writable by group or others), named by home.playwright_browsers_path in the build's config; the session's unit sets it as PLAYWRIGHT_BROWSERS_PATH, and doctor's playwright browsers row checks it. If the server can't download them, see {} (\"Playwright's browsers when the server cannot download them\").",
+        doc("07-build-server.md")
+    )));
     lines.push(text(
         ".claude.json: with the checkout trusted (whether -p needs it is to verify), and nothing but hasCompletedOnboarding and projects.<checkout>.hasTrustDialogAccepted (the root step refuses any other key).",
     ));
@@ -693,6 +705,18 @@ mod tests {
     }
 
     #[test]
+    fn template_playwright_line_names_the_copy_route() {
+        let s = template(&fixture_values());
+        let line = all(&s)
+            .into_iter()
+            .find(|l| l.starts_with("Playwright's browsers"))
+            .expect("the Playwright line");
+        assert!(line.contains("If the server can't download them, see "));
+        assert!(line.contains(&doc("07-build-server.md")));
+        assert!(line.contains("Playwright's browsers when the server cannot download them"));
+    }
+
+    #[test]
     fn placeholders_use_one_key_and_home_only() {
         let v = Values::placeholders();
         let s = step9(&v);
@@ -706,7 +730,7 @@ mod tests {
         );
         assert!(has(
             &s,
-            "git clone git@github.com:<owner>/<repo>.git <checkout>"
+            "git clone --branch <base> git@github.com:<owner>/<repo>.git <checkout>"
         ));
     }
 
@@ -799,6 +823,44 @@ mod tests {
         let got = String::from_utf8(out.stdout).unwrap();
         let want = "ssh\n-i\n/tmp/k\n-o\nIdentitiesOnly=yes\n-o\nStrictHostKeyChecking=yes\n-o\nUserKnownHostsFile=/home/a b'c/.ssh/known_hosts.setup\n";
         assert_eq!(got, want, "{script}");
+    }
+
+    #[test]
+    fn main_clone_names_base_branch() {
+        let v = fixture_values();
+        let s = step9(&v);
+        let clones: Vec<String> = commands(&s)
+            .into_iter()
+            .filter(|c| c.contains("git clone"))
+            .map(|c| c.to_string())
+            .collect();
+        let own = format!("git clone --branch {} git@github.com:", v.q(&v.base));
+        let with: Vec<&String> = clones.iter().filter(|c| c.contains("--branch")).collect();
+        assert_eq!(with.len(), 1, "{clones:?}");
+        assert!(with[0].contains(&own), "{}", with[0]);
+        assert!(with[0].contains(&v.q(&v.repositories[0])), "{}", with[0]);
+        assert!(clones.len() > 1);
+    }
+
+    #[test]
+    fn clone_branch_round_trips_through_sh() {
+        let mut v = fixture_values();
+        v.base = "release/2027".to_string();
+        let s = step9(&v);
+        let clone = commands(&s)
+            .into_iter()
+            .find(|c| c.contains("--branch"))
+            .unwrap()
+            .to_string();
+        let rest = clone.split(" git clone ").nth(1).unwrap().to_string();
+        let script = format!("set -- {rest}; printf '%s\\n' \"$@\"");
+        let out = std::process::Command::new("/usr/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let got = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(&lines[..2], ["--branch", "release/2027"], "{script}");
     }
 
     #[test]

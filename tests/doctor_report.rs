@@ -149,9 +149,25 @@ fn runner_refuses_relative() {
 #[test]
 fn runner_clears_environment() {
     let ran = runner().run(&["/usr/bin/env"]).unwrap();
-    let mut lines: Vec<&str> = ran.stdout.lines().collect();
-    lines.sort();
-    assert_eq!(lines, ["LC_ALL=C", "PATH=/usr/local/bin:/usr/bin"]);
+    let mut names: Vec<&str> = ran
+        .stdout
+        .lines()
+        .map(|l| l.split('=').next().unwrap_or(""))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "HOME",
+            "LC_ALL",
+            "PATH",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME"
+        ]
+    );
+    assert!(ran.stdout.contains("LC_ALL=C\n"));
+    assert!(ran.stdout.contains("PATH=/usr/local/bin:/usr/bin\n"));
 }
 
 #[test]

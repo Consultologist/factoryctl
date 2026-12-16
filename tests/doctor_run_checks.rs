@@ -66,6 +66,7 @@ impl SessionStarter for PanickingStarter {
         _: &[factoryctl::session::Ruling],
         _: &Path,
         _: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         panic!("read_only_checks started a session");
     }

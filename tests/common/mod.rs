@@ -183,6 +183,7 @@ impl SessionStarter for FakeStarter {
         rulings: &[Ruling],
         log: &Path,
         _watch: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         self.calls
             .lock()
@@ -220,6 +221,7 @@ impl SessionStarter for FakeStarter {
         &self,
         build: &str,
         _watch: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
     ) -> factoryctl::session::DoctorRun {
         self.doctor_watched_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

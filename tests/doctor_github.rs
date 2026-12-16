@@ -576,7 +576,7 @@ fn workflow_permissions_token_refusal_warns() {
         &[
             "GitHub does not let the driver token read them",
             &owner,
-            "gh api repos/Consultologist/Consultologist-Blazor/actions/permissions/workflow",
+            &format!("gh api {R}/actions/permissions/workflow"),
             "the default should be read",
         ],
     );
@@ -929,7 +929,7 @@ fn interaction_limits_token_403_warns() {
         &[
             "HTTP 403",
             &owner,
-            "gh api repos/Consultologist/Consultologist-Blazor/interaction-limits",
+            &format!("gh api {R}/interaction-limits"),
             "collaborators_only",
             "cannot warn before the limit ends",
             "note the date",

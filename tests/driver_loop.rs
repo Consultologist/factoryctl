@@ -220,6 +220,7 @@ impl SessionStarter for Watching<'_> {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         self.calls.set(self.calls.get() + 1);
         self.used_during
@@ -239,7 +240,7 @@ impl SessionStarter for Watching<'_> {
                 f(self.paths);
             }
         }
-        self.inner.session(build, area, rulings, log, watch)
+        self.inner.session(build, area, rulings, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -248,8 +249,9 @@ impl SessionStarter for Watching<'_> {
         &self,
         build: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> factoryctl::session::DoctorRun {
-        self.inner.doctor_watched(build, watch)
+        self.inner.doctor_watched(build, watch, now)
     }
 }
 
@@ -364,8 +366,9 @@ impl SessionStarter for CountSessions<'_> {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, rulings, log, watch);
+        let r = self.inner.session(build, area, rulings, log, watch, now);
         self.sessions.set(self.sessions.get() + 1);
         r
     }
@@ -379,8 +382,9 @@ impl SessionStarter for CountSessions<'_> {
         &self,
         build: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> factoryctl::session::DoctorRun {
-        self.inner.doctor_watched(build, watch)
+        self.inner.doctor_watched(build, watch, now)
     }
 }
 
@@ -1044,15 +1048,21 @@ impl SessionStarter for CopyingConfig<'_> {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         std::fs::copy(self.dir.join("m39.toml"), self.dir.join("par.toml")).unwrap();
-        self.inner.session(build, area, rulings, log, watch)
+        self.inner.session(build, area, rulings, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
-    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
-        self.inner.doctor_watched(build, watch)
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
     }
 }
 
@@ -1661,7 +1671,8 @@ fn nonce_matches_config_accepted() {
     assert!(!w.paths.accept_config().exists(), "the request is removed");
     assert!(events(&w).iter().any(|e| e.event
         == Event::ConfigAccepted {
-            paths: ".claude/settings.json".into()
+            paths: ".claude/settings.json".into(),
+            received: Some(RECEIVED.into()),
         }));
     let sent = parts.notifier.sent.lock().unwrap().clone();
     assert!(
@@ -1761,7 +1772,8 @@ fn driver_removes_staged_copy_after_install() {
             assert!(
                 events(&w).iter().any(|e| e.event
                     == Event::ConfigAccepted {
-                        paths: ".claude/settings.json".into()
+                        paths: ".claude/settings.json".into(),
+                        received: Some(RECEIVED.into()),
                     }),
                 "row {name}"
             );
@@ -2177,6 +2189,9 @@ fn driver_notes_create_the_log_0600() {
 
 /// The nonce of the request `write_accept_request` writes.
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
+/// What a scripted `accepted` line was stamped with (the real client stamps it from the
+/// driver's clock; the fake starters pass what they are given through).
+const RECEIVED: &str = "2026-12-15T19:31:48Z";
 
 /// An accept request, as `accept config` writes it, holding [`NONCE`].
 fn write_accept_request(p: &StatePaths) {
@@ -2188,6 +2203,7 @@ fn accepted(nonce: &str, paths: &str) -> Option<Accepted> {
     Some(Accepted {
         nonce: nonce.into(),
         paths: paths.into(),
+        received: RECEIVED.into(),
     })
 }
 
@@ -2398,19 +2414,25 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
             rulings: &[Ruling],
             log: &Path,
             watch: &dyn Fn() -> Option<Interrupt>,
+            now: &dyn Fn() -> String,
         ) -> Result<SessionRun, StartError> {
             self.gone
                 .recv_timeout(WAIT_AT_MOST)
                 .expect("the pipe's reader did not go away in time");
             *self.status_during.borrow_mut() =
                 Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
-            self.inner.session(build, area, rulings, log, watch)
+            self.inner.session(build, area, rulings, log, watch, now)
         }
         fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
             self.inner.doctor(build)
         }
-        fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
-            self.inner.doctor_watched(build, watch)
+        fn doctor_watched(
+            &self,
+            build: &str,
+            watch: &dyn Fn() -> Option<Interrupt>,
+            now: &dyn Fn() -> String,
+        ) -> DoctorRun {
+            self.inner.doctor_watched(build, watch, now)
         }
     }
     let starter = AfterReaderGone {
@@ -2863,16 +2885,22 @@ impl SessionStarter for Marking<'_> {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, rulings, log, watch);
+        let r = self.inner.session(build, area, rulings, log, watch, now);
         self.gh.in_session.set(true);
         r
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
-    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
-        self.inner.doctor_watched(build, watch)
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
     }
 }
 
@@ -3288,6 +3316,7 @@ fn saved_before_use() {
             _: &[Ruling],
             _: &Path,
             _: &dyn Fn() -> Option<Interrupt>,
+            _now: &dyn Fn() -> String,
         ) -> Result<SessionRun, StartError> {
             *self.seen.borrow_mut() = Some((
                 after_file::load(self.paths).unwrap().unwrap(),
@@ -3298,7 +3327,12 @@ fn saved_before_use() {
         fn doctor(&self, _: &str) -> Result<(Vec<String>, i32), String> {
             Err("no".into())
         }
-        fn doctor_watched(&self, _: &str, _: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+        fn doctor_watched(
+            &self,
+            _: &str,
+            _: &dyn Fn() -> Option<Interrupt>,
+            _now: &dyn Fn() -> String,
+        ) -> DoctorRun {
             common::fixture_rows_pass()
         }
     }
@@ -4424,6 +4458,7 @@ impl SessionStarter for Timed<'_> {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         self.calls.set(self.calls.get() + 1);
         self.used_during
@@ -4441,13 +4476,18 @@ impl SessionStarter for Timed<'_> {
             .unwrap_or((Duration::ZERO, 0));
         self.clock.advance(took);
         self.clock.jump(jump);
-        self.inner.session(build, area, rulings, log, watch)
+        self.inner.session(build, area, rulings, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
-    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
-        self.inner.doctor_watched(build, watch)
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.inner.doctor_watched(build, watch, now)
     }
 }
 
@@ -5066,6 +5106,7 @@ fn the_stop_names_failed_checks() {
             accepted: Some(Accepted {
                 nonce: pending.to_string(),
                 paths: "~/.claude/settings.json".into(),
+                received: RECEIVED.into(),
             }),
             result: Ok((vec![], 0)),
         }),
@@ -5076,7 +5117,8 @@ fn the_stop_names_failed_checks() {
     assert!(!w.paths.accept_config().exists());
     assert!(events(&w).iter().any(|e| e.event
         == Event::ConfigAccepted {
-            paths: "~/.claude/settings.json".into()
+            paths: "~/.claude/settings.json".into(),
+            received: Some(RECEIVED.into()),
         }));
 }
 
@@ -5096,13 +5138,19 @@ impl SessionStarter for PendingAtDoctor<'_> {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        self.inner.session(build, area, rulings, log, watch)
+        self.inner.session(build, area, rulings, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
     }
-    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
         if !self.nonce.is_empty() {
             std::fs::write(
                 self.paths.accept_config(),
@@ -5110,7 +5158,7 @@ impl SessionStarter for PendingAtDoctor<'_> {
             )
             .unwrap();
         }
-        self.inner.doctor_watched(build, watch)
+        self.inner.doctor_watched(build, watch, now)
     }
 }
 
@@ -6983,6 +7031,7 @@ fn login_check_carries_an_accept_request() {
         accepted: Some(Accepted {
             nonce: nonce.to_string(),
             paths: "~/.claude/settings.json".into(),
+            received: RECEIVED.into(),
         }),
         result: login_answer(&[]).result,
     };
@@ -7000,7 +7049,7 @@ fn login_check_carries_an_accept_request() {
     assert!(!w.paths.accept_config().exists());
     assert!(events(&w).iter().any(|e| matches!(
         &e.event,
-        Event::ConfigAccepted { paths } if paths == "~/.claude/settings.json"
+        Event::ConfigAccepted { paths, .. } if paths == "~/.claude/settings.json"
     )));
     // Found at the start of a run, the step owed.
     let w = world(&["07"]);
@@ -7139,9 +7188,10 @@ fn killed_in_the_step_checks_first() {
                 rulings: &[Ruling],
                 log: &Path,
                 watch: &dyn Fn() -> Option<Interrupt>,
+                now: &dyn Fn() -> String,
             ) -> Result<SessionRun, StartError> {
                 self.order.borrow_mut().push("session");
-                self.inner.session(build, area, rulings, log, watch)
+                self.inner.session(build, area, rulings, log, watch, now)
             }
             fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
                 self.inner.doctor(build)
@@ -7150,9 +7200,10 @@ fn killed_in_the_step_checks_first() {
                 &self,
                 build: &str,
                 watch: &dyn Fn() -> Option<Interrupt>,
+                now: &dyn Fn() -> String,
             ) -> DoctorRun {
                 self.order.borrow_mut().push("check");
-                self.inner.doctor_watched(build, watch)
+                self.inner.doctor_watched(build, watch, now)
             }
         }
         let starter = Order {
@@ -7324,4 +7375,58 @@ fn settings_not_loaded_keeps_the_process_check() {
     assert!(detail.contains("after session 1: 4242"), "{detail}");
     assert!(waits(&w).is_empty());
     assert_eq!(starter.inner.doctor_watched_count(), 0);
+}
+
+/// A starter that stamps the scripted `accepted` line from the `now` it is given, as the real
+/// client does when it reads the line.
+struct StampsAccepted<'a> {
+    inner: &'a dyn SessionStarter,
+}
+
+impl SessionStarter for StampsAccepted<'_> {
+    fn session(
+        &self,
+        build: &str,
+        area: &str,
+        rulings: &[Ruling],
+        log: &Path,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> Result<SessionRun, StartError> {
+        let mut r = self.inner.session(build, area, rulings, log, watch, now)?;
+        if let Some(a) = r.accepted.as_mut() {
+            a.received = now();
+        }
+        Ok(r)
+    }
+    fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
+        self.inner.doctor(build)
+    }
+}
+
+/// 0.2.2 (#58): the time the log gives for the accepted baseline is the driver's clock as it was
+/// handed to the session client, in the events' own format.
+#[test]
+fn config_accepted_received_comes_from_the_drivers_clock() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_session(
+        SessionRun {
+            reply: SessionReply::Exited(0),
+            accepted: accepted(NONCE, ".claude/settings.json"),
+        },
+        &[],
+    );
+    let stamping = StampsAccepted { inner: &starter };
+    let want = factoryctl::events::rfc3339(w.clock.now());
+    run(&w, gh, &stamping, &Parts::good(), None);
+    assert!(
+        events(&w).iter().any(|e| matches!(&e.event,
+            Event::ConfigAccepted { received: Some(r), .. } if *r == want)),
+        "{want}"
+    );
 }

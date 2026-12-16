@@ -407,7 +407,7 @@ fresh build:
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template: a home folder's contents, no secret ([06](06-safety.md#the-template-and-its-checks)); changed through `stage config` and `accept config` |
 | `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers` `0710` (the driver user opens a file by its name, never lists the folder; **Decided**, D10, the owner, 2026-11-26), files `0600` root | `claude-token` (a long-lived token from `claude setup-token`); `gh-token` (the session token); `signing-key` (the commit signing key, ASCII-armoured, no passphrase); `ssh/<host-alias>`, one deploy key per repository, named as the template's `.ssh/config` names it (`IdentityFile ~/.ssh/<host-alias>`) |
 | `/usr/bin/claude` | root, not writable by group or others, its folders too | Claude Code from Anthropic's `claude-code` apt package, a tested version pinned with `=<version>` and held (`setup`'s step 7, [below](#claude-code)), root-owned outside the home; the package does not update itself |
-| toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions; the Playwright folder and everything in it root's and not writable by group or others, checked at every session and by `doctor` | Playwright's browsers named by `[home] playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02)); others found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
+| toolchains and pre-filled caches (for example `/opt/ms-playwright`, `/var/cache/factoryctl/<build>/nuget/`) | root, read-only to sessions; the Playwright folder and everything in it root's and not writable by group or others, checked at every session and by `doctor` | Playwright's browsers named by `[home] playwright_browsers_path`, which the session's unit sets as `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02)); copied in when the server cannot download them ([below](#playwrights-browsers-when-the-server-cannot-download-them), **Decided (owner, 2026-12-16, 0.2.2)**); others found through the template's settings, or bound in by `[home] read_only_binds` ([05](05-configuration.md#home)) |
 
 - **The login is a long-lived token** (`claude setup-token`), never Claude Code's rotating login:
   nothing about the login lives in the home. Claude Code's authentication page says the command
@@ -429,6 +429,44 @@ fresh build:
 - **The build user's real home** stays, for interactive logins and setup; no session sees it.
   `doctor`'s root half warns when it holds Claude Code or git configuration that differs from the
   template (`real home`, plan 4a).
+
+#### Playwright's browsers when the server cannot download them
+
+**Decided (owner, 2026-12-16, 0.2.2)**, issue #59. Playwright's own installer is the first route. When
+the server cannot download (on 2026-12-14 `cdn.playwright.dev` answered the build server HTTP 403,
+"not available in your location"), the second route is to download them on another machine and copy
+them in. It is the route that worked on 2026-12-14, and `doctor`'s `playwright browsers` row then
+passed:
+
+1. **On another machine, with the build project's own Playwright installer,** at the same Playwright
+   version as the project (1.65.1 for the test build), into an empty folder named by
+   `PLAYWRIGHT_BROWSERS_PATH`. For a headless build it downloads `chromium_headless_shell-<rev>` and
+   `ffmpeg-<rev>`.
+2. **Check the folder:** no symbolic link in it leads outside it (`find <folder> -type l` and read each
+   target), and the shell runs: `<shell> --version`. For Playwright 1.65.1 `<shell>` is
+   `<folder>/chromium_headless_shell-<rev>/chrome-headless-shell-linux64/chrome-headless-shell`; the
+   path depends on the Playwright version, so otherwise find it with
+   `find <folder> -name chrome-headless-shell -type f`.
+3. **Pack it, copy it and compare:** `tar -C <folder> -czf <archive> .`, copy `<archive>` to the
+   server, and compare `sha256sum <archive>` on both sides.
+4. **On the server, root's throughout:**
+   ```
+   sudo mkdir -p <path>
+   sudo tar -C <path> --no-same-owner -xzf <archive>
+   sudo chown -R root:root <path>
+   sudo chmod -R go-w <path>
+   ```
+   `<path>` is `[home] playwright_browsers_path`.
+5. **Its libraries:** `ldd <shell> | grep 'not found'` prints nothing, `<shell>` now under `<path>`
+   (for Playwright 1.65.1,
+   `<path>/chromium_headless_shell-<rev>/chrome-headless-shell-linux64/chrome-headless-shell`; otherwise
+   `find <path> -name chrome-headless-shell -type f`). A line it prints names a system library to install with apt.
+6. **`sudo factoryctl doctor <build>`:** the `playwright browsers` row passes.
+
+Playwright's installer also writes a `.links` folder beside the browsers. It holds plain files, not
+symbolic links, each naming a project that installed them, so a copied one may name the other
+machine's paths. Removing it before the `tar` is the owner's choice; whether Playwright needs it on
+the server is *to verify*. A Playwright update in the project needs a new copy, the same way.
 
 ## SSH
 
@@ -585,6 +623,32 @@ script stays the reference for what M39 did.
 `git clone git@github.com:<repo>.git` leaves the origin on `github.com`, but `doctor`'s `remote` row expects
 `git@<alias>:<repo>.git`. So the checkouts step prints, directly after each clone and before the temporary key is
 removed, `sudo -u <builder> git -C <checkout> remote set-url origin git@<alias>:<repo>.git`.
+
+**The build's own checkout is cloned on `base_branch`** (**Decided (owner, 2026-12-16, 0.2.2)**, issue #53). A
+plain `git clone` leaves the checkout on the remote's default branch, which need not be the base branch. The checkout must be on the base branch
+because the tamper check compares it with the base branch on GitHub, and housekeeping fast-forwards it only when it
+is on the base branch (a session branches from `origin/<integration>`, runbook step 3). So the checkouts step prints `git clone --branch <base_branch> git@github.com:<repo>.git <checkout>`
+for the build's own repository (the content repositories are cloned as they are), and `doctor`'s `checkout branch`
+row reads `<checkout>/.git/HEAD` as data and fails when the checkout is on another branch or detached, naming
+`git -C <checkout> switch <base_branch>`.
+
+**"Automatically delete head branches" may be on** (Settings, General, Pull Requests;
+`delete_branch_on_merge`) (**Decided (owner, 2026-12-16, 0.2.2)**, issue #61). Area branches are then
+deleted after the gate merges them, and nothing needs them afterwards: every read of an area's branch
+comes before its merge, and the "built" check finds the merged pull request by its head's name
+(`merged_area_pr` in `github::area`: `pulls?state=closed&head=<owner>:<branch>`), which still finds it when the branch is
+gone (checked on GitHub on 2026-12-15: a merged pull request found by the name of its deleted
+branch, whose ref answers 404). `status` already shows a built area without a branch as normal. **The
+integration branch is the open question:** when the owner merges it into the base branch, the
+setting would delete it too, and whether the ruleset's `deletion` rule keeps it is *to verify*. If it
+does not, the integration branch is deleted, an open area pull request into it is closed with it
+(GitHub's handling of that is *to verify* too), and the owner has to reopen the work (`run` recreates the branch from the base branch, check 7, but not the
+pull request). **Until it is verified, don't merge the integration branch into the base branch in the
+middle of a build with the setting on**; at the end of a build it does not matter. The owner's pull
+request the other way, bringing the base branch into the integration branch, has the base branch as
+its head, the same open question; opening it from a helper branch made from the base branch, as
+Milestone 39 did (Consultologist-Blazor #1517, #1528), sidesteps it
+([03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)).
 
 ### The two tokens' permissions
 
@@ -771,4 +835,6 @@ phone, for stops, blocks and merges; or none, on purpose.
   `PLAYWRIGHT_BROWSERS_PATH` (**Decided** (the owner, 2026-12-02); never the template's settings). The copy must be root's
   throughout (`sudo chown -R root:root`, `sudo chmod -R go-w`): the root step and `doctor`'s
   `playwright browsers` row refuse anything in it a session could change. A Playwright update needs a new
-  copy; `doctor` checks the browser is present (`[doctor] checks`).
+  copy; `doctor` checks the browser is present (`[doctor] checks`). How to copy them in, step by step:
+  [Playwright's browsers when the server cannot download them](#playwrights-browsers-when-the-server-cannot-download-them)
+  (**Decided (owner, 2026-12-16, 0.2.2)**, #59).

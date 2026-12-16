@@ -559,7 +559,9 @@ pub fn failed_checks(lines: &[String], known: &[String]) -> Vec<String> {
 /// Never changes what is counted, nor whether the run stops.
 fn diagnose(d: &Driver, log: &std::path::Path) -> Step<(String, Option<Interrupt>)> {
     let watch = || d.clock.interrupted();
-    let answer = d.starter.doctor_watched(&d.cfg.name, &watch);
+    let answer = d
+        .starter
+        .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
     let spent = spend_request(
         d,
         log,

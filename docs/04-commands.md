@@ -432,7 +432,7 @@ follow` stay the way to read it as text.
   | `session_wait_ended` | `area`, `why`, `notice_missed` (`true` when the start's notice never went; omitted otherwise). Notified only when the start's was missed |
   | `wait_granted` | `area`, `hours` (written by `grant wait`; same `run` rule; notified) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
-  | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request) |
+  | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request), `received` (when the driver read the root step's reply, which comes before the session starts; the text says "before the session" with that time, and an older line without it reads as it did before; **Decided (owner, 2026-12-16, 0.2.2)**, #58) |
   | `config_accept_withdrawn` | none (an accept request was there after a session, but the root step did not use it; the driver removed it, and `accept config` must be given again) |
   | `comments_updated` | `area`, `ids` (0.2.0: the owner edited these comments; each is an unread ruling until a session reads it; notified once) |
   | `comments_accepted` | `area`, `ids` (written by `accept comments`: the comment ids, deletion event ids and issue numbers, `#<n>`, it accepted; ids only, never text) |
@@ -517,7 +517,7 @@ records the new baseline before it replies, so by then the change is accepted: t
 paths it accepted, for an accept request the driver did not give, and the owner must check them.
 After
 every session the driver removes any request: used ones are logged as `config_accepted`, unused ones
-are withdrawn (`config_accept_withdrawn`, notified) and must be given again. So one request accepts
+are withdrawn (`config_accept_withdrawn`, notified) and must be given again. The log line for a used one carries the time the root step recorded the baseline, which is before the session starts (not the time the session ended), though the line itself is written after the session, where the log's order keeps it (**Decided (owner, 2026-12-16, 0.2.2)**, #58). So one request accepts
 at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows
 one and a driver holds the run lock; `accept config` then prints what to do and exits 1, writing
 nothing (a `driver.json` that cannot be read under the lock is refused too).
@@ -651,12 +651,18 @@ shows as "not readable as `<user>`". With `--json`, one object per build with th
 
 One table of the build's areas read from GitHub: built (with its PR and merge), in progress (its
 branch's last commit, how far it is behind the integration branch, its PR and checks), blocked
-(`needs-decision`), not started; and how far the integration branch is behind `main`. Above it, the
+(`needs-decision`), not started; and how far the integration branch is behind `main` (when and how
+to bring `main` in: [03](03-build-model.md#bringing-the-base-branch-into-the-integration-branch),
+**Decided (owner, 2026-12-16, 0.2.2)**, #67). Above it, the
 driver: running or not, the running session, any pending stop, any pending `accept config` or
 `grant sessions`, a wait after a failed session and until when (0.2.0, Task 11), the minutes each
 area has waited on limits, outages and sign-in retries and has left (`waits`, with `--json`), and the
 last event and exit code. What the owner otherwise checks by hand
 each morning.
+
+An area is "not started" when it has no branch and no pull request, whether or not it has an
+issue (a session files the issues of the areas after its own, so an issue alone is not work begun).
+**Decided (owner, 2026-12-16, 0.2.2).**
 
 The driver part also shows when the running session started and the driver's last log line. "Is it
 still running?" is answered from the driver's lock and state, never by looking for processes (in
@@ -684,8 +690,8 @@ factoryctl never posts a ruling; rulings are the owner's
 
 For a built area (the built label and a merged pull request, the driver's own test) `rulings` shows
 `built (PR #<n>); no longer watched` and the owner's comments with no state, since the driver has
-dropped the area's record; if the merged pull request cannot be read it says `could not tell whether
-built`. **Decided (owner, 2026-12-15, 0.2.1).**
+dropped the area's record; if the merged pull request cannot be read it says
+`could not tell whether built`. **Decided (owner, 2026-12-15, 0.2.1).**
 
 ## `factoryctl session`
 
@@ -1334,6 +1340,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `state` | the driver's state folder and its `logs/` are plain folders `0700`; the files directly in each are `0600`, with no link or special file there; the staged home (`home-next/`) is checked for its own mode only (`0700`: it holds the template's files, with their own modes); other subfolders are not scanned |
 | | `XDG_STATE_HOME` | warning when it is set and `[paths] state` is not under it ([05](05-configuration.md#paths)); under `sudo` the clean environment leaves it unset, so it passes |
 | | `checkout paths` | no link on the path of the checkout or the worktrees folder: they must be real paths ([05](05-configuration.md)) |
+| | `checkout branch` | the build's own checkout is on `base_branch`, read from `.git/HEAD` as data (no git, no link followed); a detached head or another branch fails, naming `git -C <checkout> switch <base_branch>`; the content repositories are not checked (**Decided (owner, 2026-12-16, 0.2.2)**, issue #53) |
 | | `area ids` | no area id git treats as its own (a name ending in `.lock`, one with `..`, or `HEAD`) |
 | | `system folders` | `/usr`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/local` and its `bin`, `lib` and `sbin`, `/opt` and every folder directly in it: root's, not writable by group or others; a link is accepted when it is root's and points within `/usr` (in `/opt`, within `/opt` or `/usr`) (ruling R4: the tamper check accepts links to files there; a whole walk of `/usr` is over 100,000 entries, so a writable folder deeper down is not seen) |
 | | `disk` | warning above 85 % used on the state's or the checkout's file system |
@@ -1483,7 +1490,7 @@ signing key); a test pins that every such block has one.
 | 6 | Git ignores bare repositories | `git system config` |
 | 7 | Claude Code, from Anthropic's apt package (a look for a line already there first; the key installed only if it is Anthropic's one key; the stable channel's line; the newest tested version pinned with `=<version>` and held; never named in `apt install` or `apt upgrade` without `=<version>`; one program for the whole server) | `tools`, `claude version` |
 | 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
-| 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
+| 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `checkout branch`, `tamper` |
 | 10 | The managed settings (before the units, so the socket never opens before the build's settings exist) | `managed settings`, `settings folder`, `session settings` |
 | 11 | The session units (it starts with the read-only check `sysctl kernel.apparmor_restrict_unprivileged_userns`: `= 1` is expected, not proof; no `doctor` row checks it; it never prints a command that changes the setting; [07](07-build-server.md#user-namespaces-stay-restricted)) | `units`, `socket` |
 | 12 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |

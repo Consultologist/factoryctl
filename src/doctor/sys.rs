@@ -295,9 +295,12 @@ fn run_bounded(
     timeout: Duration,
     keep: usize,
 ) -> Result<Ran, String> {
-    run_bounded_apart(prog, args, label, child_env, timeout, keep).map_err(|e| match e {
-        Unfinished::TimedOut(m) | Unfinished::Failed(m) => m,
-    })
+    let temp_root = std::env::temp_dir();
+    run_bounded_apart(prog, args, label, child_env, timeout, keep, &temp_root).map_err(
+        |e| match e {
+            Unfinished::TimedOut(m) | Unfinished::Failed(m) => m,
+        },
+    )
 }
 
 /// Why a bounded child gave no answer.
@@ -316,6 +319,7 @@ fn run_bounded_apart(
     child_env: ChildEnv,
     timeout: Duration,
     keep: usize,
+    temp_root: &Path,
 ) -> Result<Ran, Unfinished> {
     if !prog.is_absolute() {
         return Err(Unfinished::Failed(format!(
@@ -325,11 +329,27 @@ fn run_bounded_apart(
     }
     let mut cmd = Command::new(prog);
     cmd.args(args);
-    if let ChildEnv::Clean = child_env {
+    // A clean child gets a temporary home (removed when this call ends) and runs from `/`, so
+    // a tool such as `gh` writes nothing in the caller's folder.
+    let _home = if let ChildEnv::Clean = child_env {
+        let home = tempfile::Builder::new()
+            .prefix("factoryctl-home-")
+            .tempdir_in(temp_root)
+            .map_err(|e| {
+                Unfinished::Failed(format!("{label}: cannot make a temporary home: {e}"))
+            })?;
         cmd.env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin")
-            .env("LC_ALL", "C");
-    }
+            .env("LC_ALL", "C")
+            .env("HOME", home.path())
+            .env("XDG_STATE_HOME", home.path().join("state"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("XDG_CACHE_HOME", home.path().join("cache"))
+            .current_dir("/");
+        Some(home)
+    } else {
+        None
+    };
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -458,8 +478,15 @@ impl BoundedGh {
         } else {
             self.write_timeout
         };
-        let ran = match run_bounded_apart(&self.program, args, "gh", ChildEnv::Keep, limit, GH_KEEP)
-        {
+        let ran = match run_bounded_apart(
+            &self.program,
+            args,
+            "gh",
+            ChildEnv::Keep,
+            limit,
+            GH_KEEP,
+            Path::new("/"),
+        ) {
             Ok(ran) => ran,
             Err(Unfinished::TimedOut(_)) => return Err(timed_out(method, limit)),
             Err(Unfinished::Failed(message)) => return Err(GhError::other(message)),
@@ -541,6 +568,68 @@ impl Sys<'_> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Writes a script and returns the arguments that run it as `/usr/bin/sh <script>`: the
+    /// script is only read, never executed, so a write descriptor leaked into a child forked by
+    /// another test thread cannot make the exec fail with ETXTBSY.
+    fn stub(dir: &Path, body: &str) -> Vec<String> {
+        let p = dir.join("stub.sh");
+        std::fs::write(&p, format!("{body}\n")).unwrap();
+        vec![p.display().to_string()]
+    }
+
+    #[test]
+    fn clean_child_gets_a_temporary_home() {
+        let root = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let args = stub(
+            tools.path(),
+            "mkdir -p \"$HOME/.local/state/x\" && touch \"$HOME/.local/state/x/id\"\n\
+             echo \"$HOME\"; echo \"$XDG_STATE_HOME\"; \\
+             echo \"$XDG_CONFIG_HOME\"; echo \"$XDG_CACHE_HOME\"; pwd",
+        );
+        let ran = run_bounded_apart(
+            Path::new("/usr/bin/sh"),
+            &args,
+            "stub",
+            ChildEnv::Clean,
+            Duration::from_secs(10),
+            KEEP,
+            root.path(),
+        )
+        .ok()
+        .unwrap();
+        let lines: Vec<&str> = ran.stdout.lines().collect();
+        assert_eq!(lines.len(), 5, "{:?} {:?}", ran.stdout, ran.stderr);
+        assert!(Path::new(lines[0]).starts_with(root.path()));
+        assert_eq!(Path::new(lines[1]), Path::new(lines[0]).join("state"));
+        assert_eq!(Path::new(lines[2]), Path::new(lines[0]).join("config"));
+        assert_eq!(Path::new(lines[3]), Path::new(lines[0]).join("cache"));
+        assert_eq!(lines[4], "/");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn clean_child_home_unmakeable_fails() {
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("ran");
+        let args = stub(tools.path(), &format!("touch '{}'", marker.display()));
+        let missing = tools.path().join("no-such-folder");
+        let err = run_bounded_apart(
+            Path::new("/usr/bin/sh"),
+            &args,
+            "stub",
+            ChildEnv::Clean,
+            Duration::from_secs(10),
+            KEEP,
+            &missing,
+        );
+        match err {
+            Err(Unfinished::Failed(m)) => assert!(m.contains("temporary home"), "{m}"),
+            _ => panic!("expected Failed"),
+        }
+        assert!(!marker.exists());
+    }
 
     /// The group kill is only ever sent while the leader is unreaped: at the kill, the child's
     /// `/proc` entry (alive or a zombie) still exists, and `try_wait` has not yet taken it.

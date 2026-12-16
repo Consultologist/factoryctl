@@ -94,7 +94,6 @@ fn runbook_worktree_has_no_upstream() {
     ] {
         assert!(t.contains(&want), "{want}\n{t}");
     }
-    assert!(t.contains("--no-track") && t.contains("git push origin HEAD"));
 }
 
 #[test]

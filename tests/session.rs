@@ -34,11 +34,16 @@ fn session_with(reply: &[u8]) -> (SessionRun, Vec<u8>) {
     let (path, handle) = serve(t.path(), reply);
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     let logged = fs::read(&log).unwrap_or_default();
     (run, logged)
+}
+
+/// The driver's clock, fixed (0.2.2, #58).
+fn fixed_now() -> String {
+    "2026-12-15T19:31:48Z".to_string()
 }
 
 const READY: &[u8] = b"factoryctl: ready\n";
@@ -62,7 +67,7 @@ fn request_line_exact() {
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("log.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(handle.join().unwrap(), "session m39 a1\n");
 
@@ -88,7 +93,7 @@ fn request_words_checked_before_connecting() {
     ] {
         // Refused before anything is sent: no session ran.
         match starter
-            .session(build, area, &[], &log, &no_watch)
+            .session(build, area, &[], &log, &no_watch, &fixed_now)
             .unwrap_err()
         {
             StartError::NotConnected(err) => {
@@ -278,7 +283,8 @@ fn accepted_noted() {
         run.accepted,
         Some(Accepted {
             nonce: NONCE.into(),
-            paths: "~/.claude/settings.json ~/.gitconfig".into()
+            paths: "~/.claude/settings.json ~/.gitconfig".into(),
+            received: fixed_now(),
         })
     );
     assert_eq!(logged, format!("{line}out\n").into_bytes());
@@ -305,7 +311,8 @@ fn accepted_line_parses_nonce() {
         run.accepted,
         Some(Accepted {
             nonce: NONCE.into(),
-            paths: "no change".into()
+            paths: "no change".into(),
+            received: fixed_now(),
         })
     );
     let (run, _) =
@@ -381,7 +388,7 @@ fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
     });
     let log = t.path().join("log.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     (run, fs::read_to_string(&log).unwrap_or_default())
@@ -421,7 +428,7 @@ fn socket_missing() {
     let starter = SocketStarter { path: path.clone() };
     let log = t.path().join("log.jsonl");
     match starter
-        .session("m39", "a1", &[], &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
         .unwrap_err()
     {
         StartError::NotConnected(err) => {
@@ -502,7 +509,7 @@ fn doctor_watched_rows() {
         t.path(),
         &ready(b"\xe2\x9c\x97 signing: x\nfactoryctl: exit 1\n"),
     );
-    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch, &fixed_now);
     assert_eq!(handle.join().unwrap(), "doctor m39\n");
     assert_eq!(run.accepted, None);
     assert_eq!(run.result, Ok((vec!["✗ signing: x".to_string()], 1)));
@@ -513,20 +520,21 @@ fn doctor_watched_rows() {
         t.path(),
         format!("factoryctl: accepted {nonce} ~/.claude/x\nfactoryctl: exit 0\n").as_bytes(),
     );
-    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch, &fixed_now);
     handle.join().unwrap();
     assert_eq!(
         run.accepted,
         Some(Accepted {
             nonce: nonce.to_string(),
-            paths: "~/.claude/x".to_string()
+            paths: "~/.claude/x".to_string(),
+            received: fixed_now(),
         })
     );
     assert_eq!(run.result, Ok((vec![], 0)));
 
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), b"factoryctl: refused not yours\n");
-    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch, &fixed_now);
     handle.join().unwrap();
     assert_eq!(
         run.result,
@@ -537,7 +545,7 @@ fn doctor_watched_rows() {
     // advisory: its own type, never the root step's.
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: refused nope\n"));
-    let run = SocketStarter { path }.doctor_watched("m39", &no_watch);
+    let run = SocketStarter { path }.doctor_watched("m39", &no_watch, &fixed_now);
     handle.join().unwrap();
     assert_eq!(
         run.result,
@@ -580,6 +588,7 @@ fn doctor_watched_rows() {
         let run = SocketStarter { path }.doctor_watched_within(
             "m39",
             &w,
+            &fixed_now,
             std::time::Duration::from_millis(300),
         );
         tx.send(()).unwrap();
@@ -1129,10 +1138,15 @@ fn fake_starter_scripts_and_records() {
     );
     fake.push_doctor(Ok((vec!["ok".into()], 0)));
     let log = t.path().join("log.jsonl");
-    let run = fake.session("m39", "a1", &[], &log, &no_watch).unwrap();
+    let run = fake
+        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(fs::read_to_string(&log).unwrap(), "{\"type\":\"result\"}\n");
-    assert!(fake.session("m39", "a2", &[], &log, &no_watch).is_err());
+    assert!(
+        fake.session("m39", "a2", &[], &log, &no_watch, &fixed_now)
+            .is_err()
+    );
     assert_eq!(fake.doctor("m39").unwrap(), (vec!["ok".to_string()], 0));
     assert_eq!(
         fake.calls(),
@@ -1150,7 +1164,7 @@ fn failure_after_connect_is_after_connect() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("no-such-folder").join("log.jsonl");
-    match (SocketStarter { path }).session("m39", "a1", &[], &log, &no_watch) {
+    match (SocketStarter { path }).session("m39", "a1", &[], &log, &no_watch, &fixed_now) {
         Err(StartError::AfterConnect(e)) => assert!(e.contains("session log"), "{e}"),
         other => panic!("want AfterConnect, got {other:?}"),
     }
@@ -1242,7 +1256,7 @@ fn session_log_created_0600() {
     let (path, handle) = serve(t.path(), &ready(b"out\nfactoryctl: exit 0\n"));
     let log = t.path().join("area-a1.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     assert_eq!(
@@ -1313,7 +1327,7 @@ fn watch_ends_a_silent_session() {
     };
     let started = std::time::Instant::now();
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &watch)
+        .session("m39", "a1", &[], &log, &watch, &fixed_now)
         .unwrap();
     let took = started.elapsed();
     assert_eq!(run.reply, SessionReply::Interrupted(Interrupt::Abort));
@@ -1385,7 +1399,7 @@ fn watch_ends_a_chatty_session() {
             Some(Interrupt::Abort)
         };
         let started = Instant::now();
-        let run = SocketStarter { path }.session("m39", "a1", &[], &log, &watch);
+        let run = SocketStarter { path }.session("m39", "a1", &[], &log, &watch, &fixed_now);
         let _ = tx.send((run, started.elapsed(), calls.load(Ordering::SeqCst)));
     });
     let (run, took, calls) = rx
@@ -1441,7 +1455,7 @@ fn rulings_request_framed() {
     });
     let log = t.path().join("log");
     let run = SocketStarter { path }
-        .session("m39", "a1", &rulings, &log, &no_watch)
+        .session("m39", "a1", &rulings, &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     let (line, body) = handle.join().unwrap();
@@ -1470,6 +1484,7 @@ fn rulings_over_the_limit_never_sent() {
         &[rl(1, &text)],
         &t.path().join("log"),
         &no_watch,
+        &fixed_now,
     ) {
         Err(StartError::NotConnected(e)) => assert!(e.contains("131072"), "{e}"),
         other => panic!("want NotConnected, got {other:?}"),
@@ -1542,7 +1557,8 @@ fn a_peer_that_does_not_read() {
             buffer: 4096,
             timeout: std::time::Duration::from_millis(500),
         };
-        let got = SocketStarter { path }.session_with("m39", "a1", &rulings, &log, &no_watch, send);
+        let got = SocketStarter { path }
+            .session_with("m39", "a1", &rulings, &log, &no_watch, &fixed_now, send);
         handle.join().unwrap();
         assert!(want(&got), "{name}: {got:?}");
         if got.is_ok() {
@@ -1578,4 +1594,14 @@ fn refusal_words() {
     );
     assert_eq!(refusal_word("several build configs: a, b"), None);
     assert_eq!(refusal_word("user_manager"), None);
+}
+
+/// 0.2.2 (#58): the client stamps the `accepted` line with the clock it is given, the moment it
+/// reads the line (the root step ran before the session).
+#[test]
+fn accepted_line_is_stamped() {
+    let (run, _) = session_with(
+        format!("factoryctl: accepted {NONCE} x\nout\nfactoryctl: exit 0\n").as_bytes(),
+    );
+    assert_eq!(run.accepted.unwrap().received, "2026-12-15T19:31:48Z");
 }

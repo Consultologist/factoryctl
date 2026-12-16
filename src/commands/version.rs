@@ -27,7 +27,7 @@ pub const CONFIG_FORMAT: u32 = 2;
 pub const COMMIT: &str = env!("FACTORYCTL_COMMIT");
 pub const DATE: &str = env!("FACTORYCTL_DATE");
 
-/// The one line: `factoryctl 0.2.1 (<commit>, built <date>; tested with Claude Code <a>, <b>)`.
+/// The one line: `factoryctl 0.2.2 (<commit>, built <date>; tested with Claude Code <a>, <b>)`.
 pub fn line() -> String {
     format!(
         "factoryctl {} ({COMMIT}, built {DATE}; tested with Claude Code {})",

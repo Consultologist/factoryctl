@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs inside a fresh ubuntu:26.04 container, as root: check.sh <deb> main|rmfail, or
-# check.sh <deb> upgrade <0.1.0-deb>, or check.sh <deb> upgrade-0.2.0 <0.2.0-deb>
+# check.sh <deb> upgrade <0.1.0-deb>, or check.sh <deb> upgrade-0.2.0 <0.2.0-deb>,
+# or check.sh <deb> upgrade-0.2.1 <0.2.1-deb>
 # Prints "PASS <row>" or "FAIL <row>: <why>"; exits 1 if any row failed.
 set -u
 deb=$(readlink -f "$1")
@@ -74,9 +75,10 @@ if [ "$mode" = rmfail ]; then
     exit
 fi
 
-if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ]; then
-    # check.sh <deb> upgrade <0.1.0-deb>: the new preinst refuses an upgrade while a factoryctl
-    # driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
+if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ] || [ "$mode" = upgrade-0.2.1 ]; then
+    # check.sh <deb> upgrade <0.1.0-deb> and check.sh <deb> upgrade-0.2.0 <0.2.0-deb> and
+    # check.sh <deb> upgrade-0.2.1 <0.2.1-deb> (all three modes run this block): the new preinst
+    # refuses an upgrade while a factoryctl driver or session runs. The fake driver is 0.1.0's own binary, blocked reading its config
     # (a FIFO); the other fakes are a copied bash running a script named after their first
     # argument, started from a /usr/bin/factoryctl that is then put back, so their executable
     # shows as "(deleted)".
@@ -152,11 +154,11 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ]; then
         stop_fake
     }
 
-    oldlabel=0.1.0; [ "$mode" = upgrade-0.2.0 ] && oldlabel=0.2.0
+    oldlabel=0.1.0; [ "$mode" = upgrade-0.2.0 ] && oldlabel=0.2.0; [ "$mode" = upgrade-0.2.1 ] && oldlabel=0.2.1
     if out=$(apt-get install -y "$old" 2>&1) && [ "$(installed)" = "$want_old" ]; then pass "installs_$oldlabel"
     else fail "installs_$oldlabel" "$out"; exit 1; fi
     if [ "$mode" = upgrade-0.2.0 ]; then
-        # The 0.2.0 driver (blocked reading its config) stops the upgrade to 0.2.1.
+        # The 0.2.0 driver (blocked reading its config) stops the upgrade to 0.2.2.
         upgrade_case refuses_upgrade_while_driver_runs run run t run foreground t
         # upgrade_from_0_2_0: a 0.2.0 server's files come through unchanged (contents, owners,
         # modes), the baseline still format 2 (the owner accepts the config once, afterwards).
@@ -185,11 +187,52 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ]; then
             after=$(snap)
             if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
                 fail upgrade_from_0_2_0 "the upgrade failed (status $rc, installed $(installed)): $out"
-            elif [ "${newver%%-*}" != 0.2.1 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.1 "; then
+            elif [ "${newver%%-*}" != 0.2.2 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.2 "; then
                 fail upgrade_from_0_2_0 "version $newver, '$(factoryctl version 2>&1)'"
             elif [ "$before" != "$after" ]; then
                 fail upgrade_from_0_2_0 "changed: $before / $after"
             else pass upgrade_from_0_2_0; fi
+        fi
+        reset
+        echo "rows failed: $fails"
+        [ "$fails" -eq 0 ]
+        exit
+    fi
+    if [ "$mode" = upgrade-0.2.1 ]; then
+        # The 0.2.1 driver (blocked reading its config) stops the upgrade to 0.2.2.
+        upgrade_case refuses_upgrade_while_driver_runs run run t run foreground t
+        # upgrade_from_0_2_1: a 0.2.1 server's files come through unchanged (contents, owners,
+        # modes), the baseline format 3 (no new format, so no accept config).
+        reset
+        if ! out=$(apt-get install -y "$old" 2>&1) || [ "$(installed)" != "$want_old" ]; then
+            fail upgrade_from_0_2_1 "0.2.1 did not install: $out"
+        else
+            mkdir -p /etc/factoryctl/credentials/u /var/lib/factoryctl/u /etc/factoryctl/claude-code/u
+            printf 'format = 2\n# a 0.2.1 build config\n' >/etc/factoryctl/builds/u.toml
+            chown root:factoryctl-drivers /etc/factoryctl/credentials/u && chmod 0710 /etc/factoryctl/credentials/u
+            printf 'not-a-real-token\n' >/etc/factoryctl/credentials/u/claude-token
+            chmod 0600 /etc/factoryctl/credentials/u/claude-token
+            printf '{"format":3,"fingerprint":"x","nonce":"00"}\n' >/var/lib/factoryctl/u/baseline.json
+            printf '{"hooks":{},"model":"build-own"}\n' >/etc/factoryctl/claude-code/u/managed-settings.json
+            files="/etc/factoryctl/builds/u.toml /etc/factoryctl/credentials/u/claude-token
+                /var/lib/factoryctl/u/baseline.json /etc/factoryctl/claude-code/u/managed-settings.json"
+            dirs="/etc/factoryctl /etc/factoryctl/builds /etc/factoryctl/credentials
+                /etc/factoryctl/credentials/u /var/lib/factoryctl /var/lib/factoryctl/u
+                /etc/factoryctl/claude-code /etc/factoryctl/claude-code/u"
+            snap() {
+                # shellcheck disable=SC2086
+                { sha256sum $files; for f in $files $dirs; do echo "$f $(mode_of "$f")"; done; } 2>&1
+            }
+            before=$(snap)
+            out=$(apt-get install -y "$deb" 2>&1); rc=$?
+            after=$(snap)
+            if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
+                fail upgrade_from_0_2_1 "the upgrade failed (status $rc, installed $(installed)): $out"
+            elif [ "${newver%%-*}" != 0.2.2 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.2 "; then
+                fail upgrade_from_0_2_1 "version $newver, '$(factoryctl version 2>&1)'"
+            elif [ "$before" != "$after" ]; then
+                fail upgrade_from_0_2_1 "changed: $before / $after"
+            else pass upgrade_from_0_2_1; fi
         fi
         reset
         echo "rows failed: $fails"
@@ -272,7 +315,7 @@ if [ "$mode" = upgrade ] || [ "$mode" = upgrade-0.2.0 ]; then
         after=$(snap)
         if [ $rc -ne 0 ] || [ "$(installed)" != "$want_new" ]; then
             fail upgrade_from_0_1_0 "the upgrade failed (status $rc, installed $(installed)): $out"
-        elif [ "${newver%%-*}" != 0.2.1 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.1 "; then
+        elif [ "${newver%%-*}" != 0.2.2 ] || ! has "$(factoryctl version 2>&1)" "factoryctl 0.2.2 "; then
             fail upgrade_from_0_1_0 "version $newver, '$(factoryctl version 2>&1)'"
         elif [ "$before" != "$after" ] || ! has "$before" tester; then
             fail upgrade_from_0_1_0 "changed: $before / $after"

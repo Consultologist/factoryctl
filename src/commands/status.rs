@@ -339,6 +339,11 @@ fn area_inner(gh: &dyn Gh, cfg: &BuildConfig, area: &str) -> Result<AreaPart, Gh
         part.checks = Some(checks_summary(cfg, &check_runs(gh, cfg, &detail.head_sha)?));
     }
     part.last_commit = last_commit(gh, cfg, area)?;
+    // An issue alone (no branch, no pull request) is an area nobody has started (0.2.2, #55).
+    if part.pr.is_none() && part.last_commit.is_none() {
+        part.state = "not_started";
+        return Ok(part);
+    }
     match behind_integration(gh, cfg, area) {
         Ok(n) => part.behind_integration = n,
         Err(e) => part.behind_error = Some(e.to_string()),

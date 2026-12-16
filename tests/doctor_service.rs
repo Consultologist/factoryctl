@@ -1525,3 +1525,50 @@ fn one_build_row() {
     let (out, _) = w.rows();
     assert_fail(&out, "one build", &["par.toml", "not m39's"]);
 }
+
+#[test]
+fn template_missing_advice() {
+    let state = |w: &World, f: &str| w.at(&format!("{}/m39/{f}", w.cfg.state.display()));
+    let setup = |staged: bool, request: bool| {
+        let w = World::new();
+        fs::remove_dir_all(w.at("/etc/factoryctl/templates/m39")).unwrap();
+        dirs(w.root.path(), &format!("{}/m39", w.cfg.state.display()));
+        if staged {
+            fs::create_dir(state(&w, "home-next")).unwrap();
+        }
+        if request {
+            fs::write(state(&w, "accept-config"), "x").unwrap();
+        }
+        w
+    };
+    let w = setup(true, true);
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "template",
+        &[
+            "no template yet: the staged copy is installed at the build's first session (an accept request is pending)",
+        ],
+    );
+    assert!(!out.contains("Make it"), "{out}");
+    let w = setup(true, false);
+    let (out, _) = w.rows();
+    assert_fail(&out, "template", &["run factoryctl accept config m39"]);
+    assert!(!out.contains("Make it"), "{out}");
+    let w = setup(false, false);
+    let (out, _) = w.rows();
+    assert_fail(&out, "template", &["Make it: factoryctl stage config m39"]);
+    let w = setup(true, false);
+    let dir = state(&w, "");
+    let dir = dir.parent().unwrap().to_path_buf();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let (out, _) = w.rows();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_fail(
+        &out,
+        "template",
+        &["could not tell whether a staged copy is waiting ("],
+    );
+    assert!(!out.contains("Make it"), "{out}");
+}

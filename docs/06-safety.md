@@ -701,7 +701,14 @@ group-readable) and compares them with GitHub's copy:
   GitHub, the same way. A nested `CLAUDE.md` written there would be read by the next session
   working in that worktree before the gate ever saw it. (If the owner changes a protected file on
   the integration branch while an area is in progress, the area's worktree no longer matches and
-  the build stops for the owner: on purpose, it fails safe.)
+  the build stops for the owner: on purpose, it fails safe.) **Not built yet** (found reading the
+  code, 2026-12-16, #67): the driver's tamper check reads the checkout against the
+  base branch only (`RealTamper`, `driver::probe`), so no worktree is compared today.
+
+What a merge of the base branch into the integration branch during a build does to these checks, when
+it is safe, and how to recover from the stop a protected change on the base branch brings:
+[03, Bringing the base branch into the integration branch](03-build-model.md#bringing-the-base-branch-into-the-integration-branch)
+(**Decided (owner, 2026-12-16, 0.2.2)**, #67).
 
 Limits, all failing closed: GitHub's tree response holds at most 100,000 entries or 7 MB and says
 when it is `truncated` (*confirmed*); a truncated tree, a file or folder the driver cannot read, a
@@ -1008,20 +1015,21 @@ list of keys the allow list's parser read, in the order written, every key but
   not UTF-8 hash differently (and are two remotes to the check that a remote has a `url`).
 - **The template's** `.gitconfig` and `.config/git/config` are still hashed as their bytes, as is
   everything in the template: `accept config` shows their lines.
-- **The baseline's format is 3; the upgrade from 0.2.0** (**Decided** (owner, 2026-12-15, 0.2.1)).
-  A format-2 baseline (0.2.0 or earlier) hashed these configs as bytes, so without an accept
-  request it is refused with `the baseline was recorded by factoryctl 0.2.0 or earlier: run
-  factoryctl accept config <build>`. With one, it is read as strictly as a current baseline and
-  compared as one. A git dir's config that is a file both then and now is moved to format 3 only
-  if its bytes are unchanged: the walk that hashes it as its keys also hashes its bytes (the same
-  read, through the same safe open; never stored in a baseline), and when that equals the hash the
-  format-2 baseline recorded, the config is taken as it is now and named `<path> (rehashed for
-  format 3)`. A config whose bytes changed since keeps its old hash, so it is named `<path>
-  (changed)` like any other change (a change of its mode or owner counts too, and one added or
-  removed is named as usual). Every change is named as against a current baseline, and a staged
-  accept is refused for any change outside the template, a git dir's config included. So after the upgrade, every build's next session waits for `factoryctl accept config
-  <build>`. A format-1 baseline (before plan 3c, its template elsewhere) is replaced by an accept
-  request as no baseline is: `first baseline (replacing a format-1 baseline)`.
+- **The baseline's format is 3; the upgrade from 0.2.0** (**Decided** (owner, 2026-12-15, 0.2.1)). A
+  format-2 baseline (0.2.0 or earlier) hashed these configs as bytes, so without an accept request
+  it is refused with `the baseline was recorded by factoryctl 0.2.0 or earlier: run factoryctl
+  accept config <build>`. With one, it is read as strictly as a current baseline and compared as
+  one. A git dir's config that is a file both then and now is moved to format 3 only if its bytes
+  are unchanged: the walk that hashes it as its keys also hashes its bytes (the same read, through
+  the same safe open; never stored in a baseline), and when that equals the hash the format-2
+  baseline recorded, the config is taken as it is now and named `<path> (rehashed for format 3)`. A
+  config whose bytes changed since keeps its old hash, so it is named `<path> (changed)` like any
+  other change (a change of its mode or owner counts too, and one added or removed is named as
+  usual). Every change is named as against a current baseline, and a staged accept is refused for
+  any change outside the template, a git dir's config included. So after the upgrade, every build's
+  next session waits for `factoryctl accept config <build>`. A format-1 baseline (before plan 3c,
+  its template elsewhere) is replaced by an accept request as no baseline is: `first baseline
+  (replacing a format-1 baseline)`.
 
 #### The repositories in the persistent folders
 

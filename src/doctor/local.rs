@@ -28,6 +28,7 @@ pub fn driver_rows(sys: &Sys, cfg: &BuildConfig, paths: &StatePaths, r: &mut Rep
     reboot(sys, r);
     automatic_reboot(sys, r);
     remotes(sys, cfg, r);
+    checkout_branch(sys, cfg, r);
 }
 
 /// `lstat`: `Ok(None)` only when the path does not exist; any other error is an error.
@@ -723,5 +724,78 @@ fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
                 ),
             );
         }
+    }
+}
+
+/// The branch the checkout's `.git/HEAD` names, read as data: `.git` opened without following a
+/// link, `HEAD` a regular file read with `O_NOFOLLOW`, never git. `Ok(Err(sha))` is a detached
+/// head; the outer `Err` is the text of a check that could not be made.
+fn head_branch(real: &Path, shown: &str) -> Result<Result<String, String>, String> {
+    use nix::errno::Errno;
+    let git_dir = real.parent().unwrap_or(real);
+    let dir = crate::fingerprint::open_source(git_dir).map_err(|e| match e {
+        Errno::ELOOP | Errno::ENOTDIR => format!(
+            "{shown}: its .git is a link or not a folder, and a link is never followed. Replace it with the real .git."
+        ),
+        Errno::ENOENT => format!("{shown} does not exist."),
+        e => format!("{shown} cannot be read: {e}."),
+    })?;
+    let bytes = crate::fingerprint::read_regular_in(&dir, "HEAD", 4096).map_err(|e| {
+        if e.contains("ENOENT") || e.contains("No such file") {
+            format!("{shown} does not exist.")
+        } else if e.contains("ELOOP") || e.contains("symbolic links") {
+            format!("{shown} is a symbolic link, which is never followed. Replace it with the real HEAD.")
+        } else {
+            format!("{shown} is not a regular file, or cannot be read ({e}).")
+        }
+    })?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text.trim_end_matches(['\n', '\r']);
+    if let Some(name) = line.strip_prefix("ref: refs/heads/")
+        && !name.is_empty()
+    {
+        return Ok(Ok(name.to_string()));
+    }
+    if line.len() == 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Err(line[..12].to_string()));
+    }
+    Err(format!(
+        "{shown} is neither a branch nor a commit id, so the branch cannot be known."
+    ))
+}
+
+/// The build's own checkout is on `base_branch`: the tamper check compares it with the base
+/// branch on GitHub, housekeeping fast-forwards it only there, and `setup` clones it there. Read from `.git/HEAD` as data (see [`head_branch`]). The content repositories are
+/// not checked.
+fn checkout_branch(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
+    const NAME: &str = "checkout branch";
+    let shown = cfg.checkout.join(".git/HEAD").display().to_string();
+    let fix = format!(
+        "git -C {} switch {}",
+        cfg.checkout.display(),
+        cfg.base_branch
+    );
+    match head_branch(&sys.at(&shown), &shown) {
+        Err(e) => r.fail(
+            NAME,
+            &format!("{e} Expected the branch {}.", cfg.base_branch),
+        ),
+        Ok(Err(sha)) => r.fail(
+            NAME,
+            &format!(
+                "{} is detached at {sha}, not on {}. Switch it: {fix}",
+                cfg.checkout.display(),
+                cfg.base_branch
+            ),
+        ),
+        Ok(Ok(b)) if b == cfg.base_branch => r.pass(NAME, &format!("on {b}")),
+        Ok(Ok(b)) => r.fail(
+            NAME,
+            &format!(
+                "{} is on {b}, not {}. Switch it: {fix}",
+                cfg.checkout.display(),
+                cfg.base_branch
+            ),
+        ),
     }
 }
