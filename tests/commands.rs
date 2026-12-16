@@ -1372,76 +1372,108 @@ fn status_built_area_without_branch_ok() {
 }
 
 /// An area's state by what GitHub shows of it (0.2.2, #55): an issue alone is "not started".
+#[derive(Clone, Copy)]
+enum Case {
+    IssueOnly,
+    IssueAndBranch,
+    PrBranchDeleted,
+    NeedsDecision,
+    Built,
+    NoIssue,
+}
+
+fn area_case_gh(fx: &Fx, case: Case) -> FakeGh {
+    let mut gh = FakeGh::new();
+    let labels: Vec<&str> = match case {
+        Case::NeedsDecision => vec![&fx.cfg.labels.needs_decision],
+        Case::Built => vec![&fx.cfg.labels.built],
+        _ => vec![],
+    };
+    let issues = match case {
+        Case::NoIssue => json!([]),
+        _ => json!([issue_json(fx, "01", 6, &labels)]),
+    };
+    gh.on(Method::Get, &issues_path(fx), Ok(issues));
+    if matches!(case, Case::Built) {
+        gh.on(
+            Method::Get,
+            &prs_path("closed", "01"),
+            Ok(json!([{"number": 12, "merged_at": "2026-11-22T10:00:00Z"}])),
+        );
+    }
+    let with_pr = matches!(case, Case::PrBranchDeleted);
+    gh.on(
+        Method::Get,
+        &prs_path("open", "01"),
+        Ok(if with_pr {
+            json!([{"number": 14}])
+        } else {
+            json!([])
+        }),
+    );
+    if with_pr {
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/pulls/14"),
+            Ok(json!({
+                "number": 14, "draft": false, "labels": [], "changed_files": 3,
+                "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
+                "base": {"ref": "m39-build"}
+            })),
+        );
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/commits/abc1234def5678/check-runs?per_page=100&page=1"),
+            Ok(json!({"total_count": 1, "check_runs": [
+                {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+            ]})),
+        );
+    }
+    if matches!(case, Case::IssueAndBranch) {
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/branches/m39-area-01"),
+            Ok(json!({"commit": {"sha": "abc1234def5678",
+                "commit": {"committer": {"date": "2026-11-23T09:30:00Z"}}}})),
+        );
+    }
+    gh
+}
+
 #[test]
 fn status_area_states() {
     let fx = status_fx();
-    let pr_gh = |with_pr: bool, with_branch: bool| {
-        let mut gh = FakeGh::new();
-        gh.on(
-            Method::Get,
-            &issues_path(&fx),
-            Ok(json!([issue_json(&fx, "01", 6, &[])])),
-        );
-        gh.on(
-            Method::Get,
-            &prs_path("open", "01"),
-            Ok(if with_pr {
-                json!([{"number": 14}])
-            } else {
-                json!([])
-            }),
-        );
-        if with_pr {
-            gh.on(
-                Method::Get,
-                &format!("{REPO}/pulls/14"),
-                Ok(json!({
-                    "number": 14, "draft": false, "labels": [], "changed_files": 3,
-                    "head": {"sha": "abc1234def5678", "ref": "m39-area-01"},
-                    "base": {"ref": "m39-build"}
-                })),
-            );
-            gh.on(
-                Method::Get,
-                &format!("{REPO}/commits/abc1234def5678/check-runs?per_page=100&page=1"),
-                Ok(json!({"total_count": 1, "check_runs": [
-                    {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
-                ]})),
-            );
-        }
-        if with_branch {
-            gh.on(
-                Method::Get,
-                &format!("{REPO}/branches/m39-area-01"),
-                Ok(json!({"commit": {"sha": "abc1234def5678",
-                    "commit": {"committer": {"date": "2026-11-23T09:30:00Z"}}}})),
-            );
-        }
-        gh
-    };
-    let cases: Vec<(&str, FakeGh, &str, &str)> = vec![
+    let cases = [
+        (Case::IssueOnly, "not_started", "01  not started"),
         (
-            "issue only",
-            pr_gh(false, false),
-            "not_started",
-            "01  not started",
-        ),
-        (
-            "issue and branch",
-            pr_gh(false, true),
+            Case::IssueAndBranch,
             "in_progress",
             "01  in progress: no PR yet; last commit abc1234 at 2026-11-23T09:30:00Z",
         ),
         (
-            "PR, branch deleted",
-            pr_gh(true, false),
+            Case::PrBranchDeleted,
             "in_progress",
             "01  in progress: PR #14, checks passing; no branch yet",
         ),
+        (
+            Case::NeedsDecision,
+            "blocked",
+            "01  blocked: issue #6 needs a decision",
+        ),
+        (Case::Built, "built", "01  built (PR #12)"),
+        (Case::NoIssue, "not_started", "01  not started"),
     ];
-    for (name, gh, state, text) in cases {
+    for (i, (case, state, text)) in cases.into_iter().enumerate() {
         let mut out = Vec::new();
-        status::run(&fx.env(), &gh, "tester", true, PLAIN, &mut out).unwrap();
+        status::run(
+            &fx.env(),
+            &area_case_gh(&fx, case),
+            "tester",
+            true,
+            PLAIN,
+            &mut out,
+        )
+        .unwrap();
         let got: Value = serde_json::from_slice(&out).unwrap();
         let a = got["areas"]
             .as_array()
@@ -1449,17 +1481,19 @@ fn status_area_states() {
             .iter()
             .find(|a| a["area"] == "01")
             .unwrap();
-        assert_eq!(a["state"], state, "{name}: {got}");
+        assert_eq!(a["state"], state, "row {i}: {got}");
         let mut out = Vec::new();
-        // the scripted answers are consumed by the first run: build the same fake again
-        let gh2 = match name {
-            "issue only" => pr_gh(false, false),
-            "issue and branch" => pr_gh(false, true),
-            _ => pr_gh(true, false),
-        };
-        status::run(&fx.env(), &gh2, "tester", false, PLAIN, &mut out).unwrap();
+        status::run(
+            &fx.env(),
+            &area_case_gh(&fx, case),
+            "tester",
+            false,
+            PLAIN,
+            &mut out,
+        )
+        .unwrap();
         let t = string(out);
-        assert!(t.contains(text), "{name}: missing {text:?} in\n{t}");
+        assert!(t.contains(text), "row {i}: missing {text:?} in\n{t}");
     }
 }
 
