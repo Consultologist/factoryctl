@@ -1334,6 +1334,7 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `state` | the driver's state folder and its `logs/` are plain folders `0700`; the files directly in each are `0600`, with no link or special file there; the staged home (`home-next/`) is checked for its own mode only (`0700`: it holds the template's files, with their own modes); other subfolders are not scanned |
 | | `XDG_STATE_HOME` | warning when it is set and `[paths] state` is not under it ([05](05-configuration.md#paths)); under `sudo` the clean environment leaves it unset, so it passes |
 | | `checkout paths` | no link on the path of the checkout or the worktrees folder: they must be real paths ([05](05-configuration.md)) |
+| | `checkout branch` | the build's own checkout is on `base_branch`, read from `.git/HEAD` as data (no git, no link followed); a detached head or another branch fails, naming `git -C <checkout> switch <base_branch>`; the content repositories are not checked (**Decided (owner, 2026-12-16, 0.2.2)**, issue #53) |
 | | `area ids` | no area id git treats as its own (a name ending in `.lock`, one with `..`, or `HEAD`) |
 | | `system folders` | `/usr`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/local` and its `bin`, `lib` and `sbin`, `/opt` and every folder directly in it: root's, not writable by group or others; a link is accepted when it is root's and points within `/usr` (in `/opt`, within `/opt` or `/usr`) (ruling R4: the tamper check accepts links to files there; a whole walk of `/usr` is over 100,000 entries, so a writable folder deeper down is not seen) |
 | | `disk` | warning above 85 % used on the state's or the checkout's file system |
@@ -1483,7 +1484,7 @@ signing key); a test pins that every such block has one.
 | 6 | Git ignores bare repositories | `git system config` |
 | 7 | Claude Code, from Anthropic's apt package (a look for a line already there first; the key installed only if it is Anthropic's one key; the stable channel's line; the newest tested version pinned with `=<version>` and held; never named in `apt install` or `apt upgrade` without `=<version>`; one program for the whole server) | `tools`, `claude version` |
 | 8 | The credentials: tokens and keys | `credentials folder`, `credential files`, `credentials`, `claude token age`, `signing key`, `driver token`, `token owner` |
-| 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `tamper` |
+| 9 | The checkouts, and the driver user's read access | `checkout`, `checkout paths`, `checkout branch`, `tamper` |
 | 10 | The managed settings (before the units, so the socket never opens before the build's settings exist) | `managed settings`, `settings folder`, `session settings` |
 | 11 | The session units (it starts with the read-only check `sysctl kernel.apparmor_restrict_unprivileged_userns`: `= 1` is expected, not proof; no `doctor` row checks it; it never prints a command that changes the setting; [07](07-build-server.md#user-namespaces-stay-restricted)) | `units`, `socket` |
 | 12 | Caches and toolchains, root-owned (left out in the filled form when `read_only_binds` is empty) | not checked: only the build's `[doctor] checks` can |

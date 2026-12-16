@@ -304,7 +304,12 @@ fn checkouts_step(v: &Values) -> Step {
     Step {
         title: "The checkouts, and the driver user's read access".to_string(),
         lines,
-        check: Check::Rows(vec!["checkout", "checkout paths", "tamper"]),
+        check: Check::Rows(vec![
+            "checkout",
+            "checkout paths",
+            "checkout branch",
+            "tamper",
+        ]),
     }
 }
 
