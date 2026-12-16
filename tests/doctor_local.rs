@@ -82,6 +82,10 @@ impl World {
                 &git_config(&format!("git@{alias}:{repo}.git")),
             );
         }
+        w.file(
+            &format!("{}/.git/HEAD", w.cfg.checkout.display()),
+            &format!("ref: refs/heads/{}\n", w.cfg.base_branch),
+        );
         w.dir("/run/user/1001", 0o700);
         w.file("/proc/1/status", "Name: init\n");
         w.dir(&w.paths.dir.to_string_lossy(), 0o700);
@@ -176,6 +180,7 @@ fn healthy_world_passes_every_row() {
         "reboot",
         "automatic reboot",
         "remote",
+        "checkout branch",
     ] {
         assert!(line_of(&out, "✓", name).is_some(), "no ✓ {name} in:\n{out}");
     }
@@ -951,4 +956,48 @@ fn automatic_reboot_unreadable_warns() {
     let (out, failed) = w.rows();
     assert!(!failed, "{out}");
     assert!(line_of(&out, "!", "automatic reboot").is_some(), "{out}");
+}
+
+#[test]
+fn checkout_branch_rows() {
+    let head = |w: &World| format!("{}/.git/HEAD", w.cfg.checkout.display());
+    // On the base branch.
+    let w = World::new();
+    let base = w.cfg.base_branch.clone();
+    let (out, _) = w.rows();
+    assert!(
+        line_of(&out, "✓", "checkout branch").is_some_and(|l| l.contains(&base)),
+        "{out}"
+    );
+    // On another branch.
+    let w = World::new();
+    w.file(&head(&w), "ref: refs/heads/other\n");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    let sw = format!("git -C {} switch {base}", w.cfg.checkout.display());
+    assert_fail(
+        &out,
+        "checkout branch",
+        &[&format!("is on other, not {base}"), &sw],
+    );
+    // Detached.
+    let w = World::new();
+    w.file(&head(&w), "0123456789abcdef0123456789abcdef01234567\n");
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "checkout branch", &["detached at 0123456789ab"]);
+    // A symbolic link.
+    let w = World::new();
+    w.file("/elsewhere/HEAD", &format!("ref: refs/heads/{base}\n"));
+    fs::remove_file(w.at(&head(&w))).unwrap();
+    symlink(w.at("/elsewhere/HEAD"), w.at(&head(&w))).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "checkout branch", &["a symbolic link"]);
+    // Missing.
+    let w = World::new();
+    fs::remove_file(w.at(&head(&w))).unwrap();
+    let (out, failed) = w.rows();
+    assert!(failed, "{out}");
+    assert_fail(&out, "checkout branch", &[".git/HEAD does not exist"]);
 }

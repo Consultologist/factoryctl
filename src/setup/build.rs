@@ -256,8 +256,14 @@ fn checkouts_step(v: &Values) -> Step {
                 shell_quote(&known_q)
             )
         };
+        // The build's own checkout is cloned on the base branch, whatever the remote's default is.
+        let branch = if v.repositories.first() == Some(&k.repository) {
+            format!("--branch {} ", v.q(&v.base))
+        } else {
+            String::new()
+        };
         lines.push(cmd(format!(
-            "sudo -u {b} env {ssh_cmd} git clone git@github.com:{}.git {}",
+            "sudo -u {b} env {ssh_cmd} git clone {branch}git@github.com:{}.git {}",
             v.q(&k.repository),
             v.q(&k.checkout)
         )));
@@ -706,7 +712,7 @@ mod tests {
         );
         assert!(has(
             &s,
-            "git clone git@github.com:<owner>/<repo>.git <checkout>"
+            "git clone --branch <base> git@github.com:<owner>/<repo>.git <checkout>"
         ));
     }
 
@@ -799,6 +805,44 @@ mod tests {
         let got = String::from_utf8(out.stdout).unwrap();
         let want = "ssh\n-i\n/tmp/k\n-o\nIdentitiesOnly=yes\n-o\nStrictHostKeyChecking=yes\n-o\nUserKnownHostsFile=/home/a b'c/.ssh/known_hosts.setup\n";
         assert_eq!(got, want, "{script}");
+    }
+
+    #[test]
+    fn main_clone_names_base_branch() {
+        let v = fixture_values();
+        let s = step9(&v);
+        let clones: Vec<String> = commands(&s)
+            .into_iter()
+            .filter(|c| c.contains("git clone"))
+            .map(|c| c.to_string())
+            .collect();
+        let own = format!("git clone --branch {} git@github.com:", v.q(&v.base));
+        let with: Vec<&String> = clones.iter().filter(|c| c.contains("--branch")).collect();
+        assert_eq!(with.len(), 1, "{clones:?}");
+        assert!(with[0].contains(&own), "{}", with[0]);
+        assert!(with[0].contains(&v.q(&v.repositories[0])), "{}", with[0]);
+        assert!(clones.len() > 1);
+    }
+
+    #[test]
+    fn clone_branch_round_trips_through_sh() {
+        let mut v = fixture_values();
+        v.base = "release/2027".to_string();
+        let s = step9(&v);
+        let clone = commands(&s)
+            .into_iter()
+            .find(|c| c.contains("--branch"))
+            .unwrap()
+            .to_string();
+        let rest = clone.split(" git clone ").nth(1).unwrap().to_string();
+        let script = format!("set -- {rest}; printf '%s\\n' \"$@\"");
+        let out = std::process::Command::new("/usr/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let got = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(&lines[..2], ["--branch", "release/2027"], "{script}");
     }
 
     #[test]
