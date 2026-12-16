@@ -52,7 +52,9 @@ signing key: a project holds no key and no write access to it.
   `/etc/claude-code/managed-settings.json` come through the upgrade unchanged. A fourth container
   installs 0.2.0 (`build-release.sh v0.2.0`), checks the same refusal and (`upgrade_from_0_2_0`) that a
   0.2.0 server's format-2 build config, credentials folder, baseline and build managed settings
-  come through to 0.2.1 unchanged
+  come through to 0.2.1 unchanged. A fifth installs 0.2.1 (`build-release.sh v0.2.1`), checks the same
+  refusal and (`upgrade_from_0_2_1`) that a 0.2.1 server's format-2 build config, credentials folder,
+  format-3 baseline and build managed settings come through to 0.2.2 unchanged
 
 ## Releases
 
@@ -440,3 +442,23 @@ and `doctor`'s `workflow permissions` row warns (`!`) when the token's own permi
 read, so the owner checks it by hand. `setup` prints a `git remote set-url origin
 git@<alias>:<repo>.git` after each clone, and the runbook skeleton adds worktrees with `git
 worktree add --no-track` and pushes with `git push origin HEAD`.
+
+### Upgrading from 0.2.1 to 0.2.2
+
+**Decided** (owner, 2026-12-16, 0.2.2). 0.2.2 changes no config key (`format` stays 2), no unit and
+no baseline format (it stays 3), so there is **no `accept config`** and the root step's baseline
+needs no new record. It adds one `doctor` row, `checkout branch`. With **no build running**:
+
+1. **No build running** ([stop every build](#upgrading-stop-every-build-first)); the `preinst`
+   refuses the upgrade while a `run`, a `session` or an active session unit is found.
+2. `sudo apt update && sudo apt install factoryctl`. `claude-code` stays held at `2.1.330-1`:
+   0.2.2 tests the same single version.
+3. `sudo factoryctl doctor <build>`: every row passes, the new `checkout branch` row among them
+   (the checkout is on the build's `base_branch`). Where GitHub refuses the driver token,
+   `workflow permissions` and `interaction limits` may still warn (`!`): check those as the owner.
+   If `checkout branch` fails, the checkout was cloned on the repository's default branch (what
+   `setup` did before 0.2.2): switch it to `base_branch` as the message says.
+
+Then start the build as usual. Other outputs change, nothing to do: `status` shows an area with no
+branch and no pull request as not started, the log's accepted-baseline line carries the session's
+end time, and `info` and `doctor` leave no `.local/state/gh/` in the current folder.
