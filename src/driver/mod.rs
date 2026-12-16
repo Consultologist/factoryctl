@@ -1078,7 +1078,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     // How long the session took, on the monotonic clock: from just before the call until it
     // returns (Task 11).
     let mut t0 = d.clock.monotonic();
-    let mut result = d.starter.session(&d.cfg.name, area, &rulings, log, &watch);
+    let mut result = d
+        .starter
+        .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
     let mut took = d.clock.monotonic().saturating_sub(t0);
     // Any accept request is spent by the call that just returned, before any retry.
     let mut withdrawn = match spend_request(d, log, &result)? {
@@ -1152,7 +1154,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                     // The rulings of the look just made (B7).
                     let rulings = rulings_of(&run.after.snapshot);
                     t0 = d.clock.monotonic();
-                    result = d.starter.session(&d.cfg.name, area, &rulings, log, &watch);
+                    result = d
+                        .starter
+                        .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
                     took = d.clock.monotonic().saturating_sub(t0);
                     match spend_request(d, log, &result)? {
                         Ok(w) if w.is_empty() => {}
@@ -1325,6 +1329,12 @@ fn result_end(result: &Result<SessionRun, StartError>, log: &Path) -> (i32, Sess
     }
 }
 
+/// The driver's clock, as the session client stamps the root step's `accepted` line with it
+/// (RFC 3339, the format of the events' own times; 0.2.2, #58).
+pub(crate) fn now_text(d: &Driver) -> String {
+    rfc3339(d.clock.now())
+}
+
 /// Spends the accept request after a session call: any request there is now is removed,
 /// whether it was there before the call or written during it, so one request accepts one
 /// change. Its nonce is read before it is removed. The root step accepted, echoing the nonce
@@ -1347,7 +1357,13 @@ fn spend_request(
     };
     match accepted {
         Some(a) if matches!(&request, Ok(Some(r)) if r.nonce == a.nonce) => {
-            emit(d, Event::ConfigAccepted { paths: a.paths })?;
+            emit(
+                d,
+                Event::ConfigAccepted {
+                    paths: a.paths,
+                    received: Some(a.received),
+                },
+            )?;
             // The root step installed the staged copy the request named: it is spent too.
             if let Ok(Some(AcceptRequest {
                 staged: Some(hash), ..

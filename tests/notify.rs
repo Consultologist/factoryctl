@@ -98,6 +98,7 @@ fn notifies_table() {
             "config_accepted",
             Event::ConfigAccepted {
                 paths: ".claude/settings.json".into(),
+                received: None,
             },
             true,
         ),

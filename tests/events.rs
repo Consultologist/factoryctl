@@ -250,6 +250,7 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             "config_accepted",
             Event::ConfigAccepted {
                 paths: ".claude/settings.json".into(),
+                received: None,
             },
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accepted","paths":".claude/settings.json"}"#,
             "2026-11-23 10:15:00Z  build user's configuration accepted as the new baseline: .claude/settings.json",
@@ -563,5 +564,50 @@ fn comment_events() {
         OwnerReason::CommentsChanged
             .advice()
             .contains("accept comments")
+    );
+}
+
+/// 0.2.2 (#58): the line says when the root step recorded the baseline, before the session.
+#[test]
+fn config_accepted_text_names_the_time() {
+    let ev = Event::ConfigAccepted {
+        paths: "checkout/.git/config (rehashed for format 3)".into(),
+        received: Some("2026-12-15T19:31:48Z".into()),
+    };
+    let text = render_text(&env(ev.clone()));
+    assert!(
+        text.ends_with(
+            "build user's configuration accepted as the new baseline before the session \
+             (19:31:48Z): checkout/.git/config (rehashed for format 3)"
+        ),
+        "{text}"
+    );
+    let json = serde_json::to_string(&env(ev.clone())).unwrap();
+    assert!(
+        json.contains(r#""received":"2026-12-15T19:31:48Z""#),
+        "{json}"
+    );
+    let back: Envelope = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.event, ev);
+}
+
+/// An older `driver.log` line has no `received`: it parses and reads as it always did.
+#[test]
+fn config_accepted_old_event_still_renders() {
+    let json = r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"config_accepted","paths":".claude/settings.json"}"#;
+    let back: Envelope = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        back.event,
+        Event::ConfigAccepted {
+            paths: ".claude/settings.json".into(),
+            received: None
+        }
+    );
+    assert!(
+        render_text(&back).ends_with(
+            "build user's configuration accepted as the new baseline: .claude/settings.json"
+        ),
+        "{}",
+        render_text(&back)
     );
 }

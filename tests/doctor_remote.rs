@@ -22,6 +22,7 @@ impl SessionStarter for Fake {
         _: &[Ruling],
         _: &Path,
         _: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         panic!("doctor never starts a session");
     }

@@ -315,7 +315,14 @@ pub enum Event {
     ConfigAcceptRequested {},
     /// The session service's root step accepted the build user's configuration (these paths)
     /// as the new baseline, and the driver removed the request.
-    ConfigAccepted { paths: String },
+    ///
+    /// `received` is when the driver read the root step's reply, which comes before the session
+    /// starts (0.2.2, #58); `None` in lines written by older versions.
+    ConfigAccepted {
+        paths: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received: Option<String>,
+    },
     /// An accept request was there after a session call, but the root step did not use it:
     /// the driver removed it, and `accept config` must be given again.
     ConfigAcceptWithdrawn {},
@@ -499,6 +506,19 @@ fn advice_text(detail: &str, advice: &str) -> String {
     }
 }
 
+/// The time of day of an RFC 3339 time, as `HH:MM:SSZ` in UTC; the text as given when it does
+/// not parse.
+fn clock_part(time: &str) -> String {
+    OffsetDateTime::parse(time, &Rfc3339)
+        .ok()
+        .and_then(|t| {
+            let f =
+                time::format_description::parse_borrowed::<2>("[hour]:[minute]:[second]Z").ok()?;
+            t.to_offset(time::UtcOffset::UTC).format(&f).ok()
+        })
+        .unwrap_or_else(|| time.to_string())
+}
+
 /// One line of text for an event.
 pub fn render_text(e: &Envelope) -> String {
     let when = OffsetDateTime::parse(&e.time, &Rfc3339)
@@ -649,7 +669,17 @@ pub fn render_text(e: &Envelope) -> String {
         Event::ConfigAcceptRequested {} => {
             "build user's configuration accepted, applies at the next session".to_string()
         }
-        Event::ConfigAccepted { paths } => {
+        Event::ConfigAccepted {
+            paths,
+            received: Some(received),
+        } => {
+            format!(
+                "build user's configuration accepted as the new baseline before the session \
+                 ({}): {paths}",
+                clock_part(received)
+            )
+        }
+        Event::ConfigAccepted { paths, .. } => {
             format!("build user's configuration accepted as the new baseline: {paths}")
         }
         Event::ConfigAcceptWithdrawn {} => {

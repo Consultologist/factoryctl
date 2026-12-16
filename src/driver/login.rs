@@ -226,7 +226,9 @@ pub(super) fn login_check(
             return Ok(());
         }
         let watch = || d.clock.interrupted();
-        let answer = d.starter.doctor_watched(&d.cfg.name, &watch);
+        let answer = d
+            .starter
+            .doctor_watched(&d.cfg.name, &watch, &|| super::now_text(d));
         let spent = spend_request(
             d,
             &log,

@@ -2003,7 +2003,9 @@ fn through_driver(reply: &[u8]) -> SessionRun {
     });
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch)
+        .session("m39", "a1", &[], &log, &no_watch, &|| {
+            "2026-12-15T19:31:48Z".to_string()
+        })
         .unwrap();
     handle.join().unwrap();
     run
@@ -2041,7 +2043,8 @@ fn lines_round_trip_through_the_driver() {
             run.accepted,
             Some(Accepted {
                 nonce: NONCE.into(),
-                paths: want.into()
+                paths: want.into(),
+                received: "2026-12-15T19:31:48Z".into(),
             }),
             "{paths:?}"
         );

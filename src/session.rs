@@ -283,11 +283,15 @@ pub struct SessionRun {
 }
 
 /// The root step's `accepted <nonce> <paths>`: the accept request's nonce it echoed, and the
-/// paths it accepted (or `no change`).
+/// paths it accepted (or `no change`), and when it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
     pub nonce: String,
     pub paths: String,
+    /// When the client read the `accepted` line, as the driver's clock gave it (RFC 3339 UTC,
+    /// `YYYY-MM-DDTHH:MM:SSZ`). The root step records the baseline before the session starts,
+    /// so this is when it was recorded, not when the session ended (0.2.2, #58).
+    pub received: String,
 }
 
 /// Why a session call failed.
@@ -310,6 +314,9 @@ impl std::fmt::Display for StartError {
 
 /// Starts work as the build user. `SocketStarter` is the real one; tests script a fake.
 pub trait SessionStarter {
+    /// `now` is the driver's clock as an RFC 3339 time: it stamps the root step's `accepted`
+    /// line when the line is read (0.2.2, #58).
+    ///
     /// Runs one session of `area`, handing it the owner's unread `rulings` (none: the request is
     /// as before 0.2.0), writing its output to `log` as it arrives. `watch` is called at least
     /// every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session is ended
@@ -321,6 +328,7 @@ pub trait SessionStarter {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError>;
     /// The `SO_SNDBUF` a request with rulings gets ([`send_buffer_given`]), for the
     /// `session_started` event; `None` when it cannot be told.
@@ -333,7 +341,12 @@ pub trait SessionStarter {
     /// a pending accept request (the root step's `accepted` line comes back, for the driver to
     /// spend), and `watch` is looked at while it runs: once it gives `Some`, the request is ended
     /// and the call returns `Interrupted`. By default, [`SessionStarter::doctor`], unwatched.
-    fn doctor_watched(&self, build: &str, _watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
+    fn doctor_watched(
+        &self,
+        build: &str,
+        _watch: &dyn Fn() -> Option<Interrupt>,
+        _now: &dyn Fn() -> String,
+    ) -> DoctorRun {
         DoctorRun {
             accepted: None,
             result: self.doctor(build).map_err(DoctorFailure::Failed),
@@ -504,7 +517,7 @@ impl SocketStarter {
             }
             Ok(())
         };
-        let outcome = read_reply(BufReader::new(stream), &mut sink, None)
+        let outcome = read_reply(BufReader::new(stream), &mut sink, None, &String::new)
             .map_err(|e| format!("reading the doctor reply from {}: {e}", self.path.display()))?;
         if let Some(e) = outcome.read_error {
             return Err(match e.kind() {
@@ -553,6 +566,7 @@ impl SocketStarter {
     /// times out is not the end (review B3): what the service sent is still read, so a refusal,
     /// or an accept request the root step acted on, is never lost. Only when the service sent
     /// nothing at all is it `NotConnected`.
+    #[allow(clippy::too_many_arguments)]
     pub fn session_with(
         &self,
         build: &str,
@@ -560,6 +574,7 @@ impl SocketStarter {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
         send: SendOptions,
     ) -> Result<SessionRun, StartError> {
         let request = session_request(build, area, rulings).map_err(StartError::NotConnected)?;
@@ -604,7 +619,7 @@ impl SocketStarter {
             got: Rc::clone(&got),
         });
         if let Some(e) = failed_write {
-            return self.after_failed_write(reader, &got, &hangup, &e, notes, log, watch);
+            return self.after_failed_write(reader, &got, &hangup, &e, notes, log, watch, now);
         }
         // Opened only once connected: an unreachable socket leaves no empty log.
         let mut file = open_log(log)?;
@@ -612,7 +627,7 @@ impl SocketStarter {
         for n in &notes {
             sink(n.as_bytes()).map_err(|e| log_error(log, e))?;
         }
-        let read = read_reply(reader, &mut sink, Some(watch));
+        let read = read_reply(reader, &mut sink, Some(watch), now);
         // Hang up both ways: after an interrupt (or a log that failed mid-session) the session
         // service sees the driver gone and ends the session. A connection the other side has
         // already closed is fine, so the answer is not looked at.
@@ -635,6 +650,7 @@ impl SocketStarter {
         notes: Vec<String>,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         let mut kept = Vec::new();
         let mut sink = |bytes: &[u8]| -> io::Result<()> {
@@ -642,7 +658,7 @@ impl SocketStarter {
             kept.extend_from_slice(&bytes[..bytes.len().min(room)]);
             Ok(())
         };
-        let read = read_reply(reader, &mut sink, Some(watch));
+        let read = read_reply(reader, &mut sink, Some(watch), now);
         let _ = hangup.shutdown(Shutdown::Both);
         if got.get() == 0 {
             return Err(StartError::NotConnected(error.to_string()));
@@ -702,6 +718,7 @@ impl SocketStarter {
         &self,
         build: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
         limit: Duration,
     ) -> DoctorRun {
         let failed = |e: String| DoctorRun {
@@ -752,7 +769,7 @@ impl SocketStarter {
             }
             Ok(())
         };
-        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching));
+        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching), now);
         let _ = hangup.shutdown(Shutdown::Both);
         let outcome = match read {
             Ok(o) => o,
@@ -790,8 +807,17 @@ impl SessionStarter for SocketStarter {
         rulings: &[Ruling],
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        self.session_with(build, area, rulings, log, watch, SendOptions::default())
+        self.session_with(
+            build,
+            area,
+            rulings,
+            log,
+            watch,
+            now,
+            SendOptions::default(),
+        )
     }
 
     fn send_buffer(&self) -> Option<usize> {
@@ -802,8 +828,13 @@ impl SessionStarter for SocketStarter {
         self.doctor_within(build, DOCTOR_TIMEOUT)
     }
 
-    fn doctor_watched(&self, build: &str, watch: &dyn Fn() -> Option<Interrupt>) -> DoctorRun {
-        self.doctor_watched_within(build, watch, DOCTOR_TIMEOUT)
+    fn doctor_watched(
+        &self,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+    ) -> DoctorRun {
+        self.doctor_watched_within(build, watch, now, DOCTOR_TIMEOUT)
     }
 }
 
@@ -837,7 +868,7 @@ enum First {
     Invalid,
 }
 
-fn first_line(line: &[u8]) -> First {
+fn first_line(line: &[u8], now: &dyn Fn() -> String) -> First {
     if line == b"factoryctl: ready\n" {
         First::Ready
     } else if let Some(rest) = control(line, "accepted") {
@@ -846,6 +877,7 @@ fn first_line(line: &[u8]) -> First {
                 First::Accepted(Accepted {
                     nonce: nonce.to_string(),
                     paths: paths.to_string(),
+                    received: now(),
                 })
             }
             _ => First::Invalid,
@@ -879,6 +911,7 @@ fn read_reply<R: BufRead>(
     mut reader: R,
     sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     watch: Option<&dyn Fn() -> Option<Interrupt>>,
+    now: &dyn Fn() -> String,
 ) -> io::Result<ReplyOutcome> {
     // The current line, while it may still be a control line (at most MAX_CONTROL_LINE bytes).
     let mut current: Vec<u8> = Vec::new();
@@ -953,7 +986,7 @@ fn read_reply<R: BufRead>(
             if !streaming {
                 let line = std::mem::take(&mut current);
                 if first.is_none() {
-                    first = Some(first_line(&line));
+                    first = Some(first_line(&line, now));
                 }
                 held = Some(line);
             }

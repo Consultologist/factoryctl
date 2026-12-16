@@ -432,7 +432,7 @@ follow` stay the way to read it as text.
   | `session_wait_ended` | `area`, `why`, `notice_missed` (`true` when the start's notice never went; omitted otherwise). Notified only when the start's was missed |
   | `wait_granted` | `area`, `hours` (written by `grant wait`; same `run` rule; notified) |
   | `config_accept_requested` | none (written by `accept config`; same `run` rule) |
-  | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request) |
+  | `config_accepted` | `paths` (the root step accepted the build user's configuration as the new baseline; the driver removed the request), `received` (when the driver read the root step's reply, which comes before the session starts; the text says "before the session" with that time, and an older line without it reads as it did before; **Decided (owner, 2026-12-16, 0.2.2)**, #58) |
   | `config_accept_withdrawn` | none (an accept request was there after a session, but the root step did not use it; the driver removed it, and `accept config` must be given again) |
   | `comments_updated` | `area`, `ids` (0.2.0: the owner edited these comments; each is an unread ruling until a session reads it; notified once) |
   | `comments_accepted` | `area`, `ids` (written by `accept comments`: the comment ids, deletion event ids and issue numbers, `#<n>`, it accepted; ids only, never text) |
@@ -517,7 +517,7 @@ records the new baseline before it replies, so by then the change is accepted: t
 paths it accepted, for an accept request the driver did not give, and the owner must check them.
 After
 every session the driver removes any request: used ones are logged as `config_accepted`, unused ones
-are withdrawn (`config_accept_withdrawn`, notified) and must be given again. So one request accepts
+are withdrawn (`config_accept_withdrawn`, notified) and must be given again. The log line for a used one carries the time the root step recorded the baseline, which is before the session starts (not the time the session ended), though the line itself is written after the session, where the log's order keeps it (**Decided (owner, 2026-12-16, 0.2.2)**, #58). So one request accepts
 at most one change: run `accept config` again. `accept config` is refused while a session runs; a request the root step did not use (for example one given in the moment a session started) is withdrawn when the session ends, and the withdrawal is notified. A session runs when `driver.json` shows
 one and a driver holds the run lock; `accept config` then prints what to do and exits 1, writing
 nothing (a `driver.json` that cannot be read under the lock is refused too).
