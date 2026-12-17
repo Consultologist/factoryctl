@@ -200,6 +200,13 @@ pub(super) fn after_failure(
     }
 }
 
+/// Gives `area`'s last session back in `c`, and in the record of the plan it was given, which is saved
+/// here, before `c` is.
+fn give_back(d: &Driver, c: &mut Counts, area: &str) -> Result<(), StateError> {
+    c.refund_session(area);
+    super::plan::give_back(d, area, c.used(area))
+}
+
 /// One update of `sessions.toml`: the session given back when `uncounted`, and `charge`
 /// minutes charged to the area's waits (at most what is left). What was left before, and after.
 fn settle(d: &Driver, area: &str, uncounted: bool, charge: u64) -> Result<(u64, u64), StateError> {
@@ -207,7 +214,7 @@ fn settle(d: &Driver, area: &str, uncounted: bool, charge: u64) -> Result<(u64, 
     Counts::update(d.paths, |c| {
         let before = c.wait_left(area, cap);
         if uncounted {
-            c.refund_session(area);
+            give_back(d, c, area)?;
         }
         let charge = charge.min(before);
         c.charge_wait(area, u32::try_from(charge).unwrap_or(u32::MAX));
@@ -286,7 +293,7 @@ fn wait_out(
     let settled = Counts::update(d.paths, |c| {
         let before = c.wait_left(area, cap);
         if w.uncounted {
-            c.refund_session(area);
+            give_back(d, c, area)?;
         }
         let fits = w.minutes <= before;
         // Every session given back is charged a slice, even when the run then stops.

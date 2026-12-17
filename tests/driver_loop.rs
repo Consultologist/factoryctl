@@ -9687,3 +9687,152 @@ fn an_unreadable_plans_record_never_merges() {
         }
     }
 }
+
+/// `plans.json` says that area 07's session 1, the only one counted, was given the approved plan and
+/// read it.
+fn plan_read_by_session_1(w: &World) {
+    count_sessions(w, 1);
+    let mut record = PlansRecord::default();
+    let plans = AreaPlans {
+        given: Some(plan_sha()),
+        read: Some(plan_sha()),
+        session: 1,
+        ..Default::default()
+    };
+    record.areas.insert("07".into(), plans);
+    record.save(&w.paths).unwrap();
+}
+
+/// A plan read once, replaced for a session that failed, then put back: the old receipt does not count,
+/// though the next session is given it again and fails too. The area merges once a session read it.
+#[test]
+fn a_plan_put_back_must_be_read_again() {
+    let (mut w, _) = planned(false, 1);
+    plan_read_by_session_1(&w);
+    for (text, sessions) in [("plan A", 2), (PLAN_TEXT, 3)] {
+        replace_plan(&mut w, text, false, sessions);
+        let gh = green_pr(&w, vec![vec![]]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &[]);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert!(!merged(&gh.calls()), "{text}: merged unread");
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{text}");
+        assert_eq!(starter.calls().len(), 1, "{text}");
+    }
+    assert_eq!(wait_reasons(&w), ["plan_unread"; 4]);
+
+    w.cfg.sessions.max_sessions = 4;
+    let right = plan_receipt(200, HEAD, "none", &plan_sha());
+    let gh = green_pr(&w, vec![vec![], vec![right]]);
+    let got = run_keep(&w, &gh, &finishing(1), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert!(merged(&gh.calls()));
+}
+
+/// As above, but the driver died once it had recorded that session 3 is given the plan put back, and
+/// before it counted it: no session had it, and the gate waits.
+#[test]
+fn a_plan_put_back_and_never_given_is_unread() {
+    let (w, _) = planned(false, 2);
+    count_sessions(&w, 2);
+    let mut record = PlansRecord::default();
+    let had_another = AreaPlans {
+        given: Some("plan A's".into()),
+        read: Some(plan_sha()),
+        replaced: true,
+        session: 2,
+        ..Default::default()
+    };
+    let given = had_another.after_giving(&plan_sha(), true, 3);
+    record.areas.insert("07".into(), given);
+    record.save(&w.paths).unwrap();
+    let gh = green_pr(&w, vec![vec![]]);
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert!(!merged(&gh.calls()), "merged unread");
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(wait_reasons(&w), ["plan_unread"]);
+}
+
+/// A session given back, by a wait or by a stop, then one under `plans_by = "session"`: back to
+/// `"owner"` with the plan read before, that one's work is not merged on the old receipt, and the next
+/// session is told.
+#[test]
+fn a_session_given_back_hides_none_without_a_plan() {
+    let mut wrong = Vec::new();
+    for (name, why) in [
+        ("a usage limit", RunEndReason::WaitUsedUp),
+        ("an account error", RunEndReason::Owner),
+    ] {
+        let (mut w, gh) = planned(false, 9);
+        plan_read_by_session_1(&w);
+        let cap = std::mem::replace(&mut w.cfg.sessions.limit_wait_hours, 1);
+        // A wait longer than the cap: the session is given back, and the run ends.
+        let lines = match why {
+            RunEndReason::WaitUsedUp => {
+                limit(false, Some(w.clock.now().unix_timestamp() + 3 * 3600))
+            }
+            _ => failing(false, None, "billing_error"),
+        };
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &lines);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got.reason, why, "{name}");
+        assert_eq!(used(&w, "07"), 1, "{name}: given back");
+
+        // Later, so that no run writes to the log of another.
+        w.clock.advance(HOUR);
+        w.cfg.sessions.limit_wait_hours = cap;
+        let owners = std::mem::replace(&mut w.cfg.areas.plans, Plans::BySession);
+        w.cfg.sessions.max_sessions = 2;
+        run(&w, no_issue(&w), &finishing(1), &Parts::good(), None);
+        assert_eq!(used(&w, "07"), 2, "{name}");
+
+        w.clock.advance(HOUR);
+        w.cfg.areas.plans = owners;
+        w.cfg.sessions.max_sessions = 3;
+        let gh = green_pr(&w, vec![vec![]]);
+        let starter = FakeStarter::new();
+        starter.push_session(exited(1), &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        if merged(&gh.calls()) || told(&starter) != [true] {
+            let merged = merged(&gh.calls());
+            wrong.push(format!(
+                "{name}: merged {merged}, told {:?}",
+                told(&starter)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A give-back that cannot save the plan's record gives nothing back, and the run stops for the owner.
+/// With `plans_by = "session"` the record is not looked at.
+#[test]
+fn a_give_back_needs_the_plans_record() {
+    for by_session in [false, true] {
+        let (mut w, gh) = planned(false, 1);
+        if by_session {
+            w.cfg.areas.plans = Plans::BySession;
+        }
+        let lines = failing(false, None, "billing_error");
+        let mut starter = Watching::new(&w.paths);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        starter.inner.push_session(exited(1), &lines);
+        starter.on_call = vec![(1, |p| std::fs::write(p.plans(), "{").unwrap())];
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        let (reason, detail) = owner_event(&w);
+        if by_session {
+            assert_eq!(reason, OwnerReason::ClaudeAccount);
+            assert_eq!(used(&w, "07"), 0);
+        } else {
+            assert_eq!(reason, OwnerReason::Config);
+            assert!(
+                detail.contains("plans.json") && detail.contains("nothing was given back"),
+                "{detail}"
+            );
+            assert_eq!(used(&w, "07"), 1);
+        }
+    }
+}

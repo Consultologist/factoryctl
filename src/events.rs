@@ -173,8 +173,8 @@ impl OwnerReason {
             }
             OwnerReason::NoReceipt => {
                 "Two finished sessions in a row left no valid receipt for your unread rulings or the \
-                 area's approved plan: read their logs (`factoryctl watch`, the session logs) to see why (often a runbook or \
-                 prompt step not followed), then run the build again."
+                 area's approved plan: read their logs (`factoryctl watch`, the session logs) to \
+                 see why (often a runbook or prompt step not followed), then run the build again."
             }
             OwnerReason::IssueAmbiguous => {
                 "More than one issue is the area's: close or retitle all but one, then run the \

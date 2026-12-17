@@ -4523,7 +4523,9 @@ fn prompt_with_a_plan() {
         (
             "| .id'`). Then stop.",
             "| .id'`), or none if there are none, and <sha256> is the plan's `sha256` in the JSON \
-             after this prompt. Then stop.",
+             after this prompt. This build asks for this receipt at the end of every session, with or \
+             without comments by owner: it is not one that the runbook's rule about receipts \
+             forbids. Then stop.",
         ),
     ] {
         assert_eq!(before.matches(today).count(), 1, "{today}");

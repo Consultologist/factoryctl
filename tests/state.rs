@@ -529,31 +529,38 @@ fn plan_replaced_table() {
     }
 }
 
-/// When the config's plan B counts as read: it is the one last read, and it replaces none.
+/// When the config's plan B counts as read: it is the one last read, it replaces none, and no session
+/// was given one that replaced another since (`replaced`), whatever else holds.
 #[test]
 fn plan_read_table() {
     let (a, b) = (Some(PLAN_A), Some(PLAN_B));
-    // (given, read, the session it was given to, sessions counted, whether plan B is read)
-    for (given, read, session, sessions, want) in [
-        (None, None, 0, 0, false),
-        (b, None, 1, 1, false),
-        (b, a, 2, 2, false),
-        (b, b, 1, 1, true),
-        // A later session was given back.
-        (b, b, 2, 1, true),
+    // (given, read, the session it was given to, sessions counted, whether plan B is read with
+    // `replaced` false and with it true)
+    for (given, read, session, sessions, replaced, want) in [
+        (None, None, 0, 0, [false, false]),
+        (b, None, 1, 1, [false, false]),
+        (b, a, 2, 2, [false, false]),
+        (b, b, 1, 1, [true, false]),
+        // Given again to a session not counted yet.
+        (b, b, 2, 1, [true, false]),
         // Read, then replaced by A for a session that read nothing, then put back.
-        (a, b, 2, 2, false),
+        (a, b, 2, 2, [false, false]),
         // Read, then sessions without an approved plan.
-        (b, b, 1, 2, false),
-    ] {
+        (b, b, 1, 2, [false, false]),
+    ]
+    .into_iter()
+    .flat_map(|(g, r, n, s, [no, yes])| [(g, r, n, s, false, no), (g, r, n, s, true, yes)])
+    {
         let record = AreaPlans {
             given: given.map(str::to_string),
             read: read.map(str::to_string),
             accepted: None,
-            replaced: true,
+            replaced,
             session,
         };
-        let name = format!("given {given:?} to {session}, read {read:?}, {sessions} sessions");
+        let name = format!(
+            "given {given:?} to {session}, read {read:?}, {sessions} sessions, replaced {replaced}"
+        );
         assert_eq!(record.is_read(PLAN_B, sessions), want, "{name}");
         // Reading it changes that and `replaced`, and nothing else.
         let after = record.after_reading(PLAN_B);

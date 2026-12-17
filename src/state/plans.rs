@@ -32,7 +32,8 @@ pub struct AreaPlans {
     /// read it yet: each session is told so until one has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaced: bool,
-    /// The number of the session `given` was last given to. With more sessions counted than this,
+    /// The number of the session `given` was last given to, lowered when that session is given back, so
+    /// that the next one to take its number is not mistaken for it. With more sessions counted than this,
     /// some ran without an approved plan in between (`plans_by = "session"`).
     #[serde(default)]
     pub session: u32,
@@ -68,11 +69,14 @@ impl AreaPlans {
         })
     }
 
-    /// Whether a session read `now`, the plan in the config: it is the one last read, and it does not
-    /// count as replacing another ([`AreaPlans::replaced_by`]). A plan read once, replaced, then put
-    /// back must be read again, since sessions worked with another, or may have, in between.
+    /// Whether a session read `now`, the plan in the config: it is the one last read, it does not count
+    /// as replacing another ([`AreaPlans::replaced_by`]), and no plan given since is still unread
+    /// (`replaced`). A plan read once, replaced, then put back must be read again, also once it was
+    /// given again, since sessions worked with another, or may have, in between.
     pub fn is_read(&self, now: &str, sessions: u32) -> bool {
-        self.read.as_deref() == Some(now) && self.replaced_by(now, sessions).is_none()
+        !self.replaced
+            && self.read.as_deref() == Some(now)
+            && self.replaced_by(now, sessions).is_none()
     }
 
     /// The record once a session that finished left a right receipt for the plan `sha256`.

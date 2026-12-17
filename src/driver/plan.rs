@@ -274,6 +274,22 @@ pub(super) fn mark_read(paths: &StatePaths, area: &str, sha256: &str) -> Result<
     record.save(paths)
 }
 
+/// `area` has `sessions` sessions counted once its last one is given back: the plan given to that one
+/// counts as given to the session before it, so a later session that takes its number without an
+/// approved plan is still seen. Called before the lower count is saved: after a crash in between, the
+/// plan looks replaced, never read. Nothing with `plans_by = "session"`.
+pub(super) fn give_back(d: &Driver, area: &str, sessions: u32) -> Result<(), StateError> {
+    if d.cfg.areas.plans == Plans::BySession {
+        return Ok(());
+    }
+    let mut record = PlansRecord::load(d.paths)?;
+    match record.areas.get_mut(area) {
+        Some(plans) if plans.session > sessions => plans.session = sessions,
+        _ => return Ok(()),
+    }
+    record.save(d.paths)
+}
+
 /// Puts back `area`'s record as [`give`] found it, for a session that is not counted after all: the
 /// next one is then still told that the plan was replaced. A failure is only printed, since the run
 /// stops already.

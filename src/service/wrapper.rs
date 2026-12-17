@@ -465,14 +465,20 @@ pub fn check_request(
 /// plan's SHA-256, which it finds in that JSON.
 pub fn prompt(cfg: &BuildConfig, area: &str, body: &Body) -> String {
     // The words of the receipt's sentence that a session with an approved plan is given otherwise.
+    // Runbooks made from 0.2.x's skeleton say never to post a receipt without a comment by the owner,
+    // and the runbook ranks above the prompt, so the prompt says that this one is not meant.
     let (then, on, plan, ids_end) = match &body.plan {
-        None => ("Then", "that issue", "", ""),
+        None => ("Then", "that issue", "", String::new()),
         Some(_) => (
             "Then, whether or not there are any",
             "the area's issue",
             " plan <sha256>",
-            ", or none if there are none, and <sha256> is the plan's `sha256` in the JSON after this \
-             prompt",
+            format!(
+                ", or none if there are none, and <sha256> is the plan's `sha256` in the JSON after \
+                 this prompt. This build asks for this receipt at the end of every session, with or \
+                 without comments by {}: it is not one that the runbook's rule about receipts forbids",
+                cfg.gate.owner
+            ),
         ),
     };
     let mut text = format!(
