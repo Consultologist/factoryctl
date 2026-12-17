@@ -10,6 +10,7 @@ use factoryctl::commands::add_helper::{Answer, Ask, Held, Names, hold};
 use factoryctl::config::{Plans, parse_build};
 use factoryctl::fingerprint::sha256_hex;
 use factoryctl::init::install::{Confirm, Installed, Target};
+use factoryctl::session::{Body, SentPlan};
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
@@ -628,6 +629,65 @@ fn the_same_plan_again_leaves_the_file() {
         assert!(!out.contains("[y/N]"), "{out}");
         w.untouched(&config);
         assert_eq!(fs::metadata(w.file()).unwrap().ino(), ino);
+    }
+}
+
+/// `add plan` measures the request the driver sends (#91), with the plan replaced and no rulings:
+/// at the limit it is taken, one byte over is refused with both sizes. With less than 32768 bytes
+/// left, it says how much the rulings have.
+#[test]
+fn plan_measured_as_the_request() {
+    let body = |len: usize| Body {
+        plan: Some(SentPlan {
+            path: PLAN.into(),
+            sha256: "0".repeat(64),
+            text: "x".repeat(len),
+            changed: true,
+        }),
+        rulings: vec![],
+    };
+    let full = 131072 - serde_json::to_vec(&body(0)).unwrap().len();
+    let says = |len: usize| Answer::Plan {
+        commit: COMMIT.into(),
+        text: "x".repeat(len),
+    };
+    let w = World::new(&owners(""));
+    let before = w.text();
+    let over = body(full + 1);
+    w.refuses(
+        &plan("02", PLAN),
+        &says(full + 1),
+        &format!(
+            "{} bytes of JSON",
+            serde_json::to_vec(&over.plan).unwrap().len()
+        ),
+    );
+    w.refuses(&plan("02", PLAN), &says(full + 1), "rulings 2,");
+    w.refuses(&plan("02", PLAN), &says(full + 1), "131072");
+    for (len, left) in [
+        (full, Some(0)),
+        (full - 32767, Some(32767)),
+        (full - 32768, None),
+    ] {
+        w.write(&before);
+        let (r, out) = w.run(&plan("02", PLAN), &says(len), "y\n");
+        assert_eq!(r, Ok(Installed::Written), "{out}");
+        match left {
+            Some(left) => has(
+                &out,
+                &[&format!("leaves {left} of the 131072 bytes"), "rulings"],
+            ),
+            None => assert!(!out.contains("131072"), "{out}"),
+        }
+        assert!(!out.contains("xxxx"), "the plan's text was printed");
+    }
+    // Said again for the plan the area already has.
+    let says = says(full - 1);
+    w.write(&before);
+    for want in [Installed::Written, Installed::Unchanged] {
+        let (r, out) = w.run(&plan("02", PLAN), &says, "y\n");
+        assert_eq!(r, Ok(want));
+        has(&out, &["leaves 1 of the 131072 bytes"]);
     }
 }
 

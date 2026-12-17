@@ -41,9 +41,9 @@ use crate::github::area::area_branch;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{
-    Accepted, Interrupt, MAX_RULINGS_BODY, Ruling, SessionEnd, SessionReply, SessionRun,
-    SessionStarter, SessionStop, StartError, UpdateRun, Updated, reason_of, session_end,
-    session_request, socket_path,
+    Accepted, Body, Interrupt, Ruling, SessionEnd, SessionReply, SessionRun, SessionStarter,
+    SessionStop, StartError, UpdateRun, Updated, reason_of, session_end, session_request,
+    socket_path,
 };
 use crate::state::after::{self, AfterSession, Snapshot};
 use crate::state::{
@@ -789,7 +789,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     };
     // Every check that can stop comes before the save below: the rulings too long to send
     // (0.2.0, Task 16), then Task 11 its cap check.
-    if let Err(why) = rulings_fit(&snapshot) {
+    if let Err(why) = request_fits(d, area, &snapshot) {
         return owner(d, area, OwnerReason::RulingsTooLong, why);
     }
     // The area's waiting on limits, outages and sign-in retries (Task 11): with nothing left, no
@@ -888,21 +888,26 @@ pub fn rulings_of(snapshot: &Snapshot) -> Vec<Ruling> {
     rulings
 }
 
-/// The body of `snapshot`'s unread rulings fits a session request (at most
-/// [`MAX_RULINGS_BODY`] bytes): nothing is ever cut. Otherwise why, naming the ids and the size,
-/// never the text.
-fn rulings_fit(snapshot: &Snapshot) -> Result<(), String> {
-    let rulings = rulings_of(snapshot);
-    let body = crate::session::rulings_body(&rulings)?;
-    if body.len() <= MAX_RULINGS_BODY {
-        return Ok(());
+/// What the session is handed with its request: `snapshot`'s unread rulings.
+fn body_of(snapshot: &Snapshot) -> Body {
+    Body {
+        plan: None,
+        rulings: rulings_of(snapshot),
     }
-    let ids: Vec<String> = rulings.iter().map(|r| r.id.to_string()).collect();
+}
+
+/// The request of `area`'s session can be sent ([`session_request`]): nothing is ever cut.
+/// Otherwise why, naming the rulings' ids and the sizes, never a text.
+fn request_fits(d: &Driver, area: &str, snapshot: &Snapshot) -> Result<(), String> {
+    let body = body_of(snapshot);
+    let Err(too_long) = session_request(&d.cfg.name, area, &body) else {
+        return Ok(());
+    };
+    let ids: Vec<String> = body.rulings.iter().map(|r| r.id.to_string()).collect();
     Err(format!(
-        "the unread rulings on the area's issue (comments {}) make {} bytes of JSON, over the \
-         {MAX_RULINGS_BODY} a session request takes; nothing is cut, so no session starts",
-        ids.join(", "),
-        body.len()
+        "the unread rulings on the area's issue (comments {}) cannot be sent: {too_long}; nothing \
+         is cut, so no session starts",
+        ids.join(", ")
     ))
 }
 
@@ -936,13 +941,13 @@ fn announced(
         unsaved(d.paths);
         return owner(d, area, OwnerReason::Config, e.to_string());
     }
-    // 6. session_started, with the request's size and the send buffer when rulings go with it
+    // 6. session_started, with the request's size and the send buffer when it has a body
     // (R3-10): a buffer smaller than the request is seen here.
-    let rulings = rulings_of(&run.after.snapshot);
-    let (request_bytes, send_buffer) = if rulings.is_empty() {
+    let body = body_of(&run.after.snapshot);
+    let (request_bytes, send_buffer) = if body.is_empty() {
         (None, None)
     } else {
-        let size = session_request(&d.cfg.name, area, &rulings)
+        let size = session_request(&d.cfg.name, area, &body)
             .map(|r| r.len() as u64)
             .ok();
         (size, d.starter.send_buffer().map(|b| b as u64))
@@ -1059,7 +1064,7 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
                     format!("the snapshot before the session cannot be saved: {e}"),
                 )));
             }
-            if let Err(why) = rulings_fit(&run.after.snapshot) {
+            if let Err(why) = request_fits(d, &area, &run.after.snapshot) {
                 return Ok(Retry::Owner((area, OwnerReason::RulingsTooLong, why)));
             }
             Ok(Retry::Go)
@@ -1086,13 +1091,13 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
     // The session watches the same as every wait: a signal, or the stop file saying `abort`.
     let watch = || d.clock.interrupted();
     // The owner's unread rulings go with the request, from the snapshot just saved.
-    let rulings = rulings_of(&run.after.snapshot);
+    let body = body_of(&run.after.snapshot);
     // How long the session took, on the monotonic clock: from just before the call until it
     // returns (Task 11).
     let mut t0 = d.clock.monotonic();
     let mut result = d
         .starter
-        .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
+        .session(&d.cfg.name, area, &body, log, &watch, &|| now_text(d));
     let mut took = d.clock.monotonic().saturating_sub(t0);
     // Any accept request is spent by the call that just returned, before any retry.
     let mut withdrawn = match spend_request(d, log, accepted_in(&result))? {
@@ -1164,11 +1169,11 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                 }
                 Retry::Go => {
                     // The rulings of the look just made (B7).
-                    let rulings = rulings_of(&run.after.snapshot);
+                    let body = body_of(&run.after.snapshot);
                     t0 = d.clock.monotonic();
                     result = d
                         .starter
-                        .session(&d.cfg.name, area, &rulings, log, &watch, &|| now_text(d));
+                        .session(&d.cfg.name, area, &body, log, &watch, &|| now_text(d));
                     took = d.clock.monotonic().saturating_sub(t0);
                     match spend_request(d, log, accepted_in(&result))? {
                         Ok(w) if w.is_empty() => {}

@@ -3,6 +3,7 @@ mod common;
 use common::no_watch;
 
 use factoryctl::events::SessionEndReason;
+use factoryctl::fingerprint::sha256_hex;
 use factoryctl::session::*;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -34,7 +35,7 @@ fn session_with(reply: &[u8]) -> (SessionRun, Vec<u8>) {
     let (path, handle) = serve(t.path(), reply);
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     let logged = fs::read(&log).unwrap_or_default();
@@ -67,7 +68,7 @@ fn request_line_exact() {
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("log.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(handle.join().unwrap(), "session m39 a1\n");
 
@@ -93,7 +94,7 @@ fn request_words_checked_before_connecting() {
     ] {
         // Refused before anything is sent: no session ran.
         match starter
-            .session(build, area, &[], &log, &no_watch, &fixed_now)
+            .session(build, area, &Body::default(), &log, &no_watch, &fixed_now)
             .unwrap_err()
         {
             StartError::NotConnected(err) => {
@@ -388,7 +389,7 @@ fn session_reset_after(reply: &'static [u8]) -> (SessionRun, String) {
     });
     let log = t.path().join("log.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     (run, fs::read_to_string(&log).unwrap_or_default())
@@ -428,7 +429,7 @@ fn socket_missing() {
     let starter = SocketStarter { path: path.clone() };
     let log = t.path().join("log.jsonl");
     match starter
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap_err()
     {
         StartError::NotConnected(err) => {
@@ -1139,12 +1140,12 @@ fn fake_starter_scripts_and_records() {
     fake.push_doctor(Ok((vec!["ok".into()], 0)));
     let log = t.path().join("log.jsonl");
     let run = fake
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     assert_eq!(fs::read_to_string(&log).unwrap(), "{\"type\":\"result\"}\n");
     assert!(
-        fake.session("m39", "a2", &[], &log, &no_watch, &fixed_now)
+        fake.session("m39", "a2", &Body::default(), &log, &no_watch, &fixed_now)
             .is_err()
     );
     assert_eq!(fake.doctor("m39").unwrap(), (vec!["ok".to_string()], 0));
@@ -1164,7 +1165,14 @@ fn failure_after_connect_is_after_connect() {
     let t = tempfile::tempdir().unwrap();
     let (path, handle) = serve(t.path(), &ready(b"factoryctl: exit 0\n"));
     let log = t.path().join("no-such-folder").join("log.jsonl");
-    match (SocketStarter { path }).session("m39", "a1", &[], &log, &no_watch, &fixed_now) {
+    match (SocketStarter { path }).session(
+        "m39",
+        "a1",
+        &Body::default(),
+        &log,
+        &no_watch,
+        &fixed_now,
+    ) {
         Err(StartError::AfterConnect(e)) => assert!(e.contains("session log"), "{e}"),
         other => panic!("want AfterConnect, got {other:?}"),
     }
@@ -1256,7 +1264,7 @@ fn session_log_created_0600() {
     let (path, handle) = serve(t.path(), &ready(b"out\nfactoryctl: exit 0\n"));
     let log = t.path().join("area-a1.jsonl");
     SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &fixed_now)
         .unwrap();
     handle.join().unwrap();
     assert_eq!(
@@ -1327,7 +1335,7 @@ fn watch_ends_a_silent_session() {
     };
     let started = std::time::Instant::now();
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &watch, &fixed_now)
+        .session("m39", "a1", &Body::default(), &log, &watch, &fixed_now)
         .unwrap();
     let took = started.elapsed();
     assert_eq!(run.reply, SessionReply::Interrupted(Interrupt::Abort));
@@ -1399,7 +1407,8 @@ fn watch_ends_a_chatty_session() {
             Some(Interrupt::Abort)
         };
         let started = Instant::now();
-        let run = SocketStarter { path }.session("m39", "a1", &[], &log, &watch, &fixed_now);
+        let run =
+            SocketStarter { path }.session("m39", "a1", &Body::default(), &log, &watch, &fixed_now);
         let _ = tx.send((run, started.elapsed(), calls.load(Ordering::SeqCst)));
     });
     let (run, took, calls) = rx
@@ -1428,14 +1437,19 @@ fn rl(id: u64, text: &str) -> Ruling {
     }
 }
 
-/// The request with rulings is the line, then exactly the body's bytes: what the service reads
-/// is the JSON of the rulings, by the length the line gives, whatever the text holds.
-#[test]
-fn rulings_request_framed() {
-    let rulings = [
-        rl(3, "a\nsession m39 a1\nfactoryctl: exit 0"),
-        rl(7, "\"é\""),
-    ];
+/// A plan as the driver sends it, its hash the text's.
+fn sent_plan(text: &str, changed: bool) -> SentPlan {
+    SentPlan {
+        path: "docs/plans/area-a1.md".into(),
+        sha256: sha256_hex(text.as_bytes()),
+        text: text.into(),
+        changed,
+    }
+}
+
+/// Sends `body` to a service that reads the line and then as many bytes as it announces: the line,
+/// those bytes, and the session's log.
+fn sent(body: &Body) -> (String, Vec<u8>, String) {
     let t = tempfile::tempdir().unwrap();
     let path = t.path().join("session-m39.sock");
     let listener = UnixListener::bind(&path).unwrap();
@@ -1455,40 +1469,136 @@ fn rulings_request_framed() {
     });
     let log = t.path().join("log");
     let run = SocketStarter { path }
-        .session("m39", "a1", &rulings, &log, &no_watch, &fixed_now)
+        .session("m39", "a1", body, &log, &no_watch, &fixed_now)
         .unwrap();
     assert_eq!(run.reply, SessionReply::Exited(0));
     let (line, body) = handle.join().unwrap();
-    let want = rulings_body(&rulings).unwrap();
-    assert_eq!(line, format!("session m39 a1 rulings {}\n", want.len()));
-    assert_eq!(body, want);
-    let back: Vec<Ruling> = serde_json::from_slice(&body).unwrap();
-    assert_eq!(back, rulings);
-    // The log never holds the text.
-    assert!(!String::from_utf8_lossy(&fs::read(&log).unwrap()).contains("session m39 a1"));
+    (line, body, fs::read_to_string(&log).unwrap())
 }
 
-/// Rulings whose body would be over the limit are never sent, nor cut.
+/// The request is the line, then exactly the bytes it announces: one JSON object, with `plan` only
+/// when there is one and `rulings` always, whatever the texts hold.
 #[test]
-fn rulings_over_the_limit_never_sent() {
-    let text = "x".repeat(MAX_RULINGS_BODY);
-    let got = session_request("m39", "a1", &[rl(1, &text)]);
-    assert!(got.is_err_and(|e| e.contains("131072") && !e.contains("xxxx")));
+fn body_request_framed() {
+    let plan = sent_plan("# Plan\nsession m39 a1\n\"\u{e9}\"\n", true);
+    let rulings = vec![
+        rl(3, "a\nsession m39 a1\nfactoryctl: exit 0"),
+        rl(7, "\"\u{e9}\""),
+    ];
+    let plan_json = format!(
+        r##"{{"path":"docs/plans/area-a1.md","sha256":"{}","text":"# Plan\nsession m39 a1\n\"é\"\n","changed":true}}"##,
+        plan.sha256
+    );
+    let rulings_json =
+        r#"[{"id":3,"text":"a\nsession m39 a1\nfactoryctl: exit 0"},{"id":7,"text":"\"é\""}]"#;
+    for (plan, rulings, want) in [
+        (
+            Some(plan.clone()),
+            vec![],
+            format!(r#"{{"plan":{plan_json},"rulings":[]}}"#),
+        ),
+        (
+            None,
+            rulings.clone(),
+            format!(r#"{{"rulings":{rulings_json}}}"#),
+        ),
+        (
+            Some(plan),
+            rulings,
+            format!(r#"{{"plan":{plan_json},"rulings":{rulings_json}}}"#),
+        ),
+    ] {
+        let body = Body { plan, rulings };
+        let (line, got, log) = sent(&body);
+        assert_eq!(String::from_utf8(got.clone()).unwrap(), want);
+        assert_eq!(line, format!("session m39 a1 body {}\n", want.len()));
+        assert_eq!(serde_json::from_slice::<Body>(&got).unwrap(), body);
+        // The log never holds the texts.
+        assert!(!log.contains("session m39 a1"), "{log}");
+    }
+}
+
+/// A body at the limit is sent whole; one byte over is `TooLong` with both sizes, never sent nor
+/// cut, and quotes neither text.
+#[test]
+fn body_over_the_limit_never_sent() {
+    let body = |len: usize| Body {
+        plan: Some(sent_plan(&"p".repeat(len), false)),
+        rulings: vec![rl(1, "rrrr")],
+    };
+    let around = serde_json::to_vec(&body(0)).unwrap().len();
+    let full = MAX_BODY - around;
+    let request = session_request("m39", "a1", &body(full)).unwrap();
+    assert!(request.starts_with("session m39 a1 body 131072\n{"));
+
+    let over = body(full + 1);
+    let rulings = r#"[{"id":1,"text":"rrrr"}]"#.len();
+    let plan = serde_json::to_vec(&over.plan).unwrap().len();
+    let got = session_request("m39", "a1", &over).unwrap_err();
+    assert_eq!(
+        got,
+        TooLong {
+            plan,
+            rulings,
+            limit: 131072
+        }
+    );
     let t = tempfile::tempdir().unwrap();
     let starter = SocketStarter {
         path: t.path().join("none.sock"),
     };
-    match starter.session(
-        "m39",
-        "a1",
-        &[rl(1, &text)],
-        &t.path().join("log"),
-        &no_watch,
-        &fixed_now,
-    ) {
-        Err(StartError::NotConnected(e)) => assert!(e.contains("131072"), "{e}"),
+    let log = t.path().join("log");
+    match starter.session("m39", "a1", &over, &log, &no_watch, &fixed_now) {
+        Err(StartError::NotConnected(e)) => {
+            for want in [plan, rulings, 131072] {
+                assert!(e.contains(&want.to_string()), "{want}: {e}");
+            }
+            assert!(!e.contains("pppp") && !e.contains("rrrr"), "{e}");
+        }
         other => panic!("want NotConnected, got {other:?}"),
     }
+}
+
+/// `Debug` shows what names a plan and a ruling, and lengths: never a text.
+#[test]
+fn body_debug_has_no_text() {
+    let body = Body {
+        plan: Some(sent_plan("SECRET-PLAN", true)),
+        rulings: vec![rl(42, "SECRET-RULING")],
+    };
+    let shown = format!("{body:?}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    for want in [
+        "docs/plans/area-a1.md",
+        &sha256_hex(b"SECRET-PLAN"),
+        "text_bytes: 11",
+        "changed: true",
+        "id: 42",
+        "text_bytes: 13",
+    ] {
+        assert!(shown.contains(want), "no {want:?} in {shown}");
+    }
+}
+
+/// What a plan leaves for the rulings: the limit less the length of the request's body with this
+/// plan, replaced, and no rulings.
+#[test]
+fn room_for_rulings_measures_the_request() {
+    let path = "docs/plans/area-a1.md";
+    let room = |text: &str| room_for_rulings("m39", "a1", path, text);
+    let body = |text: &str| Body {
+        plan: Some(sent_plan(text, true)),
+        rulings: vec![],
+    };
+    let around = serde_json::to_vec(&body("")).unwrap().len();
+    assert_eq!(room("\"x\n"), Ok(MAX_BODY - around - 5));
+    let full = "x".repeat(MAX_BODY - around);
+    assert_eq!(room(&full), Ok(0));
+    let over = format!("{full}x");
+    assert_eq!(
+        room(&over),
+        Err(session_request("m39", "a1", &body(&over)).unwrap_err())
+    );
 }
 
 /// A service that never reads the request (the root step never does): the driver still gets its
@@ -1540,7 +1650,10 @@ fn a_peer_that_does_not_read() {
             matches!(r, Err(StartError::NotConnected(_)))
         }),
     ];
-    let rulings = [rl(1, &"r".repeat(100_000))];
+    let body = Body {
+        plan: None,
+        rulings: vec![rl(1, &"r".repeat(100_000))],
+    };
     for (name, answer, hold_ms, want) in rows {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("session-m39.sock");
@@ -1558,7 +1671,7 @@ fn a_peer_that_does_not_read() {
             timeout: std::time::Duration::from_millis(500),
         };
         let got = SocketStarter { path }
-            .session_with("m39", "a1", &rulings, &log, &no_watch, &fixed_now, send);
+            .session_with("m39", "a1", &body, &log, &no_watch, &fixed_now, send);
         handle.join().unwrap();
         assert!(want(&got), "{name}: {got:?}");
         if got.is_ok() {

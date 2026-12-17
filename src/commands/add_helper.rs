@@ -23,7 +23,7 @@ use crate::github::{Gh, Method, enc};
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
 use crate::service::escape_controls;
-use crate::session::MAX_RULINGS_BODY;
+use crate::session::{MAX_BODY, json_len};
 use crate::state::{RunLock, StateError, lock};
 use crate::tamper::{
     SUBMODULE, SYMLINK, branch_head, git_blob_sha, head_commit, head_tree, is_commit,
@@ -195,25 +195,20 @@ fn read_plan(path: &str, cfg: &BuildConfig, gh: &dyn Gh) -> Result<(String, Stri
     Ok((commit, text))
 }
 
-/// A plan's text can be sent to a session: it is not empty, and as JSON it is at most the
-/// [`MAX_RULINGS_BODY`] bytes a session request takes.
+/// A plan's text is not empty, and fits in an [`Answer`]. Whether a session request takes it is
+/// root's to measure, with the whole request; what is refused here is far over that.
 fn check_plan_text(text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("is empty; write the plan first".to_string());
     }
     let size = json_len(&text);
-    if size > MAX_RULINGS_BODY {
+    if size > ANSWER_MAX / 2 {
         return Err(format!(
-            "is {size} bytes as JSON, over the {MAX_RULINGS_BODY} a session request takes; make \
+            "is {size} bytes as JSON, over the {MAX_BODY} a session request takes; make \
              the plan shorter"
         ));
     }
     Ok(())
-}
-
-/// The length of `value` as compact JSON; one that cannot be written is over every limit.
-fn json_len(value: &impl Serialize) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
 }
 
 /// What `pattern` names on the base and the integration branch, and the files it matches that are

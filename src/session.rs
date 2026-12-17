@@ -1,7 +1,8 @@
 //! The driver's side of the session socket (docs/04, `factoryctl session`).
 //!
 //! The driver user connects to the build's root-owned socket; systemd starts `factoryctl
-//! session` as the build user for the connection. The request is one line; the reply is lines.
+//! session` as the build user for the connection. The request is one line, and after a session's the
+//! [`Body`] it announces; the reply is lines.
 //! A line starting `factoryctl: ` is a control line, every other line is output. The first line
 //! is the root step's (`ready`, `accepted <nonce> <paths>` or `refused <reason>`), sent before
 //! the session starts, so the session cannot write it. `<nonce>` (32 lowercase hex characters)
@@ -18,6 +19,7 @@
 //! not, is output and goes to the log as it is.
 
 use crate::events::SessionEndReason;
+use crate::fingerprint::sha256_hex;
 use crate::service::{control_line, escape_controls};
 use crate::state::is_nonce;
 use crate::tamper::is_commit;
@@ -66,50 +68,135 @@ impl std::fmt::Debug for Ruling {
     }
 }
 
-/// The most bytes the rulings' JSON body may hold (review B3, R3-10): nothing reads the
+/// The plan the owner approved for an area, handed to each of its sessions with the request (0.3.0,
+/// #63): the file's path in the repository, the SHA-256 of `text`'s bytes, and the text in full.
+/// `changed` when an earlier session of the area was given another plan, or may have been. The
+/// text goes where a [`Ruling`]'s goes, and nowhere else.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SentPlan {
+    pub path: String,
+    pub sha256: String,
+    pub text: String,
+    pub changed: bool,
+}
+
+/// The text's length only: it is never printed, not even in a test's failure.
+impl std::fmt::Debug for SentPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SentPlan")
+            .field("path", &self.path)
+            .field("sha256", &self.sha256)
+            .field("text_bytes", &self.text.len())
+            .field("changed", &self.changed)
+            .finish()
+    }
+}
+
+/// What a session is handed with its request: the area's approved plan, if it has one, and the
+/// owner's unread rulings by rising id. As JSON, one object: `plan` is left out when there is none,
+/// `rulings` is always there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Body {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<SentPlan>,
+    pub rulings: Vec<Ruling>,
+}
+
+impl Body {
+    /// Nothing to hand over: the request is then its line alone.
+    pub fn is_empty(&self) -> bool {
+        self.plan.is_none() && self.rulings.is_empty()
+    }
+}
+
+/// The most bytes a request's JSON body may hold (review B3, R3-10): nothing reads the
 /// connection until the wrapper does, after the root step, so the whole request must fit in the
 /// socket's buffers (a write stalled after 219,264 bytes on the laptop, 2026-12-01). A longer body
 /// is never cut: the run stops for the owner (`rulings_too_long`).
-pub const MAX_RULINGS_BODY: usize = 131072;
+pub const MAX_BODY: usize = 131072;
 
-/// The `SO_SNDBUF` the driver asks for before it sends a request with rulings (R3-10): at least
+/// The `SO_SNDBUF` the driver asks for before it sends a request with a body (R3-10): at least
 /// the longest request, with room. The kernel may give less (`net.core.wmem_max`; on the server,
 /// *to verify*); the request is sent anyway, and the answer read after a failed write (B3).
 pub const SEND_BUFFER: usize = 196608;
 
-/// How long writing a request with rulings may take: the service reads it only once the root
+/// How long writing a request with a body may take: the service reads it only once the root
 /// step is done, so a request larger than the buffer waits for that.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The rulings' JSON body, as sent: `[{"id":<n>,"text":"<text>"}, …]`, compact, in the order
-/// given (the driver gives them by rising id).
-pub fn rulings_body(rulings: &[Ruling]) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(rulings).map_err(|e| format!("the rulings cannot be written as JSON: {e}"))
+/// Why a request cannot be sent: its body would be over the limit. The sizes of its parts as JSON,
+/// in bytes, `plan` 0 when there is none; the names and brackets around them count too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooLong {
+    pub plan: usize,
+    pub rulings: usize,
+    pub limit: usize,
 }
 
-/// The whole session request: `session <build> <area>\n` with no rulings (as before 0.2.0), or
-/// `session <build> <area> rulings <bytes>\n` and then exactly `<bytes>` bytes of
-/// [`rulings_body`]. A body over [`MAX_RULINGS_BODY`] is an error, never cut.
-pub fn session_request(build: &str, area: &str, rulings: &[Ruling]) -> Result<String, String> {
-    check_word("build", build)?;
-    check_word("area", area)?;
-    if rulings.is_empty() {
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.plan > 0 {
+            write!(
+                f,
+                "the approved plan takes {} bytes of JSON and the unread rulings {}",
+                self.plan, self.rulings
+            )?;
+        } else {
+            write!(f, "the unread rulings take {} bytes of JSON", self.rulings)?;
+        }
+        write!(
+            f,
+            ", which with the JSON around them is over the {} bytes a session request takes",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// The length of `value` as compact JSON; one that cannot be written is over every limit.
+pub(crate) fn json_len(value: &impl Serialize) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+/// The whole session request: `session <build> <area>\n` with nothing to hand over, or
+/// `session <build> <area> body <bytes>\n` and then exactly `<bytes>` bytes, [`Body`] as compact
+/// JSON. A body over [`MAX_BODY`] is an error, never cut. The build's and the area's names are the
+/// sender's to check ([`SocketStarter::session_with`]).
+pub fn session_request(build: &str, area: &str, body: &Body) -> Result<String, TooLong> {
+    if body.is_empty() {
         return Ok(format!("session {build} {area}\n"));
     }
-    let body = rulings_body(rulings)?;
-    if body.len() > MAX_RULINGS_BODY {
-        return Err(format!(
-            "session request refused: the rulings' body is {} bytes, over the \
-             {MAX_RULINGS_BODY} a session request takes",
-            body.len()
-        ));
+    match serde_json::to_string(body) {
+        Ok(json) if json.len() <= MAX_BODY => Ok(format!(
+            "session {build} {area} body {}\n{json}",
+            json.len()
+        )),
+        _ => Err(TooLong {
+            plan: body.plan.as_ref().map_or(0, json_len),
+            rulings: json_len(&body.rulings),
+            limit: MAX_BODY,
+        }),
     }
-    // serde_json writes UTF-8.
-    let body = String::from_utf8(body).map_err(|e| format!("the rulings are not UTF-8: {e}"))?;
-    Ok(format!(
-        "session {build} {area} rulings {}\n{body}",
-        body.len()
-    ))
+}
+
+/// The bytes the plan `text` at `path` leaves for an area's unread rulings: [`MAX_BODY`] less the
+/// body of the request the driver would send with this plan, replaced, and no rulings (0.3.0, #91).
+pub fn room_for_rulings(build: &str, area: &str, path: &str, text: &str) -> Result<usize, TooLong> {
+    let body = Body {
+        plan: Some(SentPlan {
+            path: path.to_string(),
+            sha256: sha256_hex(text.as_bytes()),
+            text: text.to_string(),
+            changed: true,
+        }),
+        rulings: Vec::new(),
+    };
+    let request = session_request(build, area, &body)?;
+    let sent = request.split_once('\n').map_or(0, |(_, json)| json.len());
+    Ok(MAX_BODY.saturating_sub(sent))
 }
 
 /// What the kernel gives a Unix stream socket that asks for [`SEND_BUFFER`] as its `SO_SNDBUF`
@@ -329,20 +416,20 @@ pub trait SessionStarter {
     /// `now` is the driver's clock as an RFC 3339 time: it stamps the root step's `accepted`
     /// line when the line is read (0.2.2, #58).
     ///
-    /// Runs one session of `area`, handing it the owner's unread `rulings` (none: the request is
-    /// as before 0.2.0), writing its output to `log` as it arrives. `watch` is called at least
+    /// Runs one session of `area`, handing it `body` (with nothing in it, the request is its line
+    /// alone), writing its output to `log` as it arrives. `watch` is called at least
     /// every [`WATCH_EVERY`] while the session runs; once it gives `Some`, the session is ended
     /// and the call returns `Interrupted`.
     fn session(
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError>;
-    /// The `SO_SNDBUF` a request with rulings gets ([`send_buffer_given`]), for the
+    /// The `SO_SNDBUF` a request with a body gets ([`send_buffer_given`]), for the
     /// `session_started` event; `None` when it cannot be told.
     fn send_buffer(&self) -> Option<usize> {
         None
@@ -653,7 +740,7 @@ impl SocketStarter {
 impl SocketStarter {
     /// [`SessionStarter::session`] with how the request is sent given (a seam for tests).
     ///
-    /// With rulings, it asks for `send.buffer` as the socket's `SO_SNDBUF` and notes in the log
+    /// With a body, it asks for `send.buffer` as the socket's `SO_SNDBUF` and notes in the log
     /// when the kernel gave less than the request (it is sent anyway). A write that fails or
     /// times out is not the end (review B3): what the service sent is still read, so a refusal,
     /// or an accept request the root step acted on, is never lost. Only when the service sent
@@ -663,16 +750,19 @@ impl SocketStarter {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
         send: SendOptions,
     ) -> Result<SessionRun, StartError> {
-        let request = session_request(build, area, rulings).map_err(StartError::NotConnected)?;
+        check_word("build", build).map_err(StartError::NotConnected)?;
+        check_word("area", area).map_err(StartError::NotConnected)?;
+        let request = session_request(build, area, body)
+            .map_err(|e| StartError::NotConnected(format!("session request refused: {e}")))?;
         let stream = self.open()?;
         let mut notes = Vec::new();
-        if !rulings.is_empty() {
+        if !body.is_empty() {
             match ask_send_buffer(&stream, send.buffer) {
                 Ok(given) if given < request.len() => notes.push(format!(
                     "factoryctl-driver: the socket's send buffer is {given} bytes, less than the \
@@ -686,7 +776,7 @@ impl SocketStarter {
                 )),
             }
         }
-        let timeout = if rulings.is_empty() {
+        let timeout = if body.is_empty() {
             CONNECT_TIMEOUT
         } else {
             send.timeout
@@ -1022,20 +1112,12 @@ impl SessionStarter for SocketStarter {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        self.session_with(
-            build,
-            area,
-            rulings,
-            log,
-            watch,
-            now,
-            SendOptions::default(),
-        )
+        self.session_with(build, area, body, log, watch, now, SendOptions::default())
     }
 
     fn send_buffer(&self) -> Option<usize> {

@@ -7,7 +7,7 @@ mod common;
 use factoryctl::commands::{ColorChoice, Style};
 use factoryctl::doctor::remote::driver_rows;
 use factoryctl::doctor::report::Report;
-use factoryctl::session::{Interrupt, Ruling, SessionRun, SessionStarter, StartError};
+use factoryctl::session::{Body, Interrupt, SessionRun, SessionStarter, StartError};
 use factoryctl::state::StatePaths;
 use std::path::Path;
 
@@ -19,7 +19,7 @@ impl SessionStarter for Fake {
         &self,
         _: &str,
         _: &str,
-        _: &[Ruling],
+        _: &Body,
         _: &Path,
         _: &dyn Fn() -> Option<Interrupt>,
         _now: &dyn Fn() -> String,

@@ -25,7 +25,7 @@ use factoryctl::github::{Gh, GhError, Method, parse_time};
 use factoryctl::notify::Notifier;
 use factoryctl::protected::Protected;
 use factoryctl::session::{
-    Accepted, DoctorRun, Interrupt, MAX_RULINGS_BODY, Ruling, SessionReply, SessionRun,
+    Accepted, Body, DoctorRun, Interrupt, MAX_BODY, Ruling, SessionReply, SessionRun,
     SessionStarter, StartError, UpdateRun, Updated,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
@@ -253,7 +253,7 @@ impl SessionStarter for Watching<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
@@ -276,7 +276,7 @@ impl SessionStarter for Watching<'_> {
                 f(self.paths);
             }
         }
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -407,12 +407,12 @@ impl SessionStarter for CountSessions<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, rulings, log, watch, now);
+        let r = self.inner.session(build, area, body, log, watch, now);
         self.sessions.set(self.sessions.get() + 1);
         r
     }
@@ -1109,13 +1109,13 @@ impl SessionStarter for CopyingConfig<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
         std::fs::copy(self.dir.join("m39.toml"), self.dir.join("par.toml")).unwrap();
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -2533,7 +2533,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
             &self,
             build: &str,
             area: &str,
-            rulings: &[Ruling],
+            body: &Body,
             log: &Path,
             watch: &dyn Fn() -> Option<Interrupt>,
             now: &dyn Fn() -> String,
@@ -2543,7 +2543,7 @@ fn driver_json_cleared_when_the_log_fails_after_the_session() {
                 .expect("the pipe's reader did not go away in time");
             *self.status_during.borrow_mut() =
                 Some(DriverStatus::read(self.paths).unwrap().unwrap().session);
-            self.inner.session(build, area, rulings, log, watch, now)
+            self.inner.session(build, area, body, log, watch, now)
         }
         fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
             self.inner.doctor(build)
@@ -3013,12 +3013,12 @@ impl SessionStarter for Marking<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let r = self.inner.session(build, area, rulings, log, watch, now);
+        let r = self.inner.session(build, area, body, log, watch, now);
         self.gh.in_session.set(true);
         r
     }
@@ -3455,7 +3455,7 @@ fn saved_before_use() {
             &self,
             _: &str,
             _: &str,
-            _: &[Ruling],
+            _: &Body,
             _: &Path,
             _: &dyn Fn() -> Option<Interrupt>,
             _now: &dyn Fn() -> String,
@@ -4429,17 +4429,15 @@ fn a_blank_ruling_must_be_in_the_receipt() {
 /// and the size but never the text. One byte under the limit is sent whole.
 #[test]
 fn too_long_stops_before_counting() {
-    // `[{"id":101,"text":"…"}]` is 22 bytes around the text.
-    let fits = "x".repeat(MAX_RULINGS_BODY - 22);
+    // `{"rulings":[{"id":101,"text":"…"}]}` is 34 bytes around the text.
+    let fits = "x".repeat(MAX_BODY - 34);
     let (got, _) = first_rulings(vec![gq_comment(RULING, Some("owner"), &fits)], None);
-    assert_eq!(
-        factoryctl::session::rulings_body(&got).unwrap().len(),
-        MAX_RULINGS_BODY
-    );
+    let got = serde_json::to_vec(&json!({ "rulings": got })).unwrap();
+    assert_eq!(got.len(), MAX_BODY);
 
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
-    let long = format!("SECRET-RULING-{}", "y".repeat(MAX_RULINGS_BODY));
+    let long = format!("SECRET-RULING-{}", "y".repeat(MAX_BODY));
     let mut gh = FakeGh::new();
     comments_at(
         &mut gh,
@@ -4507,7 +4505,7 @@ fn retry_too_long_stops() {
     let mut w = world(&["07"]);
     w.cfg.sessions.max_sessions = 1;
     let mut gh = ruled(&w);
-    let long = gq_comment(150, Some("owner"), &"z".repeat(MAX_RULINGS_BODY));
+    let long = gq_comment(150, Some("owner"), &"z".repeat(MAX_BODY));
     comments_at(&mut gh, 1, vec![ruling(), long], vec![]);
     let starter = FakeStarter::new();
     starter.push_session_err("cannot connect to the session socket");
@@ -4539,7 +4537,11 @@ fn session_started_sizes_and_no_text() {
     assert_eq!(started(&w), (None, None));
     let text = "MARKER-7731: do it \"this\" way.\nsession m39 07\nfactoryctl: exit 0";
     let (sent_now, w) = first_rulings(vec![gq_comment(RULING, Some("owner"), text)], None);
-    let request = factoryctl::session::session_request("m39", "07", &sent_now).unwrap();
+    let body = Body {
+        plan: None,
+        rulings: sent_now,
+    };
+    let request = factoryctl::session::session_request("m39", "07", &body).unwrap();
     assert_eq!(started(&w), (Some(request.len() as u64), Some(393216)));
     let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
     assert!(!log.contains("MARKER-7731"), "the text is in the event log");
@@ -4605,7 +4607,7 @@ impl SessionStarter for Timed<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
@@ -4626,7 +4628,7 @@ impl SessionStarter for Timed<'_> {
             .unwrap_or((Duration::ZERO, 0));
         self.clock.advance(took);
         self.clock.jump(jump);
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -5293,12 +5295,12 @@ impl SessionStarter for PendingAtDoctor<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)
@@ -7351,13 +7353,13 @@ fn killed_in_the_step_checks_first() {
                 &self,
                 build: &str,
                 area: &str,
-                rulings: &[Ruling],
+                body: &Body,
                 log: &Path,
                 watch: &dyn Fn() -> Option<Interrupt>,
                 now: &dyn Fn() -> String,
             ) -> Result<SessionRun, StartError> {
                 self.order.borrow_mut().push("session");
-                self.inner.session(build, area, rulings, log, watch, now)
+                self.inner.session(build, area, body, log, watch, now)
             }
             fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
                 self.inner.doctor(build)
@@ -7562,12 +7564,12 @@ impl SessionStarter for StampsAccepted<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        let mut r = self.inner.session(build, area, rulings, log, watch, now)?;
+        let mut r = self.inner.session(build, area, body, log, watch, now)?;
         if let Some(a) = r.accepted.as_mut() {
             a.received = now();
         }
@@ -7687,12 +7689,12 @@ impl SessionStarter for AtUpdate<'_> {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
     ) -> Result<SessionRun, StartError> {
-        self.inner.session(build, area, rulings, log, watch, now)
+        self.inner.session(build, area, body, log, watch, now)
     }
     fn doctor(&self, build: &str) -> Result<(Vec<String>, i32), String> {
         self.inner.doctor(build)

@@ -368,6 +368,16 @@ pub(super) fn plans(raw: &Raw) -> Result<Plans, String> {
     }
 }
 
+/// Whether `path` can name a plan's file: relative to the repository's root and clean (no empty, `.`
+/// or `..` part, so no `/` at either end), with no `*` and no control character.
+pub fn is_plan_path(path: &str) -> bool {
+    let clean = path.split('/').all(|p| !matches!(p, "" | "." | ".."));
+    // The plan's path is protected by the pattern rules: refuse any path they would read as
+    // something other than this one file (a `*`, which they give a meaning).
+    let literal = crate::protected::Pattern::parse(path).is_ok() && !path.contains('*');
+    clean && literal && !path.chars().any(char::is_control)
+}
+
 /// One entry of `[areas.plans]`, against the build's areas, its runbook and the `earlier` entries:
 /// the area is one of `ids`; the path is relative, clean, a file's, not the runbook and no other
 /// area's; the hashes are in full, in lower case. `earlier` may hold the area's own entry, which
@@ -384,11 +394,7 @@ pub fn check_plan(
         return Err(format!("{key}: \"{area}\" is not one of areas.ids"));
     }
     let path = &plan.path;
-    let clean = path.split('/').all(|p| !matches!(p, "" | "." | ".."));
-    // The plan's path is protected by the pattern rules: refuse any path they would read as
-    // something other than this one file (a `*`, which they give a meaning).
-    let literal = crate::protected::Pattern::parse(path).is_ok() && !path.contains('*');
-    if !clean || !literal || path.chars().any(char::is_control) {
+    if !is_plan_path(path) {
         return Err(format!(
             "{key}: the path {path:?} must name a file, relative to the repository's root, with \
              no empty, . or .. part, no / at either end, no * and no control character"

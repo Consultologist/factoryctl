@@ -16,7 +16,7 @@ use factoryctl::service::wrapper::{
     Look, UNWATCHABLE, Watch, live_pgrp_of_stat, pgrp_of_stat, run_watched_by,
 };
 use factoryctl::service::{peer_allowed, peer_uid_of};
-use factoryctl::session::Updated;
+use factoryctl::session::{Body, Updated};
 use runner::*;
 use std::ffi::OsStr;
 use std::fs;
@@ -52,7 +52,7 @@ fn request_words_exact() {
         Some(Request::Session {
             build: b.into(),
             area: a.into(),
-            rulings: vec![],
+            body: Body::default(),
         })
     };
     let rows: Vec<(&str, &[u8], Option<Request>)> = vec![
@@ -73,7 +73,7 @@ fn request_words_exact() {
         ),
         ("update without build", b"update\n", None),
         ("update with area", b"update m39 03\n", None),
-        ("update with rulings", b"update m39 rulings 5\n[...]", None),
+        ("update with a body", b"update m39 body 5\n[...]", None),
         ("update, trailing space", b"update m39 \n", None),
         ("update, no newline", b"update m39", None),
         ("update, verb case", b"Update m39\n", None),
@@ -118,7 +118,7 @@ fn session_req(build: &str, area: &str) -> Request {
     Request::Session {
         build: build.into(),
         area: area.into(),
-        rulings: vec![],
+        body: Body::default(),
     }
 }
 
@@ -213,7 +213,7 @@ fn prompt_exact() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
     assert_eq!(
-        prompt(&cfg, "03", false),
+        prompt(&cfg, "03", &Body::default()),
         "You are running area 03 of build \"Milestone 39: specVersion 31\" (m39), unattended. \
          Read the runbook at docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md in \
          full and follow it until its last step's done line holds or a block is recorded. Follow \
@@ -234,12 +234,12 @@ fn prompt_exact() {
 fn claude_argv_exact() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fixture_build(tmp.path());
-    let (cwd, argv) = claude_command(&cfg, "03", "claude", false);
+    let (cwd, argv) = claude_command(&cfg, "03", "claude", &Body::default());
     assert_eq!(cwd, cfg.checkout);
     let mut want = s(&[
         "claude",
         "-p",
-        &prompt(&cfg, "03", false),
+        &prompt(&cfg, "03", &Body::default()),
         "--dangerously-skip-permissions",
         "--setting-sources",
         "user",
@@ -249,7 +249,7 @@ fn claude_argv_exact() {
     ]);
     assert_eq!(argv, want);
     cfg.sessions.claude_args = s(&["--model", "opus"]);
-    let (_, argv) = claude_command(&cfg, "03", "claude", false);
+    let (_, argv) = claude_command(&cfg, "03", "claude", &Body::default());
     want.extend(s(&["--model", "opus"]));
     assert_eq!(argv, want);
 }
@@ -2801,7 +2801,7 @@ fn session_runs_no_git() {
     });
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 7, "{:?}", w.out);
-    let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"), false);
+    let (_, claude) = claude_command(&cfg, "03", &format!("{prefix}claude"), &Body::default());
     assert_eq!(w.argvs, [claude.join(" ")]);
     let calls = fake.calls.borrow();
     let last = calls.last().unwrap();
@@ -3535,7 +3535,7 @@ fn claude_run_by_absolute_path() {
     assert_eq!(SYSTEM_TOOLS.gpg, "/usr/bin/gpg");
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
-    let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude, false);
+    let (_, argv) = claude_command(&cfg, "03", SYSTEM_TOOLS.claude, &Body::default());
     assert_eq!(argv[0], "/usr/bin/claude");
     assert_eq!(argv[1], "-p");
 
@@ -4011,7 +4011,7 @@ fn prompt_owner_filter_ignores_case() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = fixture_build(tmp.path());
     cfg.gate.owner = "The-Owner".into();
-    let p = prompt(&cfg, "03", false);
+    let p = prompt(&cfg, "03", &Body::default());
     assert!(
         p.contains("select((.user.login // \"\" | ascii_downcase) == \"the-owner\")"),
         "{p}"
@@ -4020,8 +4020,9 @@ fn prompt_owner_filter_ignores_case() {
 
 // ---- 0.2.0, Task 16: the owner's unread rulings, handed to claude on its stdin ----
 
-use factoryctl::service::wrapper::{check_rulings, read_rulings, write_rulings_file};
-use factoryctl::session::{MAX_RULINGS_BODY, Ruling, rulings_body, session_request};
+use factoryctl::fingerprint::sha256_hex;
+use factoryctl::service::wrapper::{check_body, read_body, write_body_file};
+use factoryctl::session::{MAX_BODY, Ruling, SentPlan, session_request};
 
 fn rl(id: u64, text: &str) -> Ruling {
     Ruling {
@@ -4030,14 +4031,46 @@ fn rl(id: u64, text: &str) -> Ruling {
     }
 }
 
-/// The request with rulings, as the driver sends it.
-fn with_rulings(rulings: &[Ruling]) -> Vec<u8> {
-    session_request("m39", "03", rulings).unwrap().into_bytes()
+const PLAN: &str = "docs/plans/area-03.md";
+
+fn sent_plan(text: &str, changed: bool) -> SentPlan {
+    SentPlan {
+        path: PLAN.into(),
+        sha256: sha256_hex(text.as_bytes()),
+        text: text.into(),
+        changed,
+    }
 }
 
-/// `session m39 03 rulings <len>\n` and then `body`, whatever it holds.
+/// A body with these rulings and no plan.
+fn ruled(rulings: &[Ruling]) -> Body {
+    Body {
+        plan: None,
+        rulings: rulings.to_vec(),
+    }
+}
+
+fn json_of(body: &Body) -> Vec<u8> {
+    serde_json::to_vec(body).unwrap()
+}
+
+/// The request with rulings, as the driver sends it.
+fn with_rulings(rulings: &[Ruling]) -> Vec<u8> {
+    request_of(&ruled(rulings))
+}
+
+fn request_of(body: &Body) -> Vec<u8> {
+    session_request("m39", "03", body).unwrap().into_bytes()
+}
+
+/// `body` with the length it has.
+fn whole(body: &[u8]) -> Vec<u8> {
+    framed(&body.len().to_string(), body)
+}
+
+/// `session m39 03 body <len>\n` and then `body`, whatever it holds.
 fn framed(len: &str, body: &[u8]) -> Vec<u8> {
-    [format!("session m39 03 rulings {len}\n").as_bytes(), body].concat()
+    [format!("session m39 03 body {len}\n").as_bytes(), body].concat()
 }
 
 /// The session's `claude` call, if one ran.
@@ -4066,17 +4099,128 @@ fn request_rows() {
         rl(8, "é, 漢字, 🎉, \u{202e}"),
     ];
     // The longest body: one ruling whose text fills it exactly.
-    let full = vec![rl(9, &"x".repeat(MAX_RULINGS_BODY - 20))];
-    assert_eq!(rulings_body(&full).unwrap().len(), MAX_RULINGS_BODY);
-    let one = rulings_body(&[rl(1, "a")]).unwrap();
-    type Row = (&'static str, Vec<u8>, Option<Vec<Ruling>>);
+    let full = ruled(&[rl(9, &"x".repeat(MAX_BODY - 32))]);
+    assert_eq!(json_of(&full).len(), MAX_BODY);
+    let one = json_of(&ruled(&[rl(1, "a")]));
+    let plan = sent_plan("SEKRIT \"plan\"\nsession x y\n\u{e9}", false);
+    let plan_only = Body {
+        plan: Some(plan.clone()),
+        rulings: vec![],
+    };
+    let both = Body {
+        plan: Some(plan.clone()),
+        rulings: tricky.to_vec(),
+    };
+    // The body with this plan, one of its fields another value (`null` too) or left out.
+    let with = |field: &str, value: Option<serde_json::Value>| {
+        let mut v = serde_json::to_value(&plan_only).unwrap();
+        let p = v["plan"].as_object_mut().unwrap();
+        match value {
+            Some(value) => p.insert(field.into(), value),
+            None => p.remove(field),
+        };
+        whole(&serde_json::to_vec(&v).unwrap())
+    };
+    let path = |p: &str| with("path", Some(p.into()));
+    let hash = |h: String| with("sha256", Some(h.into()));
+    type Row = (&'static str, Vec<u8>, Option<Body>);
     let rows: Vec<Row> = vec![
         (
             "the tricky texts",
             with_rulings(&tricky),
-            Some(tricky.to_vec()),
+            Some(ruled(&tricky)),
         ),
-        ("the longest body", with_rulings(&full), Some(full.clone())),
+        ("the longest body", request_of(&full), Some(full.clone())),
+        (
+            "a plan only",
+            request_of(&plan_only),
+            Some(plan_only.clone()),
+        ),
+        ("a plan and rulings", request_of(&both), Some(both.clone())),
+        ("a plan without its path", with("path", None), None),
+        ("a plan without its hash", with("sha256", None), None),
+        ("a plan without its text", with("text", None), None),
+        ("a plan without changed", with("changed", None), None),
+        (
+            "changed not a boolean",
+            with("changed", Some("SEKRIT".into())),
+            None,
+        ),
+        (
+            "an unknown field in the plan",
+            with("SEKRIT", Some(1.into())),
+            None,
+        ),
+        (
+            "another text's hash",
+            hash(sha256_hex(b"SEKRIT other")),
+            None,
+        ),
+        (
+            "the hash in capitals",
+            hash(plan.sha256.to_uppercase()),
+            None,
+        ),
+        ("a hash of nothing", hash(String::new()), None),
+        ("an absolute path", path("/SEKRIT.md"), None),
+        ("a path with ..", path("docs/../SEKRIT.md"), None),
+        ("a path with .", path("./SEKRIT.md"), None),
+        ("a path with an empty part", path("docs//SEKRIT.md"), None),
+        ("a folder's path", path("SEKRIT/"), None),
+        ("an empty path", path(""), None),
+        ("a pattern as the path", path("**/SEKRIT.md"), None),
+        ("a path with a newline", path("docs/SEKRIT\n.md"), None),
+        (
+            "a plan that is null",
+            whole(br#"{"plan":null,"rulings":[{"id":1,"text":"a"}]}"#),
+            None,
+        ),
+        (
+            "a plan that is a list",
+            whole(
+                format!(
+                    r#"{{"plan":["docs/a.md","{}","SEKRIT",false],"rulings":[]}}"#,
+                    sha256_hex(b"SEKRIT")
+                )
+                .as_bytes(),
+            ),
+            None,
+        ),
+        (
+            "a ruling that is a list",
+            whole(br#"{"rulings":[[1,"SEKRIT"]]}"#),
+            None,
+        ),
+        (
+            "a plan without rulings' list",
+            whole(&{
+                let mut v = serde_json::to_value(&plan_only).unwrap();
+                v.as_object_mut().unwrap().remove("rulings");
+                serde_json::to_vec(&v).unwrap()
+            }),
+            None,
+        ),
+        (
+            "neither a plan nor rulings",
+            whole(br#"{"rulings":[]}"#),
+            None,
+        ),
+        ("an empty object", whole(b"{}"), None),
+        (
+            "an unknown field",
+            whole(br#"{"rulings":[{"id":1,"text":"a"}],"SEKRIT":1}"#),
+            None,
+        ),
+        (
+            "rulings twice",
+            whole(br#"{"rulings":[],"rulings":[{"id":1,"text":"a"}]}"#),
+            None,
+        ),
+        (
+            "the old word",
+            b"session m39 03 rulings 22\n[{\"id\":1,\"text\":\"a\"}]".to_vec(),
+            None,
+        ),
         ("a body of 1 byte", framed("1", b"["), None),
         ("length 0", framed("0", b""), None),
         ("length 131073", framed("131073", &[b' '; 10]), None),
@@ -4087,7 +4231,7 @@ fn request_rows() {
         ),
         ("a sign", framed(&format!("+{}", one.len()), &one), None),
         ("not a number", framed("ten", &one), None),
-        ("no length", b"session m39 03 rulings\n".to_vec(), None),
+        ("no length", b"session m39 03 body\n".to_vec(), None),
         ("an unknown word", framed("x", b"").replace_word(), None),
         (
             "fewer bytes than announced",
@@ -4106,51 +4250,55 @@ fn request_rows() {
                 b"session m39 03\n".to_vec(),
             ]
             .concat(),
-            Some(vec![rl(1, "a")]),
+            Some(ruled(&[rl(1, "a")])),
         ),
         ("not UTF-8", framed("3", b"[\xff]"), None),
-        ("not a list", framed("2", b"{}"), None),
+        ("a list", whole(br#"[[{"id":1,"text":"a"}]]"#), None),
         ("an empty list", framed("2", b"[]"), None),
         (
             "an unknown key",
-            framed("37", br#"[{"id":1,"text":"a","secret":"SEKRIT"}]"#),
+            whole(br#"{"rulings":[{"id":1,"text":"a","secret":"SEKRIT"}]}"#),
             None,
         ),
-        ("a missing key", framed("10", br#"[{"id":1}]"#), None),
-        ("a missing id", framed("14", br#"[{"text":"a"}]"#), None),
+        ("a missing key", whole(br#"{"rulings":[{"id":1}]}"#), None),
+        (
+            "a missing id",
+            whole(br#"{"rulings":[{"text":"a"}]}"#),
+            None,
+        ),
         (
             "an id of 0",
-            framed("21", br#"[{"id":0,"text":"a"}]"#),
+            whole(br#"{"rulings":[{"id":0,"text":"a"}]}"#),
             None,
         ),
         (
             "an id that is a string",
-            framed("30", br#"[{"id":"SEKRIT","text":"a"}]"#),
+            whole(br#"{"rulings":[{"id":"SEKRIT","text":"a"}]}"#),
             None,
         ),
         (
             "ids not rising",
-            framed("41", br#"[{"id":2,"text":"a"},{"id":2,"text":"b"}]"#),
+            whole(br#"{"rulings":[{"id":2,"text":"a"},{"id":2,"text":"b"}]}"#),
             None,
         ),
         (
             "ids falling",
-            framed("41", br#"[{"id":3,"text":"a"},{"id":2,"text":"b"}]"#),
+            whole(br#"{"rulings":[{"id":3,"text":"a"},{"id":2,"text":"b"}]}"#),
             None,
         ),
         (
             "a duplicate key",
-            framed("30", br#"[{"id":1,"text":"a","id":2}]"#),
+            whole(br#"{"rulings":[{"id":1,"text":"a","id":2}]}"#),
             None,
         ),
         (
             "text not a string",
-            framed("19", br#"[{"id":1,"text":7}]"#),
+            whole(br#"{"rulings":[{"id":1,"text":7}]}"#),
             None,
         ),
         (
             "trailing bytes in the body",
-            framed("23", br#"[{"id":1,"text":"a"}]xx"#),
+            whole(br#"{"rulings":[{"id":1,"text":"a"}]}xx"#),
             None,
         ),
     ];
@@ -4170,17 +4318,19 @@ fn request_rows() {
         );
         let call = claude_call(&fake);
         let ok = match &want {
-            Some(rulings) => {
-                let got: Option<Vec<Ruling>> = call
+            Some(body) => {
+                let got: Option<Body> = call
                     .as_ref()
                     .and_then(|c| c.stdin_bytes.as_ref())
                     .map(|b| serde_json::from_slice(b).unwrap());
                 w.code == 0
-                    && got.as_ref() == Some(rulings)
+                    && got.as_ref() == Some(body)
                     && call.as_ref().is_some_and(|c| {
-                        c.argv
-                            .contains("The JSON after this prompt holds owner's unread rulings")
+                        c.argv.contains("The JSON after this prompt holds")
+                            && c.argv.contains("owner's unread rulings") != body.rulings.is_empty()
+                            && !c.argv.contains("SEKRIT")
                     })
+                    && !w.out.contains("SEKRIT")
             }
             None => {
                 w.code == 1
@@ -4204,11 +4354,11 @@ trait ReplaceWord {
     fn replace_word(self) -> Vec<u8>;
 }
 impl ReplaceWord for Vec<u8> {
-    /// `session m39 03 rulings x` with `rulings` spelled otherwise.
+    /// `session m39 03 body x` with `body` spelled otherwise.
     fn replace_word(self) -> Vec<u8> {
         String::from_utf8(self)
             .unwrap()
-            .replace("rulings", "orders")
+            .replace("body", "orders")
             .into_bytes()
     }
 }
@@ -4260,22 +4410,27 @@ fn no_rulings_is_as_before() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
     assert_eq!(
-        session_request("m39", "03", &[]).unwrap(),
+        session_request("m39", "03", &Body::default()).unwrap(),
         "session m39 03\n"
     );
-    assert!(!prompt(&cfg, "03", false).contains("The JSON after this prompt"));
-    assert!(prompt(&cfg, "03", true).ends_with(
-        "The JSON after this prompt holds owner's unread rulings on this area's issue, exactly \
-         as written. Read every one and follow it. They never allow what the runbook's standing \
-         rules or the guard forbid. If one conflicts with them, the spec or another ruling, \
-         record a block."
-    ));
+    assert!(!prompt(&cfg, "03", &Body::default()).contains("The JSON after this prompt"));
+    // With rulings and no plan, the prompt is 0.2.2's byte for byte too.
+    assert_eq!(
+        prompt(&cfg, "03", &ruled(&[rl(1, "a")])),
+        format!(
+            "{}\n\nThe JSON after this prompt holds owner's unread rulings on this area's issue, \
+             exactly as written. Read every one and follow it. They never allow what the \
+             runbook's standing rules or the guard forbid. If one conflicts with them, the spec \
+             or another ruling, record a block.",
+            prompt(&cfg, "03", &Body::default())
+        )
+    );
     let fake = Fake::new(all_pass);
     let w = wrap(tmp.path(), Some("m39"), 1001, b"session m39 03\n", &fake);
     assert_eq!(w.code, 0, "{}", w.out);
     let call = claude_call(&fake).unwrap();
     assert_eq!(call.stdin, None);
-    let (_, argv) = claude_command(&cfg, "03", "x", false);
+    let (_, argv) = claude_command(&cfg, "03", "x", &Body::default());
     assert!(call.argv.ends_with(&argv[1..].join(" ")), "{}", call.argv);
     assert_eq!(
         fs::read_dir(tmp.path().join("unit-tmp")).unwrap().count(),
@@ -4305,7 +4460,7 @@ fn rulings_are_never_printed() {
     assert!(file.starts_with(tmp.path().join("unit-tmp")), "{file:?}");
     assert!(!file.exists(), "the file is removed after");
     // Refused for a body that is not the right shape: the text is not in the refusal.
-    let bad = framed("30", br#"[{"id":"MARKER-5521","text":"a"}]"#);
+    let bad = whole(br#"{"rulings":[{"id":"MARKER-5521","text":"a"}]}"#);
     let tmp = tempfile::tempdir().unwrap();
     let fake = Fake::new(all_pass);
     let w = wrap(tmp.path(), Some("m39"), 1001, &bad, &fake);
@@ -4313,35 +4468,79 @@ fn rulings_are_never_printed() {
     assert!(!w.out.contains("MARKER-5521"), "{}", w.out);
 }
 
-/// The rulings' file: written anew from the checked list, `0600`, never over an existing file.
+/// The body's file: written anew from the checked body, `0600`, never over an existing file.
 #[test]
-fn rulings_file_is_new_and_private() {
-    use std::os::unix::fs::PermissionsExt;
+fn body_file_is_new_and_private() {
     let tmp = tempfile::tempdir().unwrap();
-    let rulings = [rl(1, "a\nb"), rl(5, "")];
-    let a = write_rulings_file(tmp.path(), &rulings).unwrap();
-    let b = write_rulings_file(tmp.path(), &rulings).unwrap();
+    let body = Body {
+        plan: Some(sent_plan("the plan\n", true)),
+        rulings: vec![rl(1, "a\nb"), rl(5, "")],
+    };
+    let a = write_body_file(tmp.path(), &body).unwrap();
+    let b = write_body_file(tmp.path(), &body).unwrap();
     assert_ne!(a, b);
     assert_eq!(
         fs::metadata(&a).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert_eq!(fs::read(&a).unwrap(), rulings_body(&rulings).unwrap());
+    assert_eq!(fs::read(&a).unwrap(), json_of(&body));
 }
 
-/// The body's checks on their own, and `read_rulings` reading exactly its length.
+/// The body's checks on their own, and `read_body` reading exactly its length.
 #[test]
-fn rulings_checks() {
+fn body_checks() {
     assert_eq!(
-        check_rulings(br#"[{"id":1,"text":""},{"id":9,"text":" "}]"#).unwrap(),
-        vec![rl(1, ""), rl(9, " ")]
+        check_body(br#"{"rulings":[{"id":1,"text":""},{"id":9,"text":" "}]}"#).unwrap(),
+        ruled(&[rl(1, ""), rl(9, " ")])
     );
-    let mut input = Cursor::new(br#"[{"id":3,"text":"x"}]rest"#.to_vec());
-    assert_eq!(read_rulings(&mut input, 21).unwrap(), vec![rl(3, "x")]);
-    assert_eq!(input.position(), 21);
-    let mut short = Cursor::new(br#"[{"id":3"#.to_vec());
-    let got = read_rulings(&mut short, 21);
-    assert!(got.is_err_and(|e| e.contains("ended after 8 of its 21 bytes")));
+    let mut input = Cursor::new(br#"{"rulings":[{"id":3,"text":"x"}]}rest"#.to_vec());
+    assert_eq!(read_body(&mut input, 33).unwrap(), ruled(&[rl(3, "x")]));
+    assert_eq!(input.position(), 33);
+    let mut short = Cursor::new(br#"{"rulin"#.to_vec());
+    let got = read_body(&mut short, 33);
+    assert!(got.is_err_and(|e| e.contains("ended after 7 of its 33 bytes")));
+}
+
+/// The prompt with a plan (0.3.0, #63): today's, then the plan's paragraph, the rulings' when there
+/// are any, and which one wins. It names the plan's file and never holds its text.
+#[test]
+fn prompt_with_a_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = fixture_build(tmp.path());
+    let before = prompt(&cfg, "03", &Body::default());
+    let plan = format!(
+        "\n\nThe JSON after this prompt holds, as `plan`, the plan owner approved for this area: \
+         its `text` in full. Carry it out. The same file is at {}/{PLAN}, to read again; never \
+         change it.",
+        cfg.checkout.display()
+    );
+    let changed = " The plan was replaced, or may have been, since an earlier session of this \
+                   area: compare the earlier sessions' work with it, and correct what does not \
+                   match it.";
+    let rulings = "\n\nThe same JSON holds, as `rulings`, owner's unread rulings on this area's \
+                   issue, exactly as written. Read every one and follow it.";
+    let order = "\n\nWhere they differ, the first of these wins: the runbook's standing rules and \
+                 the guard, then owner's rulings, then the plan, then a skill's advice. Follow a \
+                 ruling that differs from the plan, and note the difference in the pull request. \
+                 If a ruling conflicts with the standing rules, the guard or another ruling, \
+                 record a block.";
+    for (is_changed, ids) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let body = Body {
+            plan: Some(sent_plan("SEKRIT", is_changed)),
+            rulings: vec![rl(1, "SEKRIT"); ids],
+        };
+        let want = [
+            before.as_str(),
+            &plan,
+            if is_changed { changed } else { "" },
+            if ids > 0 { rulings } else { "" },
+            order,
+        ]
+        .concat();
+        assert_eq!(prompt(&cfg, "03", &body), want);
+        let (_, argv) = claude_command(&cfg, "03", "claude", &body);
+        assert_eq!(argv[2], want);
+    }
 }
 
 /// Each cell of the login check's rows (0.2.0, Task 15; docs/04, "The login check"): why a `gh

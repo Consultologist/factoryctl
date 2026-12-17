@@ -12,7 +12,9 @@ use factoryctl::service::root_step::{
     render, root_step, write_baseline,
 };
 use factoryctl::service::{MAX_CONTROL_LINE, control_line};
-use factoryctl::session::{Accepted, SessionReply, SessionRun, SessionStarter, SocketStarter};
+use factoryctl::session::{
+    Accepted, Body, SessionReply, SessionRun, SessionStarter, SocketStarter,
+};
 use factoryctl::state::{AcceptRequest, read_accept_request};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -2003,7 +2005,7 @@ fn through_driver(reply: &[u8]) -> SessionRun {
     });
     let log = t.path().join("area-a1.jsonl");
     let run = SocketStarter { path }
-        .session("m39", "a1", &[], &log, &no_watch, &|| {
+        .session("m39", "a1", &Body::default(), &log, &no_watch, &|| {
             "2026-12-15T19:31:48Z".to_string()
         })
         .unwrap();

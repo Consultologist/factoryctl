@@ -2,7 +2,7 @@
 
 use factoryctl::config::{BuildConfig, HomeLookup, load_build};
 use factoryctl::session::{
-    Interrupt, Ruling, SessionRun, SessionStarter, StartError, UpdateRun, Updated,
+    Body, Interrupt, Ruling, SessionRun, SessionStarter, StartError, UpdateRun, Updated,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,8 +93,8 @@ pub struct FakeStarter {
     runs: std::sync::Mutex<std::collections::VecDeque<ScriptedSession>>,
     doctors: std::sync::Mutex<std::collections::VecDeque<DoctorAnswer>>,
     calls: std::sync::Mutex<Vec<(String, String)>>,
-    /// The rulings each `session` call was given, in order.
-    rulings: std::sync::Mutex<Vec<Vec<Ruling>>>,
+    /// The body each `session` call was given, in order.
+    bodies: std::sync::Mutex<Vec<Body>>,
     /// When set, any `doctor` call panics: a test proving no doctor connection is made.
     doctor_panics: std::sync::atomic::AtomicBool,
     /// Scripted answers of `doctor_watched`; when none is left, it asks `doctor`.
@@ -118,7 +118,7 @@ impl FakeStarter {
             runs: Default::default(),
             doctors: Default::default(),
             calls: Default::default(),
-            rulings: Default::default(),
+            bodies: Default::default(),
             doctor_panics: Default::default(),
             doctor_runs: Default::default(),
             doctor_watched_calls: Default::default(),
@@ -204,7 +204,8 @@ impl FakeStarter {
 
     /// The rulings every session call so far was given, in order.
     pub fn rulings(&self) -> Vec<Vec<Ruling>> {
-        self.rulings.lock().unwrap().clone()
+        let bodies = self.bodies.lock().unwrap();
+        bodies.iter().map(|b| b.rulings.clone()).collect()
     }
 }
 
@@ -219,7 +220,7 @@ impl SessionStarter for FakeStarter {
         &self,
         build: &str,
         area: &str,
-        rulings: &[Ruling],
+        body: &Body,
         log: &Path,
         _watch: &dyn Fn() -> Option<Interrupt>,
         _now: &dyn Fn() -> String,
@@ -228,7 +229,7 @@ impl SessionStarter for FakeStarter {
             .lock()
             .unwrap()
             .push((build.to_string(), area.to_string()));
-        self.rulings.lock().unwrap().push(rulings.to_vec());
+        self.bodies.lock().unwrap().push(body.clone());
         if let Some(f) = self.at_session.lock().unwrap().take() {
             f();
         }

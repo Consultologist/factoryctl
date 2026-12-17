@@ -17,6 +17,7 @@ use crate::init::install::{
 };
 use crate::protected::{FIXED, Pattern, Protected};
 use crate::service::{escape_controls, home::check_tool};
+use crate::session::{MAX_BODY, room_for_rulings};
 use crate::setup::shell::shell_quote;
 use std::cell::Cell;
 use std::io::{self, IsTerminal, Write};
@@ -29,6 +30,9 @@ const NOTHING: &str = "Nothing was changed.";
 
 /// The most differing files `add protected` names; the rest are counted.
 const DIFFER_SHOWN: usize = 50;
+
+/// With fewer bytes than this left for the area's unread rulings, `add plan` says how many.
+const ROOM_WARNED: usize = 32768;
 
 /// What `add` takes from the command line, without clap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,6 +307,7 @@ fn edit(cmd: &AddCommand, old: &str, cfg: &BuildConfig, answer: &Answer) -> Resu
 
 /// The plan's entry. The hash is worked out here, from the text the helper read: the pin is the
 /// content, so the same file with the same content keeps its entry, whatever the newest commit is.
+/// A plan the driver could not send is refused, and one that leaves little for rulings says so (#91).
 fn edit_plan(
     old: &str,
     cfg: &BuildConfig,
@@ -326,6 +331,16 @@ fn edit_plan(
             shell_quote(area)
         ));
     }
+    let base = &cfg.base_branch;
+    let room = room_for_rulings(&cfg.name, area, path, plan).map_err(|too_long| {
+        format!("{path} on {base} cannot be sent to a session: {too_long}. Make the plan shorter")
+    })?;
+    let room = (room < ROOM_WARNED).then(|| {
+        format!(
+            "This plan leaves {room} of the {MAX_BODY} bytes a session request takes for the \
+             area's unread rulings. If they need more, the run stops for you."
+        )
+    });
     let new = ApprovedPlan {
         path: path.to_string(),
         sha256: sha256_hex(plan.as_bytes()),
@@ -333,12 +348,14 @@ fn edit_plan(
     };
     let was = approved.get(area);
     if was.is_some_and(|was| was.path == new.path && was.sha256 == new.sha256) {
+        let mut shown = vec![format!(
+            "{path} on {base} is the plan area {area} already has (SHA-256 {}).",
+            new.sha256
+        )];
+        shown.extend(room);
         return Ok(Edit {
             text: old.to_string(),
-            shown: vec![format!(
-                "{path} on {} is the plan area {area} already has (SHA-256 {}).",
-                cfg.base_branch, new.sha256
-            )],
+            shown,
         });
     }
     let (text, _) = set_plan(old, area, &new)?;
@@ -350,6 +367,7 @@ fn edit_plan(
         shown.push(format!("  old: {}, SHA-256 {}", was.path, was.sha256));
     }
     shown.push(format!("  new: {path}, SHA-256 {}", new.sha256));
+    shown.extend(room);
     Ok(Edit { text, shown })
 }
 
