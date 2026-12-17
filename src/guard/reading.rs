@@ -5,8 +5,6 @@
 //! The scan knows bash's quotes, expansions and redirections, not its grammar. It keeps its own
 //! stack of what is open, so a deeply nested command cannot overflow the guard's.
 
-use std::borrow::Cow;
-
 /// `cmd` with three things changed outside quotes:
 ///
 /// - a redirection, its target included, becomes a space. Of a here-document only the marker
@@ -17,10 +15,10 @@ use std::borrow::Cow;
 /// - a word that is a brace list becomes its parts with spaces between them, nested lists included.
 ///   Expansions and empty quotes joined to the list (`{git,push}$x`) are read as empty.
 ///
-/// Line continuations are joined first, as bash joins them ([`joined`]).
+/// A line continuation goes too, as in bash, or becomes a space between words.
 ///
 /// Comments and process substitutions stay as written. From the first word whose quotes or
-/// expansions do not balance, the rest of the text does too, but for its line continuations.
+/// expansions do not balance, the rest of the text does too.
 ///
 /// This loses text, so it may only ever add refusals to those of the command as written: gone are
 /// the files that redirections name, the commands inside a redirection's target (`> >(a)`,
@@ -30,9 +28,9 @@ use std::borrow::Cow;
 /// Its limits: it does not look inside what it keeps, so a redirection in
 /// `x=$(git 2>/dev/null push)` or `<(…)` is still there. An apostrophe in a here-document's body
 /// can leave all that follows as written. The `)` of a `case` pattern inside `$(…)` is taken for
-/// the end of the expansion, so what follows it can be misread or left as written.
+/// the end of the expansion, so what follows it can be misread or left as written. A line
+/// continuation inside an operator or between a `$` and its bracket is not joined.
 pub fn simplified(cmd: &str) -> String {
-    let cmd: &str = &joined(cmd);
     let mut out = String::with_capacity(cmd.len());
     let mut at = 0;
     while at < cmd.len() {
@@ -57,7 +55,9 @@ fn step(cmd: &str, at: usize, out: &mut String) -> Option<usize> {
     }
     let after_gap = skip_blanks(text, at);
     if after_gap > at {
-        out.push_str(cmd.get(at..after_gap)?);
+        // A line continuation joins lines, so it reads as a blank.
+        let gap = cmd.get(at..after_gap)?;
+        out.push_str(&gap.replace("\\\n", " "));
         return Some(after_gap);
     }
     if text.get(at) == Some(&b'#') {
@@ -75,208 +75,28 @@ fn step(cmd: &str, at: usize, out: &mut String) -> Option<usize> {
         for (start, end) in parts {
             out.push(' ');
             let part = cmd.get(start..end)?;
-            if scan_word(part.as_bytes(), 0)?.literal {
-                out.push_str(part);
+            let word = scan_word(part.as_bytes(), 0)?;
+            if word.literal {
+                push_joined(out, part, 0, &word)?;
             }
         }
     } else if word.only_expansions() {
         out.push(' ');
     } else {
-        out.push_str(cmd.get(at..word.end)?);
+        push_joined(out, cmd, at, &word)?;
     }
     Some(word.end)
 }
 
-/// `cmd` without its line continuations (a backslash and its newline), removed where bash removes
-/// them: everywhere but in single quotes, `$'…'`, comments and the body of a here-document whose
-/// delimiter is quoted.
-fn joined(cmd: &str) -> Cow<'_, str> {
-    if !cmd.contains("\\\n") {
-        return Cow::Borrowed(cmd);
+/// Writes `word`, which starts at `start` in `text`, without its line continuations.
+fn push_joined(out: &mut String, text: &str, start: usize, word: &Word) -> Option<()> {
+    let mut from = start;
+    for &at in &word.continuations {
+        out.push_str(text.get(from..at)?);
+        from = at + 2;
     }
-    let text = cmd.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(text.len());
-    let mut nesting = Nesting::default();
-    // Where in `out` the delimiter of each here-document whose body is still to come stands, and
-    // whether its marker is `<<-`.
-    let mut documents: Vec<(usize, bool)> = Vec::new();
-    // Inside `((…))`, where `<<` is a shift.
-    let mut arithmetic = false;
-    let mut i = 0;
-    loop {
-        let joins = nesting.joins_lines();
-        if joins {
-            i = skip_continuations(text, i);
-        }
-        let Some(&b) = text.get(i) else {
-            break;
-        };
-        // After a backslash the next byte is escaped, so it starts no continuation.
-        let next_at = if joins && b != b'\\' {
-            skip_continuations(text, i + 1)
-        } else {
-            i + 1
-        };
-        let next = text.get(next_at).copied();
-        let (token, width) = nesting.read(b, next);
-        if token == Token::Comment {
-            let end = comment_end(text, i);
-            out.extend(text.get(i..end).unwrap_or_default());
-            i = end;
-            continue;
-        }
-        if matches!(token, Token::Break | Token::Bracket) {
-            match b {
-                b'(' if out.last() == Some(&b'(') => arithmetic = true,
-                b')' if next == Some(b')') => arithmetic = false,
-                // `((a); b)` is no arithmetic; do not take it for one past its line.
-                b'\n' => arithmetic = false,
-                _ => {}
-            }
-        }
-        out.push(b);
-        i = next_at;
-        if width == 2 {
-            out.extend(next);
-            i = next_at + 1;
-        }
-        if token != Token::Break {
-            continue;
-        }
-        if b == b'<' && next == Some(b'<') {
-            // The second `<` too, and then the third of `<<<` or the `-` of `<<-`.
-            out.push(b'<');
-            i = skip_continuations(text, next_at + 1);
-            let third = text.get(i).copied().filter(|t| matches!(t, b'<' | b'-'));
-            if let Some(third) = third {
-                out.push(third);
-                i += 1;
-            }
-            if third != Some(b'<') && !arithmetic {
-                documents.push((out.len(), third == Some(b'-')));
-            }
-        } else if b == b'\n' {
-            // A marker inside another's delimiter is part of that word, balanced or not. So no
-            // text is read for two of them, however they are nested.
-            let mut read_to = 0;
-            for (at, strip_tabs) in std::mem::take(&mut documents) {
-                if at < read_to {
-                    continue;
-                }
-                let Some(delimiter) = Delimiter::read(&out, at, strip_tabs) else {
-                    break;
-                };
-                read_to = delimiter.end;
-                i = copy_body(text, i, &delimiter, !nesting.open.is_empty(), &mut out);
-            }
-        }
-    }
-    // Only ASCII is removed, so this is still UTF-8.
-    match String::from_utf8(out) {
-        Ok(joined) => Cow::Owned(joined),
-        Err(_) => Cow::Borrowed(cmd),
-    }
-}
-
-/// What ends a here-document's body.
-struct Delimiter {
-    /// The line, its quotes removed.
-    line: Vec<u8>,
-    /// It was quoted, so the body is text: nothing in it is joined.
-    quoted: bool,
-    /// The marker was `<<-`, so tabs before the line do not count.
-    strip_tabs: bool,
-    /// Where the delimiter ends, beside its marker.
-    end: usize,
-}
-
-impl Delimiter {
-    /// The delimiter after the marker that ends at `at`; `None` when there is none.
-    fn read(text: &[u8], at: usize, strip_tabs: bool) -> Option<Delimiter> {
-        let start = skip_blanks(text, at);
-        let end = scan_word(text, start)?.end;
-        let written = text.get(start..end).filter(|w| !w.is_empty())?;
-        let line: Vec<u8> = written
-            .iter()
-            .copied()
-            .filter(|b| !b"'\"\\".contains(b))
-            .collect();
-        Some(Delimiter {
-            quoted: line.len() < written.len(),
-            line,
-            strip_tabs,
-            end,
-        })
-    }
-
-    /// `line` from where the delimiter is looked for.
-    fn start<'a>(&self, line: &'a [u8]) -> &'a [u8] {
-        let tabs = if self.strip_tabs {
-            skip_while(line, 0, |b| b == b'\t')
-        } else {
-            0
-        };
-        line.get(tabs..).unwrap_or_default()
-    }
-}
-
-/// Copies the here-document's body at `at` to `out`, its delimiter's line included, and returns
-/// where that ends: the end of the text when the delimiter never comes, as in bash. Inside an
-/// expansion (`nested`), a `)` may follow the delimiter.
-fn copy_body(
-    text: &[u8],
-    at: usize,
-    delimiter: &Delimiter,
-    nested: bool,
-    out: &mut Vec<u8>,
-) -> usize {
-    let mut i = at;
-    while i < text.len() {
-        let line = out.len();
-        if nested {
-            let rest = text.get(i..).unwrap_or_default();
-            let from = delimiter.start(rest);
-            if from
-                .strip_prefix(delimiter.line.as_slice())
-                .is_some_and(|after| after.starts_with(b")"))
-            {
-                let length = rest.len() - from.len() + delimiter.line.len();
-                out.extend(rest.get(..length).unwrap_or_default());
-                return i + length;
-            }
-        }
-        // One line, or several joined into one.
-        while let Some(&b) = text.get(i) {
-            if b == b'\\' && !delimiter.quoted {
-                let next = text.get(i + 1).copied();
-                if next != Some(b'\n') {
-                    out.push(b);
-                    out.extend(next);
-                }
-                i += 2;
-                continue;
-            }
-            out.push(b);
-            i += 1;
-            if b == b'\n' {
-                break;
-            }
-        }
-        let written = out.get(line..).unwrap_or_default();
-        let written = written.strip_suffix(b"\n").unwrap_or(written);
-        if delimiter.start(written) == delimiter.line {
-            break;
-        }
-    }
-    i.min(text.len())
-}
-
-/// The end of the line continuations at `at`.
-fn skip_continuations(text: &[u8], mut at: usize) -> usize {
-    while text.get(at) == Some(&b'\\') && text.get(at + 1) == Some(&b'\n') {
-        at += 2;
-    }
-    at
+    out.push_str(text.get(from..word.end)?);
+    Some(())
 }
 
 /// Where the redirection at `at` ends, its target included; `Some(None)` when there is none here,
@@ -309,27 +129,40 @@ fn redirection_operator(text: &[u8], at: usize) -> Option<usize> {
         .map(|o| at + o.len())
 }
 
-/// The end of the digits, the `{name}` or the `{name[index]}` at `at`; `at` itself when there are
-/// none.
+/// The end of the digits, the `{name}` or the `{name[index]}` at `at`, with the line continuations
+/// that follow it; `at` itself when there are none.
 fn descriptor_end(text: &[u8], at: usize) -> usize {
-    if text.get(at) != Some(&b'{') {
-        return skip_while(text, at, |b| b.is_ascii_digit());
-    }
-    let name = name_end(text, at + 1);
-    if name == at + 1 {
+    let end = if text.get(at) == Some(&b'{') {
+        let name = name_end(text, at + 1);
+        match text.get(name) {
+            Some(b'}') if name > at + 1 => name + 1,
+            Some(b'[') if name > at + 1 => match scan_word(text, at) {
+                Some(word)
+                    if text
+                        .get(name..word.end)
+                        .is_some_and(|index| index.ends_with(b"]}")) =>
+                {
+                    word.end
+                }
+                _ => at,
+            },
+            _ => at,
+        }
+    } else {
+        skip_while(text, at, |b| b.is_ascii_digit())
+    };
+    if end == at {
         return at;
     }
-    match text.get(name) {
-        Some(b'}') => name + 1,
-        Some(b'[') => scan_word(text, at)
-            .map(|word| word.end)
-            .filter(|&end| {
-                text.get(name..end)
-                    .is_some_and(|index| index.ends_with(b"]}"))
-            })
-            .unwrap_or(at),
-        _ => at,
+    skip_continuations(text, end)
+}
+
+/// The end of the line continuations at `at`.
+fn skip_continuations(text: &[u8], mut at: usize) -> usize {
+    while text.get(at) == Some(&b'\\') && text.get(at + 1) == Some(&b'\n') {
+        at += 2;
     }
+    at
 }
 
 /// The end of the variable name at `at`; `at` itself when there is none.
@@ -350,9 +183,15 @@ fn skip_while(text: &[u8], mut at: usize, wanted: impl Fn(u8) -> bool) -> usize 
     at
 }
 
-/// The end of the spaces and tabs at `at`.
-fn skip_blanks(text: &[u8], at: usize) -> usize {
-    skip_while(text, at, |b| matches!(b, b' ' | b'\t'))
+/// The end of the spaces, tabs and line continuations at `at`.
+fn skip_blanks(text: &[u8], mut at: usize) -> usize {
+    loop {
+        match (text.get(at), text.get(at + 1)) {
+            (Some(b' ' | b'\t'), _) => at += 1,
+            (Some(b'\\'), Some(b'\n')) => at += 2,
+            _ => return at,
+        }
+    }
 }
 
 /// The end of the comment at `at`: its newline, or the end of the text.
@@ -373,6 +212,8 @@ struct Word {
     braces: Vec<Brace>,
     /// There is literal text after the last of `braces`.
     text_after_braces: bool,
+    /// Where each line continuation is (a backslash and its newline), outside single quotes.
+    continuations: Vec<usize>,
 }
 
 /// A `{`, `,` or `}` of a word.
@@ -391,7 +232,7 @@ impl Word {
     }
 }
 
-/// What is open at a point in the text.
+/// What is open at a point inside a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
     /// `'…'`
@@ -410,134 +251,111 @@ enum Open {
     Tick,
 }
 
-/// What the text at a point is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Token {
-    /// Text that stands for itself, escaped or in quotes or not.
-    Text,
-    /// A quote that opens or closes.
-    Quote,
-    /// `$` and the first character of a variable's name.
-    Variable,
-    /// The start of `$(…)`, `${…}` or backticks.
-    Expansion,
-    /// The start of `<(…)` or `>(…)`.
-    Process,
-    /// The end of either, or a plain parenthesis inside one.
-    Bracket,
-    /// The `#` of a comment, which runs to the end of its line.
-    Comment,
-    /// A blank, a newline or an operator between words.
-    Break,
-}
-
-/// Which quotes and expansions are open, read from left to right. The one reader of both scans:
-/// [`joined`] and [`scan_word`].
-#[derive(Debug, Default)]
-struct Nesting {
-    /// Innermost last.
-    open: Vec<Open>,
-    /// A word has begun, so a `#` is part of it and starts no comment.
-    begun: bool,
-}
-
-impl Nesting {
-    /// A line continuation here is removed.
-    fn joins_lines(&self) -> bool {
-        !matches!(self.open.last(), Some(Open::Single | Open::Ansi))
-    }
-
-    /// Reads `b`, which `next` follows: what it is, and how many of the two it takes. After a
-    /// comment's `#`, the caller goes on from the end of the line.
-    fn read(&mut self, b: u8, next: Option<u8>) -> (Token, usize) {
-        let inside = self.open.last().copied();
-        // Most things begin a word or go on with one; the others say so below.
-        let had_begun = std::mem::replace(&mut self.begun, true);
-        match (inside, b) {
-            (Some(Open::Single | Open::Ansi), b'\'') => self.close(Token::Quote),
-            (Some(Open::Single), _) => (Token::Text, 1),
-            (_, b'\\') => (Token::Text, 2),
-            (Some(Open::Ansi), _) => (Token::Text, 1),
-            (Some(Open::Tick), b'`') => self.close(Token::Bracket),
-            (Some(Open::Tick), _) => (Token::Text, 1),
-            (_, b'`') => self.opens(Open::Tick, Token::Expansion, 1),
-            (_, b'$') => self.dollar(next),
-            (Some(Open::Double), b'"') => self.close(Token::Quote),
-            (_, b'"') => self.opens(Open::Double, Token::Quote, 1),
-            (Some(Open::Double), _) => (Token::Text, 1),
-            (_, b'\'') => self.opens(Open::Single, Token::Quote, 1),
-            (Some(Open::Param), b'}') | (Some(Open::Paren), b')') => self.close(Token::Bracket),
-            (Some(Open::Param), _) => (Token::Text, 1),
-            // What is left is among words: in no quotes, or inside `$(…)`.
-            (_, b'<' | b'>') if next == Some(b'(') => self.opens(Open::Paren, Token::Process, 2),
-            (Some(_), b'(') => self.opens(Open::Group, Token::Bracket, 1),
-            (Some(Open::Group), b')') => {
-                self.begun = false;
-                self.close(Token::Bracket)
-            }
-            (_, b'#') if !had_begun => {
-                self.begun = false;
-                (Token::Comment, 1)
-            }
-            (_, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')') => {
-                self.begun = false;
-                (Token::Break, 1)
-            }
-            _ => (Token::Text, 1),
-        }
-    }
-
-    /// Reads a `$`. Directly in double quotes, `$'` and `$"` are a `$` and then a quote.
-    fn dollar(&mut self, next: Option<u8>) -> (Token, usize) {
-        let in_double = self.open.last() == Some(&Open::Double);
-        match next {
-            Some(b'(') => self.opens(Open::Paren, Token::Expansion, 2),
-            Some(b'{') => self.opens(Open::Param, Token::Expansion, 2),
-            Some(b'\'') if !in_double => self.opens(Open::Ansi, Token::Quote, 2),
-            Some(b'"') if !in_double => self.opens(Open::Double, Token::Quote, 2),
-            Some(b) if b.is_ascii_alphanumeric() || b"_@*#?-$!".contains(&b) => {
-                (Token::Variable, 2)
-            }
-            _ => (Token::Text, 1),
-        }
-    }
-
-    fn opens(&mut self, what: Open, token: Token, width: usize) -> (Token, usize) {
-        self.open.push(what);
-        self.begun = false;
-        (token, width)
-    }
-
-    fn close(&mut self, token: Token) -> (Token, usize) {
-        self.open.pop();
-        (token, 1)
-    }
-}
-
 /// The word at `at`, empty when a blank or an operator is there; `None` when its quotes or
 /// expansions do not balance.
 fn scan_word(text: &[u8], at: usize) -> Option<Word> {
     let mut word = Word::default();
-    // The caller has read any comment at `at`.
-    let mut nesting = Nesting {
-        begun: true,
-        ..Nesting::default()
-    };
+    // Innermost last.
+    let mut open: Vec<Open> = Vec::new();
+    // Inside `$(…)`: a word of its commands has begun, so a `#` is part of it and no comment.
+    let mut begun = false;
     let mut i = at;
     while let Some(&b) = text.get(i) {
+        let next = text.get(i + 1).copied();
+        let inside = open.last().copied();
         // Text of the word itself, not of an expansion in it. Quotes directly in the word are
         // never more than one deep.
-        let bare = nesting.open.is_empty();
-        let own = match nesting.open.last() {
+        let own = match inside {
             None => true,
-            Some(Open::Single | Open::Ansi | Open::Double) => nesting.open.len() == 1,
+            Some(Open::Single | Open::Ansi | Open::Double) => open.len() == 1,
             Some(_) => false,
         };
-        let (token, width) = nesting.read(b, text.get(i + 1).copied());
-        let mut end = i + width;
-        match token {
-            Token::Break if bare => break,
-            Token::Text if bare && width == 1 && matches!(b, b'{' | b',' | b'}') => {
+        // Most things begin a word or go on with one; the others say so below.
+        let had_begun = std::mem::replace(&mut begun, true);
+        // How many bytes this takes, and whether they are text.
+        let (taken, literal) = match (inside, b) {
+            (Some(Open::Single), b'\'') | (Some(Open::Ansi), b'\'') => {
+                open.pop();
+                (1, false)
+            }
+            (Some(Open::Single), _) => (1, true),
+            (Some(Open::Ansi), b'\\') => (2, true),
+            (Some(Open::Ansi), _) => (1, true),
+            (_, b'\\') if next == Some(b'\n') => {
+                word.continuations.push(i);
+                begun = had_begun;
+                (2, false)
+            }
+            (_, b'\\') => (2, true),
+            (Some(Open::Tick), b'`') => {
+                open.pop();
+                (1, false)
+            }
+            (Some(Open::Tick), _) => (1, true),
+            (_, b'`') => {
+                word.expansion = true;
+                open.push(Open::Tick);
+                (1, false)
+            }
+            (_, b'$') => match dollar(text, i, inside == Some(Open::Double)) {
+                Dollar::Text => (1, true),
+                Dollar::Variable(end) => {
+                    word.expansion = true;
+                    (end - i, false)
+                }
+                Dollar::Opens(what) => {
+                    word.expansion |= matches!(what, Open::Paren | Open::Param);
+                    open.push(what);
+                    begun = false;
+                    (2, false)
+                }
+            },
+            (Some(Open::Double), b'"') => {
+                open.pop();
+                (1, false)
+            }
+            (_, b'"') => {
+                open.push(Open::Double);
+                (1, false)
+            }
+            (Some(Open::Double), _) => (1, true),
+            (_, b'\'') => {
+                open.push(Open::Single);
+                (1, false)
+            }
+            (Some(Open::Param), b'}') | (Some(Open::Paren), b')') => {
+                open.pop();
+                (1, false)
+            }
+            (None | Some(Open::Paren | Open::Group), b'<' | b'>') if next == Some(b'(') => {
+                open.push(Open::Paren);
+                begun = false;
+                (2, true)
+            }
+            (Some(Open::Paren | Open::Group), b'(') => {
+                open.push(Open::Group);
+                begun = false;
+                (1, false)
+            }
+            (Some(Open::Group), b')') => {
+                open.pop();
+                begun = false;
+                (1, false)
+            }
+            (Some(Open::Paren | Open::Group), b'#') if !had_begun => {
+                begun = false;
+                (comment_end(text, i) - i, false)
+            }
+            (
+                Some(Open::Paren | Open::Group),
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>',
+            ) => {
+                begun = false;
+                (1, false)
+            }
+            (Some(_), _) => (1, true),
+            (None, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')') => break,
+            (None, b'{' | b',' | b'}') => {
                 word.braces.push(Brace {
                     at: i,
                     byte: b,
@@ -545,23 +363,41 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
                 });
                 word.literal = true;
                 word.text_after_braces = false;
+                (1, false)
             }
-            Token::Text | Token::Process if own => {
-                word.literal = true;
-                word.text_after_braces = true;
-            }
-            Token::Variable => {
-                word.expansion = true;
-                end = end.max(name_end(text, i + 1));
-            }
-            Token::Expansion => word.expansion = true,
-            Token::Comment => end = comment_end(text, i),
-            Token::Text | Token::Process | Token::Quote | Token::Bracket | Token::Break => {}
-        }
-        i = end;
+            (None, _) => (1, true),
+        };
+        word.literal |= own && literal;
+        word.text_after_braces |= own && literal;
+        i += taken;
     }
     word.end = i.min(text.len());
-    nesting.open.is_empty().then_some(word)
+    open.is_empty().then_some(word)
+}
+
+/// What a `$` starts.
+enum Dollar {
+    /// Nothing: it is itself.
+    Text,
+    /// A variable without braces, which ends there.
+    Variable(usize),
+    /// Something that has to be closed.
+    Opens(Open),
+}
+
+/// Reads the `$` at `at`. Directly in double quotes, `$'` and `$"` are a `$` and then a quote.
+fn dollar(text: &[u8], at: usize, in_double: bool) -> Dollar {
+    match text.get(at + 1) {
+        Some(b'(') => Dollar::Opens(Open::Paren),
+        Some(b'{') => Dollar::Opens(Open::Param),
+        Some(b'\'') if !in_double => Dollar::Opens(Open::Ansi),
+        Some(b'"') if !in_double => Dollar::Opens(Open::Double),
+        Some(b) if b.is_ascii_digit() || b"@*#?-$!".contains(b) => Dollar::Variable(at + 2),
+        _ => match name_end(text, at + 1) {
+            end if end > at + 1 => Dollar::Variable(end),
+            _ => Dollar::Text,
+        },
+    }
 }
 
 /// A `{…}` in a word.

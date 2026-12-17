@@ -94,75 +94,6 @@ fn a_line_continuation_that_touches_a_word_is_removed() {
 }
 
 #[test]
-fn a_line_continuation_is_joined_wherever_bash_joins_it() {
-    check_all(&[
-        ("git 1\\\n2>a push x", "git push x"),
-        ("git {f\\\nd}>a push x", "git push x"),
-        ("git {a[0]\\\n}>a push x", "git push x"),
-        ("git {a[0]}\\\n>b push x", "git push x"),
-        ("git &\\\n>a push x", "git push x"),
-        ("git >\\\n>a push x", "git push x"),
-        ("git 2>\\\n&1 push x", "git push x"),
-        ("git $\\\n(true) push x", "git push x"),
-        ("git $\\\n{x} push x", "git push x"),
-        ("git $\\\n\\\nx push x", "git push x"),
-        ("git $x\\\ny push x", "git push x"),
-        ("git \"$\\\n(true \"it's\")\" pu\\\nsh x", "git push x"),
-        ("gi\\\nt push x", "git push x"),
-        ("git `true a\\\nb` push x", "git push x"),
-        // The comment ends at its newline, so what follows is live.
-        ("true # a\\\ngit 2>a push x", "true # a\\\ngit push x"),
-    ]);
-    check_unchanged(&[
-        "git $'a\\\nb' 'c\\\nd'",
-        "true; # a\\\ngit push x",
-        "echo x$(a # b\\\n)",
-    ]);
-}
-
-#[test]
-fn a_here_document_is_joined_as_bash_joins_it() {
-    check_all(&[
-        // Quoted: the body is text, and its apostrophe opens nothing.
-        (
-            "cat <<'E'\na' b\\\nE\ngi\\\nt 'push' x",
-            "cat a' b\\\nE\ngit 'push' x",
-        ),
-        ("cat <<'E'\na\\\nE\ngi\\\nt push x", "cat a\\\nE git push x"),
-        ("cat <<\\E\na\\\nE\ngi\\\nt push x", "cat a\\\nE git push x"),
-        (
-            "cat <<-\"E\"\n\ta\\\n\tE\ngi\\\nt push x",
-            "cat a\\\n E git push x",
-        ),
-        // Not quoted: lines are joined before the delimiter is looked for.
-        ("cat <<E\na\\\nE\nE\ngi\\\nt push x", "cat aE E git push x"),
-        ("cat <<E\\\nF\na\nEF\ngi\\\nt push x", "cat a EF git push x"),
-        (
-            "cat <\\\n<E\na\\\\\nE\ngi\\\nt push x",
-            "cat a\\\\\nE git push x",
-        ),
-        // Two on one line.
-        (
-            "cat <<A; cat <<'B'\na\\\nb\nA\nc\\\nd\nB\ngi\\\nt push x",
-            "cat ; cat ab A c\\\nd B git push x",
-        ),
-        // In an expansion, where a `)` may follow the delimiter.
-        ("git $(cat <<'E'\na\\\nE\n) pu\\\nsh x", "git push x"),
-        ("git $(cat <<'E'\na\\\nE) pu\\\nsh x", "git push x"),
-        // A shift and a here-string have no body.
-        (
-            "v=$((1<<2))\n# a\\\ngit 2>a push x",
-            "v=$((1<<2))\n# a\\\ngit push x",
-        ),
-        (
-            "((1<<2))\n# a\\\ngit 2>a push x",
-            "(( ))\n# a\\\ngit push x",
-        ),
-        ("cat <<<E\n# a\\\ngit 2>a push x", "cat\n# a\\\ngit push x"),
-    ]);
-}
-
-#[test]
 fn a_hash_inside_a_word_is_no_comment() {
     check_all(&[
         (
@@ -304,25 +235,12 @@ fn what_does_not_balance_stays_as_written() {
 
 #[test]
 fn a_huge_command_is_read_in_time() {
-    const SIZE: usize = 4 * 1024 * 1024;
-    let units = [
-        "$(", "\"", "{a,", ">", "{a[", "a\\\n", "\\\n", "$\\\n", "<\\\n", "<<a\n", "<<a ", "<<$(",
-    ];
-    let mut cases: Vec<(&str, String)> = units
-        .iter()
-        .map(|unit| (*unit, unit.repeat(SIZE / unit.len())))
-        .collect();
-    let deep = SIZE / 5;
-    cases.push(("<<$( closed", "<<$(".repeat(deep) + &")".repeat(deep)));
-    for (name, cmd) in cases {
-        // With a line continuation, the text is also joined; with a newline, its here-documents
-        // are read.
-        for cmd in [format!("\\\n{cmd}\n"), cmd] {
-            let started = Instant::now();
-            let read = simplified(&cmd);
-            let took = started.elapsed();
-            assert!(read.len() <= cmd.len());
-            assert!(took < Duration::from_secs(2), "{name:?} took {took:?}");
-        }
+    for unit in ["$(", "\"", "{a,", ">", "{a[", "a\\\n"] {
+        let cmd = unit.repeat(4 * 1024 * 1024 / unit.len());
+        let started = Instant::now();
+        let read = simplified(&cmd);
+        let took = started.elapsed();
+        assert!(read.len() <= cmd.len());
+        assert!(took < Duration::from_secs(2), "{unit:?} took {took:?}");
     }
 }
