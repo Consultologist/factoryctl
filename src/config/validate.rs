@@ -157,25 +157,28 @@ fn repository_form(raw: &Raw) -> Result<(), String> {
     }
 }
 
-/// Area ids go into file names: `[A-Za-z0-9][A-Za-z0-9._-]*`.
-fn area_ids_safe(raw: &Raw) -> Result<(), String> {
-    for id in &raw.areas.ids {
-        let mut chars = id.chars();
-        let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-        if !ok {
-            return Err(format!(
-                "areas.ids: \"{id}\" is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
-            ));
-        }
-        if id.ends_with(".lock") || id.contains("..") || id == "HEAD" {
-            return Err(format!(
-                "areas.ids: \"{id}\" is not allowed; git renames a worktree's admin folder named \
-                 like that (an id ending .lock, holding .., or equal to HEAD)"
-            ));
-        }
+/// One area id: it goes into file names, `[A-Za-z0-9][A-Za-z0-9._-]*`, and git must not rename
+/// the worktree's admin folder named after it. The one check of `areas.ids` and of the editor.
+pub fn check_area_id(id: &str) -> Result<(), String> {
+    let mut chars = id.chars();
+    let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !ok {
+        return Err(format!(
+            "areas.ids: \"{id}\" is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
+        ));
+    }
+    if id.ends_with(".lock") || id.contains("..") || id == "HEAD" {
+        return Err(format!(
+            "areas.ids: \"{id}\" is not allowed; git renames a worktree's admin folder named \
+             like that (an id ending .lock, holding .., or equal to HEAD)"
+        ));
     }
     Ok(())
+}
+
+fn area_ids_safe(raw: &Raw) -> Result<(), String> {
+    raw.areas.ids.iter().try_for_each(|id| check_area_id(id))
 }
 
 fn plugins_valid(raw: &Raw) -> Result<(), String> {

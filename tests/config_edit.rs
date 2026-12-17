@@ -1,7 +1,7 @@
 //! The config editor changes the text of a list or of a plan's entry and nothing else.
 
 use factoryctl::config::ApprovedPlan;
-use factoryctl::config_edit::{append_area, append_protected, set_plan};
+use factoryctl::config_edit::{Edit, append_area, append_protected, check_edit, set_plan};
 
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -97,7 +97,7 @@ fn append_area_refuses_what_makes_the_edit_wrong() {
     let e = append_area(&text, "a b").unwrap_err();
     assert!(e.contains("\"a b\""), "{e}");
     let e = append_area(&text, "").unwrap_err();
-    assert!(e.contains("area id"), "{e}");
+    assert!(e.contains("areas.ids") && e.contains("not allowed"), "{e}");
     let e = append_area("[areas]\nplans_by = \"owner\"\n", "00").unwrap_err();
     assert!(e.contains("areas.ids"), "{e}");
     let e = append_area("[build]\nname = \"x\"\n", "00").unwrap_err();
@@ -105,7 +105,7 @@ fn append_area_refuses_what_makes_the_edit_wrong() {
     let e = append_area("[areas]\nids = \"00\"\n", "00").unwrap_err();
     assert!(e.contains("areas.ids") && e.contains("list"), "{e}");
     let e = append_area("[areas\nids = [", "00").unwrap_err();
-    assert!(e.contains("not TOML") || e.contains("TOML"), "{e}");
+    assert!(e.contains("not TOML"), "{e}");
 }
 
 #[test]
@@ -379,4 +379,102 @@ fn every_edit_stays_inside_what_it_edits() {
     only_inside(&text, &added, plans);
     let (replaced, _) = set_plan(&text, "00", &plan("docs/p1.md", SHA_B, None)).unwrap();
     only_inside(&text, &replaced, plans);
+}
+
+#[test]
+fn set_plan_refuses_a_plans_table_with_no_header_of_its_own() {
+    let text = file(
+        r#"ids = ["00", "01", "02"]"#,
+        &format!(
+            "[areas.plans.\"00\"]\npath = \"a\"\nsha256 = \"{SHA_A}\"\n\n[areas.plans.\"02\"]\npath = \"c\"\nsha256 = \"{SHA_A}\"\n"
+        ),
+        "extra = []",
+    );
+    let e = set_plan(&text, "01", &plan("docs/p1.md", SHA_B, None)).unwrap_err();
+    assert!(e.contains("areas.plans") && e.contains("header"), "{e}");
+}
+
+#[test]
+fn set_plan_refuses_dotted_entries_in_an_inline_table() {
+    let text = file(r#"ids = ["00", "01"]"#, "", "extra = []").replace(
+        "plans_by = \"owner\"\n",
+        &format!(
+            "plans_by = \"owner\"\nplans = {{ \"00\".path = \"x\", \"00\".sha256 = \"{SHA_A}\" }}\n"
+        ),
+    );
+    let p = plan("docs/p1.md", SHA_B, None);
+    let e = set_plan(&text, "01", &p).unwrap_err();
+    assert!(e.contains("areas.plans") && e.contains("dotted"), "{e}");
+    let e = set_plan(&text, "00", &p).unwrap_err();
+    assert!(
+        e.contains("areas.plans.\"00\"") && e.contains("dotted"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_comma_and_bracket_below_the_last_entry_do_not_take_the_new_one_outside() {
+    let before = file("ids = [\n  \"00\",\n  \"01\"\n  ,]", "", "extra = []");
+    let after = file(
+        "ids = [\n  \"00\",\n  \"01\", \"zz\"\n  ,]",
+        "",
+        "extra = []",
+    );
+    assert_eq!(append_area(&before, "zz").unwrap(), after);
+    let before = file(r#"ids = ["00"]"#, "", "extra = [\n  \"a\" # c\n  , ]");
+    let after = file(
+        r#"ids = ["00"]"#,
+        "",
+        "extra = [\n  \"a\", \"zz\" # c\n  , ]",
+    );
+    assert_eq!(append_protected(&before, "zz").unwrap(), after);
+}
+
+#[test]
+fn an_area_id_is_checked_by_the_configs_own_rule() {
+    let text = file(r#"ids = ["00"]"#, &plans_header(""), "extra = []");
+    for id in ["a.lock", "a..b", "HEAD"] {
+        let e = append_area(&text, id).unwrap_err();
+        assert!(e.contains(id) && e.contains("worktree"), "{e}");
+        let e = set_plan(&text, id, &plan("p", SHA_A, None)).unwrap_err();
+        assert!(e.contains(id) && e.contains("worktree"), "{e}");
+    }
+}
+
+#[test]
+fn a_pattern_the_config_refuses_is_refused() {
+    let text = file(r#"ids = ["00"]"#, "", "extra = []");
+    let e = append_protected(&text, "").unwrap_err();
+    assert!(e.contains("protected.extra"), "{e}");
+}
+
+#[test]
+fn an_inline_areas_table_is_named_as_such() {
+    let text = "areas = { ids = [\"00\"] }\n";
+    let e = append_area(text, "01").unwrap_err();
+    assert!(e.contains("inline table") && e.contains("[areas]"), "{e}");
+    let e = set_plan(text, "00", &plan("p", SHA_A, None)).unwrap_err();
+    assert!(e.contains("inline table"), "{e}");
+}
+
+#[test]
+fn the_result_is_checked_against_the_intended_change() {
+    let old = file(r#"ids = ["00"]"#, &plans_header(""), "extra = []");
+    let good = append_area(&old, "01").unwrap();
+    check_edit(&old, &good, &Edit::Area("01")).unwrap();
+    // A wrong result: the id went to the wrong list, or another value changed, or no TOML.
+    let wrong = old.replace("extra = []", "extra = [\"01\"]");
+    let e = check_edit(&old, &wrong, &Edit::Area("01")).unwrap_err();
+    assert!(e.contains("by hand"), "{e}");
+    let wrong = good.replace("name = \"fctest\"", "name = \"other\"");
+    assert!(check_edit(&old, &wrong, &Edit::Area("01")).is_err());
+    let e = check_edit(&old, "[areas", &Edit::Area("01")).unwrap_err();
+    assert!(e.contains("by hand"), "{e}");
+    let p = plan("docs/p0.md", SHA_A, None);
+    let (added, _) = set_plan(&old, "00", &p).unwrap();
+    check_edit(&old, &added, &Edit::Plan("00", &p)).unwrap();
+    assert!(check_edit(&old, &added, &Edit::Plan("01", &p)).is_err());
+    let out = append_protected(&old, "x/").unwrap();
+    check_edit(&old, &out, &Edit::Protected("x/")).unwrap();
+    assert!(check_edit(&old, &out, &Edit::Protected("y/")).is_err());
 }

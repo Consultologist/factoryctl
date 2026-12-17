@@ -6,7 +6,8 @@
 //! spliced here. The functions refuse only what makes the edit itself wrong (an id already listed,
 //! no such list, text that is not TOML); the caller checks the result with `config::parse_build`.
 
-use crate::config::{ApprovedPlan, valid_name};
+use crate::config::{ApprovedPlan, check_area_id};
+use crate::protected::Pattern;
 use toml_edit::{Array, Document, InlineTable, Item, Table, Value};
 
 type Parsed<'a> = Document<&'a str>;
@@ -79,8 +80,16 @@ fn splice(text: &str, at: usize, insert: &str) -> String {
     format!("{}{insert}{}", &text[..at], &text[at..])
 }
 
-fn table_of<'a>(doc: &'a Parsed<'_>, section: &str) -> Option<&'a Table> {
-    doc.as_table().get(section).and_then(Item::as_table)
+/// The `[section]` table; a section written as an inline table, or missing, is refused by name.
+fn section_table<'a>(doc: &'a Parsed<'_>, section: &str, key: &str) -> Result<&'a Table, String> {
+    match doc.as_table().get(section) {
+        Some(Item::Table(t)) => Ok(t),
+        Some(_) => Err(format!(
+            "{key}: [{section}] is written as an inline table, which this command cannot edit; \
+             edit the file by hand"
+        )),
+        None => Err(format!("{key}: the config has no [{section}] table")),
+    }
 }
 
 /// Add `literal` (already TOML) at the end of the list `section.key`, refusing a `value` already in it.
@@ -94,7 +103,7 @@ fn append_to_list(
 ) -> Result<String, String> {
     let name = format!("{section}.{key}");
     let doc = parse(text)?;
-    let Some(item) = table_of(&doc, section).and_then(|t| t.get(key)) else {
+    let Some(item) = section_table(&doc, section, &name)?.get(key) else {
         return Err(format!(
             "{name}: the config has no [{section}] {key} list to add the {what} to"
         ));
@@ -121,6 +130,10 @@ fn append_to_list(
     let indent = indent_of(text, last.start).to_string();
     if array.trailing_comma() {
         let comma = skip_blank(text, last.end);
+        if !text[comma + 1..close].contains('\n') {
+            // The comma and `]` are on a line below: the new entry goes straight after the last.
+            return Ok(splice(text, last.end, &format!(", {literal}")));
+        }
         let at = line_end(text, comma + 1);
         let nl = newline_at(text, at);
         Ok(splice(text, at, &format!("{nl}{indent}{literal},")))
@@ -134,24 +147,25 @@ fn append_to_list(
 
 /// Add `id` at the end of `[areas] ids`.
 pub fn append_area(text: &str, id: &str) -> Result<String, String> {
-    if !valid_name(id) {
-        return Err(format!(
-            "areas.ids: \"{id}\" is not an area id; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
-        ));
-    }
-    append_to_list(text, "areas", "ids", id, &quoted(id), "area")
+    check_area_id(id)?;
+    let out = append_to_list(text, "areas", "ids", id, &quoted(id), "area")?;
+    check_edit(text, &out, &Edit::Area(id))?;
+    Ok(out)
 }
 
 /// Add `pattern` at the end of `[protected] extra`.
 pub fn append_protected(text: &str, pattern: &str) -> Result<String, String> {
-    append_to_list(
+    Pattern::parse(pattern).map_err(|e| format!("protected.extra: \"{pattern}\": {e}"))?;
+    let out = append_to_list(
         text,
         "protected",
         "extra",
         pattern,
         &quoted(pattern),
         "protected path",
-    )
+    )?;
+    check_edit(text, &out, &Edit::Protected(pattern))?;
+    Ok(out)
 }
 
 /// An entry's value: `{ path = ..., sha256 = ..., commit = ... }`, the commit only when there is one.
@@ -199,15 +213,45 @@ pub fn set_plan(
     area: &str,
     plan: &ApprovedPlan,
 ) -> Result<(String, Option<ApprovedPlan>), String> {
-    if !valid_name(area) {
+    check_area_id(area)?;
+    let (out, old) = splice_plan(text, area, plan)?;
+    check_edit(text, &out, &Edit::Plan(area, plan))?;
+    Ok((out, old))
+}
+
+/// Replace an inline entry's value in the text, returning the plan it held.
+fn replace_entry(
+    text: &str,
+    area: &str,
+    entry: Option<&InlineTable>,
+    value: &str,
+    not_inline: &str,
+) -> Result<(String, Option<ApprovedPlan>), String> {
+    let key = format!("areas.plans.\"{area}\"");
+    let Some(entry) = entry else {
+        return Err(not_inline.to_string());
+    };
+    if entry.is_dotted() {
         return Err(format!(
-            "areas.plans: \"{area}\" is not an area id; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
+            "{key} is written with dotted keys; replace it by hand, or write it as \
+             \"{area}\" = {{ path = ..., sha256 = ... }}"
         ));
     }
-    let doc = parse(text)?;
-    let Some(areas) = table_of(&doc, "areas") else {
-        return Err("areas.plans: the config has no [areas] table".to_string());
+    let old = read_entry(area, entry)?;
+    let Some(span) = entry.span() else {
+        return Err(format!("{key}: its place in the text was not found"));
     };
+    let out = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
+    Ok((out, Some(old)))
+}
+
+fn splice_plan(
+    text: &str,
+    area: &str,
+    plan: &ApprovedPlan,
+) -> Result<(String, Option<ApprovedPlan>), String> {
+    let doc = parse(text)?;
+    let areas = section_table(&doc, "areas", "areas.plans")?;
     let Some(plans) = areas.get("plans") else {
         return Err(
             "areas.plans: the config has no [areas.plans] table to add the plan to; add the \
@@ -228,7 +272,8 @@ pub fn set_plan(
                 .to_string(),
         ),
         Item::Table(t) => {
-            let Some(header) = t.span() else {
+            let header = t.span().filter(|_| !t.is_implicit());
+            let Some(header) = header else {
                 return Err(
                     "areas.plans has no [areas.plans] header of its own (only its entries' \
                      tables); add the header first"
@@ -236,15 +281,7 @@ pub fn set_plan(
                 );
             };
             if let Some(existing) = t.get(area) {
-                let Some(entry) = existing.as_inline_table() else {
-                    return Err(not_inline);
-                };
-                let old = read_entry(area, entry)?;
-                let Some(span) = entry.span() else {
-                    return Err(format!("{key}: its place in the text was not found"));
-                };
-                let out = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
-                return Ok((out, Some(old)));
+                return replace_entry(text, area, existing.as_inline_table(), &value, &not_inline);
             }
             let line = format!("{} = {value}", quoted(area));
             // After the last inline entry's line, else after the header's line.
@@ -263,15 +300,16 @@ pub fn set_plan(
         }
         Item::Value(Value::InlineTable(t)) => {
             if let Some(existing) = t.get(area) {
-                let Some(entry) = existing.as_inline_table() else {
-                    return Err(not_inline);
-                };
-                let old = read_entry(area, entry)?;
-                let Some(span) = entry.span() else {
-                    return Err(format!("{key}: its place in the text was not found"));
-                };
-                let out = format!("{}{value}{}", &text[..span.start], &text[span.end..]);
-                return Ok((out, Some(old)));
+                return replace_entry(text, area, existing.as_inline_table(), &value, &not_inline);
+            }
+            if t.iter()
+                .any(|(_, v)| v.as_inline_table().is_some_and(InlineTable::is_dotted))
+            {
+                return Err(
+                    "areas.plans has entries written with dotted keys; rewrite them as \
+                     \"<area>\" = { path = ..., sha256 = ... } first"
+                        .to_string(),
+                );
             }
             let Some(span) = t.span() else {
                 return Err("areas.plans: its place in the text was not found".to_string());
@@ -292,5 +330,70 @@ pub fn set_plan(
             Ok((out, None))
         }
         _ => Err("areas.plans is neither a table nor an inline table".to_string()),
+    }
+}
+
+/// The change an edit was asked to make.
+pub enum Edit<'a> {
+    /// An id at the end of `areas.ids`.
+    Area(&'a str),
+    /// The area's entry in `areas.plans`.
+    Plan(&'a str, &'a ApprovedPlan),
+    /// A pattern at the end of `protected.extra`.
+    Protected(&'a str),
+}
+
+/// Check an edit's result by its values: the old file's, plus exactly the intended change and
+/// nothing else. A result that does not parse, or differs in any other way, means the file is
+/// written in a form this editor does not handle, and is refused rather than returned.
+pub fn check_edit(old: &str, new: &str, edit: &Edit) -> Result<(), String> {
+    let by_hand = "the file is written in a form this command cannot edit; edit it by hand";
+    let (Ok(old), Ok(new)) = (old.parse::<toml::Table>(), new.parse::<toml::Table>()) else {
+        return Err(format!("the edit does not give valid TOML: {by_hand}"));
+    };
+    let mut expected = old;
+    let done = match edit {
+        Edit::Area(id) => push_string(&mut expected, "areas", "ids", id),
+        Edit::Protected(pattern) => push_string(&mut expected, "protected", "extra", pattern),
+        Edit::Plan(area, plan) => {
+            let mut entry = toml::Table::new();
+            entry.insert("path".into(), plan.path.clone().into());
+            entry.insert("sha256".into(), plan.sha256.clone().into());
+            if let Some(commit) = &plan.commit {
+                entry.insert("commit".into(), commit.clone().into());
+            }
+            match expected
+                .get_mut("areas")
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|a| a.get_mut("plans"))
+                .and_then(toml::Value::as_table_mut)
+            {
+                Some(plans) => {
+                    plans.insert((*area).to_string(), entry.into());
+                    true
+                }
+                None => false,
+            }
+        }
+    };
+    if done && expected == new {
+        Ok(())
+    } else {
+        Err(format!("the edit changed more than was asked: {by_hand}"))
+    }
+}
+
+fn push_string(root: &mut toml::Table, section: &str, key: &str, value: &str) -> bool {
+    match root
+        .get_mut(section)
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|t| t.get_mut(key))
+        .and_then(toml::Value::as_array_mut)
+    {
+        Some(list) => {
+            list.push(value.into());
+            true
+        }
+        None => false,
     }
 }
