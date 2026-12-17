@@ -47,7 +47,8 @@ fn every_subcommand_has_a_page() {
     assert!(!names.iter().any(|n| n.starts_with("factoryctl-guard")));
     assert!(!names.iter().any(|n| n.starts_with("factoryctl-session-")));
     assert!(!names.iter().any(|n| n.starts_with("factoryctl-add-helper")));
-    assert!(!page(&dir, "factoryctl.1").contains("helper"));
+    let top = page(&dir, "factoryctl.1");
+    assert!(!top.contains("helper") && !top.contains("Two commands"));
 }
 
 #[test]

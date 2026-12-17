@@ -691,7 +691,7 @@ fn not_started(users: &FakeUsers, exe: Result<&Path, &str>, want: &str) {
     })
     .unwrap_err();
     assert!(err.contains(want), "{err:?} has no {want:?}");
-    assert!(err.contains("Nothing was changed"), "{err}");
+    assert!(err.ends_with(". Nothing was changed"), "{err}");
     assert!(!spawned.get());
 }
 
@@ -728,6 +728,30 @@ fn start_refuses_before_it_spawns() {
         let err = start(&cfg(), &Ask::Lock, &healthy_users()).unwrap_err();
         assert!(err.contains("Install factoryctl root-owned"), "{err}");
     }
+}
+
+/// Without root the drop's `setgroups` is refused, so a command that starts was given no drop.
+#[test]
+fn start_installs_the_drop() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let seen = Cell::new(None);
+    let err = start_with(
+        &cfg(),
+        &Ask::Lock,
+        &healthy_users(),
+        Ok(Path::new("/usr/bin/true")),
+        &|mut c| {
+            // The fixture's home is not there.
+            let end = c.current_dir("/").spawn().map(|mut child| child.wait());
+            seen.set(end.err().map(|e| e.kind()));
+            Err("looked".into())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "looked");
+    assert_eq!(seen.get(), Some(std::io::ErrorKind::PermissionDenied));
 }
 
 #[test]

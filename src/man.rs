@@ -5,7 +5,7 @@
 /// FILES, ENVIRONMENT and SEE ALSO. The exit codes are those of docs/04-commands.md.
 pub fn extra_sections() -> &'static str {
     r#".SH "COMMANDS RUN BY OTHER PROGRAMS"
-Two commands have no page and no completion, because they are not run by hand.
+These commands have no page and no completion, because they are not run by hand.
 .TP
 \fBsession\fR
 Run by systemd, for each connection to a build's session socket: the session service's wrapper.

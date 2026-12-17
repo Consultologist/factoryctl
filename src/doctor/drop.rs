@@ -223,38 +223,37 @@ pub fn own_exe() -> Result<PathBuf, String> {
 
 /// The build's driver user and every gid it is in, when root may start a child as it: it exists,
 /// is not privileged (uid, gid or a group 0), and is in `factoryctl-drivers`. `Err` is the
-/// problem and what to do, ended with `not_run`: what was not done because of it.
+/// problem and what to do, ended with its `.` or `;`: the caller adds what was not done.
 pub fn driver_account(
     users: &dyn Users,
     cfg: &BuildConfig,
-    not_run: &str,
 ) -> Result<(UserInfo, Vec<u32>), String> {
     let name = &cfg.driver_user;
     let Some(driver) = users.user(name) else {
         return Err(format!(
-            "there is no user {name}; create the driver user the build's config names. {not_run}"
+            "there is no user {name}; create the driver user the build's config names."
         ));
     };
     if driver.uid == 0 || driver.gid == 0 {
         return Err(format!(
-            "the driver user {name} has uid/gid 0; it must be an unprivileged account. {not_run}"
+            "the driver user {name} has uid/gid 0; it must be an unprivileged account."
         ));
     }
     let Some(drivers_gid) = users.group_gid(DRIVERS_GROUP) else {
         return Err(format!(
-            "there is no group {DRIVERS_GROUP}; create it and add {name} to it. {not_run}"
+            "there is no group {DRIVERS_GROUP}; create it and add {name} to it."
         ));
     };
     let groups = users.groups_of(&driver);
     if groups.contains(&0) {
         return Err(format!(
             "the driver user {name} is in the root group (gid 0); it must be an unprivileged \
-             account. {not_run}"
+             account."
         ));
     }
     if !groups.contains(&drivers_gid) {
         return Err(format!(
-            "{name} is not in {DRIVERS_GROUP} (sudo usermod -aG {DRIVERS_GROUP} {name}); {not_run}"
+            "{name} is not in {DRIVERS_GROUP} (sudo usermod -aG {DRIVERS_GROUP} {name});"
         ));
     }
     Ok((driver, groups))
@@ -274,10 +273,10 @@ pub fn driver_half(
 ) {
     let name = &cfg.driver_user;
     let not_run = "the driver user's checks were not run";
-    let (driver, groups) = match driver_account(users, cfg, not_run) {
+    let (driver, groups) = match driver_account(users, cfg) {
         Ok(found) => found,
         Err(problem) => {
-            r.fail("driver half", &problem);
+            r.fail("driver half", &format!("{problem} {not_run}"));
             return;
         }
     };

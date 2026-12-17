@@ -18,9 +18,7 @@ use serde_json::Value;
 use crate::config::{BuildConfig, load_build};
 use crate::doctor::drop::{clean_command, driver_account, drop_to, own_exe};
 use crate::doctor::github::base64_decode;
-use crate::doctor::sys::{
-    BoundedGh, SystemUsers, UserInfo, Users, drain, end_group, exited_unreaped,
-};
+use crate::doctor::sys::{BoundedGh, SystemUsers, UserInfo, Users, drain, end_group, still_runs};
 use crate::github::{Gh, Method, enc};
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
@@ -306,6 +304,10 @@ pub fn helper_main(build: &str, ask: &Ask) -> ExitCode {
     let uid = nix::unistd::getuid().as_raw();
     let euid = nix::unistd::geteuid().as_raw();
     let allowed = || {
+        // No other process of the driver user may trace this one: a tracer could hide its end
+        // from root, or take the lock's file from it.
+        nix::sys::prctl::set_dumpable(false)
+            .map_err(|e| format!("add-helper cannot keep other processes from tracing it: {e}"))?;
         if uid == 0 || euid == 0 {
             // Refused before anything is read.
             return Err(may_run(uid, euid, "", None).err().unwrap_or_default());
@@ -343,11 +345,13 @@ pub struct Held {
 }
 
 impl Held {
-    /// Whether the child still runs, and so still holds the run lock: to be asked just before the
-    /// config is replaced, since the owner may have taken a while to answer.
+    /// Whether the child still runs: to be asked just before the config is replaced, since the
+    /// owner may have taken a while to answer. A child that ended has freed the run lock. One
+    /// that runs holds the file it locked, but this does not prove that the lock's path still
+    /// names that file: the folder is the driver user's.
     pub fn still_held(&self) -> Result<(), String> {
         let running = match &self.helper.0 {
-            Some(child) => exited_unreaped(child.id()).map(|exited| !exited),
+            Some(child) => still_runs(child.id()),
             None => Ok(false),
         };
         match running {
@@ -371,23 +375,34 @@ struct Helper(Option<Child>);
 
 impl Helper {
     /// Closes the child's standard input, gives it `wait` to exit, kills what is left of its
-    /// group and reaps it. `None` when it was ended before, or could not be waited for.
-    fn end(&mut self, wait: Duration) -> Option<ExitStatus> {
+    /// group and reaps it, all in bounded time. `None` when it was ended before.
+    fn end(&mut self, wait: Duration) -> Option<io::Result<ExitStatus>> {
         let mut child = self.0.take()?;
         drop(child.stdin.take());
-        end_group(&mut child, wait).ok()
+        Some(end_group(&mut child, wait))
+    }
+
+    /// Kills the child at once, and says so for a message.
+    fn kill(&mut self) -> String {
+        match self.end(Duration::ZERO) {
+            Some(Err(e)) => format!("it was killed ({e})"),
+            _ => "it was killed".to_string(),
+        }
     }
 }
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        self.end(END_WAIT);
+        if let Some(Err(e)) = self.end(END_WAIT) {
+            // Not `eprintln!`, which panics when standard error is closed.
+            let _ = writeln!(io::stderr(), "factoryctl: the helper did not end: {e}");
+        }
     }
 }
 
 /// Starts the helper as the build's driver user, asks it `ask`, and gives it back holding the
 /// run lock. Run as root. Any refusal, and anything wrong with the child or its answer, is an
-/// `Err` with the reason, its control characters escaped, and no child left.
+/// `Err` with the reason, its control characters escaped, the child killed.
 pub fn start(cfg: &BuildConfig, ask: &Ask, users: &dyn Users) -> Result<Held, String> {
     let exe = own_exe();
     start_with(
@@ -409,7 +424,8 @@ pub fn start_with(
     spawn: &dyn Fn(Command) -> Result<Held, String>,
 ) -> Result<Held, String> {
     let not_run = "Nothing was changed";
-    let (driver, groups) = driver_account(users, cfg, not_run)?;
+    let (driver, groups) = driver_account(users, cfg)
+        .map_err(|problem| format!("{}. {not_run}", problem.trim_end_matches(['.', ';'])))?;
     let exe = exe.map_err(|why| {
         format!("{why}. Install factoryctl root-owned (the package does). {not_run}")
     })?;
@@ -478,9 +494,13 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
     let line = match read_answer(stdout).recv_timeout(limit) {
         Ok(Said::Line(line)) => line,
         Ok(Said::Nothing) => {
-            let ended = helper
-                .end(END_WAIT)
-                .map_or("unknown status".to_string(), |s| s.to_string());
+            let ended =
+                helper
+                    .end(END_WAIT)
+                    .map_or("unknown status".to_string(), |end| match end {
+                        Ok(status) => status.to_string(),
+                        Err(e) => e.to_string(),
+                    });
             let said = stderr.recv_timeout(END_WAIT).unwrap_or_default();
             let said = match said.trim() {
                 "" => String::new(),
@@ -491,21 +511,21 @@ pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String
             ));
         }
         Ok(Said::TooMuch) => {
-            helper.end(Duration::ZERO);
+            let killed = helper.kill();
             return Err(format!(
-                "the helper said more than one line of at most {ANSWER_MAX} bytes; it was killed"
+                "the helper said more than one line of at most {ANSWER_MAX} bytes; {killed}"
             ));
         }
         Ok(Said::Failed(e)) => {
-            helper.end(Duration::ZERO);
+            let killed = helper.kill();
             return Err(format!(
-                "the helper's answer could not be read: {e}; it was killed"
+                "the helper's answer could not be read: {e}; {killed}"
             ));
         }
         Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-            helper.end(Duration::ZERO);
+            let killed = helper.kill();
             return Err(format!(
-                "the helper gave no answer in {} s; it was killed. Try again",
+                "the helper gave no answer in {} s; {killed}. Try again",
                 limit.as_secs()
             ));
         }
