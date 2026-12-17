@@ -70,16 +70,24 @@ const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,\x01])"#;
 /// shell separator, a redirection, or the end of a brace expansion.
 const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},\x01])"#;
 /// An expansion in a path (`$(…)`, `${…}`, `$[…]` or backticks), its blanks and slashes included:
-/// as a [`Reading`] writes it inside a word, and as written, up to its first closing bracket.
-const EXPANSION: &str =
-    r"\$\x01\S*\x01|\$\([^)]*\)|\$\{[^}]*\}|\$\{\S*\}|\$\[[^\]]*\]|\$\[\S*\]|`[^`]*`";
-/// Options before a subcommand: `-C dir`, `-C "my dir"`, `-c k=v`, `--no-pager`, `-R o/r`,
+/// as a [`Reading`] writes it inside a word, and as written, up to its first closing
+/// bracket, or with one more pair of round brackets in it (`$(gh pr view $(a) --json b)`).
+const EXPANSION: &str = r"\$\x01\S*\x01|\$\([^)]*\)|\$\((?:[^()]|\([^()]*\))*\)|\$\{[^}]*\}|\$\{\S*\}|\$\[[^\]]*\]|\$\[\S*\]|`[^`]*`";
+/// [`OPTS`], a macro so that [`GIT`] can hold it too. An option and its value are each a run of
+/// quoted text, escaped characters and anything that is not a blank, a quote that nothing closes
+/// included.
+macro_rules! opts {
+    () => {
+        r#"(?:\s+-(?:"[^"]*"|'[^']*'|\\.|\S)+(?:\s+(?:"[^"]*"|'[^']*'|\\.|[^\s-])(?:"[^"]*"|'[^']*'|\\.|\S)*)?)*\s+"#
+    };
+}
+/// Options before a subcommand: `-C dir`, `-C "my dir"/a`, `-c k="a b"`, `--no-pager`, `-R o/r`,
 /// `--color never`.
-const OPTS: &str = r#"(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-]\S*))?)*\s+"#;
+const OPTS: &str = opts!();
 /// A long option of a git command (`--git-dir`, `--work-tree`).
 const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
-const GIT: &str = r#"\bgit(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-]\S*))?)*\s+"#;
+const GIT: &str = concat!(r"\bgit", opts!());
 /// The git keys that make a command do something other than it says, in three
 /// classes, each with its own reason (rule 11). Git section and key names are
 /// case-insensitive.
@@ -108,8 +116,8 @@ struct Program {
     valued: &'static [&'static str],
     /// The options before the subcommand that have no value.
     flags: &'static [&'static str],
-    /// The subcommand whose own subcommand has to be readable too.
-    group: Option<&'static str>,
+    /// The subcommands whose own subcommand has to be readable too.
+    groups: &'static [&'static str],
 }
 /// Checked against git 2.47.3, gh 2.46.0 and this factoryctl.
 const PROGRAMS: [Program; 3] = [
@@ -148,7 +156,7 @@ const PROGRAMS: [Program; 3] = [
             "--noglob-pathspecs",
             "--icase-pathspecs",
         ],
-        group: Some("remote"),
+        groups: &["remote", "subtree"],
     },
     Program {
         name: "gh",
@@ -183,13 +191,13 @@ const PROGRAMS: [Program; 3] = [
         // Before the subcommand gh skips the word after any option but these, also after
         // a flag of `gh pr merge` or `gh api`.
         flags: &["-h", "--help", "--version"],
-        group: Some("pr"),
+        groups: &["pr", "alias"],
     },
     Program {
         name: "factoryctl",
         valued: &["--color"],
         flags: &["-h", "--help", "-V", "--version", "--json"],
-        group: None,
+        groups: &[],
     },
 ];
 /// The build's session socket and its runtime folder.
@@ -235,6 +243,7 @@ pub struct ShellRules {
     branches: Vec<(String, Regex)>,
     api_refs: Regex,
     /// The method's first letters, or the `$` or backtick of one that cannot be read.
+    /// `-i` is the one short option of `gh api` that can have another joined to it (`-iX`).
     api_method: Regex,
     api_field: Regex,
     drive: Regex,
@@ -497,8 +506,8 @@ impl ShellRules {
             api_refs: re(&format!(
                 r"(?s)\bgh{OPTS}api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh{OPTS}api\b"
             ))?,
-            api_method: re(r#"(?i)(?:-X|--method)\s*=?\s*['"]?([A-Za-z]+|[$`])"#)?,
-            api_field: re(r"(?i)\s(?:-f|--field|--raw-field|--input)")?,
+            api_method: re(r#"(?i)(?:-i*X|--method)\s*=?\s*['"]?([A-Za-z]+|[$`])"#)?,
+            api_field: re(r"(?i)\s(?:-i*f|--field|--raw-field|--input)")?,
             drive: re(&format!(
                 r#"(?:^|[\s/;&|(`'"])factoryctl{OPTS}(?:run|stop|stage|accept|grant|add|session)\b"#
             ))?,
@@ -819,8 +828,8 @@ fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
     .map(|(_, reason)| reason.to_string())
 }
 
-/// Rule 12: a `git`, `gh` or `factoryctl` whose subcommand, or that of `gh pr` or
-/// `git remote`, holds an expansion or a brace list. Such a word can say anything,
+/// Rule 12: a `git`, `gh` or `factoryctl` whose subcommand, or that of `gh pr`,
+/// `gh alias`, `git remote` or `git subtree`, holds an expansion or a brace list. Such a word can say anything,
 /// so no other rule can tell what the command does.
 ///
 /// It reads the words of the careful and the blunt reading. The careful one knows
@@ -919,7 +928,7 @@ impl Subcommand {
     fn after(self, word: &str) -> Option<Subcommand> {
         let program = self.program;
         let names_group =
-            program.group == Some(word) && matches!(self.own, Some(Next::Word | Next::Either));
+            program.groups.contains(&word) && matches!(self.own, Some(Next::Word | Next::Either));
         let own = self.own.and_then(|next| program.after(next, word));
         let mut of_group = self.of_group.and_then(|next| program.after(next, word));
         if names_group {

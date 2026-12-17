@@ -743,6 +743,8 @@ fn a_subcommand_that_cannot_be_read_is_refused() {
         ("gh $c merge 1", false),
         ("gh pr $(echo merge) 1", false),
         ("git remote $c x y", false),
+        ("git subtree $c --prefix x origin main", false),
+        ("gh alias $c x y", false),
         ("factoryctl $(echo run) background x", false),
         // After options, their values, redirections and line continuations.
         ("git -C \"$(dirname \"$x\")\" $c", false),
@@ -772,6 +774,12 @@ fn a_subcommand_that_cannot_be_read_is_refused() {
         ("gh -R \"$repo\" pr view 1", true),
         ("gh pr view \"$n\"", true),
         ("gh api \"repos/$r/pulls\"", true),
+        ("gh alias list", true),
+        (
+            "git subtree add --prefix x https://github.com/o/r main",
+            true,
+        ),
+        ("git subtree add --prefix \"$d\" \"$url\" main", true),
         ("git log \"$range\"", true),
         ("git commit -m \"$(cat msg)\"", true),
         ("git status 2>/dev/null", true),
@@ -1518,6 +1526,93 @@ fn a_quoted_option_value_with_a_blank_in_every_text() {
             check_all(&[(&format!("{before}{after}"), true)]);
         }
     }
+}
+
+/// An option or its value made of bare and quoted pieces.
+#[test]
+fn an_option_quoted_in_part_in_every_text() {
+    let commands = [
+        "git -c user.name=\"A B\" push --force",
+        "git -C \"my dir\"/sub push --force",
+        "git -C a/\"my dir\" push origin main",
+        "git -C\"my dir\" push --force",
+        "git --git-dir=\"a b\" push --force",
+        "git --namespace=\"a b\" push --force",
+        "git -c user.name=\"A B\" -c user.email=\"a b\"@x push --force",
+        "git -C my\\ dir push --force",
+        "git -c user.name=\"A B\" tag v1",
+        "gh --repo=\"o/r x\" pr merge 1",
+        "gh pr --body=\"a b\" merge 1",
+        "factoryctl --color=\"a b\" run background x",
+    ];
+    let mut cmds = Vec::new();
+    for command in commands {
+        for before in MISLEADING {
+            cmds.push(format!("{before}{command}"));
+            cmds.push(format!("{before}{}", command.replace('"', "'")));
+        }
+        cmds.push(format!("bash -c '{command}'"));
+        cmds.push(format!("bash -c \"{}\"", command.replace('"', "'")));
+    }
+    all_refused(&cmds);
+    for before in MISLEADING {
+        for after in [
+            "git -c user.name=\"A B\" status",
+            "git -c user.name=\"A B\" push origin m39-area-03",
+            "git -c user.name=\"A B\" commit -m \"add the tag, then push\"",
+            "git -C \"my dir\"/sub log --format=\"push %h\"",
+        ] {
+            check_all(&[(&format!("{before}{after}"), true)]);
+        }
+    }
+}
+
+#[test]
+fn a_merge_path_with_a_nested_expansion_after_misleading_text() {
+    let mut cmds = Vec::new();
+    for before in MISLEADING {
+        for inside in [
+            "gh pr view $(git branch --show-current) --json number",
+            "gh pr view \"$(git branch --show-current)\" --json number -q .number",
+            "gh pr list --json number -q '.[] | select(.x) | .number'",
+        ] {
+            for quote in ["\"", ""] {
+                cmds.push(format!(
+                    "{before}gh api -X PUT {quote}repos/o/r/pulls/$({inside})/merge{quote}"
+                ));
+                cmds.push(format!(
+                    "{before}gh api -X POST {quote}repos/$({inside})/merges{quote} -f base=x"
+                ));
+            }
+        }
+    }
+    all_refused(&cmds);
+    for before in MISLEADING {
+        check_all(&[(
+            &format!(
+                "{before}gh api \"repos/o/r/pulls/$(gh pr view $(git branch --show-current) --json number)/files\""
+            ),
+            true,
+        )]);
+    }
+}
+
+/// `-i` has no value, so another short option can be joined to it.
+#[test]
+fn a_method_or_a_field_after_a_joined_flag() {
+    check_all(&[
+        ("gh api -iX DELETE repos/o/r/git/refs/heads/x", false),
+        ("gh api -iXDELETE repos/o/r/git/refs/heads/x", false),
+        ("gh api -iX=DELETE repos/o/r/git/refs/heads/x", false),
+        ("gh api -iX \"$M\" repos/o/r/git/refs/heads/x", false),
+        ("gh api repos/o/r/git/refs -if ref=x", false),
+        ("gh api repos/o/r/git/refs -iF ref=x", false),
+        ("gh api repos/o/r/git/refs -ifref=x", false),
+        ("gh api -iX GET repos/o/r/git/refs/heads/x", true),
+        ("gh api -iXGET repos/o/r/git/refs/heads/x", true),
+        ("gh api -i repos/o/r/git/refs/heads/x", true),
+        ("gh api -i repos/o/r/git/refs/heads/a-fix", true),
+    ]);
 }
 
 #[test]
