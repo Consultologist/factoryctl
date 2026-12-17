@@ -9,6 +9,8 @@
 //! run must conclude in `accepted_conclusions`. There is no "latest run per name": a failed run
 //! stays failed until GitHub stops listing it.
 
+#![deny(clippy::indexing_slicing)]
+
 pub mod built;
 pub mod receipt;
 pub mod run;

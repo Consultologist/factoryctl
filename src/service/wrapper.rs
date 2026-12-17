@@ -982,6 +982,10 @@ fn drain_pipe(mut reader: io::PipeReader) -> mpsc::Receiver<Vec<u8>> {
                 Ok(0) => break,
                 Ok(n) => {
                     let room = MAX_CAPTURE.saturating_sub(kept.len());
+                    #[allow(
+                        clippy::indexing_slicing,
+                        reason = "n is what read put in buf, so n <= buf.len()"
+                    )]
                     kept.extend_from_slice(&buf[..n.min(room)]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

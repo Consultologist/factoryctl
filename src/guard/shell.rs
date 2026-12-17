@@ -415,7 +415,7 @@ fn targets(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < c.len() {
-        if c[i] != '>' {
+        if c.get(i) != Some(&'>') {
             i += 1;
             continue;
         }

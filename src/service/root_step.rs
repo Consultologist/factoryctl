@@ -118,6 +118,10 @@ fn is_placeholder(v: &serde_json::Value) -> bool {
 /// keys, never a value. Text that is not JSON, or JSON that is not an object, is refused.
 pub fn check_template_claude_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     use serde_json::Value;
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "a constant array of two names, index 0"
+    )]
     let settings = path == TEMPLATE_CLAUDE_FILES[0];
     if !TEMPLATE_CLAUDE_FILES.contains(&path) {
         return Ok(());

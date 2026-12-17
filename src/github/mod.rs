@@ -2,6 +2,8 @@
 //! their history ([`comments::COMMENTS_QUERY`], GraphQL, docs/02). Everything that talks to
 //! GitHub takes a `&dyn Gh`, so tests use `fake::FakeGh` and never run `gh`.
 
+#![deny(clippy::indexing_slicing)]
+
 pub mod area;
 pub mod cli;
 pub mod comments;

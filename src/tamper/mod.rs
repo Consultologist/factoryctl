@@ -1,5 +1,7 @@
 //! The tamper check (docs/06-safety.md, layer 6): a checkout's protected files against GitHub.
 
+#![deny(clippy::indexing_slicing)]
+
 mod disk;
 mod tree;
 
@@ -131,7 +133,8 @@ fn any_depth_under<'a>(protected: &'a Protected, path: &str) -> Option<&'a Patte
     let path: Vec<&str> = path.split('/').collect();
     protected.patterns.iter().find(|p| {
         let body: Vec<&str> = p.body.split('/').collect();
-        p.anywhere && (1..body.len()).any(|k| path.ends_with(&body[..k]))
+        p.anywhere
+            && (1..body.len()).any(|k| body.get(..k).is_some_and(|head| path.ends_with(head)))
     })
 }
 

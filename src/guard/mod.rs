@@ -5,6 +5,8 @@
 //! path here ends in exit 0 or 2 within [`DEADLINE`], and output never panics (a closed stdout
 //! must not turn a refusal into exit 101).
 
+#![deny(clippy::indexing_slicing)]
+
 pub mod event;
 pub mod paths;
 pub mod shell;

@@ -260,7 +260,7 @@ fn classify(
         };
         let all: Vec<&PathBuf> = repos.iter().chain(std::iter::once(&folder)).collect();
         for (i, a) in all.iter().enumerate() {
-            for c in &all[i + 1..] {
+            for c in all.iter().skip(i + 1) {
                 if a.starts_with(c) || c.starts_with(a) {
                     return vec![Location::Unchecked(format!(
                         "the roots {} and {} are nested",
