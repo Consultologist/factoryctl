@@ -133,8 +133,7 @@ fn any_depth_under<'a>(protected: &'a Protected, path: &str) -> Option<&'a Patte
     let path: Vec<&str> = path.split('/').collect();
     protected.patterns.iter().find(|p| {
         let body: Vec<&str> = p.body.split('/').collect();
-        p.anywhere
-            && (1..body.len()).any(|k| body.get(..k).is_some_and(|head| path.ends_with(head)))
+        p.anywhere && (1..body.len()).any(|k| body.get(..k).is_none_or(|head| path.ends_with(head)))
     })
 }
 

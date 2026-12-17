@@ -323,27 +323,27 @@ fn token_byte(b: u8) -> bool {
 /// that is not a [`token_byte`]), followed by at least [`MIN_TOKEN_BODY`] token bytes.
 fn holds_token(bytes: &[u8], prefix: &[u8]) -> bool {
     let mut from = 0;
-    while let Some(at) = bytes
-        .get(from..)
-        .and_then(|tail| find(tail, prefix))
-        .map(|a| a + from)
-    {
+    loop {
+        // A range that does not exist counts as a token found: a secret is never passed over.
+        let Some(tail) = bytes.get(from..) else {
+            return true;
+        };
+        let Some(at) = find(tail, prefix).map(|a| a + from) else {
+            return false;
+        };
         let starts_word = match at.checked_sub(1).and_then(|i| bytes.get(i)) {
             None => true,
             Some(before) => !token_byte(*before),
         };
-        let body = bytes
-            .get(at + prefix.len()..)
-            .unwrap_or_default()
-            .iter()
-            .take_while(|b| token_byte(**b))
-            .count();
+        let Some(after) = bytes.get(at + prefix.len()..) else {
+            return true;
+        };
+        let body = after.iter().take_while(|b| token_byte(**b)).count();
         if starts_word && body >= MIN_TOKEN_BODY {
             return true;
         }
         from = at + 1;
     }
-    false
 }
 
 /// One of [`SECRET_PATTERNS`].
@@ -368,9 +368,10 @@ pub fn secret_looking(path: &str, bytes: &[u8]) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     SECRET_PATTERNS.iter().any(|p| match p {
         SecretPattern::OnOneLine(first, then) => bytes.split(|b| *b == b'\n').any(|line| {
-            find(line, first.as_bytes())
-                .and_then(|at| line.get(at + first.len()..))
-                .is_some_and(|after| find(after, then.as_bytes()).is_some())
+            find(line, first.as_bytes()).is_some_and(|at| {
+                line.get(at + first.len()..)
+                    .is_none_or(|after| find(after, then.as_bytes()).is_some())
+            })
         }),
         SecretPattern::Contains(text) => find(bytes, text.as_bytes()).is_some(),
         SecretPattern::NamedContaining(file, text) => {
@@ -1927,11 +1928,11 @@ impl ValueState {
 }
 
 fn trim_start(line: &[u8]) -> &[u8] {
-    let start = line
-        .iter()
-        .position(|b| *b != b' ' && *b != b'\t')
-        .unwrap_or(line.len());
-    line.get(start..).unwrap_or_default()
+    let mut rest = line;
+    while let Some((b' ' | b'\t', tail)) = rest.split_first() {
+        rest = tail;
+    }
+    rest
 }
 
 /// The section of a `[...]` line, lower case, and its subsection: as written for
