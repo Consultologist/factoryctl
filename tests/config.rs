@@ -1,7 +1,8 @@
 mod common;
 
 use factoryctl::config::{
-    ConfigError, FolderLinks, HomeLookup, Notify, Submodules, load_all, load_build,
+    ApprovedPlan, Author, ConfigError, FolderLinks, HomeLookup, Notify, Plans, Submodules,
+    check_plan, check_skill, load_all, load_build,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,36 +52,158 @@ fn loads_m39() {
     );
 }
 
-/// 0.2.0 reads config format 2 (Task 13, R1-29): the fixture is a format 2 config and loads.
+/// 0.3.0 reads config format 3: the fixture is a format 3 config and loads.
 #[test]
-fn format_2_loads() {
+fn format_3_loads() {
     assert!(
-        FIXTURE.contains("\nformat = 2\n"),
-        "the fixture is not format 2"
+        FIXTURE.contains("\nformat = 3\n"),
+        "the fixture is not format 3"
     );
-    assert_eq!(factoryctl::commands::version::CONFIG_FORMAT, 2);
-    load_text(FIXTURE).unwrap();
+    assert_eq!(factoryctl::commands::version::CONFIG_FORMAT, 3);
+    let c = load_text(FIXTURE).unwrap();
+    assert!(c.stop_on_base_change);
+    assert_eq!(c.areas.issues_by, Author::Session);
+    assert_eq!(c.areas.plans, Plans::BySession);
+    assert!(c.skills_refused.is_empty());
+    assert!(!c.sessions.stop_on_skill_choice);
+    // Each of the other values is read too, and not mixed with its neighbour.
+    let c = load_text(
+        &edit("stop_on_base_change = true", "stop_on_base_change = false")
+            .replace("issues_by = \"session\"", "issues_by = \"owner\"")
+            .replace(
+                "skills_refused = []",
+                "skills_refused = [\"superpowers:brainstorming\", \"brainstorming\"]",
+            )
+            .replace(
+                "stop_on_skill_choice = false",
+                "stop_on_skill_choice = true",
+            ),
+    )
+    .unwrap();
+    assert!(!c.stop_on_base_change);
+    assert_eq!(c.areas.issues_by, Author::Owner);
+    assert_eq!(c.areas.plans, Plans::BySession);
+    assert_eq!(
+        c.skills_refused,
+        ["superpowers:brainstorming", "brainstorming"]
+    );
+    assert!(c.sessions.stop_on_skill_choice);
 }
 
-/// A 0.1.0 config (`format = 1`, without 0.2.0's required keys, or with them) is refused with one
-/// message naming what to add and to set `format = 2`, before any "missing field" error.
+/// The fixture as a 0.2.x config: `format = 2`, the keys where they were, none of the new ones.
+fn format_2_text() -> String {
+    let mut s = FIXTURE.replace("format = 3", "format = 2").replace(
+        "[home]\n",
+        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\n",
+    );
+    for line in [
+        "deploy_key = \"blazor\"\n",
+        "stop_on_base_change = true\n",
+        "issues_by = \"session\"\n",
+        "plans_by = \"session\"\n",
+        "skills_refused = []\n",
+        "stop_on_skill_choice = false\n",
+    ] {
+        assert!(s.contains(line), "{line}");
+        s = s.replace(line, "");
+    }
+    for x in ["package-format", "agents", "provenance"] {
+        let path = format!("\"/home/builder/Projects/consultologist-{x}\"");
+        let table = format!("{{ checkout = {path}, deploy_key = \"{x}\" }}");
+        assert!(s.contains(&table), "{table}");
+        s = s.replace(&table, &path);
+    }
+    s
+}
+
+/// What the conversion message must name: every key that moves, goes or is new, the allowed
+/// values, and where the docs show a config before and after.
+const CONVERSION: &[&str] = &[
+    "[home] credentials",
+    "[home] deploy_keys",
+    "[content_repositories]",
+    "[build] deploy_key",
+    "[build] stop_on_base_change",
+    "[areas] issues_by",
+    "[areas] plans_by",
+    "[areas] stop_on_plan_change",
+    "[guard] skills_refused",
+    "[sessions] stop_on_skill_choice",
+    "[areas.plans]",
+    "true or false",
+    "\"owner\" or \"session\"",
+    "may be empty",
+    "format = 3",
+    "docs/05-configuration.md",
+];
+
+/// A 0.2.x config (`format = 2`) is refused with one message naming every change, before any
+/// other check that reads a key: whatever else is wrong with the file, the message is the same.
 #[test]
-fn format_1_refused_with_advice() {
-    let old = edit("format = 2", "format = 1")
+fn format_2_refused_with_every_change() {
+    let old = format_2_text();
+    let e = problem(&old);
+    assert!(e.contains("format = 2"), "{e}");
+    for want in CONVERSION {
+        assert!(e.contains(want), "{want:?} missing from {e}");
+    }
+    assert!(!e.contains("limit_wait_hours"), "{e}");
+    assert!(!e.contains("missing field"), "{e}");
+    // The folder of each `load_text` differs: compare from the file's name on.
+    let said = |text: &str| {
+        let e = problem(text);
+        e[e.find("m39.toml").unwrap()..].to_string()
+    };
+    let want = said(&old);
+    for (row, text) in [
+        (
+            "an unknown key",
+            old.replace("[build]\n", "[build]\ncolour = \"x\"\n"),
+        ),
+        ("a missing key", old.replace("base_branch = \"main\"\n", "")),
+        (
+            "the old build_user",
+            old.replace("[build]\n", "[build]\nbuild_user = \"x\"\n"),
+        ),
+        (
+            "only the number is old",
+            FIXTURE.replace("format = 3", "format = 2"),
+        ),
+        ("nothing but the number", "format = 2\n".to_string()),
+    ] {
+        assert_eq!(said(&text), want, "{row}");
+    }
+}
+
+/// A 0.1.0 config (`format = 1`, with or without 0.2.0's required keys) gets the same message,
+/// and the two keys 0.2.0 added.
+#[test]
+fn format_1_refused_with_every_change() {
+    let old = format_2_text().replace("format = 2", "format = 1");
+    let older = old
         .replace("session_account = \"session-bot\"\n", "")
         .replace("limit_wait_hours = 192\n", "");
-    assert!(!old.contains("session_account") && !old.contains("limit_wait_hours"));
-    for text in [old, edit("format = 2", "format = 1")] {
-        let e = load_text(&text).unwrap_err().to_string();
-        for want in [
+    assert!(!older.contains("session_account") && !older.contains("limit_wait_hours"));
+    for text in [older, old] {
+        let e = problem(&text);
+        for want in CONVERSION.iter().chain(&[
             "format = 1",
             "[sessions] limit_wait_hours",
+            "1 to 720",
             "[gate] session_account",
-            "format = 2",
-        ] {
+        ]) {
             assert!(e.contains(want), "{want:?} missing from {e}");
         }
         assert!(!e.contains("missing field"), "{e}");
+    }
+}
+
+/// Text that is not TOML keeps the parser's own error.
+#[test]
+fn text_that_is_not_toml_is_a_parse_error() {
+    for text in ["not = [toml", "format = 2\nnot = [toml"] {
+        let e = load_text(text).unwrap_err();
+        assert!(matches!(e, ConfigError::Parse { .. }), "{text:?}: {e}");
     }
 }
 
@@ -309,9 +432,12 @@ fn invalid_configs() {
             ),
             "nested",
         ),
-        (edit("format = 2\n", ""), "format"),
-        (edit("format = 2", "format = 3"), "format"),
-        (edit("format = 2", "format = 0"), "format"),
+        (edit("format = 3\n", ""), "missing field `format`"),
+        (
+            edit("format = 3", "format = 4"),
+            "format must be 3, not 4 (this factoryctl reads format 3)",
+        ),
+        (edit("format = 3", "format = 0"), "format must be 3, not 0"),
         (
             edit(
                 "[tamper]\nfolder_links = \"refuse\"\nsubmodules = \"refuse\"\n",
@@ -548,7 +674,7 @@ fn load_all_names_a_file_with_a_bad_stem() {
 
 fn with_home(home_table: &str) -> String {
     edit(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {}\n",
+        "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {}\n",
         home_table,
     )
 }
@@ -569,7 +695,7 @@ fn binds_resolved_against_build_user_home() {
     assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
     assert!(c.home.read_only_binds.is_empty());
     let c = load_text(&with_home(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects/./\"]\nread_only_binds = {}\n",
+        "[home]\nbinds = [\"/home/builder/Projects/./\"]\nread_only_binds = {}\n",
     ))
     .unwrap();
     assert_eq!(c.home.binds, [PathBuf::from("/home/builder/Projects")]);
@@ -584,7 +710,7 @@ fn binds_must_be_under_home() {
         ("other user's home", "/home/driver/Projects"),
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
+            "[home]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
         )));
         assert!(e.contains("home.binds"), "{row}: {e}");
     }
@@ -597,7 +723,7 @@ fn binds_not_nested() {
         "[\"/home/builder/a\", \"/home/builder/a/\"]",
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = {list}\nread_only_binds = {{}}\n"
+            "[home]\nbinds = {list}\nread_only_binds = {{}}\n"
         )));
         assert!(
             e.contains("home.binds") && e.contains("nested"),
@@ -618,7 +744,7 @@ fn binds_directly_in_the_home() {
         "[\"/home/builder/Projects/x\"]",
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = {list}\nread_only_binds = {{}}\n"
+            "[home]\nbinds = {list}\nread_only_binds = {{}}\n"
         )));
         assert!(
             e.contains("home.binds") && e.contains("directly in the build user's home"),
@@ -663,8 +789,8 @@ fn checkout_worktrees_content_inside_a_bind() {
         (
             "content",
             edit(
-                "= \"/home/builder/Projects/consultologist-agents\"",
-                "= \"/home/builder/Elsewhere/consultologist-agents\"",
+                "checkout = \"/home/builder/Projects/consultologist-agents\"",
+                "checkout = \"/home/builder/Elsewhere/consultologist-agents\"",
             ),
             "consultologist-agents",
         ),
@@ -677,7 +803,7 @@ fn checkout_worktrees_content_inside_a_bind() {
 #[test]
 fn read_only_binds_source_absolute_target_under_home() {
     let good = load_text(&with_home(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"/home/builder/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
+        "[home]\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"/home/builder/nuget\" = \"/var/cache/factoryctl/m39/nuget\"\n",
     ))
     .unwrap();
     assert_eq!(
@@ -696,7 +822,7 @@ fn read_only_binds_source_absolute_target_under_home() {
         ("source dotdot", "/home/builder/nuget", "/var/cache/../x"),
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
+            "[home]\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"{source}\"\n"
         )));
         assert!(e.contains("home.read_only_binds"), "{row}: {e}");
     }
@@ -704,7 +830,7 @@ fn read_only_binds_source_absolute_target_under_home() {
 
 fn ro(binds: &str, entries: &str) -> String {
     problem(&with_home(&format!(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = {binds}\n[home.read_only_binds]\n{entries}"
+        "[home]\nbinds = {binds}\n[home.read_only_binds]\n{entries}"
     )))
 }
 
@@ -778,7 +904,7 @@ fn binds_not_configuration_paths() {
         "/home/builder/.cache/x",
     ] {
         let e = problem(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
+            "[home]\nbinds = [\"{bind}\"]\nread_only_binds = {{}}\n"
         )));
         assert!(
             e.contains("home.binds") && e.contains("configuration"),
@@ -813,7 +939,7 @@ fn read_only_targets_not_configuration_paths() {
         ("/home/builder/tools", "/home/builder/tools"),
     ] {
         let c = load_text(&with_home(&format!(
-            "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = {{ \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }}\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
+            "[home]\nbinds = [\"/home/builder/Projects\"]\n[home.read_only_binds]\n\"{target}\" = \"/var/cache/x\"\n"
         )))
         .unwrap_or_else(|e| panic!("{target}: {e}"));
         assert_eq!(
@@ -827,7 +953,7 @@ fn read_only_targets_not_configuration_paths() {
 #[test]
 fn home_unknown_key_refused() {
     let e = problem(&with_home(
-        "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
+        "[home]\nbinds = [\"/home/builder/Projects\"]\nread_only_binds = {}\ncolour = 1\n",
     ));
     assert!(e.contains("unknown field"), "{e}");
 }
@@ -858,10 +984,9 @@ fn fixed_paths() {
     );
 }
 
-// ---- plan 4b task 1: [guard] plugins, [home] credentials, area ids git renames ----
+// ---- plan 4b task 1: [guard] plugins, area ids git renames ----
 
 const PLUGINS_LINE: &str = "plugins = [\"superpowers@claude-plugins-official\"]\n";
-const CREDS_LINE: &str = "credentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\n";
 
 #[test]
 fn plugins_required() {
@@ -900,54 +1025,19 @@ fn plugin_bad_forms_refused() {
 }
 
 #[test]
-fn credentials_required() {
-    let e = problem(&edit(CREDS_LINE, ""));
-    assert!(e.contains("missing field `credentials`"), "{e}");
-}
-
-#[test]
-fn credentials_need_both_tokens() {
-    for (list, missing) in [
-        ("[\"claude-token\"]", "gh-token"),
-        ("[\"gh-token\"]", "claude-token"),
-        (
-            "[\"claude-token\", \"gh-token\", \"ssh-blazor\"]",
-            "signing-key",
-        ),
-        (
-            "[\"claude-token\", \"gh-token\", \"signing-key\"]",
-            "ssh-<alias>",
-        ),
-    ] {
-        let e = problem(&edit(CREDS_LINE, &format!("credentials = {list}\n")));
-        assert!(
-            e.contains("home.credentials") && e.contains(missing),
-            "{list}: {e}"
-        );
+fn area_id_git_names_refused() {
+    for bad in ["x.lock", "a..b", "HEAD"] {
+        let e = problem(&edit("ids = [", &format!("ids = [\"{bad}\", ")));
+        assert!(e.contains(bad) && e.contains("git renames"), "{bad}: {e}");
     }
 }
 
-#[test]
-fn credentials_bad_ids_refused() {
-    for (list, bad, what) in [
-        ("\"ssh\"", "ssh", "is not a credential id"),
-        ("\"ssh-config\"", "ssh-config", "is not a credential id"),
-        ("\"other\"", "other", "is not a credential id"),
-        ("\"gh-token\"", "gh-token", "appears twice"),
-    ] {
-        let e = problem(&edit(
-            CREDS_LINE,
-            &format!("credentials = [\"claude-token\", \"gh-token\", {list}]\n"),
-        ));
-        assert!(
-            e.contains("home.credentials") && e.contains(bad) && e.contains(what),
-            "{list}: {e}"
-        );
-    }
-}
+// ---- 0.3.0 plan 1 task 3: config format 3 ----
 
+/// What a session loads is worked out: the tokens, the signing key, the build's deploy key, then
+/// each content repository's by repository name. `deploy_keys` has the same order.
 #[test]
-fn credentials_loaded() {
+fn credentials_are_worked_out() {
     let c = load_text(FIXTURE).unwrap();
     assert_eq!(
         c.home.credentials,
@@ -956,132 +1046,364 @@ fn credentials_loaded() {
             "gh-token",
             "signing-key",
             "ssh-blazor",
-            "ssh-package-format",
             "ssh-agents",
+            "ssh-package-format",
             "ssh-provenance"
         ]
     );
+    assert_eq!(
+        c.home.deploy_keys,
+        [
+            ("Consultologist/Consultologist-Blazor", "blazor"),
+            ("Consultologist/consultologist-agents", "agents"),
+            (
+                "Consultologist/consultologist-package-format",
+                "package-format"
+            ),
+            ("Consultologist/consultologist-provenance", "provenance"),
+        ]
+        .map(|(r, a)| (r.to_string(), a.to_string()))
+    );
+    // The order is the repositories', not the aliases'.
+    let c = load_text(&edit(
+        "deploy_key = \"agents\"",
+        "deploy_key = \"zz-agents\"",
+    ))
+    .unwrap();
+    assert_eq!(c.home.credentials[4], "ssh-zz-agents");
+    // With no content repository, the build's key is the only one.
+    let start = FIXTURE.find("[content_repositories]\n").unwrap();
+    let end = FIXTURE.find("[notify]\n").unwrap();
+    let alone = format!(
+        "{}[content_repositories]\n\n{}",
+        &FIXTURE[..start],
+        &FIXTURE[end..]
+    );
+    let c = load_text(&alone).unwrap();
+    assert_eq!(
+        c.home.credentials,
+        ["claude-token", "gh-token", "signing-key", "ssh-blazor"]
+    );
 }
 
+/// The six keys every format 3 config holds, and each repository's deploy key: none has a
+/// default, and the refusal names the one that is missing.
 #[test]
-fn area_id_git_names_refused() {
-    for bad in ["x.lock", "a..b", "HEAD"] {
-        let e = problem(&edit("ids = [", &format!("ids = [\"{bad}\", ")));
-        assert!(e.contains(bad) && e.contains("git renames"), "{bad}: {e}");
+fn new_keys_required() {
+    for (line, key) in [
+        ("deploy_key = \"blazor\"\n", "deploy_key"),
+        ("stop_on_base_change = true\n", "stop_on_base_change"),
+        ("issues_by = \"session\"\n", "issues_by"),
+        ("plans_by = \"session\"\n", "plans_by"),
+        ("skills_refused = []\n", "skills_refused"),
+        ("stop_on_skill_choice = false\n", "stop_on_skill_choice"),
+        (", deploy_key = \"agents\"", "deploy_key"),
+        (
+            "checkout = \"/home/builder/Projects/consultologist-agents\", ",
+            "checkout",
+        ),
+    ] {
+        let e = problem(&edit(line, ""));
+        assert!(e.contains(&format!("missing field `{key}`")), "{key}: {e}");
     }
 }
 
+/// A new key's value of another type, or another word, is refused.
 #[test]
-fn fixture_loads_with_both_keys() {
-    let c = load_text(FIXTURE).unwrap();
-    assert_eq!(c.plugins.len(), 1);
-    assert_eq!(c.home.credentials.len(), 7);
+fn new_keys_take_only_their_values() {
+    for (from, to, want) in [
+        (
+            "stop_on_base_change = true",
+            "stop_on_base_change = \"yes\"",
+            "stop_on_base_change",
+        ),
+        (
+            "stop_on_skill_choice = false",
+            "stop_on_skill_choice = 0",
+            "stop_on_skill_choice",
+        ),
+        (
+            "issues_by = \"session\"",
+            "issues_by = \"Owner\"",
+            "issues_by",
+        ),
+        ("plans_by = \"session\"", "plans_by = \"none\"", "plans_by"),
+        // 0.2.x's form of a content repository says what is written now.
+        (
+            "{ checkout = \"/home/builder/Projects/consultologist-agents\", deploy_key = \"agents\" }",
+            "\"/home/builder/Projects/consultologist-agents\"",
+            "{ checkout = \"/absolute/path\", deploy_key = \"<alias>\" }",
+        ),
+        (
+            "deploy_key = \"agents\" }",
+            "deploy_key = \"agents\", branch = \"x\" }",
+            "unknown field `branch`",
+        ),
+    ] {
+        let e = problem(&edit(from, to));
+        assert!(e.contains(want), "{to}: {e}");
+    }
 }
 
-// ---- plan 4c task 1: [home] deploy_keys ----
+const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-const DEPLOY_KEYS_LINE: &str = "deploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\n";
+/// The fixture with `plans_by = "owner"`, the lines `more` after it, and `table` after `[areas]`.
+fn owner_plans(more: &str, table: &str) -> String {
+    let s = edit(
+        "plans_by = \"session\"\n",
+        &format!("plans_by = \"owner\"\n{more}"),
+    );
+    assert!(s.contains("\n[labels]\n"));
+    s.replacen("\n[labels]\n", &format!("\n{table}\n[labels]\n"), 1)
+}
 
+/// `plans_by` decides whether `stop_on_plan_change` and `[areas.plans]` are required or refused.
 #[test]
-fn deploy_keys_rules() {
-    let with_keys = |pairs: &str| edit(DEPLOY_KEYS_LINE, &format!("deploy_keys = {{ {pairs} }}\n"));
-    let blazor = "\"Consultologist/Consultologist-Blazor\" = \"blazor\"";
-    let package = "\"Consultologist/consultologist-package-format\" = \"package-format\"";
-    let provenance = "\"Consultologist/consultologist-provenance\" = \"provenance\"";
-    let keys = |agents_entry: &str| format!("{blazor}, {package}, {agents_entry}, {provenance}");
-    let cases: Vec<(String, Option<&str>)> = vec![
-        (FIXTURE.to_string(), None),
-        (edit(DEPLOY_KEYS_LINE, ""), Some("deploy_keys")),
+fn plans_by_rules() {
+    const STOP: &str = "stop_on_plan_change = true\n";
+    let e = problem(&owner_plans("", "[areas.plans]\n"));
+    assert!(
+        e.contains("areas.stop_on_plan_change") && e.contains("required"),
+        "{e}"
+    );
+    let e = problem(&owner_plans(STOP, ""));
+    assert!(e.contains("[areas.plans]") && e.contains("required"), "{e}");
+    for (line, stop) in [(STOP, true), ("stop_on_plan_change = false\n", false)] {
+        let c = load_text(&owner_plans(line, "[areas.plans]\n")).unwrap();
+        assert_eq!(
+            c.areas.plans,
+            Plans::ByOwner {
+                stop_on_change: stop,
+                approved: Default::default()
+            }
+        );
+    }
+    let plan = format!(
+        "[areas.plans]\n\"02\" = {{ path = \"docs/plans/02.md\", sha256 = \"{SHA}\", commit = \"{COMMIT}\" }}\n\
+         \"03\" = {{ path = \"docs/plans/03.md\", sha256 = \"{SHA}\" }}\n"
+    );
+    let Plans::ByOwner { approved, .. } = load_text(&owner_plans(STOP, &plan)).unwrap().areas.plans
+    else {
+        panic!("not the owner's plans");
+    };
+    let want = |path: &str, commit: Option<&str>| ApprovedPlan {
+        path: path.to_string(),
+        sha256: SHA.to_string(),
+        commit: commit.map(str::to_string),
+    };
+    assert_eq!(approved.len(), 2);
+    assert_eq!(approved["02"], want("docs/plans/02.md", Some(COMMIT)));
+    assert_eq!(approved["03"], want("docs/plans/03.md", None));
+    // With the session's plans, either one present is refused, whatever its value.
+    for line in [STOP, "stop_on_plan_change = false\n"] {
+        let e = problem(&edit(
+            "plans_by = \"session\"\n",
+            &format!("plans_by = \"session\"\n{line}"),
+        ));
+        assert!(
+            e.contains("areas.stop_on_plan_change") && e.contains("must not be set"),
+            "{e}"
+        );
+    }
+    for table in ["[areas.plans]\n", plan.as_str()] {
+        let e = problem(&edit("\n[labels]\n", &format!("\n{table}\n[labels]\n")));
+        assert!(
+            e.contains("[areas.plans]") && e.contains("must not be set"),
+            "{e}"
+        );
+    }
+}
+
+/// Each rule of one `[areas.plans]` entry, through the loader, and the same refusal from
+/// `check_plan` alone.
+#[test]
+fn approved_plan_rules() {
+    const RUNBOOK: &str = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md";
+    let good = "docs/plans/02.md";
+    let short = &SHA[1..];
+    let upper = SHA.replace('a', "A");
+    let cases: Vec<(&str, &str, &str, Option<&str>, &str)> = vec![
+        ("area not in ids", "99", good, None, "areas.ids"),
+        ("absolute", "02", "/docs/02.md", None, "path"),
+        ("dot", "02", "docs/./02.md", None, "path"),
+        ("leading dot", "02", "./docs/02.md", None, "path"),
+        ("dotdot", "02", "docs/../02.md", None, "path"),
+        ("empty part", "02", "docs//02.md", None, "path"),
+        ("empty", "02", "", None, "path"),
+        ("a folder", "02", "docs/plans/", None, "path"),
+        ("two lines", "02", "docs/a\\nb.md", None, "path"),
+        ("the runbook", "02", RUNBOOK, None, "runbook"),
         (
-            with_keys(&format!("{blazor}, {package}, {provenance}")),
-            Some("has no key for \"Consultologist/consultologist-agents\""),
+            "commit of 39",
+            "02",
+            good,
+            Some("0123456789abcdef0123456789abcdef0123456"),
+            "commit",
         ),
         (
-            edit(
-                DEPLOY_KEYS_LINE,
-                &DEPLOY_KEYS_LINE.replace(" }\n", ", \"Consultologist/other\" = \"other\" }\n"),
-            )
-            .replacen(
-                "\"ssh-provenance\"]",
-                "\"ssh-provenance\", \"ssh-other\"]",
-                1,
-            ),
-            Some("\"Consultologist/other\" is not the build's repository"),
-        ),
-        (
-            with_keys(&keys(
-                "\"consultologist/consultologist-agents\" = \"agents\"",
-            )),
-            Some("is not the build's repository"),
-        ),
-        (
-            with_keys(&keys(
-                "\"Consultologist/consultologist-agents\" = \"blazor\"",
-            )),
-            Some("serves both"),
-        ),
-        (
-            with_keys(&keys(
-                "\"Consultologist/consultologist-agents\" = \".hidden\"",
-            )),
-            Some("is not a host alias"),
-        ),
-        (
-            with_keys(&keys(
-                "\"Consultologist/consultologist-agents\" = \"config\"",
-            )),
-            Some("is not a host alias"),
-        ),
-        (
-            edit(", \"ssh-provenance\"]", "]"),
-            Some("lacks \"ssh-provenance\""),
-        ),
-        (
-            edit("\"ssh-provenance\"]", "\"ssh-provenance\", \"ssh-spare\"]"),
-            Some("\"ssh-spare\" is no home.deploy_keys alias"),
-        ),
-        // A credential for an alias no deploy key has: its case differs, it extends a real
-        // alias, or it stands first in the list.
-        (
-            edit("\"ssh-provenance\"]", "\"ssh-provenance\", \"ssh-Blazor\"]"),
-            Some("\"ssh-Blazor\" is no home.deploy_keys alias"),
-        ),
-        (
-            edit(
-                "\"ssh-provenance\"]",
-                "\"ssh-provenance\", \"ssh-agents2\"]",
-            ),
-            Some("\"ssh-agents2\" is no home.deploy_keys alias"),
-        ),
-        (
-            edit("\"claude-token\", ", "\"ssh-first\", \"claude-token\", "),
-            Some("\"ssh-first\" is no home.deploy_keys alias"),
+            "commit with an upper-case letter",
+            "02",
+            good,
+            Some("0123456789Abcdef0123456789abcdef01234567"),
+            "commit",
         ),
     ];
-    for (text, want) in cases {
-        let got = load_text(&text);
-        match want {
-            None => {
-                let c = got.unwrap();
-                assert_eq!(
-                    c.home.deploy_keys,
-                    [
-                        ("Consultologist/Consultologist-Blazor", "blazor"),
-                        ("Consultologist/consultologist-agents", "agents"),
-                        (
-                            "Consultologist/consultologist-package-format",
-                            "package-format"
-                        ),
-                        ("Consultologist/consultologist-provenance", "provenance"),
-                    ]
-                    .map(|(r, a)| (r.to_string(), a.to_string()))
-                );
-            }
-            Some(m) => {
-                let e = got.expect_err(m).to_string();
-                assert!(e.contains(m), "wanted {m:?}: {e}");
-            }
+    let entry = |area: &str, path: &str, sha: &str, commit: Option<&str>| {
+        let commit = commit.map_or(String::new(), |c| format!(", commit = \"{c}\""));
+        format!("\"{area}\" = {{ path = \"{path}\", sha256 = \"{sha}\"{commit} }}\n")
+    };
+    let refused = |row: &str, area: &str, entries: &str, want: &str| {
+        let e = problem(&owner_plans(
+            "stop_on_plan_change = true\n",
+            &format!("[areas.plans]\n{entries}"),
+        ));
+        assert!(
+            e.contains(&format!("areas.plans.\"{area}\"")) && e.contains(want),
+            "{row}: {e}"
+        );
+    };
+    for (row, area, path, commit, want) in cases {
+        refused(row, area, &entry(area, path, SHA, commit), want);
+    }
+    for (row, sha) in [
+        ("63 digits", short),
+        ("an upper-case letter", upper.as_str()),
+        ("empty", ""),
+        ("not hex", &SHA.replace('a', "g")),
+    ] {
+        refused(row, "02", &entry("02", good, sha, None), "sha256");
+    }
+    // One path for two areas names both.
+    let two = entry("02", good, SHA, None) + &entry("03", good, SHA, None);
+    refused("one path, two areas", "03", &two, "02");
+    // An entry's unknown key.
+    let e = problem(&owner_plans(
+        "stop_on_plan_change = true\n",
+        &format!(
+            "[areas.plans]\n\"02\" = {{ path = \"{good}\", sha256 = \"{SHA}\", by = \"x\" }}\n"
+        ),
+    ));
+    assert!(e.contains("unknown field `by`"), "{e}");
+
+    // The function alone: an area may take its own path again (its entry is being replaced).
+    let ids = ["02".to_string(), "03".to_string()];
+    let plan = ApprovedPlan {
+        path: good.to_string(),
+        sha256: SHA.to_string(),
+        commit: None,
+    };
+    let earlier = [("02".to_string(), plan.clone())];
+    assert_eq!(check_plan(&ids, RUNBOOK, &[], "02", &plan), Ok(()));
+    assert_eq!(check_plan(&ids, RUNBOOK, &earlier, "02", &plan), Ok(()));
+    assert!(check_plan(&ids, RUNBOOK, &earlier, "03", &plan).is_err());
+}
+
+/// `[guard] skills_refused`: each a skill's name, none twice.
+#[test]
+fn skills_refused_rules() {
+    for (list, want) in [
+        ("\"\"", "\"\""),
+        ("\"a b\"", "a b"),
+        ("\"a:b:c\"", "a:b:c"),
+        ("\":b\"", ":b"),
+        ("\"a:\"", "a:"),
+        ("\"a@b\"", "a@b"),
+        ("\"x:y\", \"z\", \"x:y\"", "twice"),
+    ] {
+        let e = problem(&edit(
+            "skills_refused = []",
+            &format!("skills_refused = [{list}]"),
+        ));
+        assert!(
+            e.contains("guard.skills_refused") && e.contains(want),
+            "{list}: {e}"
+        );
+    }
+    for good in ["superpowers:brainstorming", "simplify", "a.b_c-1:D"] {
+        assert_eq!(check_skill(good), Ok(()), "{good}");
+    }
+}
+
+/// The alias rules of 0.2.x's `[home] deploy_keys`, at each place an alias is written now. The
+/// refusal names that place.
+#[test]
+fn alias_rules_kept() {
+    const AGENTS: &str = "content_repositories.\"Consultologist/consultologist-agents\".deploy_key";
+    let long = "a".repeat(252);
+    for bad in [
+        "config",
+        ".hidden",
+        "",
+        "a b",
+        "a/b",
+        "id_ed25519",
+        "known_hosts",
+        &long,
+    ] {
+        for (from, key) in [("blazor", "build.deploy_key"), ("agents", AGENTS)] {
+            let e = problem(&edit(
+                &format!("deploy_key = \"{from}\""),
+                &format!("deploy_key = \"{bad}\""),
+            ));
+            assert!(
+                e.contains(key) && e.contains(&format!("\"{bad}\" is not a host alias")),
+                "{key} {bad:?}: {e}"
+            );
         }
+    }
+    // One alias for two repositories: the build's and a content repository's, and two content
+    // repositories'. Both places are named.
+    for (alias, other) in [
+        ("blazor", "build.deploy_key"),
+        (
+            "package-format",
+            "content_repositories.\"Consultologist/consultologist-package-format\".deploy_key",
+        ),
+    ] {
+        let e = problem(&edit(
+            "deploy_key = \"agents\"",
+            &format!("deploy_key = \"{alias}\""),
+        ));
+        assert!(
+            e.contains(&format!("\"{alias}\" serves both"))
+                && e.contains(AGENTS)
+                && e.contains(other),
+            "{alias}: {e}"
+        );
+    }
+    // Aliases that differ only in case are two, as before.
+    load_text(&edit("deploy_key = \"agents\"", "deploy_key = \"Blazor\"")).unwrap();
+}
+
+/// 0.2.x's `[home] credentials` and `[home] deploy_keys` in a format 3 file: refused, saying what
+/// replaces each, not as an unknown field.
+#[test]
+fn home_credentials_and_deploy_keys_are_gone() {
+    for (line, key, want) in [
+        (
+            "credentials = [\"claude-token\"]\n",
+            "home.credentials",
+            "worked out",
+        ),
+        ("credentials = []\n", "home.credentials", "worked out"),
+        (
+            "deploy_keys = { \"o/r\" = \"x\" }\n",
+            "home.deploy_keys",
+            "[build] deploy_key",
+        ),
+        (
+            "deploy_keys = {}\n",
+            "home.deploy_keys",
+            "[content_repositories]",
+        ),
+    ] {
+        let e = problem(&edit("[home]\n", &format!("[home]\n{line}")));
+        assert!(
+            e.contains(key) && e.contains("no longer a setting") && e.contains(want),
+            "{line}: {e}"
+        );
+        assert!(!e.contains("unknown field"), "{line}: {e}");
     }
 }
 
@@ -1137,10 +1459,10 @@ fn tilde_path_refused() {
         (
             "content_repositories",
             edit(
-                "\"Consultologist/consultologist-agents\" = \"/home/builder/Projects/consultologist-agents\"",
-                "\"Consultologist/consultologist-agents\" = \"~/x\"",
+                "checkout = \"/home/builder/Projects/consultologist-agents\"",
+                "checkout = \"~/x\"",
             ),
-            "content_repositories.\"Consultologist/consultologist-agents\"",
+            "content_repositories.\"Consultologist/consultologist-agents\".checkout",
         ),
         (
             "home.binds",
@@ -1429,7 +1751,7 @@ fn ssh_default_identity_refused() {
 /// (R2-3); and the build home may not be at or above either settings folder (A5).
 #[test]
 fn no_bind_covers_the_settings() {
-    const HOME_TABLE: &str = "[home]\ncredentials = [\"claude-token\", \"gh-token\", \"signing-key\", \"ssh-blazor\", \"ssh-package-format\", \"ssh-agents\", \"ssh-provenance\"]\ndeploy_keys = { \"Consultologist/Consultologist-Blazor\" = \"blazor\", \"Consultologist/consultologist-package-format\" = \"package-format\", \"Consultologist/consultologist-agents\" = \"agents\", \"Consultologist/consultologist-provenance\" = \"provenance\" }\n";
+    const HOME_TABLE: &str = "[home]\n";
     const BUILD_ACCOUNT: &str = "build = { user = \"builder\", home = \"/home/builder\" }";
     // The fixture with the build home `home`, and the [home] table's binds and read-only binds.
     let config = |home: &str, binds: &str, ro: &str| {

@@ -17,7 +17,8 @@ pub struct Raw {
     pub guard: RawGuard,
     pub home: RawHome,
     pub sessions: RawSessions,
-    pub content_repositories: BTreeMap<String, String>,
+    /// repository (`owner/name`) -> its checkout and its deploy key.
+    pub content_repositories: BTreeMap<String, RawContentRepository>,
     pub notify: RawNotify,
     pub doctor: RawDoctor,
     pub paths: RawPaths,
@@ -29,8 +30,11 @@ pub struct RawBuild {
     pub title: Option<String>,
     pub repository: String,
     pub checkout: String,
+    /// The host alias of the repository's deploy key (`ssh-<alias>`).
+    pub deploy_key: String,
     pub worktrees: String,
     pub base_branch: String,
+    pub stop_on_base_change: bool,
     pub integration_branch: Option<String>,
     pub runbook: String,
 }
@@ -49,6 +53,40 @@ pub struct RawAreas {
     pub ids: Vec<String>,
     pub branch: Option<String>,
     pub issue_title_prefix: String,
+    pub issues_by: RawAuthor,
+    pub plans_by: RawAuthor,
+    /// Required with `plans_by = "owner"`, refused with `"session"` (`validate::plans`).
+    pub stop_on_plan_change: Option<bool>,
+    /// As `stop_on_plan_change`: area -> its approved plan.
+    pub plans: Option<BTreeMap<String, RawPlan>>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum RawAuthor {
+    Owner,
+    Session,
+}
+
+/// One entry of `[areas.plans]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawPlan {
+    pub path: String,
+    pub sha256: String,
+    pub commit: Option<String>,
+}
+
+/// One entry of `[content_repositories]`.
+#[derive(Debug, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "a table { checkout = \"/absolute/path\", deploy_key = \"<alias>\" }"
+)]
+pub struct RawContentRepository {
+    pub checkout: String,
+    /// The host alias of the repository's deploy key (`ssh-<alias>`).
+    pub deploy_key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +148,7 @@ pub struct RawProtected {
 pub struct RawGuard {
     pub forbid_commands: Vec<String>,
     pub plugins: Vec<String>,
+    pub skills_refused: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +158,7 @@ pub struct RawSessions {
     pub wait_minutes: u32,
     pub limit_wait_hours: u32,
     pub claude_args: Vec<String>,
+    pub stop_on_skill_choice: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,10 +201,6 @@ pub struct RawPaths {
 #[serde(deny_unknown_fields)]
 pub struct RawHome {
     pub binds: Vec<String>,
-    /// The credential ids a session loads, one `LoadCredential=` line each.
-    pub credentials: Vec<String>,
-    /// repository (`owner/name`) -> the host alias of its deploy key (`ssh-<alias>`).
-    pub deploy_keys: BTreeMap<String, String>,
     /// `~/` target in the home -> absolute source.
     pub read_only_binds: BTreeMap<String, String>,
     /// The root-owned folder of Playwright's browsers, set as `PLAYWRIGHT_BROWSERS_PATH` in the

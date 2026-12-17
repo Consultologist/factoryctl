@@ -1,8 +1,8 @@
 mod common;
 
 use common::FIXTURE;
-use factoryctl::config::parse_build;
-use factoryctl::init::ask::{Kind, ask, questions, render};
+use factoryctl::config::{Author, Plans, parse_build};
+use factoryctl::init::ask::{Default, Kind, ask, questions, render};
 use factoryctl::init::config_ask;
 use factoryctl::init::install::{Installed, Target};
 use std::collections::BTreeMap;
@@ -14,6 +14,7 @@ fn m39() -> BTreeMap<String, String> {
     let pairs: &[(&str, &str)] = &[
         ("build.title", "Milestone 39: specVersion 31"),
         ("build.repository", "Consultologist/Consultologist-Blazor"),
+        ("build.deploy_key", "blazor"),
         ("accounts.build.user", "builder"),
         ("accounts.build.home", ""),
         ("accounts.driver.user", "driver"),
@@ -25,6 +26,7 @@ fn m39() -> BTreeMap<String, String> {
         ("build.worktrees", "/home/builder/Projects/worktrees"),
         ("build.base_branch", "main"),
         ("build.integration_branch", ""),
+        ("build.stop_on_base_change", "yes"),
         (
             "build.runbook",
             "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md",
@@ -32,6 +34,10 @@ fn m39() -> BTreeMap<String, String> {
         ("areas.ids", "00-13"),
         ("areas.branch", "m39-area-{area}"),
         ("areas.issue_title_prefix", "M39 build, area {area}:"),
+        ("areas.issues_by", "session"),
+        ("areas.plans_by", "session"),
+        // Asked only after `owner`.
+        ("areas.stop_on_plan_change", "no"),
         ("labels.area", "m39-area"),
         ("labels.parent", "m39-build-parent"),
         ("labels.built", "m39-built"),
@@ -46,21 +52,12 @@ fn m39() -> BTreeMap<String, String> {
         ("protected.extra", "\n"),
         ("guard.forbid_commands", "az\n\n"),
         ("guard.plugins", "superpowers@claude-plugins-official\n\n"),
+        ("guard.skills_refused", "\n"),
         ("sessions.max_sessions", "8"),
         ("sessions.wait_minutes", "60"),
         ("sessions.limit_wait_hours", "192"),
         ("sessions.claude_args", "\n"),
-        (
-            "home.credentials",
-            "claude-token\ngh-token\nsigning-key\nssh-blazor\nssh-package-format\nssh-agents\nssh-provenance\n\n",
-        ),
-        (
-            "home.deploy_keys",
-            "Consultologist/Consultologist-Blazor = blazor\n\
-             Consultologist/consultologist-package-format = package-format\n\
-             Consultologist/consultologist-agents = agents\n\
-             Consultologist/consultologist-provenance = provenance\n\n",
-        ),
+        ("sessions.stop_on_skill_choice", "no"),
         ("home.binds", "/home/builder/Projects\n\n"),
         ("home.read_only_binds", "\n"),
         ("home.uses_playwright", "no"),
@@ -71,6 +68,11 @@ fn m39() -> BTreeMap<String, String> {
             "Consultologist/consultologist-package-format = /home/builder/Projects/consultologist-package-format\n\
              Consultologist/consultologist-agents = /home/builder/Projects/consultologist-agents\n\
              Consultologist/consultologist-provenance = /home/builder/Projects/consultologist-provenance\n\n",
+        ),
+        // One per content repository, by repository name.
+        (
+            "content_repositories.deploy_key",
+            "agents\npackage-format\nprovenance\n",
         ),
         ("notify.method", "ntfy"),
         ("notify.ntfy_topic", "test-topic"),
@@ -156,12 +158,17 @@ fn required_paths() -> Vec<Vec<&'static str>> {
             vec![
                 "repository",
                 "checkout",
+                "deploy_key",
                 "worktrees",
                 "base_branch",
+                "stop_on_base_change",
                 "runbook",
             ],
         ),
-        ("areas", vec!["ids", "issue_title_prefix"]),
+        (
+            "areas",
+            vec!["ids", "issue_title_prefix", "issues_by", "plans_by"],
+        ),
         ("labels", vec!["needs_decision"]),
         (
             "gate",
@@ -176,7 +183,10 @@ fn required_paths() -> Vec<Vec<&'static str>> {
         ),
         ("tamper", vec!["folder_links", "submodules"]),
         ("protected", vec!["extra"]),
-        ("guard", vec!["forbid_commands", "plugins"]),
+        (
+            "guard",
+            vec!["forbid_commands", "plugins", "skills_refused"],
+        ),
         (
             "sessions",
             vec![
@@ -184,9 +194,10 @@ fn required_paths() -> Vec<Vec<&'static str>> {
                 "wait_minutes",
                 "limit_wait_hours",
                 "claude_args",
+                "stop_on_skill_choice",
             ],
         ),
-        ("home", vec!["credentials", "binds", "read_only_binds"]),
+        ("home", vec!["binds", "read_only_binds"]),
         (
             "notify",
             vec!["method", "ntfy_topic", "ntfy_server", "silent_hours"],
@@ -274,94 +285,220 @@ fn derived_defaults_taken_with_enter() {
     assert!(parse_build("m39", &text, Path::new("x")).is_ok());
 }
 
-/// The M39 deploy keys, with the build's own repository named `repo` instead.
-fn keys_for(repo: &str) -> String {
-    format!(
-        "{repo} = blazor\n\
-         Consultologist/consultologist-package-format = package-format\n\
-         Consultologist/consultologist-agents = agents\n\
-         Consultologist/consultologist-provenance = provenance\n\n"
-    )
+// ---- 0.3.0 plan 1 task 4: the format 3 settings ----
+
+/// The new questions, where they stand, and that none has a suggestion: an empty answer is asked
+/// again.
+#[test]
+fn new_questions_asked() {
+    let qs = questions("m39");
+    let keys: Vec<&str> = qs.iter().map(|q| q.key).collect();
+    let at = |k: &str| {
+        keys.iter()
+            .position(|x| *x == k)
+            .unwrap_or_else(|| panic!("no question for {k}"))
+    };
+    assert_eq!(at("build.deploy_key"), at("build.repository") + 1);
+    assert!(at("build.stop_on_base_change") > at("build.base_branch"));
+    assert!(at("areas.stop_on_plan_change") > at("areas.plans_by"));
+    assert!(at("content_repositories.deploy_key") > at("content_repositories"));
+    for key in [
+        "build.deploy_key",
+        "build.stop_on_base_change",
+        "areas.issues_by",
+        "areas.plans_by",
+        "areas.stop_on_plan_change",
+        "guard.skills_refused",
+        "content_repositories.deploy_key",
+        "sessions.stop_on_skill_choice",
+    ] {
+        assert!(
+            matches!(qs[at(key)].default, Default::None),
+            "{key} has a suggestion"
+        );
+    }
+    for (key, good) in [
+        ("build.deploy_key", "blazor"),
+        ("build.stop_on_base_change", "yes"),
+        ("areas.issues_by", "owner"),
+        ("areas.plans_by", "session"),
+        ("sessions.stop_on_skill_choice", "no"),
+    ] {
+        let mut a = m39();
+        a.insert(key.into(), format!("\n{good}"));
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        assert!(r.is_ok(), "{key}: {out}");
+        assert_eq!(
+            out.matches("An answer is needed.").count(),
+            1,
+            "{key}: {out}"
+        );
+    }
+}
+
+/// A yes/no setting takes only those two words, and is written as a TOML boolean.
+#[test]
+fn yes_no_written_as_a_boolean() {
+    for key in ["build.stop_on_base_change", "sessions.stop_on_skill_choice"] {
+        for (word, value) in [("yes", true), ("no", false)] {
+            let mut a = m39();
+            a.insert(key.into(), format!("true\ny\n{word}"));
+            let (r, out) = run_ask("m39", &script("m39", &a));
+            assert_eq!(out.matches("Answer yes or no.").count(), 2, "{key}: {out}");
+            let table: toml::Table = render("m39", &r.unwrap()).parse().unwrap();
+            let (section, name) = key.split_once('.').unwrap();
+            assert_eq!(
+                table[section][name].as_bool(),
+                Some(value),
+                "{key} = {word}"
+            );
+        }
+    }
 }
 
 #[test]
-fn deploy_keys_asked() {
-    let qs: Vec<&str> = questions("m39").iter().map(|q| q.key).collect();
-    let at = |k: &str| qs.iter().position(|x| *x == k).unwrap();
-    assert!(at("content_repositories") < at("home.deploy_keys"));
-    assert!(at("home.deploy_keys") < at("home.credentials"));
-    let (a, out) = run_ask("m39", &script("m39", &m39()));
-    let text = render("m39", &a.unwrap());
-    assert!(text.contains("deploy_keys = {"), "{text}");
-    let cfg = parse_build("m39", &text, Path::new("x")).unwrap();
-    assert_eq!(cfg.home.deploy_keys.len(), 4, "{out}");
-}
-
-#[test]
-fn deploy_keys_refused_when_given() {
+fn plan_change_asked_only_for_owner_plans() {
+    const QUESTION: &str = "replace a plan after its area started";
     let mut a = m39();
+    a.insert("areas.plans_by".into(), "owner".into());
+    a.insert("areas.stop_on_plan_change".into(), "\nyes".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert!(out.contains(QUESTION), "{out}");
+    let table: toml::Table = render("m39", &r.unwrap()).parse().unwrap();
+    assert_eq!(table["areas"]["stop_on_plan_change"].as_bool(), Some(true));
+    assert!(table["areas"]["plans"].as_table().unwrap().is_empty());
+    let (r, out) = run_ask("m39", &script("m39", &m39()));
+    assert!(!out.contains(QUESTION), "{out}");
+    let text = render("m39", &r.unwrap());
+    assert!(!text.contains("stop_on_plan_change"), "{text}");
+    assert!(!text.contains("[areas.plans]"), "{text}");
+}
+
+/// The checkouts are asked as pairs, then one alias for each repository by name; the file has one
+/// table per repository.
+#[test]
+fn content_repository_gets_its_key() {
+    let mut a = m39();
+    // Refused and asked again for the same repository: nothing, a name ssh reads, a hidden
+    // name, and the build's own alias; then, for the next one, the alias just given.
     a.insert(
-        "home.deploy_keys".into(),
-        "o/unknown = x\nConsultologist/Consultologist-Blazor = .hidden\n".to_string()
-            + &keys_for("Consultologist/Consultologist-Blazor"),
+        "content_repositories.deploy_key".into(),
+        "\nconfig\n.hidden\nblazor\nagents\nagents\npackage-format\nprovenance\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
-    let r = r.unwrap();
-    assert_eq!(
-        r.get("home.deploy_keys")
-            .unwrap()
+    let text = render("m39", &r.unwrap_or_else(|e| panic!("{e}\n{out}")));
+    let agents = "Consultologist/consultologist-agents";
+    assert_eq!(out.matches(&format!("key of {agents}: ")).count(), 5);
+    for want in [
+        "An answer is needed.",
+        "\"config\" is not a host alias",
+        "\".hidden\" is not a host alias",
+        "\"blazor\" serves both build.deploy_key",
+        "\"agents\" serves both content_repositories.\"Consultologist/consultologist-agents\".deploy_key",
+    ] {
+        assert!(out.contains(want), "no {want:?} in {out}");
+    }
+    let table: toml::Table = text.parse().unwrap();
+    for name in ["agents", "package-format", "provenance"] {
+        let entry = table["content_repositories"][&format!("Consultologist/consultologist-{name}")]
             .as_table()
-            .unwrap()
-            .get("Consultologist/Consultologist-Blazor")
-            .and_then(|v| v.as_str()),
+            .unwrap();
+        assert_eq!(entry.len(), 2, "{text}");
+        assert_eq!(entry["deploy_key"].as_str(), Some(name));
+        assert_eq!(
+            entry["checkout"].as_str(),
+            Some(format!("/home/builder/Projects/consultologist-{name}").as_str())
+        );
+    }
+    // No content repository: no alias is asked, and the config loads.
+    a.insert("content_repositories".into(), "\n".into());
+    let (r, out) = run_ask(
+        "m39",
+        &script("m39", &a).replace(&a["content_repositories.deploy_key"], ""),
+    );
+    let text = render("m39", &r.unwrap_or_else(|e| panic!("{e}\n{out}")));
+    assert!(!out.contains("deploy key of"), "{out}");
+    let cfg = parse_build("m39", &text, Path::new("x")).unwrap();
+    assert!(cfg.content_repositories.is_empty());
+}
+
+/// The build's alias is checked as it is answered, by the loader's rule.
+#[test]
+fn bad_build_alias_asked_again() {
+    let mut a = m39();
+    a.insert("build.deploy_key".into(), "config\na b\nblazor".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    assert_eq!(
+        r.unwrap().get("build.deploy_key").and_then(|v| v.as_str()),
         Some("blazor")
     );
-    assert!(
-        out.contains("\"o/unknown\" is not the build's repository"),
-        "{out}"
-    );
-    assert!(out.contains("is not a host alias"), "{out}");
+    assert_eq!(out.matches("is not a host alias").count(), 2, "{out}");
 }
 
+/// Skills are checked as the list is answered; the whole list is asked again.
 #[test]
-fn deploy_keys_missing_one_asked_on() {
+fn skills_refused_asked_again() {
     let mut a = m39();
     a.insert(
-        "home.deploy_keys".into(),
-        "Consultologist/Consultologist-Blazor = blazor\n\n".to_string()
-            + &keys_for("Consultologist/Consultologist-Blazor"),
+        "guard.skills_refused".into(),
+        "a b\n\nx:y\nx:y\n\nsuperpowers:brainstorming\nsimplify\n\n".into(),
     );
     let (r, out) = run_ask("m39", &script("m39", &a));
-    assert!(r.is_ok(), "{out}");
-    assert!(out.contains("has no key for"), "{out}");
+    assert!(out.contains("\"a b\" is not a skill's name"), "{out}");
+    assert!(out.contains("\"x:y\" is listed twice"), "{out}");
+    let cfg = parse_build("m39", &render("m39", &r.unwrap()), Path::new("x")).unwrap();
+    assert_eq!(
+        cfg.skills_refused,
+        ["superpowers:brainstorming", "simplify"]
+    );
 }
 
+/// The credentials a session loads are worked out by the loader: no question, and no key.
 #[test]
-fn credentials_checked_against_keys() {
-    let mut a = m39();
-    a.insert(
-        "home.credentials".into(),
-        "claude-token\ngh-token\nsigning-key\nssh-blazor\n\
-         ssh-package-format\nssh-agents\nssh-provenance\nssh-spare\n\n\
-         claude-token\ngh-token\nsigning-key\nssh-blazor\n\n\
-         claude-token\ngh-token\nsigning-key\nssh-blazor\n\
-         ssh-package-format\nssh-agents\nssh-provenance\n\n"
-            .into(),
-    );
-    let (r, out) = run_ask("m39", &script("m39", &a));
-    assert!(r.is_ok(), "{out}");
-    assert!(
-        out.contains("\"ssh-spare\" is no home.deploy_keys alias"),
-        "{out}"
-    );
-    assert!(out.contains("lacks \"ssh-agents\""), "{out}");
+fn credentials_not_asked() {
+    for q in questions("m39") {
+        assert!(
+            !["home.credentials", "home.deploy_keys"].contains(&q.key),
+            "{} is asked",
+            q.key
+        );
+    }
+    let table: toml::Table = render_m39().parse().unwrap();
+    let home = table["home"].as_table().unwrap();
+    assert!(!home.contains_key("credentials") && !home.contains_key("deploy_keys"));
+}
+
+/// The text loads whoever writes the plans and files the issues.
+#[test]
+fn answers_load() {
+    for (plans_by, plans) in [
+        ("session", Plans::BySession),
+        (
+            "owner",
+            Plans::ByOwner {
+                stop_on_change: false,
+                approved: BTreeMap::new(),
+            },
+        ),
+    ] {
+        for (issues_by, author) in [("owner", Author::Owner), ("session", Author::Session)] {
+            let mut a = m39();
+            a.insert("areas.plans_by".into(), plans_by.into());
+            a.insert("areas.issues_by".into(), issues_by.into());
+            let (r, out) = run_ask("m39", &script("m39", &a));
+            let text = render("m39", &r.unwrap_or_else(|e| panic!("{e}\n{out}")));
+            let cfg = parse_build("m39", &text, Path::new("x"))
+                .unwrap_or_else(|e| panic!("{plans_by}, {issues_by}: {e}\n{text}"));
+            assert_eq!(cfg.areas.plans, plans);
+            assert_eq!(cfg.areas.issues_by, author);
+        }
+    }
 }
 
 #[test]
 fn required_key_has_no_default() {
     let mut a = m39();
     a.insert("build.repository".into(), "\nConsultologist/x".into());
-    a.insert("home.deploy_keys".into(), keys_for("Consultologist/x"));
     let (r, out) = run_ask("m39", &script("m39", &a));
     let r = r.unwrap();
     assert_eq!(
@@ -375,7 +512,6 @@ fn required_key_has_no_default() {
 fn bad_answer_asked_again() {
     let mut a = m39();
     a.insert("build.repository".into(), "nope\no/r".into());
-    a.insert("home.deploy_keys".into(), keys_for("o/r"));
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert_eq!(
         r.unwrap().get("build.repository").and_then(|v| v.as_str()),
@@ -533,8 +669,9 @@ fn every_choice_literal_parses_into_its_enum() {
             tried += 1;
         }
     }
-    // folder_links (2), merge_method (3), notify.method (2) at least.
-    assert!(tried >= 7, "only {tried} choices tried");
+    // folder_links (2), merge_method (3), notify.method (2), issues_by (2), plans_by (2) at
+    // least.
+    assert!(tried >= 11, "only {tried} choices tried");
 }
 
 #[test]
@@ -640,20 +777,6 @@ fn ask_then_install_writes_the_file_and_names_the_next_step() {
 }
 
 #[test]
-fn credentials_must_name_the_required_ids() {
-    let mut a = m39();
-    a.insert(
-        "home.credentials".into(),
-        "claude-token\ngh-token\n\nclaude-token\ngh-token\nsigning-key\nssh-blazor\n\
-         ssh-package-format\nssh-agents\nssh-provenance\n\n"
-            .into(),
-    );
-    let (r, out) = run_ask("m39", &script("m39", &a));
-    assert!(r.is_ok());
-    assert!(out.contains("signing-key"), "{out}");
-}
-
-#[test]
 fn nested_bind_asked_again() {
     let mut a = m39();
     a.insert(
@@ -701,14 +824,7 @@ fn nested_worktrees_and_content_repository_asked_again() {
         "content_repositories".into(),
         "o/r = /home/builder/Other/r\no/r = /home/builder/Projects/r\n\n".into(),
     );
-    a.insert(
-        "home.deploy_keys".into(),
-        "Consultologist/Consultologist-Blazor = blazor\no/r = r\n\n".into(),
-    );
-    a.insert(
-        "home.credentials".into(),
-        "claude-token\ngh-token\nsigning-key\nssh-blazor\nssh-r\n\n".into(),
-    );
+    a.insert("content_repositories.deploy_key".into(), "r".into());
     let (r, out) = run_ask("m39", &script("m39", &a));
     assert!(r.is_ok());
     assert!(out.contains("not inside any folder of home.binds"), "{out}");
@@ -847,36 +963,6 @@ fn end_of_input_at_the_confirmation_declines() {
     assert!(!tmp.path().join("etc").exists());
     let out = String::from_utf8_lossy(&out);
     assert!(!out.contains("Next:"), "{out}");
-}
-
-/// A credential id listed twice, or not an id at all, is refused as the list is answered.
-#[test]
-fn duplicate_and_bad_credential_ids_asked_again() {
-    let good = "claude-token\ngh-token\nsigning-key\nssh-blazor\nssh-package-format\nssh-agents\n\
-                ssh-provenance\n\n";
-    for (bad, want) in [
-        (
-            "claude-token\nclaude-token\ngh-token\nsigning-key\nssh-blazor\n\n",
-            "\"claude-token\" is listed twice",
-        ),
-        (
-            "claude-token\ngh-token\nsigning-key\nssh-config\n\n",
-            "ssh-config",
-        ),
-        ("claude-token\ngh-token\nsigning-key\nother\n\n", "other"),
-        ("claude-token\ngh-token\nsigning-key\nssh-\n\n", "ssh-"),
-    ] {
-        let mut a = m39();
-        a.insert("home.credentials".into(), format!("{bad}{good}"));
-        let (r, out) = run_ask("m39", &script("m39", &a));
-        let r = r.unwrap_or_else(|e| panic!("{want}: {e}\n{out}"));
-        assert!(out.contains(want), "{want}: {out}");
-        assert_eq!(
-            r.get("home.credentials").unwrap().as_array().unwrap().len(),
-            7,
-            "{want}"
-        );
-    }
 }
 
 /// The Playwright question (the owner, 2026-12-02): yes/no with no default; `yes` asks the path,

@@ -111,7 +111,7 @@ fn version_json_has_formats() {
     assert_eq!(v["version"], "0.2.2");
     assert!(v["commit"].is_string() && v["date"].is_string());
     assert!(v["tested_claude_code"].is_string());
-    assert_eq!(v["config_format"], 2);
+    assert_eq!(v["config_format"], 3);
     assert_eq!(v["event_format"], 1);
 }
 

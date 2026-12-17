@@ -115,8 +115,8 @@ fn credentials_come_from_the_config() {
             "gh-token",
             "signing-key",
             "ssh-blazor",
-            "ssh-package-format",
             "ssh-agents",
+            "ssh-package-format",
             "ssh-provenance"
         ]
     );

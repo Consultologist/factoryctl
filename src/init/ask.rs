@@ -34,8 +34,6 @@ pub struct Ctx<'a> {
 
 /// The check of one `key = value` pair, given the pairs answered before it.
 pub type PairCheck = fn(&str, &str, &Ctx, &toml::Table) -> Result<(), String>;
-/// The check of a whole set of pairs.
-pub type WholeCheck = fn(&toml::Table, &Ctx) -> Result<(), String>;
 
 pub enum Kind {
     /// One line of text, checked.
@@ -51,10 +49,12 @@ pub enum Kind {
     Range(u32, u32),
     /// One of these words.
     Choice(&'static [&'static str]),
+    /// `yes` or `no`, written as a TOML boolean.
+    YesNo,
     /// `key = value` lines, an empty line ending them; each pair checked.
     Pairs(PairCheck),
-    /// Like `Pairs`, and the whole set checked too when the lines end (a refused set is asked on).
-    PairsWhole(PairCheck, WholeCheck),
+    /// One host alias for each content repository answered, asked by name; a table of them.
+    ContentAliases,
     /// Repeated name, command and fix, an empty name ending them.
     Checks,
     /// Not asked: a value only one choice exists for.
@@ -67,7 +67,8 @@ pub struct Question {
     pub prompt: &'static str,
     pub default: Default,
     pub kind: Kind,
-    /// Asked only when this answer (key, value) was given: the ntfy fields.
+    /// Asked only when this answer (key, value) was given: the ntfy fields, the Playwright path,
+    /// `areas.stop_on_plan_change`.
     pub only_if: Option<(&'static str, &'static str)>,
     /// True for a `Fixed` question: it is never shown.
     pub fixed: bool,
@@ -294,82 +295,12 @@ fn check_plugins(items: &[String], _: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-fn check_credentials(items: &[String], c: &Ctx) -> Result<(), String> {
-    check_nonempty_items(items, c)?;
-    for (i, id) in items.iter().enumerate() {
-        if !config::valid_credential_id(id) {
-            return Err(format!(
-                "\"{id}\" is not a credential id: claude-token, gh-token, signing-key, or ssh-<alias>."
-            ));
-        }
-        if items[..i].contains(id) {
-            return Err(format!("\"{id}\" is listed twice."));
-        }
-    }
-    for need in ["claude-token", "gh-token", "signing-key"] {
-        if !items.iter().any(|i| i == need) {
-            return Err(format!("The list must hold {need}."));
-        }
-    }
-    if !items.iter().any(|i| i.starts_with("ssh-")) {
-        return Err(
-            "The list must hold at least one ssh-<alias> (a content repository's deploy key)."
-                .into(),
-        );
-    }
-    let (repositories, keys) = answered_deploy_keys(c);
-    config::check_deploy_keys(&repositories, &keys, items)
+fn check_skills_refused(items: &[String], _: &Ctx) -> Result<(), String> {
+    config::check_skills(items)
 }
 
-/// The build's repositories and the deploy keys answered so far, as the loader orders its checks.
-fn answered_deploy_keys(c: &Ctx) -> (Vec<String>, Vec<(String, String)>) {
-    let mut repositories: Vec<String> = c
-        .answers
-        .str("build.repository")
-        .map(str::to_string)
-        .into_iter()
-        .collect();
-    if let Some(t) = c
-        .answers
-        .get("content_repositories")
-        .and_then(|v| v.as_table())
-    {
-        repositories.extend(t.keys().cloned());
-    }
-    let keys = c
-        .answers
-        .get("home.deploy_keys")
-        .and_then(|v| v.as_table())
-        .map(|t| {
-            t.iter()
-                .filter_map(|(r, a)| Some((r.clone(), a.as_str()?.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-    (repositories, keys)
-}
-
-fn check_deploy_key_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(), String> {
-    if !repo_ok(k) {
-        return Err(format!("\"{k}\" is not owner/name."));
-    }
-    let (repositories, _) = answered_deploy_keys(c);
-    let earlier: Vec<(String, String)> = earlier
-        .iter()
-        .filter_map(|(r, a)| Some((r.clone(), a.as_str()?.to_string())))
-        .collect();
-    config::check_deploy_key_entry(&repositories, &earlier, k, v)
-}
-
-fn check_deploy_key_set(all: &toml::Table, c: &Ctx) -> Result<(), String> {
-    let (repositories, _) = answered_deploy_keys(c);
-    let keys: Vec<(String, String)> = all
-        .iter()
-        .filter_map(|(r, a)| Some((r.clone(), a.as_str()?.to_string())))
-        .collect();
-    // Every answered pair passed `check_deploy_key_entry`, so only a missing repository can
-    // fail here, with the loader's own text.
-    config::check_deploy_keys_cover(&repositories, &keys)
+fn check_build_deploy_key(s: &str, _: &Ctx) -> Result<(), String> {
+    config::check_deploy_key("build.deploy_key", s, &[])
 }
 
 /// The build account's home as answered, and what `home.binds` and the read-only targets were
@@ -442,12 +373,12 @@ fn check_repo_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(
         .iter()
         .filter_map(|(r, p)| {
             Some((
-                format!("content_repositories.\"{r}\""),
+                config::content_key(r, "checkout"),
                 std::path::PathBuf::from(p.as_str()?),
             ))
         })
         .collect();
-    check_persistent_path(&format!("content_repositories.\"{k}\""), v, c, &extra)
+    check_persistent_path(&config::content_key(k, "checkout"), v, c, &extra)
 }
 
 fn check_ro_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(), String> {
@@ -466,6 +397,10 @@ fn check_playwright_browsers_path(s: &str, c: &Ctx) -> Result<(), String> {
     config::check_playwright_browsers_path(s, &home).map(|_| ())
 }
 
+/// Where the content repositories' aliases are kept among the answers: [`render`] writes each with
+/// its repository's checkout, as one table.
+const CONTENT_ALIASES: &str = "content_repositories.deploy_key";
+
 /// The questions, in docs/04's order, with every required key of docs/05 covered.
 pub fn questions(build: &str) -> Vec<Question> {
     let d = |s: String| Default::Derived(s);
@@ -481,6 +416,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             "The GitHub repository, owner/name",
             Default::None,
             Kind::Text(check_repository),
+        ),
+        q(
+            "build.deploy_key",
+            "The host alias of the repository's deploy key (the key is the file ssh/<alias> of the build's credentials)",
+            Default::None,
+            Kind::Text(check_build_deploy_key),
         ),
         q(
             "accounts.build.user",
@@ -558,6 +499,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::Text(check_integration_branch),
         ),
         q(
+            "build.stop_on_base_change",
+            "Stop the run when a protected file changed on the base branch and the integration branch does not have the change (no: notify and go on)",
+            Default::None,
+            Kind::YesNo,
+        ),
+        q(
             "build.runbook",
             "The runbook's path in the repository",
             Default::None,
@@ -581,6 +528,27 @@ pub fn questions(build: &str) -> Vec<Question> {
             Default::None,
             Kind::Text(check_title_prefix),
         ),
+        q(
+            "areas.issues_by",
+            "Who files the areas' issues",
+            Default::None,
+            Kind::Choice(&["owner", "session"]),
+        ),
+        q(
+            "areas.plans_by",
+            "Who writes the areas' plans (owner: each area runs on the plan you approved for it, added later)",
+            Default::None,
+            Kind::Choice(&["owner", "session"]),
+        ),
+        Question {
+            only_if: Some(("areas.plans_by", "owner")),
+            ..q(
+                "areas.stop_on_plan_change",
+                "Stop the run when you replace a plan after its area started (no: the next session is told)",
+                Default::None,
+                Kind::YesNo,
+            )
+        },
         q(
             "labels.area",
             "The label on an area's issue",
@@ -672,22 +640,22 @@ pub fn questions(build: &str) -> Vec<Question> {
             Kind::List(check_plugins),
         ),
         q(
+            "guard.skills_refused",
+            "Skills a session may not use, <plugin>:<skill> or <skill>",
+            Default::None,
+            Kind::List(check_skills_refused),
+        ),
+        q(
             "content_repositories",
             "Content repositories the build also changes, one `owner/name = /absolute/path` per line, an empty line to end",
             Default::None,
             Kind::Pairs(check_repo_pair),
         ),
         q(
-            "home.deploy_keys",
-            "The deploy key's host alias for each repository, one owner/name = alias per line, an empty line to end",
+            CONTENT_ALIASES,
+            "The host alias of the deploy key of",
             Default::None,
-            Kind::PairsWhole(check_deploy_key_pair, check_deploy_key_set),
-        ),
-        q(
-            "home.credentials",
-            "The credential ids a session loads: claude-token, gh-token, signing-key and at least one ssh-<alias>",
-            Default::None,
-            Kind::List(check_credentials),
+            Kind::ContentAliases,
         ),
         q(
             "sessions.max_sessions",
@@ -712,6 +680,12 @@ pub fn questions(build: &str) -> Vec<Question> {
             "Extra arguments for claude -p",
             Default::None,
             Kind::List(check_claude_args),
+        ),
+        q(
+            "sessions.stop_on_skill_choice",
+            "Stop for you when a skill asks for a choice that the rulings, the plan and the runbook leave open (no: the session takes the skill's recommended choice)",
+            Default::None,
+            Kind::YesNo,
         ),
         q(
             "notify.method",
@@ -846,14 +820,13 @@ fn ask_one(
     };
     let options = match question.kind {
         Kind::Choice(c) => format!(" ({})", c.join(" or ")),
+        Kind::YesNo => " (yes or no)".to_string(),
         _ => String::new(),
     };
     let prompt = format!("{}{options}{suffix}: ", question.prompt);
     match &question.kind {
-        Kind::Pairs(check) => ask_pairs(question, *check, None, &ctx, input, out),
-        Kind::PairsWhole(check, whole) => {
-            ask_pairs(question, *check, Some(*whole), &ctx, input, out)
-        }
+        Kind::Pairs(check) => ask_pairs(question, *check, &ctx, input, out),
+        Kind::ContentAliases => ask_content_aliases(question, answers, input, out),
         Kind::Checks => {
             say(out, &format!("{}:\n", question.prompt))?;
             let mut list = Vec::new();
@@ -928,6 +901,11 @@ fn ask_one(
                 Err(format!("Answer {}.", c.join(" or ")))
             }
         }),
+        Kind::YesNo => ask_scalar(&prompt, &default, input, out, &|line| match line {
+            "yes" => Ok(toml::Value::Boolean(true)),
+            "no" => Ok(toml::Value::Boolean(false)),
+            _ => Err("Answer yes or no.".to_string()),
+        }),
         Kind::Number(min) => ask_scalar(&prompt, &default, input, out, &|line| match line
             .parse::<u32>()
         {
@@ -948,12 +926,42 @@ fn ask_one(
     }
 }
 
-/// A question with a pair per line (`key = value`), each pair checked as it is given, and, when
-/// `whole` is set, the set checked at the empty line.
+/// The host alias of each content repository's deploy key, asked one by one, by repository name:
+/// each is checked against the build's and the ones before it.
+fn ask_content_aliases(
+    question: &Question,
+    answers: &Answers,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<toml::Value, String> {
+    let mut earlier: Vec<(String, String)> = answers
+        .str("build.deploy_key")
+        .map(|alias| ("build.deploy_key".to_string(), alias.to_string()))
+        .into_iter()
+        .collect();
+    let mut aliases = toml::Table::new();
+    let repositories = answers
+        .get("content_repositories")
+        .and_then(|v| v.as_table());
+    for repo in repositories.into_iter().flat_map(|t| t.keys()) {
+        let key = config::content_key(repo, "deploy_key");
+        let prompt = format!("{} {repo}: ", question.prompt);
+        let alias = ask_scalar(&prompt, &question.default, input, out, &|line| {
+            config::check_deploy_key(&key, line, &earlier)
+                .map(|()| toml::Value::String(line.to_string()))
+        })?;
+        if let Some(a) = alias.as_str() {
+            earlier.push((key, a.to_string()));
+        }
+        aliases.insert(repo.clone(), alias);
+    }
+    Ok(toml::Value::Table(aliases))
+}
+
+/// A question with a pair per line (`key = value`), each pair checked as it is given.
 fn ask_pairs(
     question: &Question,
     check: PairCheck,
-    whole: Option<WholeCheck>,
     ctx: &Ctx,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
@@ -963,12 +971,6 @@ fn ask_pairs(
     loop {
         let line = read_line(input, out)?;
         if line.is_empty() {
-            if let Some(w) = whole
-                && let Err(e) = w(&map, ctx)
-            {
-                say(out, &format!("{e}\n"))?;
-                continue;
-            }
             return Ok(toml::Value::Table(map));
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -1046,13 +1048,26 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "title",
             "repository",
             "checkout",
+            "deploy_key",
             "worktrees",
             "base_branch",
             "integration_branch",
+            "stop_on_base_change",
             "runbook",
         ],
     ),
-    ("areas", &["ids", "branch", "issue_title_prefix"]),
+    (
+        "areas",
+        &[
+            "ids",
+            "branch",
+            "issue_title_prefix",
+            "issues_by",
+            "plans_by",
+            "stop_on_plan_change",
+        ],
+    ),
+    ("areas.plans", &[]),
     ("labels", &["area", "parent", "built", "needs_decision"]),
     (
         "gate",
@@ -1067,7 +1082,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
     ),
     ("tamper", &["folder_links", "submodules"]),
     ("protected", &["extra"]),
-    ("guard", &["forbid_commands", "plugins"]),
+    ("guard", &["forbid_commands", "plugins", "skills_refused"]),
     (
         "sessions",
         &[
@@ -1075,17 +1090,12 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "wait_minutes",
             "limit_wait_hours",
             "claude_args",
+            "stop_on_skill_choice",
         ],
     ),
     (
         "home",
-        &[
-            "credentials",
-            "deploy_keys",
-            "binds",
-            "read_only_binds",
-            "playwright_browsers_path",
-        ],
+        &["binds", "read_only_binds", "playwright_browsers_path"],
     ),
     ("content_repositories", &[]),
     (
@@ -1097,7 +1107,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
 ];
 
 /// The config's text from the answers: docs/05's order, no comments, every value through `toml`.
-/// A key whose answer is the default that follows from the build's name is left out.
+/// A key whose answer is the default that follows from the build's name is left out. With the
+/// owner's plans `[areas.plans]` is written empty: the plans are approved later.
 pub fn render(build: &str, a: &Answers) -> String {
     let derived: BTreeMap<&str, String> = questions(build)
         .into_iter()
@@ -1120,11 +1131,24 @@ pub fn render(build: &str, a: &Answers) -> String {
         s.push_str(&format!("{role} = {}\n", toml::Value::Table(t)));
     }
     for (section, keys) in LAYOUT {
+        if *section == "areas.plans" && a.str("areas.plans_by") != Some("owner") {
+            continue;
+        }
         s.push_str(&format!("\n[{section}]\n"));
         if *section == "content_repositories" {
             if let Some(t) = a.get("content_repositories").and_then(|v| v.as_table()) {
-                for (k, v) in t {
-                    s.push_str(&format!("{} = {v}\n", toml::Value::String(k.clone())));
+                let aliases = a.get(CONTENT_ALIASES).and_then(|v| v.as_table());
+                for (repo, checkout) in t {
+                    let mut entry = toml::Table::new();
+                    entry.insert("checkout".into(), checkout.clone());
+                    if let Some(alias) = aliases.and_then(|t| t.get(repo)) {
+                        entry.insert("deploy_key".into(), alias.clone());
+                    }
+                    s.push_str(&format!(
+                        "{} = {}\n",
+                        toml::Value::String(repo.clone()),
+                        toml::Value::Table(entry)
+                    ));
                 }
             }
             continue;
