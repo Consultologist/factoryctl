@@ -1244,3 +1244,172 @@ fn what_the_flat_scan_cannot_read_is_refused() {
         ("cat <<'E'\na ` b\nE\necho \"git <a> <b>\"", true),
     ]);
 }
+
+/// Rules 1 to 11, with each thing that can stand between two words put between every two words
+/// of a command that the rule refuses.
+#[test]
+fn nothing_between_two_words_hides_them_from_any_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = fixture_build(tmp.path());
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    let commands = [
+        // Rule 1. What comes between a `>` and its target is the target.
+        "echo x >CLAUDE.md",
+        "echo x 2>>/run/factoryctl/x",
+        // Rule 2.
+        "tee -a CLAUDE.md",
+        "sed -e s/a/b/ -i CLAUDE.md",
+        "perl -p -i -e s/a/b/ CLAUDE.md",
+        "git -C d checkout main -- CLAUDE.md",
+        // Rule 3.
+        "gh pr -R o/r merge 1",
+        "gh api -X PUT repos/o/r/pulls/1/merge",
+        "gh api graphql -f query=mergePullRequest",
+        // Rule 4.
+        "git tag v1",
+        "git push origin --tags",
+        "git update-ref refs/tags/v1 HEAD",
+        "gh release create v1",
+        // Rule 5.
+        "git push origin --force x",
+        "git push origin -f x",
+        "git push origin +HEAD:x",
+        // Rule 6.
+        "git push origin --delete x",
+        "git push origin :x",
+        // Rule 7.
+        "git push origin main",
+        "git push origin HEAD:m39-build",
+        "git update-ref refs/heads/main HEAD",
+        // Rule 8.
+        "gh api -X DELETE repos/o/r/git/refs/heads/x",
+        "gh api repos/o/r/git/refs -f ref=x",
+        "gh api graphql -f query=createRef",
+        // Rule 9.
+        "factoryctl --color never run background x",
+        "socat - UNIX-CONNECT:/run/factoryctl/s.sock",
+        // Rule 10.
+        "true az login",
+        // Rule 11.
+        "git -c alias.p=push p",
+        "git --config-env alias.p=X p",
+        "git config --global push.default matching",
+        "git config url.x.insteadOf y",
+        "git remote -v set-url x y",
+        "git --git-dir /x status",
+        "git -c safe.bareRepository=all status",
+        "env HOME=/x true",
+    ];
+    let mut wrong = Vec::new();
+    for command in commands {
+        assert!(rules.check(command).is_err(), "{command}");
+        for (at, _) in command.match_indices(' ') {
+            let (before, after) = (&command[..at], &command[at + 1..]);
+            for between in [
+                " 2>/dev/null ",
+                ">/tmp/x ",
+                " $(true) ",
+                " `true` ",
+                " $x ",
+                " \\\n ",
+                "\t",
+            ] {
+                let cmd = format!("{before}{between}{after}");
+                // Whichever rule refuses it.
+                if rules.check(&cmd).is_ok() {
+                    wrong.push(format!("{cmd:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "allowed:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_line_continuation_does_not_hide_a_redirections_target() {
+    check_all(&[
+        ("echo x > \\\n  CLAUDE.md", false),
+        ("echo x >\\\nCLAUDE.md", false),
+        ("echo x >>\\\n~/.claude/settings.json", false),
+        ("echo x >\\\n>CLAUDE.md", false),
+        ("echo x > CLAU\\\nDE.md", false),
+        ("echo x > \"CLAU\\\nDE.md\"", false),
+        ("echo x > \\\n  out.txt", true),
+        ("cat CLAUDE.md \\\n  > \\\n  /tmp/copy", true),
+    ]);
+}
+
+/// A redirection's target ends with the text it is in: the inside of an expansion does not go on
+/// into the command around it.
+#[test]
+fn a_target_does_not_go_on_into_another_text() {
+    check_all(&[
+        (
+            "f=CLAUDE.md\ncat <<'E' > /tmp/body.md\nIt names `the '<id>' prompt`.\nE\ngrep -c x \"$f\"",
+            true,
+        ),
+        ("f=CLAUDE.md; echo \"`the '<id>' prompt`\"", true),
+        ("f=a; echo \"`echo '<id>' >CLAUDE.md`\"", false),
+        ("f=a; echo \"$(echo x 2>a >'CLAUDE.md')\"", false),
+    ]);
+}
+
+#[test]
+fn a_redirections_reason_names_one_short_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m39 = fixture_build(tmp.path());
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    let exact = format!("{}/CLAUDE.md", "é".repeat(90));
+    let long = format!("{}/CLAUDE.md", "é".repeat(91));
+    for (target, named) in [
+        ("CLAUDE.md".to_string(), "CLAUDE.md".to_string()),
+        (exact.clone(), exact),
+        (long, format!("{}/CLAUDE.m…", "é".repeat(91))),
+        ("a b\nCLAUDE.md c\nd".to_string(), "a b…".to_string()),
+        ("\n\nCLAUDE.md c".to_string(), "CLAUDE.md c".to_string()),
+    ] {
+        assert_eq!(
+            rules.check(&format!("echo x > '{target}'")),
+            Err(format!("{named} is a protected path")),
+            "{target:?}"
+        );
+    }
+}
+
+#[test]
+fn a_forbidden_command_after_a_case_pattern() {
+    check_all(&[
+        ("case x in x)az login;; esac", false),
+        ("case x in (x)az login;; esac", false),
+        ("case x in x) az login;; esac", false),
+        ("case x in x)azure;; esac", true),
+        ("f(x)azote", true),
+    ]);
+}
+
+/// A forbidden command can be two words.
+#[test]
+fn a_forbidden_command_with_a_blank() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m39 = fixture_build(tmp.path());
+    m39.forbid_commands = vec!["npm publish".into()];
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    for cmd in [
+        "npm publish",
+        "npm  publish x",
+        "npm\tpublish",
+        "npm \\\n  publish",
+        "npm 2>/dev/null publish",
+        "npm >/tmp/x publish",
+        "npm $(true) publish",
+        "npm `true` publish",
+        "npm $x publish",
+        "{npm,publish}",
+        "bash -c \"npm publish\"",
+    ] {
+        assert!(rules.check(cmd).is_err(), "{cmd:?} should be refused");
+    }
+    for cmd in ["npm test", "npm run publish-docs", "npm\npublish"] {
+        assert!(rules.check(cmd).is_ok(), "{cmd:?} should be allowed");
+    }
+}

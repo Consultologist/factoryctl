@@ -1,13 +1,14 @@
 mod common;
 
 use common::TestHomes;
-use factoryctl::guard::evaluate;
 use factoryctl::guard::tools::Decision;
+use factoryctl::guard::{DEADLINE, evaluate};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// A temporary tree: the M39 fixture in `<root>/etc`, its worktree and home created.
 struct Tree {
@@ -220,6 +221,57 @@ fn malformed_events_refuse() {
         "failing rows:\n{}",
         failures.join("\n")
     );
+}
+
+/// The rules decide on one huge command themselves, before the guard's deadline would. Only a
+/// release build is held to the deadline; the bound of the others is far over what they take.
+#[test]
+fn a_huge_command_is_decided_in_time() {
+    const SIZE: usize = 3 * 1024 * 1024;
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_secs(120)
+    } else {
+        DEADLINE
+    };
+    let t = Tree::new();
+    let wt = t.wt();
+    let prose = "It's a `name` with $x, \"quotes\" (and more) > than <that>.\n";
+    let body = prose.repeat(SIZE / prose.len());
+    let names = "src/a_file.rs ".repeat(SIZE / "src/a_file.rs ".len());
+    let cases = [
+        (
+            "a here-document",
+            format!("cat > /tmp/body.md <<'E'\n{body}E\n"),
+            None,
+        ),
+        (
+            "a here-document, then a push",
+            format!("cat > /tmp/body.md <<'E'\n{body}E\ngit push --force origin x"),
+            Some("force-pushing rewrites shared history"),
+        ),
+        ("many arguments", format!("git diff {names}"), None),
+        (
+            "a push with many arguments",
+            format!("git push origin {names} --force"),
+            Some("force-pushing rewrites shared history"),
+        ),
+    ];
+    let (t, wt) = (&t, &wt);
+    std::thread::scope(|threads| {
+        for (what, command, want) in &cases {
+            threads.spawn(move || {
+                let ev = event("Bash", json!({"command": command}), wt);
+                let started = Instant::now();
+                let got = t.eval(&t.etc(), &ev);
+                let took = started.elapsed();
+                match want {
+                    None => assert_eq!(got, Decision::Allow, "{what}"),
+                    Some(reason) => assert_refused(&got, reason),
+                }
+                assert!(took < limit, "{what} took {took:?}");
+            });
+        }
+    });
 }
 
 #[test]

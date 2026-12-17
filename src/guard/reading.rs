@@ -92,6 +92,11 @@ pub enum Token {
 /// over a newline and take one more word as a value, so it takes two words to end one.
 const BETWEEN: &str = "\n; ;\n";
 
+/// The texts of a [`Reading`] as one, for a pattern, which cannot go on from one into the next.
+pub fn together(texts: &[String]) -> String {
+    texts.join(BETWEEN)
+}
+
 impl Reading {
     /// `cmd` read with its quotes and comments.
     pub fn careful(cmd: &str) -> Reading {
@@ -112,22 +117,30 @@ impl Reading {
 
     /// Every text as [`simplified`] reads one, apart from each other.
     pub fn simplified(&self) -> String {
+        together(&self.simplified_texts())
+    }
+
+    /// The texts of [`Reading::simplified`], one by one.
+    pub fn simplified_texts(&self) -> Vec<String> {
         self.texts_with(Words::AsWritten)
     }
 
     /// The same, but each word is without its quotes and still one word to a pattern:
     /// `git -C "my dir" "push"` has a value without a blank, and a plain `push`.
     pub fn simplified_whole_words(&self) -> String {
+        together(&self.simplified_whole_word_texts())
+    }
+
+    /// The texts of [`Reading::simplified_whole_words`], one by one.
+    pub fn simplified_whole_word_texts(&self) -> Vec<String> {
         self.texts_with(Words::Whole)
     }
 
-    fn texts_with(&self, words: Words) -> String {
-        let texts: Vec<String> = self
-            .texts
+    fn texts_with(&self, words: Words) -> Vec<String> {
+        self.texts
             .iter()
             .map(|text| simplify(text, self.how, words))
-            .collect();
-        texts.join(BETWEEN)
+            .collect()
     }
 
     /// The words of every text, without comments, and without redirections but those that are

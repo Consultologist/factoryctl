@@ -18,7 +18,7 @@
 //! through `cd` (`cd ~ && rm .claude.json`), variables, aliases defined outside
 //! the command, scripts, and GraphQL or API bodies read from a file.
 
-use super::reading::{INNER, Reading, Token};
+use super::reading::{INNER, Reading, Token, together};
 use crate::config::{BuildConfig, HomeLookup};
 use crate::protected::Protected;
 use regex::Regex;
@@ -266,15 +266,25 @@ impl ShellRules {
             .collect();
         let careful = Reading::careful(command);
         let blunt = Reading::blunt(command);
+        let as_written = careful.simplified_texts();
+        let whole_words = careful.simplified_whole_word_texts();
+        let without_quotes = blunt.simplified_texts();
+        // Rule 1 does not match a pattern but reads words, and a stray quote would take it from one
+        // text of a reading on into the next.
+        let apart = [command, &plain].into_iter().chain(
+            [&as_written, &whole_words, &without_quotes]
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        );
         let texts = [
             command,
             &plain,
-            &careful.simplified(),
-            &careful.simplified_whole_words(),
-            &blunt.simplified(),
+            &together(&as_written),
+            &together(&whole_words),
+            &together(&without_quotes),
         ];
-        let rules: [fn(&ShellRules, &str) -> Option<String>; 11] = [
-            redirect_targets,
+        let rules: [fn(&ShellRules, &str) -> Option<String>; 10] = [
             writing_commands,
             merging,
             tags_and_releases,
@@ -286,9 +296,14 @@ impl ShellRules {
             forbidden_commands,
             git_aliases_and_push_settings,
         ];
-        match rules
-            .iter()
-            .find_map(|rule| texts.iter().find_map(|text| rule(self, text)))
+        match apart
+            .into_iter()
+            .find_map(|text| redirect_targets(self, text))
+            .or_else(|| {
+                rules
+                    .iter()
+                    .find_map(|rule| texts.iter().find_map(|text| rule(self, text)))
+            })
             .or_else(|| unreadable_subcommand(&careful))
             .or_else(|| unreadable_subcommand(&blunt))
         {
@@ -388,8 +403,8 @@ impl ShellRules {
         let mut forbid = Vec::new();
         for c in forbid_commands {
             let r = re(&format!(
-                r"(?:^|[\s/;&|(`\x01]){}(?:$|[\s;&|)\x01])",
-                regex::escape(c)
+                r"(?:^|[\s/;&|()`\x01]){}(?:$|[\s;&|)\x01])",
+                regex::escape(c).replace(' ', r"[\s\x01&&[^\n]]+")
             ))?;
             forbid.push((c.clone(), r));
         }
@@ -536,15 +551,27 @@ fn own_command(rest: &str) -> &str {
 }
 
 /// Rule 1: a redirection (`>`, `>>`, `>|`, `&>`, `&>>`, `N>`, `N>>`) whose target
-/// is a protected path, the Claude config or the runtime folder.
+/// is a protected path, the Claude config or the runtime folder. The targets are read again with
+/// the line continuations removed, which can stand before one and inside it.
 fn redirect_targets(re: &ShellRules, cmd: &str) -> Option<String> {
-    targets(cmd).into_iter().find_map(|t| {
-        if re.protected_in(&t).is_some() || re.run_dir.is_match(&t) {
-            Some(format!("{t} is a protected path"))
-        } else {
-            None
-        }
-    })
+    let joined = cmd.replace("\\\n", "");
+    [cmd, &joined]
+        .into_iter()
+        .flat_map(targets)
+        .find(|t| re.protected_in(t).is_some() || re.run_dir.is_match(t))
+        .map(|t| format!("{} is a protected path", short(&t)))
+}
+
+/// `target` for a reason: its first line, at most 100 characters of it, and `…` where more follows.
+/// A stray quote can make a target of the rest of the command.
+fn short(target: &str) -> String {
+    let target = target.trim();
+    let line = target.lines().next().unwrap_or_default();
+    let mut shown: String = line.chars().take(100).collect();
+    if shown.len() < target.len() {
+        shown.push('…');
+    }
+    shown
 }
 
 /// The target words of every file redirection in `cmd`, quotes and escapes removed.
