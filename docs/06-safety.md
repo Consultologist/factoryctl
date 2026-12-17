@@ -1370,11 +1370,14 @@ and is not root, and the guard refuses `factoryctl add` (and `add-helper`) as it
 `add protected` ([04](04-commands.md#factoryctl-add-areaplanprotected-build)) change one entry and
 no other byte, show the change, and ask at a terminal before the file is replaced in one step.
 
-**A config changes only while no build runs** ([05](05-configuration.md)), so `add` holds the build's
-run lock from before the config is read until the file is written, and refuses a live session unit
-of the build. Root cannot take the lock itself (it lives in the driver user's runtime folder) and has
-no GitHub token, so a **helper**, a child of root running as the driver user, takes the lock and reads
-GitHub (the plan on the base branch; the two branches' trees for `add protected`).
+**A config changes only while no build runs** ([05](05-configuration.md)), so `add` holds the
+build's run lock from before the config is read until the file is written, and refuses a live
+session unit of the build. A `run` that read the config before it held the lock loads it again once
+it does, and refuses to start when it changed
+([04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)). Root cannot take the
+lock itself (it lives in the driver user's runtime folder) and has no GitHub token, so a **helper**,
+a child of root running as the driver user, takes the lock and reads GitHub (the plan on the base
+branch; the two branches' trees for `add protected`).
 
 **What root takes from the helper, and what it does not.** The helper's one line of JSON is outside
 input to root: whatever is wrong with it (a second line, more than 1 MiB, no answer in 60 seconds,
@@ -1391,9 +1394,10 @@ helper killed.
 - **What a wrong answer could do:** a plan's text that is not the base branch's would pin another
   hash than the file's, and the owner is shown the path and the hash, not the text. When plan 2
   is built the driver compares the checkout's file with the hash before every session, so the
-  mismatch stops the run (`plan_mismatch`); until then nothing uses a plan's hash. A wrong list of
-  files for `add protected` changes only what is shown: the pattern is added or refused by root's
-  own checks.
+  mismatch stops the run (`plan_mismatch`); until then nothing uses a plan's hash. A wrong
+  answer for `add protected` (the files that differ, or what the pattern names) changes what is shown,
+  or refuses the edit because the pattern names a folder; root's own checks of the pattern stand
+  whatever it says, and the owner is asked before the file is replaced.
 - **Accepted limits, recorded in `src/commands/add_helper.rs`:** a process of the driver user that
   began to trace the helper before the helper made itself undumpable stays attached, and could hide
   the helper's end from root, so root's waits are bounded; and "the helper still runs" does not prove

@@ -187,3 +187,28 @@ fn covers() {
         assert_eq!(p(one).covers(&p(other)), want, "{one} covers {other}");
     }
 }
+
+/// A path under a folder the pattern's words name, whether or not the pattern ends in `/`.
+#[test]
+fn names_folder_above() {
+    for (pattern, path, want) in [
+        ("spec", "spec/a.md", true),
+        ("spec", "spec/deep/a.md", true),
+        ("spec/", "spec/a.md", true),
+        ("spec", "spec", false),
+        ("spec", "spec.md", false),
+        ("spec", "specs/a.md", false),
+        ("spec", "docs/spec/a.md", false),
+        ("docs/spec", "docs/spec/a.md", true),
+        ("**/spec", "spec/a.md", true),
+        ("**/spec", "docs/spec/a.md", true),
+        // A file of the folder's own name does not hide the folder.
+        ("**/spec", "spec/spec", true),
+        ("**/spec", "docs/spec", false),
+        ("**/spec", "docs/myspec/a.md", false),
+        ("**/docs/spec", "a/docs/spec/b", true),
+    ] {
+        let p = Pattern::parse(pattern).unwrap();
+        assert_eq!(p.names_folder_above(path), want, "{pattern} and {path}");
+    }
+}

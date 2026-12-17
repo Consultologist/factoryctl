@@ -1419,6 +1419,12 @@ if [ -e $F/add/on ]; then
     esac
     if [ -n "$f" ] && [ -e "$f" ]; then cat "$f"; exit 0; fi
 fi
+# Row E10: GitHub fails for the driver token's login while $F/down is there.
+if [ -e $F/down ] && [ "$m $p" = "GET user" ]; then
+    echo '{"message":"Bad Gateway"}'
+    echo "gh: Bad Gateway (HTTP 502)" >&2
+    exit 1
+fi
 rules='[{"type":"pull_request","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"required_status_checks","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"non_fast_forward","ruleset_id":ID,"parameters":{}},{"type":"deletion","ruleset_id":ID,"parameters":{}}]'
 case "$m $p" in
 "GET $R") echo '{"full_name":"example/m39"}' ;;
@@ -2664,12 +2670,12 @@ as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
 
 # ---------------------------------------------------------------------------------------------
-# E1 to E9 (0.3.0 plan 1, Task 8): `add area`, `add plan` and `add protected` on m39's config, which
+# E1 to E10 (0.3.0 plan 1): `add area`, `add plan` and `add protected` on m39's config, which
 # the section turns into one whose owner files the issues and writes the plans, and puts back at its
 # end. The real helper runs: root's privilege drop, the run lock in the driver user's runtime
 # folder, and gh as the driver user (the stand-in, answering from $F/add). Every row that refuses
 # checks the config's bytes; every command is followed by e_clean (no helper left, the lock free).
-say "== add (E1 to E9)"
+say "== add (E1 to E10)"
 E_CFG=/etc/factoryctl/builds/m39.toml
 E_LOCK=/run/user/$(in_c id -u driver)/factoryctl/m39.lock
 E_COMMIT=c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0
@@ -2814,6 +2820,9 @@ e_tty e-link y plan m39 01 docs/plans/link.md
 check "E4. a link at the plan's path: refused" e_refused e-link 'is a symbolic link on main'
 e_tty e-covered y protected m39 .github/workflows/
 check "E4. a path protected already: refused" e_refused e-covered 'is already protected by ".github/"'
+e_tty e-folder y protected m39 docs/plans
+check "E4. a folder without its /: refused, with the command to run" \
+    e_refused e-folder '"docs/plans" is a folder: write "docs/plans/". Run: sudo factoryctl add protected m39 docs/plans/'
 
 # E5: as anyone but root, each command with the line to copy.
 for u in driver builder; do
@@ -2889,10 +2898,43 @@ check "E8. the command killed while it asks: the helper ends, the lock is free, 
     sh -c 'exit "$1"' _ "$(if e_no_helper && e_lock_free && e_installed "$WORK/e-now.toml"; then echo 0; else echo 1; fi)"
 in_c pkill -f 'sleep 301' || true
 
+# E10: a background run waits out a GitHub failure, its lock free; `add protected` writes in that
+# wait; GitHub is back at the next try, a minute after the first, and the run must not start.
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+# The branches and trees are the checkout's own again, so nothing else of the checks fails.
+as_root 'rm -f /usr/local/lib/fake-gh/add/on /tmp/e10.out /tmp/e10.rc; touch /usr/local/lib/fake-gh/down'
+e_started() { in_c grep -c '"event":"session_started"' "$STATE/driver.log" || true; }
+e_before=$(e_started)
+# Pending, so that the checks leave out the build user's side of doctor (ruling R1), whose deploy keys
+# the stand-in ssh server cannot pass.
+accept >/dev/null
+docker exec -d -u driver -w /home/driver "$NAME" sh -c 'FACTORYCTL_MODE=background \
+    PATH=/usr/local/lib/fake-gh:/usr/local/bin:/usr/bin timeout 200 factoryctl run foreground m39 > /tmp/e10.out 2>&1
+    echo $? > /tmp/e10.rc'
+e_waiting() { in_c grep -qF 'the checks run again in 60 seconds' /tmp/e10.out 2>/dev/null; }
+e_ran() { in_c test -s /tmp/e10.rc; }
+e_wait e_waiting || e_wait e_waiting || fail "E10. the run never came to its retry wait"
+sed -i 's|^extra = \["spec/"\]|extra = ["spec/", "other/"]|' "$WORK/e-now.toml"
+e_tty e-waiting y protected m39 other/
+e10_add() { [ "$E_RC" = 0 ] && e_installed "$WORK/e-now.toml" && e_says e-waiting '"other/" matches no file on main' && ! e_ran; }
+check "E10. add protected while a background run waits to try its checks again: written, and it says that no file matches" e10_add
+as_root 'rm -f /usr/local/lib/fake-gh/down'
+for _ in 1 2 3 4 5; do e_wait e_ran && break; done
+withdraw
+say "   the waiting run (exit $(in_c cat /tmp/e10.rc 2>&1 || true)):"
+in_c cat /tmp/e10.out | sed 's/^/   | /'
+E10_WHY='the config changed while the run started; nothing was started: run again'
+e10_run() {
+    [ "$(in_c cat /tmp/e10.rc)" = 5 ] && in_c grep -qF "$E10_WHY" /tmp/e10.out &&
+        in_c tail -n1 "$STATE/driver.log" | grep -F '"event":"run_ended"' | grep -F '"setup"' | grep -qF "$E10_WHY" &&
+        [ "$(e_started)" = "$e_before" ] && e_lock_free
+}
+check "E10. the run refuses to start on the config from before: exit 5, recorded as a setup failure, no session" e10_run
+
 check "E9. after every command above, done or refused: no helper left and the run lock free (not so after:${E_DIRTY:- none})" [ -z "$E_DIRTY" ]
 
 as_root 'cp -p /root/m39.toml.before-add /etc/factoryctl/builds/m39.toml
-    rm -rf /root/m39.toml.before-add /usr/local/lib/fake-gh/add /tmp/e8.out /tmp/fake-gh.log; loginctl disable-linger driver'
+    rm -rf /root/m39.toml.before-add /usr/local/lib/fake-gh/add /usr/local/lib/fake-gh/down /tmp/e8.out /tmp/e10.out /tmp/e10.rc /tmp/fake-gh.log; loginctl disable-linger driver'
 for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
 check "E. after the E rows: no process of builder" no_builder_processes
 as_root 'rm -rf /etc/claude-code'

@@ -197,6 +197,29 @@ fn invalid_existing_config_still_asks() {
     assert_eq!(fs::read_to_string(installed(&base)).unwrap(), FIXTURE);
 }
 
+/// An installed config of an older format is named as that; the steps to convert it by hand are no
+/// help when the file being installed replaces it.
+#[test]
+fn an_old_format_is_replaced_without_the_conversion_steps() {
+    for old in [1, 2] {
+        let env = Env::new();
+        let base = env.base();
+        make_folders(&base);
+        let text = FIXTURE.replace("format = 3", &format!("format = {old}"));
+        assert_ne!(text, FIXTURE);
+        fs::write(installed(&base), text).unwrap();
+        let (r, out) = run_config(&env, &base, FIXTURE, Some("y\n"));
+        assert_eq!(r.unwrap(), Installed::Written);
+        let note = format!("The installed config is format {old}; it is replaced by this one.\n");
+        assert!(out.contains(&note), "{out}");
+        assert!(
+            !out.contains("by hand") && !out.contains("not valid"),
+            "{out}"
+        );
+        assert!(out.contains(&format!("-format = {old}\n")), "{out}");
+    }
+}
+
 #[test]
 fn invalid_input_refused_naming_the_problem() {
     let env = Env::new();

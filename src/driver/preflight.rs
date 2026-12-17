@@ -2,7 +2,8 @@
 //! exit 5 when any fails). Each problem is named with what to do about it.
 //!
 //! Order: the config and the user (check 1); the run lock (check 2), whose failure ends the
-//! checks at once so that a second driver reads and changes nothing; then every other check,
+//! checks at once so that a second driver reads and changes nothing; whether the config is still
+//! the one the run read before it held the lock, which ends them too; then every other check,
 //! collecting every failure; and only when all of them passed, the two that write to GitHub
 //! (the integration branch, check 7, and the labels, check 11). Nothing is written to the state
 //! folder: the driver writes there only once preflight has returned the lock. A refusal after the
@@ -457,10 +458,15 @@ impl Gh for Watched<'_> {
 /// Runs the checks. `Ok` with the run lock held when every check passed (and the integration
 /// branch and labels exist); otherwise every problem found, with the lock handed back when the
 /// problems came after it.
+///
+/// `unchanged` is asked once the lock is held, before anything else is read or any session is
+/// connected to: whether the installed config is still `p.cfg`. `factoryctl add` writes it under
+/// this lock, so from then on it stays so.
 pub fn preflight(
     p: &Preflight,
     env: &dyn Fn(&str) -> Option<String>,
     meta: &dyn ConfigMeta,
+    unchanged: &dyn Fn() -> Result<(), String>,
 ) -> Result<RunLock, Refusal> {
     let cfg = p.cfg;
     // 1. Not trusted, or not the driver user: nothing further is meaningful, and the lock
@@ -499,6 +505,13 @@ pub fn preflight(
             }
         }])
     })?;
+    if let Err(problem) = unchanged() {
+        return Err(Refusal {
+            problems: vec![problem],
+            lock: Some(lock),
+            transient: false,
+        });
+    }
     let mut problems = make(CHECKS.iter(), p, env);
     if !problems.is_empty() {
         return Err(problems.refusal(lock));

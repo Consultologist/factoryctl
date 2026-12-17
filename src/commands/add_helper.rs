@@ -52,7 +52,8 @@ pub enum Ask {
     Lock,
     /// The plan at `path` on the base branch.
     Plan { path: String },
-    /// Which files `pattern` matches differ between the base and the integration branch.
+    /// What `pattern` names on the base and the integration branch, and which of the files it
+    /// matches differ between them.
     Protected { pattern: String },
 }
 
@@ -82,9 +83,26 @@ pub enum Answer {
         /// integration branch yet. Never left out of the line.
         #[serde(deserialize_with = "Option::deserialize")]
         not_compared: Option<String>,
+        names: Names,
     },
     /// Nothing was read that may be used, and why. The run lock is not held.
     Refused(String),
+}
+
+/// What a pattern names on the base and the integration branch (the base branch alone when there is
+/// no integration branch yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Names {
+    /// At least one file it matches, and no folder written without its `/`.
+    Files,
+    /// No file.
+    Nothing,
+    /// A folder, on a branch that was read, though it is written without the trailing `/`: it would
+    /// match nothing in that folder.
+    Folder,
+    /// Not known: a branch could not be read, and the other showed no such folder.
+    Unread,
 }
 
 /// The answer to `ask`, read from GitHub. The caller holds the run lock already.
@@ -100,13 +118,15 @@ pub fn answer(ask: &Ask, cfg: &BuildConfig, gh: &dyn Gh) -> Answer {
                 Ok(p) => p,
                 Err(why) => return Answer::Refused(why),
             };
-            let (differ, not_compared) = match differing(&pattern, cfg, gh) {
+            let (differ, names) = compare(&pattern, cfg, gh);
+            let (differ, not_compared) = match differ {
                 Ok(differ) => (differ, None),
                 Err(why) => (Vec::new(), Some(why)),
             };
             Answer::Protected {
                 differ,
                 not_compared,
+                names,
             }
         }
     }
@@ -196,35 +216,67 @@ fn json_len(value: &impl Serialize) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
 }
 
-/// The files `pattern` matches that are on one of the base and integration branches only, or
-/// whose mode or content differs. None when there is no integration branch yet. The base branch is
-/// read first: once it was, a 404 for the other means that branch, not the repository.
-fn differing(pattern: &Pattern, cfg: &BuildConfig, gh: &dyn Gh) -> Result<Vec<String>, String> {
+/// What `pattern` names on the base and the integration branch, and the files it matches that are
+/// on one of them only or whose mode or content differs, or why that is not known. With no
+/// integration branch yet, no file differs. The base branch is read first: once it was, a 404 for
+/// the other means that branch, not the repository.
+fn compare(
+    pattern: &Pattern,
+    cfg: &BuildConfig,
+    gh: &dyn Gh,
+) -> (Result<Vec<String>, String>, Names) {
     let repo = &cfg.repository;
     let (base, integration) = (&cfg.base_branch, &cfg.integration_branch);
     let unread = |branch: &str, e| format!("cannot read branch {branch}: {e}");
-    let base_head = branch_head(gh, repo, base).map_err(|e| unread(base, e))?;
-    let integration_head = match branch_head(gh, repo, integration) {
-        Ok(head) => head,
-        Err(e) if e.status == Some(404) => return Ok(Vec::new()),
-        Err(e) => return Err(unread(integration, e)),
+    let ours = match branch_head(gh, repo, base)
+        .map_err(|e| unread(base, e))
+        .and_then(|head| head_tree(gh, repo, base, &head).map_err(|(e, _)| e))
+    {
+        Ok(files) => files,
+        Err(why) => return (Err(why), Names::Unread),
     };
-    let ours = head_tree(gh, repo, base, &base_head).map_err(|(e, _)| e)?;
-    let theirs = head_tree(gh, repo, integration, &integration_head).map_err(|(e, _)| e)?;
-    let paths: BTreeSet<&String> = ours.keys().chain(theirs.keys()).collect();
-    let differ: Vec<String> = paths
-        .into_iter()
-        .filter(|p| pattern.matches(p) && ours.get(*p) != theirs.get(*p))
-        .cloned()
+    let theirs = match branch_head(gh, repo, integration) {
+        Ok(head) => head_tree(gh, repo, integration, &head)
+            .map(Some)
+            .map_err(|(e, _)| e),
+        Err(e) if e.status == Some(404) => Ok(None),
+        Err(e) => Err(unread(integration, e)),
+    };
+    let read = theirs.as_ref().ok().and_then(Option::as_ref);
+    let paths: BTreeSet<&String> = ours
+        .keys()
+        .chain(read.into_iter().flat_map(|files| files.keys()))
         .collect();
-    // The whole answer must fit in what root takes.
-    if json_len(&differ) > ANSWER_MAX / 2 {
-        return Err(format!(
-            "{} matching files differ between {base} and {integration}, too many to name",
-            differ.len()
-        ));
-    }
-    Ok(differ)
+    let names = if !pattern.dir && paths.iter().any(|p| pattern.names_folder_above(p)) {
+        Names::Folder
+    } else if theirs.is_err() {
+        Names::Unread
+    } else if paths.iter().any(|p| pattern.matches(p)) {
+        Names::Files
+    } else {
+        Names::Nothing
+    };
+    let differ = match &theirs {
+        Err(why) => Err(why.clone()),
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some(theirs)) => {
+            let differ: Vec<String> = paths
+                .into_iter()
+                .filter(|p| pattern.matches(p) && ours.get(*p) != theirs.get(*p))
+                .cloned()
+                .collect();
+            // The whole answer must fit in what root takes.
+            if json_len(&differ) > ANSWER_MAX / 2 {
+                Err(format!(
+                    "{} matching files differ between {base} and {integration}, too many to name",
+                    differ.len()
+                ))
+            } else {
+                Ok(differ)
+            }
+        }
+    };
+    (differ, names)
 }
 
 /// Whether a process with these real and effective uids may be the helper: both the driver
@@ -559,10 +611,12 @@ fn check_answer(ask: &Ask, line: &[u8]) -> Result<Answer, String> {
             Answer::Protected {
                 differ,
                 not_compared,
+                names,
             },
         ) => Ok(Answer::Protected {
             differ: differ.iter().map(|p| escape_controls(p)).collect(),
             not_compared: not_compared.map(|why| escape_controls(&why)),
+            names,
         }),
         _ => Err("the helper answered another question than the one asked".to_string()),
     }

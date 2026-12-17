@@ -36,7 +36,9 @@ and 3 ([the design](superpowers/specs/2026-12-17-0.3.0-design.md#6-building-and-
 What works from plan 1: the loader checks all seven (a config that leaves one out, or sets one
 wrongly, is refused), `init config ask` asks for them, `add` edits `[areas] ids`, `[areas.plans]`
 and `[protected] extra`, and the deploy keys and the credentials worked out from them are used by
-`doctor`, `init units`, `init credentials` and `setup` as before.
+`doctor`, `init units`, `init credentials` and `setup` as before. `factoryctl runbook` still prints
+the steps for `"session"` (filing the issues, writing the plan) whatever `issues_by` and `plans_by`
+say, until plan 2.
 
 **One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's
 Task 8).** `/etc/factoryctl/builds` holds **one** config, counted as every loader counts
@@ -595,7 +597,8 @@ ask for the new settings; reading both formats would keep two versions of the sa
 `init config file <build> <file>` shows the difference between the installed config and the new
 file and asks before it replaces it, and `init config ask` asks the new questions from the start.
 A format 1 config also needs the two settings 0.2.0 added (`[sessions] limit_wait_hours` and `[gate]
-session_account`, [08](08-distribution.md#upgrading-from-010-to-020)).
+session_account`, [08](08-distribution.md#upgrading-from-010-to-020)). A binary built from `main`
+before the 0.3.0 release still reports version 0.2.2, but reads format 3 only.
 
 Here is a format 2 config, 0.2.2's, as `m39.toml`:
 

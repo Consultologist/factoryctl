@@ -3,7 +3,7 @@
 //! while no build runs: [`add_helper`](super::add_helper) holds the run lock from before the
 //! config is read until the file is written. Whatever is unclear ends with the file as it was.
 
-use super::add_helper::{self, Answer, Ask, Held};
+use super::add_helper::{self, Answer, Ask, Held, Names};
 use super::{ColorChoice, Style, plain};
 use crate::config::{self, ApprovedPlan, Author, BuildConfig, Plans};
 use crate::config_edit::{append_area, append_protected, set_plan};
@@ -23,7 +23,8 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Ends every refusal: the file is as it was.
+/// Ends the refusals worded here, from the helper's on: the config is as it was. Those of the name,
+/// of root and of a terminal that fails do not end with it, and `init`'s checks have their own words.
 const NOTHING: &str = "Nothing was changed.";
 
 /// The most differing files `add protected` names; the rest are counted.
@@ -290,8 +291,10 @@ fn edit(cmd: &AddCommand, old: &str, cfg: &BuildConfig, answer: &Answer) -> Resu
             Answer::Protected {
                 differ,
                 not_compared,
+                names,
             },
-        ) => edit_protected(old, cfg, pattern, differ, not_compared.as_deref()).map_err(refused),
+        ) => edit_protected(old, cfg, pattern, differ, not_compared.as_deref(), *names)
+            .map_err(refused),
         _ => Err(refused(
             "The helper answered another question than the one asked".to_string(),
         )),
@@ -350,13 +353,15 @@ fn edit_plan(
     Ok(Edit { text, shown })
 }
 
-/// The pattern's entry, unless the build already protects everything it matches.
+/// The pattern's entry, unless the build already protects everything it matches, or it names a
+/// folder without the `/` that would make it protect what is in it.
 fn edit_protected(
     old: &str,
     cfg: &BuildConfig,
     pattern: &str,
     differ: &[String],
     not_compared: Option<&str>,
+    names: Names,
 ) -> Result<Edit, String> {
     let parsed = Pattern::parse(pattern)?;
     if let Some(by) = Protected::for_build(cfg)?.covering(&parsed) {
@@ -372,11 +377,32 @@ fn edit_protected(
             by.text
         ));
     }
+    if names == Names::Folder {
+        let folder = AddCommand::Protected {
+            build: cfg.name.clone(),
+            pattern: format!("{pattern}/"),
+        };
+        return Err(format!(
+            "\"{pattern}\" is a folder: write \"{pattern}/\". Run: {}",
+            folder.line()
+        ));
+    }
     let (base, integration) = (&cfg.base_branch, &cfg.integration_branch);
     let mut shown = Vec::new();
     if let Some(why) = not_compared {
         shown.push(format!(
             "{base} and {integration} could not be compared: {why}. This is information only."
+        ));
+        if names == Names::Unread {
+            shown.push(format!(
+                "Whether \"{pattern}\" names a folder, or matches any file, could not be checked \
+                 either: a folder is protected only when it is written with a / at its end."
+            ));
+        }
+    } else if names == Names::Nothing {
+        shown.push(format!(
+            "\"{pattern}\" matches no file on {base} or on {integration} (or {integration} does not \
+             exist yet): check its spelling. It protects the path if it comes later."
         ));
     } else if differ.is_empty() {
         shown.push(format!(

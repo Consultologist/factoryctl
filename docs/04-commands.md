@@ -152,6 +152,8 @@ only when no build runs.
    -d` that ends it; R2-8, as the root step refuses it at every session);
 2. no other driver holds the build's lock (**new, B5**; an advisory lock in the driver user's
    runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Decided** 2026-11-23, [05](05-configuration.md#which-convention-each-file-follows));
+   once it is held, the config is loaded again and must be the one the run began with (0.3.0): an
+   `add` may have written it in between;
 3. no `ANTHROPIC_API_KEY` in the environment sessions will get, set at all, even empty or not UTF-8
    (**new, B6**: it would move billing to the API); the installed Claude Code is one of the
    versions this `factoryctl` was tested with, equal as a string (`claude version`, **Decided**
@@ -199,13 +201,16 @@ only when no build runs.
 11. the labels exist (created if missing).
 
 Order: check 1, then the lock (2). If either fails, that is the only message, and nothing else is
-read or written. Then 3, 4, 5, 6, 8, 9, 10, the driver token's login (question 25) and the session
-counts (readable, never taken as zero), with every failure listed. Only when all pass, 7 and 11,
-the two that write to GitHub. A background run reads and removes `<state>/<build>/from` (the
-`--from` that `run background` left) before the lock, and reading it writes nothing else; nothing
-else is written to the state folder before the lock is held. A
-failure after the lock writes `run_ended` (`setup`, with the problems) and notifies; a background
-run retries transient failures (GitHub, the socket) for up to ten minutes first.
+read or written. Then the config is compared, at every try of the checks and before any session: one
+that changed or no longer loads ends the run as a failure after the lock (below), never retried
+("the config changed while the run started; nothing was started: run again"). Then 3, 4, 5, 6, 8, 9,
+10, the driver token's login (question 25) and the session counts (readable, never taken as zero),
+with every failure listed. Only when all pass, 7 and 11, the two that write to GitHub. A background
+run reads and removes `<state>/<build>/from` (the `--from` that `run background` left) before the
+lock, and reading it writes nothing else; nothing else is written to the state folder before the
+lock is held. A failure after the lock writes `run_ended` (`setup`, with the problems) and notifies;
+a background run retries transient failures (GitHub, the socket) for up to ten minutes first, and
+frees the lock while it waits between two tries.
 
 Every check that decides anything is made by the driver (reading the build user's repository files
 and asking GitHub) or by the session service's root step (the build user's configuration); only
@@ -1299,7 +1304,9 @@ keys) is refused, saying what to correct by hand.
    no link followed, root's folders.
 3. **The helper starts** as the build's driver user ([below](#the-helper)). It takes the build's run
    lock, which a running driver holds, so **a driver running refuses `add`** (and so does another
-   `add`): the message names the lock and says to wait, or to stop the build. A refused account (no
+   `add`): the message names the lock and says to wait, or to stop the build. The other way round, an
+   `add` waiting at its `[y/N]` holds the lock, so a background run that starts then finds it held and
+   ends (exit 5, notified): answer the question, then run again. A refused account (no
    driver user, one that is root's or not in `factoryctl-drivers`) is named here. The helper then reads
    what the command needs from GitHub.
 4. **No live session.** A session service of the build, active or starting or stopping, refuses
@@ -1345,12 +1352,17 @@ keys) is refused, saying what to correct by hand.
 - **`add protected`:** a pattern the path rules refuse (empty, leading `/`, an empty, `.` or `..`
   part, `*` anywhere but a leading `**/`, [05](05-configuration.md#protected)), one already covered
   (by the fixed set, by the runbook, or by an entry of `[protected] extra`; the message names which and
-  the pattern that covers it), or one already listed. Otherwise the helper compares the base and the
+  the pattern that covers it), one already listed, or one that **names a folder on either branch
+  without the `/` at its end**, which would protect nothing in the folder (`"spec" is a folder: write
+  "spec/"`, with the command to run). Otherwise the helper compares the base and the
   integration branches and the command **names the files the pattern matches that differ between
   them** (at most 50, then `and N more`; a file on one branch only counts), and says that this is
   expected for a path frozen on the integration branch, otherwise to bring the branches into line first. With no integration branch yet, it says that no file differs (or the branch does
-  not exist yet). A comparison that fails (GitHub could not be read, or too many files to name) is
-  said as "could not be compared", as information only: it never blocks the edit. After writing it says that sessions may no longer change
+  not exist yet). **A pattern that matches no file on either branch** is said to match none, and is
+  allowed: the path may come later. A comparison that fails (GitHub could not be read, or too many files
+  to name) is said as "could not be compared", as information only: it never blocks the edit. When a
+  branch could not be read, it also says that whether the pattern names a folder or matches any file
+  could not be checked. After writing it says that sessions may no longer change
   what the pattern matches.
 
 **Exit codes:** 0 when the file was written or was already as the command would leave it; 1 for every

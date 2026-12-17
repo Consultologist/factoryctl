@@ -6,7 +6,7 @@ mod common;
 
 use common::{FIXTURE, ScriptedRunner};
 use factoryctl::commands::add::{AddCommand, System, may_run, run};
-use factoryctl::commands::add_helper::{Answer, Ask, Held, hold};
+use factoryctl::commands::add_helper::{Answer, Ask, Held, Names, hold};
 use factoryctl::config::{Plans, parse_build};
 use factoryctl::fingerprint::sha256_hex;
 use factoryctl::init::install::{Confirm, Installed, Target};
@@ -76,6 +76,16 @@ fn differ(files: &[&str]) -> Answer {
     Answer::Protected {
         differ: files.iter().map(|f| f.to_string()).collect(),
         not_compared: None,
+        names: Names::Files,
+    }
+}
+
+/// Both branches read, no file differing.
+fn names(names: Names) -> Answer {
+    Answer::Protected {
+        differ: vec![],
+        not_compared: None,
+        names,
     }
 }
 
@@ -675,16 +685,90 @@ fn protected_is_added_and_names_the_files_that_differ() {
     let w = World::new(FIXTURE);
     let out = w.writes(&protected("spec/"), &differ(&[]), &want);
     has(&out, &["No file it matches differs"]);
-    assert!(!out.contains("expected"), "{out}");
+    assert!(
+        !out.contains("expected") && !out.contains("matches no file"),
+        "{out}"
+    );
 
     let w = World::new(FIXTURE);
     let failed = Answer::Protected {
         differ: vec![],
         not_compared: Some("cannot read branch main".into()),
+        names: Names::Unread,
     };
     let out = w.writes(&protected("spec/"), &failed, &want);
-    has(&out, &["could not be compared", "cannot read branch main"]);
-    assert!(!out.contains("No file it matches"), "{out}");
+    has(
+        &out,
+        &[
+            "could not be compared",
+            "cannot read branch main",
+            "Whether \"spec/\" names a folder, or matches any file, could not be checked",
+        ],
+    );
+    assert!(
+        !out.contains("No file it matches") && !out.contains("matches no file"),
+        "{out}"
+    );
+
+    // Too many files to name: the branches were read, so only the comparison is missing.
+    let w = World::new(FIXTURE);
+    let many = Answer::Protected {
+        differ: vec![],
+        not_compared: Some("20000 matching files differ".into()),
+        names: Names::Files,
+    };
+    let out = w.writes(&protected("spec/"), &many, &want);
+    has(
+        &out,
+        &["could not be compared: 20000 matching files differ"],
+    );
+    assert!(!out.contains("could not be checked"), "{out}");
+}
+
+/// A pattern that matches nothing is allowed (the path may come later), and said to be one.
+#[test]
+fn protected_that_matches_no_file_says_exactly_that() {
+    let w = World::new(FIXTURE);
+    let out = w.writes(
+        &protected("spce/"),
+        &names(Names::Nothing),
+        &FIXTURE.replace("extra = []", "extra = [\"spce/\"]"),
+    );
+    has(&out, &["\"spce/\" matches no file on main or on m39-build"]);
+    assert!(!out.contains("differs between"), "{out}");
+}
+
+/// A folder written without its `/` would protect nothing in it: refused, with the command to run,
+/// also when the integration branch could not be read.
+#[test]
+fn protected_refuses_a_folder_without_its_slash() {
+    let w = World::new(FIXTURE);
+    for (pattern, want) in [
+        (
+            "spec",
+            "\"spec\" is a folder: write \"spec/\". Run: sudo factoryctl add protected m39 spec/. \
+             Nothing was changed.",
+        ),
+        (
+            "**/my spec",
+            "\"**/my spec\" is a folder: write \"**/my spec/\". Run: sudo factoryctl add protected \
+             m39 '**/my spec/'. Nothing was changed.",
+        ),
+    ] {
+        w.refuses(&protected(pattern), &names(Names::Folder), want);
+    }
+    let half_read = Answer::Protected {
+        differ: vec![],
+        not_compared: Some("cannot read branch m39-build".into()),
+        names: Names::Folder,
+    };
+    w.refuses(&protected("spec"), &half_read, "\"spec\" is a folder");
+    // What is protected already is said first: with a `/` it would be refused too.
+    w.refuses(
+        &protected(".github"),
+        &names(Names::Folder),
+        "already protected by \".github/\"",
+    );
 }
 
 #[test]

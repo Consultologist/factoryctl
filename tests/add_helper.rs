@@ -6,8 +6,8 @@ mod common;
 
 use common::{FakeUsers, healthy_users};
 use factoryctl::commands::add_helper::{
-    ANSWER_MAX, ANSWER_TIMEOUT, Answer, Ask, Held, answer, helper_command, hold, may_run, serve,
-    start, start_with,
+    ANSWER_MAX, ANSWER_TIMEOUT, Answer, Ask, Held, Names, answer, helper_command, hold, may_run,
+    serve, start, start_with,
 };
 use factoryctl::config::BuildConfig;
 use factoryctl::doctor::drop::driver_env;
@@ -273,7 +273,8 @@ fn protected_names_the_matching_files_that_differ() {
             differ: ["added.md", "edited.md", "mode.sh", "removed.md"]
                 .map(|f| format!("spec/{f}"))
                 .to_vec(),
-            not_compared: None
+            not_compared: None,
+            names: Names::Files,
         }
     );
     assert!(matches!(
@@ -296,35 +297,98 @@ fn protected_without_an_integration_branch_gives_none() {
         answer(&ask_protected("spec/"), &cfg(), &gh),
         Answer::Protected {
             differ: vec![],
-            not_compared: None
+            not_compared: None,
+            names: Names::Files,
         }
     );
+    // The base branch alone tells a folder and a pattern that matches nothing.
+    for (pattern, want) in [("spec", Names::Folder), ("spec/b.md", Names::Nothing)] {
+        assert_eq!(names(&gh, pattern), want, "{pattern}");
+    }
+}
+
+/// What the helper says `pattern` names.
+#[track_caller]
+fn names(gh: &FakeGh, pattern: &str) -> Names {
+    match answer(&ask_protected(pattern), &cfg(), gh) {
+        Answer::Protected { names, .. } => names,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A folder on either branch is told from a file, and from a pattern that matches nothing.
+#[test]
+fn protected_says_what_the_pattern_names() {
+    let mut gh = FakeGh::new();
+    on_branch(
+        &mut gh,
+        "main",
+        "t1",
+        vec![
+            file("spec/a.md", "100644", "a1"),
+            file("both", "100644", "a2"),
+            file("a/both/x", "100644", "a3"),
+        ],
+    );
+    on_branch(
+        &mut gh,
+        &cfg().integration_branch,
+        "t2",
+        vec![file("docs/frozen/b.md", "100644", "b1")],
+    );
+    for (pattern, want) in [
+        ("spec", Names::Folder),
+        ("spec/", Names::Files),
+        ("spec/a.md", Names::Files),
+        ("docs/frozen", Names::Folder),
+        ("docs/frozen/", Names::Files),
+        ("**/frozen", Names::Folder),
+        ("**/frozen/", Names::Files),
+        ("frozen", Names::Nothing),
+        ("frozen/", Names::Nothing),
+        ("both", Names::Files),
+        ("**/both", Names::Folder),
+        ("**/a.md", Names::Files),
+        ("spce/", Names::Nothing),
+    ] {
+        assert_eq!(names(&gh, pattern), want, "{pattern}");
+    }
 }
 
 #[test]
 fn protected_with_a_failed_read_says_why_and_is_not_refused() {
     let cfg = cfg();
-    let not_compared = |gh: &FakeGh, want: &str| match answer(&ask_protected("spec/"), &cfg, gh) {
-        Answer::Protected {
-            differ,
-            not_compared: Some(why),
-        } => {
-            assert!(differ.is_empty());
-            assert!(why.contains(want), "{why:?} has no {want:?}");
-        }
-        other => panic!("{other:?}"),
-    };
+    let not_compared =
+        |gh: &FakeGh, want: &str, what: Names| match answer(&ask_protected("spec/"), &cfg, gh) {
+            Answer::Protected {
+                differ,
+                not_compared: Some(why),
+                names,
+            } => {
+                assert!(differ.is_empty());
+                assert_eq!(names, what, "{why}");
+                assert!(why.contains(want), "{why:?} has no {want:?}");
+            }
+            other => panic!("{other:?}"),
+        };
     // A 404 for the base branch is not "no integration branch yet".
-    not_compared(&FakeGh::new(), "cannot read branch main");
+    not_compared(&FakeGh::new(), "cannot read branch main", Names::Unread);
 
     let mut gh = FakeGh::new();
-    on_branch(&mut gh, "main", "t1", vec![]);
+    on_branch(
+        &mut gh,
+        "main",
+        "t1",
+        vec![file("spec/a.md", "100644", "a1")],
+    );
     gh.on(
         Method::Get,
         &branch(&cfg.integration_branch),
         Err(unreachable()),
     );
-    not_compared(&gh, "error connecting to api.github.com");
+    not_compared(&gh, "error connecting to api.github.com", Names::Unread);
+    // One branch is enough to see a folder.
+    assert_eq!(names(&gh, "spec"), Names::Folder);
 
     // More names than an answer may hold.
     let mut gh = FakeGh::new();
@@ -339,7 +403,7 @@ fn protected_with_a_failed_read_says_why_and_is_not_refused() {
         .collect();
     on_branch(&mut gh, "main", "t1", many);
     on_branch(&mut gh, &cfg.integration_branch, "t2", vec![]);
-    not_compared(&gh, "20000 matching files differ");
+    not_compared(&gh, "20000 matching files differ", Names::Files);
 }
 
 #[test]
@@ -610,6 +674,11 @@ fn the_answer_is_read_strictly() {
         &ask_protected("a"),
         "cannot be understood",
     );
+    fails(
+        &say("{\"protected\":{\"differ\":[],\"not_compared\":null}}"),
+        &ask_protected("a"),
+        "cannot be understood",
+    );
     fails(&say("\"locked\""), &ask_plan(), "another question");
     fails(&plan(&ok), &Ask::Lock, "another question");
     fails(
@@ -635,14 +704,17 @@ fn what_is_shown_is_escaped() {
     .unwrap_err();
     assert_eq!(err, "no\\x1b[2J");
     let h = held(
-        &say("{\"protected\":{\"differ\":[\"a\\u001b\"],\"not_compared\":\"b\\n\"}}"),
+        &say(
+            "{\"protected\":{\"differ\":[\"a\\u001b\"],\"not_compared\":\"b\\n\",\"names\":\"unread\"}}",
+        ),
         &ask_protected("a"),
     );
     assert_eq!(
         h.answer,
         Answer::Protected {
             differ: vec!["a\\x1b".into()],
-            not_compared: Some("b\\x0a".into())
+            not_compared: Some("b\\x0a".into()),
+            names: Names::Unread,
         }
     );
 }

@@ -642,6 +642,13 @@ fn format_of(table: &toml::Table) -> Option<i64> {
     table.get("format").and_then(|f| f.as_integer())
 }
 
+/// The format of a config older than this factoryctl reads; `None` for any other text.
+pub fn old_format(text: &str) -> Option<i64> {
+    let table = text.parse::<toml::Table>().ok()?;
+    format_of(&table)
+        .filter(|f| (1..i64::from(crate::commands::version::CONFIG_FORMAT)).contains(f))
+}
+
 /// A config of an older format (1, factoryctl 0.1.0's; 2, 0.2.x's) is refused with every change to
 /// make, in one message, before any other check reads a key. No value is suggested: each new
 /// setting is the owner's to choose.

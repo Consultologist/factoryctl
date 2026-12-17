@@ -367,6 +367,17 @@ impl World {
         env: &dyn Fn(&str) -> Option<String>,
         meta: &FakeMeta,
     ) -> Result<RunLock, Refusal> {
+        self.run_unless(gh, env, meta, &|| Ok(()))
+    }
+
+    /// [`run`](Self::run), with what is asked once the lock is held: whether the config changed.
+    fn run_unless(
+        &self,
+        gh: &FakeGh,
+        env: &dyn Fn(&str) -> Option<String>,
+        meta: &FakeMeta,
+        unchanged: &dyn Fn() -> Result<(), String>,
+    ) -> Result<RunLock, Refusal> {
         let p = Preflight {
             gh,
             starter: &self.starter,
@@ -383,7 +394,7 @@ impl World {
             tool_owner: nix::unistd::getuid().as_raw(),
             users: &self.users,
         };
-        preflight(&p, env, meta)
+        preflight(&p, env, meta, unchanged)
     }
 
     /// Runs with GitHub passing, no environment and good metadata; expects a refusal.
@@ -835,7 +846,9 @@ fn gh_row() {
             tool_owner: p_owner,
             users: &other.users,
         };
-        preflight(&p, &no_env, &FakeMeta::good()).err().unwrap()
+        preflight(&p, &no_env, &FakeMeta::good(), &|| Ok(()))
+            .err()
+            .unwrap()
     };
     assert!(
         found
@@ -1588,4 +1601,25 @@ fn group_overlap_rows() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Whether the config changed is asked with the lock held and before any other check: refused, no
+/// session is connected to, GitHub is not called, and the lock is handed back for `run_ended`.
+#[test]
+fn a_changed_config_ends_the_checks_right_after_the_lock() {
+    let w = World::new();
+    let gh = good_gh(&w.cfg, &GhOpts::default());
+    let held = std::cell::Cell::new(false);
+    let refusal = w
+        .run_unless(&gh, &no_env, &FakeMeta::good(), &|| {
+            held.set(RunLock::is_held_in(&w.lock_dir, &w.cfg.name).unwrap());
+            Err("the config changed".to_string())
+        })
+        .unwrap_err();
+    assert!(held.get(), "asked without the lock");
+    assert_eq!(refusal.problems, ["the config changed"]);
+    assert!(!refusal.transient);
+    assert!(refusal.lock.is_some());
+    assert!(w.starter.calls().is_empty(), "{:?}", w.starter.calls());
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }
