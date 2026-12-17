@@ -1,10 +1,12 @@
-//! The tamper check (docs/06-safety.md, layer 6): a checkout's protected files against GitHub.
+//! The tamper check (docs/06-safety.md, layer 6): the protected files of the build's checkout, and
+//! of an area's worktree, against GitHub.
 
 #![deny(clippy::indexing_slicing)]
 
 mod disk;
 mod head;
 mod tree;
+mod worktree;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -14,11 +16,13 @@ use crate::github::history::{LINE_COMMITS, Line, Place, on_first_parent_line, pl
 use crate::github::{Gh, GhError};
 use crate::protected::{Pattern, Protected};
 
+use disk::Root;
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
 pub use head::head_hint;
 pub use tree::{Entry, branch_tree};
 pub(crate) use tree::{branch_head, head_commit, head_tree, is_commit};
 pub use tree::{commit_tree, tree_of};
+pub use worktree::{Worktree, check_worktree};
 
 /// What a checkout that no session changed is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,17 +37,18 @@ pub enum Checked {
 /// Why the tamper check did not pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TamperFailure {
-    /// GitHub's tree of the branch's newest commit could not be read (an error, or an answer that
+    /// GitHub's tree of the branch's newest commit (the base branch's for the checkout, the
+    /// integration branch's for a worktree) could not be read (an error, or an answer that
     /// is truncated or malformed): nothing was compared. Tried again, then `github_error`.
     Read(String),
     /// The same read, when GitHub could not be reached, or was busy (0.2.0, Task 15): nothing was
     /// compared. Tried again, then waited out within the area's cap.
     Unreachable(String),
-    /// The checkout differs from the branch's newest commit, and GitHub failed before it could be
-    /// told whether it is only behind. `why` says both, and names the differences. Tried again,
-    /// then waited out when `waits` (as `Unreachable`), else `github_error` (as `Read`).
+    /// The checkout or worktree differs from the branch's newest commit, and GitHub failed before
+    /// it could be told whether it is only behind. `why` says both, and names the differences.
+    /// Tried again, then waited out when `waits` (as `Unreachable`), else `github_error` (as `Read`).
     Undecided { why: String, waits: bool },
-    /// The checkout differs from GitHub, or cannot be read: `tamper`.
+    /// The checkout or worktree differs from GitHub, or cannot be read: `tamper`.
     Problems(Vec<String>),
 }
 
@@ -84,44 +89,35 @@ pub fn compare(
             continue;
         }
         match (github.get(path), disk.entries.get(path)) {
-            (Some(_), None) => errors.push(format!("{path} is missing from the checkout")),
-            (None, Some(_)) if disk_link && is_protected => errors.push(format!(
-                "{path} is a symbolic link not in {branch} on GitHub"
-            )),
-            (None, Some(_)) if disk_link => {
+            (None, Some(_)) if disk_link && !is_protected => {
                 let why = match (disk.links.get(path), folder_links) {
-                    (Some(LinkTarget::RegularFile), _) => continue,
+                    (Some(LinkTarget::RegularFile | LinkTarget::Harmless), _) => continue,
                     (
                         Some(LinkTarget::Folder | LinkTarget::FolderRefused(_)),
                         FolderLinks::Refuse,
                     ) => "it leads to a directory".to_string(),
                     (Some(LinkTarget::Folder), FolderLinks::InsideCheckout) => {
-                        if let Some(p) = anchored_under(protected, path) {
-                            format!("the protected pattern {} lies under it", p.text)
-                        } else if let Some(p) = any_depth_under(protected, path) {
-                            format!("a protected pattern lies under it: {}", p.text)
-                        } else {
+                        let Some(why) = above_protected(protected, path) else {
                             accepted.push(path.clone());
                             continue;
-                        }
+                        };
+                        why
                     }
-                    (Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)), _) => {
-                        why.clone()
-                    }
+                    (
+                        Some(
+                            LinkTarget::FolderRefused(why)
+                            | LinkTarget::Protected(why)
+                            | LinkTarget::Refused(why),
+                        ),
+                        _,
+                    ) => why.clone(),
                     (None, _) => "its target was not followed".to_string(),
                 };
                 errors.push(format!(
                     "{path} is a symbolic link not in {branch} on GitHub, and {why}"
                 ));
             }
-            (None, Some(_)) => errors.push(format!("{path} is not in {branch} on GitHub")),
-            (Some(g), Some(d)) => {
-                let same = g.mode == d.mode && (g.mode == SUBMODULE || g.sha == d.sha);
-                if !same {
-                    errors.push(format!("{path} differs from {branch} on GitHub"));
-                }
-            }
-            (None, None) => {}
+            (g, d) => errors.extend(differs(path, g, d, branch, Root::Checkout)),
         }
     }
     if errors.is_empty() {
@@ -129,6 +125,48 @@ pub fn compare(
     } else {
         Err(errors)
     }
+}
+
+/// How `path` on disk (`d`, in `root`) differs from GitHub's (`g`), as one message; `None` when it
+/// is the same. A submodule on both sides is.
+fn differs(
+    path: &str,
+    g: Option<&Entry>,
+    d: Option<&Entry>,
+    branch: &str,
+    root: Root,
+) -> Option<String> {
+    match (g, d) {
+        (Some(_), None) => Some(format!("{path} is missing from the {}", root.name())),
+        (None, Some(d)) if d.mode == SYMLINK => Some(format!(
+            "{path} is a symbolic link not in {branch} on GitHub"
+        )),
+        (None, Some(_)) => Some(format!("{path} is not in {branch} on GitHub")),
+        (Some(g), Some(d)) => {
+            let same = g.mode == d.mode && (g.mode == SUBMODULE || g.sha == d.sha);
+            (!same).then(|| format!("{path} differs from {branch} on GitHub"))
+        }
+        (None, None) => None,
+    }
+}
+
+/// The submodules of a tree, by path.
+fn submodules_of(github: &BTreeMap<String, Entry>) -> BTreeSet<String> {
+    github
+        .iter()
+        .filter(|(_, e)| e.mode == SUBMODULE)
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+/// Why a link to a folder at `link` is refused wherever it leads: a protected path would lead
+/// through it ([`anchored_under`], [`any_depth_under`]).
+fn above_protected(protected: &Protected, link: &str) -> Option<String> {
+    if let Some(p) = anchored_under(protected, link) {
+        return Some(format!("the protected pattern {} lies under it", p.text));
+    }
+    any_depth_under(protected, link)
+        .map(|p| format!("a protected pattern lies under it: {}", p.text))
 }
 
 /// The first root-anchored protected pattern (no leading `**/`) whose body is `link` or lies
@@ -204,12 +242,7 @@ pub fn tamper_check(
 ) -> Result<Checked, TamperFailure> {
     let (answer, github) = tree::branch_tree_read(gh, repo, branch).map_err(not_read)?;
     let against = |github: &BTreeMap<String, Entry>| {
-        let submodules: BTreeSet<String> = github
-            .iter()
-            .filter(|(_, e)| e.mode == SUBMODULE)
-            .map(|(p, _)| p.clone())
-            .collect();
-        let disk = disk_entries(root, protected, &submodules).map_err(|e| vec![e])?;
+        let disk = disk_entries(root, protected, &submodules_of(github)).map_err(|e| vec![e])?;
         compare(github, &disk, protected, branch, folder_links)
     };
     let problems = match against(&github) {

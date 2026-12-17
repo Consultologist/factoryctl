@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::config::BuildConfig;
 use crate::github::Gh;
 use crate::protected::Protected;
-use crate::tamper::{Checked, TamperFailure, tamper_check};
+use crate::tamper::{Checked, TamperFailure, Worktree, check_worktree, tamper_check};
 
 /// Lists the running processes of a user.
 pub trait ProcessProbe {
@@ -125,6 +125,10 @@ pub trait Tamper {
     /// the folder links accepted; otherwise every problem found, or what could not be read from
     /// GitHub.
     fn check(&self) -> Result<Checked, TamperFailure>;
+
+    /// `Ok` when every protected file in `area`'s worktree is the owner's, or there is no
+    /// worktree; otherwise as [`Tamper::check`].
+    fn check_worktree(&self, area: &str) -> Result<Worktree, TamperFailure>;
 }
 
 /// The real check: the build's checkout against its base branch on GitHub.
@@ -144,5 +148,9 @@ impl Tamper for RealTamper<'_> {
             self.protected,
             self.cfg.tamper.folder_links,
         )
+    }
+
+    fn check_worktree(&self, area: &str) -> Result<Worktree, TamperFailure> {
+        check_worktree(self.gh, self.cfg, self.protected, area)
     }
 }

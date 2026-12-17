@@ -18,6 +18,7 @@ use super::{
 use crate::events::{Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
 use crate::session::{AccountError, DoctorFailure, Interrupt, SessionEnd, SessionStop};
 use crate::state::{Counts, DriverStatus, StateError, StopMode, read_stop};
+use crate::tamper::Worktree;
 
 /// A session shorter than this, that did no work, is a quick failure.
 pub const QUICK: Duration = Duration::from_secs(180);
@@ -46,6 +47,8 @@ pub(super) struct Rows {
     /// Why the area's previous session in this run was waited out, when it was: a wait for the
     /// same reason is not notified again.
     pub last_why: Option<WaitWhy>,
+    /// What was already noted about the area's worktree in this run, each once (#92).
+    pub worktree_noted: Vec<Worktree>,
 }
 
 impl Rows {

@@ -1,5 +1,5 @@
-//! A checkout's protected files as git would see them: walked on disk, never through git.
-//! Nothing in the checkout's `.git` is read or trusted.
+//! A checkout's or a worktree's protected files as git would see them: walked on disk, never
+//! through git. Nothing in its `.git` is read or trusted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -8,11 +8,38 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use sha1::{Digest, Sha1};
 
 use super::{Entry, SUBMODULE, SYMLINK, any_depth_under};
 use crate::protected::Protected;
+
+/// Folders of installed packages, which the walk of a worktree leaves out at any depth (decided
+/// with the owner, #92): an instruction file planted in one is not caught.
+const PACKAGES: [&str; 2] = ["node_modules", "site-packages"];
+
+/// Whether one of the folders of `path` is of installed packages.
+pub(super) fn in_packages(path: &str) -> bool {
+    path.split('/').any(|f| PACKAGES.contains(&f))
+}
+
+/// Which folder is walked: the build's checkout, or an area's worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Root {
+    Checkout,
+    Worktree,
+}
+
+impl Root {
+    /// Its name in messages.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Root::Checkout => "checkout",
+            Root::Worktree => "worktree",
+        }
+    }
+}
 
 /// The git blob id of `content`: SHA-1 of `blob <len>\0<content>`, lower-case hex.
 pub fn git_blob_sha(content: &[u8]) -> String {
@@ -33,13 +60,21 @@ pub enum LinkTarget {
     /// or under `/usr` or `/opt`.
     RegularFile,
     /// A directory inside the checkout and outside any `.git`: accepted only when the build's
-    /// `[tamper] folder_links` allows it, and no root-anchored protected pattern lies under the
+    /// `[tamper] folder_links` allows it (in a worktree always, and one under `/usr` or `/opt`
+    /// too), and no root-anchored protected pattern lies under the
     /// link (see [`super::compare`]).
     Folder,
     /// A directory no build accepts a link to, and why: one that cannot be resolved, outside the
     /// checkout, in a `.git`, the checkout itself, a protected folder or one inside it, one
     /// holding a root-anchored protected path, or one a multi-folder `**/` pattern lies under.
     FolderRefused(String),
+    /// Only in a worktree: a link that shows a session nothing the walk should have seen. A file
+    /// that is neither protected nor in a `.git`, wherever it is, or nothing at all.
+    Harmless,
+    /// Only in a worktree, and why it is refused unless the owner's commit holds the same link: a
+    /// protected file or folder of it, or a folder holding a protected path. What it leads to is
+    /// walked where it lies, so it is compared.
+    Protected(String),
     /// Anything else, and why: a missing or unreadable target, a fifo, a socket, a device, a
     /// file inside a `.git` directory, a protected file, or any other file outside the checkout.
     Refused(String),
@@ -73,9 +108,29 @@ pub fn disk_entries(
     protected: &Protected,
     submodules: &BTreeSet<String>,
 ) -> Result<Disk, String> {
+    entries_of(Root::Checkout, root, protected, submodules)
+}
+
+/// [`disk_entries`] of an area's worktree, with two differences: the folders of [`PACKAGES`] are
+/// not walked, and each link is judged by [`worktree_link`].
+pub(super) fn worktree_entries(
+    root: &Path,
+    protected: &Protected,
+    submodules: &BTreeSet<String>,
+) -> Result<Disk, String> {
+    entries_of(Root::Worktree, root, protected, submodules)
+}
+
+fn entries_of(
+    kind: Root,
+    root: &Path,
+    protected: &Protected,
+    submodules: &BTreeSet<String>,
+) -> Result<Disk, String> {
     let real_root =
-        fs::canonicalize(root).map_err(|e| format!("cannot resolve the checkout: {e}"))?;
+        fs::canonicalize(root).map_err(|e| format!("cannot resolve the {}: {e}", kind.name()))?;
     let ctx = Walk {
+        kind,
         real_root: &real_root,
         protected,
         submodules,
@@ -87,7 +142,8 @@ pub fn disk_entries(
 
 /// What every step of the walk needs.
 struct Walk<'a> {
-    /// The checkout's root, resolved: where a link's target is judged from.
+    kind: Root,
+    /// The root of the checkout or worktree, resolved: where a link's target is judged from.
     real_root: &'a Path,
     protected: &'a Protected,
     submodules: &'a BTreeSet<String>,
@@ -125,7 +181,11 @@ fn walk(ctx: &Walk, dir: &Path, prefix: &str, disk: &mut Disk) -> Result<(), Str
         let kind = meta.file_type();
         if kind.is_symlink() {
             let target = fs::read_link(&full).map_err(|e| format!("cannot read {path}: {e}"))?;
-            disk.links.insert(path.clone(), link_target(&full, ctx));
+            let leads = match ctx.kind {
+                Root::Checkout => link_target(&full, ctx),
+                Root::Worktree => worktree_link(&full, ctx),
+            };
+            disk.links.insert(path.clone(), leads);
             disk.entries
                 .insert(path, entry(SYMLINK, target.as_os_str().as_bytes()));
         } else if kind.is_file() {
@@ -139,6 +199,9 @@ fn walk(ctx: &Walk, dir: &Path, prefix: &str, disk: &mut Disk) -> Result<(), Str
                 disk.entries.insert(path, entry(git_mode, &content));
             }
         } else if kind.is_dir() {
+            if ctx.kind == Root::Worktree && PACKAGES.contains(&name_str) {
+                continue;
+            }
             let holds_git = match fs::symlink_metadata(full.join(".git")) {
                 Ok(_) => true,
                 Err(e) if e.kind() == ErrorKind::NotFound => false,
@@ -238,14 +301,23 @@ fn folder_target(full: &Path, ctx: &Walk) -> LinkTarget {
     let Some(rel) = rel.to_str() else {
         return refused("its target has a name that is not UTF-8".to_string());
     };
+    match protected_folder(rel, ctx) {
+        Some(why) => refused(why),
+        None => LinkTarget::Folder,
+    }
+}
+
+/// Why the folder `rel`, by its path from the root, is one that no unprotected link may lead to:
+/// the root itself, protected, or holding a protected path.
+fn protected_folder(rel: &str, ctx: &Walk) -> Option<String> {
     if rel.is_empty() {
-        return refused("it leads to the checkout itself".to_string());
+        return Some(format!("it leads to the {} itself", ctx.kind.name()));
     }
     if ctx.protected.matches(rel).is_some() {
-        return refused(format!("it leads to the protected folder {rel}"));
+        return Some(format!("it leads to the protected folder {rel}"));
     }
     if let Some(p) = any_depth_under(ctx.protected, rel) {
-        return refused(format!(
+        return Some(format!(
             "a protected pattern lies under its target: {}",
             p.text
         ));
@@ -256,13 +328,60 @@ fn folder_target(full: &Path, ctx: &Walk) -> LinkTarget {
                 .strip_prefix(rel)
                 .is_some_and(|rest| rest.starts_with('/'))
     });
-    if let Some(p) = held {
-        return refused(format!(
-            "it leads to a folder holding the protected path {}",
-            p.text
-        ));
+    held.map(|p| format!("it leads to a folder holding the protected path {}", p.text))
+}
+
+/// Follows the link at `full` in a worktree to its end (decided with the owner, #92). Refused are
+/// a folder outside the worktree (other than under `/usr` or `/opt`), anything in a `.git`, what
+/// cannot be read, and a protected path among installed packages, which nothing compares;
+/// [`LinkTarget::Protected`] is any other protected path, or a folder holding one.
+fn worktree_link(full: &Path, ctx: &Walk) -> LinkTarget {
+    let refused = |why: &str| LinkTarget::Refused(why.to_string());
+    let unread = |e: std::io::Error| LinkTarget::Refused(format!("its target cannot be read: {e}"));
+    let meta = match fs::metadata(full) {
+        Ok(m) => m,
+        // It leads nowhere, for a session too.
+        Err(e) if leads_nowhere(&e) => return LinkTarget::Harmless,
+        Err(e) => return unread(e),
+    };
+    let real = match fs::canonicalize(full) {
+        Ok(r) => r,
+        Err(e) => return unread(e),
+    };
+    if real.components().any(|c| c.as_os_str() == ".git") {
+        return refused("it leads into a .git directory");
     }
-    LinkTarget::Folder
+    let Ok(rel) = real.strip_prefix(ctx.real_root) else {
+        return if !meta.is_dir() {
+            LinkTarget::Harmless
+        } else if real.starts_with("/usr") || real.starts_with("/opt") {
+            LinkTarget::Folder
+        } else {
+            refused("it leads to a directory outside the worktree")
+        };
+    };
+    let Some(rel) = rel.to_str() else {
+        return refused("its target has a name that is not UTF-8");
+    };
+    let (passes, why) = if meta.is_dir() {
+        (LinkTarget::Folder, protected_folder(rel, ctx))
+    } else {
+        let held = ctx.protected.matches(rel);
+        let why = held.map(|_| format!("it leads to the protected file {rel}"));
+        (LinkTarget::Harmless, why)
+    };
+    match why {
+        None => passes,
+        Some(why) if in_packages(rel) => LinkTarget::Refused(why),
+        Some(why) => LinkTarget::Protected(why),
+    }
+}
+
+/// Whether following a link failed because nothing is there: no such file, a file where a folder
+/// should be, or links that lead in a circle.
+fn leads_nowhere(e: &std::io::Error) -> bool {
+    let code = e.raw_os_error().map(Errno::from_raw);
+    matches!(code, Some(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP))
 }
 
 fn entry(mode: &str, content: &[u8]) -> Entry {

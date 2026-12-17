@@ -24,7 +24,7 @@ pub use probe::{ProcProbe, ProcessProbe, RealTamper, Tamper, claude_version_in, 
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -37,6 +37,7 @@ use crate::events::{
 use crate::fingerprint::{collect_tree, content_hash, normalised};
 use crate::gate::run::Clock;
 use crate::github::Gh;
+use crate::github::area::area_branch;
 use crate::notify::{Notifier, notifies};
 use crate::protected::Protected;
 use crate::session::{
@@ -49,7 +50,7 @@ use crate::state::{
     AcceptRequest, Counts, DriverStatus, Mode, StateError, StatePaths, StopMode, clear_stop,
     read_accept_request, read_stop,
 };
-use crate::tamper::{Checked, TamperFailure};
+use crate::tamper::{Checked, TamperFailure, Worktree};
 use area::tried;
 use failed::{Rows, github_wait};
 use login::Login;
@@ -761,7 +762,8 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     let Ready {
         folder_links,
         not_updated,
-    } = match before_session(d, &spent_in)? {
+        worktree,
+    } = match before_session(d, area, &spent_in)? {
         Ok(ready) => ready,
         Err(Before::Outage(detail)) => {
             return github_wait(d, area, &mut rows.last_why, status, detail);
@@ -856,6 +858,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     if let Some(why) = not_updated {
         note(&log, &why);
     }
+    note_worktree(d, area, n, &log, rows, worktree);
     let mut run = Run {
         area,
         n,
@@ -1033,11 +1036,12 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Ok(Some(reason)) => return Ok(Retry::Stop(reason)),
         Err(e) => return Ok(Retry::Owner((area, OwnerReason::Config, e))),
     }
-    match before_session(d, run.log)? {
+    match before_session(d, &area, run.log)? {
         Ok(ready) => {
             if let Some(why) = ready.not_updated {
                 note(run.log, &why);
             }
+            note_worktree(d, &area, run.n, run.log, run.rows, ready.worktree);
         }
         Err(Before::Owner(reason, why)) => return Ok(Retry::Owner((area, reason, why))),
         Err(Before::Stop(reason)) => return Ok(Retry::Stop(reason)),
@@ -1554,9 +1558,9 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
 
 /// The order before every session (0.3.0, #72): no user manager of the build user, the installed
 /// Claude Code, no process of the build user, the update of the checkout (its accept request
-/// spent, a note of that going to `log`), again no process, the tamper check. A session starts
-/// only when the check passes; what the update answered is the build user's side's own word, so
-/// it decides only whether to try again and what is logged.
+/// spent, a note of that going to `log`), again no process, the tamper check of the checkout, then
+/// of `area`'s worktree (#92). A session starts only when both pass; what the update answered is the
+/// build user's side's own word, so it decides only whether to try again and what is logged.
 ///
 /// Every other try starts at the process check, since a git of an update the driver gave up on
 /// may still run:
@@ -1569,7 +1573,7 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
 ///
 /// An interrupt and the stop file are obeyed after each update, after each minute's wait and before
 /// the capped one. Nothing here is counted as a session.
-fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
+fn before_session(d: &Driver, area: &str, log: &Path) -> Step<Result<Ready, Before>> {
     // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
     // session stops the driver for the owner, before the version and the processes.
     let user = &d.cfg.build_user;
@@ -1652,15 +1656,24 @@ fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
             return Ok(Err(stop));
         }
         let failed = not_updated(&answer);
-        let checked = d.tamper.check();
-        if let (Some(f), false) = (&failed, matches!(checked, Ok(Checked::Current { .. }))) {
+        let checked = match d.tamper.check() {
+            Ok(Checked::Current { links }) => d
+                .tamper
+                .check_worktree(area)
+                .map(|worktree| Passed::Both { links, worktree })
+                .map_err(|e| (worktree_path(d, area), e)),
+            Ok(Checked::Behind { head, .. }) => Ok(Passed::Behind { head }),
+            Err(e) => Err((d.cfg.checkout.clone(), e)),
+        };
+        if let (Some(f), false) = (&failed, matches!(checked, Ok(Passed::Both { .. }))) {
             eprintln!("factoryctl: {}", f.in_full());
         }
         let not_updated = failed.as_ref().map(NotUpdated::shown);
         let (why, waits) = match checked {
-            Ok(Checked::Current { links }) => {
+            Ok(Passed::Both { links, worktree }) => {
                 return Ok(Ok(Ready {
                     folder_links: links,
+                    worktree,
                     not_updated: failed.map(|f| {
                         format!(
                             "factoryctl-driver: {}; the tamper check passed, so the session \
@@ -1670,7 +1683,7 @@ fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
                     }),
                 }));
             }
-            Ok(Checked::Behind { head, .. }) => {
+            Ok(Passed::Behind { head }) => {
                 let behind = format!(
                     "the checkout is behind {} (at {})",
                     d.cfg.base_branch,
@@ -1696,16 +1709,17 @@ fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
                     }
                 }
             }
-            Err(TamperFailure::Problems(problems)) => {
-                let mut detail = format!("{}: {}", d.cfg.checkout.display(), problems.join("; "));
-                if let Some(why) = not_updated {
+            Err((folder, TamperFailure::Problems(problems))) => {
+                let mut detail = format!("{}: {}", folder.display(), problems.join("; "));
+                // About the checkout only.
+                if let Some(why) = not_updated.filter(|_| folder == d.cfg.checkout) {
                     detail = format!("{detail}; {why}");
                 }
                 return Ok(Err(Before::Owner(OwnerReason::Tamper, detail)));
             }
-            Err(TamperFailure::Read(e)) => (not_read(&e), false),
-            Err(TamperFailure::Unreachable(e)) => (not_read(&e), true),
-            Err(TamperFailure::Undecided { why, waits }) => (not_read(&why), waits),
+            Err((_, TamperFailure::Read(e))) => (not_read(&e), false),
+            Err((_, TamperFailure::Unreachable(e))) => (not_read(&e), true),
+            Err((_, TamperFailure::Undecided { why, waits })) => (not_read(&why), waits),
         };
         tries += 1;
         if tries >= GITHUB_TRIES {
@@ -1785,10 +1799,54 @@ fn stop_before(d: &Driver, wait: Option<Duration>) -> Option<Before> {
     }
 }
 
-/// A session may start: the tamper check passed.
+/// What the tamper checks before a session found, when no session changed anything.
+enum Passed {
+    /// The checkout is current, with the folder links accepted, and the worktree passed.
+    Both {
+        links: Vec<String>,
+        worktree: Worktree,
+    },
+    /// The checkout is only behind, at `head`; the worktree was not looked at.
+    Behind { head: String },
+}
+
+/// `<worktrees>/<area branch>`.
+fn worktree_path(d: &Driver, area: &str) -> PathBuf {
+    d.cfg.worktrees.join(area_branch(d.cfg, area))
+}
+
+/// Notes in the log of session `n` of `area` a worktree that is behind, or not there although the
+/// area has had a session before this one: each once for the area and run, and never an event.
+fn note_worktree(d: &Driver, area: &str, n: u32, log: &Path, rows: &mut Rows, worktree: Worktree) {
+    let path = worktree_path(d, area);
+    let line = match worktree {
+        Worktree::Current => return,
+        Worktree::Absent if n <= 1 => return,
+        Worktree::Absent => format!(
+            "there is no worktree at {}, although the area has had a session: nothing there was \
+             checked",
+            path.display()
+        ),
+        Worktree::Behind => format!(
+            "the worktree {} is behind {branch}: its protected files are those of the commit \
+             where the area's branch left {branch}, so a session there reads those, not the \
+             newest",
+            path.display(),
+            branch = d.cfg.integration_branch
+        ),
+    };
+    if !rows.worktree_noted.contains(&worktree) {
+        note(log, &format!("factoryctl-driver: {line}"));
+        rows.worktree_noted.push(worktree);
+    }
+}
+
+/// A session may start: the tamper checks passed.
 struct Ready {
-    /// The folder links the check accepted.
+    /// The folder links the check of the checkout accepted.
     folder_links: Vec<String>,
+    /// What the area's worktree is.
+    worktree: Worktree,
     /// The line for the session's log when the update did not work.
     not_updated: Option<String>,
 }

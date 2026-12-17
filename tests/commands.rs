@@ -2092,6 +2092,13 @@ impl Tamper for Untouched {
     fn check(&self) -> Result<factoryctl::tamper::Checked, factoryctl::tamper::TamperFailure> {
         Ok(factoryctl::tamper::Checked::Current { links: vec![] })
     }
+
+    fn check_worktree(
+        &self,
+        _: &str,
+    ) -> Result<factoryctl::tamper::Worktree, factoryctl::tamper::TamperFailure> {
+        Ok(factoryctl::tamper::Worktree::Current)
+    }
 }
 
 #[test]

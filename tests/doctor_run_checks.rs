@@ -17,7 +17,7 @@ use factoryctl::github::Method;
 use factoryctl::github::fake::FakeGh;
 use factoryctl::session::{Interrupt, SessionRun, SessionStarter, StartError};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
-use factoryctl::tamper::{Checked, TamperFailure};
+use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 
 const R: &str = "repos/Consultologist/Consultologist-Blazor";
@@ -113,6 +113,10 @@ impl Tamper for Untampered {
     fn check(&self) -> Result<Checked, TamperFailure> {
         Ok(Checked::Current { links: vec![] })
     }
+
+    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
+    }
 }
 
 /// A checkout that is only behind its base branch.
@@ -124,6 +128,10 @@ impl Tamper for OnlyBehind {
             head: "c000000000000000000000000000000000000001".to_string(),
             links: vec![],
         })
+    }
+
+    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
     }
 }
 

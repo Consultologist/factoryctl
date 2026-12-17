@@ -29,7 +29,7 @@ use factoryctl::session::{
     SessionStarter, StartError, UpdateRun, Updated,
 };
 use factoryctl::state::{Counts, DriverStatus, Mode, StatePaths, StopMode, read_stop, write_stop};
-use factoryctl::tamper::{Checked, TamperFailure};
+use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -159,11 +159,32 @@ fn current(links: &[&str]) -> Checked {
     }
 }
 
-struct FakeTamper(Scripted<Result<Checked, TamperFailure>>);
+/// The checkout's answers, then the worktree's (always current when empty).
+struct FakeTamper(
+    Scripted<Result<Checked, TamperFailure>>,
+    Scripted<Result<Worktree, TamperFailure>>,
+    /// The area of each worktree asked about.
+    Mutex<Vec<String>>,
+);
+
+impl FakeTamper {
+    /// These answers for the checkout, and a worktree that is always current.
+    fn new(checkout: Vec<Result<Checked, TamperFailure>>) -> FakeTamper {
+        FakeTamper(
+            Scripted::new(checkout),
+            Scripted::new(vec![]),
+            Mutex::default(),
+        )
+    }
+}
 
 impl Tamper for FakeTamper {
     fn check(&self) -> Result<Checked, TamperFailure> {
         self.0.next().unwrap_or(Ok(current(&[])))
+    }
+    fn check_worktree(&self, area: &str) -> Result<Worktree, TamperFailure> {
+        self.2.lock().unwrap().push(area.to_string());
+        self.1.next().unwrap_or(Ok(Worktree::Current))
     }
 }
 
@@ -539,7 +560,7 @@ impl Parts {
                 Scripted::new(vec![]),
                 Scripted::new(vec![]),
             ),
-            tamper: FakeTamper(Scripted::new(vec![])),
+            tamper: FakeTamper::new(vec![]),
             notifier: RecordingNotifier::default(),
         }
     }
@@ -1237,10 +1258,10 @@ fn tamper_failure_exits_3() {
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = FakeStarter::new();
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Problems(vec![
+        tamper: FakeTamper::new(vec![Err(TamperFailure::Problems(vec![
             "CLAUDE.md differs from main on GitHub".into(),
             ".github/x is not in main on GitHub".into(),
-        ]))])),
+        ]))]),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -1262,7 +1283,7 @@ fn folder_links_logged() {
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Ok(current(&[".venv/lib64"]))])),
+        tamper: FakeTamper::new(vec![Ok(current(&[".venv/lib64"]))]),
         ..Parts::good()
     };
     run(&w, gh, &starter, &parts, None);
@@ -2060,12 +2081,12 @@ fn tamper_read_error_retried() {
     let starter = FakeStarter::new();
     starter.push_session(exited(0), &[]);
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![
+        tamper: FakeTamper::new(vec![
             Err(TamperFailure::Read(
                 "cannot read branch main: HTTP 502".into(),
             )),
             Ok(current(&[])),
-        ])),
+        ]),
         ..Parts::good()
     };
     run(&w, gh, &starter, &parts, None);
@@ -2083,9 +2104,9 @@ fn tamper_read_error_lasting_is_a_github_error() {
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = FakeStarter::new();
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Read(
+        tamper: FakeTamper::new(vec![Err(TamperFailure::Read(
             "cannot read branch main: HTTP 502".into(),
-        ))])),
+        ))]),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -2114,7 +2135,7 @@ fn tamper_undecided_keeps_its_kind() {
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let starter = FakeStarter::new();
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![undecided(false)])),
+        tamper: FakeTamper::new(vec![undecided(false)]),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -2134,7 +2155,7 @@ fn tamper_undecided_keeps_its_kind() {
     let mut answers: Vec<_> = (0..3).map(|_| undecided(true)).collect();
     answers.push(Ok(current(&[])));
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(answers)),
+        tamper: FakeTamper::new(answers),
         ..Parts::good()
     };
     run(&w, gh, &starter, &parts, None);
@@ -2850,7 +2871,7 @@ fn abort_cuts_every_wait_short() {
         }),
         ("tamper read", |gh, cfg, _, parts| {
             issues(gh, cfg, vec![vec![]]);
-            parts.tamper = FakeTamper(Scripted::new(vec![Err(TamperFailure::Read("502".into()))]));
+            parts.tamper = FakeTamper::new(vec![Err(TamperFailure::Read("502".into()))]);
         }),
         ("socket unreachable", |gh, cfg, starter, _| {
             issues(gh, cfg, vec![vec![]]);
@@ -6200,7 +6221,7 @@ fn github_outage_in_the_tamper_check() {
         .collect();
     answers.push(Ok(current(&[])));
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(answers)),
+        tamper: FakeTamper::new(answers),
         ..Parts::good()
     };
     let got = run(&w, gh, &starter, &parts, None);
@@ -6259,9 +6280,9 @@ fn rejected_and_unreadable_stop() {
     let mut gh = FakeGh::new();
     issues(&mut gh, &w.cfg, vec![vec![]]);
     let parts = Parts {
-        tamper: FakeTamper(Scripted::new(vec![Err(TamperFailure::Read(
+        tamper: FakeTamper::new(vec![Err(TamperFailure::Read(
             "GitHub's tree of main is truncated".into(),
-        ))])),
+        ))]),
         ..Parts::good()
     };
     let starter = FakeStarter::new();
@@ -7605,7 +7626,7 @@ fn moved() -> Updated {
 
 fn parts_with(tamper: Vec<Result<Checked, TamperFailure>>) -> Parts {
     Parts {
-        tamper: FakeTamper(Scripted::new(tamper)),
+        tamper: FakeTamper::new(tamper),
         ..Parts::good()
     }
 }
@@ -8232,6 +8253,9 @@ impl Tamper for DownTamper<'_> {
         }
         Err(TamperFailure::Unreachable("down".into()))
     }
+    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
+    }
 }
 
 /// A stop during the last try of the check is obeyed before GitHub's wait: nothing is charged,
@@ -8398,4 +8422,173 @@ fn the_service_s_words_are_marked_and_cut() {
         line.starts_with("factoryctl-driver: ") && line.contains("(unverified)"),
         "{line}"
     );
+}
+
+// ---- the area's worktree (0.3.0, #92) ----
+
+fn parts_with_worktree(
+    checkout: Vec<Result<Checked, TamperFailure>>,
+    worktree: Vec<Result<Worktree, TamperFailure>>,
+) -> Parts {
+    Parts {
+        tamper: FakeTamper(
+            Scripted::new(checkout),
+            Scripted::new(worktree),
+            Mutex::default(),
+        ),
+        ..Parts::good()
+    }
+}
+
+/// A changed worktree stops the run as `tamper`, naming the worktree, before anything is counted.
+#[test]
+fn changed_worktree_stops() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    let parts = parts_with_worktree(
+        vec![],
+        vec![Err(TamperFailure::Problems(vec![
+            "src/CLAUDE.md is not in m39-integration on GitHub".into(),
+            "CLAUDE.md differs from m39-integration on GitHub".into(),
+        ]))],
+    );
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let want = format!(
+        "{}/m39-area-07: src/CLAUDE.md is not in m39-integration on GitHub; CLAUDE.md differs \
+         from m39-integration on GitHub",
+        w.cfg.worktrees.display()
+    );
+    assert_eq!(owner_event(&w), (OwnerReason::Tamper, want));
+    assert_eq!(*parts.tamper.2.lock().unwrap(), ["07"]);
+    assert_no_session(&w, &starter, "worktree");
+}
+
+/// The worktree is looked at only once the checkout's check has passed.
+#[test]
+fn worktree_checked_after_the_checkout() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let parts = parts_with_worktree(vec![behind(), Ok(current(&[]))], vec![]);
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(parts.tamper.0.calls(), 2);
+    assert_eq!(parts.tamper.1.calls(), 1);
+}
+
+/// A failed read of the worktree's side is tried three times, the whole order again, then waited
+/// out when it is an outage and `github_error` when it is not: never `tamper`.
+#[test]
+fn worktree_read_failures_are_tried_and_waited_out() {
+    let undecided = |waits| TamperFailure::Undecided {
+        why: "the worktree differs: HTTP 502".into(),
+        waits,
+    };
+    for (failure, outage) in [
+        (TamperFailure::Unreachable("HTTP 502".into()), true),
+        (undecided(true), true),
+        (TamperFailure::Read("HTTP 502".into()), false),
+        (undecided(false), false),
+    ] {
+        let name = format!("{failure:?}");
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_session(exited(0), &[]);
+        let mut answers = vec![Err(failure); 3];
+        answers.push(Ok(Worktree::Current));
+        let parts = parts_with_worktree(vec![], answers);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE], "{name}");
+        if outage {
+            assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{name}");
+            assert_eq!(waits(&w).len(), 1, "{name}");
+            assert_eq!(starter.calls().len(), 1, "{name}");
+            assert_eq!(starter.update_count(), 4, "{name}");
+            assert_eq!(parts.tamper.0.calls(), 4, "{name}");
+        } else {
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::GithubError, "{name}");
+            assert!(detail.contains("HTTP 502"), "{name}: {detail}");
+            assert_eq!(parts.tamper.1.calls(), 3, "{name}");
+            assert_no_session(&w, &starter, &name);
+        }
+    }
+}
+
+/// The retry of a session that never connected checks the worktree again.
+#[test]
+fn worktree_checked_again_before_the_retry() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    let parts = parts_with_worktree(
+        vec![],
+        vec![
+            Ok(Worktree::Current),
+            Err(TamperFailure::Problems(vec!["CLAUDE.md differs".into()])),
+        ],
+    );
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::Tamper);
+    assert!(detail.contains("m39-area-07: CLAUDE.md"), "{detail}");
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// A worktree that is behind starts its session, with one line for the area and run in a
+/// session's log and no event or notice.
+#[test]
+fn worktree_behind_is_logged_once() {
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 2;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    starter.push_session(exited(0), &[]);
+    let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Behind)]);
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 3);
+    let logs = session_logs(&w);
+    let path = w.cfg.worktrees.join("m39-area-07");
+    let line = format!("the worktree {} is behind m39-build", path.display());
+    assert_eq!(logs.matches(&line).count(), 1, "{logs}");
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|(_, m)| m.contains("worktree")),
+        "{sent:?}"
+    );
+}
+
+/// No worktree: nothing is said before the area's first session, its retry included, and one line
+/// once it has had one. The run goes on.
+#[test]
+fn absent_worktree_is_logged_after_the_first_session() {
+    for (sessions, want) in [(1, 0), (3, 1)] {
+        let mut w = world(&["07"]);
+        w.cfg.sessions.max_sessions = sessions;
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = FakeStarter::new();
+        starter.push_session_err("cannot connect: refused");
+        for _ in 0..sessions {
+            starter.push_session(exited(0), &[]);
+        }
+        let parts = parts_with_worktree(vec![], vec![Ok(Worktree::Absent)]);
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{sessions}");
+        assert_eq!(used(&w, "07"), sessions);
+        let logs = session_logs(&w);
+        assert_eq!(
+            logs.matches("there is no worktree at").count(),
+            want,
+            "{logs}"
+        );
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+    }
 }

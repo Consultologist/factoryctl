@@ -15,7 +15,7 @@ use factoryctl::driver::{ConfigMeta, Preflight, ProcessProbe, Refusal, Tamper, p
 use factoryctl::github::fake::FakeGh;
 use factoryctl::github::{GhError, Method};
 use factoryctl::state::{RunLock, StatePaths, StopMode, write_stop};
-use factoryctl::tamper::{Checked, TamperFailure};
+use factoryctl::tamper::{Checked, TamperFailure, Worktree};
 use serde_json::{Value, json};
 
 const R: &str = "repos/Consultologist/Consultologist-Blazor";
@@ -121,6 +121,10 @@ struct FakeTamper(Result<Checked, TamperFailure>);
 impl Tamper for FakeTamper {
     fn check(&self) -> Result<Checked, TamperFailure> {
         self.0.clone()
+    }
+
+    fn check_worktree(&self, _: &str) -> Result<Worktree, TamperFailure> {
+        Ok(Worktree::Current)
     }
 }
 
