@@ -202,6 +202,11 @@ impl FakeStarter {
         self.calls.lock().unwrap().clone()
     }
 
+    /// The body every session call so far was given, in order.
+    pub fn bodies(&self) -> Vec<Body> {
+        self.bodies.lock().unwrap().clone()
+    }
+
     /// The rulings every session call so far was given, in order.
     pub fn rulings(&self) -> Vec<Vec<Ruling>> {
         let bodies = self.bodies.lock().unwrap();

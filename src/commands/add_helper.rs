@@ -13,21 +13,18 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::config::{BuildConfig, load_build};
 use crate::doctor::drop::{clean_command, driver_account, drop_to, own_exe};
-use crate::doctor::github::base64_decode;
 use crate::doctor::sys::{BoundedGh, SystemUsers, UserInfo, Users, drain, end_group, still_runs};
-use crate::github::{Gh, Method, enc};
+use crate::driver::{NotRead, file_in};
+use crate::github::Gh;
 use crate::guard::CONFIG_DIR;
 use crate::protected::Pattern;
 use crate::service::escape_controls;
 use crate::session::{MAX_BODY, json_len};
 use crate::state::{RunLock, StateError, lock};
-use crate::tamper::{
-    SUBMODULE, SYMLINK, branch_head, git_blob_sha, head_commit, head_tree, is_commit,
-};
+use crate::tamper::{branch_head, head_commit, head_tree, is_commit};
 
 /// How long root waits for the child's answer.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -165,55 +162,12 @@ fn read_plan(path: &str, cfg: &BuildConfig, gh: &dyn Gh) -> Result<(String, Stri
         branch_head(gh, repo, base).map_err(|e| format!("cannot read branch {base}: {e}"))?;
     let commit = head_commit(base, &head)?;
     let files = head_tree(gh, repo, base, &head).map_err(|(e, _)| e)?;
-    let Some(entry) = files.get(path) else {
-        let under = format!("{path}/");
-        return Err(if files.keys().any(|f| f.starts_with(&under)) {
-            format!("{path} is a folder on {base}; name the plan's file")
-        } else {
+    let bytes = file_in(gh, repo, &files, path, base).map_err(|e| match e {
+        NotRead::Absent => {
             format!("{path} is not found on {base}; merge the plan there first, then try again")
-        });
-    };
-    match entry.mode.as_str() {
-        "100644" | "100755" => {}
-        SYMLINK => {
-            return Err(format!(
-                "{path} is a symbolic link on {base}; name the file it leads to"
-            ));
         }
-        SUBMODULE => {
-            return Err(format!(
-                "{path} is a submodule on {base}; a plan is a file of the build's repository"
-            ));
-        }
-        other => {
-            return Err(format!(
-                "{path} has the unknown mode {other} on {base}; a plan is a plain file"
-            ));
-        }
-    }
-    let blob = gh
-        .call(
-            Method::Get,
-            &format!("repos/{repo}/git/blobs/{}", enc(&entry.sha)),
-            &[],
-        )
-        .map_err(|e| format!("cannot read {path} on {base}: {e}"))?;
-    let bytes = (blob.get("encoding").and_then(Value::as_str) == Some("base64"))
-        .then(|| blob.get("content").and_then(Value::as_str))
-        .flatten()
-        .and_then(base64_decode)
-        .ok_or_else(|| {
-            format!(
-                "GitHub gave no readable content for {path} on {base} (a file may be too large \
-                 for it); make the plan shorter, or try again"
-            )
-        })?;
-    if git_blob_sha(&bytes) != entry.sha {
-        return Err(format!(
-            "what GitHub gave for {path} is not the file {base} names (its git hash differs); \
-             try again"
-        ));
-    }
+        NotRead::Why(why, _) => why,
+    })?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{path} on {base} is not UTF-8; save it as UTF-8 text"))?;
     check_plan_text(&text).map_err(|why| format!("{path} on {base} {why}"))?;

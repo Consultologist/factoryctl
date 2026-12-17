@@ -117,6 +117,16 @@ fn notifies_table() {
             },
             false,
         ),
+        // 0.3.0 (#63): as the owner's own edits of their comments are.
+        (
+            "plan_changed",
+            Event::PlanChanged {
+                area: "07".into(),
+                from: None,
+                to: "b".repeat(64),
+            },
+            true,
+        ),
         // 0.2.0, Task 11: a wait's start is notified (the driver decides each time whether it
         // goes: not again for the same reason in a row); its end only when the start was missed.
         (

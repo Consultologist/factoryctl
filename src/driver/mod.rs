@@ -7,6 +7,7 @@
 mod area;
 mod failed;
 mod login;
+mod plan;
 mod preflight;
 mod probe;
 pub mod signals;
@@ -16,6 +17,8 @@ mod words;
 pub use area::{Next, area_pass};
 pub use failed::{QUICK, failed_checks, fallback_minutes, reset_wait};
 pub use login::{LoginVerdict, ORGANISATION_POLICY, expected_rows, judge_login};
+pub use plan::check_plan_commits;
+pub(crate) use plan::{NotRead, file_in};
 pub use preflight::{
     ConfigMeta, FileFacts, FileKind, Lstat, Named, Preflight, READ_ONLY_CHECKS, Refusal,
     SystemLstat, SystemMeta, preflight, read_only_checks,
@@ -54,6 +57,7 @@ use crate::tamper::{Checked, TamperFailure, Worktree};
 use area::tried;
 use failed::{Rows, github_wait};
 use login::Login;
+use plan::Approved;
 use watch::{Looked, Marked, after_step, look_all, rulings_after_merge, snapshot_of};
 
 /// `session_ended`'s `exit_code` when the session gave none (refused, closed, not started).
@@ -771,6 +775,9 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         Err(Before::Stop(reason)) => return obey(d, reason),
         Err(Before::Owner(reason, why)) => return owner_or_interrupt(d, area, reason, why),
     };
+    // The approved plan, read while no process of the build user can have changed the file the
+    // tamper check just compared (0.3.0, #62, #63).
+    let plan = plan::approved(d, area);
     // Not counted, nor started, when the run is to end.
     if let Some(i) = d.clock.interrupted() {
         return interrupt(d, i);
@@ -779,6 +786,10 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     if let Err((reason, why)) = only_this_build(d) {
         return owner(d, area, reason, why);
     }
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err((reason, why)) => return owner(d, area, reason, why),
+    };
     // The look just before the session is counted: every unbuilt area, and the snapshot the step
     // after the session marks from.
     let snapshot = match look_all(d, area)? {
@@ -787,10 +798,10 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         Looked::Stop(a, reason, detail) => return owner_or_interrupt(d, &a, reason, detail),
         Looked::Interrupted(i) => return interrupt(d, i),
     };
-    // Every check that can stop comes before the save below: the rulings too long to send
-    // (0.2.0, Task 16), then Task 11 its cap check.
-    if let Err(why) = request_fits(d, area, &snapshot) {
-        return owner(d, area, OwnerReason::RulingsTooLong, why);
+    // Every check that can stop comes before the save below: the plan and the rulings too long
+    // to send (0.2.0, Task 16), then Task 11 its cap check.
+    if let Err(why) = request_fits(d, area, plan.as_ref(), &snapshot) {
+        return owner(d, area, OwnerReason::RequestTooLong, why);
     }
     // The area's waiting on limits, outages and sign-in retries (Task 11): with nothing left, no
     // session starts, since one that is not counted is charged a slice of it.
@@ -808,6 +819,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         session: next_session,
         snapshot,
         exit: None,
+        plan: plan.as_ref().map(Approved::given),
     };
     if let Err(e) = after::save(d.paths, &after) {
         return owner(
@@ -817,6 +829,29 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
             format!("the snapshot before the session cannot be saved: {e}"),
         );
     }
+    // The plan given, before the session is counted: a driver that dies in between never forgets
+    // which plan a counted session had.
+    let was = match &plan {
+        None => None,
+        Some(p) => match plan::give(d.paths, area, &p.sent.sha256) {
+            Ok(was) => Some(was),
+            Err(e) => {
+                unsaved(d.paths);
+                return owner(
+                    d,
+                    area,
+                    OwnerReason::Config,
+                    format!("the plan given to the session cannot be recorded: {e}"),
+                );
+            }
+        },
+    };
+    let uncounted = || {
+        unsaved(d.paths);
+        if let Some(was) = was {
+            plan::put_back(d.paths, area, was);
+        }
+    };
     // 4. counted before it starts: a driver that dies mid-session has counted it. The limit
     // and the record are one update under the counts lock, so a grant written meanwhile is
     // kept.
@@ -830,14 +865,29 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     let n = match take {
         Ok(n) => n,
         Err(Take::UsedUp) => {
-            unsaved(d.paths);
+            uncounted();
             return Err(Halt::End(RunEndReason::SessionsUsedUp));
         }
         Err(Take::State(e)) => {
-            unsaved(d.paths);
+            uncounted();
             return owner(d, area, OwnerReason::Config, e.to_string());
         }
     };
+    // Once for each replacement: from here on the plan given is the config's.
+    if let Some(Approved {
+        sent,
+        replaced: Some(replaced),
+    }) = &plan
+    {
+        emit(
+            d,
+            Event::PlanChanged {
+                area: area.to_string(),
+                from: replaced.from.clone(),
+                to: sent.sha256.clone(),
+            },
+        )?;
+    }
     // The file holds the session's own number, once it is taken.
     after.session = n;
     if let Err(e) = after::save(d.paths, &after) {
@@ -864,6 +914,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         n,
         log: &log,
         after: &mut after,
+        plan,
         rows,
     };
     let out = announced(d, &mut run, folder_links, status);
@@ -888,26 +939,39 @@ pub fn rulings_of(snapshot: &Snapshot) -> Vec<Ruling> {
     rulings
 }
 
-/// What the session is handed with its request: `snapshot`'s unread rulings.
-fn body_of(snapshot: &Snapshot) -> Body {
+/// What the session is handed with its request: the area's approved plan, if its build has them,
+/// and `snapshot`'s unread rulings.
+fn body_of(plan: Option<&Approved>, snapshot: &Snapshot) -> Body {
     Body {
-        plan: None,
+        plan: plan.map(|p| p.sent.clone()),
         rulings: rulings_of(snapshot),
     }
 }
 
 /// The request of `area`'s session can be sent ([`session_request`]): nothing is ever cut.
-/// Otherwise why, naming the rulings' ids and the sizes, never a text.
-fn request_fits(d: &Driver, area: &str, snapshot: &Snapshot) -> Result<(), String> {
-    let body = body_of(snapshot);
+/// Otherwise why, naming the plan's path, the rulings' ids and the sizes, never a text.
+fn request_fits(
+    d: &Driver,
+    area: &str,
+    plan: Option<&Approved>,
+    snapshot: &Snapshot,
+) -> Result<(), String> {
+    let body = body_of(plan, snapshot);
     let Err(too_long) = session_request(&d.cfg.name, area, &body) else {
         return Ok(());
     };
     let ids: Vec<String> = body.rulings.iter().map(|r| r.id.to_string()).collect();
-    Err(format!(
-        "the unread rulings on the area's issue (comments {}) cannot be sent: {too_long}; nothing \
-         is cut, so no session starts",
+    let rulings = format!(
+        "the unread rulings on the area's issue (comments {})",
         ids.join(", ")
+    );
+    let what = match &body.plan {
+        None => rulings,
+        Some(plan) if ids.is_empty() => format!("the area's plan {}", plan.path),
+        Some(plan) => format!("the area's plan {} and {rulings}", plan.path),
+    };
+    Err(format!(
+        "{what} cannot be sent: {too_long}; nothing is cut, so no session starts"
     ))
 }
 
@@ -919,13 +983,14 @@ fn unsaved(paths: &StatePaths) {
     }
 }
 
-/// One counted session: its area and number, its log, its saved state for the step after it,
-/// and the run's rows of sessions that ended the same way.
+/// One counted session: its area and number, its log, its saved state for the step after it, the
+/// approved plan it is handed, and the run's rows of sessions that ended the same way.
 struct Run<'r> {
     area: &'r str,
     n: u32,
     log: &'r Path,
     after: &'r mut AfterSession,
+    plan: Option<Approved>,
     rows: &'r mut Rows,
 }
 
@@ -943,7 +1008,7 @@ fn announced(
     }
     // 6. session_started, with the request's size and the send buffer when it has a body
     // (R3-10): a buffer smaller than the request is seen here.
-    let body = body_of(&run.after.snapshot);
+    let body = body_of(run.plan.as_ref(), &run.after.snapshot);
     let (request_bytes, send_buffer) = if body.is_empty() {
         (None, None)
     } else {
@@ -1033,8 +1098,8 @@ fn stop_asked(d: &Driver) -> Result<Option<RunEndReason>, String> {
 }
 
 /// Before the retry: an interrupt, then the stop file ([`stop_asked`]), then the whole order
-/// before a session again ([`before_session`]), then a look, whose snapshot replaces the saved
-/// one.
+/// before a session again ([`before_session`]), the approved plan read again, then a look, whose
+/// snapshot replaces the saved one.
 fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
     let area = run.area.to_string();
     match stop_asked(d) {
@@ -1053,6 +1118,9 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Err(Before::Stop(reason)) => return Ok(Retry::Stop(reason)),
         Err(Before::Outage(detail)) => return Ok(Retry::Outage(detail)),
     }
+    if let Err((reason, why)) = plan_again(d, run) {
+        return Ok(Retry::Owner((area, reason, why)));
+    }
     match look_all(d, &area)? {
         Looked::Clean { record, looks } => {
             // The new snapshot replaces the old, and so do the rulings sent (B7): never an old
@@ -1065,8 +1133,8 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
                     format!("the snapshot before the session cannot be saved: {e}"),
                 )));
             }
-            if let Err(why) = request_fits(d, &area, &run.after.snapshot) {
-                return Ok(Retry::Owner((area, OwnerReason::RulingsTooLong, why)));
+            if let Err(why) = request_fits(d, &area, run.plan.as_ref(), &run.after.snapshot) {
+                return Ok(Retry::Owner((area, OwnerReason::RequestTooLong, why)));
             }
             Ok(Retry::Go)
         }
@@ -1074,6 +1142,25 @@ fn before_retry(d: &Driver, run: &mut Run) -> Step<Retry> {
         Looked::Stop(a, reason, detail) => Ok(Retry::Owner((a, reason, detail))),
         Looked::Interrupted(i) => Ok(Retry::Stop(interrupt_reason(i))),
     }
+}
+
+/// The approved plan for the retry, read and checked as before the first try. That try reached no
+/// session, so one that replaced another is still said to have.
+fn plan_again(d: &Driver, run: &mut Run) -> Result<(), (OwnerReason, String)> {
+    let told = run.plan.as_ref().is_some_and(|p| p.sent.changed);
+    let mut plan = plan::approved(d, run.area)?;
+    if let Some(p) = &mut plan {
+        p.sent.changed |= told;
+        plan::give(d.paths, run.area, &p.sent.sha256).map_err(|e| {
+            (
+                OwnerReason::Config,
+                format!("the plan given to the session cannot be recorded: {e}"),
+            )
+        })?;
+    }
+    run.after.plan = plan.as_ref().map(Approved::given);
+    run.plan = plan;
+    Ok(())
 }
 
 /// Session `n` of `area`, counted and announced: the call (and its one retry), the accept
@@ -1091,8 +1178,9 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
         };
     // The session watches the same as every wait: a signal, or the stop file saying `abort`.
     let watch = || d.clock.interrupted();
-    // The owner's unread rulings go with the request, from the snapshot just saved.
-    let body = body_of(&run.after.snapshot);
+    // The approved plan and the owner's unread rulings go with the request, the rulings from the
+    // snapshot just saved.
+    let body = body_of(run.plan.as_ref(), &run.after.snapshot);
     // How long the session took, on the monotonic clock: from just before the call until it
     // returns (Task 11).
     let mut t0 = d.clock.monotonic();
@@ -1169,8 +1257,8 @@ fn run_session(d: &Driver, run: &mut Run, status: &mut DriverStatus) -> Step {
                     return obey(d, reason);
                 }
                 Retry::Go => {
-                    // The rulings of the look just made (B7).
-                    let body = body_of(&run.after.snapshot);
+                    // The plan just read again, and the rulings of the look just made (B7).
+                    let body = body_of(run.plan.as_ref(), &run.after.snapshot);
                     t0 = d.clock.monotonic();
                     result = d
                         .starter

@@ -417,3 +417,123 @@ fn atomic_write_syncs_the_folder() {
     assert!(r.is_err(), "the folder was not synced");
     assert_eq!(fs::read(dir.join("x")).unwrap(), b"one");
 }
+
+const PLAN_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PLAN_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// `plans.json`: no file is no records, each hash may be absent, the file is private, and an area
+/// that is in no config stays in it.
+#[test]
+fn plans_record_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    assert_eq!(PlansRecord::load(&p).unwrap(), PlansRecord::default());
+    let mut record = PlansRecord::default();
+    record.areas.insert(
+        "07".into(),
+        AreaPlans {
+            given: Some(PLAN_A.into()),
+            read: None,
+            accepted: Some(PLAN_B.into()),
+        },
+    );
+    record.save(&p).unwrap();
+    assert_eq!(PlansRecord::load(&p).unwrap(), record);
+    assert_eq!(record.area("08"), AreaPlans::default());
+    let mode = fs::metadata(p.plans()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let text = fs::read_to_string(p.plans()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "format": 1,
+            "areas": { "07": { "given": PLAN_A, "accepted": PLAN_B } }
+        })
+    );
+}
+
+/// What cannot be read in full is an error naming the file, never "no records".
+#[test]
+fn plans_record_that_cannot_be_read() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    for (row, text) in [
+        ("empty", ""),
+        ("cut", "{\"format\":1,"),
+        ("no areas", "{\"format\":1}"),
+        ("another format", "{\"format\":2,\"areas\":{}}"),
+        ("unknown field", "{\"format\":1,\"areas\":{},\"x\":1}"),
+        (
+            "unknown field of an area",
+            "{\"format\":1,\"areas\":{\"07\":{\"gave\":\"a\"}}}",
+        ),
+    ] {
+        fs::write(p.plans(), text).unwrap();
+        let e = PlansRecord::load(&p).expect_err(row).to_string();
+        assert!(e.contains("plans.json"), "{row}: {e}");
+    }
+    fs::remove_file(p.plans()).unwrap();
+    fs::create_dir(p.plans()).unwrap();
+    assert!(PlansRecord::load(&p).is_err(), "a folder");
+}
+
+/// When the config's plan counts as replaced: against the plan last given, and with none recorded
+/// against the sessions counted. Only its own hash counts as accepted.
+#[test]
+fn plan_replaced_table() {
+    use factoryctl::state::plans::Replaced;
+    let (a, b) = (Some(PLAN_A), Some(PLAN_B));
+    let yes = |from: Option<&str>, accepted| {
+        Some(Replaced {
+            from: from.map(str::to_string),
+            accepted,
+        })
+    };
+    // (given, accepted, sessions counted, what the config's plan B is)
+    for (given, accepted, sessions, want) in [
+        (None, None, 0, None),
+        (b, None, 3, None),
+        (b, a, 3, None),
+        (a, None, 3, yes(a, false)),
+        (a, a, 3, yes(a, false)),
+        (a, b, 3, yes(a, true)),
+        // Given, and the session then not counted: it may have read the plan all the same.
+        (a, None, 0, yes(a, false)),
+        (None, None, 1, yes(None, false)),
+        (None, b, 1, yes(None, true)),
+    ] {
+        let record = AreaPlans {
+            given: given.map(str::to_string),
+            read: None,
+            accepted: accepted.map(str::to_string),
+        };
+        assert_eq!(
+            record.replaced_by(PLAN_B, sessions),
+            want,
+            "given {given:?}, accepted {accepted:?}, {sessions} sessions"
+        );
+    }
+}
+
+/// An `after-session.json` from before plans still loads, and one without a plan is written as
+/// before.
+#[test]
+fn after_session_without_a_plan_is_as_before() {
+    let t = tempfile::tempdir().unwrap();
+    let p = paths(t.path());
+    let old = "{\n  \"area\": \"07\",\n  \"session\": 2,\n  \"snapshot\": {\n    \"issue\": null,\n    \
+               \"owner\": [],\n    \"all_ids\": []\n  },\n  \"exit\": 0\n}\n";
+    fs::write(p.after_session(), old).unwrap();
+    let mut after = after::load(&p).unwrap().unwrap();
+    assert_eq!(after.plan, None);
+    after::save(&p, &after).unwrap();
+    assert_eq!(fs::read_to_string(p.after_session()).unwrap(), old);
+    after.plan = Some(after::GivenPlan {
+        sha256: PLAN_A.into(),
+        changed: true,
+    });
+    after::save(&p, &after).unwrap();
+    assert_eq!(after::load(&p).unwrap(), Some(after));
+}

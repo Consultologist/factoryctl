@@ -123,7 +123,7 @@ impl Body {
 /// The most bytes a request's JSON body may hold (review B3, R3-10): nothing reads the
 /// connection until the wrapper does, after the root step, so the whole request must fit in the
 /// socket's buffers (a write stalled after 219,264 bytes on the laptop, 2026-12-01). A longer body
-/// is never cut: the run stops for the owner (`rulings_too_long`).
+/// is never cut: the run stops for the owner (`request_too_long`).
 pub const MAX_BODY: usize = 131072;
 
 /// The `SO_SNDBUF` the driver asks for before it sends a request with a body (R3-10): at least

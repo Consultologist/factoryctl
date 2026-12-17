@@ -799,6 +799,22 @@ fn protected_that_matches_no_file_says_exactly_that() {
     assert!(!out.contains("differs between"), "{out}");
 }
 
+/// An approved plan is protected by its entry: the refusal says so, not `[protected] extra`.
+#[test]
+fn protected_refuses_an_approved_plan() {
+    let w = World::new(&owners(&entry(
+        "01",
+        "docs/plans/area-01.md",
+        &"b".repeat(64),
+        COMMIT,
+    )));
+    w.refuses(
+        &protected("docs/plans/area-01.md"),
+        &differ(&[]),
+        "(area 01's approved plan)",
+    );
+}
+
 /// A folder written without its `/` would protect nothing in it: refused, with the command to run,
 /// also when the integration branch could not be read.
 #[test]

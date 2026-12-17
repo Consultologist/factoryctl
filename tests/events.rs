@@ -301,7 +301,72 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"checkout_updated","from":"1111111111111111111111111111111111111111","to":"2222222222222222222222222222222222222222"}"#,
             "2026-11-23 10:15:00Z  checkout updated from 1111111111111111111111111111111111111111 to 2222222222222222222222222222222222222222",
         ),
+        (
+            "plan_changed",
+            Event::PlanChanged {
+                area: "07".into(),
+                from: Some("aaaa".into()),
+                to: "bbbb".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"plan_changed","area":"07","from":"aaaa","to":"bbbb"}"#,
+            "2026-11-23 10:15:00Z  area 07: its approved plan was replaced, and the next session is told: SHA-256 aaaa before, bbbb now",
+        ),
+        (
+            "plan_changed_from_unknown",
+            Event::PlanChanged {
+                area: "07".into(),
+                from: None,
+                to: "bbbb".into(),
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"plan_changed","area":"07","to":"bbbb"}"#,
+            "2026-11-23 10:15:00Z  area 07: its approved plan may have been replaced (which one its earlier sessions had is not recorded), and the next session is told: SHA-256 bbbb now",
+        ),
     ]
+}
+
+/// 0.3.0 (#63): what to do about each stop on a plan. A `rulings_too_long` line in an older log is
+/// still read and shown with its advice.
+#[test]
+fn plan_stops_say_what_to_do() {
+    for (reason, word, want) in [
+        (
+            OwnerReason::PlanMissing,
+            "plan_missing",
+            "sudo factoryctl add plan <build> <area> <path>",
+        ),
+        (
+            OwnerReason::PlanMismatch,
+            "plan_mismatch",
+            "sudo factoryctl add plan <build> <area> <path>",
+        ),
+        (
+            OwnerReason::PlanChanged,
+            "plan_changed",
+            "factoryctl accept plan <build> <area>",
+        ),
+        (
+            OwnerReason::RequestTooLong,
+            "request_too_long",
+            "nothing is cut",
+        ),
+        (
+            OwnerReason::RulingsTooLong,
+            "rulings_too_long",
+            "unread rulings",
+        ),
+    ] {
+        let line = format!(
+            r#"{{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"stopped_for_owner","area":"07","pr":null,"reason":"{word}","detail":"why"}}"#
+        );
+        let read: Envelope = serde_json::from_str(&line).unwrap();
+        assert!(
+            matches!(&read.event, Event::StoppedForOwner { reason: r, .. } if *r == reason),
+            "{word}: {read:?}"
+        );
+        assert_eq!(serde_json::to_string(&read).unwrap(), line, "{word}");
+        let text = factoryctl::events::render_text(&read);
+        assert!(text.contains(want), "{word}: {text}");
+    }
 }
 
 #[test]

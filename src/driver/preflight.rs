@@ -22,6 +22,7 @@ use crate::session::{DOCTOR_ACCEPTED, SessionStarter, socket_path};
 use crate::state::{Counts, RunLock, StateError, StatePaths, lock, read_accept_request, read_stop};
 use crate::tamper::{Checked, TamperFailure};
 
+use super::plan::check_plan_commits;
 use super::{ProcessProbe, Tamper};
 
 /// The variable that would move sessions' billing to the API (docs/04 check 3).
@@ -195,7 +196,8 @@ impl Refusal {
 /// One problem a check found, named for doctor's line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Named {
-    /// The check's name, one of `READ_ONLY_CHECKS` (or `session socket`, run's alone).
+    /// The check's name, one of `READ_ONLY_CHECKS` (or `session socket` or `approved plans`,
+    /// run's alone).
     pub check: &'static str,
     /// What is wrong and what to do, as `run` prints it.
     pub problem: String,
@@ -267,8 +269,8 @@ impl Found {
 /// One of the checks made after the lock: it pushes its problems to the `Found` it is given.
 type CheckFn = fn(&Preflight, &dyn Fn(&str) -> Option<String>, &mut Found);
 
-/// A check after the lock, named; `read_only` when `doctor` makes it too (it takes no lock,
-/// reaches no session socket and writes nothing).
+/// A check after the lock, named; `read_only` when `doctor` makes it too as one of its `run` rows
+/// (it takes no lock, reaches no session socket and writes nothing).
 struct Check {
     name: &'static str,
     run: CheckFn,
@@ -352,6 +354,12 @@ const CHECKS: &[Check] = &[
         name: "tamper",
         run: tamper,
         read_only: true,
+    },
+    // Not among `doctor`'s `run` rows: a row of its own shows the plans.
+    Check {
+        name: "approved plans",
+        run: approved_plans,
+        read_only: false,
     },
     Check {
         name: "token owner",
@@ -1031,6 +1039,14 @@ fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut F
     }
 }
 
+/// Each approved plan that names a commit is there as the config approves it (0.3.0, #62). Read here
+/// and not before each session, which checks the checkout's file.
+fn approved_plans(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
+    for (problem, waits) in check_plan_commits(p.gh, p.cfg) {
+        problems.extend(vec![problem], waits);
+    }
+}
+
 /// The session counts read; they are never taken as zero.
 fn session_counts(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut Found) {
     if let Err(e) = Counts::load(p.paths) {
@@ -1054,14 +1070,15 @@ mod tests {
         assert_eq!(names, READ_ONLY_CHECKS);
     }
 
-    /// The only check doctor leaves out is the session socket's.
+    /// The checks `doctor`'s `run` rows leave out: the session socket's, and the approved plans',
+    /// which have a row of their own.
     #[test]
-    fn only_the_socket_is_run_s_alone() {
+    fn what_is_run_s_alone() {
         let alone: Vec<&str> = CHECKS
             .iter()
             .filter(|c| !c.read_only)
             .map(|c| c.name)
             .collect();
-        assert_eq!(alone, ["session socket"]);
+        assert_eq!(alone, ["session socket", "approved plans"]);
     }
 }

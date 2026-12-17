@@ -928,6 +928,7 @@ fn after_session_file() {
             all_ids: vec![10, 11],
         },
         exit: None,
+        plan: None,
     };
     after::save(&p, &a).unwrap();
     assert_eq!(after::load(&p).unwrap(), Some(a.clone()));

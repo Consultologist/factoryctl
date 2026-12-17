@@ -71,7 +71,7 @@ impl AddCommand {
 
     /// The command to copy into a shell, each value quoted where it must be, and after `--` when
     /// one could be read as a flag.
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let values = match self {
             AddCommand::Area { id, .. } => vec![id],
             AddCommand::Plan { area, path, .. } => vec![area, path],
@@ -383,12 +383,20 @@ fn edit_protected(
 ) -> Result<Edit, String> {
     let parsed = Pattern::parse(pattern)?;
     if let Some(by) = Protected::for_build(cfg)?.covering(&parsed) {
+        let plan_of = match &cfg.areas.plans {
+            Plans::ByOwner { approved, .. } => {
+                approved.iter().find(|(_, plan)| plan.path == by.text)
+            }
+            Plans::BySession => None,
+        };
         let whose = if FIXED.contains(&by.text.as_str()) {
-            "the fixed set every build has"
+            "the fixed set every build has".to_string()
         } else if by.text == cfg.runbook {
-            "the build's runbook"
+            "the build's runbook".to_string()
+        } else if let Some((area, _)) = plan_of {
+            format!("area {area}'s approved plan")
         } else {
-            "[protected] extra"
+            "[protected] extra".to_string()
         };
         return Err(format!(
             "\"{pattern}\" is already protected by \"{}\" ({whose})",

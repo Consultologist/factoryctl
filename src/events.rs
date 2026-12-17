@@ -97,6 +97,10 @@ reason_enum!(OwnerReason {
     NoReceipt => "no_receipt",
     IssueAmbiguous => "issue_ambiguous",
     RulingsTooLong => "rulings_too_long",
+    RequestTooLong => "request_too_long",
+    PlanMissing => "plan_missing",
+    PlanMismatch => "plan_mismatch",
+    PlanChanged => "plan_changed",
     ClaudeAccount => "claude_account",
     SessionFailing => "session_failing",
     SessionLogin => "session_login",
@@ -175,11 +179,35 @@ impl OwnerReason {
                 "More than one issue is the area's: close or retitle all but one, then run the \
                  build again."
             }
+            // No longer written (0.3.0: `request_too_long`), only read in older logs.
             OwnerReason::RulingsTooLong => {
                 "Your unread rulings on the area's issue are too long to hand to a session (the \
                  detail gives the size): edit them to make them shorter (deleting one stops the \
                  run too, until `factoryctl accept comments <build> <area>`), then run the build \
                  again."
+            }
+            OwnerReason::RequestTooLong => {
+                "What the next session must be handed is too long for one request (the detail \
+                 gives the sizes), and nothing is cut: make your unread rulings on the area's \
+                 issue shorter by editing them (deleting one stops the run too, until `factoryctl \
+                 accept comments <build> <area>`), or the plan, if the detail names one (change \
+                 it on the base branch, then `sudo factoryctl add plan <build> <area> <path>`). \
+                 Then run the build again."
+            }
+            OwnerReason::PlanMissing => {
+                "With no build running, approve the area's plan once it is on the base branch \
+                 (`sudo factoryctl add plan <build> <area> <path>`), then run the build again."
+            }
+            OwnerReason::PlanMismatch => {
+                "The plan on the base branch is not the one the config approves: one was changed \
+                 without the other. Read the file on the base branch and correct it there if it is \
+                 wrong; then, with no build running, approve it (`sudo factoryctl add plan <build> \
+                 <area> <path>`) and run the build again."
+            }
+            OwnerReason::PlanChanged => {
+                "The area's plan was replaced after its sessions began, and stop_on_plan_change is \
+                 true: if the new plan is right, run `factoryctl accept plan <build> <area>` as the \
+                 driver user, then run the build again."
             }
             OwnerReason::ClaudeAccount => {
                 "Claude Code's account or login refused the sessions (the detail names the error \
@@ -360,6 +388,15 @@ pub enum Event {
     /// The update before a session moved the checkout's `HEAD` between these commits (0.3.0, #72),
     /// as the build user's side said: a hint, which the tamper check after it does not rely on.
     CheckoutUpdated { from: String, to: String },
+    /// The owner replaced the area's approved plan after its sessions began, and a session is now
+    /// given the new one (0.3.0, #63): the plans' SHA-256, `from` left out when no record says which
+    /// plan the earlier sessions had. Once for each replacement.
+    PlanChanged {
+        area: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        to: String,
+    },
     /// The owner edited these comments on the area's issue: each is now an unread ruling.
     CommentsUpdated { area: String, ids: Vec<u64> },
     /// `accept comments` accepted these changes (comment ids, deletion event ids, issue numbers
@@ -723,6 +760,18 @@ pub fn render_text(e: &Envelope) -> String {
         Event::CheckoutUpdated { from, to } => {
             format!("checkout updated from {from} to {to}")
         }
+        Event::PlanChanged {
+            area,
+            from: Some(from),
+            to,
+        } => format!(
+            "area {area}: its approved plan was replaced, and the next session is told: SHA-256 \
+             {from} before, {to} now"
+        ),
+        Event::PlanChanged { area, to, .. } => format!(
+            "area {area}: its approved plan may have been replaced (which one its earlier sessions \
+             had is not recorded), and the next session is told: SHA-256 {to} now"
+        ),
         Event::CommentsUpdated { area, ids } => format!(
             "area {area}: you edited comment{} {}: unread until a session reads {}",
             plural(ids.len()),

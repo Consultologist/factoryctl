@@ -3361,6 +3361,7 @@ fn only_a_finished_session_reads_a_ruling() {
                 all_ids: vec![RULING],
             },
             exit: None,
+            plan: None,
         },
     )
     .unwrap();
@@ -3416,6 +3417,7 @@ fn saved_exit_0_marks_at_the_next_start() {
                 all_ids: vec![RULING],
             },
             exit: Some(0),
+            plan: None,
         },
     )
     .unwrap();
@@ -4425,7 +4427,7 @@ fn a_blank_ruling_must_be_in_the_receipt() {
 }
 
 /// Rulings whose JSON body would be over 131072 bytes: nothing is cut, the run stops for the
-/// owner (`rulings_too_long`) before a session is counted or its snapshot saved, naming the ids
+/// owner (`request_too_long`) before a session is counted or its snapshot saved, naming the ids
 /// and the size but never the text. One byte under the limit is sent whole.
 #[test]
 fn too_long_stops_before_counting() {
@@ -4453,7 +4455,7 @@ fn too_long_stops_before_counting() {
     let got = run_keep(&w, &gh, &starter, &parts);
     assert_eq!(got, end(3, RunEndReason::Owner));
     let (reason, detail) = owner_event(&w);
-    assert_eq!(reason, OwnerReason::RulingsTooLong);
+    assert_eq!(reason, OwnerReason::RequestTooLong);
     assert!(
         detail.contains("101") && detail.contains("131072"),
         "{detail}"
@@ -4512,7 +4514,7 @@ fn retry_too_long_stops() {
     starter.push_session(exited(0), &[]);
     let got = run_keep(&w, &gh, &starter, &Parts::good());
     assert_eq!(got, end(3, RunEndReason::Owner));
-    assert_eq!(owner_event(&w).0, OwnerReason::RulingsTooLong);
+    assert_eq!(owner_event(&w).0, OwnerReason::RequestTooLong);
     assert_eq!(starter.rulings().len(), 1, "no second call");
 }
 
@@ -6992,6 +6994,7 @@ fn owed_step(w: &World, exit: Option<i32>) {
                 all_ids: vec![RULING],
             },
             exit,
+            plan: None,
         },
     )
     .unwrap();
@@ -8595,4 +8598,608 @@ fn absent_worktree_is_logged_after_the_first_session() {
         );
         assert_eq!(count_of(&w, "stopped_for_owner"), 0);
     }
+}
+
+// ---- 0.3.0, plan 2, Task 7: the approved plan before every session ----
+
+use factoryctl::config::{ApprovedPlan, Plans};
+use factoryctl::events::Handed;
+use factoryctl::fingerprint::sha256_hex;
+use factoryctl::state::after::GivenPlan;
+use factoryctl::state::{AreaPlans, PlansRecord};
+
+const PLAN_TEXT: &str = "# Area 07\nSECRET-PLAN-TEXT: do \"it\", \u{e9}.\n";
+
+fn plan_path(area: &str) -> String {
+    format!("docs/plans/area-{area}.md")
+}
+
+/// `area`'s plan in the checkout holds `bytes`.
+fn write_plan(w: &World, area: &str, bytes: &[u8]) {
+    let file = w.cfg.checkout.join(plan_path(area));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// The config approves `bytes` as `area`'s plan.
+fn approve(w: &mut World, area: &str, bytes: &[u8]) {
+    let Plans::ByOwner { approved, .. } = &mut w.cfg.areas.plans else {
+        panic!("plans_by is not \"owner\"");
+    };
+    approved.insert(
+        area.to_string(),
+        ApprovedPlan {
+            path: plan_path(area),
+            sha256: sha256_hex(bytes),
+            commit: None,
+        },
+    );
+}
+
+/// `plans_by = "owner"` with no entry yet, at most `sessions` sessions, and no issue on GitHub, so
+/// every pass asks for a session.
+fn owner_plans(areas: &[&str], stop_on_change: bool, sessions: u32) -> (World, FakeGh) {
+    let mut w = world(areas);
+    w.cfg.sessions.max_sessions = sessions;
+    w.cfg.areas.plans = Plans::ByOwner {
+        stop_on_change,
+        approved: Default::default(),
+    };
+    std::fs::create_dir_all(&w.cfg.checkout).unwrap();
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    (w, gh)
+}
+
+/// [`owner_plans`] for area 07 alone, its plan `PLAN_TEXT` approved and in the checkout.
+fn planned(stop_on_change: bool, sessions: u32) -> (World, FakeGh) {
+    let (mut w, gh) = owner_plans(&["07"], stop_on_change, sessions);
+    write_plan(&w, "07", PLAN_TEXT.as_bytes());
+    approve(&mut w, "07", PLAN_TEXT.as_bytes());
+    (w, gh)
+}
+
+/// What `plans.json` says of area 07 before the run.
+fn record_plans(w: &World, given: Option<&str>, accepted: Option<&str>) {
+    let mut record = PlansRecord::load(&w.paths).unwrap();
+    record.areas.insert(
+        "07".into(),
+        AreaPlans {
+            given: given.map(str::to_string),
+            read: None,
+            accepted: accepted.map(str::to_string),
+        },
+    );
+    record.save(&w.paths).unwrap();
+}
+
+fn count_sessions(w: &World, n: u32) {
+    let mut c = Counts::load(&w.paths).unwrap();
+    (0..n).for_each(|_| c.record_session("07"));
+    c.save(&w.paths).unwrap();
+}
+
+/// A starter whose sessions each finish.
+fn finishing(sessions: usize) -> FakeStarter {
+    let starter = FakeStarter::new();
+    (0..sessions).for_each(|_| starter.push_session(exited(0), &[]));
+    starter
+}
+
+/// `changed` of the plan each session was given.
+fn told(starter: &FakeStarter) -> Vec<bool> {
+    let plans = starter.bodies().into_iter().map(|b| b.plan);
+    plans.map(|p| p.expect("a plan").changed).collect()
+}
+
+/// `from` and `to` of every `plan_changed`.
+fn plan_changes(w: &World) -> Vec<(Option<String>, String)> {
+    let of = |e: &Envelope| match &e.event {
+        Event::PlanChanged { area, from, to } => {
+            assert_eq!(area, "07");
+            Some((from.clone(), to.clone()))
+        }
+        _ => None,
+    };
+    events(w).iter().filter_map(of).collect()
+}
+
+/// The plan's text is in no event, notice or state file.
+fn assert_plan_text_nowhere(w: &World, parts: &Parts, name: &str) {
+    for file in std::fs::read_dir(&w.paths.dir).unwrap() {
+        let file = file.unwrap().path();
+        if file.is_file() {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("SECRET-PLAN"), "{name}: {}", file.display());
+        }
+    }
+    for (_, m) in parts.notifier.sent.lock().unwrap().iter() {
+        assert!(!m.contains("SECRET-PLAN"), "{name}: {m}");
+    }
+}
+
+/// The run of area 07 stops for `reason` with every one of `words` in the detail, and nothing was
+/// counted, started or saved.
+#[track_caller]
+fn stops_uncounted(w: &World, gh: FakeGh, reason: OwnerReason, words: &[&str], name: &str) {
+    let before = std::fs::read(w.paths.plans()).ok();
+    let used_before = used(w, "07");
+    let (starter, parts) = (finishing(1), Parts::good());
+    let got = run(w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+    let (why, detail) = owner_event(w);
+    assert_eq!(why, reason, "{name}: {detail}");
+    for word in words {
+        assert!(detail.contains(word), "{name}: no {word:?} in {detail}");
+    }
+    assert!(starter.calls().is_empty(), "{name}: a session started");
+    assert_eq!(used(w, "07"), used_before, "{name}: counted");
+    assert_eq!(count_of(w, "session_started"), 0, "{name}");
+    assert_eq!(count_of(w, "plan_changed"), 0, "{name}");
+    assert!(!w.paths.after_session().exists(), "{name}: saved");
+    assert_eq!(std::fs::read(w.paths.plans()).ok(), before, "{name}");
+    // The checks come after the update and both tamper checks.
+    assert_eq!(starter.update_count(), 1, "{name}");
+    assert_eq!(*parts.tamper.2.lock().unwrap(), ["07"], "{name}");
+    assert_plan_text_nowhere(w, &parts, name);
+}
+
+/// What is wrong with the area's entry or its file: no session starts, whatever
+/// `stop_on_plan_change` says.
+#[test]
+fn no_session_without_the_approved_plan() {
+    type Setup = fn(&mut World);
+    let approved = sha256_hex(PLAN_TEXT.as_bytes());
+    let other = sha256_hex(b"SECRET-PLAN, another");
+    let add = "`sudo factoryctl add plan m39 07 docs/plans/area-07.md`";
+    let rows: Vec<(&str, Setup, OwnerReason, Vec<&str>)> = vec![
+        (
+            "no entry",
+            |w| {
+                let Plans::ByOwner { approved, .. } = &mut w.cfg.areas.plans else {
+                    panic!()
+                };
+                approved.clear();
+            },
+            OwnerReason::PlanMissing,
+            vec!["area 07"],
+        ),
+        (
+            "no file",
+            |w| std::fs::remove_file(w.cfg.checkout.join(plan_path("07"))).unwrap(),
+            OwnerReason::PlanMismatch,
+            vec!["is not there", &approved, add],
+        ),
+        (
+            "no folder",
+            |w| std::fs::remove_dir_all(w.cfg.checkout.join("docs")).unwrap(),
+            OwnerReason::PlanMismatch,
+            vec!["is not there", &approved, add],
+        ),
+        (
+            "a file where the folder was",
+            |w| {
+                std::fs::remove_dir_all(w.cfg.checkout.join("docs")).unwrap();
+                std::fs::write(w.cfg.checkout.join("docs"), "x").unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not there", &approved],
+        ),
+        (
+            "a link to the right text",
+            |w| {
+                let file = w.cfg.checkout.join(plan_path("07"));
+                let beside = w.cfg.checkout.join("beside.md");
+                std::fs::rename(&file, &beside).unwrap();
+                std::os::unix::fs::symlink(&beside, &file).unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is a symbolic link", &approved],
+        ),
+        (
+            "a linked folder with the right text",
+            |w| {
+                let docs = w.cfg.checkout.join("docs");
+                std::fs::rename(&docs, w.cfg.checkout.join("real")).unwrap();
+                std::os::unix::fs::symlink("real", &docs).unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["behind a symbolic link (docs)", &approved],
+        ),
+        (
+            "a folder",
+            |w| {
+                let file = w.cfg.checkout.join(plan_path("07"));
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not a plain file", &approved],
+        ),
+        (
+            "a fifo",
+            |w| {
+                let file = w.cfg.checkout.join(plan_path("07"));
+                std::fs::remove_file(&file).unwrap();
+                nix::unistd::mkfifo(&file, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                    .unwrap();
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not a plain file", &approved],
+        ),
+        (
+            "another text",
+            |w| write_plan(w, "07", b"SECRET-PLAN, another"),
+            OwnerReason::PlanMismatch,
+            vec![&approved, &other, add],
+        ),
+        (
+            "not UTF-8",
+            |w| {
+                write_plan(w, "07", b"caf\xe9");
+                approve(w, "07", b"caf\xe9");
+            },
+            OwnerReason::PlanMismatch,
+            vec!["is not UTF-8"],
+        ),
+        (
+            "longer than any request",
+            |w| {
+                let long = vec![b'x'; MAX_BODY + 1];
+                write_plan(w, "07", &long);
+                approve(w, "07", &long);
+            },
+            OwnerReason::RequestTooLong,
+            vec!["131073 bytes", "131072"],
+        ),
+    ];
+    for (name, setup, reason, words) in rows {
+        for stop_on_change in [false, true] {
+            let (mut w, gh) = planned(stop_on_change, 1);
+            setup(&mut w);
+            stops_uncounted(&w, gh, reason.clone(), &words, name);
+        }
+    }
+}
+
+/// The order of the checks: each row has the fault of its own step and of every later one.
+#[test]
+fn plan_checks_are_made_in_order() {
+    let faulty = || {
+        let (w, gh) = planned(true, 5);
+        count_sessions(&w, 1);
+        record_plans(&w, Some("another"), None);
+        (w, gh)
+    };
+    let (mut w, gh) = faulty();
+    write_plan(&w, "07", b"another");
+    let Plans::ByOwner { approved, .. } = &mut w.cfg.areas.plans else {
+        panic!()
+    };
+    approved.clear();
+    stops_uncounted(&w, gh, OwnerReason::PlanMissing, &[], "entry first");
+
+    let (w, gh) = faulty();
+    write_plan(&w, "07", b"another");
+    stops_uncounted(&w, gh, OwnerReason::PlanMismatch, &[], "hash second");
+
+    let (mut w, _) = faulty();
+    let long = "x".repeat(MAX_BODY - 10);
+    write_plan(&w, "07", long.as_bytes());
+    approve(&mut w, "07", long.as_bytes());
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    stops_uncounted(&w, gh, OwnerReason::PlanChanged, &[], "replaced third");
+}
+
+/// A failed update or tamper check is told before the plan is looked at.
+#[test]
+fn plan_checked_after_the_tamper_check() {
+    let (w, gh) = planned(false, 1);
+    write_plan(&w, "07", b"another");
+    let parts = parts_with(vec![Err(TamperFailure::Problems(vec!["changed".into()]))]);
+    let starter = finishing(1);
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(owner_event(&w).0, OwnerReason::Tamper);
+    assert_no_session(&w, &starter, "tamper");
+}
+
+/// A plan and rulings that each fit alone and not together: both sizes named, no text.
+#[test]
+fn plan_and_rulings_too_long_together() {
+    let half = MAX_BODY / 2;
+    for (length, fits) in [(half, false), (half - 1000, true)] {
+        let (mut w, _) = owner_plans(&["07"], false, 1);
+        let plan = format!("SECRET-PLAN{}", "p".repeat(half));
+        write_plan(&w, "07", plan.as_bytes());
+        approve(&mut w, "07", plan.as_bytes());
+        let mut gh = FakeGh::new();
+        let text = format!("SECRET-PLAN-RULING{}", "r".repeat(length));
+        comments_at(
+            &mut gh,
+            0,
+            vec![gq_comment(RULING, Some("owner"), &text)],
+            vec![],
+        );
+        issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        if !fits {
+            let sent = json!({ "path": plan_path("07"), "sha256": sha256_hex(plan.as_bytes()),
+                "text": plan, "changed": false });
+            let sizes = [
+                serde_json::to_string(&sent).unwrap().len().to_string(),
+                serde_json::to_string(&json!([{ "id": RULING, "text": text }]))
+                    .unwrap()
+                    .len()
+                    .to_string(),
+            ];
+            let words = [sizes[0].as_str(), sizes[1].as_str(), "131072", "101"];
+            let starter = finishing(1);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(3, RunEndReason::Owner));
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::RequestTooLong);
+            for word in words {
+                assert!(detail.contains(word), "no {word:?} in {detail}");
+            }
+            assert!(!detail.contains("SECRET"), "{detail}");
+            assert_no_session(&w, &starter, "too long");
+            assert!(!w.paths.after_session().exists());
+            assert!(!w.paths.plans().exists());
+        } else {
+            let starter = FakeStarter::new();
+            starter.push_session(exited(1), &[]);
+            run(&w, gh, &starter, &Parts::good(), None);
+            let body = starter.bodies().remove(0);
+            assert_eq!(body.handed(), Handed::PlanAndRulings);
+            assert_eq!(body.rulings[0].text, text);
+            assert_eq!(body.plan.unwrap().text, plan);
+        }
+    }
+}
+
+/// Only the area reached is checked: 08 has no plan yet, and 07's session starts all the same.
+#[test]
+fn only_the_area_reached_needs_its_plan() {
+    let (mut w, gh) = owner_plans(&["07", "08"], true, 1);
+    write_plan(&w, "07", PLAN_TEXT.as_bytes());
+    approve(&mut w, "07", PLAN_TEXT.as_bytes());
+    let starter = finishing(1);
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+}
+
+/// Every session of the area is handed the plan in full, and its text goes nowhere else. While a
+/// session runs, the plan it was given is recorded.
+#[test]
+fn every_session_gets_the_plan() {
+    for stop_on_change in [false, true] {
+        let (w, gh) = planned(stop_on_change, 2);
+        // An area that is no longer the build's stays in the record.
+        let mut record = PlansRecord::default();
+        let gone = AreaPlans {
+            given: Some("gone".into()),
+            ..Default::default()
+        };
+        record.areas.insert("99".into(), gone.clone());
+        record.save(&w.paths).unwrap();
+        let mut starter = Watching::new(&w.paths);
+        starter.inner = finishing(2);
+        starter.on_call = vec![(1, |p| {
+            let sha256 = sha256_hex(PLAN_TEXT.as_bytes());
+            let record = PlansRecord::load(p).unwrap();
+            assert_eq!(record.area("07").given.as_ref(), Some(&sha256));
+            let after = factoryctl::state::after::load(p).unwrap().unwrap();
+            let changed = false;
+            assert_eq!(after.plan, Some(GivenPlan { sha256, changed }));
+        })];
+        let parts = Parts::good();
+        run(&w, gh, &starter, &parts, None);
+        let bodies = starter.inner.bodies();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies {
+            let plan = body.plan.expect("a plan");
+            assert_eq!(plan.path, plan_path("07"));
+            assert_eq!(plan.sha256, sha256_hex(PLAN_TEXT.as_bytes()));
+            assert_eq!(plan.text, PLAN_TEXT);
+            assert!(!plan.changed);
+        }
+        let handed = events(&w).into_iter().find_map(|e| match e.event {
+            Event::SessionStarted {
+                handed,
+                request_bytes,
+                ..
+            } => Some((handed, request_bytes.is_some())),
+            _ => None,
+        });
+        assert_eq!(handed, Some((Handed::Plan, true)));
+        assert_eq!(plan_changes(&w), []);
+        assert_eq!(PlansRecord::load(&w.paths).unwrap().area("99"), gone);
+        assert_plan_text_nowhere(&w, &parts, "two sessions");
+    }
+}
+
+/// A plan replaced after its area started, with `stop_on_plan_change = false`: the next session
+/// gets the new one and is told; the event is written once.
+#[test]
+fn a_replaced_plan_is_given_and_told() {
+    let new = sha256_hex(PLAN_TEXT.as_bytes());
+    for (name, given, from) in [
+        ("another was given", Some("old"), Some("old".to_string())),
+        ("no record, with a session counted", None, None),
+    ] {
+        let (w, gh) = planned(false, 3);
+        count_sessions(&w, 1);
+        if given.is_some() {
+            record_plans(&w, given, None);
+        }
+        let (starter, parts) = (finishing(2), Parts::good());
+        run(&w, gh, &starter, &parts, None);
+        assert_eq!(told(&starter), [true, false], "{name}");
+        assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
+        let notices = parts.notifier.sent.lock().unwrap();
+        let of_it = notices.iter().filter(|(_, m)| m.contains("approved plan"));
+        assert_eq!(of_it.count(), 1, "{name}");
+        let record = PlansRecord::load(&w.paths).unwrap().area("07");
+        assert_eq!(record.given, Some(new.clone()), "{name}");
+        // Before the session it is given to.
+        let all = names(&w);
+        let at = |n: &str| all.iter().position(|x| x == n).unwrap();
+        assert!(at("plan_changed") < at("session_started"), "{name}");
+    }
+}
+
+/// With `stop_on_plan_change = true` no session starts until the owner accepted this very plan;
+/// then it is given and told as without the stop, and not asked about again.
+#[test]
+fn a_replaced_plan_stops_until_accepted() {
+    let new = sha256_hex(PLAN_TEXT.as_bytes());
+    let accept = "factoryctl accept plan m39 07";
+    for (name, given, accepted, words) in [
+        ("another was given", Some("old-hash"), None, "old-hash"),
+        (
+            "another was accepted",
+            Some("old-hash"),
+            Some("old-hash"),
+            "old-hash",
+        ),
+        ("no record", None, None, "not recorded"),
+    ] {
+        let (w, gh) = planned(true, 5);
+        count_sessions(&w, 1);
+        if given.is_some() || accepted.is_some() {
+            record_plans(&w, given, accepted);
+        }
+        let words = [words, new.as_str(), accept];
+        stops_uncounted(&w, gh, OwnerReason::PlanChanged, &words, name);
+
+        // Accepted, as `accept plan` will record it.
+        record_plans(&w, given, Some(&new));
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = finishing(4);
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(told(&starter), [true, false, false, false], "{name}");
+        let from = given.map(str::to_string);
+        assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 1, "{name}");
+    }
+}
+
+/// An area that had no session, whatever was granted to it, and one already built are not asked
+/// about, with `stop_on_plan_change = true`.
+#[test]
+fn no_stop_for_an_area_without_sessions_or_built() {
+    let (w, gh) = planned(true, 1);
+    let mut c = Counts::default();
+    c.grant("07", 1);
+    c.save(&w.paths).unwrap();
+    let starter = finishing(2);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [false, false]);
+    assert_eq!(plan_changes(&w), []);
+
+    let (w, _) = planned(true, 5);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), None);
+    write_plan(&w, "07", b"another");
+    let mut gh = FakeGh::new();
+    let built = issue(&w.cfg, "07", &[&w.cfg.labels.built]);
+    issues(&mut gh, &w.cfg, vec![vec![built]]);
+    built_on_github(&mut gh, &w.cfg, "07");
+    let got = run(&w, gh, &FakeStarter::new(), &Parts::good(), None);
+    assert_eq!(got, end(0, RunEndReason::Built));
+}
+
+/// A `plans.json` that cannot be read stops the run, with either value of `stop_on_plan_change`.
+#[test]
+fn an_unreadable_plans_record_stops() {
+    for stop_on_change in [false, true] {
+        let (w, gh) = planned(stop_on_change, 1);
+        std::fs::write(w.paths.plans(), "{").unwrap();
+        stops_uncounted(&w, gh, OwnerReason::Config, &["plans.json"], "cut");
+    }
+}
+
+/// The plan given is saved before the session is counted: when it cannot be, nothing is counted.
+/// When the count cannot be, the record is as it was, so the next session is still told.
+#[test]
+fn the_plan_given_is_saved_before_the_count() {
+    let (w, gh) = planned(false, 5);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), None);
+    let blocked = format!("plans.json.tmp-{}", std::process::id());
+    std::fs::create_dir(w.paths.dir.join(&blocked)).unwrap();
+    stops_uncounted(&w, gh, OwnerReason::Config, &["plans.json"], "not saved");
+
+    for given in [Some("old"), None] {
+        let (w, gh) = planned(false, 5);
+        count_sessions(&w, 1);
+        if given.is_some() {
+            record_plans(&w, given, None);
+        }
+        let lock = w.paths.dir.join("sessions.toml.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let starter = finishing(1);
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(owner_event(&w).0, OwnerReason::Config);
+        assert!(starter.calls().is_empty());
+        assert_eq!(used(&w, "07"), 1);
+        let record = PlansRecord::load(&w.paths).unwrap();
+        assert_eq!(record.area("07").given.as_deref(), given);
+        assert_eq!(plan_changes(&w), []);
+
+        std::fs::remove_dir(&lock).unwrap();
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![]]);
+        let starter = finishing(4);
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(told(&starter), [true, false, false, false]);
+    }
+}
+
+/// The one retry after an unreachable socket reads the plan again and sends that, and the session
+/// is still told that the plan was replaced: the first try reached nobody.
+#[test]
+fn the_retry_reads_the_plan_again() {
+    let (w, gh) = planned(false, 2);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), None);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(told(&starter), [true, true]);
+    assert_eq!(plan_changes(&w).len(), 1);
+
+    let (w, gh) = planned(false, 1);
+    let starter = FakeStarter::new();
+    starter.push_session_err("cannot connect: refused");
+    starter.push_session(exited(0), &[]);
+    let file = w.cfg.checkout.join(plan_path("07"));
+    *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+        std::fs::write(file, "another").unwrap();
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::PlanMismatch);
+    assert_eq!(starter.calls().len(), 1, "no second call");
+}
+
+/// With `plans_by = "session"` no plan is read, sent or recorded, whatever `plans.json` holds.
+#[test]
+fn no_plan_with_plans_by_session() {
+    let (w, gh) = one_session();
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.bodies(), [Body::default()]);
+    assert!(!w.paths.plans().exists());
+
+    let (w, gh) = one_session();
+    std::fs::write(w.paths.plans(), "{").unwrap();
+    let starter = finishing(1);
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.bodies(), [Body::default()]);
 }
