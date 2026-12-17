@@ -97,6 +97,7 @@ reason_enum!(OwnerReason {
     CommentsChanged => "comments_changed",
     NoReceipt => "no_receipt",
     IssueAmbiguous => "issue_ambiguous",
+    IssueMissing => "issue_missing",
     RulingsTooLong => "rulings_too_long",
     RequestTooLong => "request_too_long",
     PlanMissing => "plan_missing",
@@ -179,6 +180,11 @@ impl OwnerReason {
             OwnerReason::IssueAmbiguous => {
                 "More than one issue is the area's: close or retitle all but one, then run the \
                  build again."
+            }
+            OwnerReason::IssueMissing => {
+                "The area waits for an issue that you create (areas.issues_by is \"owner\"): create \
+                 it with the title and label the detail gives, after retitling the other issue or \
+                 taking its label off, if the detail names one. Then run the build again."
             }
             // No longer written (0.3.0: `request_too_long`), only read in older logs.
             OwnerReason::RulingsTooLong => {

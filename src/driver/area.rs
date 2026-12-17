@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::BuildConfig;
+use crate::config::{Author, BuildConfig};
 use crate::events::{OwnerReason, WaitReason};
 use crate::gate::built::{Built, is_built};
 use crate::gate::run::{Clock, GateOutcome, run_gate};
 use crate::github::area::{
-    area_branch, area_issues, area_pr, merged_area_pr, numbers, repo, str_of,
+    AreaIssue, area_branch, area_issues, area_pr, creator, merged_area_pr, numbers_and_creators,
+    repo, str_of,
 };
+use crate::github::comments::is_owner;
 use crate::github::writes::mark_built;
 use crate::github::{Gh, GhError, Method};
 use crate::protected::Protected;
@@ -97,7 +99,8 @@ pub enum Next {
     /// for the owner, kept apart so that no interrupt ever hides a merge.
     MergedNotMarked { pr: u64, detail: String },
     /// Another session; `Some` with the gate's reason and the PR it read (when there is one)
-    /// when it said "not yet" (the `gate_waiting` event), `None` when there is no area issue yet.
+    /// when it said "not yet" (the `gate_waiting` event), `None` when there is no area issue yet and
+    /// the session files it (`issues_by = "session"`).
     Session(Option<(WaitReason, Option<u64>, String)>),
     /// GitHub could not be reached, or was busy, past every try (0.2.0, Task 15): no session,
     /// no merge; the driver waits it out within the area's cap, then starts again at the top.
@@ -170,8 +173,8 @@ pub fn area_pass(
     record: &AreaRecord,
     paths: &StatePaths,
 ) -> Next {
-    // 1. no issue yet: the runbook's first session creates it, as in M39. More than one is the
-    // owner's to settle (decision 17).
+    // 1. no issue yet: the runbook's first session creates it, as in M39, unless the owner files
+    // the issues (0.3.0, #64). More than one is the owner's to settle (decision 17).
     let issue = match tried(clock, || area_issues(gh, cfg, area)) {
         Ok(found) if found.len() > 1 => {
             return Next::NeedsOwner(
@@ -180,12 +183,13 @@ pub fn area_pass(
                 format!(
                     "issues {} all match area {area}; close or retitle all but one, then run \
                      again",
-                    numbers(&found)
+                    numbers_and_creators(&found)
                 ),
             );
         }
         Ok(found) => match found.into_iter().next() {
             Some(issue) => issue,
+            None if cfg.areas.issues_by == Author::Owner => return issue_missing(cfg, area, None),
             None => return Next::Session(None),
         },
         Err(e) => return read_failed(&e, None, format!("finding the issue of area {area}: {e}")),
@@ -215,6 +219,12 @@ pub fn area_pass(
                 format!("checking whether area {area} is built: {e}"),
             );
         }
+    }
+
+    // An unbuilt area starts only with an issue the owner created (0.3.0, #64). Asked after the
+    // built check: who created its issue never decides whether an area is built.
+    if cfg.areas.issues_by == Author::Owner && !is_owner(&issue.author, &cfg.gate.owner) {
+        return issue_missing(cfg, area, Some(&issue));
     }
 
     // 3. the owner's decision is asked for on the issue.
@@ -276,6 +286,35 @@ pub fn area_pass(
             detail,
         },
     }
+}
+
+/// The stop of an unbuilt `area` without an issue the owner created (`issues_by = "owner"`): what the
+/// issue must have and, when `other` is the area's, who created that one. A closed issue still
+/// counts as the area's, so `other` has to lose its title or its label; and the look has recorded
+/// it, so its replacement is accepted as any replaced issue is.
+fn issue_missing(cfg: &BuildConfig, area: &str, other: Option<&AreaIssue>) -> Next {
+    let owner = &cfg.gate.owner;
+    let wanted = format!(
+        "titled \"{} <subject>\", with the label {}",
+        cfg.areas.issue_title_prefix.replace("{area}", area),
+        cfg.labels.area
+    );
+    let detail = match other {
+        None => format!(
+            "area {area} has no issue, and areas.issues_by is \"owner\": {owner} creates it, {wanted}"
+        ),
+        Some(i) => format!(
+            "area {area}'s issue #{n} was created by {}, and areas.issues_by is \"owner\": retitle \
+             #{n} or take its label {} off (closed, it would still count), then {owner} creates the \
+             area's issue, {wanted}; as #{n} is on record, then run `factoryctl accept comments {} \
+             {area}`",
+            creator(i),
+            cfg.labels.area,
+            cfg.name,
+            n = i.number,
+        ),
+    };
+    Next::NeedsOwner(OwnerReason::IssueMissing, None, detail)
 }
 
 /// No open PR for `area`, whose issue `issue` is not labelled built. A merged PR from the area's

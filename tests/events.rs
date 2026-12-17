@@ -417,6 +417,7 @@ fn reason_words() {
         (OwnerReason::CommentsChanged, "comments_changed"),
         (OwnerReason::NoReceipt, "no_receipt"),
         (OwnerReason::IssueAmbiguous, "issue_ambiguous"),
+        (OwnerReason::IssueMissing, "issue_missing"),
         (OwnerReason::ClaudeAccount, "claude_account"),
         (OwnerReason::SessionFailing, "session_failing"),
     ];
@@ -680,6 +681,7 @@ fn comment_events() {
         OwnerReason::CommentsChanged,
         OwnerReason::NoReceipt,
         OwnerReason::IssueAmbiguous,
+        OwnerReason::IssueMissing,
         OwnerReason::ClaudeAccount,
         OwnerReason::SessionFailing,
     ] {

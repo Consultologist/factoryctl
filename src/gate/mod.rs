@@ -19,7 +19,7 @@ pub use receipt::{Receipt, parse_receipt, receipt_ok};
 
 use crate::config::{BuildConfig, Gate, Labels, Plans};
 use crate::events::{OwnerReason, WaitReason};
-use crate::github::area::{AreaIssue, CheckRun, PrDetail, PrFile, numbers};
+use crate::github::area::{AreaIssue, CheckRun, PrDetail, PrFile, numbers_and_creators};
 use crate::github::comments::IssueLook;
 use crate::protected::Protected;
 use crate::state::comments::{AreaRecord, Change, describe};
@@ -51,7 +51,7 @@ pub fn rulings_of(
     if issues.len() > 1 {
         return Rulings::Ambiguous(format!(
             "issues {} all match the area; close or retitle all but one, then run again",
-            numbers(issues)
+            numbers_and_creators(issues)
         ));
     }
     let issue = issues.first();

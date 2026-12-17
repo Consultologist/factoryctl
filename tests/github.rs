@@ -280,6 +280,38 @@ mod area_lookups {
         assert_eq!(found[0].labels, ["m39-area", "needs-decision"]);
     }
 
+    /// Who created an issue (0.3.0, #64): an account GitHub does not name, or names in part, is
+    /// nobody, and never an error that hides the area.
+    #[test]
+    fn issue_author() {
+        let (_t, cfg) = cfg();
+        let rows = [
+            (
+                json!({"login": "owner", "type": "User", "id": 1}),
+                Some(("owner", "User")),
+            ),
+            (
+                json!({"login": "x[bot]", "type": "Bot"}),
+                Some(("x[bot]", "Bot")),
+            ),
+            (json!(null), None),
+            (json!("owner"), None),
+            (json!({"login": "owner"}), None),
+            (json!({"type": "User"}), None),
+            (json!({"login": null, "type": "User"}), None),
+        ];
+        for (user, want) in rows {
+            let mut gh = FakeGh::new();
+            let issue = json!({"number": 5, "title": "M39 build, area 00: x", "labels": [],
+                "state": "open", "user": user});
+            ok(&mut gh, &issues_path(&cfg), json!([issue]));
+            let found = area_issues(&gh, &cfg, "00").unwrap();
+            let got = found[0].author.as_ref();
+            let got = got.map(|a| (a.login.as_str(), a.kind.as_str()));
+            assert_eq!(got, want, "{user}");
+        }
+    }
+
     #[test]
     fn no_issue_is_empty() {
         let (_t, cfg) = cfg();

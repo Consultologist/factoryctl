@@ -1931,6 +1931,7 @@ fn rulings_gives_the_gates_answer() {
             number: 9,
             labels: vec![],
             open: true,
+            author: None,
         };
         let gate = rulings_of(&rec, &[issue], &look, "owner");
         let values: Vec<Value> = now

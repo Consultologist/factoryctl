@@ -1078,7 +1078,7 @@ fn clock_does_not_matter() {
 }
 
 /// One issue per area (decision 17): a second matching issue, higher or lower, open or closed,
-/// stops the gate (`issue_ambiguous`); the recorded issue closed or replaced stops it
+/// stops the gate (`issue_ambiguous`), naming who created each; the recorded issue closed or replaced stops it
 /// (`comments_changed`).
 #[test]
 fn one_issue_per_area_in_the_gate() {
@@ -1110,14 +1110,25 @@ fn one_issue_per_area_in_the_gate() {
             OwnerReason::CommentsChanged,
         ),
     ];
-    for (name, issues, reason) in rows {
+    for (name, mut issues, reason) in rows {
+        for i in issues.as_array_mut().unwrap() {
+            i["user"] = json!({"login": "session-bot", "type": "User"});
+        }
         let mut script = Script::good(&cfg);
         script.issues = vec![Ok(issues)];
         let mut gh = script.fake(&cfg);
         gh.on_comments(&first_page(9), Ok(comments_answer(vec![], vec![])));
         let got = run(&gh, &FakeClock::new(), &cfg, &protected);
         match &got {
-            GateOutcome::NeedsOwner(r, _) if *r == reason => {}
+            GateOutcome::NeedsOwner(r, detail) if *r == reason => assert_eq!(
+                detail.matches("(created by session-bot)").count(),
+                if reason == OwnerReason::IssueAmbiguous {
+                    2
+                } else {
+                    0
+                },
+                "{name}: {detail}"
+            ),
             other => panic!("{name}: want {reason:?}, got {other:?}"),
         }
         assert!(puts(&gh).is_empty(), "{name}: no merge call");

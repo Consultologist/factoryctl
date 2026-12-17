@@ -16,7 +16,9 @@ use super::failed::github_wait;
 use super::{Driver, RETRY, Step, emit, interrupt, owner, owner_or_interrupt};
 use crate::events::{Event, OwnerReason, WaitWhy};
 use crate::gate::receipt_ok;
-use crate::github::area::{area_head, area_issues, issues_by_area, merged_area_pr, numbers};
+use crate::github::area::{
+    area_head, area_issues, issues_by_area, merged_area_pr, numbers_and_creators,
+};
 use crate::github::comments::{IssueLook, is_owner, look};
 use crate::session::Interrupt;
 use crate::state::DriverStatus;
@@ -146,7 +148,7 @@ fn look_once(d: &Driver, record: &Record) -> Result<Once, (String, bool)> {
     for area in &cfg.areas.ids {
         let found = by_area.get(area).map(Vec::as_slice).unwrap_or(&[]);
         if found.len() > 1 {
-            ambiguous.push((area.clone(), numbers(found)));
+            ambiguous.push((area.clone(), numbers_and_creators(found)));
             continue;
         }
         let issue = found.first();

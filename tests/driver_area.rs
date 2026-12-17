@@ -6,7 +6,7 @@ mod common;
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use factoryctl::config::BuildConfig;
+use factoryctl::config::{Author, BuildConfig};
 use factoryctl::driver::{Next, area_pass};
 use factoryctl::events::{OwnerReason, WaitReason};
 use factoryctl::gate::run::Clock;
@@ -405,20 +405,169 @@ fn ruling_means_session() {
     assert!(matches!(got, Next::Merged { .. }), "got {got:?}");
 }
 
-/// One issue per area (decision 17): two matching issues stop the pass for the owner, with no
-/// session.
+/// One issue per area (decision 17): matching issues stop the pass for the owner, with no
+/// session, naming who created each, whoever files the issues.
 #[test]
 fn two_issues_need_owner() {
-    let (_t, cfg, protected) = m39();
+    for issues_by in [Author::Session, Author::Owner] {
+        let (_t, mut cfg, protected) = m39();
+        cfg.areas.issues_by = issues_by;
+        let mut script = Script::good(&cfg);
+        script.issues = Ok(json!([
+            {"number": 5, "title": "M39 build, area 03: the thing", "labels": [], "state": "open",
+             "user": {"login": "owner", "type": "User"}},
+            {"number": 8, "title": "M39 build, area 03: again", "labels": [], "state": "closed",
+             "user": {"login": "session-bot", "type": "User"}},
+            {"number": 9, "title": "M39 build, area 03: more", "labels": [], "state": "open",
+             "user": null}
+        ]));
+        let gh = script.fake(&cfg);
+        let got = pass(&gh, &cfg, &protected);
+        owner(
+            &got,
+            OwnerReason::IssueAmbiguous,
+            None,
+            "#5 (created by owner), #8 (created by session-bot), #9 (created by someone GitHub \
+             does not name)",
+        );
+        assert!(writes(&gh).is_empty());
+    }
+}
+
+/// Area 03's issue #5, with GitHub's `user` as given (`None`: the field is missing).
+fn issue_by(cfg: &BuildConfig, extra: &[&str], user: Option<Value>) -> Value {
+    let mut list = issue(cfg, extra);
+    if let Some(user) = user {
+        list[0]["user"] = user;
+    }
+    list
+}
+
+/// Accounts that are not the owner, as GitHub's `user`, and how a stop names them.
+fn others() -> Vec<(Option<Value>, &'static str)> {
+    vec![
+        (
+            Some(json!({"login": "session-bot", "type": "User"})),
+            "created by session-bot",
+        ),
+        (
+            Some(json!({"login": "owner", "type": "Bot"})),
+            "created by owner (Bot)",
+        ),
+        (
+            Some(json!({"login": "owner", "type": "Organization"})),
+            "created by owner (Organization)",
+        ),
+        (
+            Some(json!({"login": "owner"})),
+            "created by someone GitHub does not name",
+        ),
+        (Some(Value::Null), "created by someone GitHub does not name"),
+        (None, "created by someone GitHub does not name"),
+        (
+            Some(json!({"login": "a\nb\u{1b}[2J\u{202e}", "type": "User"})),
+            "created by a\\x0ab\\x1b[2J\\u{202e}",
+        ),
+    ]
+}
+
+/// The pass stops with `issue_missing`, its detail holding every one of `words`, and wrote nothing.
+#[track_caller]
+fn issue_missing(gh: &FakeGh, got: &Next, words: &[&str]) {
+    let Next::NeedsOwner(reason, None, detail) = got else {
+        panic!("want a stop for the owner, got {got:?}");
+    };
+    assert_eq!(reason.as_str(), "issue_missing", "{detail}");
+    for word in words {
+        assert!(detail.contains(word), "no {word:?} in {detail}");
+    }
+    assert!(writes(gh).is_empty());
+}
+
+/// `issues_by = "owner"` (0.3.0, #64): an area without an issue stops, naming the title and the
+/// label the issue needs. With "session" it gets a session (`no_issue_means_session`).
+#[test]
+fn the_owner_files_the_issue_first() {
+    let (_t, mut cfg, protected) = m39();
+    cfg.areas.issues_by = Author::Owner;
     let mut script = Script::good(&cfg);
-    script.issues = Ok(json!([
-        {"number": 5, "title": "M39 build, area 03: the thing", "labels": [], "state": "open"},
-        {"number": 8, "title": "M39 build, area 03: again", "labels": [], "state": "closed"}
-    ]));
+    script.issues = Ok(json!([]));
     let gh = script.fake(&cfg);
     let got = pass(&gh, &cfg, &protected);
-    owner(&got, OwnerReason::IssueAmbiguous, None, "#5, #8");
-    assert!(writes(&gh).is_empty());
+    let label = format!("the label {}", cfg.labels.area);
+    issue_missing(&gh, &got, &["\"M39 build, area 03: <subject>\"", &label]);
+}
+
+/// An unbuilt area's issue by anyone but the owner stops before the gate, though its open pull request
+/// passes every rule; with `issues_by = "session"` nobody asks who created it.
+#[test]
+fn an_issue_by_someone_else_is_not_the_owners() {
+    for (user, named) in others() {
+        let (_t, mut cfg, protected) = m39();
+        let fake = |cfg: &BuildConfig| {
+            let mut script = Script::good(cfg);
+            script.issues = Ok(issue_by(cfg, &[], user.clone()));
+            script.fake(cfg)
+        };
+        let gh = fake(&cfg);
+        let got = pass(&gh, &cfg, &protected);
+        assert!(
+            matches!(got, Next::Merged { pr: 12, .. }),
+            "{named}: {got:?}"
+        );
+
+        cfg.areas.issues_by = Author::Owner;
+        let gh = fake(&cfg);
+        let got = pass(&gh, &cfg, &protected);
+        let label = format!("the label {}", cfg.labels.area);
+        issue_missing(
+            &gh,
+            &got,
+            &["#5", named, "\"M39 build, area 03: <subject>\"", &label],
+        );
+    }
+}
+
+/// The owner's own issue goes on to the gate, whatever the letter case of the login.
+#[test]
+fn the_owners_issue_goes_on() {
+    for login in ["owner", "OwNeR"] {
+        let (_t, mut cfg, protected) = m39();
+        cfg.areas.issues_by = Author::Owner;
+        let mut script = Script::good(&cfg);
+        let user = json!({"login": login, "type": "User"});
+        script.issues = Ok(issue_by(&cfg, &[], Some(user)));
+        let gh = script.fake(&cfg);
+        let got = pass(&gh, &cfg, &protected);
+        assert!(
+            matches!(got, Next::Merged { pr: 12, .. }),
+            "{login}: {got:?}"
+        );
+    }
+}
+
+/// Whether an area is built never depends on who created its issue; the label without a merge stays
+/// a stop of its own.
+#[test]
+fn a_built_area_is_not_asked_who_created_its_issue() {
+    for (user, named) in others() {
+        for merged in [true, false] {
+            let (_t, mut cfg, protected) = m39();
+            cfg.areas.issues_by = Author::Owner;
+            let mut script = Script::good(&cfg);
+            script.issues = Ok(issue_by(&cfg, &[&cfg.labels.built], user.clone()));
+            let at = merged.then_some("2026-11-20T10:00:00Z");
+            script.closed = Ok(json!([{"number": 22, "merged_at": at}]));
+            let gh = script.fake(&cfg);
+            let got = pass(&gh, &cfg, &protected);
+            if merged {
+                assert_eq!(got, Next::Built { pr: 22 }, "{named}");
+            } else {
+                owner(&got, OwnerReason::LabelWithoutMerge, None, "issue #5");
+            }
+            assert!(writes(&gh).is_empty());
+        }
+    }
 }
 
 #[test]

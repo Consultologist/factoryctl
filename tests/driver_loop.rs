@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::FakeStarter;
 use factoryctl::claude_version::newest;
-use factoryctl::config::BuildConfig;
+use factoryctl::config::{Author, BuildConfig};
 use factoryctl::driver::{
     Driver, ProcProbe, ProcessProbe, RunEnd, Tamper, proc_processes, run_driver,
 };
@@ -3994,27 +3994,39 @@ fn an_issue_swapped_within_one_session_is_not_seen() {
 }
 
 /// One issue per area (decision 17): a second matching issue, higher or lower, open or closed,
-/// stops the run at the first look (`issue_ambiguous`), naming the numbers.
+/// stops the run at the first look (`issue_ambiguous`), naming the numbers and who created each,
+/// whoever files the issues (0.3.0, #64).
 #[test]
 fn one_issue_per_area() {
-    for (name, list) in [
-        ("higher", vec![issue_v(47, true), issue_v(52, true)]),
-        ("lower", vec![issue_v(30, true), issue_v(47, true)]),
-        ("closed", vec![issue_v(47, true), issue_v(52, false)]),
+    for (name, first, second) in [
+        ("higher", issue_v(47, true), issue_v(52, true)),
+        ("lower", issue_v(30, true), issue_v(47, true)),
+        ("closed", issue_v(47, true), issue_v(52, false)),
     ] {
-        let w = world(&["07"]);
-        let mut gh = FakeGh::new();
-        issues(&mut gh, &w.cfg, vec![list]);
-        let starter = FakeStarter::new();
-        let got = run_keep(&w, &gh, &starter, &Parts::good());
-        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
-        let (reason, detail) = owner_event(&w);
-        assert_eq!(reason, OwnerReason::IssueAmbiguous, "{name}");
-        assert!(
-            detail.contains("close or retitle all but one"),
-            "{name}: {detail}"
-        );
-        assert!(starter.calls().is_empty(), "{name}");
+        for issues_by in [Author::Session, Author::Owner] {
+            let mut w = world(&["07"]);
+            w.cfg.areas.issues_by = issues_by;
+            let mut gh = FakeGh::new();
+            let named = format!(
+                "#{} (created by owner), #{} (created by session-bot)",
+                first["number"], second["number"]
+            );
+            let list = vec![
+                by(first.clone(), "owner"),
+                by(second.clone(), "session-bot"),
+            ];
+            issues(&mut gh, &w.cfg, vec![list]);
+            let starter = FakeStarter::new();
+            let got = run_keep(&w, &gh, &starter, &Parts::good());
+            assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::IssueAmbiguous, "{name}");
+            assert!(
+                detail.contains("close or retitle all but one") && detail.contains(&named),
+                "{name}: {detail}"
+            );
+            assert!(starter.calls().is_empty(), "{name}");
+        }
     }
 }
 
@@ -9835,4 +9847,153 @@ fn a_give_back_needs_the_plans_record() {
             assert_eq!(used(&w, "07"), 1);
         }
     }
+}
+
+// ---- 0.3.0, plan 2, Task 9: the owner's issues ----
+
+/// `issue`, created by the `User` `login`.
+fn by(mut issue: Value, login: &str) -> Value {
+    issue["user"] = json!({"login": login, "type": "User"});
+    issue
+}
+
+/// A world whose owner files the areas' issues.
+fn owner_issues(areas: &[&str]) -> World {
+    let mut w = world(areas);
+    w.cfg.areas.issues_by = Author::Owner;
+    w
+}
+
+/// Area 07 has no pull request, open or merged.
+fn no_pr(gh: &mut FakeGh, cfg: &BuildConfig) {
+    for state in ["open", "closed"] {
+        gh.on(Method::Get, &pulls_path(cfg, "07", state), Ok(json!([])));
+    }
+}
+
+/// With no issue by the owner, the run stops before anything is done for a session: nothing is
+/// counted, saved, updated or started, and an open pull request is not merged.
+#[test]
+fn no_session_without_the_owners_issue() {
+    for (name, filed, words) in [
+        ("no issue", None, vec!["area 07"]),
+        (
+            "someone else's",
+            Some("session-bot"),
+            vec!["#47", "session-bot", "accept comments m39 07"],
+        ),
+    ] {
+        let w = owner_issues(&["07"]);
+        let list = filed.map(|f| by(issue(&w.cfg, "07", &[]), f));
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![list.into_iter().collect()]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        let starter = finishing(1);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason.as_str(), "issue_missing", "{name}: {detail}");
+        let title = "\"M39 build, area 07: <subject>\"";
+        for word in words.into_iter().chain([title, "the label m39-area"]) {
+            assert!(detail.contains(word), "{name}: no {word:?} in {detail}");
+        }
+        assert!(starter.calls().is_empty(), "{name}");
+        assert_eq!(starter.update_count(), 0, "{name}");
+        assert_eq!(used(&w, "07"), 0, "{name}");
+        assert_eq!(count_of(&w, "session_started"), 0, "{name}");
+        assert!(!w.paths.after_session().exists(), "{name}");
+        assert!(!merged(&gh.calls()), "{name}");
+    }
+}
+
+/// The owner's issue, in any letter case of the login, starts the area's sessions.
+#[test]
+fn the_owners_issue_starts_the_area() {
+    for login in ["owner", "OWNER"] {
+        let mut w = owner_issues(&["07"]);
+        w.cfg.sessions.max_sessions = 1;
+        let mut gh = FakeGh::new();
+        let list = vec![by(issue(&w.cfg, "07", &[]), login)];
+        issues(&mut gh, &w.cfg, vec![list]);
+        no_pr(&mut gh, &w.cfg);
+        let starter = finishing(1);
+        let got = run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{login}");
+        assert_eq!(starter.calls().len(), 1, "{login}");
+    }
+}
+
+/// Only the area reached is asked for its issue: area 06, built, has a session's; area 07 is built
+/// though 08's is a session's and 09 has none; the run stops where 08 is reached.
+#[test]
+fn only_the_area_reached_needs_the_owners_issue() {
+    let w = owner_issues(&["06", "07", "08", "09"]);
+    let mut gh = FakeGh::new();
+    let list = vec![
+        by(issue(&w.cfg, "06", &[&w.cfg.labels.built]), "session-bot"),
+        by(issue(&w.cfg, "07", &[]), "owner"),
+        by(issue(&w.cfg, "08", &[]), "session-bot"),
+    ];
+    issues(&mut gh, &w.cfg, vec![list]);
+    built_on_github(&mut gh, &w.cfg, "06");
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    let starter = FakeStarter::new();
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(count_of(&w, "area_built"), 1);
+    assert!(merged(&gh.calls()));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason.as_str(), "issue_missing", "{detail}");
+    assert!(
+        detail.contains("area 08") && detail.contains("#48"),
+        "{detail}"
+    );
+}
+
+/// What the stop says to do works: the look recorded the other issue, so once the owner's has
+/// replaced it the run stops until `accept comments`, then the area starts.
+#[test]
+fn the_owners_issue_replaces_another() {
+    let mut w = owner_issues(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let reason_of = |w: &World| match last_owner_stop(w) {
+        Some((reason, _)) => reason,
+        None => panic!("no stop"),
+    };
+    let mut gh = FakeGh::new();
+    let other = by(issue(&w.cfg, "07", &[]), "session-bot");
+    issues(&mut gh, &w.cfg, vec![vec![other]]);
+    run(&w, gh, &finishing(1), &Parts::good(), None);
+    assert_eq!(reason_of(&w).as_str(), "issue_missing");
+
+    w.clock.advance(HOUR);
+    let replaced = |w: &World| {
+        let mut gh = FakeGh::new();
+        issues(&mut gh, &w.cfg, vec![vec![by(issue_v(60, true), "owner")]]);
+        no_pr(&mut gh, &w.cfg);
+        gh
+    };
+    run(&w, replaced(&w), &finishing(1), &Parts::good(), None);
+    assert_eq!(reason_of(&w), OwnerReason::CommentsChanged);
+
+    // As `accept comments` saves it.
+    let mut record = Record::load(&w.paths).unwrap();
+    let accepted = record
+        .area("07")
+        .accept(Some(60), &Default::default(), "owner")
+        .unwrap();
+    record.areas.insert("07".into(), accepted);
+    record.save(&w.paths).unwrap();
+    w.clock.advance(HOUR);
+    let starter = finishing(1);
+    run(&w, replaced(&w), &starter, &Parts::good(), None);
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// The last `stopped_for_owner`.
+fn last_owner_stop(w: &World) -> Option<(OwnerReason, String)> {
+    events(w).iter().rev().find_map(|e| match &e.event {
+        Event::StoppedForOwner { reason, detail, .. } => Some((reason.clone(), detail.clone())),
+        _ => None,
+    })
 }
