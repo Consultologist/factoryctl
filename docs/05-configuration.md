@@ -17,8 +17,8 @@ config, `add area`, `add plan` and `add protected`, are in
 
 ### Settings that are read but do nothing yet
 
-0.3.0 is built in three plans and released when all
-three are merged. After plan 1 (the config and the `add` commands) the loader reads and checks
+0.3.0 is built in four plans (1, 1b, 2 and 3) and released when all
+four are merged. After plan 1 (the config and the `add` commands) the loader reads and checks
 every setting of format 3, but seven are not used by the driver, the gate or the guard until plans 2
 and 3 ([the design](superpowers/specs/2026-12-17-0.3.0-design.md#6-building-and-releasing-it)).
 **Do not trust them in a build run from `main` before the release:**

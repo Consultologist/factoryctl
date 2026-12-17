@@ -9,6 +9,7 @@
 
 pub mod event;
 pub mod paths;
+pub mod reading;
 pub mod shell;
 pub mod tools;
 

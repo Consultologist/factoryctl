@@ -367,11 +367,12 @@ tool calls inside subagents (*confirmed*).
 | a shell command that writes to a protected path | it mentions a protected path **and** a writing command: `>` (not `2>`), `tee`, `sed -i`, `perl -i`, `mv`, `cp`, `rm`, `truncate`, `chmod`, `patch`, `git add/mv/rm/checkout/restore/apply/am` |
 | merging | `gh pr merge`, or `pulls/<n>/merge` in an API call |
 | tags and releases | `git tag`, `git push … --tags` or `refs/tags/`, `gh release` |
-| force pushes | `git push` with `--force`, `--force-with-lease`, `-f`, or a `+` refspec |
+| force pushes | `git push` with `--force`, `--force-with-lease`, `-f`, or a `+` refspec. `git send-pack` and `git subtree push` count as `git push`, in this row and in every other one about it |
 | deleting branches (**new, A6**) | `git push` with `--delete`, `-d`, or a `:<branch>` refspec; `--mirror` |
 | pushing to the base branch | `git push` naming the configured base branch (`main`/`master`) |
 | pushing to the integration branch (**new, A6**) | `git push` naming the configured integration branch (it moves only through the gate's merges) |
-| moving branches through the API | `gh api … git/refs` with a non-GET method or any field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) |
+| a push whose branches cannot be seen | `git send-pack --stdin`, which reads them from its input |
+| moving branches through the API | `gh api … git/refs` with a method other than GET, one the guard cannot read (`-X "$M"`), or any field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) |
 | driving the build (**new, A1**) | `factoryctl run`, `stop`, `stage`, `accept`, `grant`, `add` and `session` (question 17; `stage`: Decided, plan 3c build, 2026-11-24; `add`: Decided (owner, 2026-12-17, 0.3.0), which includes `add-helper`), and opening the session socket |
 | cloud CLIs | `[guard] forbid_commands` (M39: `az`) |
 
@@ -438,12 +439,60 @@ guard; they do not replace it.
 | an edit tool's path that cannot be checked | an empty path; a `~` form other than `~/`; a path no reading can be made of, or a reading that cannot be checked (a link loop, a component that is not UTF-8, roots that nest, the worktrees folder itself) |
 | an MCP tool | unless its server is in the guard's `MCP_READ_SERVERS` (`github`) and its name starts `get_`, `list_` or `search_` |
 | a shell command writing git's own files or the Claude Code configuration | it names a `.git` component, `.gitconfig`, `.config/git`, `.claude` or `.claude.json`, **and** a writing command or a redirection. Each is matched by its last path components, anywhere in the command, so `~//.gitconfig`, `$HOME/./.claude.json` and the resolved home all count. These count for the guard only, not in the gate's list |
-| git configuration that changes what a command does (rule 11) | `git config`, `-c` or `--config-env` with an alias, a push setting (`push.*`, `remote.<r>.push`, `remote.<r>.mirror`), where a push goes (`url.*`, `remote.<r>.url`, `remote.<r>.pushurl`, `remote.pushDefault`, `branch.<b>.pushRemote`, `branch.<b>.remote`, `branch.<b>.merge`), `include.path`, `includeIf` or `safe.bareRepository`; `git remote add`, `set-url` or `rename`; the variables `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`; `git --git-dir` and `git --work-tree`; `HOME` or `XDG_CONFIG_HOME` as a bare word (not `$HOME` or `${HOME}`: a shell sets a variable in many ways). Keys that only run programs (`core.pager`, hooks, filters) are not refused: a session can run programs anyway |
+| configuration that changes what a command does (rule 11) | `gh alias set` and `gh alias import` (`gh alias list` is allowed); `git config`, `-c` or `--config-env` with an alias, a push setting (`push.*`, `remote.<r>.push`, `remote.<r>.mirror`), where a push goes (`url.*`, `remote.<r>.url`, `remote.<r>.pushurl`, `remote.pushDefault`, `branch.<b>.pushRemote`, `branch.<b>.remote`, `branch.<b>.merge`), `include.path`, `includeIf` or `safe.bareRepository`; `git remote add`, `set-url` or `rename`; the variables `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`; `git --git-dir` and `git --work-tree`; `HOME` or `XDG_CONFIG_HOME` as a bare word (not `$HOME` or `${HOME}`: a shell sets a variable in many ways). Keys that only run programs (`core.pager`, hooks, filters) are not refused: a session can run programs anyway |
 | moving a protected ref with plumbing | `git update-ref` naming `refs/tags/`, the base branch or the integration branch (read over the whole command: it can take refs on `--stdin`) |
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
+| a subcommand the guard cannot read (rule 12) | `git`, `gh` or `factoryctl` (also `gh pr`, `gh alias`, `git remote` and `git subtree`) whose subcommand is an expansion or a brace list, after any options. Reasoning and option lists: below |
 
-Every shell rule reads the command twice: as written, and with quotes and backslashes removed
-(`"az" login`, `CLA''UDE.md`). Either reading can refuse.
+**What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
+texts, and any of them can refuse. Rule 1 (a redirection's target) and the check of a target for a
+protected path read each reading's targets and each of these texts apart; rule 12 reads words,
+below. The five texts, each shown for `git -C "my dir" 2>/dev/null push`:
+
+1. the command as written: `git -C "my dir" 2>/dev/null push`;
+2. the command with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`):
+   `git -C my dir 2>/dev/null push`;
+3. the careful reading, simplified: the command without what can stand between a program and its
+   subcommand or its path (a redirection, an expansion, a brace list: `git
+   2>/dev/null push`, `git $(true) push` and `{git,push}` all run `git push`), each word keeping its
+   quotes and blanks: `git -C "my dir" push`;
+4. the same, with each word kept whole: the quotes are gone and a blank inside a word does not end
+   it (shown here as `_`, though the guard uses a control character): `git -C my_dir push`;
+5. the blunt reading, simplified: quotes removed first, then nothing known of them: `git -C my dir
+   push`.
+
+The **careful** reading knows bash's quotes, expansions and redirections, so it keeps a quoted blank
+inside its word; but where a quote ends can be misjudged (an apostrophe in a here-document, a stray
+backtick), and what it misjudges it can hide. The **blunt** reading removes every line continuation,
+quote and backslash first and knows no quotes at all, so a misread quote, delimiter or here-document
+body cannot hide what follows; it finds a command inside quotes (`bash -c 'git push --force'`) and
+after text that misleads the careful reading, and it errs toward refusing. The two stand side by
+side because neither does both. Neither reads bash's grammar, only its quotes, expansions and
+redirections. The inside of every `$(…)`, `<(…)`, `>(…)` and pair of backticks is also read as a
+command of its own (`out=$(git 2>/dev/null push --force)`).
+
+**Rule 12 reads the words, not the texts.** A `git`, `gh` or `factoryctl` whose subcommand, or the
+subcommand of `gh pr`, `gh alias`, `git remote` or `git subtree`, is an expansion or a brace list
+(`git $c --force`, `gh pr $c 12`) is refused with "the guard cannot read which git command this
+is: write the subcommand out as a plain word": such a word can say anything, so no other rule can
+tell what the command does. It
+reads the words of the careful and the blunt reading: the careful one knows where a quoted option
+value ends, the blunt one finds the command inside quotes and after misleading text. Options may
+stand before the subcommand, and rule 12 has to know which take the next word as their value
+(`git -C "$dir" status` is fine; `git -C $dir $c` is not). The lists are `git`'s options as of git
+2.47.3 and `gh`'s as of gh 2.46.0 (`-R`, `--repo`, `-X`, `-H`, `-q` and the others in `PROGRAMS` in
+`src/guard/shell.rs`); an option in neither list may or may not take a value, and rule 12 then waits
+for both readings. The same reading gives `gh` its options before the subcommand
+(`gh -R o/r pr merge 12` is refused as `gh pr merge` is).
+
+**Measured:** on 40,005 real commands from the owner's laptop sessions on 2026-12-17, the new guard
+refused 29 more than the old one and allowed none that the old one refused.
+
+**The rule for what is fixed (Decided, the owner, 2026-12-17).** A way past the guard is closed when
+a session could write it in ordinary work, or when the fix is a line or a list in code already
+there. A form that needs a deliberate construction is named in "Accepted limits" below instead.
+Behind it stand the session's token, which cannot merge, the rulesets (layer 2) and, planned for
+0.3.0's plan 3 (#96, not built yet), GitHub's block on force pushes to area branches.
 
 **Rule 11 gives one of three reasons,** by what it matched: aliases and push settings ("git aliases
 and push settings hide what a command does"); where a push goes, `git remote` included ("this
@@ -475,23 +524,70 @@ under every build user's home.
 - a link swapped between the check and the write;
 - the target of a protected directory that is a link out of its root, named directly
   (`<worktree>/.claude -> /x`, then a write to `/x/settings.json`);
-- what shell text hides: globs (`rm CLAUDE.*`), a protected path named from a folder other than the
-  repository root, a path reached through `cd`, variables, aliases defined outside the command,
-  scripts, and GraphQL or API bodies read from a file (the list in `src/guard/shell.rs`);
+- what shell text hides. The older limits: globs (`rm CLAUDE.*`), a protected path named from a
+  folder other than the repository root, a path reached through `cd`, variables elsewhere than in a
+  subcommand, aliases defined outside the command, scripts, and GraphQL or API bodies read from a
+  file (the list in `src/guard/shell.rs`). The forms below each need a deliberate construction; by
+  the rule for what is fixed (above) they are named, not closed. Each is an example made up for this
+  list:
+  1. arguments made by an expansion or braces (`git push --fo$(true)rce`, `git push origin
+     HEAD:{main,x}`, `git push $'\x2d-force'`, `git push origin $'ma\x69n'`), and a protected path
+     made by one (`CL$(true)AUDE.md`). A whole argument that is an expansion is read
+     (`git push $(echo --force)` is refused: its inside is read as a command);
+  2. a program's name made by an expansion (`$(which git) push`, `git$x push`, `az$x login`,
+     `$'\x67it' push`);
+  3. an unquoted expansion as an option's value that becomes more than one word
+     (`git -C $(echo . push) --force`): refusing it would refuse `git -C $dir status`;
+  4. a redirection's quoted target with a blank, before the subcommand, inside a quoted command
+     (`bash -c "git 2>'a b' push --force"`), and there also the first three forms of 5. A quoted
+     option value is read there (`bash -c 'git -c "x=a b" push --force'` is refused);
+  5. some forms after text that misleads the careful reading. **That text is ordinary:** a commit
+     message or a here-document with "don't" in it, or with a stray backtick, `$(` or `${`. What
+     has to be deliberate is the form after it:
+     - a redirection's quoted target with a blank, before the subcommand
+       (`git 2>"a b" push --force`);
+     - an option's value with a blank and then a subcommand that is hidden too
+       (`git -C "my dir" "push" --force`, `git -C "my dir" 2>/dev/null push --force`);
+     - a quoted value with a blank between escaped quotes
+       (`git -c x="a \"b c\" d" push --force`);
+     - an expansion with blanks in a merge path that holds more than one level of others
+       (`pulls/$(a $(b $(c) d) e)/merge`), an unpaired bracket (`pulls/$(a 'x) y')/merge`), or, for
+       `${…}`, any other (`pulls/${a:-${b} c}/merge`);
+     - only after a stray backtick, `$(` or `${`: an unquoted redirection to an expansion
+       (`echo x > $(pwd)/CLAUDE.md`, `echo x > $(echo a b)/CLAUDE.md`);
+  6. an option inside a forbidden entry (`npm --silent publish`, when `npm publish` is forbidden);
+  7. after a stray backtick in a here-document, escaped nested backticks in a redirection's
+     target, and a `case` pattern's `)` inside `$(…)` in one
+     (`echo x > $(case a in a) echo CLAUDE.md;; esac)`);
+  8. an expansion as the subcommand of `git subtree` after its `-P x`, which rule 12 reads as git's
+     own `-P`, without a value (`git subtree -P x $c origin main`);
 - commands that set a branch's upstream (`git branch -u`, `--track`, `git push -u`). They are
   allowed because sessions rely on them: the runbook's `git worktree add -b` tracks the integration
   branch. Git's default push mode will not push to a differently named upstream, and a push to the
   base or integration branch by any route is refused by its ruleset (layer 2);
 - a repository the session creates elsewhere (bare or not), with its own configuration, and pushes
   from. No text rule can follow that. The rulesets (layer 2) hold on the base and integration
-  branches and on tags; area branches are unprotected by design.
+  branches and on tags; **area branches have no ruleset behind them**: a force push there that
+  got past the guard would stand. GitHub's block on force pushes to area branches is planned for
+  0.3.0 (plan 3, #96; not built yet).
 
 **Accepted over-refusals.** The guard refuses some harmless commands, because reading the text
 cannot tell them apart:
 - `git config --get` of a refused key (`branch.main.merge`, `remote.origin.url`) is refused as well
   as setting it. Use `git rev-parse --abbrev-ref @{u}` or `git remote get-url` instead;
 - a writing command that mentions `.claude` as a plain word anywhere (`rsync --exclude=.claude`) is
-  refused.
+  refused;
+- prose or a here-document that names `git`, `gh` or `factoryctl` followed by backticks or a
+  variable (an issue's text, a script's body) is refused by rule 12. Write the file with the Write
+  tool and pass a body with `--body-file`;
+- a program's name as another command's argument, followed by a variable (`command -v git "$x"`,
+  `cp target/release/factoryctl "$dest"`);
+- `gh … --repo o/<a repository named like a program> … "$f"` is refused. Put the variable before
+  `--repo` (`gh pr view 1 "$f" --repo o/git` is allowed; checked);
+- a forbidden command's name inside `<…>` in quotes (`echo "usage: <az login>"`), or alone in
+  backticks;
+- a protected file named inside the expansion of another target
+  (`> /tmp/$(basename CLAUDE.md).out`).
 
 The repository's protected paths, the template of the session's home and the `.git` of every
 repository in the persistent folders (`.git/config` and `.git/hooks/` included) are checked again
