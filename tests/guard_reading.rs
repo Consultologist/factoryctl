@@ -1,4 +1,4 @@
-use factoryctl::guard::reading::simplified;
+use factoryctl::guard::reading::{Reading, Token, simplified};
 use std::time::{Duration, Instant};
 
 /// Compares with runs of whitespace made one space: `simplified` promises the words, not the gaps.
@@ -243,4 +243,112 @@ fn a_huge_command_is_read_in_time() {
         assert!(read.len() <= cmd.len());
         assert!(took < Duration::from_secs(2), "{unit:?} took {took:?}");
     }
+}
+
+/// The lines of a reading, gaps squeezed and what stands between its texts left out.
+fn lines(reading: &Reading) -> Vec<String> {
+    reading
+        .simplified()
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty() && l != "; ;")
+        .collect()
+}
+
+/// A reading's words, `?` before an unreadable one and `;` for the end of a command.
+fn words(reading: &Reading) -> String {
+    let words: Vec<String> = reading
+        .words()
+        .map(|token| match token {
+            Token::Word { text, unreadable } => {
+                format!("{}{text}", if unreadable { "?" } else { "" })
+            }
+            Token::End => ";".to_string(),
+        })
+        .collect();
+    words.join(" ")
+}
+
+#[test]
+fn the_inside_of_an_expansion_is_a_text_of_its_own() {
+    for (cmd, want) in [
+        ("a=$(git 2>b push)", &["git push", "a=$(git 2>b push)"][..]),
+        ("$(a $(b) c) d", &["b", "a c", "d"]),
+        ("x$(a y$(b) c) d", &["b", "a y$() c", "x$(a y$(b) c) d"]),
+        ("a <(b 2>c) > >(d)", &["b", "d", "a <(b 2>c)"]),
+        ("`a \"$(b)\"`", &["b", "a"]),
+        // Of `${…}`, what follows the name.
+        ("a ${HOME} ${#b} ${!c} ${d:-$(e)}", &["e", ":-$()", "a"]),
+    ] {
+        assert_eq!(lines(&Reading::careful(cmd)), want, "{cmd}");
+    }
+    assert_eq!(
+        lines(&Reading::careful("a '$(b)' # $(c)")),
+        ["a '$(b)' # $(c)"]
+    );
+}
+
+#[test]
+fn the_blunt_reading_knows_no_quotes() {
+    for (cmd, want) in [
+        ("a 'b 2>c d' \\e", &["a b d e"][..]),
+        ("a 'b\\\n2>c' d", &["a b2 d"]),
+        ("# a 2>b c", &["# a c"]),
+        ("a '$(b 2>c d)'", &["b d", "a"]),
+        ("cat <<'E'\nit's\nE\na 2>b c", &["cat", "its", "E", "a c"]),
+        // Where expansions do not balance, the rest is read without them.
+        ("a '$(' 2>b c $d e", &["a $( c e"]),
+        ("a '${' 2>b c", &["a ${ c"]),
+        ("a '`' 2>b c", &["a ` c"]),
+    ] {
+        assert_eq!(lines(&Reading::blunt(cmd)), want, "{cmd}");
+    }
+}
+
+#[test]
+fn words_say_whether_they_can_be_read() {
+    for (cmd, want) in [
+        ("a 2>b 'c d' e\\ f", "a c d e f ;"),
+        (
+            "a $b \"$(c \"$d\")\" e$f '$g'",
+            "c ?$d ; a ?$b ?$(c $d) ?e$f $g ;",
+        ),
+        ("a; b | c # d\ne", "a ; b ; c ; e ;"),
+        (
+            "{a,b,$c} {d} e{f,} g{1..2} {}",
+            "?a b ?$c {d} ?e{f,} ?g{1..2} {} ;",
+        ),
+        ("a 'b", "a ; ;"),
+    ] {
+        assert_eq!(words(&Reading::careful(cmd)), want, "{cmd}");
+    }
+    assert_eq!(words(&Reading::blunt("a 'b $c'")), "a b ?$c ;");
+    assert_eq!(words(&Reading::blunt("a $(b")), "a ?$ ; b ;");
+}
+
+/// The bound is far over what a linear scan takes unoptimized, and far under what any other does.
+#[test]
+fn a_huge_command_is_read_in_time_both_ways() {
+    let size = 4 * 1024 * 1024;
+    let mut cmds: Vec<String> = ["$(", "\"", "`$(", "{a[$(", ">$(", "`a` "]
+        .iter()
+        .map(|unit| unit.repeat(size / unit.len()))
+        .collect();
+    let deep = size / "$(a )".len();
+    cmds.push("$(a ".repeat(deep) + &")".repeat(deep));
+    std::thread::scope(|threads| {
+        for cmd in &cmds {
+            threads.spawn(move || {
+                for read in [Reading::careful, Reading::blunt] {
+                    let started = Instant::now();
+                    let reading = read(cmd);
+                    reading.simplified();
+                    reading.words().count();
+                    let took = started.elapsed();
+                    let start = cmd.get(..8).unwrap_or_default();
+                    assert!(took < Duration::from_secs(60), "{start:?} took {took:?}");
+                }
+            });
+        }
+    });
 }

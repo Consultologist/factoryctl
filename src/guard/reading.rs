@@ -1,4 +1,4 @@
-//! A second reading of a shell command, for the guard's shell-text rules: the command without
+//! Other readings of a shell command, for the guard's shell-text rules: the command without
 //! what can stand between its words and hide them from a pattern. `git 2>/dev/null push`,
 //! `git $(true) push` and `{git,push}` all run `git push`.
 //!
@@ -26,56 +26,202 @@
 /// comparison (`[[ a > b ]]`, `((a > b))`).
 ///
 /// Its limits: it does not look inside what it keeps, so a redirection in
-/// `x=$(git 2>/dev/null push)` or `<(…)` is still there. An apostrophe in a here-document's body
-/// can leave all that follows as written. The `)` of a `case` pattern inside `$(…)` is taken for
-/// the end of the expansion, so what follows it can be misread or left as written. A line
-/// continuation inside an operator or between a `$` and its bracket is not joined.
+/// `x=$(git 2>/dev/null push)` or `<(…)` is still there ([`Reading`] reads those insides too). An
+/// apostrophe in a here-document's body can leave all that follows as written. The `)` of a `case`
+/// pattern inside `$(…)` is taken for the end of the expansion, so what follows it can be misread
+/// or left as written. A line continuation inside an operator or between a `$` and its bracket is
+/// not joined. The blunt [`Reading`] covers these.
 pub fn simplified(cmd: &str) -> String {
-    let mut out = String::with_capacity(cmd.len());
-    let mut at = 0;
-    while at < cmd.len() {
-        match step(cmd, at, &mut out) {
-            Some(next) => at = next,
-            None => {
-                out.push_str(cmd.get(at..).unwrap_or(cmd));
-                break;
-            }
+    simplify(cmd, How::Careful)
+}
+
+/// How much of bash's quoting a scan follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// Quotes, comments and expansions.
+    Careful,
+    /// Expansions only: the text has no quotes or backslashes left, and a `#` is nothing special.
+    Blunt,
+    /// Not even expansions, for the rest of a blunt text from where they do not balance.
+    Flat,
+}
+
+/// A command split into the texts that are commands of their own: the inside of each expansion,
+/// inner ones first, then the command itself. An inside has only the brackets of the expansions in
+/// it, so no text is in two insides and the work stays linear.
+///
+/// The careful one follows quotes and comments, and can be misled about where they end. The blunt
+/// one follows neither, so nothing can hide behind a quote or a here-document, but ordinary prose
+/// looks like commands to it.
+#[derive(Debug)]
+pub struct Reading {
+    texts: Vec<String>,
+    how: How,
+}
+
+/// What a [`Reading`]'s words are.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Token {
+    /// A word, without its quotes and backslashes.
+    Word {
+        text: String,
+        /// It holds an expansion or a brace list, so what it says is known only to the shell.
+        unreadable: bool,
+    },
+    /// The end of a command.
+    End,
+}
+
+/// Stands between the texts of a [`Reading`]. The rules' patterns let a command's options go on
+/// over a newline and take one more word as a value, so it takes two words to end one.
+const BETWEEN: &str = "\n; ;\n";
+
+impl Reading {
+    /// `cmd` read with its quotes and comments.
+    pub fn careful(cmd: &str) -> Reading {
+        Reading {
+            texts: split(cmd.to_string(), How::Careful),
+            how: How::Careful,
+        }
+    }
+
+    /// `cmd` read without its line continuations, then without its quotes and backslashes.
+    pub fn blunt(cmd: &str) -> Reading {
+        let text = cmd.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+        Reading {
+            texts: split(text, How::Blunt),
+            how: How::Blunt,
+        }
+    }
+
+    /// Every text as [`simplified`] reads one, apart from each other.
+    pub fn simplified(&self) -> String {
+        let texts: Vec<String> = self.texts.iter().map(|t| simplify(t, self.how)).collect();
+        texts.join(BETWEEN)
+    }
+
+    /// The words of every text, without redirections and comments. A word that is a brace list
+    /// gives its parts, the first of them unreadable.
+    pub fn words(&self) -> impl Iterator<Item = Token> + '_ {
+        self.texts.iter().flat_map(|text| {
+            Pieces::new(text, self.how)
+                .flat_map(|piece| tokens(text, &piece))
+                .chain([Token::End])
+        })
+    }
+}
+
+/// `text` and the insides of its expansions. Three rounds find them all: one reads every inside
+/// but those in backticks, which the scan passes over, and no backticks can be in those. The fixed
+/// number keeps the work linear whatever the text is.
+fn split(text: String, how: How) -> Vec<String> {
+    let mut rounds = vec![vec![text]];
+    for _ in 0..2 {
+        let insides = rounds
+            .last()
+            .into_iter()
+            .flatten()
+            .flat_map(|text| insides(text, how))
+            .collect();
+        rounds.push(insides);
+    }
+    rounds.into_iter().rev().flatten().collect()
+}
+
+/// The inside of every expansion in `text`, each without the insides of those in it.
+fn insides(text: &str, how: How) -> Vec<String> {
+    let mut texts = Vec::new();
+    // Those not yet found to be in another one. An inner one comes before the one it is in.
+    let mut apart: Vec<Span> = Vec::new();
+    for (start, end) in Pieces::new(text, how).flat_map(|piece| piece.insides) {
+        let mut inner = apart.len();
+        while inner
+            .checked_sub(1)
+            .and_then(|last| apart.get(last))
+            .is_some_and(|&(s, _)| s >= start)
+        {
+            inner -= 1;
+        }
+        let mut inside = String::new();
+        let mut from = start;
+        for (s, e) in apart.split_off(inner) {
+            inside.push_str(text.get(from..s).unwrap_or_default());
+            from = e;
+        }
+        inside.push_str(text.get(from..end).unwrap_or_default());
+        texts.push(inside);
+        apart.push((start, end));
+    }
+    texts
+}
+
+/// What `piece` of `text` is to a [`Reading`]'s words.
+fn tokens(text: &str, piece: &Piece) -> Vec<Token> {
+    let word = match &piece.kind {
+        Kind::Word(word) => word,
+        Kind::Operator | Kind::Unread => return vec![Token::End],
+        Kind::Redirection | Kind::Gap | Kind::Comment => return Vec::new(),
+    };
+    let token = |start: usize, end: usize, unreadable: bool| Token::Word {
+        text: text
+            .get(start..end)
+            .unwrap_or_default()
+            .replace("\\\n", "")
+            .replace(['\'', '"', '\\'], ""),
+        unreadable,
+    };
+    match brace_parts(word, piece.start) {
+        Some(parts) => parts
+            .into_iter()
+            .enumerate()
+            .map(|(n, (start, end))| {
+                let part = text.get(start..end).unwrap_or_default();
+                token(start, end, n == 0 || part.contains(['$', '`', '{']))
+            })
+            .collect(),
+        None => vec![token(
+            piece.start,
+            piece.end,
+            word.expansion || word.has_brace_list(text),
+        )],
+    }
+}
+
+/// `text` as [`simplified`] describes.
+fn simplify(text: &str, how: How) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in Pieces::new(text, how) {
+        if write_simplified(text, &piece, how, &mut out).is_none() {
+            out.push_str(text.get(piece.start..piece.end).unwrap_or_default());
         }
     }
     out
 }
 
-/// Reads one thing at `at`, which is not inside a word: writes its reading to `out` and returns
-/// where it ends. `None`, with nothing written, when it does not balance.
-fn step(cmd: &str, at: usize, out: &mut String) -> Option<usize> {
-    let text = cmd.as_bytes();
-    if let Some(end) = redirection(text, at)? {
-        out.push(' ');
-        return Some(end);
-    }
-    let after_gap = skip_blanks(text, at);
-    if after_gap > at {
-        // A line continuation joins lines, so it reads as a blank.
-        let gap = cmd.get(at..after_gap)?;
-        out.push_str(&gap.replace("\\\n", " "));
-        return Some(after_gap);
-    }
-    if text.get(at) == Some(&b'#') {
-        let end = comment_end(text, at);
-        out.push_str(cmd.get(at..end)?);
-        return Some(end);
-    }
-    let word = scan_word(text, at)?;
-    if word.end == at {
-        // A newline or an operator: `;`, `&`, `|`, `(` or `)`.
-        out.push_str(cmd.get(at..at + 1)?);
-        return Some(at + 1);
-    }
-    if let Some(parts) = brace_parts(&word, at) {
+/// Writes the simplified reading of `piece` to `out`.
+fn write_simplified(text: &str, piece: &Piece, how: How, out: &mut String) -> Option<()> {
+    let written = text.get(piece.start..piece.end)?;
+    let word = match &piece.kind {
+        Kind::Redirection => {
+            out.push(' ');
+            return Some(());
+        }
+        Kind::Gap => {
+            // A line continuation joins lines, so it reads as a blank.
+            out.push_str(&written.replace("\\\n", " "));
+            return Some(());
+        }
+        Kind::Comment | Kind::Operator | Kind::Unread => {
+            out.push_str(written);
+            return Some(());
+        }
+        Kind::Word(word) => word,
+    };
+    if let Some(parts) = brace_parts(word, piece.start) {
         for (start, end) in parts {
             out.push(' ');
-            let part = cmd.get(start..end)?;
-            let word = scan_word(part.as_bytes(), 0)?;
+            let part = text.get(start..end)?;
+            let word = scan_word(part.as_bytes(), 0, how)?;
             if word.literal {
                 push_joined(out, part, 0, &word)?;
             }
@@ -83,9 +229,9 @@ fn step(cmd: &str, at: usize, out: &mut String) -> Option<usize> {
     } else if word.only_expansions() {
         out.push(' ');
     } else {
-        push_joined(out, cmd, at, &word)?;
+        push_joined(out, text, piece.start, word)?;
     }
-    Some(word.end)
+    Some(())
 }
 
 /// Writes `word`, which starts at `start` in `text`, without its line continuations.
@@ -99,11 +245,104 @@ fn push_joined(out: &mut String, text: &str, start: usize, word: &Word) -> Optio
     Some(())
 }
 
-/// Where the redirection at `at` ends, its target included; `Some(None)` when there is none here,
-/// and `None` when it does not balance. `at` must not be inside a word: a descriptor (`2>`,
-/// `{fd}>`) is one only as a word of its own.
-fn redirection(text: &[u8], at: usize) -> Option<Option<usize>> {
-    let operator = match redirection_operator(text, descriptor_end(text, at)) {
+/// Where something starts and ends in a text.
+type Span = (usize, usize);
+
+/// One thing between words, or a word.
+#[derive(Debug)]
+struct Piece {
+    start: usize,
+    end: usize,
+    kind: Kind,
+    /// The insides of the expansions in it, an inner one before the one it is in.
+    insides: Vec<Span>,
+}
+
+#[derive(Debug)]
+enum Kind {
+    Redirection,
+    /// Blanks and line continuations.
+    Gap,
+    Comment,
+    Word(Word),
+    /// A newline, `;`, `&`, `|`, `(` or `)`.
+    Operator,
+    /// The rest of a careful text, from a word that does not balance.
+    Unread,
+}
+
+/// A text's pieces, in order, all of it.
+struct Pieces<'a> {
+    text: &'a [u8],
+    at: usize,
+    how: How,
+}
+
+impl Pieces<'_> {
+    fn new(text: &str, how: How) -> Pieces<'_> {
+        Pieces {
+            text: text.as_bytes(),
+            at: 0,
+            how,
+        }
+    }
+}
+
+impl Iterator for Pieces<'_> {
+    type Item = Piece;
+
+    fn next(&mut self) -> Option<Piece> {
+        if self.at >= self.text.len() {
+            return None;
+        }
+        let mut piece = piece(self.text, self.at, self.how);
+        if piece.is_none() && self.how == How::Blunt {
+            self.how = How::Flat;
+            piece = self::piece(self.text, self.at, self.how);
+        }
+        let piece = piece.unwrap_or(Piece {
+            start: self.at,
+            end: self.text.len(),
+            kind: Kind::Unread,
+            insides: Vec::new(),
+        });
+        self.at = piece.end;
+        Some(piece)
+    }
+}
+
+/// The piece at `at`, which is not inside a word and not the end; `None` when it does not balance.
+fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
+    let made = |end: usize, kind: Kind, insides: Vec<Span>| Piece {
+        start: at,
+        end,
+        kind,
+        insides,
+    };
+    if let Some((end, insides)) = redirection(text, at, how)? {
+        return Some(made(end, Kind::Redirection, insides));
+    }
+    let after_gap = skip_blanks(text, at);
+    if after_gap > at {
+        return Some(made(after_gap, Kind::Gap, Vec::new()));
+    }
+    if how == How::Careful && text.get(at) == Some(&b'#') {
+        return Some(made(comment_end(text, at), Kind::Comment, Vec::new()));
+    }
+    let mut word = scan_word(text, at, how)?;
+    if word.end == at {
+        return Some(made(at + 1, Kind::Operator, Vec::new()));
+    }
+    let insides = std::mem::take(&mut word.insides);
+    Some(made(word.end, Kind::Word(word), insides))
+}
+
+/// Where the redirection at `at` ends, its target included, and the insides of the expansions in
+/// it; `Some(None)` when there is none here, and `None` when it does not balance. `at` must not be
+/// inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of its own.
+fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, Vec<Span>)>> {
+    let (descriptor, mut insides) = descriptor_end(text, at, how);
+    let operator = match redirection_operator(text, descriptor) {
         Some(end) => end,
         None => match (text.get(at), text.get(at + 1)) {
             (Some(b'&'), Some(b'>')) if text.get(at + 2) == Some(&b'>') => at + 3,
@@ -111,8 +350,9 @@ fn redirection(text: &[u8], at: usize) -> Option<Option<usize>> {
             _ => return Some(None),
         },
     };
-    let target = scan_word(text, skip_blanks(text, operator))?;
-    Some(Some(target.end))
+    let target = scan_word(text, skip_blanks(text, operator), how)?;
+    insides.extend(target.insides);
+    Some(Some((target.end, insides)))
 }
 
 /// The end of a redirection operator that starts with `<` or `>`. `<(` and `>(` are process
@@ -130,31 +370,32 @@ fn redirection_operator(text: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The end of the digits, the `{name}` or the `{name[index]}` at `at`, with the line continuations
-/// that follow it; `at` itself when there are none.
-fn descriptor_end(text: &[u8], at: usize) -> usize {
-    let end = if text.get(at) == Some(&b'{') {
+/// that follow it, and the insides of the expansions in the index; `at` itself when there are none.
+fn descriptor_end(text: &[u8], at: usize, how: How) -> (usize, Vec<Span>) {
+    let none = (at, Vec::new());
+    let (end, insides) = if text.get(at) == Some(&b'{') {
         let name = name_end(text, at + 1);
         match text.get(name) {
-            Some(b'}') if name > at + 1 => name + 1,
-            Some(b'[') if name > at + 1 => match scan_word(text, at) {
+            Some(b'}') if name > at + 1 => (name + 1, Vec::new()),
+            Some(b'[') if name > at + 1 => match scan_word(text, at, how) {
                 Some(word)
                     if text
                         .get(name..word.end)
                         .is_some_and(|index| index.ends_with(b"]}")) =>
                 {
-                    word.end
+                    (word.end, word.insides)
                 }
-                _ => at,
+                _ => none,
             },
-            _ => at,
+            _ => none,
         }
     } else {
-        skip_while(text, at, |b| b.is_ascii_digit())
+        (skip_while(text, at, |b| b.is_ascii_digit()), Vec::new())
     };
     if end == at {
-        return at;
+        return (at, insides);
     }
-    skip_continuations(text, end)
+    (skip_continuations(text, end), insides)
 }
 
 /// The end of the line continuations at `at`.
@@ -214,6 +455,9 @@ struct Word {
     text_after_braces: bool,
     /// Where each line continuation is (a backslash and its newline), outside single quotes.
     continuations: Vec<usize>,
+    /// The inside of each expansion, an inner one before the one it is in. Of `${…}` it is what
+    /// follows the variable's name. Empty ones are left out.
+    insides: Vec<Span>,
 }
 
 /// A `{`, `,` or `}` of a word.
@@ -229,6 +473,18 @@ impl Word {
     /// The word can expand to nothing, and then the command does not have it.
     fn only_expansions(&self) -> bool {
         self.expansion && !self.literal
+    }
+
+    /// There are braces that bash may make several words of, or other text: `pu{sh,}`,
+    /// `pus{h..h}`.
+    fn has_brace_list(&self, text: &str) -> bool {
+        let first = self.braces.iter().find(|b| b.byte == b'{');
+        let last = self.braces.iter().rfind(|b| b.byte == b'}');
+        let (Some(first), Some(last)) = (first, last) else {
+            return false;
+        };
+        text.get(first.at..last.at)
+            .is_some_and(|inside| inside.contains(',') || inside.contains(".."))
     }
 }
 
@@ -253,16 +509,16 @@ enum Open {
 
 /// The word at `at`, empty when a blank or an operator is there; `None` when its quotes or
 /// expansions do not balance.
-fn scan_word(text: &[u8], at: usize) -> Option<Word> {
+fn scan_word(text: &[u8], at: usize, how: How) -> Option<Word> {
     let mut word = Word::default();
-    // Innermost last.
-    let mut open: Vec<Open> = Vec::new();
+    // Innermost last, each with where its inside starts.
+    let mut open: Vec<(Open, usize)> = Vec::new();
     // Inside `$(…)`: a word of its commands has begun, so a `#` is part of it and no comment.
     let mut begun = false;
     let mut i = at;
     while let Some(&b) = text.get(i) {
         let next = text.get(i + 1).copied();
-        let inside = open.last().copied();
+        let inside = open.last().map(|&(what, _)| what);
         // Text of the word itself, not of an expansion in it. Quotes directly in the word are
         // never more than one deep.
         let own = match inside {
@@ -288,13 +544,17 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
             }
             (_, b'\\') => (2, true),
             (Some(Open::Tick), b'`') => {
-                open.pop();
+                close(text, &mut open, i, &mut word.insides);
                 (1, false)
             }
             (Some(Open::Tick), _) => (1, true),
+            (_, b'`') if how == How::Flat => {
+                word.expansion = true;
+                (1, true)
+            }
             (_, b'`') => {
                 word.expansion = true;
-                open.push(Open::Tick);
+                open.push((Open::Tick, i + 1));
                 (1, false)
             }
             (_, b'$') => match dollar(text, i, inside == Some(Open::Double)) {
@@ -303,9 +563,13 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
                     word.expansion = true;
                     (end - i, false)
                 }
+                Dollar::Opens(_) if how == How::Flat => {
+                    word.expansion = true;
+                    (1, true)
+                }
                 Dollar::Opens(what) => {
                     word.expansion |= matches!(what, Open::Paren | Open::Param);
-                    open.push(what);
+                    open.push((what, i + 2));
                     begun = false;
                     (2, false)
                 }
@@ -315,25 +579,27 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
                 (1, false)
             }
             (_, b'"') => {
-                open.push(Open::Double);
+                open.push((Open::Double, i + 1));
                 (1, false)
             }
             (Some(Open::Double), _) => (1, true),
             (_, b'\'') => {
-                open.push(Open::Single);
+                open.push((Open::Single, i + 1));
                 (1, false)
             }
             (Some(Open::Param), b'}') | (Some(Open::Paren), b')') => {
-                open.pop();
+                close(text, &mut open, i, &mut word.insides);
                 (1, false)
             }
-            (None | Some(Open::Paren | Open::Group), b'<' | b'>') if next == Some(b'(') => {
-                open.push(Open::Paren);
+            (None | Some(Open::Paren | Open::Group), b'<' | b'>')
+                if next == Some(b'(') && how != How::Flat =>
+            {
+                open.push((Open::Paren, i + 2));
                 begun = false;
                 (2, true)
             }
             (Some(Open::Paren | Open::Group), b'(') => {
-                open.push(Open::Group);
+                open.push((Open::Group, i + 1));
                 begun = false;
                 (1, false)
             }
@@ -342,7 +608,7 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
                 begun = false;
                 (1, false)
             }
-            (Some(Open::Paren | Open::Group), b'#') if !had_begun => {
+            (Some(Open::Paren | Open::Group), b'#') if !had_begun && how == How::Careful => {
                 begun = false;
                 (comment_end(text, i) - i, false)
             }
@@ -373,6 +639,21 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
     }
     word.end = i.min(text.len());
     open.is_empty().then_some(word)
+}
+
+/// Closes the innermost open expansion at `end`, and keeps its inside if there is any.
+fn close(text: &[u8], open: &mut Vec<(Open, usize)>, end: usize, insides: &mut Vec<Span>) {
+    let Some((what, mut start)) = open.pop() else {
+        return;
+    };
+    if what == Open::Param {
+        // `${HOME}` is not the bare word `HOME`, which a rule refuses.
+        let mark = skip_while(text, start, |b| matches!(b, b'#' | b'!'));
+        start = name_end(text, mark);
+    }
+    if start < end {
+        insides.push((start, end));
+    }
 }
 
 /// What a `$` starts.

@@ -5,8 +5,11 @@
 //! The guard pattern-matches text, so it can be fooled; it is not the last line
 //! (the session has no token that can merge, and the rulesets and the gate hold).
 //! Where reading the text is uncertain, the rules refuse rather than allow.
-//! Every rule reads the text twice: as written, and with quotes and backslashes
-//! removed (`"az" login`, `CLA''UDE.md`); either reading can refuse.
+//! Every rule but the last reads the text four times, and any reading can refuse:
+//! as written; with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`);
+//! and the careful and the blunt [`Reading`], without what can stand between a
+//! program and its subcommand (`git 2>/dev/null push`). Rule 12 reads the words of
+//! the last two.
 //!
 //! Known limits (the guard is not the last line, docs/06-safety.md layer 4): globs
 //! (`rm CLAUDE.*`), a protected path named relative to a folder other than the
@@ -14,6 +17,7 @@
 //! through `cd` (`cd ~ && rm .claude.json`), variables, aliases defined outside
 //! the command, scripts, and GraphQL or API bodies read from a file.
 
+use super::reading::{Reading, Token};
 use crate::config::{BuildConfig, HomeLookup};
 use crate::protected::Protected;
 use regex::Regex;
@@ -51,6 +55,53 @@ const OTHER_DIR_KEYS: &str = r"(?i:safe\.barerepository\b)";
 const ALIAS_REASON: &str = "git aliases and push settings hide what a command does";
 const PUSH_TARGET_REASON: &str = "this changes where a push goes";
 const OTHER_DIR_REASON: &str = "this points git at another configuration, home or git directory";
+/// A program whose subcommand rule 12 has to be able to read.
+#[derive(Debug)]
+struct Program {
+    name: &'static str,
+    /// The options before the subcommand whose next word is their value. After any
+    /// other option, the next word is read as the subcommand.
+    valued: &'static [&'static str],
+    /// The subcommand whose own subcommand has to be readable too.
+    group: Option<&'static str>,
+}
+const PROGRAMS: [Program; 3] = [
+    Program {
+        name: "git",
+        valued: &[
+            "-C",
+            "-c",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--config-env",
+            "--attr-source",
+        ],
+        group: Some("remote"),
+    },
+    Program {
+        name: "gh",
+        valued: &[
+            "-R",
+            "--repo",
+            "--hostname",
+            "-X",
+            "--method",
+            "-H",
+            "--header",
+            "-q",
+            "--jq",
+            "-t",
+            "--template",
+        ],
+        group: Some("pr"),
+    },
+    Program {
+        name: "factoryctl",
+        valued: &["--color"],
+        group: None,
+    },
+];
 /// The build's session socket and its runtime folder.
 pub const RUN_DIR: &str = "/run/factoryctl";
 
@@ -162,6 +213,9 @@ impl ShellRules {
             .chars()
             .filter(|c| !matches!(c, '\'' | '"' | '\\'))
             .collect();
+        let careful = Reading::careful(command);
+        let blunt = Reading::blunt(command);
+        let texts = [command, &plain, &careful.simplified(), &blunt.simplified()];
         let rules: [fn(&ShellRules, &str) -> Option<String>; 11] = [
             redirect_targets,
             writing_commands,
@@ -177,7 +231,9 @@ impl ShellRules {
         ];
         match rules
             .iter()
-            .find_map(|rule| rule(self, command).or_else(|| rule(self, &plain)))
+            .find_map(|rule| texts.iter().find_map(|text| rule(self, text)))
+            .or_else(|| unreadable_subcommand(&careful))
+            .or_else(|| unreadable_subcommand(&blunt))
         {
             Some(reason) => Err(reason),
             None => Ok(()),
@@ -286,7 +342,7 @@ impl ShellRules {
             merge: re(&format!(
                 r"\bgh{OPTS}pr{OPTS}merge\b|pulls/[^/\s]+/merge\b|repos/\S*/merges\b"
             ))?,
-            tag: re(&format!(r"{GIT}tag\b|\bgh\s+release\b"))?,
+            tag: re(&format!(r"{GIT}tag\b|\bgh{OPTS}release\b"))?,
             push: re(&format!(r"{GIT}push\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
             git_aliases: re(&git_keys(ALIAS_KEYS))?,
@@ -298,7 +354,7 @@ impl ShellRules {
                 r"{}|\bGIT_CONFIG_(?:PARAMETERS|COUNT|KEY_|GLOBAL|SYSTEM)|\bGIT_CONFIG\b|\bGIT_(?:DIR|COMMON_DIR|WORK_TREE)\b|{GIT_OPT}(?:git-dir|work-tree)\b|(?:^|[^\w${{])(?:HOME|XDG_CONFIG_HOME)\b",
                 git_keys(OTHER_DIR_KEYS)
             ))?,
-            graphql: re(r"(?s)\bgh\s+api\b.*\bgraphql\b")?,
+            graphql: re(&format!(r"(?s)\bgh{OPTS}api\b.*\bgraphql\b"))?,
             graphql_merge: re(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")?,
             graphql_refs: re(r"\b(?:updateRefs?|createRef|deleteRef)\b")?,
             // git takes a unique prefix of a long option (`--tag`, `--del`, `--mirr`).
@@ -310,7 +366,9 @@ impl ShellRules {
                 r#"\s--de[\w-]*|\s-[A-Za-z0-9]*d[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|\s--m[\w-]*|\s--pru[\w-]*|\s['"]?:\S"#,
             )?,
             branches,
-            api_refs: re(r"(?s)\bgh\s+api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh\s+api\b")?,
+            api_refs: re(&format!(
+                r"(?s)\bgh{OPTS}api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh{OPTS}api\b"
+            ))?,
             api_method: re(r#"(?i)(?:-X|--method)\s*=?\s*['"]?([A-Za-z]+)"#)?,
             api_field: re(r"(?i)\s(?:-f|--field|--raw-field|--input)")?,
             drive: re(&format!(
@@ -591,4 +649,53 @@ fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
     .iter()
     .find(|(r, _)| r.is_match(cmd))
     .map(|(_, reason)| reason.to_string())
+}
+
+/// Rule 12: a `git`, `gh` or `factoryctl` whose subcommand, or that of `gh pr` or
+/// `git remote`, holds an expansion or a brace list. Such a word can say anything,
+/// so no other rule can tell what the command does.
+///
+/// It reads the words of the careful and the blunt reading. The careful one knows
+/// where a quoted option value ends (`git -C "a b" $c`); the blunt one finds a
+/// command inside quotes (`bash -c 'git $c'`), and after anything that misleads the
+/// careful one. The simplified texts have already lost what this rule looks for.
+fn unreadable_subcommand(reading: &Reading) -> Option<String> {
+    // The program whose subcommand comes next, whether its group has been read, and
+    // whether the next word is an option's value.
+    let mut before: Option<(&Program, bool, bool)> = None;
+    for token in reading.words() {
+        let Token::Word { text, unreadable } = token else {
+            before = None;
+            continue;
+        };
+        if let Some((program, in_group, value)) = before {
+            if value || text.starts_with('-') {
+                let value = !value && program.valued.contains(&text.as_str());
+                before = Some((program, in_group, value));
+                continue;
+            }
+            if unreadable {
+                return Some(format!(
+                    "the guard cannot read which {} command this is: write the subcommand out as a plain word",
+                    program.name
+                ));
+            }
+            if !in_group && program.group == Some(text.as_str()) {
+                before = Some((program, true, false));
+                continue;
+            }
+        }
+        before = named_program(&text).map(|program| (program, false, false));
+    }
+    None
+}
+
+/// The program that `word` names at its end: `git`, `/usr/bin/git` and `x=git`, but not
+/// `x.git`, `git-foo` or the variable `$git`.
+fn named_program(word: &str) -> Option<&'static Program> {
+    PROGRAMS.iter().find(|program| {
+        word.strip_suffix(program.name).is_some_and(|before| {
+            !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
+        })
+    })
 }
