@@ -478,3 +478,41 @@ fn the_result_is_checked_against_the_intended_change() {
     check_edit(&old, &out, &Edit::Protected("x/")).unwrap();
     assert!(check_edit(&old, &out, &Edit::Protected("y/")).is_err());
 }
+
+/// The kept values keep their types and a list its order; a change that is missing is refused in
+/// words that are true of it too.
+#[test]
+fn a_changed_type_or_order_or_a_missing_change_is_refused() {
+    let old = file(r#"ids = ["00", "01"]"#, "", "extra = []");
+    let good = append_area(&old, "02").unwrap();
+    for (what, wrong) in [
+        ("type", good.replace("format = 3", "format = \"3\"")),
+        (
+            "order",
+            good.replace(r#"["00", "01", "02"]"#, r#"["01", "00", "02"]"#),
+        ),
+        (
+            "place",
+            good.replace(r#"["00", "01", "02"]"#, r#"["02", "00", "01"]"#),
+        ),
+        ("missing", old.clone()),
+    ] {
+        assert_ne!(wrong, good, "{what}");
+        let e = check_edit(&old, &wrong, &Edit::Area("02")).unwrap_err();
+        assert!(
+            e.contains("did not give exactly the change asked for"),
+            "{what}: {e}"
+        );
+    }
+}
+
+#[test]
+fn areas_that_is_no_table_is_not_called_an_inline_table() {
+    for text in ["areas = 5\n", "[[areas]]\nids = [\"00\"]\n"] {
+        let e = append_area(text, "01").unwrap_err();
+        assert!(
+            e.contains("not written as an [areas] table") && !e.contains("inline"),
+            "{e}"
+        );
+    }
+}

@@ -304,8 +304,9 @@ pub fn helper_main(build: &str, ask: &Ask) -> ExitCode {
     let uid = nix::unistd::getuid().as_raw();
     let euid = nix::unistd::geteuid().as_raw();
     let allowed = || {
-        // No other process of the driver user may trace this one: a tracer could hide its end
-        // from root, or take the lock's file from it.
+        // From here on no other process of the driver user may begin to trace this one: a tracer
+        // could hide its end from root, or take the lock's file from it. One that attached before
+        // this call stays; root's waits are bounded because of it.
         nix::sys::prctl::set_dumpable(false)
             .map_err(|e| format!("add-helper cannot keep other processes from tracing it: {e}"))?;
         if uid == 0 || euid == 0 {
@@ -474,7 +475,7 @@ fn read_answer(from: impl Read + Send + 'static) -> mpsc::Receiver<Said> {
 
 /// Runs `cmd` (which must lead its own process group, as [`drop_to`] makes it), waits at most
 /// `limit` for its answer to `ask`, and gives it back still running. On any error the child is
-/// ended, killed if need be, and reaped.
+/// ended, killed if need be, and reaped if its end is seen in time ([`end_group`]).
 pub fn hold(mut cmd: Command, ask: &Ask, limit: Duration) -> Result<Held, String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())

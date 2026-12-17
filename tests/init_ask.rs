@@ -572,6 +572,27 @@ fn range_expands() {
     assert!(out.contains("3-1"), "{out}");
 }
 
+/// An id is judged by the config's own rule, in its words.
+#[test]
+fn an_area_id_is_checked_by_the_configs_own_rule() {
+    for bad in ["-a", "a.lock", "a..b", "HEAD"] {
+        let mut a = m39();
+        a.insert("areas.ids".into(), format!("{bad}\n1, 2"));
+        let (r, out) = run_ask("m39", &script("m39", &a));
+        assert_eq!(
+            r.unwrap()
+                .get("areas.ids")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let rule = factoryctl::config::check_area_id(bad).unwrap_err();
+        assert!(out.contains(&rule), "{bad}: {out}");
+    }
+}
+
 #[test]
 fn asks_accounts_with_homes() {
     // The homes are suggested from the users, shown, and taken only with Enter; a typed home

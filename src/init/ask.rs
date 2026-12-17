@@ -778,16 +778,7 @@ fn expand_ids(s: &str) -> Result<Vec<String>, String> {
     }
     let ids: Vec<String> = s.split(',').map(|i| i.trim().to_string()).collect();
     for (i, id) in ids.iter().enumerate() {
-        if !config::valid_name(id) {
-            return Err(format!(
-                "\"{id}\" is not an area id (letters, digits and ._-, starting with a letter or digit)."
-            ));
-        }
-        if id.ends_with(".lock") || id.contains("..") || id == "HEAD" {
-            return Err(format!(
-                "\"{id}\" is refused: git renames a worktree for an id ending .lock, holding .., or equal to HEAD."
-            ));
-        }
+        config::check_area_id(id).map_err(|e| format!("{e}."))?;
         if ids[..i].contains(id) {
             return Err(format!("\"{id}\" is listed twice."));
         }

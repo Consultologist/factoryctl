@@ -256,7 +256,7 @@ pub(crate) enum GroupEnd<T> {
     /// It exited, and every reader finished: its status and the readers' results, in order.
     Done(ExitStatus, Vec<T>),
     /// The deadline passed (the child, or a reader whose pipe a grandchild holds): the group
-    /// was killed, then the child reaped.
+    /// was killed, then the child reaped, unless its end was not seen within [`REAP_WAIT`].
     TimedOut,
 }
 
@@ -264,7 +264,7 @@ pub(crate) enum GroupEnd<T> {
 /// pipe closes), all within `timeout` after `start`. The order makes a group kill safe: the
 /// child's exit is seen without reaping it (`waitid` with `WNOWAIT`), the readers are waited
 /// for, the group is killed if the deadline passed or a reader is still open, and only then is
-/// the child reaped. No group kill is ever sent after the reap.
+/// the child reaped (after a kill, within [`REAP_WAIT`]; past it, it is left). No group kill is ever sent after the reap.
 pub(crate) fn wait_group<T>(
     child: &mut Child,
     start: Instant,

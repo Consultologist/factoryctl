@@ -80,13 +80,16 @@ fn splice(text: &str, at: usize, insert: &str) -> String {
     format!("{}{insert}{}", &text[..at], &text[at..])
 }
 
-/// The `[section]` table; a section written as an inline table, or missing, is refused by name.
+/// The `[section]` table; a section written any other way, or missing, is refused by name.
 fn section_table<'a>(doc: &'a Parsed<'_>, section: &str, key: &str) -> Result<&'a Table, String> {
     match doc.as_table().get(section) {
         Some(Item::Table(t)) => Ok(t),
-        Some(_) => Err(format!(
+        Some(Item::Value(Value::InlineTable(_))) => Err(format!(
             "{key}: [{section}] is written as an inline table, which this command cannot edit; \
              edit the file by hand"
+        )),
+        Some(_) => Err(format!(
+            "{key}: {section} is not written as an [{section}] table; correct the file by hand"
         )),
         None => Err(format!("{key}: the config has no [{section}] table")),
     }
@@ -379,7 +382,9 @@ pub fn check_edit(old: &str, new: &str, edit: &Edit) -> Result<(), String> {
     if done && expected == new {
         Ok(())
     } else {
-        Err(format!("the edit changed more than was asked: {by_hand}"))
+        Err(format!(
+            "the edit did not give exactly the change asked for: {by_hand}"
+        ))
     }
 }
 

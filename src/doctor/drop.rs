@@ -170,7 +170,8 @@ fn paint_mark(style: Style, line: &str) -> String {
 /// Runs the driver half's child: its stdout and stderr through pipes, copied to `out` and
 /// `err` line by line (escaped, the marks painted in `style`), so it never holds a terminal.
 /// The child must lead its own process group (`drop_to`'s `setsid`). At `timeout` the group is
-/// killed and the child reaped; a grandchild holding a pipe past it is killed the same way.
+/// killed and the child reaped, unless its end is not seen soon after (`wait_group`); a
+/// grandchild holding a pipe past it is killed the same way.
 pub fn run_child(
     mut cmd: Command,
     style: Style,
