@@ -122,6 +122,43 @@ fn credentials_come_from_the_config() {
     );
 }
 
+/// The unit rendered from the converted (format 3) fixture loads the same credentials as the one
+/// rendered from the format 2 fixture's `[home] credentials`, as a set (the order is now the
+/// repositories').
+#[test]
+fn init_units_unchanged() {
+    let env = Env::new();
+    let base = env.base();
+    env.with_config(&base);
+    run(&env, &base, &healthy_users(), None).0.unwrap();
+    let svc = fs::read_to_string(service(&base)).unwrap();
+    let mut got: Vec<&str> = svc
+        .lines()
+        .filter(|l| l.starts_with("LoadCredential="))
+        .collect();
+    got.sort();
+    // The format 2 fixture's list, with each id's path under the build's credentials folder.
+    let mut before: Vec<String> = [
+        "claude-token",
+        "gh-token",
+        "signing-key",
+        "ssh-blazor",
+        "ssh-package-format",
+        "ssh-agents",
+        "ssh-provenance",
+    ]
+    .iter()
+    .map(|id| {
+        svc.lines()
+            .find(|l| l.starts_with(&format!("LoadCredential={id}:")))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("missing {id}"))
+    })
+    .collect();
+    before.sort();
+    assert_eq!(got, before);
+}
+
 #[test]
 fn unchanged_when_identical() {
     let env = Env::new();

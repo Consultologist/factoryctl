@@ -689,7 +689,8 @@ fn origin_url(real: &Path, shown: &str) -> Result<String, String> {
 }
 
 /// The `origin` of the checkout and of each content repository is the repository over the host
-/// alias `[home] deploy_keys` gives it: a session pushes through that alias's key. Read from
+/// alias its `deploy_key` gives it (`[build]`'s, or the content repository's own): a session
+/// pushes through that alias's key. Read from
 /// the repository's `.git/config` as data, never with git (see [`origin_url`]).
 fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     const NAME: &str = "remote";
@@ -699,7 +700,14 @@ fn remotes(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
         let Some((_, alias)) = cfg.home.deploy_keys.iter().find(|(n, _)| n == repo) else {
             r.fail(
                 NAME,
-                &format!("{repo} has no entry in [home] deploy_keys. Add its host alias."),
+                &format!(
+                    "{repo} has no deploy key. Set {} to its host alias.",
+                    if *repo == cfg.repository {
+                        "build.deploy_key".to_string()
+                    } else {
+                        crate::config::content_key(repo, "deploy_key")
+                    }
+                ),
             );
             continue;
         };

@@ -750,6 +750,28 @@ fn remote_of_a_content_repository_is_checked_too() {
     );
 }
 
+/// A repository with no deploy key (the loader never lets one through): the row names where a key
+/// is written, `deploy_key` with its repository, never `[home] deploy_keys`.
+#[test]
+fn remote_without_a_deploy_key_names_deploy_key() {
+    let mut w = World::new();
+    w.cfg
+        .home
+        .deploy_keys
+        .retain(|(r, _)| r != "Consultologist/consultologist-agents");
+    let (out, failed) = w.rows();
+    assert!(failed);
+    assert_fail(
+        &out,
+        "remote",
+        &["content_repositories.\"Consultologist/consultologist-agents\".deploy_key"],
+    );
+    assert!(!out.contains("[home] deploy_keys"), "{out}");
+    w.cfg.home.deploy_keys.clear();
+    let (out, _) = w.rows();
+    assert_fail(&out, "remote", &["build.deploy_key"]);
+}
+
 /// What the row cannot know from the file is a failure, naming the key.
 #[test]
 fn remote_config_failures_table() {

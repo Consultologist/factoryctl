@@ -85,7 +85,7 @@ cp "$REPO/target/release/factoryctl" "$CTX/factoryctl"
 # read-only binds: a toolchain folder (a non-dot folder) and a pre-filled package cache.
 cat >"$CTX/m39.toml" <<'EOF'
 # /etc/factoryctl/builds/m39.toml (the container test)
-format = 2
+format = 3
 
 [accounts]
 build = { user = "builder", home = "/home/builder" }
@@ -95,13 +95,17 @@ driver = { user = "driver", home = "/home/driver" }
 title = "Container test"
 repository = "example/m39"
 checkout = "/home/builder/Projects/m39"
+deploy_key = "github-m39"
 worktrees = "/home/builder/Projects/worktrees"
 base_branch = "main"
+stop_on_base_change = false
 runbook = "docs/BUILD-RUNBOOK.md"
 
 [areas]
 ids = ["00", "01"]
 issue_title_prefix = "m39, area {area}:"
+issues_by = "session"
+plans_by = "session"
 
 [labels]
 needs_decision = "needs-decision"
@@ -124,21 +128,21 @@ extra = []
 [guard]
 forbid_commands = []
 plugins = []
+skills_refused = []
 
 [sessions]
 max_sessions = 8
 wait_minutes = 60
 limit_wait_hours = 192
 claude_args = []
+stop_on_skill_choice = false
 
 [home]
-credentials = ["claude-token", "gh-token", "signing-key", "ssh-github-m39", "ssh-github-Repo.x"]
-deploy_keys = { "example/m39" = "github-m39", "example/Repo.x" = "github-Repo.x" }
 binds = ["/home/builder/Projects"]
 read_only_binds = { "/home/builder/ms-playwright" = "/opt/ms-playwright" }
 
 [content_repositories]
-"example/Repo.x" = "/home/builder/Projects/Repo.x"
+"example/Repo.x" = { checkout = "/home/builder/Projects/Repo.x", deploy_key = "github-Repo.x" }
 
 [notify]
 method = "none"

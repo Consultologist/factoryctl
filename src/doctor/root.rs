@@ -967,8 +967,8 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     for id in ids {
         if !valid_credential_id(&id) {
             problems.push(format!(
-                "the config lists the credential {id}, which is not one factoryctl writes. Correct \
-                 [home] credentials in the build's config."
+                "the config lists the credential {id}, which is not one factoryctl writes. This is a \
+                 bug in factoryctl: the credentials are worked out from the deploy keys. Report it."
             ));
             continue;
         }
@@ -1030,8 +1030,9 @@ fn credential_files(sys: &Sys, cfg: &BuildConfig, r: &mut Report) {
     extra.sort();
     let extra_line = (!extra.is_empty()).then(|| {
         format!(
-            "{dir} holds {}, which [home] credentials in the build's config does not list, so \
-             {unit} does not load them. Remove them, or list them in the config.",
+            "{dir} holds {}, which the build's deploy keys do not call for, so \
+             {unit} does not load them. Remove them, or add the repository with its deploy_key to \
+             the build's config.",
             extra.join(", ")
         )
     });
