@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::config::FolderLinks;
-use crate::github::Gh;
-use crate::github::history::{Place, place_on};
+use crate::github::history::{LINE_COMMITS, Line, Place, on_first_parent_line, place_on};
+use crate::github::{Gh, GhError};
 use crate::protected::{Pattern, Protected};
 
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
@@ -25,20 +25,24 @@ pub use tree::{commit_tree, tree_of};
 pub enum Checked {
     /// The base branch's newest commit, with the folder links accepted.
     Current { links: Vec<String> },
-    /// An older commit of the base branch, `head`, and nothing else: only behind. `links` are
-    /// the folder links accepted.
+    /// An older commit the base branch itself pointed at, `head`, and nothing else: only behind.
+    /// `links` are the folder links accepted.
     Behind { head: String, links: Vec<String> },
 }
 
 /// Why the tamper check did not pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TamperFailure {
-    /// GitHub's tree of the branch could not be read (an error, or an answer that is
-    /// truncated or malformed): nothing was compared. Tried again, then `github_error`.
+    /// GitHub's tree of the branch's newest commit could not be read (an error, or an answer that
+    /// is truncated or malformed): nothing was compared. Tried again, then `github_error`.
     Read(String),
-    /// GitHub could not be reached, or was busy (0.2.0, Task 15): nothing was compared. Tried
-    /// again, then waited out within the area's cap.
+    /// The same read, when GitHub could not be reached, or was busy (0.2.0, Task 15): nothing was
+    /// compared. Tried again, then waited out within the area's cap.
     Unreachable(String),
+    /// The checkout differs from the branch's newest commit, and GitHub failed before it could be
+    /// told whether it is only behind. `why` says both, and names the differences. Tried again,
+    /// then waited out when `waits` (as `Unreachable`), else `github_error` (as `Read`).
+    Undecided { why: String, waits: bool },
     /// The checkout differs from GitHub, or cannot be read: `tamper`.
     Problems(Vec<String>),
 }
@@ -158,14 +162,21 @@ fn any_depth_under<'a>(protected: &'a Protected, path: &str) -> Option<&'a Patte
 /// checkout is the one problem.
 ///
 /// A checkout that differs from the branch's newest commit may be only behind it (#72, #93):
-/// [`Checked::Behind`], when the commit its `.git` names ([`head_hint`], never trusted) is in the
-/// branch's history on GitHub, is not the newest, and **the whole comparison passes against that
-/// commit's tree on GitHub**. Anything else is the newest commit's differences; GitHub failing on
-/// the way is a failed read, as ever.
+/// [`Checked::Behind`], when the commit its `.git` names ([`head_hint`], never trusted) is on the
+/// branch's first-parent line on GitHub ([`on_first_parent_line`]), is not the newest, and **the
+/// whole comparison passes against that commit's tree on GitHub**. Anything else is the newest
+/// commit's differences; GitHub failing on the way is [`TamperFailure::Undecided`].
 ///
-/// So a session that moved `HEAD` back to an older commit of the base branch and checked it out
-/// cleanly is `Behind` too, with that commit's protected files: each of them is the owner's own,
-/// and bringing the checkout up to date replaces them.
+/// Being in the branch's history is not enough: a session can change a protected file in one
+/// commit of its area branch and put it back in the next. The gate sees the pull request's net
+/// files only, and once merged that commit is in the history for good. The first-parent line holds
+/// only the commits the branch itself pointed at.
+///
+/// So a session that moved `HEAD` back to such a commit and checked it out cleanly is `Behind`
+/// too, with the protected files the base branch had then; bringing the checkout up to date
+/// replaces them. What is left: integration commits brought into the base branch by a rebase are
+/// each on the line, a session's among them. No session starts on a checkout that is behind, so
+/// the next update undoes such a change, without it being reported.
 ///
 /// Every symbolic link in the checkout must be GitHub's, except one at an unprotected path that
 /// leads to an unprotected regular file in the checkout, or one under `/usr` or `/opt`, and,
@@ -205,29 +216,48 @@ pub fn tamper_check(
         Ok(links) => return Ok(Checked::Current { links }),
         Err(problems) => problems,
     };
-    let changed = || TamperFailure::Problems(problems);
     let Some(head) = head_hint(root) else {
-        return Err(changed());
+        return Err(TamperFailure::Problems(problems));
     };
-    let newest = head_commit(branch, &answer).map_err(TamperFailure::Read)?;
+    let undecided = |(e, waits): (String, bool)| TamperFailure::Undecided {
+        why: format!(
+            "the checkout differs from {branch}'s newest commit on GitHub, and whether it is only \
+             behind could not be read: {e}. What differs: {}",
+            problems.join("; ")
+        ),
+        waits,
+    };
+    let placed = |e: GhError| {
+        undecided((
+            format!("cannot tell where commit {head} stands on {branch}: {e}"),
+            e.kind.waits(),
+        ))
+    };
+    let newest = head_commit(branch, &answer).map_err(|e| undecided((e, false)))?;
     if head == newest {
-        return Err(changed());
+        return Err(TamperFailure::Problems(problems));
     }
     // The branch's newest commit by its id, not the branch by its name: the commit whose tree was
     // compared, and no tag of the same name can stand in for it.
-    match place_on(gh, repo, &head, &newest) {
-        Ok(Place::Behind) => {}
-        Ok(Place::Same | Place::NotOn) => return Err(changed()),
-        Err(e) => {
-            let waits = e.kind.waits();
-            let why = format!("cannot tell where commit {head} stands on {branch}: {e}");
-            return Err(not_read((why, waits)));
+    if place_on(gh, repo, &head, &newest).map_err(placed)? != Place::Behind {
+        return Err(TamperFailure::Problems(problems));
+    }
+    match on_first_parent_line(gh, repo, &head, &newest).map_err(placed)? {
+        Line::On => {}
+        Line::Off => return Err(TamperFailure::Problems(problems)),
+        Line::TooFar => {
+            let mut problems = problems;
+            problems.push(format!(
+                "the checkout is too far behind {branch} to tell whether it is only behind: its \
+                 commit {head} was not reached in the {LINE_COMMITS} commits read"
+            ));
+            return Err(TamperFailure::Problems(problems));
         }
     }
-    let older = commit_tree(gh, repo, &head).map_err(not_read)?;
+    let older = commit_tree(gh, repo, &head).map_err(undecided)?;
     match against(&older) {
         Ok(links) => Ok(Checked::Behind { head, links }),
-        Err(_) => Err(changed()),
+        Err(_) => Err(TamperFailure::Problems(problems)),
     }
 }
 

@@ -122,8 +122,8 @@ fn libc_esrch() -> i32 {
 /// The tamper check before a session.
 pub trait Tamper {
     /// `Ok` when no session changed the checkout: current, or only behind its base branch, with
-    /// the folder links accepted; otherwise GitHub's tree could not be read, or every problem
-    /// found.
+    /// the folder links accepted; otherwise every problem found, or what could not be read from
+    /// GitHub.
     fn check(&self) -> Result<Checked, TamperFailure>;
 }
 

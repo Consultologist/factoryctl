@@ -371,6 +371,7 @@ impl Case {
             TamperFailure::Read(e) | TamperFailure::Unreachable(e) => {
                 panic!("GitHub's tree was not read: {e}")
             }
+            TamperFailure::Undecided { why, .. } => panic!("not decided: {why}"),
         })
     }
 
@@ -1407,9 +1408,20 @@ mod behind {
         c
     }
 
+    fn line_path(page: usize) -> String {
+        format!("repos/{REPO}/commits?sha={NEWEST}&per_page=100&page={page}")
+    }
+
+    /// A commit as GitHub lists it.
+    fn listed(sha: &str, parents: &[&str]) -> Value {
+        let parents: Vec<Value> = parents.iter().map(|p| json!({ "sha": p })).collect();
+        json!({ "sha": sha, "parents": parents })
+    }
+
     /// What GitHub answers: `c.tree` is the newest commit's, `old` the checkout's commit's.
     struct Answers {
         place: Result<Value, GhError>,
+        line: Result<Value, GhError>,
         commit: Result<Value, GhError>,
         old_tree: Result<Value, GhError>,
     }
@@ -1418,6 +1430,7 @@ mod behind {
         fn good(old: &[Value]) -> Answers {
             Answers {
                 place: Ok(json!({ "status": "ahead", "ahead_by": 1, "behind_by": 0 })),
+                line: Ok(json!([listed(NEWEST, &[COMMIT]), listed(COMMIT, &[])])),
                 commit: Ok(json!({ "tree": { "sha": OLD_TREE } })),
                 old_tree: Ok(json!({ "truncated": false, "tree": old })),
             }
@@ -1426,6 +1439,7 @@ mod behind {
         fn gh(self, c: &Case) -> FakeGh {
             let mut gh = c.gh();
             gh.on(Method::Get, &compare_path(), self.place);
+            gh.on(Method::Get, &line_path(1), self.line);
             gh.on(Method::Get, &commit_path(), self.commit);
             gh.on(Method::Get, &old_tree_path(), self.old_tree);
             gh
@@ -1654,6 +1668,54 @@ mod behind {
         }
     }
 
+    /// In the branch's history by a merge, but never what the branch pointed at: today's failure,
+    /// and the commit's tree is not read.
+    #[test]
+    fn head_off_the_first_parent_line_fails() {
+        let other = "b000000000000000000000000000000000000003";
+        let (c, old) = moved();
+        let gh = Answers {
+            line: Ok(json!([
+                listed(NEWEST, &[other, COMMIT]),
+                listed(COMMIT, &[other]),
+                listed(other, &[]),
+            ])),
+            ..Answers::good(&old)
+        }
+        .gh(&c);
+        stays_problems("a merged commit", &gh, &c, &[]);
+        assert_eq!(gh.calls().len(), 4);
+    }
+
+    /// Past the bound it cannot be told: today's failure, saying so.
+    #[test]
+    fn too_far_behind_fails_and_says_so() {
+        let (c, old) = moved();
+        let id = |n: usize| match n {
+            0 => NEWEST.to_string(),
+            n => format!("d{n:039}"),
+        };
+        let page = |p: usize| {
+            let items: Vec<Value> = (p * 100..(p + 1) * 100)
+                .map(|n| listed(&id(n), &[&id(n + 1)]))
+                .collect();
+            Ok(Value::Array(items))
+        };
+        let mut gh = Answers {
+            line: page(0),
+            ..Answers::good(&old)
+        }
+        .gh(&c);
+        for p in 1..10 {
+            gh.on(Method::Get, &line_path(p + 1), page(p));
+        }
+        let far = format!(
+            "the checkout is too far behind {BRANCH} to tell whether it is only behind: its \
+             commit {COMMIT} was not reached in the 1000 commits read"
+        );
+        stays_problems("too far", &gh, &c, &[far]);
+    }
+
     /// No hint, or one that is the newest commit: today's failure, and no further read.
     #[test]
     fn without_a_hint_nothing_more_is_read() {
@@ -1681,7 +1743,8 @@ mod behind {
         }
     }
 
-    /// GitHub not answering is never "changed" nor "behind": it keeps its kind.
+    /// GitHub not answering is never "changed" nor "behind": it keeps its kind, and what is known
+    /// to differ is named.
     #[test]
     fn github_failures_keep_their_kind() {
         let fails = |kind| {
@@ -1697,29 +1760,31 @@ mod behind {
             (GhErrorKind::Rejected, false),
             (GhErrorKind::Other, false),
         ] {
-            for step in ["place", "commit", "tree"] {
+            for step in ["place", "line", "commit", "tree"] {
                 let (c, old) = moved();
                 let mut a = Answers::good(&old);
                 match step {
                     "place" => a.place = fails(kind),
+                    "line" => a.line = fails(kind),
                     "commit" => a.commit = fails(kind),
                     _ => a.old_tree = fails(kind),
                 }
-                match check(&a.gh(&c), &c, REFUSE) {
-                    Err(TamperFailure::Unreachable(e)) if waits => {
-                        assert!(e.contains("down"), "{step}: {e}")
-                    }
-                    Err(TamperFailure::Read(e)) if !waits => {
-                        assert!(e.contains("down"), "{step}: {e}")
-                    }
-                    other => panic!("{step}, {kind:?}: {other:?}"),
-                }
+                let Err(TamperFailure::Undecided { why, waits: w }) = check(&a.gh(&c), &c, REFUSE)
+                else {
+                    panic!("{step}, {kind:?}: decided");
+                };
+                assert_eq!(w, waits, "{step}, {kind:?}");
+                assert!(why.contains("down"), "{step}: {why}");
+                assert!(
+                    why.contains(&format!("CLAUDE.md {DIFFERS}")),
+                    "{step}: {why}"
+                );
             }
         }
     }
 
     #[test]
-    fn odd_answers_are_read_failures() {
+    fn odd_answers_are_never_decided() {
         let (c, old) = moved();
         let good = || Answers::good(&old);
         for (name, a) in [
@@ -1738,6 +1803,13 @@ mod behind {
                 },
             ),
             (
+                "no parents",
+                Answers {
+                    line: Ok(json!([{ "sha": NEWEST }])),
+                    ..good()
+                },
+            ),
+            (
                 "truncated",
                 Answers {
                     old_tree: Ok(json!({ "truncated": true, "tree": old })),
@@ -1747,7 +1819,7 @@ mod behind {
         ] {
             let got = check(&a.gh(&c), &c, REFUSE);
             assert!(
-                matches!(got, Err(TamperFailure::Read(_))),
+                matches!(got, Err(TamperFailure::Undecided { waits: false, .. })),
                 "{name}: {got:?}"
             );
         }
@@ -1764,7 +1836,10 @@ mod behind {
             Ok(json!({ "truncated": false, "tree": c.tree })),
         );
         let got = check(&gh, &c, REFUSE);
-        assert!(matches!(got, Err(TamperFailure::Read(_))), "{got:?}");
+        assert!(
+            matches!(got, Err(TamperFailure::Undecided { waits: false, .. })),
+            "{got:?}"
+        );
     }
 
     // ---- the hint ----
@@ -1930,5 +2005,162 @@ mod behind {
         }
         let got = hint_of(|c| c.disk_file(".git/HEAD", b"ref: refs/heads/ma\xffin\n", 0o644));
         assert_eq!(got, None, "not UTF-8");
+    }
+}
+
+/// The commits the base branch itself pointed at, on real repositories: `GitHub` is worked out
+/// from a local one.
+mod first_parents {
+    use super::*;
+    use factoryctl::github::{Gh, GhErrorKind};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "user.name=x"])
+            .args(["-c", "user.email=x@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    struct GitGh(PathBuf);
+
+    impl Gh for GitGh {
+        fn call(&self, _: Method, path: &str, _: &[(&str, &str)]) -> Result<Value, GhError> {
+            let g = |a: &[&str]| git(&self.0, a);
+            let tree = |of: &str| g(&["rev-parse", &format!("{of}^{{tree}}")]);
+            let p = path.strip_prefix(&format!("repos/{REPO}/")).unwrap();
+            if let Some(b) = p.strip_prefix("branches/") {
+                return Ok(json!({ "commit": {
+                    "sha": g(&["rev-parse", b]), "commit": { "tree": { "sha": tree(b) } }
+                }}));
+            }
+            if let Some(c) = p.strip_prefix("git/commits/") {
+                return Ok(json!({ "tree": { "sha": tree(c) } }));
+            }
+            if let Some(t) = p.strip_prefix("git/trees/") {
+                let items: Vec<Value> = g(&["ls-tree", "-r", t.split('?').next().unwrap()])
+                    .lines()
+                    .map(|l| {
+                        let (about, path) = l.split_once('\t').unwrap();
+                        let f: Vec<&str> = about.split(' ').collect();
+                        json!({ "mode": f[0], "type": f[1], "sha": f[2], "path": path })
+                    })
+                    .collect();
+                return Ok(json!({ "truncated": false, "tree": items }));
+            }
+            if let Some(c) = p.strip_prefix("commits?sha=") {
+                let newest = c.strip_suffix("&per_page=100&page=1").unwrap();
+                let items: Vec<Value> = g(&["log", "--format=%H %P", newest])
+                    .lines()
+                    .map(|l| {
+                        let mut ids = l.split_whitespace();
+                        let sha = ids.next().unwrap();
+                        let parents: Vec<Value> = ids.map(|s| json!({ "sha": s })).collect();
+                        json!({ "sha": sha, "parents": parents })
+                    })
+                    .collect();
+                return Ok(Value::Array(items));
+            }
+            let c = p.strip_prefix("compare/").unwrap();
+            let (a, b) = c
+                .strip_suffix("?per_page=1")
+                .unwrap()
+                .split_once("...")
+                .unwrap();
+            let known = Command::new("git")
+                .args(["cat-file", "-e", a])
+                .current_dir(&self.0)
+                .output()
+                .unwrap();
+            if !known.status.success() {
+                return Err(GhError {
+                    status: Some(404),
+                    message: "Not Found".into(),
+                    kind: GhErrorKind::Other,
+                });
+            }
+            let n = g(&["rev-list", "--left-right", "--count", &format!("{a}...{b}")]);
+            let (behind, ahead) = n.split_once('\t').unwrap();
+            let status = match (ahead, behind) {
+                ("0", "0") => "identical",
+                ("0", _) => "behind",
+                (_, "0") => "ahead",
+                _ => "diverged",
+            };
+            Ok(json!({ "status": status, "behind_by": behind.parse::<u64>().unwrap() }))
+        }
+    }
+
+    /// A session changes a protected file in one commit of its area branch and puts it back in
+    /// the next. The gate sees only the pull request's net files, so after the merges the first
+    /// commit is in the base branch's history for good. A checkout at it was changed by a
+    /// session, and is never "behind"; one at the commit before the owner's merge is.
+    #[test]
+    fn a_sessions_merged_commit_is_not_behind() {
+        let up = tempfile::tempdir().unwrap();
+        let u = up.path();
+        let commit = |message: &str| {
+            git(u, &["add", "."]);
+            git(u, &["commit", "-qm", message]);
+            git(u, &["rev-parse", "HEAD"])
+        };
+        git(u, &["init", "-q", "-b", "main"]);
+        fs::write(u.join("CLAUDE.md"), "owner's rules\n").unwrap();
+        let before = commit("owner");
+        git(u, &["checkout", "-qb", "integration"]);
+        git(u, &["checkout", "-qb", "area"]);
+        fs::write(u.join("CLAUDE.md"), "a session's rules\n").unwrap();
+        let sessions = commit("changed");
+        fs::write(u.join("CLAUDE.md"), "owner's rules\n").unwrap();
+        fs::write(u.join("work"), "x\n").unwrap();
+        commit("put back, and the work");
+        assert_eq!(
+            git(u, &["diff", "--name-only", "integration...area"]),
+            "work"
+        );
+        git(u, &["checkout", "-q", "integration"]);
+        git(u, &["merge", "-q", "--no-ff", "-m", "the gate", "area"]);
+        fs::write(u.join("CLAUDE.md"), "owner's newer rules\n").unwrap();
+        commit("the owner, on the integration branch");
+        git(u, &["checkout", "-q", "main"]);
+        git(u, &["merge", "-q", "--no-ff", "-m", "owner", "integration"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let checkout = home.path().join("checkout");
+        git(
+            home.path(),
+            &["clone", "-q", u.to_str().unwrap(), "checkout"],
+        );
+        let gh = GitGh(u.to_path_buf());
+        let at = |commit: &str| {
+            git(&checkout, &["checkout", "-q", "-B", "main", commit]);
+            tamper_check(&gh, REPO, "main", &checkout, &m39(), REFUSE)
+        };
+        assert_eq!(at("origin/main"), Ok(Checked::Current { links: vec![] }));
+        assert_eq!(
+            at(&before),
+            Ok(Checked::Behind {
+                head: before.clone(),
+                links: vec![]
+            })
+        );
+        assert_eq!(
+            at(&sessions),
+            Err(TamperFailure::Problems(vec![
+                "CLAUDE.md differs from main on GitHub".to_string()
+            ]))
+        );
     }
 }

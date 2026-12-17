@@ -19,8 +19,8 @@ const MAX_PACKED: u64 = 16 * 1024 * 1024;
 /// says which commit to ask GitHub about. They are read as data, never through git, each folder
 /// and file opened without following a link. Anything out of the ordinary gives no hint, never
 /// an error: a `.git` that is a link or a file, a `commondir`, a reftable repository, a detached
-/// `HEAD`, a branch name git would refuse or that is not plain ASCII, a ref that is not a commit
-/// id (a loose one is then not looked up in `packed-refs`), or a file too large.
+/// `HEAD`, a branch name [`plain_name`] refuses, a ref that is not a commit id (a loose one is
+/// then not looked up in `packed-refs`), or a file too large.
 pub fn head_hint(checkout: &Path) -> Option<String> {
     let git = open_source(&checkout.join(".git")).ok()?;
     for name in ["commondir", "reftable"] {
@@ -66,8 +66,9 @@ fn one_line(content: &[u8]) -> Option<&str> {
     (!line.contains('\n')).then_some(line)
 }
 
-/// Whether `name` is a branch name git would accept, of printable ASCII only. No segment can
-/// lead out of its folder: none is empty or starts with a dot.
+/// Whether `name` is of printable ASCII without any of `~^:?*[\`, holds no `..`, and no segment of
+/// it is empty, starts with a dot or ends with `.lock`: so none can lead out of its folder. Git
+/// refuses a few more names (`@{`, a final dot), which do no harm here.
 fn plain_name(name: &str) -> bool {
     !name.contains("..")
         && name

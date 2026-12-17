@@ -924,7 +924,9 @@ fn gh_forms() {
 
 mod history {
     use factoryctl::github::fake::FakeGh;
-    use factoryctl::github::history::{Place, merge_base, place_on};
+    use factoryctl::github::history::{
+        LINE_COMMITS, Line, Place, merge_base, on_first_parent_line, place_on,
+    };
     use factoryctl::github::{GhError, GhErrorKind, Method};
     use serde_json::{Value, json};
 
@@ -1082,5 +1084,154 @@ mod history {
                 .kind
                 .waits()
         );
+    }
+
+    // ---- the first-parent line ----
+
+    /// Commit number `n`.
+    fn id(n: usize) -> String {
+        format!("{n:040x}")
+    }
+
+    fn listed(n: usize, parents: &[usize]) -> Value {
+        let parents: Vec<Value> = parents.iter().map(|p| json!({"sha": id(*p)})).collect();
+        json!({"sha": id(n), "parents": parents})
+    }
+
+    /// Commits `from` to `to` (left out), each the child of the next.
+    fn straight(from: usize, to: usize) -> Vec<Value> {
+        (from..to).map(|n| listed(n, &[n + 1])).collect()
+    }
+
+    /// Asks whether commit `n` is on the line of commit 1; with the pages read.
+    fn line(pages: &[Result<Value, GhError>], n: usize) -> (Result<Line, GhError>, usize) {
+        let mut gh = FakeGh::new();
+        for (i, page) in pages.iter().enumerate() {
+            let path = format!(
+                "repos/o/r/commits?sha={}&per_page=100&page={}",
+                id(1),
+                i + 1
+            );
+            gh.on(Method::Get, &path, page.clone());
+        }
+        let got = on_first_parent_line(&gh, "o/r", &id(n), &id(1));
+        (got, gh.calls().len())
+    }
+
+    #[test]
+    fn line_on_one_page() {
+        // 1 merges 3 into 2; 3 came from 4, and 2 and 4 from 5, the first commit.
+        let page = [Ok(json!([
+            listed(1, &[2, 3]),
+            listed(3, &[4]),
+            listed(4, &[5]),
+            listed(2, &[5]),
+            listed(5, &[]),
+        ]))];
+        for (n, want) in [
+            (1, Line::On),
+            (2, Line::On),
+            (3, Line::Off),
+            (4, Line::Off),
+            (5, Line::On),
+            (9, Line::Off),
+        ] {
+            assert_eq!(line(&page, n).0.unwrap(), want, "commit {n}");
+        }
+    }
+
+    #[test]
+    fn line_over_two_pages() {
+        let mut second = straight(101, 150);
+        second.push(listed(150, &[]));
+        let pages = [Ok(Value::Array(straight(1, 101))), Ok(Value::Array(second))];
+        for (n, want, reads) in [
+            (100, Line::On, 1),
+            // Named as a parent on the first page: no need for its own entry.
+            (101, Line::On, 1),
+            (102, Line::On, 2),
+            (150, Line::On, 2),
+            (999, Line::Off, 2),
+        ] {
+            let (got, calls) = line(&pages, n);
+            assert_eq!((got.unwrap(), calls), (want, reads), "commit {n}");
+        }
+    }
+
+    /// GitHub lists a side branch's commits among the line's: the line's next commit may be a
+    /// page away, or listed before its child.
+    #[test]
+    fn line_waits_for_a_parent_not_read_yet() {
+        let mut first = vec![listed(1, &[500, 2]), listed(501, &[])];
+        first.extend(straight(2, 100));
+        let second = json!([listed(500, &[501]), listed(100, &[501])]);
+        let pages = [Ok(Value::Array(first)), Ok(second)];
+        assert_eq!(line(&pages, 501).0.unwrap(), Line::On);
+        assert_eq!(line(&pages, 50).0.unwrap(), Line::Off);
+    }
+
+    #[test]
+    fn line_stops_at_the_bound() {
+        let pages: Vec<_> = (0..11)
+            .map(|p| Ok(Value::Array(straight(1 + p * 100, 101 + p * 100))))
+            .collect();
+        assert_eq!(LINE_COMMITS, 1000);
+        let (got, calls) = line(&pages, 1001);
+        assert_eq!((got.unwrap(), calls), (Line::On, 10));
+        let (got, calls) = line(&pages, 1002);
+        assert_eq!((got.unwrap(), calls), (Line::TooFar, 10));
+    }
+
+    #[test]
+    fn line_odd_answers_are_errors() {
+        let circle: Vec<Value> = [listed(1, &[2]), listed(2, &[1])].into();
+        for (name, page) in [
+            ("not a list", json!({"commits": []})),
+            ("empty", json!([])),
+            ("without the newest", json!([listed(2, &[])])),
+            ("no parents", json!([{"sha": id(1)}])),
+            (
+                "parents not a list",
+                json!([{"sha": id(1), "parents": id(7)}]),
+            ),
+            (
+                "a parent without its id",
+                json!([{"sha": id(1), "parents": [{}]}]),
+            ),
+            (
+                "a parent's id odd",
+                json!([{"sha": id(1), "parents": [{"sha": "main"}]}]),
+            ),
+            ("no id", json!([listed(1, &[7]), {"parents": []}])),
+            ("the list ends before the line", json!([listed(1, &[2])])),
+            ("a circle", Value::Array(circle)),
+        ] {
+            assert!(line(&[Ok(page)], 9).0.is_err(), "{name}");
+        }
+        // A whole first page without the newest commit, which comes on the second.
+        let pages = [
+            Ok(Value::Array(straight(2, 102))),
+            Ok(json!([listed(1, &[2])])),
+        ];
+        assert!(line(&pages, 2).0.is_err());
+        // A second page that does not go on.
+        let pages = [Ok(Value::Array(straight(1, 101))), Ok(json!([]))];
+        assert!(line(&pages, 999).0.is_err());
+    }
+
+    #[test]
+    fn line_failures_keep_their_kind() {
+        let first = Ok(Value::Array(straight(1, 101)));
+        for (status, kind) in [
+            (Some(502), GhErrorKind::Busy),
+            (None, GhErrorKind::Unreachable),
+            (Some(403), GhErrorKind::Rejected),
+            (Some(404), GhErrorKind::Other),
+        ] {
+            let fails = || Err(err(status, kind));
+            assert_eq!(line(&[fails()], 9).0.unwrap_err().kind, kind);
+            let got = line(&[first.clone(), fails()], 999).0;
+            assert_eq!(got.unwrap_err().kind, kind);
+        }
     }
 }

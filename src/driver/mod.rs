@@ -1585,9 +1585,10 @@ fn before_session(d: &Driver) -> Result<Vec<String>, Before> {
             }
             Err(TamperFailure::Read(e)) => (e, false),
             Err(TamperFailure::Unreachable(e)) => (e, true),
+            Err(TamperFailure::Undecided { why, waits }) => (why, waits),
         };
         let failed = || {
-            let why = format!("the tamper check could not read GitHub's tree, {tries} tries: {e}");
+            let why = format!("the tamper check could not read GitHub, {tries} tries: {e}");
             if waits {
                 Before::Outage(why)
             } else {

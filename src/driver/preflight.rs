@@ -1007,6 +1007,12 @@ fn tamper(p: &Preflight, _env: &dyn Fn(&str) -> Option<String>, problems: &mut F
              change in the checkout: check GitHub's status and the driver token, then run again.",
             cfg.base_branch
         )),
+        // Not "a GitHub error, not a change": the checkout does differ.
+        Err(TamperFailure::Undecided { why, .. }) => problems.push_transient(format!(
+            "The tamper check of {} could not be finished: {why}. Check GitHub's status and the \
+             driver token, then run again.",
+            cfg.checkout.display()
+        )),
         Err(TamperFailure::Problems(found)) => {
             let named: Vec<String> = found
                 .into_iter()

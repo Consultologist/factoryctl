@@ -1282,6 +1282,31 @@ fn tamper_read_error_is_a_github_error() {
     assert!(refusal.transient);
 }
 
+/// GitHub failed after the checkout was found to differ: still one that may clear by itself, but
+/// never called "not a change in the checkout".
+#[test]
+fn tamper_undecided_is_not_called_unchanged() {
+    for waits in [true, false] {
+        let mut w = World::new();
+        w.tamper = FakeTamper(Err(TamperFailure::Undecided {
+            why: "the checkout differs: HTTP 502. What differs: CLAUDE.md".to_string(),
+            waits,
+        }));
+        let gh = good_gh(&w.cfg, &GhOpts::default());
+        let refusal = w.run(&gh, &no_env, &FakeMeta::good()).unwrap_err();
+        named(
+            &refusal.problems,
+            &["tamper check", "HTTP 502", "CLAUDE.md"],
+        );
+        assert!(
+            !refusal.problems.iter().any(|p| p.contains("not a change")),
+            "{:#?}",
+            refusal.problems
+        );
+        assert!(refusal.transient);
+    }
+}
+
 // ---- a pending accept request (ruling R1) ----
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";

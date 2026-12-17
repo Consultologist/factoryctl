@@ -2090,6 +2090,49 @@ fn tamper_read_error_lasting_is_a_github_error() {
     assert_eq!(used(&w, "07"), 0);
 }
 
+/// GitHub failed after the checkout was found to differ: an outage is waited out, anything else
+/// is `github_error` after three tries, and neither is `tamper`.
+#[test]
+fn tamper_undecided_keeps_its_kind() {
+    let undecided = |waits| {
+        Err(TamperFailure::Undecided {
+            why: "the checkout differs: HTTP 502".into(),
+            waits,
+        })
+    };
+    let w = world(&["07"]);
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(vec![undecided(false)])),
+        ..Parts::good()
+    };
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    let (reason, detail) = owner_event(&w);
+    assert_eq!(reason, OwnerReason::GithubError);
+    assert!(detail.contains("the checkout differs"), "{detail}");
+    assert_eq!(parts.tamper.0.calls(), 3);
+    assert!(starter.calls().is_empty());
+
+    let mut w = world(&["07"]);
+    w.cfg.sessions.max_sessions = 1;
+    let mut gh = FakeGh::new();
+    issues(&mut gh, &w.cfg, vec![vec![]]);
+    let starter = FakeStarter::new();
+    starter.push_session(exited(0), &[]);
+    let mut answers: Vec<_> = (0..3).map(|_| undecided(true)).collect();
+    answers.push(Ok(current(&[])));
+    let parts = Parts {
+        tamper: FakeTamper(Scripted::new(answers)),
+        ..Parts::good()
+    };
+    run(&w, gh, &starter, &parts, None);
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(parts.tamper.0.calls(), 4);
+}
+
 /// A session that never connected is tried once more a minute later, after the process probe
 /// and the tamper check again; `wait_minutes` is not spent, and it stays one session.
 #[test]
