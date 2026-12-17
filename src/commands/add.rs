@@ -373,7 +373,15 @@ fn edit_protected(
     names: Names,
 ) -> Result<Edit, String> {
     let parsed = Pattern::parse(pattern)?;
-    if let Some(by) = Protected::for_build(cfg)?.covering(&parsed) {
+    // A folder written without its `/` names a file of that name only, so what would protect the
+    // folder is the pattern with its `/` (#90).
+    let folder = names == Names::Folder && !parsed.dir;
+    let asked = if folder {
+        Pattern::parse(&format!("{pattern}/"))?
+    } else {
+        parsed.clone()
+    };
+    if let Some(by) = Protected::for_build(cfg)?.covering(&asked) {
         let plan_of = match &cfg.areas.plans {
             Plans::ByOwner { approved, .. } => {
                 approved.iter().find(|(_, plan)| plan.path == by.text)
@@ -389,12 +397,19 @@ fn edit_protected(
         } else {
             "[protected] extra".to_string()
         };
+        // Whether it is a folder was not read, and a pattern without its `/` covers no folder.
+        let unsure = if names == Names::Unread && !parsed.dir && !by.dir {
+            " if it is a file; whether it is a folder could not be checked, and a folder is \
+             protected only when it is written with a / at its end"
+        } else {
+            ""
+        };
         return Err(format!(
-            "\"{pattern}\" is already protected by \"{}\" ({whose})",
+            "\"{pattern}\" is already protected by \"{}\" ({whose}){unsure}",
             by.text
         ));
     }
-    if names == Names::Folder {
+    if folder {
         let folder = AddCommand::Protected {
             build: cfg.name.clone(),
             pattern: format!("{pattern}/"),
@@ -417,9 +432,18 @@ fn edit_protected(
             ));
         }
     } else if names == Names::Nothing {
+        // A folder that comes later is protected only by a pattern with its `/` (#90).
+        let later = if parsed.dir {
+            "It protects the folder if it comes later.".to_string()
+        } else {
+            format!(
+                "It protects a file of that name if one comes later; a folder must be written \
+                 with a / at its end ({pattern}/)."
+            )
+        };
         shown.push(format!(
             "\"{pattern}\" matches no file on {base} or on {integration} (or {integration} does not \
-             exist yet): check its spelling. It protects the path if it comes later."
+             exist yet): check its spelling. {later}"
         ));
     } else if differ.is_empty() {
         shown.push(format!(

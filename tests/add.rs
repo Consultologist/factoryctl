@@ -878,3 +878,73 @@ fn protected_refuses_what_is_protected_already() {
         w.refuses(&protected(pattern), &differ(&[]), by);
     }
 }
+
+/// A folder named without its `/` is asked about with its `/` (#90): "spec" written by hand protects
+/// a file of that name, not the folder, so the folder is refused as any is; one already covered with
+/// its `/` stays "already protected".
+#[test]
+fn protected_folder_already_named_without_its_slash_is_not_protected() {
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\"]"));
+    w.refuses(
+        &protected("spec"),
+        &names(Names::Folder),
+        "\"spec\" is a folder: write \"spec/\". Run: sudo factoryctl add protected m39 spec/. \
+         Nothing was changed.",
+    );
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\", \"spec/\"]"));
+    w.refuses(
+        &protected("spec"),
+        &names(Names::Folder),
+        "\"spec\" is already protected by \"spec/\" ([protected] extra)",
+    );
+    // A file of that name is protected by the entry as before.
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\"]"));
+    w.refuses(
+        &protected("spec"),
+        &names(Names::Files),
+        "\"spec\" is already protected by \"spec\" ([protected] extra)",
+    );
+    // Not known to be a folder or not: said with the refusal.
+    let w = World::new(&FIXTURE.replace("extra = []", "extra = [\"spec\"]"));
+    let unread = Answer::Protected {
+        differ: vec![],
+        not_compared: Some("cannot read branch main".into()),
+        names: Names::Unread,
+    };
+    w.refuses(
+        &protected("spec"),
+        &unread,
+        "\"spec\" is already protected by \"spec\" ([protected] extra) if it is a file; whether \
+         it is a folder could not be checked, and a folder is protected only when it is written \
+         with a / at its end",
+    );
+}
+
+/// A pattern that matches nothing protects a folder that comes later only with its `/` (#90).
+#[test]
+fn protected_that_matches_nothing_says_a_folder_needs_its_slash() {
+    let w = World::new(FIXTURE);
+    let out = w.writes(
+        &protected("spce"),
+        &names(Names::Nothing),
+        &FIXTURE.replace("extra = []", "extra = [\"spce\"]"),
+    );
+    has(
+        &out,
+        &[
+            "\"spce\" matches no file on main or on m39-build (or m39-build does not exist yet): \
+           check its spelling. It protects a file of that name if one comes later; a folder must \
+           be written with a / at its end (spce/).",
+        ],
+    );
+    let w = World::new(FIXTURE);
+    let out = w.writes(
+        &protected("spce/"),
+        &names(Names::Nothing),
+        &FIXTURE.replace("extra = []", "extra = [\"spce/\"]"),
+    );
+    has(
+        &out,
+        &["check its spelling. It protects the folder if it comes later.\n"],
+    );
+}

@@ -122,7 +122,8 @@ pub enum Names {
     /// A folder, on a branch that was read, though it is written without the trailing `/`: it would
     /// match nothing in that folder.
     Folder,
-    /// Not known: a branch could not be read, and the other showed no such folder.
+    /// Not known: the base branch could not be read (the integration branch is then not read at
+    /// all), or the integration branch could not be read and the base branch showed no such folder.
     Unread,
 }
 

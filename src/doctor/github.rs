@@ -15,11 +15,15 @@ use crate::github::{Gh, GhError, Method, base64_decode, enc, get_all, parse_time
 const LIMIT_WARN_DAYS: i64 = 30;
 
 /// The GitHub section: when `gh`'s program did not pass its check, one `✗ github` line saying
-/// it was not run; else the rows.
+/// it was not run; else the rows, then those of the settings that act from 0.3.0
+/// ([`areas::rows`](super::areas::rows)).
 pub fn section(gh: &DoctorGh, cfg: &BuildConfig, now: OffsetDateTime, r: &mut Report) {
     match gh {
         DoctorGh::NotRun(why) => r.fail("github", why),
-        DoctorGh::Bounded(_) => driver_rows(gh, cfg, now, r),
+        DoctorGh::Bounded(_) => {
+            driver_rows(gh, cfg, now, r);
+            super::areas::rows(gh, cfg, r);
+        }
     }
 }
 

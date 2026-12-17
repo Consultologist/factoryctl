@@ -4,11 +4,11 @@
 //! It never moves on, merges or keeps going on doubt: an unreadable state file, a probe that
 //! cannot tell, a failed tamper check or an event it cannot write stops the run for the owner.
 
-mod area;
-mod base_change;
+pub(crate) mod area;
+pub(crate) mod base_change;
 mod failed;
 mod login;
-mod plan;
+pub(crate) mod plan;
 mod preflight;
 mod probe;
 pub mod signals;

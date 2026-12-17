@@ -122,8 +122,8 @@ pub(super) fn before_first_session(d: &Driver) -> Result<Vec<BaseChange>, Before
     }
 }
 
-/// The stop's detail, with `stop_on_base_change = true`.
-pub(super) fn stop_detail(cfg: &BuildConfig, changes: &[BaseChange]) -> String {
+/// The stop's detail, with `stop_on_base_change = true`. `doctor` says the same.
+pub(crate) fn stop_detail(cfg: &BuildConfig, changes: &[BaseChange]) -> String {
     format!(
         "protected files changed on {}, and {} does not have the changes: {}",
         cfg.base_branch,

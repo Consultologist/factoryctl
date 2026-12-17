@@ -177,15 +177,7 @@ pub fn area_pass(
     // the issues (0.3.0, #64). More than one is the owner's to settle (decision 17).
     let issue = match tried(clock, || area_issues(gh, cfg, area)) {
         Ok(found) if found.len() > 1 => {
-            return Next::NeedsOwner(
-                OwnerReason::IssueAmbiguous,
-                None,
-                format!(
-                    "issues {} all match area {area}; retitle all but one, or take the area \
-                     label off, then run again",
-                    numbers_and_creators(&found)
-                ),
-            );
+            return Next::NeedsOwner(OwnerReason::IssueAmbiguous, None, ambiguous(area, &found));
         }
         Ok(found) => match found.into_iter().next() {
             Some(issue) => issue,
@@ -223,7 +215,7 @@ pub fn area_pass(
 
     // An unbuilt area starts, and merges, only with an issue the owner created (0.3.0, #64). Asked
     // after the built check: who created its issue never decides whether an area is built.
-    if cfg.areas.issues_by == Author::Owner && !is_owner(&issue.author, &cfg.gate.owner) {
+    if cfg.areas.issues_by == Author::Owner && !owners(cfg, &issue) {
         return someone_elses(gh, clock, cfg, area, &issue);
     }
 
@@ -296,6 +288,21 @@ fn needs_decision(cfg: &BuildConfig, issue: &AreaIssue) -> Option<Next> {
     })
 }
 
+/// The stop's detail for an area that more than one issue matches (`issue_ambiguous`). `doctor` says
+/// the same.
+pub(crate) fn ambiguous(area: &str, found: &[AreaIssue]) -> String {
+    format!(
+        "issues {} all match area {area}; retitle all but one, or take the area label off, then \
+         run again",
+        numbers_and_creators(found)
+    )
+}
+
+/// Whether `issue` is one the owner created, which an unbuilt area needs with `issues_by = "owner"`.
+pub(crate) fn owners(cfg: &BuildConfig, issue: &AreaIssue) -> bool {
+    is_owner(&issue.author, &cfg.gate.owner)
+}
+
 /// What the owner's issue for `area` must have (`issues_by = "owner"`).
 fn wanted_issue(cfg: &BuildConfig, area: &str) -> String {
     format!(
@@ -305,17 +312,39 @@ fn wanted_issue(cfg: &BuildConfig, area: &str) -> String {
     )
 }
 
+/// What an area without any issue lacks (`issues_by = "owner"`). `doctor` says the same.
+pub(crate) fn no_issue_detail(cfg: &BuildConfig, area: &str) -> String {
+    format!(
+        "area {area} has no issue, and areas.issues_by is \"owner\": {} creates it, {}",
+        cfg.gate.owner,
+        wanted_issue(cfg, area)
+    )
+}
+
 /// The stop of an area without any issue (`issues_by = "owner"`).
 fn no_issue(cfg: &BuildConfig, area: &str) -> Next {
     Next::NeedsOwner(
         OwnerReason::IssueMissing,
         None,
         format!(
-            "area {area} has no issue, and areas.issues_by is \"owner\": {} creates it, {}; no \
-             session was started or counted",
-            cfg.gate.owner,
-            wanted_issue(cfg, area)
+            "{}; no session was started or counted",
+            no_issue_detail(cfg, area)
         ),
+    )
+}
+
+/// What an unbuilt area whose one issue `issue` is not the owner's lacks (`issues_by = "owner"`), and
+/// what the owner does. `doctor` says the same; the driver adds what follows from its look.
+pub(crate) fn someone_elses_detail(cfg: &BuildConfig, area: &str, issue: &AreaIssue) -> String {
+    let n = issue.number;
+    format!(
+        "area {area}'s issue #{n} was created by {}, and areas.issues_by is \"owner\": retitle \
+         #{n} or take its label {} off (closed, it would still count), then {} creates the area's \
+         issue, {}",
+        creator(issue),
+        cfg.labels.area,
+        cfg.gate.owner,
+        wanted_issue(cfg, area),
     )
 }
 
@@ -367,14 +396,8 @@ fn someone_elses(
         OwnerReason::IssueMissing,
         None,
         format!(
-            "area {area}'s issue #{n} was created by {}, and areas.issues_by is \"owner\": retitle \
-             #{n} or take its label {} off (closed, it would still count), then {} creates the \
-             area's issue, {}; as #{n} is on record, then run `factoryctl accept comments {} \
-             {area}`{work}",
-            creator(issue),
-            cfg.labels.area,
-            cfg.gate.owner,
-            wanted_issue(cfg, area),
+            "{}; as #{n} is on record, then run `factoryctl accept comments {} {area}`{work}",
+            someone_elses_detail(cfg, area, issue),
             cfg.name,
         ),
     )

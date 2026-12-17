@@ -1,6 +1,7 @@
 //! `factoryctl doctor <build>`: checks everything the build depends on. Fully as root; the
 //! driver user's half alone as the driver user; anyone else is told how to run it.
 
+pub mod areas;
 pub mod drop;
 pub mod github;
 pub mod local;
