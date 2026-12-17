@@ -5,11 +5,12 @@
 //! The guard pattern-matches text, so it can be fooled; it is not the last line
 //! (the session has no token that can merge, and the rulesets and the gate hold).
 //! Where reading the text is uncertain, the rules refuse rather than allow.
-//! Every rule but the last reads the text four times, and any reading can refuse:
+//! Every rule but the last reads the text five times, and any of them can refuse:
 //! as written; with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`);
-//! and the careful and the blunt [`Reading`], without what can stand between a
-//! program and its subcommand (`git 2>/dev/null push`). Rule 12 reads the words of
-//! the last two.
+//! the careful [`Reading`], without what can stand between a program and its
+//! subcommand (`git 2>/dev/null push`), as its words are written and with each word
+//! whole (`git -C "my dir" push`); and the blunt [`Reading`]. Rule 12 reads the words
+//! of the two readings.
 //!
 //! Known limits (the guard is not the last line, docs/06-safety.md layer 4): globs
 //! (`rm CLAUDE.*`), a protected path named relative to a folder other than the
@@ -17,7 +18,7 @@
 //! through `cd` (`cd ~ && rm .claude.json`), variables, aliases defined outside
 //! the command, scripts, and GraphQL or API bodies read from a file.
 
-use super::reading::{Reading, Token};
+use super::reading::{INNER, Reading, Token};
 use crate::config::{BuildConfig, HomeLookup};
 use crate::protected::Protected;
 use regex::Regex;
@@ -55,16 +56,19 @@ const OTHER_DIR_KEYS: &str = r"(?i:safe\.barerepository\b)";
 const ALIAS_REASON: &str = "git aliases and push settings hide what a command does";
 const PUSH_TARGET_REASON: &str = "this changes where a push goes";
 const OTHER_DIR_REASON: &str = "this points git at another configuration, home or git directory";
-/// A program whose subcommand rule 12 has to be able to read.
+/// A program whose subcommand rule 12 has to be able to read. An option in neither list
+/// may or may not take the next word as its value.
 #[derive(Debug)]
 struct Program {
     name: &'static str,
-    /// The options before the subcommand whose next word is their value. After any
-    /// other option, the next word is read as the subcommand.
+    /// The options before the subcommand whose next word is their value.
     valued: &'static [&'static str],
+    /// The options before the subcommand that have no value.
+    flags: &'static [&'static str],
     /// The subcommand whose own subcommand has to be readable too.
     group: Option<&'static str>,
 }
+/// Checked against git 2.47.3, gh 2.46.0 and this factoryctl.
 const PROGRAMS: [Program; 3] = [
     Program {
         name: "git",
@@ -76,6 +80,30 @@ const PROGRAMS: [Program; 3] = [
             "--namespace",
             "--config-env",
             "--attr-source",
+        ],
+        flags: &[
+            "-h",
+            "--help",
+            "-v",
+            "--version",
+            "--verbose",
+            "-p",
+            "--paginate",
+            "-P",
+            "--no-pager",
+            "--bare",
+            "--exec-path",
+            "--html-path",
+            "--man-path",
+            "--info-path",
+            "--no-replace-objects",
+            "--no-lazy-fetch",
+            "--no-optional-locks",
+            "--no-advice",
+            "--literal-pathspecs",
+            "--glob-pathspecs",
+            "--noglob-pathspecs",
+            "--icase-pathspecs",
         ],
         group: Some("remote"),
     },
@@ -93,12 +121,52 @@ const PROGRAMS: [Program; 3] = [
             "--jq",
             "-t",
             "--template",
+            "-b",
+            "--body",
+            "-F",
+            "--body-file",
+            "--subject",
+            "-A",
+            "--author-email",
+            "--match-head-commit",
+            "-f",
+            "--field",
+            "--raw-field",
+            "--input",
+            "--cache",
+            "-p",
+            "--preview",
+        ],
+        flags: &[
+            "-h",
+            "--help",
+            "--version",
+            "-w",
+            "--web",
+            "-i",
+            "--include",
+            "--paginate",
+            "--silent",
+            "--slurp",
+            "--verbose",
+            "--admin",
+            "--auto",
+            "--disable-auto",
+            "-d",
+            "--delete-branch",
+            "-m",
+            "--merge",
+            "-r",
+            "--rebase",
+            "-s",
+            "--squash",
         ],
         group: Some("pr"),
     },
     Program {
         name: "factoryctl",
         valued: &["--color"],
+        flags: &["-h", "--help", "-V", "--version", "--json"],
         group: None,
     },
 ];
@@ -215,7 +283,13 @@ impl ShellRules {
             .collect();
         let careful = Reading::careful(command);
         let blunt = Reading::blunt(command);
-        let texts = [command, &plain, &careful.simplified(), &blunt.simplified()];
+        let texts = [
+            command,
+            &plain,
+            &careful.simplified(),
+            &careful.simplified_whole_words(),
+            &blunt.simplified(),
+        ];
         let rules: [fn(&ShellRules, &str) -> Option<String>; 11] = [
             redirect_targets,
             writing_commands,
@@ -246,13 +320,19 @@ fn git_keys(keys: &str) -> String {
     format!(r"\bgit\b[^;&|\n]*\s(?:-c\s*|--config-env[\s=]+){keys}|{GIT}config\b[^;&|\n]*{keys}")
 }
 
-/// Each path as a regex matching it literally.
+/// A path as a regex matching it literally, its blanks also as a [`Reading`] writes them inside
+/// a word.
+fn path_pattern(path: &str) -> String {
+    regex::escape(path).replace(' ', &format!("[ {INNER}]"))
+}
+
+/// Each path as a regex, as [`path_pattern`] makes it.
 fn escaped(paths: &[PathBuf]) -> Result<Vec<String>, String> {
     paths
         .iter()
         .map(|p| {
             p.to_str()
-                .map(regex::escape)
+                .map(path_pattern)
                 .ok_or_else(|| format!("the path {p:?} is not valid UTF-8"))
         })
         .collect()
@@ -280,7 +360,7 @@ impl ShellRules {
             if mentions.iter().any(|(t, _)| *t == p.text) {
                 continue;
             }
-            let r = re(&format!("{BEFORE}{}{AFTER}", regex::escape(&p.body)))?;
+            let r = re(&format!("{BEFORE}{}{AFTER}", path_pattern(&p.body)))?;
             mentions.push((p.text.clone(), r));
         }
 
@@ -660,34 +740,129 @@ fn git_aliases_and_push_settings(re: &ShellRules, cmd: &str) -> Option<String> {
 /// command inside quotes (`bash -c 'git $c'`), and after anything that misleads the
 /// careful one. The simplified texts have already lost what this rule looks for.
 fn unreadable_subcommand(reading: &Reading) -> Option<String> {
-    // The program whose subcommand comes next, whether its group has been read, and
-    // whether the next word is an option's value.
-    let mut before: Option<(&Program, bool, bool)> = None;
+    let mut before: Option<Subcommand> = None;
     for token in reading.words() {
-        let Token::Word { text, unreadable } = token else {
+        let Token::Word {
+            text,
+            unreadable,
+            cut,
+        } = token
+        else {
             before = None;
             continue;
         };
-        if let Some((program, in_group, value)) = before {
-            if value || text.starts_with('-') {
-                let value = !value && program.valued.contains(&text.as_str());
-                before = Some((program, in_group, value));
-                continue;
-            }
-            if unreadable {
+        if let Some(mut expected) = before.take() {
+            let program = expected.program;
+            if cut || expected.reads_unreadable(&text, unreadable) {
                 return Some(format!(
                     "the guard cannot read which {} command this is: write the subcommand out as a plain word",
                     program.name
                 ));
             }
-            if !in_group && program.group == Some(text.as_str()) {
-                before = Some((program, true, false));
+            let is_value = expected.only_a_value();
+            expected.read(&text);
+            before = expected.is_open().then_some(expected);
+            if is_value {
                 continue;
             }
         }
-        before = named_program(&text).map(|program| (program, false, false));
+        if let Some(program) = named_program(&text) {
+            before = Some(Subcommand {
+                program,
+                own: Some(Next::Word),
+                of_group: None,
+            });
+        }
     }
     None
+}
+
+/// What the next word after a program can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// An option or the subcommand.
+    Word,
+    /// The value of the option before it.
+    Value,
+    /// Either: the option before it is not a known one.
+    Either,
+}
+
+/// The subcommand that rule 12 waits for after a program. An unknown option leaves two
+/// readings of what follows, so the program's own subcommand and its group's can be
+/// waited for at once.
+#[derive(Debug)]
+struct Subcommand {
+    program: &'static Program,
+    own: Option<Next>,
+    of_group: Option<Next>,
+}
+
+impl Subcommand {
+    fn is_open(&self) -> bool {
+        self.own.is_some() || self.of_group.is_some()
+    }
+
+    /// The next word is an option's value in every reading.
+    fn only_a_value(&self) -> bool {
+        [self.own, self.of_group]
+            .iter()
+            .flatten()
+            .all(|next| *next == Next::Value)
+    }
+
+    /// In some reading, `word` is a subcommand that cannot be read.
+    fn reads_unreadable(&self, word: &str, unreadable: bool) -> bool {
+        unreadable && !word.starts_with('-') && !self.only_a_value()
+    }
+
+    /// Goes on past `word`, in every reading.
+    fn read(&mut self, word: &str) {
+        let names_group =
+            self.program.group == Some(word) && matches!(self.own, Some(Next::Word | Next::Either));
+        self.own = self.own.and_then(|next| self.program.after(next, word));
+        self.of_group = self
+            .of_group
+            .and_then(|next| self.program.after(next, word));
+        if names_group {
+            self.of_group = match self.of_group {
+                None | Some(Next::Word) => Some(Next::Word),
+                Some(_) => Some(Next::Either),
+            };
+        }
+    }
+}
+
+impl Program {
+    /// What comes after `word`, which stands where `next` says; `None` after a subcommand.
+    fn after(&self, next: Next, word: &str) -> Option<Next> {
+        let is_option = word.starts_with('-');
+        match next {
+            Next::Value => Some(Next::Word),
+            Next::Word => is_option.then(|| self.after_option(word)),
+            Next::Either if is_option && self.after_option(word) != Next::Word => {
+                Some(Next::Either)
+            }
+            Next::Either => Some(Next::Word),
+        }
+    }
+
+    /// What comes after `option`.
+    fn after_option(&self, option: &str) -> Next {
+        // `-XGET`: a short option with its value joined to it.
+        let has_its_value = option.contains('=')
+            || self
+                .valued
+                .iter()
+                .any(|o| !o.starts_with("--") && option != *o && option.starts_with(o));
+        if has_its_value || self.flags.contains(&option) {
+            Next::Word
+        } else if self.valued.contains(&option) {
+            Next::Value
+        } else {
+            Next::Either
+        }
+    }
 }
 
 /// The program that `word` names at its end: `git`, `/usr/bin/git` and `x=git`, but not

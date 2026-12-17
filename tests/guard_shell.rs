@@ -826,6 +826,15 @@ fn an_unreadable_subcommand_names_its_program() {
     }
 }
 
+/// Redirection targets that start an expansion, which a reading may have stopped following.
+const TARGETS: [&str; 5] = [
+    "$(echo /dev/null)",
+    "${x:-/dev/null}",
+    "`echo /dev/null`",
+    " >(cat)",
+    "a$(echo b c)",
+];
+
 /// What can mislead a reading about where quotes, expansions and here-documents end hides
 /// nothing after it.
 #[test]
@@ -850,6 +859,9 @@ fn what_a_scan_can_misread_hides_nothing_after_it() {
         cmds.push(format!("{before}\n{push}"));
         cmds.push(format!("{before}; {push}"));
         cmds.push(format!("{before}\n# c \\\n{push}"));
+        for target in TARGETS {
+            cmds.push(format!("{before}\ngit >{target} push --force origin x"));
+        }
     }
     for (delimiter, end) in [
         ("E", "E"),
@@ -864,6 +876,9 @@ fn what_a_scan_can_misread_hides_nothing_after_it() {
             let before = format!("cat <<{delimiter}\n{body}\n{end}");
             cmds.push(format!("{before}\n{push}"));
             cmds.push(format!("{before}\ntrue; {push}"));
+            for target in TARGETS {
+                cmds.push(format!("{before}\ngit >{target} push --force origin x"));
+            }
             cmds.push(format!("{before}\n# c \\\n{push}"));
             // Something later closes what the body opened.
             cmds.push(format!("{before}\n{push}\necho ')' '}}' '`' \"'\" '\"'"));
@@ -905,5 +920,142 @@ fn commands_inside_expansions_are_read() {
         // An inside does not go on into the text after it.
         ("tag=$(git --version 2>/dev/null)", true),
         ("f=$(grep -i x CLAUDE.md); sed -n 1p CLAUDE.md", true),
+    ]);
+}
+
+/// A blank inside a word: an option's value, or a redirection's target beside a quoted program
+/// or subcommand.
+#[test]
+fn a_blank_inside_a_word_does_not_hide_the_subcommand() {
+    let mut cmds = Vec::new();
+    for value in [
+        "\"a b\"",
+        "'a b'",
+        "a\\ b",
+        "\"A: b  c\"",
+        "x=\"a b\"",
+        "\"a\tb\"",
+        "\"a\nb\"",
+        "\"a\u{a0}b\"",
+        "\"$x b\"",
+    ] {
+        for (program, rest) in [
+            ("git -c", "push --force origin x"),
+            ("git -C", "push origin main"),
+            ("git -C", "push \"a;b\" --force"),
+            ("git --no-pager -C", "tag v1"),
+            ("git -C", "add CLAUDE.md"),
+            ("gh -H", "pr merge 1"),
+            ("gh pr -b", "merge 1"),
+            ("gh -H", "release create v1"),
+            ("gh -H", "api -X DELETE repos/o/r/git/refs/heads/x"),
+            (
+                "gh -H",
+                "api graphql -f query='mutation { mergePullRequest }'",
+            ),
+            ("factoryctl --color", "run background x"),
+        ] {
+            cmds.push(format!("{program} {value} {rest}"));
+        }
+    }
+    cmds.extend(
+        [
+            "git -c \"user.name=a b\" push --force",
+            "gh -H \"a: b\" api -X DELETE repos/o/r/git/refs/heads/x",
+            "git -C \"my dir\" push --force",
+            "git -c user.name=\"A B\" push origin main",
+            "gh -H \"A: b\" pr merge 1",
+            "\"git\" 2>\"my log\" push --force",
+            "git 2>\"my log\" \"push\" --force",
+            "git >\"$d/a b\" pu\"sh\" --force",
+            "git <<<\"a b\" \"push\" origin main",
+            "\"gh\" 2>\"a b\" pr merge 1",
+            "\"factoryctl\" 2>\"a b\" run background x",
+            "git 2>\"my log\" push --force",
+            // Only the careful text with its quotes refuses this: `eval` splits the last word.
+            "eval git 2>\"a b\" push \"origin --force\"",
+        ]
+        .map(str::to_string),
+    );
+    all_refused(&cmds);
+    check_all(&[
+        ("git -C \"my dir\" status", true),
+        ("git -C \"my dir\" push origin m39-area-03", true),
+        (
+            "git -c \"user.name=A B\" commit -m \"add the tag, then push\"",
+            true,
+        ),
+        ("gh -H \"A: b\" api repos/o/r/pulls", true),
+        ("git 2>\"my log\" \"status\"", true),
+    ]);
+}
+
+/// A protected path may have a blank of its own.
+#[test]
+fn a_protected_path_with_a_blank_is_found_in_every_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m39 = fixture_build(tmp.path());
+    m39.protected_extra = vec!["docs/my dir/".into()];
+    let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
+    for cmd in [
+        "git add \"docs/my dir/x\"",
+        "git -C \"a b\" add \"docs/my dir/x\"",
+        "\"git\" 2>\"a b\" add docs/my\\ dir/x",
+    ] {
+        assert_eq!(
+            rules.check(cmd),
+            Err("docs/my dir/ is a protected path".to_string()),
+            "{cmd}"
+        );
+    }
+    assert!(rules.check("git -C \"a b\" add docs/mydir/x").is_ok());
+}
+
+/// After an option rule 12 does not know, the next word may be its value or the subcommand.
+#[test]
+fn options_with_a_value_before_an_unreadable_subcommand() {
+    let mut cmds: Vec<String> = [
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "--subject",
+        "-A",
+        "--author-email",
+        "--match-head-commit",
+        "-f",
+        "--field",
+        "--raw-field",
+        "--input",
+        "--cache",
+        "-p",
+        "--preview",
+    ]
+    .iter()
+    .map(|option| format!("gh pr {option} x $(echo merge) 1"))
+    .collect();
+    cmds.extend(
+        [
+            "git --unknown x $(echo push)",
+            "git --unknown $(echo push)",
+            "git --unknown x --other y $(echo push)",
+            "git remote --unknown x $(echo add) y z",
+            "gh --unknown x pr $(echo merge) 1",
+            "factoryctl --unknown x $(echo run) background x",
+            "git --no-pager $(echo push)",
+        ]
+        .map(str::to_string),
+    );
+    all_refused(&cmds);
+    check_all(&[
+        ("git --no-pager log \"$range\"", true),
+        ("git -p log \"$range\"", true),
+        ("git --exec-path=/x log \"$range\"", true),
+        ("git --unknown=x log \"$range\"", true),
+        ("git remote -v show \"$r\"", true),
+        ("gh pr -b \"$body\" view \"$n\"", true),
+        ("gh -XGET api \"repos/$r\"", true),
+        ("gh api --paginate \"repos/$r\"", true),
+        ("factoryctl --help \"status\"", true),
     ]);
 }

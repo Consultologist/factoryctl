@@ -32,8 +32,21 @@
 /// or left as written. A line continuation inside an operator or between a `$` and its bracket is
 /// not joined. The blunt [`Reading`] covers these.
 pub fn simplified(cmd: &str) -> String {
-    simplify(cmd, How::Careful)
+    simplify(cmd, How::Careful, Words::AsWritten)
 }
+
+/// How a simplified text has the words it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Words {
+    AsWritten,
+    /// Without quotes and backslashes, and with [`INNER`] for what would end the word without them.
+    Whole,
+}
+
+/// Stands in a word for a blank or an operator that is part of it. It is a control character, so
+/// no rule's pattern names it, and not a letter or `_`, so a name next to it still starts or ends
+/// there (`query={ mergePullRequest }`).
+pub const INNER: char = '\u{1}';
 
 /// How much of bash's quoting a scan follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +80,9 @@ pub enum Token {
         text: String,
         /// It holds an expansion or a brace list, so what it says is known only to the shell.
         unreadable: bool,
+        /// It, or the redirection it stands for, goes on into an expansion that the reading no
+        /// longer follows, so what comes next may belong to it and not to the command.
+        cut: bool,
     },
     /// The end of a command.
     End,
@@ -96,12 +112,26 @@ impl Reading {
 
     /// Every text as [`simplified`] reads one, apart from each other.
     pub fn simplified(&self) -> String {
-        let texts: Vec<String> = self.texts.iter().map(|t| simplify(t, self.how)).collect();
+        self.texts_with(Words::AsWritten)
+    }
+
+    /// The same, but each word is without its quotes and still one word to a pattern:
+    /// `git -C "my dir" "push"` has a value without a blank, and a plain `push`.
+    pub fn simplified_whole_words(&self) -> String {
+        self.texts_with(Words::Whole)
+    }
+
+    fn texts_with(&self, words: Words) -> String {
+        let texts: Vec<String> = self
+            .texts
+            .iter()
+            .map(|text| simplify(text, self.how, words))
+            .collect();
         texts.join(BETWEEN)
     }
 
-    /// The words of every text, without redirections and comments. A word that is a brace list
-    /// gives its parts, the first of them unreadable.
+    /// The words of every text, without comments, and without redirections but those that are
+    /// cut. A word that is a brace list gives its parts, the first of them unreadable.
     pub fn words(&self) -> impl Iterator<Item = Token> + '_ {
         self.texts.iter().flat_map(|text| {
             Pieces::new(text, self.how)
@@ -157,18 +187,20 @@ fn insides(text: &str, how: How) -> Vec<String> {
 
 /// What `piece` of `text` is to a [`Reading`]'s words.
 fn tokens(text: &str, piece: &Piece) -> Vec<Token> {
-    let word = match &piece.kind {
-        Kind::Word(word) => word,
-        Kind::Operator | Kind::Unread => return vec![Token::End],
-        Kind::Redirection | Kind::Gap | Kind::Comment => return Vec::new(),
-    };
-    let token = |start: usize, end: usize, unreadable: bool| Token::Word {
+    let token = |start: usize, end: usize, unreadable: bool, cut: bool| Token::Word {
         text: text
             .get(start..end)
             .unwrap_or_default()
             .replace("\\\n", "")
             .replace(['\'', '"', '\\'], ""),
         unreadable,
+        cut,
+    };
+    let word = match &piece.kind {
+        Kind::Word(word) => word,
+        Kind::Redirection { cut: true } => return vec![token(piece.start, piece.end, true, true)],
+        Kind::Operator | Kind::Unread => return vec![Token::End],
+        Kind::Redirection { cut: false } | Kind::Gap | Kind::Comment => return Vec::new(),
     };
     match brace_parts(word, piece.start) {
         Some(parts) => parts
@@ -176,22 +208,24 @@ fn tokens(text: &str, piece: &Piece) -> Vec<Token> {
             .enumerate()
             .map(|(n, (start, end))| {
                 let part = text.get(start..end).unwrap_or_default();
-                token(start, end, n == 0 || part.contains(['$', '`', '{']))
+                let unreadable = n == 0 || part.contains(['$', '`', '{']);
+                token(start, end, unreadable, word.cut)
             })
             .collect(),
         None => vec![token(
             piece.start,
             piece.end,
             word.expansion || word.has_brace_list(text),
+            word.cut,
         )],
     }
 }
 
-/// `text` as [`simplified`] describes.
-fn simplify(text: &str, how: How) -> String {
+/// `text` as [`simplified`] describes, with its words as `words` says.
+fn simplify(text: &str, how: How, words: Words) -> String {
     let mut out = String::with_capacity(text.len());
     for piece in Pieces::new(text, how) {
-        if write_simplified(text, &piece, how, &mut out).is_none() {
+        if write_simplified(text, &piece, how, words, &mut out).is_none() {
             out.push_str(text.get(piece.start..piece.end).unwrap_or_default());
         }
     }
@@ -199,10 +233,16 @@ fn simplify(text: &str, how: How) -> String {
 }
 
 /// Writes the simplified reading of `piece` to `out`.
-fn write_simplified(text: &str, piece: &Piece, how: How, out: &mut String) -> Option<()> {
+fn write_simplified(
+    text: &str,
+    piece: &Piece,
+    how: How,
+    words: Words,
+    out: &mut String,
+) -> Option<()> {
     let written = text.get(piece.start..piece.end)?;
     let word = match &piece.kind {
-        Kind::Redirection => {
+        Kind::Redirection { .. } => {
             out.push(' ');
             return Some(());
         }
@@ -223,25 +263,36 @@ fn write_simplified(text: &str, piece: &Piece, how: How, out: &mut String) -> Op
             let part = text.get(start..end)?;
             let word = scan_word(part.as_bytes(), 0, how)?;
             if word.literal {
-                push_joined(out, part, 0, &word)?;
+                push_word(out, part, 0, &word, words)?;
             }
         }
     } else if word.only_expansions() {
         out.push(' ');
     } else {
-        push_joined(out, text, piece.start, word)?;
+        push_word(out, text, piece.start, word, words)?;
     }
     Some(())
 }
 
-/// Writes `word`, which starts at `start` in `text`, without its line continuations.
-fn push_joined(out: &mut String, text: &str, start: usize, word: &Word) -> Option<()> {
+/// Writes `word`, which starts at `start` in `text`, as `words` says, without its line
+/// continuations.
+fn push_word(out: &mut String, text: &str, start: usize, word: &Word, words: Words) -> Option<()> {
+    let mut push = |piece: &str| match words {
+        Words::AsWritten => out.push_str(piece),
+        Words::Whole => out.extend(piece.chars().filter_map(|c| match c {
+            '\'' | '"' | '\\' => None,
+            ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' => Some(INNER),
+            // Every blank of the patterns' `\s`, which are more than the shell's.
+            c if c.is_whitespace() => Some(INNER),
+            c => Some(c),
+        })),
+    };
     let mut from = start;
     for &at in &word.continuations {
-        out.push_str(text.get(from..at)?);
+        push(text.get(from..at)?);
         from = at + 2;
     }
-    out.push_str(text.get(from..word.end)?);
+    push(text.get(from..word.end)?);
     Some(())
 }
 
@@ -260,7 +311,10 @@ struct Piece {
 
 #[derive(Debug)]
 enum Kind {
-    Redirection,
+    Redirection {
+        /// Its target is cut, as a [`Word`] can be, or missing.
+        cut: bool,
+    },
     /// Blanks and line continuations.
     Gap,
     Comment,
@@ -319,8 +373,8 @@ fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
         kind,
         insides,
     };
-    if let Some((end, insides)) = redirection(text, at, how)? {
-        return Some(made(end, Kind::Redirection, insides));
+    if let Some((end, cut, insides)) = redirection(text, at, how)? {
+        return Some(made(end, Kind::Redirection { cut }, insides));
     }
     let after_gap = skip_blanks(text, at);
     if after_gap > at {
@@ -337,10 +391,10 @@ fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
     Some(made(word.end, Kind::Word(word), insides))
 }
 
-/// Where the redirection at `at` ends, its target included, and the insides of the expansions in
-/// it; `Some(None)` when there is none here, and `None` when it does not balance. `at` must not be
+/// Where the redirection at `at` ends, its target included, whether that is cut, and the insides
+/// of the expansions in it; `Some(None)` when there is none here, and `None` when it does not balance. `at` must not be
 /// inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of its own.
-fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, Vec<Span>)>> {
+fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, bool, Vec<Span>)>> {
     let (descriptor, mut insides) = descriptor_end(text, at, how);
     let operator = match redirection_operator(text, descriptor) {
         Some(end) => end,
@@ -350,9 +404,13 @@ fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, Vec<Sp
             _ => return Some(None),
         },
     };
-    let target = scan_word(text, skip_blanks(text, operator), how)?;
+    let start = skip_blanks(text, operator);
+    let target = scan_word(text, start, how)?;
     insides.extend(target.insides);
-    Some(Some((target.end, insides)))
+    // No target at all: a stray backtick before it was paired with the one that starts it, or it is
+    // a process substitution, which the flat scan takes for operators.
+    let cut = target.cut || (how != How::Careful && target.end == start);
+    Some(Some((target.end, cut, insides)))
 }
 
 /// The end of a redirection operator that starts with `<` or `>`. `<(` and `>(` are process
@@ -447,6 +505,8 @@ struct Word {
     end: usize,
     /// It holds an expansion.
     expansion: bool,
+    /// An expansion starts in it that a flat scan does not follow, so where it ends is not known.
+    cut: bool,
     /// It holds text that is not an expansion, quoted or not. Empty quotes are no text.
     literal: bool,
     /// Every `{`, `,` and `}` outside quotes and expansions.
@@ -550,6 +610,7 @@ fn scan_word(text: &[u8], at: usize, how: How) -> Option<Word> {
             (Some(Open::Tick), _) => (1, true),
             (_, b'`') if how == How::Flat => {
                 word.expansion = true;
+                word.cut = true;
                 (1, true)
             }
             (_, b'`') => {
@@ -565,6 +626,7 @@ fn scan_word(text: &[u8], at: usize, how: How) -> Option<Word> {
                 }
                 Dollar::Opens(_) if how == How::Flat => {
                     word.expansion = true;
+                    word.cut = true;
                     (1, true)
                 }
                 Dollar::Opens(what) => {

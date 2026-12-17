@@ -1,4 +1,4 @@
-use factoryctl::guard::reading::{Reading, Token, simplified};
+use factoryctl::guard::reading::{INNER, Reading, Token, simplified};
 use std::time::{Duration, Instant};
 
 /// Compares with runs of whitespace made one space: `simplified` promises the words, not the gaps.
@@ -260,7 +260,9 @@ fn words(reading: &Reading) -> String {
     let words: Vec<String> = reading
         .words()
         .map(|token| match token {
-            Token::Word { text, unreadable } => {
+            Token::Word {
+                text, unreadable, ..
+            } => {
                 format!("{}{text}", if unreadable { "?" } else { "" })
             }
             Token::End => ";".to_string(),
@@ -306,6 +308,46 @@ fn the_blunt_reading_knows_no_quotes() {
 }
 
 #[test]
+fn a_whole_word_has_no_quotes_and_no_blanks() {
+    for (cmd, want) in [
+        ("a \"b c\" 'd' e\\ f", "a b~c d e~f"),
+        ("\"a\" 2>\"b c\" \"d\"", "a   d"),
+        ("a 'b\tc\nd\u{a0}e' f\u{2003}g", "a b~c~d~e f~g"),
+        ("a 'b;c&d|e(f)g<h>i`j'", "a b~c~d~e~f~g~h~i~j"),
+        ("a \"\" {b,\"c d\"} e", "a   b c~d e"),
+        ("a x\\\ny # it's", "a xy # it's"),
+    ] {
+        let got = Reading::careful(cmd).simplified_whole_words();
+        assert_eq!(got.replace(INNER, "~"), want, "{cmd}");
+    }
+}
+
+/// What the flat scan cannot follow is marked, and the text after it is still read.
+#[test]
+fn a_cut_word_or_redirection_is_marked() {
+    let cut = |cmd: &str| -> Vec<String> {
+        Reading::blunt(cmd)
+            .words()
+            .filter_map(|token| match token {
+                Token::Word {
+                    text, cut: true, ..
+                } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(cut("$( a >$(b) c"), ["$", ">$"]);
+    assert_eq!(cut("$( a 2> >(b) c"), ["$", "2> "]);
+    assert_eq!(cut("$( a >b $c"), ["$"]);
+    assert_eq!(cut("a >$(b) >c $d"), [""; 0]);
+    assert!(
+        Reading::blunt("$( a >$(b) c")
+            .simplified()
+            .ends_with("(b) c")
+    );
+}
+
+#[test]
 fn words_say_whether_they_can_be_read() {
     for (cmd, want) in [
         ("a 2>b 'c d' e\\ f", "a c d e f ;"),
@@ -343,6 +385,7 @@ fn a_huge_command_is_read_in_time_both_ways() {
                     let started = Instant::now();
                     let reading = read(cmd);
                     reading.simplified();
+                    reading.simplified_whole_words();
                     reading.words().count();
                     let took = started.elapsed();
                     let start = cmd.get(..8).unwrap_or_default();
