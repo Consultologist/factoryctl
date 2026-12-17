@@ -18,11 +18,12 @@ use crate::init::install::{
 use crate::protected::{FIXED, Pattern, Protected};
 use crate::service::{escape_controls, home::check_tool};
 use crate::setup::shell::shell_quote;
-use std::io::{IsTerminal, Write};
+use std::cell::Cell;
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Ends every refusal made here: the file is as it was.
+/// Ends every refusal: the file is as it was.
 const NOTHING: &str = "Nothing was changed.";
 
 /// The most differing files `add protected` names; the rest are counted.
@@ -122,6 +123,40 @@ pub fn may_run(cmd: &AddCommand, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The output. Once `replacing` is set, just before the file is replaced, a write that fails is
+/// dropped: it must not make a change that was made read as a refusal.
+struct Output<'a> {
+    to: &'a mut dyn Write,
+    replacing: &'a Cell<bool>,
+}
+
+impl Write for Output<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.to.write(buf) {
+            Err(e) if e.kind() != io::ErrorKind::Interrupted && self.replacing.get() => {
+                Ok(buf.len())
+            }
+            done => done,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.to.flush() {
+            Err(_) if self.replacing.get() => Ok(()),
+            done => done,
+        }
+    }
+}
+
+/// A refusal by the helper, saying once that nothing was changed.
+fn by_helper(why: String) -> String {
+    let why = why.trim_end_matches('.');
+    let why = why
+        .strip_suffix(NOTHING.trim_end_matches('.'))
+        .unwrap_or(why);
+    format!("{}. {NOTHING}", why.trim_end_matches(['.', ' ']))
+}
+
 /// The command, once [`may_run`] allowed it. The helper, and so the run lock, is held from before
 /// the config is read for the edit to the end, and dropped on every way out.
 pub fn run(
@@ -133,7 +168,7 @@ pub fn run(
     let (t, build) = (&sys.target, cmd.build());
     // Read without the lock: only to start the helper.
     let before = load_installed_build(t, build)?;
-    let held = (sys.start)(&before, &cmd.ask())?;
+    let held = (sys.start)(&before, &cmd.ask()).map_err(by_helper)?;
     no_live_session(sys.runner, build)?;
     let (old, cfg) = load_installed_text(t, build)?;
     same_source(&before, &cfg)?;
@@ -142,12 +177,21 @@ pub fn run(
     let rel = config_rel(build);
     config::parse_build(build, &edit.text, &t.base.join(&rel))
         .map_err(|e| format!("The change would make the config invalid: {e}. {NOTHING}"))?;
+    let replacing = Cell::new(false);
+    let out = &mut Output {
+        to: out,
+        replacing: &replacing,
+    };
     for line in &edit.shown {
         say(out, line)?;
     }
     let edited = Edited {
         old: &old,
-        still: &|| held.still_held(),
+        still: &|| {
+            held.still_held()?;
+            replacing.set(true);
+            Ok(())
+        },
     };
     let result = install_edit(t, &rel, &edit.text, &edited, confirm, out)?;
     if result == Installed::Written {

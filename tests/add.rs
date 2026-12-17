@@ -145,6 +145,17 @@ impl World {
         confirm: &mut Confirm,
     ) -> (Result<Installed, String>, String) {
         let mut out = Vec::new();
+        let r = self.run_to(cmd, start, confirm, &mut out);
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    fn run_to(
+        &self,
+        cmd: &AddCommand,
+        start: &dyn Fn() -> Result<Held, String>,
+        confirm: &mut Confirm,
+        out: &mut dyn std::io::Write,
+    ) -> Result<Installed, String> {
         let sys = System {
             target: Target {
                 base: self.tmp.path(),
@@ -157,8 +168,7 @@ impl World {
             },
             runner: &self.runner,
         };
-        let r = run(cmd, &sys, confirm, &mut out);
-        (r, String::from_utf8(out).unwrap())
+        run(cmd, &sys, confirm, out)
     }
 
     /// The command, the question answered with `typed`.
@@ -329,10 +339,63 @@ fn a_held_lock_is_refused_before_anything_else() {
         &|| Err("a driver of build m39 is running".into()),
         &mut Confirm::Ask(&mut Cursor::new(b"y\n".to_vec())),
     );
-    assert_eq!(r, Err("a driver of build m39 is running".into()));
+    assert_eq!(
+        r,
+        Err("a driver of build m39 is running. Nothing was changed.".into())
+    );
     assert_eq!(out, "");
     assert_eq!(w.text(), before);
     assert!(w.runner.calls().is_empty());
+}
+
+/// The helper's refusals that say so already say it once.
+#[test]
+fn a_refusal_by_the_helper_says_once_that_nothing_was_changed() {
+    for why in ["no such user. Nothing was changed", "no such user"] {
+        let w = World::new(FIXTURE);
+        let (r, _) = w.run_with(&area("14"), &|| Err(why.into()), &mut Confirm::NoTerminal);
+        assert_eq!(r, Err("no such user. Nothing was changed.".into()));
+    }
+}
+
+/// A terminal that goes away: `true` from `gone` makes every write fail.
+struct Out<'a>(&'a dyn Fn() -> bool);
+
+impl std::io::Write for Out<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match (self.0)() {
+            true => Err(std::io::ErrorKind::BrokenPipe.into()),
+            false => Ok(buf.len()),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Once the file is written, output that fails is not a refusal; before, it is.
+#[test]
+fn output_that_fails_is_a_refusal_only_before_the_file_is_written() {
+    let w = World::new(FIXTURE);
+    let written = || w.text() != FIXTURE;
+    let r = w.run_to(
+        &area("14"),
+        &|| w.helper(&Answer::Locked),
+        &mut Confirm::Ask(&mut Cursor::new(b"y\n".to_vec())),
+        &mut Out(&written),
+    );
+    assert_eq!(r, Ok(Installed::Written));
+    assert!(written());
+
+    let w = World::new(FIXTURE);
+    let r = w.run_to(
+        &area("14"),
+        &|| w.helper(&Answer::Locked),
+        &mut Confirm::Ask(&mut Cursor::new(b"y\n".to_vec())),
+        &mut Out(&|| true),
+    );
+    assert!(r.unwrap_err().contains("Cannot write to the terminal"));
+    w.untouched(FIXTURE);
 }
 
 #[test]
@@ -580,7 +643,8 @@ fn plan_refused() {
     let before = w.text();
     let why = "docs/plans/area-02.md is a symbolic link on main";
     let (r, out) = w.run(&plan("02", PLAN), &Answer::Refused(why.into()), "y\n");
-    assert_eq!((r, out.as_str()), (Err(why.to_string()), ""));
+    assert_eq!(r, Err(format!("{why}. Nothing was changed.")));
+    assert_eq!(out, "");
     w.untouched(&before);
 }
 

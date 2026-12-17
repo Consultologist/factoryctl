@@ -2829,10 +2829,11 @@ done
 # E6: while a stand-in for a driver holds the run lock.
 docker exec -d -u driver "$NAME" flock -F "$E_LOCK" sleep 300
 e_wait e_lock_held || fail "E6. the stand-in never took the lock"
+e6() { e_refused e-locked 'a driver of build m39 is running' && e_says e-locked 'Nothing was changed.' && e_no_helper; }
 for args in "area m39 03" "plan m39 01 $E_PLAN" "protected m39 other/"; do
     E_RC=0
     docker exec -i -w / "$NAME" script -qec "factoryctl add $args" /dev/null <<<y >"$WORK/e-locked.out" 2>&1 || E_RC=$?
-    check "E6. add ${args%% *} while the run lock is held: refused, the config as it was" e_refused e-locked 'a driver of build m39 is running'
+    check "E6. add ${args%% *} while the run lock is held: refused, the config as it was, no helper left" e6
 done
 say "   e-locked:"
 tr -d '\r' <"$WORK/e-locked.out" | sed 's/^/   | /'
