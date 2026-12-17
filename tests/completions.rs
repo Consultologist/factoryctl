@@ -32,6 +32,7 @@ fn completions_name_every_command() {
             !text.contains("factoryctl__subcmd__guard") && !text.contains("(guard)"),
             "{shell}"
         );
+        assert!(!text.contains("add-helper"), "{shell}");
         assert!(
             !text.contains("factoryctl,guard") && !text.contains("\"guard\""),
             "{shell}"

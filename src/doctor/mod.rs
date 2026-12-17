@@ -164,8 +164,7 @@ pub fn doctor_main(build: &str, after_root: bool, choice: ColorChoice) -> ExitCo
             now: time::OffsetDateTime::now_utc(),
             uid,
         };
-        let exe = std::env::current_exe().map_err(|e| format!("its own path is unknown: {e}"));
-        let exe = exe.and_then(|p| crate::service::home::check_tool(&p).map(|()| p));
+        let exe = drop::own_exe();
         // The child is told `--color never` and holds no terminal; its lines come back through
         // pipes, escaped, with their marks painted in this process's style.
         drop::root_then_driver(

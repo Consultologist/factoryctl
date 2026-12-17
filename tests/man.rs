@@ -22,7 +22,7 @@ fn page(dir: &tempfile::TempDir, name: &str) -> String {
 
 #[test]
 fn every_subcommand_has_a_page() {
-    let (_dir, names) = render();
+    let (dir, names) = render();
     let mut expected = vec!["factoryctl.1".to_string()];
     let top = cli::command();
     for sub in top.get_subcommands().filter(|s| !s.is_hide_set()) {
@@ -46,6 +46,8 @@ fn every_subcommand_has_a_page() {
     }
     assert!(!names.iter().any(|n| n.starts_with("factoryctl-guard")));
     assert!(!names.iter().any(|n| n.starts_with("factoryctl-session-")));
+    assert!(!names.iter().any(|n| n.starts_with("factoryctl-add-helper")));
+    assert!(!page(&dir, "factoryctl.1").contains("helper"));
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -58,9 +58,16 @@ pub fn driver_env(driver: &UserInfo) -> Vec<(String, String)> {
 /// /dev/null; stdout and stderr pipes (`run_child` copies them), so the child never holds
 /// root's terminal. The privilege drop is installed by `drop_to`.
 pub fn driver_command(exe: &Path, build: &str, color: &str, driver: &UserInfo) -> Command {
+    let mut cmd = clean_command(exe, driver);
+    cmd.args(["--color", color, "doctor", build, "--after-root"]);
+    cmd
+}
+
+/// What every child run as the driver user starts from: `exe` with [`driver_env`] as its whole
+/// environment, in the driver's home, stdin `/dev/null`, stdout and stderr pipes.
+pub fn clean_command(exe: &Path, driver: &UserInfo) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.args(["--color", color, "doctor", build, "--after-root"])
-        .env_clear()
+    cmd.env_clear()
         .envs(driver_env(driver))
         .current_dir(&driver.home)
         .stdin(Stdio::null())
@@ -206,6 +213,53 @@ fn say(d: Duration) -> String {
     }
 }
 
+/// This process's own binary, when it is safe to run as another user: root's, as every folder on
+/// its way, and not writable by group or others. `Err` is the reason.
+pub fn own_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("its own path is unknown: {e}"))?;
+    crate::service::home::check_tool(&exe)?;
+    Ok(exe)
+}
+
+/// The build's driver user and every gid it is in, when root may start a child as it: it exists,
+/// is not privileged (uid, gid or a group 0), and is in `factoryctl-drivers`. `Err` is the
+/// problem and what to do, ended with `not_run`: what was not done because of it.
+pub fn driver_account(
+    users: &dyn Users,
+    cfg: &BuildConfig,
+    not_run: &str,
+) -> Result<(UserInfo, Vec<u32>), String> {
+    let name = &cfg.driver_user;
+    let Some(driver) = users.user(name) else {
+        return Err(format!(
+            "there is no user {name}; create the driver user the build's config names. {not_run}"
+        ));
+    };
+    if driver.uid == 0 || driver.gid == 0 {
+        return Err(format!(
+            "the driver user {name} has uid/gid 0; it must be an unprivileged account. {not_run}"
+        ));
+    }
+    let Some(drivers_gid) = users.group_gid(DRIVERS_GROUP) else {
+        return Err(format!(
+            "there is no group {DRIVERS_GROUP}; create it and add {name} to it. {not_run}"
+        ));
+    };
+    let groups = users.groups_of(&driver);
+    if groups.contains(&0) {
+        return Err(format!(
+            "the driver user {name} is in the root group (gid 0); it must be an unprivileged \
+             account. {not_run}"
+        ));
+    }
+    if !groups.contains(&drivers_gid) {
+        return Err(format!(
+            "{name} is not in {DRIVERS_GROUP} (sudo usermod -aG {DRIVERS_GROUP} {name}); {not_run}"
+        ));
+    }
+    Ok((driver, groups))
+}
+
 /// The driver half, run as root: looks up the driver user and its groups, refuses a
 /// privileged driver or one outside `factoryctl-drivers`, then (when the binary passed its
 /// check, `exe`) runs `driver_command` with `drop_to` through `spawn` and folds the child's end
@@ -220,56 +274,13 @@ pub fn driver_half(
 ) {
     let name = &cfg.driver_user;
     let not_run = "the driver user's checks were not run";
-    let Some(driver) = users.user(name) else {
-        r.fail(
-            "driver half",
-            &format!(
-                "there is no user {name}; create the driver user the build's config names. \
-                 {not_run}"
-            ),
-        );
-        return;
+    let (driver, groups) = match driver_account(users, cfg, not_run) {
+        Ok(found) => found,
+        Err(problem) => {
+            r.fail("driver half", &problem);
+            return;
+        }
     };
-    if driver.uid == 0 || driver.gid == 0 {
-        r.fail(
-            "driver half",
-            &format!(
-                "the driver user {name} has uid/gid 0; it must be an unprivileged account. \
-                 {not_run}"
-            ),
-        );
-        return;
-    }
-    let Some(drivers_gid) = users.group_gid(DRIVERS_GROUP) else {
-        r.fail(
-            "driver half",
-            &format!(
-                "there is no group {DRIVERS_GROUP}; create it and add {name} to it. {not_run}"
-            ),
-        );
-        return;
-    };
-    let groups = users.groups_of(&driver);
-    if groups.contains(&0) {
-        r.fail(
-            "driver half",
-            &format!(
-                "the driver user {name} is in the root group (gid 0); it must be an \
-                 unprivileged account. {not_run}"
-            ),
-        );
-        return;
-    }
-    if !groups.contains(&drivers_gid) {
-        r.fail(
-            "driver half",
-            &format!(
-                "{name} is not in {DRIVERS_GROUP} (sudo usermod -aG {DRIVERS_GROUP} {name}); \
-                 {not_run}"
-            ),
-        );
-        return;
-    }
     r.heading(&format!(
         "factoryctl doctor {}: the driver user's checks (as {name})",
         cfg.name

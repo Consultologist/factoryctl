@@ -471,7 +471,7 @@ fn grants_checks_write(text: &str) -> bool {
 }
 
 /// Standard base64 with padding; GitHub's line breaks are skipped. Anything else is `None`.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut acc: u32 = 0;
     let mut bits = 0;

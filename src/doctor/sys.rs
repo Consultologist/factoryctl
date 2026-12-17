@@ -159,7 +159,7 @@ pub struct SystemRunner {
 /// Reads to the end, keeping the first `keep` bytes; the rest is read and dropped so the
 /// child never blocks on a full pipe. The text is sent when the pipe closes; a thread whose
 /// pipe stays open is abandoned by the caller.
-fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<String> {
+pub(crate) fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -193,7 +193,7 @@ fn kill_group(pid: u32) {
 
 /// Whether `pid`, our child, has exited, without reaping it (`WNOWAIT`): it stays a zombie, so
 /// its pid and its process group's id cannot be reused until it is reaped.
-fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
+pub(crate) fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
     use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
     let raw = i32::try_from(pid).map_err(|_| std::io::Error::other("pid out of range"))?;
     match waitid(
@@ -273,6 +273,19 @@ fn wait_group_with<T>(
     }
     let status = child.wait()?;
     Ok(GroupEnd::Done(status, got))
+}
+
+/// Ends `child`, a process group's leader: waits at most `wait` for it to exit (seen without
+/// reaping it), kills whatever is left of its group, and only then reaps it.
+pub(crate) fn end_group(child: &mut Child, wait: Duration) -> std::io::Result<ExitStatus> {
+    let start = Instant::now();
+    let pid = child.id();
+    while matches!(exited_unreaped(pid), Ok(false)) && start.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill_group(pid);
+    let _ = child.kill();
+    child.wait()
 }
 
 /// The environment a bounded child gets.
