@@ -32,9 +32,9 @@ const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,\x01])"#;
 /// What may follow a path named in shell text: end, `/`, whitespace, a quote, a
 /// shell separator, a redirection, or the end of a brace expansion.
 const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},\x01])"#;
-/// An expansion in a path, its blanks and slashes included, as a [`Reading`] writes it
-/// inside a word.
-const EXPANSION: &str = r"\$\x01\S*\x01";
+/// An expansion in a path (`$(…)`, `${…}` or `$[…]`), its blanks and slashes included,
+/// as a [`Reading`] writes it inside a word.
+const EXPANSION: &str = r"\$\x01\S*\x01|\$\{\S*\}|\$\[\S*\]";
 /// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`, `--color never`.
 const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// A long option of a git command (`--git-dir`, `--work-tree`).

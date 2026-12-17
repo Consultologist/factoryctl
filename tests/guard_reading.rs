@@ -340,6 +340,9 @@ fn a_cut_word_or_redirection_is_marked() {
     assert_eq!(cut("$( a 2> >(b) c"), ["$", "2> "]);
     assert_eq!(cut("$( a >b $c"), ["$"]);
     assert_eq!(cut("a >$(b) >c $d"), [""; 0]);
+    // Each part of a brace list is cut as it is itself, and none is left out.
+    assert_eq!(cut("$( {`a,b`,c}"), ["$", "`a", "b`"]);
+    assert_eq!(words(&Reading::blunt("$( {`a,b`,c}")), "?$ ; ?`a ?b` c ;");
     assert!(
         Reading::blunt("$( a >$(b) c")
             .simplified()

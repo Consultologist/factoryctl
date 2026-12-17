@@ -135,7 +135,7 @@ impl Reading {
     pub fn words(&self) -> impl Iterator<Item = Token> + '_ {
         self.texts.iter().flat_map(|text| {
             Pieces::new(text, self.how)
-                .flat_map(|piece| tokens(text, &piece, self.how))
+                .flat_map(|piece| tokens(text, &piece))
                 .chain([Token::End])
         })
     }
@@ -186,19 +186,15 @@ fn insides(text: &str, how: How) -> Vec<String> {
 }
 
 /// What `piece` of `text` is to a [`Reading`]'s words.
-fn tokens(text: &str, piece: &Piece, how: How) -> Vec<Token> {
+fn tokens(text: &str, piece: &Piece) -> Vec<Token> {
+    let unscanned = |start: usize, end: usize| Token::Word {
+        text: text.get(start..end).unwrap_or_default().to_string(),
+        unreadable: true,
+        cut: true,
+    };
     let word = match &piece.kind {
         Kind::Word(word) => word,
-        Kind::Redirection { cut: true } => {
-            return vec![Token::Word {
-                text: text
-                    .get(piece.start..piece.end)
-                    .unwrap_or_default()
-                    .to_string(),
-                unreadable: true,
-                cut: true,
-            }];
-        }
+        Kind::Redirection { cut: true } => return vec![unscanned(piece.start, piece.end)],
         Kind::Operator | Kind::Unread => return vec![Token::End],
         Kind::Redirection { cut: false } | Kind::Gap | Kind::Comment => return Vec::new(),
     };
@@ -213,10 +209,12 @@ fn tokens(text: &str, piece: &Piece, how: How) -> Vec<Token> {
     parts
         .into_iter()
         .enumerate()
-        .filter_map(|(n, (start, end))| {
-            let part = text.get(start..end)?;
-            let word = scan_word(part.as_bytes(), 0, how)?;
-            Some(token(part, 0, &word, n == 0))
+        .map(|(n, (start, end))| {
+            let part = text.get(start..end).unwrap_or_default();
+            match scan_word(part.as_bytes(), 0, piece.how) {
+                Some(word) => token(part, 0, &word, n == 0),
+                None => unscanned(start, end),
+            }
         })
         .collect()
 }
@@ -225,7 +223,7 @@ fn tokens(text: &str, piece: &Piece, how: How) -> Vec<Token> {
 fn simplify(text: &str, how: How, words: Words) -> String {
     let mut out = String::with_capacity(text.len());
     for piece in Pieces::new(text, how) {
-        if write_simplified(text, &piece, how, words, &mut out).is_none() {
+        if write_simplified(text, &piece, words, &mut out).is_none() {
             out.push_str(text.get(piece.start..piece.end).unwrap_or_default());
         }
     }
@@ -233,13 +231,7 @@ fn simplify(text: &str, how: How, words: Words) -> String {
 }
 
 /// Writes the simplified reading of `piece` to `out`.
-fn write_simplified(
-    text: &str,
-    piece: &Piece,
-    how: How,
-    words: Words,
-    out: &mut String,
-) -> Option<()> {
+fn write_simplified(text: &str, piece: &Piece, words: Words, out: &mut String) -> Option<()> {
     let written = text.get(piece.start..piece.end)?;
     let word = match &piece.kind {
         Kind::Redirection { .. } => {
@@ -261,7 +253,7 @@ fn write_simplified(
         for (start, end) in parts {
             out.push(' ');
             let part = text.get(start..end)?;
-            let word = scan_word(part.as_bytes(), 0, how)?;
+            let word = scan_word(part.as_bytes(), 0, piece.how)?;
             if word.literal {
                 push_word(out, part, 0, &word, words)?;
             }
@@ -331,6 +323,8 @@ struct Piece {
     start: usize,
     end: usize,
     kind: Kind,
+    /// How it was read: a blunt text's pieces are flat from where it does not balance.
+    how: How,
     /// The insides of the expansions in it, an inner one before the one it is in.
     insides: Vec<Span>,
 }
@@ -384,6 +378,7 @@ impl Iterator for Pieces<'_> {
             start: self.at,
             end: self.text.len(),
             kind: Kind::Unread,
+            how: self.how,
             insides: Vec::new(),
         });
         self.at = piece.end;
@@ -397,6 +392,7 @@ fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
         start: at,
         end,
         kind,
+        how,
         insides,
     };
     if let Some((end, cut, insides)) = redirection(text, at, how)? {
@@ -437,7 +433,10 @@ fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, bool, 
     // No target at all: a stray backtick before it was paired with the one that starts it, or it is
     // a process substitution, which the flat scan takes for operators. Or it is the end of a
     // `<command>` in ordinary text, which hides nothing.
-    let no_target = how != How::Careful && target.end == start && !closes_bracket(text, at);
+    let rest = text.get(start..).unwrap_or_default();
+    let substitution = rest.starts_with(b"<(") || rest.starts_with(b">(");
+    let no_target =
+        how != How::Careful && target.end == start && (substitution || !closes_bracket(text, at));
     let cut = target.cut || no_target;
     Some(Some((target.end, cut, insides)))
 }

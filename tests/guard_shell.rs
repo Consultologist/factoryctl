@@ -1207,5 +1207,40 @@ fn a_merge_path_does_not_go_on_over_a_blank() {
             "gh api -X POST \"repos/$(gh repo view --json name)/merges\"",
             false,
         ),
+        (
+            "gh pr create --body \"repos/o/r/pulls/${n} is open, now/merge and rebases/merges\"",
+            true,
+        ),
+    ]);
+    let mut cmds = Vec::new();
+    for number in [
+        "${n% *}",
+        "${n:-1 }",
+        "${line%% *}",
+        "${line##* }",
+        "${PR:?PR is not set}",
+        "${a[@]: -1}",
+        "${n// /}",
+        "$[n + 1]",
+        "$((n + 1))",
+    ] {
+        cmds.push(format!("gh api -X PUT \"repos/o/r/pulls/{number}/merge\""));
+        cmds.push(format!("gh api -X POST \"repos/{number}/merges\""));
+    }
+    all_refused(&cmds);
+}
+
+/// After text that the readings cannot follow, what they do not scan is refused, not left out.
+#[test]
+fn what_the_flat_scan_cannot_read_is_refused() {
+    check_all(&[
+        // The first part of the list is one backtick and some text.
+        (
+            "cat <<'E'\na $( b\nE\ngit {`printf,push`,--force} origin x",
+            false,
+        ),
+        ("cat <<'E'\na ` b\nE\ngit <a> <(echo b) push --force", false),
+        ("cat <<'E'\na ` b\nE\ngit <a> >(cat) push --force", false),
+        ("cat <<'E'\na ` b\nE\necho \"git <a> <b>\"", true),
     ]);
 }
