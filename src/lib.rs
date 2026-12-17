@@ -14,6 +14,7 @@ pub mod claude_version;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod config_edit;
 pub mod doctor;
 pub mod driver;
 pub mod events;

@@ -21,6 +21,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 # The doctor's root half: gpg reads the signing key with a fresh 0700 home, removed after.
 tempfile = "3"
+toml_edit = { version = "0.24", default-features = false, features = ["parse", "display"] }
 
 [features]
 # Test-only: `evaluate` panics on an event whose tool_name is "__panic__", so the binary
