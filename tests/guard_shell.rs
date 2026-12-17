@@ -73,6 +73,7 @@ fn table() {
         ("/usr/bin/factoryctl stop clear m39", false),
         ("factoryctl grant sessions m39 07 --count 9", false),
         ("factoryctl accept config m39", false),
+        ("factoryctl accept plan m39 07", false),
         ("factoryctl stage config m39", false),
         ("factoryctl add area x 1", false),
         ("sudo /usr/bin/factoryctl add plan x 1 p.md", false),

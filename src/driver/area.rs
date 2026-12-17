@@ -19,6 +19,7 @@ use crate::github::area::{
 use crate::github::writes::mark_built;
 use crate::github::{Gh, GhError, Method};
 use crate::protected::Protected;
+use crate::state::StatePaths;
 use crate::state::comments::AreaRecord;
 
 /// How many times each of `area_pass`'s own lookups is tried before the owner is needed.
@@ -158,7 +159,8 @@ fn marking_failed(e: &GhError, issue: u64, pr: u64, merge_sha: String, head_sha:
 
 /// One pass over `area`. `record` is what the driver knows of the owner's comments on the
 /// area's issue (the look just before this pass saved it): the gate merges only when every owner
-/// comment is the same as one marked read there.
+/// comment is the same as one marked read there. `paths` is the driver's state, which says whether a
+/// session read the area's approved plan.
 pub fn area_pass(
     gh: &dyn Gh,
     clock: &dyn Clock,
@@ -166,6 +168,7 @@ pub fn area_pass(
     protected: &Protected,
     area: &str,
     record: &AreaRecord,
+    paths: &StatePaths,
 ) -> Next {
     // 1. no issue yet: the runbook's first session creates it, as in M39. More than one is the
     // owner's to settle (decision 17).
@@ -232,7 +235,7 @@ pub fn area_pass(
     };
 
     // 5. the gate.
-    match run_gate(gh, clock, cfg, protected, area, record) {
+    match run_gate(gh, clock, cfg, protected, area, record, paths) {
         GateOutcome::Merged {
             pr,
             merge_sha,

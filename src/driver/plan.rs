@@ -134,7 +134,16 @@ fn read_approved(cfg: &BuildConfig, area: &str, plan: &ApprovedPlan) -> Result<S
         Err(e) => return Err((OwnerReason::Config, format!("{what} cannot be read: {e}"))),
     };
     let found = sha256_hex(&bytes);
+    let text = String::from_utf8(bytes);
     if found != plan.sha256 {
+        // `add plan` would refuse it.
+        if text.is_err() {
+            return Err(mismatch(format!(
+                "has SHA-256 {found}, and the config approves {}; it is not UTF-8 either. Save it as \
+                 UTF-8 text on {base} first, then approve that",
+                plan.sha256
+            )));
+        }
         return Err(mismatch(format!(
             "has SHA-256 {found}, and the config approves {}. To approve it as it is on {base}: \
              `{}`",
@@ -142,7 +151,7 @@ fn read_approved(cfg: &BuildConfig, area: &str, plan: &ApprovedPlan) -> Result<S
             add_line("add plan", &cfg.name, &[area, &plan.path])
         )));
     }
-    String::from_utf8(bytes).map_err(|_| {
+    text.map_err(|_| {
         mismatch(format!(
             "(SHA-256 {found}, as the config approves) is not UTF-8. Save it as UTF-8 text on \
              {base} first, then approve that"
@@ -255,6 +264,14 @@ pub(super) fn give(
         Ok(was)
     };
     Ok(record().map_err(|e| format!("the plan given to the session cannot be recorded: {e}")))
+}
+
+/// Records that a session which finished read the plan `sha256` of `area`.
+pub(super) fn mark_read(paths: &StatePaths, area: &str, sha256: &str) -> Result<(), StateError> {
+    let mut record = PlansRecord::load(paths)?;
+    let now = record.area(area).after_reading(sha256);
+    record.areas.insert(area.to_string(), now);
+    record.save(paths)
 }
 
 /// Puts back `area`'s record as [`give`] found it, for a session that is not counted after all: the

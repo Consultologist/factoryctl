@@ -3,6 +3,7 @@
 
 pub mod accept;
 pub mod accept_comments;
+pub mod accept_plan;
 pub mod accept_version;
 pub mod add;
 pub mod add_helper;

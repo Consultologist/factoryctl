@@ -4507,7 +4507,28 @@ fn body_checks() {
 fn prompt_with_a_plan() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = fixture_build(tmp.path());
-    let before = prompt(&cfg, "03", &Body::default());
+    // Its receipt is asked for in every case, and names the plan; the rest of the first paragraph is
+    // the same.
+    let mut before = prompt(&cfg, "03", &Body::default());
+    for (today, with_a_plan) in [
+        (
+            "Then, as your last step",
+            "Then, whether or not there are any, as your last step",
+        ),
+        (
+            "a new comment on that issue",
+            "a new comment on the area's issue",
+        ),
+        ("rulings <ids>`", "rulings <ids> plan <sha256>`"),
+        (
+            "| .id'`). Then stop.",
+            "| .id'`), or none if there are none, and <sha256> is the plan's `sha256` in the JSON \
+             after this prompt. Then stop.",
+        ),
+    ] {
+        assert_eq!(before.matches(today).count(), 1, "{today}");
+        before = before.replace(today, with_a_plan);
+    }
     let plan = format!(
         "\n\nThe JSON after this prompt holds, as `plan`, the plan owner approved for this area: \
          its `text` in full. Carry it out. The same file is at {}/{PLAN}, to read again; never \

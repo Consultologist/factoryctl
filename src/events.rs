@@ -73,6 +73,7 @@ reason_enum!(WaitReason {
     Draft => "draft",
     Checks => "checks",
     RulingUnread => "ruling_unread",
+    PlanUnread => "plan_unread",
     Changed => "changed",
     ChecksFailed => "checks_failed",
     MergeFailed => "merge_failed",
@@ -171,8 +172,8 @@ impl OwnerReason {
                  then run the build again."
             }
             OwnerReason::NoReceipt => {
-                "Two finished sessions in a row left no valid receipt for your unread rulings: read \
-                 their logs (`factoryctl watch`, the session logs) to see why (often a runbook or \
+                "Two finished sessions in a row left no valid receipt for your unread rulings or the \
+                 area's approved plan: read their logs (`factoryctl watch`, the session logs) to see why (often a runbook or \
                  prompt step not followed), then run the build again."
             }
             OwnerReason::IssueAmbiguous => {
@@ -393,6 +394,14 @@ pub enum Event {
     /// sessions had is not known. At least once for each replacement: again when the driver died, or
     /// its state could not be saved, before that session was counted.
     PlanChanged {
+        area: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        to: String,
+    },
+    /// `accept plan` accepted the plan `to` in place of `from` (0.3.0, #63), both SHA-256; `from` left
+    /// out when which plan the earlier sessions had is not known.
+    PlanAccepted {
         area: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
@@ -772,6 +781,13 @@ pub fn render_text(e: &Envelope) -> String {
         Event::PlanChanged { area, to, .. } => format!(
             "area {area}: its approved plan may have been replaced (which one its earlier sessions \
              had is not known), and the next session is told: SHA-256 {to} now"
+        ),
+        Event::PlanAccepted { area, from, to } => format!(
+            "area {area}: its replaced plan was accepted: SHA-256 {}, {to} now",
+            match from {
+                Some(from) => format!("{from} before"),
+                None => "not known before".to_string(),
+            }
         ),
         Event::CommentsUpdated { area, ids } => format!(
             "area {area}: you edited comment{} {}: unread until a session reads {}",

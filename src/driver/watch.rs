@@ -6,8 +6,8 @@
 //! found in any area wins over everything else in that look; it saves nothing. A missing comment,
 //! an unexplained change or an issue in doubt is read again twice, a minute apart, first.
 //!
-//! Only a session that finished (`Exited(0)`) can mark rulings read, and with a ruling unread
-//! only when it left a valid receipt: no time is ever compared.
+//! Only a session that finished (`Exited(0)`) can mark rulings and the approved plan it was given read,
+//! and with a plan or a ruling unread only when it left a valid receipt: no time is ever compared.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +16,7 @@ use super::failed::github_wait;
 use super::{Driver, RETRY, Step, emit, interrupt, owner, owner_or_interrupt};
 use crate::events::{Event, OwnerReason, WaitWhy};
 use crate::gate::receipt_ok;
-use crate::github::area::{area_head, issues_by_area, merged_area_pr, numbers};
+use crate::github::area::{area_head, area_issues, issues_by_area, merged_area_pr, numbers};
 use crate::github::comments::{IssueLook, is_owner, look};
 use crate::session::Interrupt;
 use crate::state::DriverStatus;
@@ -263,9 +263,9 @@ pub(super) fn snapshot_of(
 pub(super) enum Marked {
     /// The session did not finish: nothing could be marked, and the count is unchanged.
     NotFinished,
-    /// It finished, and no ruling was unread.
+    /// It finished, was given no approved plan, and no ruling was unread.
     NotNeeded,
-    /// It finished and left a valid receipt: the rulings are read.
+    /// It finished and left a valid receipt: the rulings and the plan it was given are read.
     Valid,
     /// It finished and left none (or a wrong one), although one was needed.
     Missing,
@@ -325,10 +325,16 @@ pub(super) fn after_step(
 }
 
 /// After an exit of 0 and a look that did not stop: the snapshot's comments that are still the
-/// same are marked read, when none was unread or the session left a valid receipt. A missing or
-/// wrong receipt is read again twice, a minute apart (GitHub may be slow to show the comment or
-/// the push), before it counts as missing. A read that failed on an outage is the inner `Err`:
-/// the step waits and is made again.
+/// same are marked read, when none was unread or the session left a valid receipt. A session given an
+/// approved plan always owes one, on the issue the area has now when it had none before (the session
+/// filed it), and that plan is then marked read.
+///
+/// The rulings are saved first, then the plan. After a crash between them the plan is still unread, so
+/// the gate holds, and `after-session.json` is still there, so the next run makes the step again.
+///
+/// A missing or wrong receipt is read again twice, a minute apart (GitHub may be slow to show the
+/// comment or the push), before it counts as missing. A read that failed on an outage is the inner
+/// `Err`: the step waits and is made again.
 fn mark(
     d: &Driver,
     after: &AfterSession,
@@ -336,21 +342,39 @@ fn mark(
     looks: BTreeMap<String, (u64, IssueLook)>,
 ) -> Step<Result<Marked, String>> {
     let area = after.area.as_str();
-    if after.snapshot.unread().is_empty() {
+    let plan = after.plan.as_ref().map(|p| p.sha256.as_str());
+    let mut issue = after.snapshot.issue;
+    if plan.is_none() && (after.snapshot.unread().is_empty() || issue.is_none()) {
         return Ok(Ok(Marked::NotNeeded));
     }
-    let Some(issue) = after.snapshot.issue else {
-        return Ok(Ok(Marked::NotNeeded));
-    };
-    let mut seen = looks
-        .get(area)
-        .filter(|(n, _)| *n == issue)
+    let looked = looks.get(area);
+    issue = issue.or(looked.map(|(n, _)| *n));
+    let mut seen = looked
+        .filter(|(n, _)| Some(*n) == issue)
         .map(|(_, l)| l.comments.clone());
     let mut tries = 0;
     loop {
-        let comments = match seen.take() {
-            Some(c) => c,
-            None => match tried(d.clock, || look(d.gh, d.cfg, issue)) {
+        // No issue seen yet: GitHub may be slow to list the one the session filed.
+        if issue.is_none() && tries > 0 {
+            issue = match tried(d.clock, || area_issues(d.gh, d.cfg, area)) {
+                // Several are the next look's to stop on.
+                Ok(found) => match found.as_slice() {
+                    [one] => Some(one.number),
+                    _ => None,
+                },
+                Err(e) => {
+                    let what = format!("finding the issue of area {area} for the receipt: {e}");
+                    if e.kind.waits() {
+                        return Ok(Err(what));
+                    }
+                    return owner_or_interrupt(d, area, OwnerReason::GithubError, what);
+                }
+            };
+        }
+        let comments = match (seen.take(), issue) {
+            (Some(c), _) => c,
+            (None, None) => Vec::new(),
+            (None, Some(issue)) => match tried(d.clock, || look(d.gh, d.cfg, issue)) {
                 Ok(l) => l.comments,
                 Err(e) => {
                     let what =
@@ -378,6 +402,7 @@ fn mark(
             &d.cfg.gate.session_account,
             area,
             head.as_deref(),
+            plan,
         ) {
             if let Some(rec) = record.areas.get_mut(area) {
                 for k in rec.comments.iter_mut() {
@@ -392,6 +417,16 @@ fn mark(
                     area,
                     OwnerReason::Config,
                     format!("the rulings read cannot be saved: {e}"),
+                );
+            }
+            if let Some(sha256) = plan
+                && let Err(e) = super::plan::mark_read(d.paths, area, sha256)
+            {
+                return owner(
+                    d,
+                    area,
+                    OwnerReason::Config,
+                    format!("that a session read the area's plan cannot be recorded: {e}"),
                 );
             }
             return Ok(Ok(Marked::Valid));

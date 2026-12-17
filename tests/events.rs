@@ -444,6 +444,7 @@ fn reason_words() {
         (WaitReason::Draft, "draft"),
         (WaitReason::Checks, "checks"),
         (WaitReason::RulingUnread, "ruling_unread"),
+        (WaitReason::PlanUnread, "plan_unread"),
         (WaitReason::Changed, "changed"),
         (WaitReason::ChecksFailed, "checks_failed"),
         (WaitReason::MergeFailed, "merge_failed"),
@@ -610,7 +611,8 @@ fn several_builds_reason() {
     );
 }
 
-/// 0.2.0, Task 14: the three new events, their JSON and their text; each is notified.
+/// 0.2.0, Task 14: the three new events, and `accept plan`'s (0.3.0, #63), their JSON and their text;
+/// each is notified.
 #[test]
 fn comment_events() {
     use factoryctl::events::{Envelope, Event, render_text};
@@ -631,6 +633,24 @@ fn comment_events() {
             },
             r##""event":"comments_accepted","area":"07","ids":["101","D1","#47->#49"]"##,
             "area 07: comment changes accepted: 101, D1, #47->#49",
+        ),
+        (
+            Event::PlanAccepted {
+                area: "07".into(),
+                from: Some("aaaa".into()),
+                to: "bbbb".into(),
+            },
+            r#""event":"plan_accepted","area":"07","from":"aaaa","to":"bbbb"}"#,
+            "area 07: its replaced plan was accepted: SHA-256 aaaa before, bbbb now",
+        ),
+        (
+            Event::PlanAccepted {
+                area: "07".into(),
+                from: None,
+                to: "bbbb".into(),
+            },
+            r#""event":"plan_accepted","area":"07","to":"bbbb"}"#,
+            "area 07: its replaced plan was accepted: SHA-256 not known before, bbbb now",
         ),
         (
             Event::RulingsAfterMerge {

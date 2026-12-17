@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use crate::config::BuildConfig;
+use crate::config::{BuildConfig, Plans};
 use crate::events::{
     Envelope, Event, EventLog, FORMAT, OwnerReason, RunEndReason, SessionEndReason, WaitReason,
     WaitWhy, render_text, rfc3339,
@@ -507,7 +507,7 @@ fn run_area(d: &Driver, area: &str, status: &mut DriverStatus) -> Step {
                 }
             }
         }
-        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record);
+        let next = area_pass(d.gh, d.clock, d.cfg, d.protected, area, &record, d.paths);
         // A wait cut short by an interrupt ends with what it had ("not yet", or a GitHub error
         // that might have cleared): the run ends on the interrupt instead. A merge whose marking
         // failed (`MergedNotMarked`) is never hidden so: it stays the owner's.
@@ -738,17 +738,21 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // Two in a row: the run stops here, where the next session would start, so a label or a
     // built area is still seen first.
     if rows.missing >= 2 {
-        return owner(
-            d,
-            area,
-            OwnerReason::NoReceipt,
-            format!(
-                "two finished sessions in a row left no valid receipt (`factoryctl receipt: area \
-                 {area} head ... rulings ...`, posted by {} on the area's issue) for the owner's \
-                 unread rulings, so the rulings stay unread",
-                d.cfg.gate.session_account
+        let account = &d.cfg.gate.session_account;
+        let left =
+            "two finished sessions in a row left no valid receipt (`factoryctl receipt: area";
+        let detail = match &d.cfg.areas.plans {
+            Plans::BySession => format!(
+                "{left} {area} head ... rulings ...`, posted by {account} on the area's issue) for \
+                 the owner's unread rulings, so the rulings stay unread"
             ),
-        );
+            Plans::ByOwner { .. } => format!(
+                "{left} {area} head ... rulings ... plan ...`, posted by {account} on the area's \
+                 issue) for the approved plan and the owner's unread rulings, if any, so they stay \
+                 unread"
+            ),
+        };
+        return owner(d, area, OwnerReason::NoReceipt, detail);
     }
     // 1. the limit, counted across runs, with grants (re-read: a grant may have come in).
     // Checked first, so a used-up area ends the run before the other checks; checked again

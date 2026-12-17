@@ -17,12 +17,13 @@ pub mod run;
 
 pub use receipt::{Receipt, parse_receipt, receipt_ok};
 
-use crate::config::{Gate, Labels};
+use crate::config::{BuildConfig, Gate, Labels, Plans};
 use crate::events::{OwnerReason, WaitReason};
 use crate::github::area::{AreaIssue, CheckRun, PrDetail, PrFile, numbers};
 use crate::github::comments::IssueLook;
 use crate::protected::Protected;
 use crate::state::comments::{AreaRecord, Change, describe};
+use crate::state::{Counts, PlansRecord, StateError, StatePaths};
 
 /// What the owner's comments on the area's issue say about a merge, against the record: the same
 /// comparison the driver's looks and `factoryctl rulings` make.
@@ -75,6 +76,43 @@ pub fn rulings_of(
     }
 }
 
+/// What the driver's state says of the plan the config approves for an area (0.3.0, #63).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanRead {
+    /// A finished session read it, or the build has no approved plans.
+    Yes,
+    /// No finished session did: why a merge waits.
+    No(String),
+    /// The state cannot be read: never taken for either.
+    Unknown(String),
+}
+
+/// Whether a finished session read the plan approved for `area` now, from the state files as they are
+/// now. With `plans_by = "session"` no file is read.
+pub fn plan_read(cfg: &BuildConfig, paths: &StatePaths, area: &str) -> PlanRead {
+    let Plans::ByOwner { approved, .. } = &cfg.areas.plans else {
+        return PlanRead::Yes;
+    };
+    let Some(plan) = approved.get(area) else {
+        return PlanRead::No(format!("[areas.plans] has no plan for area {area}"));
+    };
+    let read = || -> Result<bool, StateError> {
+        let record = PlansRecord::load(paths)?.area(area);
+        Ok(record.is_read(&plan.sha256, Counts::load(paths)?.used(area)))
+    };
+    match read() {
+        Ok(true) => PlanRead::Yes,
+        Ok(false) => PlanRead::No(format!(
+            "area {area}'s plan {}, as approved now (SHA-256 {}), is not read by a finished session",
+            plan.path, plan.sha256
+        )),
+        Err(e) => PlanRead::Unknown(format!(
+            "whether a session read area {area}'s approved plan cannot be told: {e}; nothing is \
+             merged until it can"
+        )),
+    }
+}
+
 /// What the gate knows about an area's pull request, all read for one head SHA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateFacts {
@@ -89,6 +127,8 @@ pub struct GateFacts {
     pub runs_total: u64,
     /// The owner's comments on the area's issue, against the record.
     pub rulings: Rulings,
+    /// Whether a session read the area's approved plan.
+    pub plan: PlanRead,
     /// The PR's base must be this: the build's integration branch.
     pub expected_base: String,
     /// The PR's head branch must be this: the area's branch.
@@ -140,6 +180,9 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
             return GateStep::NeedsOwner(OwnerReason::CommentsChanged, detail.clone());
         }
         Rulings::Read | Rulings::Unread(_) => {}
+    }
+    if let PlanRead::Unknown(text) = &facts.plan {
+        return GateStep::NeedsOwner(OwnerReason::Config, text.clone());
     }
 
     // 2. not a draft
@@ -296,7 +339,12 @@ pub fn decide(facts: &GateFacts, gate: &Gate, labels: &Labels, protected: &Prote
         );
     }
 
-    // 10. merge exactly the head that was checked
+    // 10. the plan approved now is one a finished session read
+    if let PlanRead::No(text) = &facts.plan {
+        return GateStep::NotYet(WaitReason::PlanUnread, text.clone());
+    }
+
+    // 11. merge exactly the head that was checked
     GateStep::Merge {
         pr: n,
         sha: pr.head_sha.clone(),

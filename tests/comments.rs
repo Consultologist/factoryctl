@@ -1173,7 +1173,7 @@ fn receipt_rows() {
     ];
     let mut failures = Vec::new();
     for (name, snapshot, comments, head, want) in rows {
-        let got = receipt_ok(&snapshot, &comments, "session-bot", "07", head);
+        let got = receipt_ok(&snapshot, &comments, "session-bot", "07", head, None);
         if got != want {
             failures.push(format!("{name}: want {want}, got {got}"));
         }
@@ -1187,6 +1187,170 @@ fn receipt_rows() {
     );
     assert!(parse_receipt("factoryctl receipt: area 07 head none rulings ").is_none());
     assert!(parse_receipt("factoryctl  receipt: area 07 head none rulings 1").is_none());
+}
+
+/// The receipt of a session that was given an approved plan (0.3.0, #63): only the form with that
+/// plan's hash, `none` for no rulings only there, and neither form where the other is asked for. The
+/// newest receipt of either form counts alone.
+#[test]
+fn receipt_rows_with_a_plan() {
+    let sha = "ab".repeat(32);
+    let old = |ids: &str| format!("factoryctl receipt: area 07 head {HEAD} rulings {ids}");
+    let new = |ids: &str, plan: &str| format!("{} plan {plan}", old(ids));
+    let none = snap(&[], &[10]);
+    let two = snap(&[11, 12], &[10, 11, 12]);
+    let right = new("none", &sha);
+    // The snapshot, the comments from the oldest, whether a plan was given, and whether it is valid.
+    type Row<'a> = (&'a str, &'a Snapshot, Vec<String>, bool, bool);
+    let rows: Vec<Row> = vec![
+        ("no rulings", &none, vec![right.clone()], true, true),
+        (
+            "a trailing \\r",
+            &none,
+            vec![format!("{right}\r\n")],
+            true,
+            true,
+        ),
+        ("the rulings", &two, vec![new("11,12", &sha)], true, true),
+        ("more ids", &none, vec![new("9", &sha)], true, true),
+        ("a ruling missing", &two, vec![new("11", &sha)], true, false),
+        (
+            "none with rulings unread",
+            &two,
+            vec![right.clone()],
+            true,
+            false,
+        ),
+        ("no receipt", &none, vec!["Done.".into()], true, false),
+        (
+            "another plan",
+            &none,
+            vec![new("none", &"cd".repeat(32))],
+            true,
+            false,
+        ),
+        (
+            "today's form, with a plan",
+            &two,
+            vec![old("11,12")],
+            true,
+            false,
+        ),
+        (
+            "the new form, without a plan",
+            &two,
+            vec![new("11,12", &sha)],
+            false,
+            false,
+        ),
+        (
+            "today's form, without a plan",
+            &two,
+            vec![old("11,12")],
+            false,
+            true,
+        ),
+        (
+            "none in today's form",
+            &none,
+            vec![old("none")],
+            false,
+            false,
+        ),
+        (
+            "upper-case hex",
+            &none,
+            vec![new("none", &sha.to_uppercase())],
+            true,
+            false,
+        ),
+        (
+            "63 digits",
+            &none,
+            vec![new("none", &sha[1..])],
+            true,
+            false,
+        ),
+        (
+            "65 digits",
+            &none,
+            vec![new("none", &format!("{sha}a"))],
+            true,
+            false,
+        ),
+        (
+            "a trailing space",
+            &none,
+            vec![format!("{right} ")],
+            true,
+            false,
+        ),
+        (
+            "more words",
+            &none,
+            vec![format!("{right} ok")],
+            true,
+            false,
+        ),
+        (
+            "two spaces",
+            &none,
+            vec![right.replace(" plan", "  plan")],
+            true,
+            false,
+        ),
+        (
+            "no hash",
+            &none,
+            vec![format!("{} plan", old("none"))],
+            true,
+            false,
+        ),
+        (
+            "none among ids",
+            &two,
+            vec![new("11,12,none", &sha)],
+            true,
+            false,
+        ),
+        (
+            "today's form after the right one",
+            &two,
+            vec![new("11,12", &sha), old("11,12")],
+            true,
+            false,
+        ),
+        (
+            "the right one after today's form",
+            &two,
+            vec![old("11,12"), new("11,12", &sha)],
+            true,
+            true,
+        ),
+        (
+            "the new form after the right one, without a plan",
+            &two,
+            vec![old("11,12"), new("11,12", &sha)],
+            false,
+            false,
+        ),
+    ];
+    for (name, snapshot, bodies, given, want) in rows {
+        let comments: Vec<Comment> = (20..)
+            .zip(&bodies)
+            .map(|(id, body)| by(Some("session-bot"), id, body))
+            .collect();
+        let plan = given.then_some(sha.as_str());
+        let got = receipt_ok(snapshot, &comments, "session-bot", "07", Some(HEAD), plan);
+        assert_eq!(got, want, "{name}");
+    }
+    // As strict for the rest of the line as without a plan.
+    let comments = [by(Some("session-bot"), 20, &right)];
+    let ok = |area, head| receipt_ok(&none, &comments, "session-bot", area, head, Some(&sha));
+    assert!(ok("07", Some(HEAD)));
+    assert!(!ok("08", Some(HEAD)));
+    assert!(!ok("07", None));
+    assert_eq!(parse_receipt(&right).unwrap().plan, Some(sha.clone()));
 }
 
 /// A comment or an event listed twice across pages is a failed read, never one taken twice.

@@ -13,6 +13,7 @@ use factoryctl::gate::run::Clock;
 use factoryctl::github::fake::{FakeGh, comment, comments_answer, first_page};
 use factoryctl::github::{GhError, Method, parse_time};
 use factoryctl::protected::Protected;
+use factoryctl::state::StatePaths;
 use factoryctl::state::comments::{AreaRecord, Known};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -180,7 +181,15 @@ impl Script {
 }
 
 fn pass(gh: &FakeGh, cfg: &BuildConfig, protected: &Protected) -> Next {
-    area_pass(gh, &FakeClock::new(), cfg, protected, AREA, &record())
+    area_pass(
+        gh,
+        &FakeClock::new(),
+        cfg,
+        protected,
+        AREA,
+        &record(),
+        &StatePaths::for_build(cfg),
+    )
 }
 
 /// A call FakeGh logged: method, path, fields.
@@ -372,11 +381,27 @@ fn ruling_means_session() {
         edits: vec![],
         read: false,
     });
-    let got = area_pass(&gh, &FakeClock::new(), &cfg, &protected, AREA, &unread);
+    let got = area_pass(
+        &gh,
+        &FakeClock::new(),
+        &cfg,
+        &protected,
+        AREA,
+        &unread,
+        &StatePaths::for_build(&cfg),
+    );
     session(&got, WaitReason::RulingUnread, Some(12), "comment 11");
     let mut read = unread.clone();
     read.comments[0].read = true;
-    let got = area_pass(&gh, &FakeClock::new(), &cfg, &protected, AREA, &read);
+    let got = area_pass(
+        &gh,
+        &FakeClock::new(),
+        &cfg,
+        &protected,
+        AREA,
+        &read,
+        &StatePaths::for_build(&cfg),
+    );
     assert!(matches!(got, Next::Merged { .. }), "got {got:?}");
 }
 
@@ -496,7 +521,20 @@ fn merged_pr(cfg: &BuildConfig, edit: impl FnOnce(&mut Script)) -> FakeGh {
 /// label and the comment are written, and the area is built.
 #[test]
 fn merged_without_label_repaired() {
-    let (_t, cfg, protected) = m39();
+    // A merge found afterwards stands, though no session read the area's approved plan.
+    for approved_plans in [false, true] {
+        merged_without_label_is_repaired(approved_plans);
+    }
+}
+
+fn merged_without_label_is_repaired(approved_plans: bool) {
+    let (_t, mut cfg, protected) = m39();
+    if approved_plans {
+        cfg.areas.plans = factoryctl::config::Plans::ByOwner {
+            stop_on_change: true,
+            approved: Default::default(),
+        };
+    }
     let gh = merged_pr(&cfg, |_| {});
     assert_eq!(
         pass(&gh, &cfg, &protected),
@@ -587,7 +625,15 @@ fn area_lookup_retried_then_ok() {
     let mut gh = script.fake(&cfg);
     gh.on(Method::Get, &issues_path(&cfg), Ok(issue(&cfg, &[])));
     let clock = FakeClock::new();
-    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, &record());
+    let got = area_pass(
+        &gh,
+        &clock,
+        &cfg,
+        &protected,
+        AREA,
+        &record(),
+        &StatePaths::for_build(&cfg),
+    );
     assert_eq!(
         got,
         Next::Merged {
@@ -607,7 +653,15 @@ fn area_lookup_three_failures_needs_owner() {
     script.issues = http(502, "Bad Gateway");
     let gh = script.fake(&cfg);
     let clock = FakeClock::new();
-    let got = area_pass(&gh, &clock, &cfg, &protected, AREA, &record());
+    let got = area_pass(
+        &gh,
+        &clock,
+        &cfg,
+        &protected,
+        AREA,
+        &record(),
+        &StatePaths::for_build(&cfg),
+    );
     assert_eq!(
         got,
         Next::NeedsOwner(

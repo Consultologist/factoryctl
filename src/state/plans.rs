@@ -68,6 +68,22 @@ impl AreaPlans {
         })
     }
 
+    /// Whether a session read `now`, the plan in the config: it is the one last read, and it does not
+    /// count as replacing another ([`AreaPlans::replaced_by`]). A plan read once, replaced, then put
+    /// back must be read again, since sessions worked with another, or may have, in between.
+    pub fn is_read(&self, now: &str, sessions: u32) -> bool {
+        self.read.as_deref() == Some(now) && self.replaced_by(now, sessions).is_none()
+    }
+
+    /// The record once a session that finished left a right receipt for the plan `sha256`.
+    pub fn after_reading(&self, sha256: &str) -> AreaPlans {
+        AreaPlans {
+            read: Some(sha256.to_string()),
+            replaced: false,
+            ..self.clone()
+        }
+    }
+
     /// The record once session number `session` is given the plan `sha256`, which `replaced`
     /// another or not.
     pub fn after_giving(&self, sha256: &str, replaced: bool, session: u32) -> AreaPlans {

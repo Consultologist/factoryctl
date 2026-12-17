@@ -217,6 +217,25 @@ fn main() -> ExitCode {
             )
         }),
         Some(Command::Accept {
+            mode: AcceptMode::Plan { build, area },
+        }) => with_env(&build, |env| {
+            let stdin = std::io::stdin();
+            let mut input = stdin.lock();
+            let confirm = if stdin.is_terminal() {
+                accept::Confirm::Ask(&mut input)
+            } else {
+                accept::Confirm::NoTerminal
+            };
+            commands::accept_plan::run(
+                env,
+                &BoundedGh::new(),
+                &area,
+                confirm,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
+        }),
+        Some(Command::Accept {
             mode: AcceptMode::Config(b),
         }) => with_env(&b.build, |env| {
             let template = env.cfg.template_dir();

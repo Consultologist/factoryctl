@@ -8771,6 +8771,7 @@ fn no_session_without_the_approved_plan() {
     type Setup = fn(&mut World);
     let approved = sha256_hex(PLAN_TEXT.as_bytes());
     let other = sha256_hex(b"SECRET-PLAN, another");
+    let latin = sha256_hex(b"caf\xe9");
     let add = "`sudo factoryctl add plan m39 07 docs/plans/area-07.md`";
     let rows: Vec<(&str, Setup, OwnerReason, Vec<&str>)> = vec![
         (
@@ -8861,6 +8862,12 @@ fn no_session_without_the_approved_plan() {
             },
             OwnerReason::PlanMismatch,
             vec!["is not UTF-8", "on main first"],
+        ),
+        (
+            "another text, not UTF-8",
+            |w| write_plan(w, "07", b"caf\xe9"),
+            OwnerReason::PlanMismatch,
+            vec![&approved, &latin, "is not UTF-8", "on main first"],
         ),
         (
             "longer than any request",
@@ -9063,7 +9070,9 @@ fn a_replaced_plan_is_given_and_told() {
         assert_eq!(told(&starter), [true, true], "{name}");
         assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
         let notices = parts.notifier.sent.lock().unwrap();
-        let of_it = notices.iter().filter(|(_, m)| m.contains("approved plan"));
+        let of_it = notices
+            .iter()
+            .filter(|(_, m)| m.contains("its approved plan"));
         assert_eq!(of_it.count(), 1, "{name}");
         let record = PlansRecord::load(&w.paths).unwrap().area("07");
         assert_eq!(record.given, Some(new.clone()), "{name}");
@@ -9090,7 +9099,7 @@ fn a_replaced_plan_stops_until_accepted() {
         ),
         ("no record", None, None, "not known"),
     ] {
-        let (w, gh) = planned(true, 5);
+        let (mut w, gh) = planned(true, 5);
         count_sessions(&w, 1);
         if given.is_some() || accepted.is_some() {
             record_plans(&w, given, accepted);
@@ -9102,9 +9111,11 @@ fn a_replaced_plan_stops_until_accepted() {
         record_plans(&w, given, Some(&new));
         let mut gh = FakeGh::new();
         issues(&mut gh, &w.cfg, vec![vec![]]);
-        let starter = finishing(4);
+        w.cfg.sessions.max_sessions = 3;
+        let starter = finishing(1);
+        starter.push_session(exited(1), &[]);
         run(&w, gh, &starter, &Parts::good(), None);
-        assert_eq!(told(&starter), [true; 4], "{name}");
+        assert_eq!(told(&starter), [true, true], "{name}");
         let from = given.map(str::to_string);
         assert_eq!(plan_changes(&w), [(from, new.clone())], "{name}");
         assert_eq!(count_of(&w, "stopped_for_owner"), 1, "{name}");
@@ -9154,7 +9165,7 @@ fn plan_changed_is_written_before_the_state() {
     for block in [blocked.as_str(), "sessions.toml.lock"] {
         for given in [Some("old"), None] {
             let name = format!("{block}, given {given:?}");
-            let (w, gh) = planned(false, 5);
+            let (mut w, gh) = planned(false, 5);
             count_sessions(&w, 1);
             if given.is_some() {
                 record_plans(&w, given, None);
@@ -9173,9 +9184,11 @@ fn plan_changed_is_written_before_the_state() {
             assert_eq!(record.given.as_deref(), given, "{name}");
 
             std::fs::remove_dir(&block).unwrap();
-            let starter = finishing(4);
+            w.cfg.sessions.max_sessions = 3;
+            let starter = finishing(1);
+            starter.push_session(exited(1), &[]);
             run(&w, no_issue(&w), &starter, &Parts::good(), None);
-            assert_eq!(told(&starter), [true; 4], "{name}");
+            assert_eq!(told(&starter), [true, true], "{name}");
             assert_eq!(plan_changes(&w).len(), 2, "{name}");
         }
     }
@@ -9352,4 +9365,325 @@ fn no_plan_with_plans_by_session() {
     let starter = finishing(1);
     run(&w, gh, &starter, &Parts::good(), None);
     assert_eq!(starter.bodies(), [Body::default()]);
+}
+
+// ---- 0.3.0, plan 2, Task 8: the receipt for the approved plan, and the gate ----
+
+/// The SHA-256 of `PLAN_TEXT`.
+fn plan_sha() -> String {
+    sha256_hex(PLAN_TEXT.as_bytes())
+}
+
+/// The session account's receipt for the plan `sha256` and the rulings `ids`, at `head`.
+fn plan_receipt(id: u64, head: &str, ids: &str, sha256: &str) -> Value {
+    let line = format!("factoryctl receipt: area 07 head {head} rulings {ids} plan {sha256}");
+    gq_comment(id, Some("session-bot"), &format!("Done.\n{line}\n"))
+}
+
+/// Area 07 with its open issue and an open PR that passes every other rule, its comments by how many
+/// sessions have run: `comments` for 0, 1 and so on.
+fn green_pr(w: &World, comments: Vec<Vec<Value>>) -> FakeGh {
+    let mut gh = FakeGh::new();
+    for (stage, list) in comments.into_iter().enumerate() {
+        comments_at(&mut gh, stage, list, vec![]);
+    }
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+    branch_head(&mut gh, Some(HEAD));
+    gh
+}
+
+fn plans_of(w: &World) -> AreaPlans {
+    PlansRecord::load(&w.paths).unwrap().area("07")
+}
+
+/// A green pull request waits (`plan_unread`) until a session that finished left a right receipt for
+/// the plan, with no ruling unread; then it merges, and the plan is read.
+#[test]
+fn a_plan_is_read_by_its_receipt() {
+    let (w, _) = planned(true, 5);
+    let right = plan_receipt(200, HEAD, "none", &plan_sha());
+    let gh = green_pr(&w, vec![vec![], vec![right]]);
+    let starter = finishing(1);
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(starter.calls().len(), 1);
+    assert_eq!(wait_reasons(&w), ["plan_unread"]);
+    assert!(merged(&gh.calls()));
+    assert_eq!(plans_of(&w).read, Some(plan_sha()));
+    assert!(!w.paths.after_session().exists());
+}
+
+/// A finished session without a right receipt leaves the plan unread even with no ruling unread, and
+/// two in a row stop the run (`no_receipt`), naming the line such a build asks for.
+#[test]
+fn two_finished_sessions_without_a_plan_receipt_stop() {
+    let (sha, other) = (plan_sha(), "cd".repeat(32));
+    let elsewhere = "1111111111111111111111111111111111111111";
+    let rows = [
+        ("none", vec![]),
+        (
+            "another plan",
+            vec![plan_receipt(200, HEAD, "none", &other)],
+        ),
+        (
+            "another head",
+            vec![plan_receipt(200, elsewhere, "none", &sha)],
+        ),
+        ("today's line", vec![receipt(200, HEAD, "1")]),
+        (
+            "today's line after a right one",
+            vec![
+                plan_receipt(200, HEAD, "none", &sha),
+                receipt(201, HEAD, "1"),
+            ],
+        ),
+    ];
+    for (name, comments) in rows {
+        let (w, _) = planned(true, 5);
+        let gh = green_pr(&w, vec![vec![], comments]);
+        // The second session leaves nothing new: what is there before it does not count for it.
+        let starter = finishing(3);
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::NoReceipt, "{name}");
+        assert!(detail.contains("rulings ... plan ...`"), "{name}: {detail}");
+        assert_eq!(starter.calls().len(), 2, "{name}");
+        assert_eq!(w.clock.sleeps(), [MINUTE; 4], "{name}: read again twice");
+        assert_eq!(wait_reasons(&w), ["plan_unread"; 3], "{name}");
+        assert!(!merged(&gh.calls()), "{name}");
+        assert_eq!(plans_of(&w).read, None, "{name}");
+    }
+}
+
+/// Only a session that finished reads the plan: one that failed or was closed and left a right
+/// receipt does not.
+#[test]
+fn a_failed_session_reads_no_plan() {
+    for reply in [
+        SessionReply::Exited(1),
+        SessionReply::Closed,
+        SessionReply::LateRefused("no".into()),
+    ] {
+        let (w, _) = planned(true, 1);
+        let right = plan_receipt(200, HEAD, "none", &plan_sha());
+        let gh = green_pr(&w, vec![vec![], vec![right]]);
+        let starter = FakeStarter::new();
+        let name = format!("{reply:?}");
+        let run = SessionRun {
+            reply,
+            accepted: None,
+        };
+        starter.push_session(run, &[]);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        assert!(!merged(&gh.calls()), "{name}");
+        assert_eq!(plans_of(&w).read, None, "{name}");
+    }
+}
+
+/// One receipt for both: it marks the rulings and the plan, or, wrong in either, neither.
+#[test]
+fn one_receipt_for_the_rulings_and_the_plan() {
+    let sha = plan_sha();
+    for (name, line, right) in [
+        ("both", plan_receipt(200, HEAD, "101", &sha), true),
+        ("no ruling", plan_receipt(200, HEAD, "none", &sha), false),
+        (
+            "another plan",
+            plan_receipt(200, HEAD, "101", &"cd".repeat(32)),
+            false,
+        ),
+        ("today's line", receipt(200, HEAD, "101"), false),
+    ] {
+        let (w, _) = planned(true, 1);
+        let gh = green_pr(&w, vec![vec![ruling()], vec![ruling(), line]]);
+        run_keep(&w, &gh, &finishing(1), &Parts::good());
+        assert_eq!(merged(&gh.calls()), right, "{name}");
+        assert_eq!(plans_of(&w).read, right.then(|| sha.clone()), "{name}");
+        if !right {
+            let record = Record::load(&w.paths).unwrap().area("07");
+            assert!(!record.comments[0].read, "{name}");
+        }
+    }
+}
+
+/// The area's first session files the issue and leaves its receipt there, also when GitHub lists the
+/// issue only on the second read.
+#[test]
+fn the_receipt_on_an_issue_the_session_filed() {
+    for slow in [false, true] {
+        let (w, _) = planned(true, 1);
+        let right = plan_receipt(200, HEAD, "none", &plan_sha());
+        let mut gh = FakeGh::new();
+        comments_at(&mut gh, 1, vec![right], vec![]);
+        if slow {
+            let after = format!("{}#1", issues_path(&w.cfg));
+            gh.on(Method::Get, &after, Ok(json!([])));
+        }
+        let filed = vec![issue(&w.cfg, "07", &[])];
+        issues(&mut gh, &w.cfg, vec![vec![], filed]);
+        gate_passes(&mut gh, &w.cfg, "07", vec![merged_ok()]);
+        branch_head(&mut gh, Some(HEAD));
+        let got = run_keep(&w, &gh, &finishing(1), &Parts::good());
+        assert_eq!(got, end(0, RunEndReason::Built), "slow {slow}");
+        assert_eq!(w.clock.sleeps().len(), usize::from(slow));
+        assert_eq!(plans_of(&w).read, Some(plan_sha()));
+    }
+}
+
+/// The plan read is the one the session was given, kept with its saved exit, not the one the config
+/// names by then: that one is still unread, and the gate waits.
+#[test]
+fn the_plan_read_is_the_one_given() {
+    let sha = plan_sha();
+    for (name, receipted, read) in [
+        ("a receipt for the plan given", &sha, Some(sha.clone())),
+        ("one for the plan now", &sha256_hex(b"plan B"), None),
+    ] {
+        let (mut w, _) = planned(false, 1);
+        count_sessions(&w, 1);
+        record_plans(&w, Some(&sha), None);
+        replace_plan(&mut w, "plan B", false, 1);
+        let given = AfterSession {
+            area: "07".into(),
+            session: 1,
+            snapshot: Snapshot {
+                issue: Some(47),
+                ..Default::default()
+            },
+            exit: Some(0),
+            plan: Some(GivenPlan {
+                sha256: sha.clone(),
+                changed: false,
+            }),
+        };
+        after_file::save(&w.paths, &given).unwrap();
+        let gh = green_pr(&w, vec![vec![plan_receipt(200, HEAD, "none", receipted)]]);
+        let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(got, end(4, RunEndReason::SessionsUsedUp), "{name}");
+        assert_eq!(wait_reasons(&w), ["plan_unread"], "{name}");
+        assert_eq!(plans_of(&w).read, read, "{name}");
+        assert!(!merged(&gh.calls()), "{name}");
+    }
+}
+
+/// A plan that was replaced is told until it is read, and no longer.
+#[test]
+fn a_replaced_plan_is_no_longer_told_once_read() {
+    let (w, _) = planned(false, 3);
+    count_sessions(&w, 1);
+    record_plans(&w, Some("old"), None);
+    // No pull request, so a second session follows.
+    let mut gh = FakeGh::new();
+    let right = plan_receipt(200, HEAD, "none", &plan_sha());
+    comments_at(&mut gh, 0, vec![], vec![]);
+    comments_at(&mut gh, 1, vec![right], vec![]);
+    issues(&mut gh, &w.cfg, vec![vec![issue(&w.cfg, "07", &[])]]);
+    for state in ["open", "closed"] {
+        gh.on(Method::Get, &pulls_path(&w.cfg, "07", state), Ok(json!([])));
+    }
+    branch_head(&mut gh, Some(HEAD));
+    let starter = finishing(2);
+    run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(told(&starter), [true, false]);
+    assert!(!plans_of(&w).replaced);
+}
+
+/// The driver stopped between the two files: the rulings are saved as read and the plan is not, so
+/// nothing merges; the next run makes the step again, and the area merges without another session.
+#[test]
+fn a_crash_between_the_rulings_and_the_plan() {
+    let (w, _) = planned(true, 1);
+    let line = plan_receipt(200, HEAD, "101", &plan_sha());
+    let gh = green_pr(&w, vec![vec![ruling()], vec![ruling(), line.clone()]]);
+    let mut starter = Watching::new(&w.paths);
+    starter.inner = finishing(1);
+    starter.on_call = vec![(1, |p| {
+        std::fs::create_dir(p.dir.join(format!("plans.json.tmp-{}", std::process::id()))).unwrap();
+    })];
+    let got = run_keep(&w, &gh, &starter, &Parts::good());
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert!(Record::load(&w.paths).unwrap().area("07").comments[0].read);
+    assert_eq!(plans_of(&w).read, None);
+    assert!(w.paths.after_session().exists(), "the step is still owed");
+    assert!(!merged(&gh.calls()));
+
+    let blocker = format!("plans.json.tmp-{}", std::process::id());
+    std::fs::remove_dir(w.paths.dir.join(blocker)).unwrap();
+    let gh = green_pr(&w, vec![vec![ruling(), line]]);
+    let got = run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+    assert_eq!(got, end(0, RunEndReason::Built));
+    assert_eq!(plans_of(&w).read, Some(plan_sha()));
+}
+
+/// The gate at a run's start, by what `plans.json` says: it merges only when the plan approved now is
+/// the one read and no session had another since.
+#[test]
+fn the_gate_merges_only_a_plan_read() {
+    let sha = plan_sha();
+    let rows = [
+        ("read", Some(&*sha), Some(&*sha), 1, true),
+        ("given, not read", Some(&*sha), None, 1, false),
+        ("another read", Some(&*sha), Some("old"), 1, false),
+        (
+            "read, replaced, put back",
+            Some("old"),
+            Some(&*sha),
+            1,
+            false,
+        ),
+        (
+            "read, then a session without a plan",
+            Some(&*sha),
+            Some(&*sha),
+            2,
+            false,
+        ),
+        ("no record", None, None, 1, false),
+    ];
+    for (name, given, read, sessions, merges) in rows {
+        let (w, _) = planned(false, sessions);
+        count_sessions(&w, sessions);
+        let mut record = PlansRecord::default();
+        let plans = AreaPlans {
+            given: given.map(str::to_string),
+            read: read.map(str::to_string),
+            session: 1,
+            ..Default::default()
+        };
+        record.areas.insert("07".into(), plans);
+        record.save(&w.paths).unwrap();
+        let gh = green_pr(&w, vec![vec![]]);
+        run_keep(&w, &gh, &FakeStarter::new(), &Parts::good());
+        assert_eq!(merged(&gh.calls()), merges, "{name}");
+        let waits: &[&str] = if merges { &[] } else { &["plan_unread"] };
+        assert_eq!(wait_reasons(&w), waits, "{name}");
+    }
+}
+
+/// A `plans.json` that cannot be read never merges a green pull request: the run stops (`config`).
+/// With `plans_by = "session"` it is not looked at.
+#[test]
+fn an_unreadable_plans_record_never_merges() {
+    for by_session in [false, true] {
+        let (mut w, _) = planned(true, 5);
+        if by_session {
+            w.cfg.areas.plans = Plans::BySession;
+        }
+        std::fs::write(w.paths.plans(), "{").unwrap();
+        let gh = green_pr(&w, vec![vec![]]);
+        let starter = FakeStarter::new();
+        let got = run_keep(&w, &gh, &starter, &Parts::good());
+        assert!(starter.calls().is_empty());
+        assert_eq!(merged(&gh.calls()), by_session);
+        if by_session {
+            assert_eq!(got, end(0, RunEndReason::Built));
+        } else {
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::Config);
+            assert!(detail.contains("plans.json"), "{detail}");
+        }
+    }
 }
