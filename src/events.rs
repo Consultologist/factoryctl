@@ -2,6 +2,8 @@
 //! `log`, `events`, `status` and adapters read this file, so the shape is a public interface
 //! (docs/04, "The events and their fields").
 
+use crate::service::escape_controls;
+use crate::service::root_step::named;
 use crate::state::StatePaths;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -103,6 +105,7 @@ reason_enum!(OwnerReason {
     PlanMissing => "plan_missing",
     PlanMismatch => "plan_mismatch",
     PlanChanged => "plan_changed",
+    BaseChanged => "base_changed",
     ClaudeAccount => "claude_account",
     SessionFailing => "session_failing",
     SessionLogin => "session_login",
@@ -216,6 +219,13 @@ impl OwnerReason {
                  true: if the new plan is right, run `factoryctl accept plan <build> <area>` as the \
                  driver user, then run the build again."
             }
+            OwnerReason::BaseChanged => {
+                "Bring the base branch into the integration branch: open a pull request from the base \
+                 branch into the integration branch (or from a helper branch made from the base \
+                 branch), settle there any file that changed on both sides, and once its checks \
+                 pass merge it with a merge commit, not a squash or a rebase. Then run the build \
+                 again."
+            }
             OwnerReason::ClaudeAccount => {
                 "Claude Code's account or login refused the sessions (the detail names the error \
                  and what to do): put it right, then run the build again. No session was used \
@@ -280,6 +290,15 @@ impl Handed {
             Handed::PlanAndRulings => "the approved plan and the owner's unread rulings",
         }
     }
+}
+
+/// A protected file that changed on the base branch since the integration branch left it, and that the
+/// two branches do not have alike now (0.3.0, #84).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseChange {
+    pub path: String,
+    /// Whether the integration branch changed it too, in another way.
+    pub both_sides: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,6 +431,13 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         to: String,
+    },
+    /// Before the area's first session: these protected files changed on the base branch, and the
+    /// integration branch does not have the changes (0.3.0, #84). Written with
+    /// `stop_on_base_change = false`; with `true` the run stops instead, for the reason of this name.
+    BaseChanged {
+        area: String,
+        files: Vec<BaseChange>,
     },
     /// The owner edited these comments on the area's issue: each is now an unread ruling.
     CommentsUpdated { area: String, ids: Vec<u64> },
@@ -567,6 +593,23 @@ fn id_list(ids: &[u64]) -> String {
         .map(u64::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The files as a stop, an event's text and `status` name them: at most 20, saying which changed on
+/// both sides, with no control character.
+pub(crate) fn base_change_names(files: &[BaseChange]) -> String {
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let both = if f.both_sides {
+                " (changed on both sides)"
+            } else {
+                ""
+            };
+            format!("{}{both}", escape_controls(&f.path))
+        })
+        .collect();
+    named(&names, ", ")
 }
 
 fn pr_text(pr: Option<u64>) -> String {
@@ -794,6 +837,11 @@ pub fn render_text(e: &Envelope) -> String {
                 Some(from) => format!("{from} before"),
                 None => "not known before".to_string(),
             }
+        ),
+        Event::BaseChanged { area, files } => format!(
+            "area {area}: protected files changed on the base branch, and the integration branch \
+             does not have the changes: {}",
+            base_change_names(files)
         ),
         Event::CommentsUpdated { area, ids } => format!(
             "area {area}: you edited comment{} {}: unread until a session reads {}",

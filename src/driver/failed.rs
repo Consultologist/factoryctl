@@ -15,7 +15,7 @@ use super::{
     Driver, Halt, Run, Step, emit, emit_as, interrupt_reason, obey, owner, spend_request,
     wait as wait_minutes_pause,
 };
-use crate::events::{Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
+use crate::events::{BaseChange, Event, OwnerReason, RunEndReason, WaitWhy, minutes_text, rfc3339};
 use crate::session::{AccountError, DoctorFailure, Interrupt, SessionEnd, SessionStop};
 use crate::state::{Counts, DriverStatus, StateError, StopMode, read_stop};
 use crate::tamper::Worktree;
@@ -49,6 +49,9 @@ pub(super) struct Rows {
     pub last_why: Option<WaitWhy>,
     /// What was already noted about the area's worktree in this run, each once (#92).
     pub worktree_noted: Vec<Worktree>,
+    /// The base branch's changes last told before the area's first session in this run, not told
+    /// again while they stay the same (#84).
+    pub base_told: Vec<BaseChange>,
 }
 
 impl Rows {

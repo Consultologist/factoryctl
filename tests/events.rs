@@ -321,6 +321,24 @@ fn all() -> Vec<(&'static str, Event, &'static str, &'static str)> {
             r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"plan_changed","area":"07","to":"bbbb"}"#,
             "2026-11-23 10:15:00Z  area 07: its approved plan may have been replaced (which one its earlier sessions had is not known), and the next session is told: SHA-256 bbbb now",
         ),
+        (
+            "base_changed",
+            Event::BaseChanged {
+                area: "07".into(),
+                files: vec![
+                    BaseChange {
+                        path: ".github/workflows/ci.yml".into(),
+                        both_sides: false,
+                    },
+                    BaseChange {
+                        path: "CLAUDE.md".into(),
+                        both_sides: true,
+                    },
+                ],
+            },
+            r#"{"format":1,"time":"2026-11-23T10:15:00Z","build":"m39","run":"2026-11-23T10:00:00Z","event":"base_changed","area":"07","files":[{"path":".github/workflows/ci.yml","both_sides":false},{"path":"CLAUDE.md","both_sides":true}]}"#,
+            "2026-11-23 10:15:00Z  area 07: protected files changed on the base branch, and the integration branch does not have the changes: .github/workflows/ci.yml, CLAUDE.md (changed on both sides)",
+        ),
     ]
 }
 
@@ -376,6 +394,41 @@ fn event_json_shape() {
         assert_eq!(got, json, "row {name}");
         let back: Envelope = serde_json::from_str(json).unwrap();
         assert_eq!(back.event, ev, "round trip {name}");
+    }
+}
+
+/// 0.3.0 (#84): the event's text names at most 20 files, and no control character of a path gets
+/// through; the event itself holds them all.
+#[test]
+fn base_changed_names_twenty_files() {
+    let files: Vec<BaseChange> = (0..25)
+        .map(|n| BaseChange {
+            path: format!(".github/f\n{n:02}"),
+            both_sides: false,
+        })
+        .collect();
+    let e = env(Event::BaseChanged {
+        area: "07".into(),
+        files,
+    });
+    let text = factoryctl::events::render_text(&e);
+    assert!(text.ends_with(".github/f\\x0a19 and 5 more"), "{text}");
+    assert!(!text.contains('\n'), "{text}");
+    assert!(serde_json::to_string(&e).unwrap().contains("24"));
+}
+
+/// 0.3.0 (#84): the stop's advice gives the steps of docs/03, "Bringing the base branch into the
+/// integration branch".
+#[test]
+fn base_changed_advice() {
+    let a = OwnerReason::BaseChanged.advice();
+    for want in [
+        "pull request from the base branch into the integration branch",
+        "a merge commit, not a squash or a rebase",
+        "checks",
+        "run the build again",
+    ] {
+        assert!(a.contains(want), "no {want:?} in {a}");
     }
 }
 

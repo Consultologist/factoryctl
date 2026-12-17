@@ -5,6 +5,7 @@
 //! cannot tell, a failed tamper check or an event it cannot write stops the run for the owner.
 
 mod area;
+mod base_change;
 mod failed;
 mod login;
 mod plan;
@@ -15,6 +16,7 @@ mod watch;
 mod words;
 
 pub use area::{Next, area_pass};
+pub use base_change::{BaseChange, base_changes};
 pub use failed::{QUICK, failed_checks, fallback_minutes, reset_wait};
 pub use login::{LoginVerdict, ORGANISATION_POLICY, expected_rows, judge_login};
 pub use plan::check_plan_commits;
@@ -758,11 +760,11 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     // Checked first, so a used-up area ends the run before the other checks; checked again
     // below, under the counts lock, where the session is recorded.
     let max = d.cfg.sessions.max_sessions;
-    match Counts::load(d.paths) {
-        Ok(c) if c.allowed(area, max) => {}
+    let first = match Counts::load(d.paths) {
+        Ok(c) if c.allowed(area, max) => c.used(area) == 0,
         Ok(_) => return Err(Halt::End(RunEndReason::SessionsUsedUp)),
         Err(e) => return owner(d, area, OwnerReason::Config, e.to_string()),
-    }
+    };
     // 2 and 3: the build user's side, the update, the tamper check. GitHub not reached: waited
     // out, then the loop starts again at its top.
     let spent_in = d.paths.session_log(area, d.clock.now());
@@ -772,11 +774,7 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         worktree,
     } = match before_session(d, area, &spent_in)? {
         Ok(ready) => ready,
-        Err(Before::Outage(detail)) => {
-            return github_wait(d, area, &mut rows.last_why, status, detail);
-        }
-        Err(Before::Stop(reason)) => return obey(d, reason),
-        Err(Before::Owner(reason, why)) => return owner_or_interrupt(d, area, reason, why),
+        Err(why) => return not_started(d, area, why, status, rows),
     };
     // The approved plan, read while no process of the build user can have changed the file the
     // tamper check just compared (0.3.0, #62, #63).
@@ -793,6 +791,31 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
         Ok(plan) => plan,
         Err((reason, why)) => return owner(d, area, reason, why),
     };
+    // Protected files changed on the base branch (0.3.0, #84): before the area's first session
+    // only, so an area is never stopped for them in the middle.
+    if first {
+        let changes = match base_change::before_first_session(d) {
+            Ok(changes) => changes,
+            Err(why) => return not_started(d, area, why, status, rows),
+        };
+        if let Some(i) = d.clock.interrupted() {
+            return interrupt(d, i);
+        }
+        if !changes.is_empty() && d.cfg.stop_on_base_change {
+            let detail = base_change::stop_detail(d.cfg, &changes);
+            return owner(d, area, OwnerReason::BaseChanged, detail);
+        }
+        if !changes.is_empty() && changes != rows.base_told {
+            emit(
+                d,
+                Event::BaseChanged {
+                    area: area.to_string(),
+                    files: changes.clone(),
+                },
+            )?;
+            rows.base_told = changes;
+        }
+    }
     // The look just before the session is counted: every unbuilt area, and the snapshot the step
     // after the session marks from.
     let snapshot = match look_all(d, area)? {
@@ -903,6 +926,22 @@ fn session(d: &Driver, area: &str, status: &mut DriverStatus, rows: &mut Rows) -
     let out = announced(d, &mut run, folder_links, status);
     session_over(d, status);
     out
+}
+
+/// No session starts, for `why`: an outage is waited out (`Ok`: the loop starts again at its top), and
+/// anything else ends the run.
+fn not_started(
+    d: &Driver,
+    area: &str,
+    why: Before,
+    status: &mut DriverStatus,
+    rows: &mut Rows,
+) -> Step {
+    match why {
+        Before::Outage(detail) => github_wait(d, area, &mut rows.last_why, status, detail),
+        Before::Stop(reason) => obey(d, reason),
+        Before::Owner(reason, why) => owner_or_interrupt(d, area, reason, why),
+    }
 }
 
 /// The owner's unread rulings of `snapshot`, by rising id, each with its recorded text, as

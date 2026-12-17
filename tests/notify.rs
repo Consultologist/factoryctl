@@ -127,6 +127,15 @@ fn notifies_table() {
             },
             true,
         ),
+        // 0.3.0 (#84).
+        (
+            "base_changed",
+            Event::BaseChanged {
+                area: "07".into(),
+                files: vec![],
+            },
+            true,
+        ),
         // 0.2.0, Task 11: a wait's start is notified (the driver decides each time whether it
         // goes: not again for the same reason in a row); its end only when the start was missed.
         (

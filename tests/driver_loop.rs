@@ -371,6 +371,11 @@ impl Gh for Staged<'_> {
                 }
             }
         }
+        // Unless scripted, the base and the integration branch are at one commit (Task 10).
+        let branches = ["main", "m39-build"].map(|b| format!("{R}/branches/{b}"));
+        if branches.iter().any(|b| b == path) && !self.fake.has(method, path) {
+            return Ok(json!({"commit": {"sha": HEAD}}));
+        }
         self.gh.call(method, path, fields)
     }
     fn comments_page(
@@ -10031,4 +10036,505 @@ fn last_owner_stop(w: &World) -> Option<(OwnerReason, String)> {
         Event::StoppedForOwner { reason, detail, .. } => Some((reason.clone(), detail.clone())),
         _ => None,
     })
+}
+
+// ---- 0.3.0, plan 2, Task 10: protected files changed on the base branch (#84) ----
+
+use factoryctl::driver::{BaseChange, base_changes};
+
+const BASE_AT: &str = "b00000000000000000000000000000000000000b";
+const BUILD_AT: &str = "c00000000000000000000000000000000000000c";
+const MET_AT: &str = "d00000000000000000000000000000000000000d";
+
+/// `(path, mode, sha)` of a tree's files.
+type Files<'a> = &'a [(&'a str, &'a str, &'a str)];
+
+fn branch_read(branch: &str) -> String {
+    format!("{R}/branches/{branch}")
+}
+
+fn compare_read() -> String {
+    format!("{R}/compare/{BASE_AT}...{BUILD_AT}?per_page=1")
+}
+
+fn commit_read(commit: &str) -> String {
+    format!("{R}/git/commits/{commit}")
+}
+
+/// The read of the tree of `commit` ([`on_tree`]).
+fn tree_read(commit: &str) -> String {
+    format!("{R}/git/trees/tree-{commit}?recursive=1")
+}
+
+fn on_tree(gh: &mut FakeGh, commit: &str, files: Files) {
+    let entries: Vec<Value> = files
+        .iter()
+        .map(|(path, mode, sha)| {
+            let kind = if *mode == "160000" { "commit" } else { "blob" };
+            json!({"path": path, "mode": mode, "type": kind, "sha": sha})
+        })
+        .collect();
+    gh.on(
+        Method::Get,
+        &commit_read(commit),
+        Ok(json!({"tree": {"sha": format!("tree-{commit}")}})),
+    );
+    gh.on(
+        Method::Get,
+        &tree_read(commit),
+        Ok(json!({"truncated": false, "tree": entries})),
+    );
+}
+
+/// The two branches at their commits, meeting at `MET_AT`, and the trees of all three.
+fn branches_at(gh: &mut FakeGh, met: Files, base: Files, build: Files) {
+    for (branch, at) in [("main", BASE_AT), ("m39-build", BUILD_AT)] {
+        let head = json!({"commit": {"sha": at}});
+        gh.on(Method::Get, &branch_read(branch), Ok(head));
+    }
+    gh.on(
+        Method::Get,
+        &compare_read(),
+        Ok(json!({"status": "diverged", "merge_base_commit": {"sha": MET_AT}})),
+    );
+    on_tree(gh, MET_AT, met);
+    on_tree(gh, BASE_AT, base);
+    on_tree(gh, BUILD_AT, build);
+}
+
+const FILE: &str = "100644";
+const CI: &str = ".github/workflows/ci.yml";
+
+/// `ci.yml` changed on the base branch only.
+fn ci_changed(gh: &mut FakeGh) {
+    let old: Files = &[(CI, FILE, "old")];
+    branches_at(gh, old, &[(CI, FILE, "new")], old);
+}
+
+fn failed(status: Option<u16>, kind: GhErrorKind) -> Result<Value, GhError> {
+    Err(GhError {
+        status,
+        message: "no answer".into(),
+        kind,
+    })
+}
+
+/// Which protected files are reported, from the three trees: the merge base's, the base branch's
+/// and the integration branch's.
+#[test]
+fn base_changes_by_tree() {
+    type Row<'a> = (
+        &'a str,
+        Files<'a>,
+        Files<'a>,
+        Files<'a>,
+        &'a [(&'a str, bool)],
+    );
+    let old: Files = &[(CI, FILE, "old")];
+    let new: Files = &[(CI, FILE, "new")];
+    let own: Files = &[(CI, FILE, "own")];
+    let rows: Vec<Row> = vec![
+        ("changed on the base branch", old, new, old, &[(CI, false)]),
+        ("added on the base branch", &[], new, &[], &[(CI, false)]),
+        ("removed on the base branch", old, &[], old, &[(CI, false)]),
+        (
+            "its mode alone",
+            old,
+            &[(CI, "100755", "old")],
+            old,
+            &[(CI, false)],
+        ),
+        (
+            "a file turned into a link",
+            &[("CLAUDE.md", FILE, "a")],
+            &[("CLAUDE.md", "120000", "b")],
+            &[("CLAUDE.md", FILE, "a")],
+            &[("CLAUDE.md", false)],
+        ),
+        (
+            "a submodule's commit",
+            &[("sub/.claude", "160000", "a")],
+            &[("sub/.claude", "160000", "b")],
+            &[("sub/.claude", "160000", "a")],
+            &[("sub/.claude", false)],
+        ),
+        ("changed on the integration branch", old, old, own, &[]),
+        ("added on the integration branch", &[], &[], own, &[]),
+        ("removed on the integration branch", old, old, &[], &[]),
+        // As after a squash of the base branch's change too: the merge base stays.
+        ("the same change on both", old, new, new, &[]),
+        ("added alike on both", &[], new, new, &[]),
+        ("removed on both", old, &[], &[], &[]),
+        ("changed differently on both", old, new, own, &[(CI, true)]),
+        ("added differently on both", &[], new, own, &[(CI, true)]),
+        ("changed and removed", old, new, &[], &[(CI, true)]),
+        ("removed and changed", old, &[], own, &[(CI, true)]),
+        (
+            "unprotected files",
+            &[("src/a.rs", FILE, "old")],
+            &[("src/a.rs", FILE, "new"), ("docs/b.md", FILE, "new")],
+            &[("src/a.rs", FILE, "old")],
+            &[],
+        ),
+        // Merged in: the merge base is then the base branch's commit of that time.
+        ("after the base branch was merged in", new, new, new, &[]),
+        ("merged in, then changed there", new, new, own, &[]),
+        (
+            "several, by path",
+            old,
+            &[("src/CLAUDE.md", FILE, "n"), (CI, FILE, "new")],
+            own,
+            &[(CI, true), ("src/CLAUDE.md", false)],
+        ),
+    ];
+    let w = world(&["07"]);
+    for (name, met, base, build, want) in rows {
+        let mut gh = FakeGh::new();
+        branches_at(&mut gh, met, base, build);
+        let want: Vec<BaseChange> = want
+            .iter()
+            .map(|(path, both_sides)| BaseChange {
+                path: path.to_string(),
+                both_sides: *both_sides,
+            })
+            .collect();
+        assert_eq!(base_changes(&gh, &w.cfg, &w.protected), Ok(want), "{name}");
+    }
+}
+
+/// A plan named in `[areas.plans]` is left out, of whatever area and whatever other pattern covers
+/// it; every other file of its folder is compared.
+#[test]
+fn base_changes_leave_the_approved_plans_out() {
+    let (mut w, _) = owner_plans(&["07", "08"], false, 1);
+    w.cfg.protected_extra.push("docs/plans/".into());
+    let (seven, eight) = (plan_path("07"), plan_path("08"));
+    let base: Files = &[
+        (&seven, FILE, "new"),
+        (&eight, FILE, "new"),
+        ("docs/plans/README.md", FILE, "new"),
+    ];
+    let mut gh = FakeGh::new();
+    branches_at(&mut gh, &[], base, &[]);
+    for (approved, want) in [
+        (vec![], vec![&*seven, &*eight, "docs/plans/README.md"]),
+        (vec!["08"], vec![&*seven, "docs/plans/README.md"]),
+        (vec!["07", "08"], vec!["docs/plans/README.md"]),
+    ] {
+        for area in &approved {
+            approve(&mut w, area, b"any");
+        }
+        let protected = Protected::for_build(&w.cfg).unwrap();
+        let mut got: Vec<String> = base_changes(&gh, &w.cfg, &protected)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        got.sort();
+        let mut want = want;
+        want.sort();
+        assert_eq!(got, want, "{approved:?}");
+    }
+}
+
+/// A read that fails, or a tree cut short, is never "no change": an error, with whether it is an
+/// outage. Only an integration branch that is not there yet is nothing to report.
+#[test]
+fn base_changes_reads_that_fail() {
+    let w = world(&["07"]);
+    let cut = || Ok(json!({"truncated": true, "tree": []}));
+    let not_found = || failed(Some(404), GhErrorKind::Other);
+    let mut rows: Vec<(String, Result<Value, GhError>, bool)> = Vec::new();
+    for path in [
+        branch_read("main"),
+        branch_read("m39-build"),
+        compare_read(),
+        commit_read(MET_AT),
+        commit_read(BASE_AT),
+        commit_read(BUILD_AT),
+        tree_read(MET_AT),
+        tree_read(BASE_AT),
+        tree_read(BUILD_AT),
+    ] {
+        rows.push((path.clone(), failed(None, GhErrorKind::Unreachable), true));
+        rows.push((path.clone(), failed(Some(502), GhErrorKind::Busy), true));
+        rows.push((
+            path.clone(),
+            failed(Some(401), GhErrorKind::Rejected),
+            false,
+        ));
+        rows.push((path.clone(), Ok(json!({})), false));
+        if path.contains("git/trees") {
+            rows.push((path.clone(), cut(), false));
+        }
+        if path != branch_read("m39-build") {
+            rows.push((path, not_found(), false));
+        }
+    }
+    for (path, answer, waits) in rows {
+        let name = format!("{path}: {answer:?}");
+        let mut gh = FakeGh::new();
+        gh.on(Method::Get, &path, answer);
+        ci_changed(&mut gh);
+        let (why, waited) = base_changes(&gh, &w.cfg, &w.protected).expect_err(&name);
+        assert_eq!(waited, waits, "{name}: {why}");
+    }
+
+    let mut gh = FakeGh::new();
+    gh.on(Method::Get, &branch_read("m39-build"), not_found());
+    ci_changed(&mut gh);
+    assert_eq!(base_changes(&gh, &w.cfg, &w.protected), Ok(vec![]));
+}
+
+/// The fixture's one area and session with `stop_on_base_change` as given, and `ci.yml` changed on
+/// the base branch.
+fn base_changed(stop: bool) -> (World, FakeGh) {
+    let (mut w, mut gh) = one_session();
+    w.cfg.stop_on_base_change = stop;
+    ci_changed(&mut gh);
+    (w, gh)
+}
+
+/// The files of every `base_changed`.
+fn base_events(w: &World) -> Vec<Vec<BaseChange>> {
+    let of = |e: &Envelope| match &e.event {
+        Event::BaseChanged { area, files } => {
+            assert_eq!(area, "07");
+            Some(files.clone())
+        }
+        _ => None,
+    };
+    events(w).iter().filter_map(of).collect()
+}
+
+/// `stop_on_base_change = true`: the run stops before the area's first session, also when the area
+/// was granted more, and nothing is counted.
+#[test]
+fn base_change_stops_before_the_first_session() {
+    for granted in [0, 2] {
+        let (w, gh) = base_changed(true);
+        let mut c = Counts::load(&w.paths).unwrap();
+        c.grant("07", granted);
+        c.save(&w.paths).unwrap();
+        let (starter, parts) = (finishing(1), Parts::good());
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner));
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason.as_str(), "base_changed", "{detail}");
+        for word in [CI, "main", "m39-build"] {
+            assert!(detail.contains(word), "no {word:?} in {detail}");
+        }
+        assert!(!detail.contains("both sides"), "{detail}");
+        assert_no_session(&w, &starter, "base_changed");
+        assert!(!w.paths.after_session().exists());
+        let sent = parts.notifier.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter()
+                .any(|(_, m)| m.contains(CI) && m.contains("a merge commit")),
+            "{sent:?}"
+        );
+    }
+}
+
+/// The detail names at most 20 files, and which of them changed on both sides.
+#[test]
+fn base_change_stop_names_twenty_files() {
+    let (mut w, mut gh) = one_session();
+    w.cfg.stop_on_base_change = true;
+    let paths: Vec<String> = (0..23).map(|n| format!(".github/f{n:02}")).collect();
+    let base: Vec<(&str, &str, &str)> = paths.iter().map(|p| (p.as_str(), FILE, "new")).collect();
+    branches_at(&mut gh, &[], &base, &[(".github/f00", FILE, "own")]);
+    run(&w, gh, &finishing(1), &Parts::good(), None);
+    let (_, detail) = owner_event(&w);
+    assert!(
+        detail.contains(".github/f00 (changed on both sides), .github/f01,"),
+        "{detail}"
+    );
+    assert!(detail.contains(".github/f19 and 3 more"), "{detail}");
+    assert!(!detail.contains("f20"), "{detail}");
+}
+
+/// `stop_on_base_change = false`: logged and notified once for the area's start, and the session
+/// starts.
+#[test]
+fn base_change_is_told_and_the_run_goes_on() {
+    let (mut w, gh) = base_changed(false);
+    w.cfg.sessions.max_sessions = 2;
+    let (starter, parts) = (finishing(2), Parts::good());
+    let got = run(&w, gh, &starter, &parts, None);
+    assert_eq!(got, end(4, RunEndReason::SessionsUsedUp));
+    assert_eq!(starter.calls().len(), 2);
+    let want = BaseChange {
+        path: CI.into(),
+        both_sides: false,
+    };
+    assert_eq!(base_events(&w), [vec![want]]);
+    let at = |event: &str| names(&w).iter().position(|n| n == event).unwrap();
+    assert!(at("base_changed") < at("session_started"));
+    let sent = parts.notifier.sent.lock().unwrap().clone();
+    let told = sent.iter().filter(|(_, m)| m.contains(CI)).count();
+    assert_eq!(told, 1, "{sent:?}");
+    assert_eq!(count_of(&w, "stopped_for_owner"), 0);
+}
+
+/// A first session that is given back leaves the area at its start: not told again in this run.
+#[test]
+fn base_change_is_told_once_for_a_start() {
+    let (w, gh) = base_changed(false);
+    let starter = Timed::new(&w);
+    starter.push(200, 1, &failing(false, None, "server_error"));
+    starter.push(600, 0, &worked());
+    run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(starter.calls.get(), 2);
+    assert_eq!(*starter.used_during.borrow(), [1, 1]);
+    assert_eq!(base_events(&w).len(), 1);
+}
+
+/// An area that has had a session is never stopped in the middle, whatever the setting: the
+/// branches are not even read.
+#[test]
+fn base_change_is_not_looked_for_after_the_first_session() {
+    for (stop, first_area_started) in [(true, true), (false, true), (true, false)] {
+        let (mut w, gh) = base_changed(stop);
+        w.cfg.sessions.max_sessions = 2;
+        count_sessions(&w, u32::from(first_area_started));
+        let starter = finishing(2);
+        run_keep(&w, &gh, &starter, &Parts::good());
+        let read = gh.calls().iter().any(|(_, p, _)| *p == branch_read("main"));
+        assert_eq!(read, !first_area_started, "{stop}");
+        let sessions = if first_area_started { 1 } else { 0 };
+        assert_eq!(starter.calls().len(), sessions, "{stop}");
+        assert!(base_events(&w).is_empty(), "{stop}");
+    }
+}
+
+/// Nothing is said, and the session starts, when there is nothing to report or no integration
+/// branch yet.
+#[test]
+fn no_base_change_starts_the_session() {
+    let old: Files = &[(CI, FILE, "old")];
+    for there in [true, false] {
+        let (mut w, mut gh) = one_session();
+        w.cfg.stop_on_base_change = true;
+        if !there {
+            let gone = failed(Some(404), GhErrorKind::Other);
+            gh.on(Method::Get, &branch_read("m39-build"), gone);
+        }
+        branches_at(&mut gh, old, old, &[(CI, FILE, "own")]);
+        let starter = finishing(1);
+        run(&w, gh, &starter, &Parts::good(), None);
+        assert_eq!(starter.calls().len(), 1, "{there}");
+        assert_eq!(count_of(&w, "stopped_for_owner"), 0, "{there}");
+        assert!(base_events(&w).is_empty(), "{there}");
+    }
+}
+
+/// A failed read is tried three times, a minute apart, then waited out when it is an outage, and
+/// the owner's when it is not, as a truncated tree is. No session is counted meanwhile.
+#[test]
+fn base_change_reads_are_tried_and_waited_out() {
+    let outage = || failed(Some(502), GhErrorKind::Busy);
+    let cut = || Ok(json!({"truncated": true, "tree": []}));
+    for stop in [true, false] {
+        for (name, path, answer, times) in [
+            ("twice", branch_read("main"), outage(), 2),
+            ("lasting", compare_read(), outage(), 3),
+        ] {
+            let (mut w, mut gh) = one_session();
+            w.cfg.stop_on_base_change = stop;
+            for _ in 0..times {
+                gh.on(Method::Get, &path, answer.clone());
+            }
+            ci_changed(&mut gh);
+            let starter = finishing(1);
+            run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(w.clock.sleeps()[..2], [MINUTE, MINUTE], "{name}");
+            assert_eq!(waits(&w).len(), usize::from(times == 3), "{name}");
+            // Found once GitHub is back.
+            assert_eq!(starter.calls().len(), usize::from(!stop), "{name}");
+            assert_eq!(base_events(&w).len(), usize::from(!stop), "{name}");
+            if stop {
+                assert_eq!(owner_event(&w).0.as_str(), "base_changed", "{name}");
+                assert_eq!(used(&w, "07"), 0, "{name}");
+            }
+        }
+        for (path, answer, word) in [
+            (tree_read(BUILD_AT), cut(), "truncated"),
+            (
+                compare_read(),
+                failed(Some(401), GhErrorKind::Rejected),
+                "no answer",
+            ),
+        ] {
+            let (mut w, mut gh) = one_session();
+            w.cfg.stop_on_base_change = stop;
+            gh.on(Method::Get, &path, answer);
+            // The last answer repeats: never read well.
+            let mut again = FakeGh::new();
+            ci_changed(&mut again);
+            for p in [
+                branch_read("main"),
+                branch_read("m39-build"),
+                compare_read(),
+                commit_read(MET_AT),
+                commit_read(BASE_AT),
+                commit_read(BUILD_AT),
+                tree_read(MET_AT),
+                tree_read(BASE_AT),
+            ] {
+                if p != path {
+                    gh.on(Method::Get, &p, again.call(Method::Get, &p, &[]));
+                }
+            }
+            let starter = finishing(1);
+            let got = run(&w, gh, &starter, &Parts::good(), None);
+            assert_eq!(got, end(3, RunEndReason::Owner), "{word}");
+            let (reason, detail) = owner_event(&w);
+            assert_eq!(reason, OwnerReason::GithubError, "{word}");
+            assert!(detail.contains(word), "{detail}");
+            assert_no_session(&w, &starter, word);
+        }
+    }
+}
+
+/// The stop file and an interrupt are obeyed between two tries.
+#[test]
+fn base_change_retry_obeys_a_stop() {
+    for interrupt in [false, true] {
+        let (w, mut gh) = one_session();
+        gh.on(
+            Method::Get,
+            &branch_read("main"),
+            failed(Some(502), GhErrorKind::Busy),
+        );
+        let want = if interrupt {
+            w.clock.interrupt.set(Some(Interrupt::Signal));
+            end(1, RunEndReason::Interrupted)
+        } else {
+            let paths = StatePaths::for_build(&w.cfg);
+            *w.clock.on_sleep.borrow_mut() = Some(Box::new(move || {
+                write_stop(&paths, StopMode::Session).unwrap();
+            }));
+            end(0, RunEndReason::StopSession)
+        };
+        let starter = finishing(1);
+        assert_eq!(run(&w, gh, &starter, &Parts::good(), None), want);
+        assert_eq!(w.clock.sleeps(), [MINUTE]);
+        assert_no_session(&w, &starter, "stopped");
+    }
+}
+
+/// The tamper check and the plan's checks come first.
+#[test]
+fn base_change_comes_after_the_plan() {
+    let (mut w, mut gh) = owner_plans(&["07"], false, 1);
+    w.cfg.stop_on_base_change = true;
+    ci_changed(&mut gh);
+    run(&w, gh, &finishing(1), &Parts::good(), None);
+    assert_eq!(owner_event(&w).0, OwnerReason::PlanMissing);
+
+    let (w, gh) = base_changed(true);
+    let parts = parts_with(vec![Err(TamperFailure::Problems(vec!["changed".into()]))]);
+    run(&w, gh, &finishing(1), &parts, None);
+    assert_eq!(owner_event(&w).0, OwnerReason::Tamper);
 }

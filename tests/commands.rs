@@ -1170,8 +1170,62 @@ fn issue_json(fx: &Fx, area: &str, number: u64, labels: &[&str]) -> Value {
     })
 }
 
+const BASE_AT: &str = "b00000000000000000000000000000000000000b";
+const BUILD_AT: &str = "c00000000000000000000000000000000000000c";
+const MET_AT: &str = "d00000000000000000000000000000000000000d";
+
+/// The base and the integration branch at their commits, where they meet, and the protected files of
+/// the three trees, each `(path, sha)`.
+fn branches_at(
+    gh: &mut FakeGh,
+    met: &[(&str, &str)],
+    base: &[(&str, &str)],
+    build: &[(&str, &str)],
+) {
+    for (branch, at) in [("main", BASE_AT), ("m39-build", BUILD_AT)] {
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/branches/{branch}"),
+            Ok(json!({"commit": {"sha": at}})),
+        );
+    }
+    gh.on(
+        Method::Get,
+        &format!("{REPO}/compare/{BASE_AT}...{BUILD_AT}?per_page=1"),
+        Ok(json!({"merge_base_commit": {"sha": MET_AT}})),
+    );
+    for (at, files) in [(MET_AT, met), (BASE_AT, base), (BUILD_AT, build)] {
+        let entries: Vec<Value> = files
+            .iter()
+            .map(|(p, sha)| json!({"path": p, "mode": "100644", "type": "blob", "sha": sha}))
+            .collect();
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/git/commits/{at}"),
+            Ok(json!({"tree": {"sha": format!("tree-{at}")}})),
+        );
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/git/trees/tree-{at}?recursive=1"),
+            Ok(json!({"truncated": false, "tree": entries})),
+        );
+    }
+}
+
 /// Area 00 built, 01 in progress with a PR whose checks pass, 02 blocked, 03 not started.
 fn status_gh(fx: &Fx) -> FakeGh {
+    let mut gh = status_gh_alone(fx);
+    branches_at(
+        &mut gh,
+        &[],
+        &[("CLAUDE.md", "new"), (".github/a.yml", "new"), ("a", "new")],
+        &[("CLAUDE.md", "own")],
+    );
+    gh
+}
+
+/// [`status_gh`] without the branches' trees.
+fn status_gh_alone(fx: &Fx) -> FakeGh {
     let mut gh = FakeGh::new();
     gh.on(
         Method::Get,
@@ -1292,8 +1346,81 @@ fn status_json_shape() {
                  "last_commit": null, "behind_integration": null, "error": null}
             ],
             "integration": {"branch": "m39-build", "base": "main", "behind_by": 0,
-                            "ahead_by": 5, "error": null}
+                            "ahead_by": 5, "error": null},
+            "base_changes": {
+                "files": [{"path": ".github/a.yml", "both_sides": false},
+                          {"path": "CLAUDE.md", "both_sides": true}],
+                "error": null
+            }
         })
+    );
+}
+
+/// 0.3.0 (#84): the protected files changed on the base branch, whatever `stop_on_base_change` says
+/// and whatever the areas' states; each commit's tree is read once.
+#[test]
+fn status_shows_base_changes() {
+    let paths: Vec<String> = (0..23).map(|n| format!(".github/f{n:02}")).collect();
+    let many: Vec<(&str, &str)> = paths.iter().map(|p| (p.as_str(), "new")).collect();
+    for stop in [true, false] {
+        let mut fx = status_fx();
+        fx.cfg.stop_on_base_change = stop;
+        let head = "Protected files changed on main that m39-build does not have: ";
+        for (base, want) in [
+            (&[][..], "none".to_string()),
+            (
+                &[("CLAUDE.md", "new"), ("src/a\u{1b}/AGENTS.md", "new")],
+                "CLAUDE.md (changed on both sides), src/a\\x1b/AGENTS.md".to_string(),
+            ),
+            (&many, ".github/f19 and 3 more".to_string()),
+        ] {
+            let mut gh = status_gh_alone(&fx);
+            branches_at(&mut gh, &[], base, &[("CLAUDE.md", "own")]);
+            let mut out = Vec::new();
+            status::run(&fx.env(), &gh, "tester", false, PLAIN, &mut out).unwrap();
+            let text = string(out);
+            let line = text.lines().find(|l| l.starts_with(head));
+            let line = line.unwrap_or_else(|| panic!("no line in\n{text}"));
+            assert!(line.ends_with(&want), "{line}");
+            let trees = gh
+                .calls()
+                .iter()
+                .filter(|(_, p, _)| p.contains("/git/trees/"))
+                .count();
+            assert_eq!(trees, 3);
+            // `--json` lists them all.
+            let got = status_json(&fx, gh);
+            let files = got["base_changes"]["files"].as_array().unwrap();
+            assert_eq!(files.len(), base.len(), "{got}");
+        }
+    }
+}
+
+/// The files could not be read: said, never shown as none, and the rest of the status stays.
+#[test]
+fn status_says_when_base_changes_cannot_be_read() {
+    let fx = status_fx();
+    let gh = || {
+        let mut gh = status_gh_alone(&fx);
+        gh.on(
+            Method::Get,
+            &format!("{REPO}/git/trees/tree-{BUILD_AT}?recursive=1"),
+            Ok(json!({"truncated": true, "tree": []})),
+        );
+        branches_at(&mut gh, &[], &[("CLAUDE.md", "new")], &[]);
+        gh
+    };
+    let got = status_json(&fx, gh());
+    assert!(got["base_changes"]["files"].is_null(), "{got}");
+    let error = got["base_changes"]["error"].as_str().unwrap();
+    assert!(error.contains("truncated"), "{got}");
+    assert_eq!(got["integration"]["ahead_by"], 5, "{got}");
+    let mut out = Vec::new();
+    status::run(&fx.env(), &gh(), "tester", false, PLAIN, &mut out).unwrap();
+    let text = string(out);
+    assert!(
+        text.contains("that m39-build does not have: could not read: "),
+        "{text}"
     );
 }
 
