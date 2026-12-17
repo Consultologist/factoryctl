@@ -10,6 +10,8 @@
 //! folder (a fifo, socket or device is an error, never a read that can hang), reads within bounds,
 //! and reports every problem rather than passing what it could not read.
 
+#![deny(clippy::indexing_slicing)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
@@ -321,18 +323,27 @@ fn token_byte(b: u8) -> bool {
 /// that is not a [`token_byte`]), followed by at least [`MIN_TOKEN_BODY`] token bytes.
 fn holds_token(bytes: &[u8], prefix: &[u8]) -> bool {
     let mut from = 0;
-    while let Some(at) = find(&bytes[from..], prefix).map(|a| a + from) {
-        let starts_word = at == 0 || !token_byte(bytes[at - 1]);
-        let body = bytes[at + prefix.len()..]
-            .iter()
-            .take_while(|b| token_byte(**b))
-            .count();
+    loop {
+        // A range that does not exist counts as a token found: a secret is never passed over.
+        let Some(tail) = bytes.get(from..) else {
+            return true;
+        };
+        let Some(at) = find(tail, prefix).map(|a| a + from) else {
+            return false;
+        };
+        let starts_word = match at.checked_sub(1).and_then(|i| bytes.get(i)) {
+            None => true,
+            Some(before) => !token_byte(*before),
+        };
+        let Some(after) = bytes.get(at + prefix.len()..) else {
+            return true;
+        };
+        let body = after.iter().take_while(|b| token_byte(**b)).count();
         if starts_word && body >= MIN_TOKEN_BODY {
             return true;
         }
         from = at + 1;
     }
-    false
 }
 
 /// One of [`SECRET_PATTERNS`].
@@ -357,8 +368,10 @@ pub fn secret_looking(path: &str, bytes: &[u8]) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     SECRET_PATTERNS.iter().any(|p| match p {
         SecretPattern::OnOneLine(first, then) => bytes.split(|b| *b == b'\n').any(|line| {
-            find(line, first.as_bytes())
-                .is_some_and(|at| find(&line[at + first.len()..], then.as_bytes()).is_some())
+            find(line, first.as_bytes()).is_some_and(|at| {
+                line.get(at + first.len()..)
+                    .is_none_or(|after| find(after, then.as_bytes()).is_some())
+            })
         }),
         SecretPattern::Contains(text) => find(bytes, text.as_bytes()).is_some(),
         SecretPattern::NamedContaining(file, text) => {
@@ -1204,8 +1217,11 @@ fn lexically_within(dir: &OwnedFd, key: &str, target: &str, item: &str) -> bool 
                     ups += 1;
                 } else {
                     let real = (1..=own.len()).all(|n| {
+                        let Some(names) = own.get(..n) else {
+                            return false;
+                        };
                         let mut path = vec![".."; ups];
-                        path.extend_from_slice(&own[..n]);
+                        path.extend_from_slice(names);
                         matches!(kind(dir, &path.join("/")), Ok(Kind::Dir(_)))
                     });
                     if !real {
@@ -1452,9 +1468,12 @@ fn hash_regular(
         if total > MAX_FILE {
             return Err(too_large());
         }
-        hasher.update(&buf[..n]);
+        let Some(chunk) = buf.get(..n) else {
+            return Err("cannot read: a read returned more than the buffer".to_string());
+        };
+        hasher.update(chunk);
         if treat != Treat::Plain {
-            kept.extend_from_slice(&buf[..n]);
+            kept.extend_from_slice(chunk);
         }
     }
     let (sha256, raw) = match treat {
@@ -1605,10 +1624,15 @@ fn plain_url(url: &[u8]) -> bool {
     let Some(at) = url.iter().position(|b| *b == b'@') else {
         return false;
     };
-    let Some(colon) = url[at + 1..].iter().position(|b| *b == b':') else {
+    let Some(colon) = url
+        .get(at + 1..)
+        .and_then(|after| after.iter().position(|b| *b == b':'))
+    else {
         return false;
     };
-    let (user, host) = (&url[..at], &url[at + 1..at + 1 + colon]);
+    let (Some(user), Some(host)) = (url.get(..at), url.get(at + 1..at + 1 + colon)) else {
+        return false;
+    };
     !user.is_empty()
         && !host.is_empty()
         && user.iter().all(|b| name_char(*b))
@@ -1768,11 +1792,11 @@ pub fn parse_git_config(content: &[u8]) -> Result<Vec<GitConfigKey>, String> {
                     let rest = trim_start(rest);
                     value = ValueState::default();
                     assigned = false;
-                    match rest.first() {
-                        None | Some(b'#') | Some(b';') => {}
-                        Some(b'=') => {
+                    match rest.split_first() {
+                        None | Some((b'#' | b';', _)) => {}
+                        Some((b'=', after)) => {
                             assigned = true;
-                            value.read(&rest[1..]).map_err(|_| bad())?
+                            value.read(after).map_err(|_| bad())?
                         }
                         Some(_) => return Err(bad()),
                     }
@@ -1853,8 +1877,7 @@ impl ValueState {
     fn read(&mut self, bytes: &[u8]) -> Result<(), ()> {
         self.continued = false;
         let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
+        while let Some(&b) = bytes.get(i) {
             if (b == b' ' || b == b'\t') && !self.quoted {
                 if self.trim_len == 0 {
                     self.trim_len = self.text.len();
@@ -1876,10 +1899,13 @@ impl ValueState {
                     }
                     // Only `\"` and `\\`: git reads `\n`, `\t` and `\b` as other characters,
                     // and refuses the rest, so the value read here is what git reads.
-                    if !matches!(bytes[i + 1], b'"' | b'\\') {
+                    let Some(&escaped) = bytes.get(i + 1) else {
+                        return Err(());
+                    };
+                    if !matches!(escaped, b'"' | b'\\') {
                         return Err(());
                     }
-                    self.text.push(bytes[i + 1]);
+                    self.text.push(escaped);
                     i += 2;
                     continue;
                 }
@@ -1902,11 +1928,11 @@ impl ValueState {
 }
 
 fn trim_start(line: &[u8]) -> &[u8] {
-    let start = line
-        .iter()
-        .position(|b| *b != b' ' && *b != b'\t')
-        .unwrap_or(line.len());
-    &line[start..]
+    let mut rest = line;
+    while let Some((b' ' | b'\t', tail)) = rest.split_first() {
+        rest = tail;
+    }
+    rest
 }
 
 /// The section of a `[...]` line, lower case, and its subsection: as written for
@@ -1951,7 +1977,7 @@ fn section_header(line: &[u8]) -> Option<(String, Option<String>, Option<Vec<u8>
         }
         sub = Some(String::from_utf8_lossy(&text).into_owned());
         sub_bytes = Some(text);
-        rest = &rest[i + 1..];
+        rest = rest.get(i + 1..)?;
     }
     let rest = trim_start(rest.strip_prefix(b"]")?);
     if !matches!(rest.first(), None | Some(b'#') | Some(b';')) {

@@ -15,6 +15,9 @@ fn completions_name_every_command() {
     assert!(expected.contains(&"abort".to_string()));
     assert!(expected.contains(&"claude-version".to_string()));
     assert!(expected.contains(&"runbook".to_string()));
+    for mode in ["add", "area", "plan", "protected"] {
+        assert!(expected.contains(&mode.to_string()), "{mode}");
+    }
     for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
         let mut buf = Vec::new();
         clap_complete::generate(shell, &mut cli::public_command(), "factoryctl", &mut buf);
@@ -32,6 +35,7 @@ fn completions_name_every_command() {
             !text.contains("factoryctl__subcmd__guard") && !text.contains("(guard)"),
             "{shell}"
         );
+        assert!(!text.contains("add-helper"), "{shell}");
         assert!(
             !text.contains("factoryctl,guard") && !text.contains("\"guard\""),
             "{shell}"

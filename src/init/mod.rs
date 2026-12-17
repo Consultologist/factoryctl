@@ -43,8 +43,8 @@ pub fn config_file(
     finish_config(t, build, &rel, &text, confirm, out)
 }
 
-/// The shared end of `init config …`: note an installed config that does not load, install the
-/// text, and name the next step (R4).
+/// The shared end of `init config …`: note an installed config that does not load, or is of an
+/// older format, install the text, and name the next step (R4).
 fn finish_config(
     t: &Target,
     build: &str,
@@ -56,8 +56,14 @@ fn finish_config(
     let note = match read_installed(t, rel)? {
         Some(old) => config::parse_build(build, &old, &t.base.join(rel))
             .err()
-            .map(|e| {
-                format!("The installed config is not valid ({e}); it is shown below as it is.")
+            .map(|e| match config::old_format(&old) {
+                // The steps to convert it by hand are no help here.
+                Some(format) => {
+                    format!("The installed config is format {format}; it is replaced by this one.")
+                }
+                None => {
+                    format!("The installed config is not valid ({e}); it is shown below as it is.")
+                }
             }),
         None => None,
     };

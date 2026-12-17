@@ -224,9 +224,10 @@ fn real_preflight(
     paths: &StatePaths,
     gh: &dyn Gh,
     protected: &Protected,
+    unchanged: Unchanged,
 ) -> Result<RunLock, Refusal> {
     with_real_preflight(cfg, paths, gh, protected, |p| {
-        preflight(p, &real_env, &SystemMeta as &dyn ConfigMeta)
+        preflight(p, &real_env, &SystemMeta as &dyn ConfigMeta, unchanged)
     })
 }
 
@@ -237,8 +238,19 @@ fn print_problems(err: &mut dyn std::io::Write, problems: &[String]) {
 }
 
 type Loader<'a> = &'a dyn Fn(&str) -> Result<(BuildConfig, StatePaths), String>;
-type Checker<'a> =
-    &'a dyn Fn(&BuildConfig, &StatePaths, &dyn Gh, &Protected) -> Result<RunLock, Refusal>;
+/// The checks before the loop, on a config and what was worked out from it. A `Checker` asks the
+/// [`Unchanged`] it is given once it holds the lock, before any other check.
+type Checker<'a> = &'a dyn Fn(
+    &BuildConfig,
+    &StatePaths,
+    &dyn Gh,
+    &Protected,
+    Unchanged,
+) -> Result<RunLock, Refusal>;
+
+/// Whether the installed config is still the one the run read before it held the lock; `Err` is
+/// the problem the run is refused with.
+pub type Unchanged<'a> = &'a dyn Fn() -> Result<(), String>;
 
 /// What the checks before the loop are run with.
 pub struct Setup<'a> {
@@ -351,6 +363,20 @@ fn real_wiring() -> Wiring<'static> {
     }
 }
 
+/// [`Unchanged`] for `cfg`: loads the config again and compares. An `add` may have written it
+/// between the run's first read and the lock, in a background run's wait between two tries of the
+/// checks above all. Everything the run works with (the paths, the protected list, the tamper
+/// check) comes from `cfg`, so a run that passes here uses the installed config throughout.
+fn unchanged(w: &Wiring, build: &str, cfg: &BuildConfig) -> Result<(), String> {
+    const CHANGED: &str =
+        "the config changed while the run started; nothing was started: run again";
+    match (w.load)(build) {
+        Ok((now, _)) if now == *cfg => Ok(()),
+        Ok(_) => Err(CHANGED.to_string()),
+        Err(e) => Err(format!("{CHANGED} once the config loads. {e}")),
+    }
+}
+
 /// `dir` holds `build`'s config and no other (one build per server in this release). `Err` is
 /// the problem and what to do, naming the file to keep (`several_builds`).
 pub fn one_build_in(dir: &Path, build: &str) -> Result<(), String> {
@@ -443,7 +469,7 @@ fn foreground_inner(
     let gh = BoundedGh::new();
     let lock = match checked(
         &setup,
-        &mut || (w.check)(&cfg, &paths, &gh, &protected),
+        &mut || (w.check)(&cfg, &paths, &gh, &protected, &|| unchanged(w, build, &cfg)),
         err,
     ) {
         Ok(l) => l,
@@ -622,7 +648,7 @@ pub fn background_with(
     };
     let lock = match checked(
         &setup,
-        &mut || (w.check)(&cfg, &paths, &gh, &protected),
+        &mut || (w.check)(&cfg, &paths, &gh, &protected, &|| unchanged(w, build, &cfg)),
         err,
     ) {
         Ok(l) => l,

@@ -90,6 +90,27 @@ impl Pattern {
             .match_indices('/')
             .any(|(i, _)| self.matches_at(&repo_path[i + 1..]))
     }
+
+    /// Whether `repo_path` is under a folder this pattern names, whether or not it is written as one
+    /// (with its trailing `/`).
+    pub fn names_folder_above(&self, repo_path: &str) -> bool {
+        let under = |path: &str| {
+            path.strip_prefix(self.body.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        under(repo_path)
+            || self.anywhere
+                && repo_path
+                    .match_indices('/')
+                    .any(|(i, _)| under(&repo_path[i + 1..]))
+    }
+
+    /// Whether this pattern matches every path `other` does. `other`'s body is the shortest of
+    /// them; the rest are that body at any depth (`**/`), which only a `**/` pattern matches, and
+    /// what is under it (a directory), which only a directory pattern matches.
+    pub fn covers(&self, other: &Pattern) -> bool {
+        (self.anywhere || !other.anywhere) && (self.dir || !other.dir) && self.matches(&other.body)
+    }
 }
 
 /// A build's protected list: the fixed set, its runbook and `protected.extra`.
@@ -143,5 +164,10 @@ impl Protected {
             return Some(&self.unchecked);
         }
         self.patterns.iter().find(|p| p.matches(&normal))
+    }
+
+    /// The first pattern that alone protects everything `pattern` would, if any.
+    pub fn covering(&self, pattern: &Pattern) -> Option<&Pattern> {
+        self.patterns.iter().find(|p| p.covers(pattern))
     }
 }

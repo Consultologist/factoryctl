@@ -160,3 +160,55 @@ fn shell_and_repo_matchers_agree() {
     }
     assert_eq!(over, SHELL_OVER_REFUSALS, "the over-refusals are listed");
 }
+
+/// A pattern covers another when it alone matches everything the other does.
+#[test]
+fn covers() {
+    for (one, other, want) in [
+        (".github/", ".github/", true),
+        (".github/", ".github/workflows/", true),
+        (".github/", ".github/workflows/ci.yml", true),
+        (".github/", ".github", true),
+        (".github/", "**/.github/", false),
+        (".github/", ".githubx/", false),
+        (".github/workflows/", ".github/", false),
+        ("**/CLAUDE.md", "CLAUDE.md", true),
+        ("**/CLAUDE.md", "docs/CLAUDE.md", true),
+        ("**/CLAUDE.md", "**/docs/CLAUDE.md", true),
+        // As a folder it holds files the file pattern does not match.
+        ("**/CLAUDE.md", "CLAUDE.md/", false),
+        ("CLAUDE.md", "**/CLAUDE.md", false),
+        ("**/.claude/", "a/.claude/x", true),
+        ("**/.claude/", "**/.claude/x/", true),
+        ("docs/a.md", "docs/a.md", true),
+        ("docs/a.md", "docs/", false),
+    ] {
+        let p = |t| Pattern::parse(t).unwrap();
+        assert_eq!(p(one).covers(&p(other)), want, "{one} covers {other}");
+    }
+}
+
+/// A path under a folder the pattern's words name, whether or not the pattern ends in `/`.
+#[test]
+fn names_folder_above() {
+    for (pattern, path, want) in [
+        ("spec", "spec/a.md", true),
+        ("spec", "spec/deep/a.md", true),
+        ("spec/", "spec/a.md", true),
+        ("spec", "spec", false),
+        ("spec", "spec.md", false),
+        ("spec", "specs/a.md", false),
+        ("spec", "docs/spec/a.md", false),
+        ("docs/spec", "docs/spec/a.md", true),
+        ("**/spec", "spec/a.md", true),
+        ("**/spec", "docs/spec/a.md", true),
+        // A file of the folder's own name does not hide the folder.
+        ("**/spec", "spec/spec", true),
+        ("**/spec", "docs/spec", false),
+        ("**/spec", "docs/myspec/a.md", false),
+        ("**/docs/spec", "a/docs/spec/b", true),
+    ] {
+        let p = Pattern::parse(pattern).unwrap();
+        assert_eq!(p.names_folder_above(path), want, "{pattern} and {path}");
+    }
+}

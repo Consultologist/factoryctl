@@ -2569,6 +2569,7 @@ type TestChecker<'a> = &'a dyn Fn(
     &StatePaths,
     &dyn factoryctl::github::Gh,
     &Protected,
+    run::Unchanged,
 ) -> Result<RunLock, Refusal>;
 
 /// `run`'s wiring with `load` and `check`, a notifier that sends nothing and a clock that does
@@ -2601,7 +2602,8 @@ fn run_stops_with_several_builds() {
             let check = |_: &BuildConfig,
                          _: &StatePaths,
                          _: &dyn factoryctl::github::Gh,
-                         _: &Protected|
+                         _: &Protected,
+                         _: run::Unchanged|
              -> Result<RunLock, Refusal> {
                 panic!("no check may run with several build configs")
             };
@@ -2666,7 +2668,11 @@ fn foreground_case(
             Ok((fx.cfg.clone(), fx.paths.clone()))
         }
     };
-    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+    let check = |_: &BuildConfig,
+                 _: &StatePaths,
+                 _: &dyn factoryctl::github::Gh,
+                 _: &Protected,
+                 _: run::Unchanged| {
         if check_fails {
             Err(Refusal {
                 problems: vec!["a check failed".to_string()],
@@ -2711,7 +2717,11 @@ fn background_run_disables_its_service_on_every_early_exit() {
 
 fn background_case(fx: &Fx, from: Option<&str>, enable: Result<(), String>) -> (u8, bool, bool) {
     let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+    let check = |_: &BuildConfig,
+                 _: &StatePaths,
+                 _: &dyn factoryctl::github::Gh,
+                 _: &Protected,
+                 _: run::Unchanged| {
         RunLock::acquire_in(&fx.lock_dir, "m39").map_err(|e| Refusal {
             problems: vec![e.to_string()],
             lock: None,
@@ -2973,7 +2983,11 @@ fn failure_before_the_lock_writes_nothing() {
 fn foreground_with_records_a_failure_after_the_lock() {
     let fx = Fx::new();
     let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-    let check = |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
+    let check = |_: &BuildConfig,
+                 _: &StatePaths,
+                 _: &dyn factoryctl::github::Gh,
+                 _: &Protected,
+                 _: run::Unchanged| {
         Err(Refusal {
             problems: vec!["A stop is pending".to_string()],
             lock: Some(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap()),
@@ -3027,10 +3041,13 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
             move |_: &BuildConfig| Box::new(rec.clone()) as Box<dyn Notifier>
         };
         let load = |_: &str| Ok((fx.cfg.clone(), fx.paths.clone()));
-        let check =
-            |_: &BuildConfig, _: &StatePaths, _: &dyn factoryctl::github::Gh, _: &Protected| {
-                Ok(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap())
-            };
+        let check = |_: &BuildConfig,
+                     _: &StatePaths,
+                     _: &dyn factoryctl::github::Gh,
+                     _: &Protected,
+                     _: run::Unchanged| {
+            Ok(RunLock::acquire_in(&fx.lock_dir, "m39").unwrap())
+        };
         let w = run::Wiring {
             load: &load,
             check: &check,
@@ -3064,6 +3081,156 @@ fn log_not_opened_after_the_lock_notifies_in_the_background() {
             assert_eq!((s.session, s.area), (None, None), "row {row}");
         }
     }
+}
+
+/// What a run of [`changed_config_case`] left.
+struct ChangedConfig {
+    code: u8,
+    checks: u32,
+    loads: u32,
+    err: String,
+    sent: Vec<(String, String)>,
+}
+
+/// `run` with a `load` that gives the fixture's config `same` times and then `then`, over a check
+/// that, as preflight does, takes the lock, asks whether the config is unchanged, and only then
+/// fails for GitHub `transient` times. It must be refused before a check passes.
+fn changed_config_case(
+    fx: &Fx,
+    background: bool,
+    same: u32,
+    then: Result<BuildConfig, String>,
+    transient: u32,
+) -> ChangedConfig {
+    let (loads, checks) = (Cell::new(0), Cell::new(0));
+    let load = |_: &str| {
+        loads.set(loads.get() + 1);
+        let cfg = if loads.get() <= same {
+            fx.cfg.clone()
+        } else {
+            then.clone()?
+        };
+        let paths = StatePaths::for_build(&cfg);
+        Ok((cfg, paths))
+    };
+    let check = |_: &BuildConfig,
+                 _: &StatePaths,
+                 _: &dyn factoryctl::github::Gh,
+                 _: &Protected,
+                 unchanged: run::Unchanged| {
+        checks.set(checks.get() + 1);
+        let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+        let (problem, transient) = match unchanged() {
+            Err(e) => (e, false),
+            Ok(()) if checks.get() <= transient => ("GitHub is down".to_string(), true),
+            Ok(()) => panic!("the run would start on the config from before the change"),
+        };
+        Err(Refusal {
+            problems: vec![problem],
+            lock: Some(lock),
+            transient,
+        })
+    };
+    let rec = SharedRec::default();
+    let notifier = {
+        let rec = rec.clone();
+        move |_: &BuildConfig| Box::new(rec.clone()) as Box<dyn Notifier>
+    };
+    let w = run::Wiring {
+        notifier: &notifier,
+        ..wiring(&load, &check)
+    };
+    let mut err = Vec::new();
+    let code = run::foreground_with("m39", None, background, &w, &|| Ok(()), &mut err);
+    ChangedConfig {
+        code,
+        checks: checks.get(),
+        loads: loads.get(),
+        err: String::from_utf8(err).unwrap(),
+        sent: rec.0.lock().unwrap().clone(),
+    }
+}
+
+/// A config that changed, or no longer loads, between the run's first read and the lock (an `add`
+/// in a background run's retry wait, say) refuses the run as a setup failure, whichever try of the
+/// checks finds it: recorded, notified, not tried again.
+#[test]
+fn a_config_changed_while_the_run_starts_is_refused() {
+    const CHANGED: &str =
+        "the config changed while the run started; nothing was started: run again";
+    // (row, background, loads that give the same config, tries that fail for GitHub)
+    for (row, background, same, transient) in [
+        ("foreground", false, 1, 0),
+        ("background", true, 1, 0),
+        ("background, in the retry wait", true, 2, 1),
+        ("background, in the third wait", true, 4, 3),
+    ] {
+        for loads in [true, false] {
+            let fx = Fx::new();
+            let then = if loads {
+                let mut cfg = fx.cfg.clone();
+                cfg.protected_extra.push("spec/".to_string());
+                Ok(cfg)
+            } else {
+                Err("m39.toml: expected a value".to_string())
+            };
+            let got = changed_config_case(&fx, background, same, then, transient);
+            let case = format!("{row}, loads {loads}: {}", got.err);
+            assert_eq!(got.code, 5, "{case}");
+            assert_eq!((got.checks, got.loads), (transient + 1, same + 1), "{case}");
+            assert!(got.err.contains(CHANGED), "{case}");
+            assert_eq!(got.err.contains("expected a value"), !loads, "{case}");
+            let events = fx.events();
+            assert!(
+                matches!(&events[..], [e] if matches!(&e.event,
+                    Event::RunEnded { exit_code: 5, reason: RunEndReason::Setup, detail }
+                        if detail.starts_with(CHANGED))),
+                "{case}: {events:?}"
+            );
+            assert_eq!(got.sent.len(), 1, "{case}: {:?}", got.sent);
+            assert!(got.sent[0].1.contains(CHANGED), "{case}: {:?}", got.sent);
+            assert!(!RunLock::is_held_in(&fx.lock_dir, "m39").unwrap(), "{case}");
+        }
+    }
+}
+
+/// `run background`'s own checks at the terminal make the same comparison, and enable nothing.
+#[test]
+fn run_background_does_not_enable_after_a_changed_config() {
+    let fx = Fx::new();
+    let loads = Cell::new(0);
+    let load = |_: &str| {
+        loads.set(loads.get() + 1);
+        let mut cfg = fx.cfg.clone();
+        if loads.get() > 1 {
+            cfg.protected_extra.push("spec/".to_string());
+        }
+        Ok((cfg, fx.paths.clone()))
+    };
+    let check = |_: &BuildConfig,
+                 _: &StatePaths,
+                 _: &dyn factoryctl::github::Gh,
+                 _: &Protected,
+                 unchanged: run::Unchanged| {
+        let lock = RunLock::acquire_in(&fx.lock_dir, "m39").unwrap();
+        match unchanged() {
+            Ok(()) => Ok(lock),
+            Err(e) => Err(Refusal {
+                problems: vec![e],
+                lock: Some(lock),
+                transient: false,
+            }),
+        }
+    };
+    let enable = || -> Result<(), String> { panic!("the service must not be enabled") };
+    let mut err = Vec::new();
+    let code = run::background_with("m39", None, &wiring(&load, &check), &enable, &mut err);
+    let err = string(err);
+    assert_eq!(code, 5, "{err}");
+    assert!(
+        err.contains("the config changed while the run started"),
+        "{err}"
+    );
 }
 
 // ---- grant and accept when the event cannot be written ----

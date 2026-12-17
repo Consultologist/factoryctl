@@ -1,8 +1,9 @@
 //! One function per rule of docs/05 "Validation". Each returns the problem as text.
 
-use super::raw::{Raw, RawNotifyMethod};
+use super::raw::{Raw, RawAuthor, RawNotifyMethod};
+use super::{ApprovedPlan, Plans};
 use crate::protected::Pattern;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Arguments a session's `claude -p` must never get from the config.
 const FORBIDDEN_ARGS: &[&str] = &[
@@ -35,17 +36,9 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     area_ids_safe(raw)?;
     area_ids_unique(raw)?;
     plugins_valid(raw)?;
-    credentials_valid(raw)?;
-    let repositories: Vec<String> = std::iter::once(raw.build.repository.clone())
-        .chain(raw.content_repositories.keys().cloned())
-        .collect();
-    let keys: Vec<(String, String)> = raw
-        .home
-        .deploy_keys
-        .iter()
-        .map(|(r, a)| (r.clone(), a.clone()))
-        .collect();
-    check_deploy_keys(&repositories, &keys, &raw.home.credentials)?;
+    check_skills(&raw.guard.skills_refused)?;
+    content_repositories(raw)?;
+    deploy_keys(raw)?;
     area_placeholders(raw, area_branch)?;
     title_prefixes(raw)?;
     session_account(raw)?;
@@ -139,41 +132,53 @@ fn area_ids_not_empty(raw: &Raw) -> Result<(), String> {
     Ok(())
 }
 
-fn repository_form(raw: &Raw) -> Result<(), String> {
-    let repo = &raw.build.repository;
+/// Whether `repo` is `owner/name`, each part letters, digits and `._-` only.
+fn is_owner_name(repo: &str) -> bool {
     let part_ok = |p: &str| {
         !p.is_empty()
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };
     let mut parts = repo.split('/');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(o), Some(n), None) if part_ok(o) && part_ok(n) => Ok(()),
-        _ => Err(format!(
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(o), Some(n), None) if part_ok(o) && part_ok(n)
+    )
+}
+
+fn repository_form(raw: &Raw) -> Result<(), String> {
+    let repo = &raw.build.repository;
+    if is_owner_name(repo) {
+        Ok(())
+    } else {
+        Err(format!(
             "build.repository must be owner/name, not \"{repo}\""
-        )),
+        ))
     }
 }
 
-/// Area ids go into file names: `[A-Za-z0-9][A-Za-z0-9._-]*`.
-fn area_ids_safe(raw: &Raw) -> Result<(), String> {
-    for id in &raw.areas.ids {
-        let mut chars = id.chars();
-        let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-        if !ok {
-            return Err(format!(
-                "areas.ids: \"{id}\" is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
-            ));
-        }
-        if id.ends_with(".lock") || id.contains("..") || id == "HEAD" {
-            return Err(format!(
-                "areas.ids: \"{id}\" is not allowed; git renames a worktree's admin folder named \
-                 like that (an id ending .lock, holding .., or equal to HEAD)"
-            ));
-        }
+/// One area id: it goes into file names, `[A-Za-z0-9][A-Za-z0-9._-]*`, and git must not rename
+/// the worktree's admin folder named after it. The one check of `areas.ids` and of the editor.
+pub fn check_area_id(id: &str) -> Result<(), String> {
+    let mut chars = id.chars();
+    let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !ok {
+        return Err(format!(
+            "areas.ids: \"{id}\" is not allowed; an id matches [A-Za-z0-9][A-Za-z0-9._-]*"
+        ));
+    }
+    if id.ends_with(".lock") || id.contains("..") || id == "HEAD" {
+        return Err(format!(
+            "areas.ids: \"{id}\" is not allowed; git renames a worktree's admin folder named \
+             like that (an id ending .lock, holding .., or equal to HEAD)"
+        ));
     }
     Ok(())
+}
+
+fn area_ids_safe(raw: &Raw) -> Result<(), String> {
+    raw.areas.ids.iter().try_for_each(|id| check_area_id(id))
 }
 
 fn plugins_valid(raw: &Raw) -> Result<(), String> {
@@ -188,116 +193,235 @@ fn plugins_valid(raw: &Raw) -> Result<(), String> {
     Ok(())
 }
 
-/// R8: every id valid, no duplicates, the tokens and the signing key a session reads, and at
-/// least one `ssh-<alias>` deploy key.
-fn credentials_valid(raw: &Raw) -> Result<(), String> {
-    let ids = &raw.home.credentials;
-    let mut seen = HashSet::new();
-    for id in ids {
-        if !crate::config::valid_credential_id(id) {
-            return Err(format!(
-                "home.credentials: \"{id}\" is not a credential id; use claude-token, gh-token, \
-                 signing-key or ssh-<alias>"
-            ));
-        }
-        if !seen.insert(id.as_str()) {
-            return Err(format!("home.credentials: \"{id}\" appears twice"));
-        }
-    }
-    for needed in ["claude-token", "gh-token", "signing-key"] {
-        if !seen.contains(needed) {
-            return Err(format!(
-                "home.credentials must include \"{needed}\": a session reads it"
-            ));
-        }
-    }
-    if !ids
-        .iter()
-        .any(|i| i.strip_prefix("ssh-").is_some_and(|a| !a.is_empty()))
-    {
-        return Err(
-            "home.credentials must include an \"ssh-<alias>\" deploy key: a session cannot reach \
-             the repository without one. Add one, such as \"ssh-blazor\""
-                .to_string(),
-        );
+/// One name of `[guard] skills_refused`, as Claude Code gives it: `<plugin>:<skill>` or `<skill>`,
+/// each part ASCII letters, digits and `._-` only. A skill of a folder in the repository has the
+/// folder before the `:`, so `/` may separate parts there, and nowhere else.
+pub fn check_skill(name: &str) -> Result<(), String> {
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let ok = match name.split_once(':') {
+        Some((plugin, skill)) => plugin.split('/').all(part_ok) && part_ok(skill),
+        None => part_ok(name),
+    };
+    if !ok {
+        return Err(format!(
+            "guard.skills_refused: \"{name}\" is not a skill's name; write <plugin>:<skill>, \
+             <folder>/<folder>:<skill> or <skill>, each part letters, digits and . _ - only"
+        ));
     }
     Ok(())
 }
 
-/// One entry of `[home] deploy_keys`, against the build's repositories and the entries before it:
-/// a repository the build has, a valid alias, an alias no earlier entry has.
-pub fn check_deploy_key_entry(
-    repositories: &[String],
-    earlier: &[(String, String)],
+/// The whole `[guard] skills_refused` list: each a skill's name ([`check_skill`]), none twice
+/// (the wizard asks this as the list is answered).
+pub fn check_skills(names: &[String]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for name in names {
+        check_skill(name)?;
+        if !seen.insert(name.as_str()) {
+            return Err(format!(
+                "guard.skills_refused: \"{name}\" is listed twice; remove one"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The config key of one field of a content repository, for a message.
+pub fn content_key(repo: &str, field: &str) -> String {
+    format!("content_repositories.\"{repo}\".{field}")
+}
+
+/// One `[content_repositories]` entry's name, against the build's repository and the `earlier`
+/// entries: each repository has one entry, so one deploy key. GitHub's names ignore letter case,
+/// so the comparison does too. (The same name in the same letters is for the caller: a TOML table
+/// cannot hold it twice.)
+pub fn check_content_repository<'a>(
+    build_repository: &str,
+    earlier: impl IntoIterator<Item = &'a String>,
     repo: &str,
-    alias: &str,
 ) -> Result<(), String> {
-    if !repositories.iter().any(|r| r == repo) {
+    if repo.eq_ignore_ascii_case(build_repository) {
         return Err(format!(
-            "home.deploy_keys: \"{repo}\" is not the build's repository or one of \
-             [content_repositories]; remove it"
+            "content_repositories.\"{repo}\" is build.repository, the build's own: remove the \
+             entry; its key goes in build.deploy_key"
         ));
     }
+    if let Some(other) = earlier
+        .into_iter()
+        .find(|e| *e != repo && e.eq_ignore_ascii_case(repo))
+    {
+        return Err(format!(
+            "content_repositories.\"{repo}\" and \"{other}\" differ only in letter case, so they \
+             are one repository on GitHub: keep one entry"
+        ));
+    }
+    Ok(())
+}
+
+fn content_repositories(raw: &Raw) -> Result<(), String> {
+    let mut earlier: Vec<&String> = Vec::new();
+    for repo in raw.content_repositories.keys() {
+        if !is_owner_name(repo) {
+            return Err(format!(
+                "content_repositories.\"{repo}\" must be owner/name, letters, digits and . _ - only"
+            ));
+        }
+        check_content_repository(&raw.build.repository, earlier.iter().copied(), repo)?;
+        earlier.push(repo);
+    }
+    Ok(())
+}
+
+/// One repository's deploy key: `alias` is a host alias (a valid `ssh-<alias>` credential id), and
+/// none of the `earlier` ones, each `(config key, alias)`, is the same. `key` is where the config
+/// has this alias.
+pub fn check_deploy_key(
+    key: &str,
+    alias: &str,
+    earlier: &[(String, String)],
+) -> Result<(), String> {
     if !crate::config::valid_credential_id(&format!("ssh-{alias}")) {
         return Err(format!(
-            "home.deploy_keys: \"{alias}\" (for \"{repo}\") is not a host alias: letters, \
-             digits and ._- only, not starting with ., and not a name ssh reads in ~/.ssh"
+            "{key}: \"{alias}\" is not a host alias: letters, digits and ._- only, not starting \
+             with ., and not a name ssh reads in ~/.ssh"
         ));
     }
-    if let Some((other, _)) = earlier.iter().find(|(_, x)| x == alias) {
+    if let Some((other, _)) = earlier.iter().find(|(_, a)| a == alias) {
         return Err(format!(
-            "home.deploy_keys: \"{alias}\" serves both \"{other}\" and \"{repo}\"; GitHub \
-             accepts a deploy key on one repository only"
+            "{key}: \"{alias}\" serves both {other} and this repository; GitHub accepts a deploy \
+             key on one repository only, so give each its own"
         ));
     }
     Ok(())
 }
 
-/// Every repository has a deploy key entry (the wizard asks this when the list ends).
-pub fn check_deploy_keys_cover(
-    repositories: &[String],
-    keys: &[(String, String)],
-) -> Result<(), String> {
-    for repo in repositories {
-        if !keys.iter().any(|(r, _)| r == repo) {
-            return Err(format!(
-                "home.deploy_keys has no key for \"{repo}\": add \"{repo}\" = \"<alias>\", \
-                 one deploy key per repository"
-            ));
-        }
+/// Every repository's alias, the build's first, then the content repositories' by name.
+fn deploy_keys(raw: &Raw) -> Result<(), String> {
+    let mut earlier: Vec<(String, String)> = Vec::new();
+    let build = ("build.deploy_key".to_string(), &raw.build.deploy_key);
+    let content = raw
+        .content_repositories
+        .iter()
+        .map(|(repo, c)| (content_key(repo, "deploy_key"), &c.deploy_key));
+    for (key, alias) in std::iter::once(build).chain(content) {
+        check_deploy_key(&key, alias, &earlier)?;
+        earlier.push((key, alias.clone()));
     }
     Ok(())
 }
 
-/// One deploy key per repository: the entries are exactly the build's repositories (compared
-/// exactly, case included), each alias is a valid `ssh-<alias>` credential id and serves one
-/// repository, and `credentials` holds exactly the `ssh-<alias>` ids of the aliases.
-pub fn check_deploy_keys(
-    repositories: &[String],
-    keys: &[(String, String)],
-    credentials: &[String],
+/// `plans_by` with what goes with it: `stop_on_plan_change` and `[areas.plans]` are required with
+/// `"owner"` and refused with `"session"`, where they would do nothing.
+pub(super) fn plans(raw: &Raw) -> Result<Plans, String> {
+    let areas = &raw.areas;
+    match areas.plans_by {
+        RawAuthor::Session => {
+            if areas.stop_on_plan_change.is_some() {
+                return Err(
+                    "areas.stop_on_plan_change must not be set when plans_by = \"session\": \
+                     remove it"
+                        .to_string(),
+                );
+            }
+            if areas.plans.is_some() {
+                return Err(
+                    "[areas.plans] must not be set when plans_by = \"session\": remove the table"
+                        .to_string(),
+                );
+            }
+            Ok(Plans::BySession)
+        }
+        RawAuthor::Owner => {
+            let Some(stop_on_change) = areas.stop_on_plan_change else {
+                return Err(
+                    "areas.stop_on_plan_change is required when plans_by = \"owner\": true or \
+                     false"
+                        .to_string(),
+                );
+            };
+            let Some(entries) = &areas.plans else {
+                return Err(
+                    "[areas.plans] is required when plans_by = \"owner\": add the table; it may \
+                     be empty"
+                        .to_string(),
+                );
+            };
+            let mut earlier: Vec<(String, ApprovedPlan)> = Vec::new();
+            for (area, p) in entries {
+                let plan = ApprovedPlan {
+                    path: p.path.clone(),
+                    sha256: p.sha256.clone(),
+                    commit: p.commit.clone(),
+                };
+                check_plan(&areas.ids, &raw.build.runbook, &earlier, area, &plan)?;
+                earlier.push((area.clone(), plan));
+            }
+            Ok(Plans::ByOwner {
+                stop_on_change,
+                approved: earlier.into_iter().collect::<BTreeMap<_, _>>(),
+            })
+        }
+    }
+}
+
+/// One entry of `[areas.plans]`, against the build's areas, its runbook and the `earlier` entries:
+/// the area is one of `ids`; the path is relative, clean, a file's, not the runbook and no other
+/// area's; the hashes are in full, in lower case. `earlier` may hold the area's own entry, which
+/// this one replaces.
+pub fn check_plan(
+    ids: &[String],
+    runbook: &str,
+    earlier: &[(String, ApprovedPlan)],
+    area: &str,
+    plan: &ApprovedPlan,
 ) -> Result<(), String> {
-    for (i, (repo, alias)) in keys.iter().enumerate() {
-        check_deploy_key_entry(repositories, &keys[..i], repo, alias)?;
+    let key = format!("areas.plans.\"{area}\"");
+    if !ids.iter().any(|i| i == area) {
+        return Err(format!("{key}: \"{area}\" is not one of areas.ids"));
     }
-    check_deploy_keys_cover(repositories, keys)?;
-    for id in credentials {
-        if let Some(x) = id.strip_prefix("ssh-")
-            && !keys.iter().any(|(_, a)| a == x)
-        {
-            return Err(format!(
-                "home.credentials: \"{id}\" is no home.deploy_keys alias; add its repository \
-                 there, or remove it"
-            ));
-        }
+    let path = &plan.path;
+    let clean = path.split('/').all(|p| !matches!(p, "" | "." | ".."));
+    // The plan's path is protected by the pattern rules: refuse any path they would read as
+    // something other than this one file (a `*`, which they give a meaning).
+    let literal = crate::protected::Pattern::parse(path).is_ok() && !path.contains('*');
+    if !clean || !literal || path.chars().any(char::is_control) {
+        return Err(format!(
+            "{key}: the path {path:?} must name a file, relative to the repository's root, with \
+             no empty, . or .. part, no / at either end, no * and no control character"
+        ));
     }
-    for (repo, alias) in keys {
-        let id = format!("ssh-{alias}");
-        if !credentials.contains(&id) {
-            return Err(format!(
-                "home.credentials lacks \"{id}\", the deploy key of \"{repo}\""
-            ));
-        }
+    if path == runbook {
+        return Err(format!(
+            "{key}: the path \"{path}\" is the build's runbook; a plan is a file of its own"
+        ));
+    }
+    if let Some((other, _)) = earlier.iter().find(|(a, p)| a != area && &p.path == path) {
+        return Err(format!(
+            "{key}: the path \"{path}\" is area {other}'s plan; each area has its own file"
+        ));
+    }
+    let hex = |s: &str, len: usize| {
+        s.len() == len
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if !hex(&plan.sha256, 64) {
+        return Err(format!(
+            "{key}: sha256 \"{}\" must be 64 lower-case hex digits, as sha256sum prints them",
+            plan.sha256
+        ));
+    }
+    if let Some(commit) = &plan.commit
+        && !hex(commit, 40)
+    {
+        return Err(format!(
+            "{key}: commit \"{commit}\" must be 40 lower-case hex digits, as git rev-parse prints \
+             them; or leave it out"
+        ));
     }
     Ok(())
 }

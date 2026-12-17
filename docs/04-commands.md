@@ -23,7 +23,8 @@ the details below unless marked.
   short flags: `-f` would be read as "follow" on one command and "force" or "foreground" on another.
   The only exceptions are `-h` and `-V`, which every Unix tool has ([below](#standard-options)).
 - **A verb that can take several objects has them as sub-subcommands, with a space:** `accept
-  config`, `accept claude-version`; `grant sessions`, `grant wait` (0.2.0); `stage config` (plan 3c). A name of
+  config`, `accept claude-version`; `grant sessions`, `grant wait` (0.2.0); `stage config` (plan 3c); `add area`, `add plan`,
+  `add protected` (0.3.0). A name of
   several words inside one level takes a hyphen: `claude-version`.
 - Commands with one thing to do have no mode: `status`, `rulings`, `events`, `list`, `doctor`, `setup`,
   `version`, `info`.
@@ -93,6 +94,9 @@ subcommand has no page. The `.deb` installs them ([08](08-distribution.md)).
 | `factoryctl init units <build>` | root (`sudo`) | the build's socket and service units in `/etc/systemd/system/` |
 | `factoryctl init credentials <build>` | root (`sudo`) | the credentials folders, never a token |
 | `factoryctl init settings <build>` | root (`sudo`) | the build's own managed settings, `/etc/factoryctl/claude-code/<build>/managed-settings.json`, which only its sessions see |
+| `factoryctl add area <build> <id>` | root | `[areas] ids` of the installed config, one id at the end, on confirmation (0.3.0) |
+| `factoryctl add plan <build> <area> <path>` | root | the area's entry in `[areas.plans]`, read from the base branch, on confirmation (0.3.0) |
+| `factoryctl add protected <build> <pattern>` | root | `[protected] extra`, one pattern at the end, on confirmation (0.3.0) |
 | `factoryctl doctor <build>` | driver user; an admin with `sudo` for the full check (**Decided**, 2026-11-24) | no |
 | `factoryctl setup [<build>]` | anyone | no (prints) |
 | `factoryctl runbook <build>` | anyone | no (prints) |
@@ -148,6 +152,8 @@ only when no build runs.
    -d` that ends it; R2-8, as the root step refuses it at every session);
 2. no other driver holds the build's lock (**new, B5**; an advisory lock in the driver user's
    runtime folder, `/run/user/<uid>/factoryctl/<build>.lock`, **Decided** 2026-11-23, [05](05-configuration.md#which-convention-each-file-follows));
+   once it is held, the config is loaded again and must be the one the run began with (0.3.0): an
+   `add` may have written it in between;
 3. no `ANTHROPIC_API_KEY` in the environment sessions will get, set at all, even empty or not UTF-8
    (**new, B6**: it would move billing to the API); the installed Claude Code is one of the
    versions this `factoryctl` was tested with, equal as a string (`claude version`, **Decided**
@@ -195,13 +201,16 @@ only when no build runs.
 11. the labels exist (created if missing).
 
 Order: check 1, then the lock (2). If either fails, that is the only message, and nothing else is
-read or written. Then 3, 4, 5, 6, 8, 9, 10, the driver token's login (question 25) and the session
-counts (readable, never taken as zero), with every failure listed. Only when all pass, 7 and 11,
-the two that write to GitHub. A background run reads and removes `<state>/<build>/from` (the
-`--from` that `run background` left) before the lock, and reading it writes nothing else; nothing
-else is written to the state folder before the lock is held. A
-failure after the lock writes `run_ended` (`setup`, with the problems) and notifies; a background
-run retries transient failures (GitHub, the socket) for up to ten minutes first.
+read or written. Then the config is compared, at every try of the checks and before any session: one
+that changed or no longer loads ends the run as a failure after the lock (below), never retried
+("the config changed while the run started; nothing was started: run again"). Then 3, 4, 5, 6, 8, 9,
+10, the driver token's login (question 25) and the session counts (readable, never taken as zero),
+with every failure listed. Only when all pass, 7 and 11, the two that write to GitHub. A background
+run reads and removes `<state>/<build>/from` (the `--from` that `run background` left) before the
+lock, and reading it writes nothing else; nothing else is written to the state folder before the
+lock is held. A failure after the lock writes `run_ended` (`setup`, with the problems) and notifies;
+a background run retries transient failures (GitHub, the socket) for up to ten minutes first, and
+frees the lock while it waits between two tries.
 
 Every check that decides anything is made by the driver (reading the build user's repository files
 and asking GitHub) or by the session service's root step (the build user's configuration); only
@@ -881,7 +890,7 @@ auth status` exited 0 with an invalid token, gh 2.46.0; that a valid machine-acc
 is *to verify*); signing 20 s in all (an empty commit signed with
 `-S` in a new temporary repository, under a fixed name and address, then `git verify-commit`;
 standard input is `/dev/null`, so a passphrase prompt fails); `ssh -T -o BatchMode=yes -o
-ConnectTimeout=10 git@<alias>` 15 s per repository, `<alias>` the one `[home] deploy_keys` names for it (GitHub's greeting passes; **Decided**, the owner, 2026-11-26: before plan 4c the alias was guessed as `github-<repo>`); each `[doctor]
+ConnectTimeout=10 git@<alias>` 15 s per repository, `<alias>` the one the repository's `deploy_key` names (`[build]`'s, or its `[content_repositories]` entry's) (GitHub's greeting passes; **Decided**, the owner, 2026-11-26: before plan 4c the alias was guessed as `github-<repo>`); each `[doctor]
 checks` entry 15 s. The `[doctor] checks` are the one place a shell runs: each is `/usr/bin/sh -c
 <command>`, the owner's text from the root-owned config, run as the build user (**Decided**, plan
 3b build: a root-owned config's commands are the owner's; the request never reaches a shell).
@@ -1126,22 +1135,38 @@ parse, both texts are still shown, the old one is said to be invalid, and the qu
   `[content_repositories]`) is one `key = value` per line, an empty line to end.
   An answer that fails its check is explained and asked again. End of input (Ctrl-D) stops the
   command: nothing is written.
-- **The questions, in order:** the title; the repository; the build user; the driver user;
+- **The questions, in order:** the title; the repository; **the host alias of its deploy key**
+  (`[build] deploy_key`, 0.3.0); the build user; the driver user;
   **`[home] binds` and `read_only_binds`** (right after the driver user, so each path asked next
   is checked against them while asking); whether the build runs Playwright's browsers (`yes` or
   `no`, no default; **Decided**, the owner, 2026-12-02) and, on `yes`, their folder, `[home]
   playwright_browsers_path` (checked as the config loader checks it: absolute, clean, only letters,
   digits and `. _ / -`, outside the build user's home and what the session's unit hides; on `no`
   the key is left out); the checkout; the worktrees folder; the base branch; the
-  integration branch (default `<build>-build`); the runbook's path; the area ids (a range like
+  integration branch (default `<build>-build`); **whether the run stops when a protected file changed
+  on the base branch** (`yes` or `no`, no default; `[build] stop_on_base_change`); the runbook's
+  path; the area ids (a range like
   `00-13`, or a list); the area branch pattern (default `<build>-area-{area}`); the issue-title
-  prefix; the four labels (defaults `<build>-area`, `<build>-build-parent`, `<build>-built`; the
-  needs-decision label is typed); the owner's account; the required checks; the accepted
+  prefix; **who files the areas' issues** (`owner` or `session`, no default; `issues_by`); **who writes
+  the areas' plans** (`owner` or `session`, no default; `plans_by`) and, **only for `owner`**,
+  whether the run stops when a plan is replaced after its area started (`stop_on_plan_change`); the
+  four labels (defaults `<build>-area`, `<build>-build-parent`, `<build>-built`; the
+  needs-decision label is typed); the owner's account; the sessions' account (never the owner's);
+  the required checks; the accepted
   conclusions; the merge method; the minutes to wait for checks; `[tamper] folder_links` (its
   `submodules` is fixed to `refuse`, not asked); extra protected paths; forbidden commands; the
-  runbook's plugins; content repositories; `[home] credentials`; the session limits and
-  `claude_args`; notifications (`ntfy` with its topic, server and silent hours, or `none`); extra
+  runbook's plugins; **the skills a session may not use** (`[guard] skills_refused`, a list; an empty
+  first line is none); content repositories (`owner/name = /absolute/path`), then **the host alias of
+  each one's deploy key**, asked one repository at a time and checked against the build's and the
+  earlier ones; the session limits, `claude_args` and **whether the run stops when a skill asks for a
+  choice** (`[sessions] stop_on_skill_choice`); notifications (`ntfy` with its topic, server and silent hours, or `none`); extra
   `doctor` checks; the state folder.
+- **Format 3 (0.3.0, Decided (owner, 2026-12-17, 0.3.0)):** the wizard no longer asks for `[home]
+  credentials` or `[home] deploy_keys` (gone: the credentials are worked out, [05](05-configuration.md#home)).
+  With `plans_by = "owner"` it writes `[areas.plans]` empty, since the plans are approved later with
+  `add plan`; with `"session"` it writes no `stop_on_plan_change` and no `[areas.plans]`. The seven new
+  settings are asked even though plans 2 and 3 are what use them, so a config written now is
+  complete ([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)).
 - Two rules are checked only at the end, when the whole text is parsed back: the integration
   branch differs from the base branch, and the `claude_args` flag rules.
 - The text is written in docs/05's order and layout, every value quoted with `toml`'s own
@@ -1178,16 +1203,18 @@ group then is an error naming it and what was already done. Each step is printed
 nothing for that tool.
 
 **`init units <build>`.** Loads the installed config, renders the socket and the service exactly
-as `doctor`'s `units` row renders them (the service's `LoadCredential=` lines from the config's
-`[home] credentials`), and installs each through the confirm rule. When a file was written it
+as `doctor`'s `units` row renders them (the service's `LoadCredential=` lines come from the
+credentials worked out from the config's deploy keys, in the order [05](05-configuration.md#home)
+gives: `claude-token`, `gh-token`, `signing-key`, then each repository's `ssh-<alias>`), and installs
+each through the confirm rule. When a file was written it
 prints `Next: sudo systemctl daemon-reload, then sudo systemctl enable --now
 factoryctl-session-<build>.socket`; it never runs `systemctl`.
 
 **`init credentials <build>` (ruling R9).** It asks nothing, and only makes missing empty folders,
 so nothing is replaced. An existing folder that is root's, not a link, and exactly `0700` is
 `unchanged`; any other existing one (a link, another owner, another mode, not a folder) is refused,
-named, with its fix, and never changed. Then it lists every file the config's `[home] credentials`
-names, `present` or `missing`, from `lstat` alone: it never opens one and never prints a size or a
+named, with its fix, and never changed. Then it lists every file the credentials worked out from the config's deploy keys
+name, `present` or `missing`, from `lstat` alone: it never opens one and never prints a size or a
 time. A missing one says where it comes from (`claude-token`: `claude setup-token`, as the build's
 machine account; `gh-token`: the session's token; `signing-key`: ASCII-armoured, no passphrase;
 `ssh-<alias>`: the deploy key the template's `.ssh/config` names) and the command
@@ -1242,6 +1269,121 @@ user's read access; `/etc/gitconfig`; the tokens and keys;
 `daemon-reload` and enabling the socket; and the runbook (step 16, which names `factoryctl runbook`). `setup` is built
 ([`factoryctl setup`](#factoryctl-setup-build)); the runbook skeleton is printed by
 [`factoryctl runbook`](#factoryctl-runbook-build) (**Decided**, [10](10-open-questions.md), question 4).
+
+## `factoryctl add area|plan|protected <build>`
+
+**Decided (owner, 2026-12-17, 0.3.0); built in plan 1 of 0.3.0** (`src/commands/add.rs`,
+`src/commands/add_helper.rs`, `src/config_edit.rs`). Adding an area, pinning a plan or protecting a
+path was a hand edit of the file that holds the safety settings. Three commands make each edit,
+and nothing else:
+
+| Command | Does |
+|---|---|
+| `add area <build> <id>` | appends the id to `[areas] ids` |
+| `add plan <build> <area> <path>` | reads the plan from the base branch on GitHub, works out its SHA-256, and adds or replaces the area's `[areas.plans]` entry, with the commit it read |
+| `add protected <build> <pattern>` | appends the pattern to `[protected] extra` |
+
+**Run as root** (help and docs say "run as root", as `init`'s help does). Anyone else is refused
+before anything is read, exit 1, naming the rule and then the command to copy: `add area must be
+run as root: sudo factoryctl add area <build> <id>` (each value quoted for a shell where it needs
+it, and after `--` where one starts with `-`). The build's name is checked first, as `init` checks it.
+
+**Every other byte stays.** The edit is spliced into the file's text (`toml_edit` finds the place), so comments,
+blank lines, key order, line ends and a missing final newline are kept, and **only the one entry
+changes**: a list gets one item at its end, a plan's entry is added or replaced. Removing or
+reordering stays a hand edit. A config written in a form the editor cannot edit safely (`[areas]`
+or `[protected]` as an inline table, `ids` not a list, a plan's entry as a table of its own, dotted
+keys) is refused, saying what to correct by hand.
+
+**The order of the checks.** Each refusal ends with `Nothing was changed.`, and the file is as it was:
+
+1. The build's name, then root (above). Nothing is read.
+2. **The installed config.** It must be installed, load (a format 2 config is refused with the
+   conversion message, [05](05-configuration.md#converting-a-format-2-config)), and be the only
+   config in `/etc/factoryctl/builds` (one build per server), read through the checks `init` makes:
+   no link followed, root's folders.
+3. **The helper starts** as the build's driver user ([below](#the-helper)). It takes the build's run
+   lock, which a running driver holds, so **a driver running refuses `add`** (and so does another
+   `add`): the message names the lock and says to wait, or to stop the build. The other way round, an
+   `add` waiting at its `[y/N]` holds the lock, so a background run that starts then finds it held and
+   ends (exit 5, notified): answer the question, then run again. A refused account (no
+   driver user, one that is root's or not in `factoryctl-drivers`) is named here. The helper then reads
+   what the command needs from GitHub.
+4. **No live session.** A session service of the build, active or starting or stopping, refuses
+   (`factoryctl-session-<build>@*.service`, found with `systemctl list-units`), as does a
+   `systemctl` that cannot say. **`add` may be refused while `doctor` runs**: `doctor`'s check of the
+   build user's side opens a session unit; try again when it ends.
+5. **The config is read again** under the lock, and refused if the driver user, the repository, the base
+   branch or the integration branch changed since the helper was started.
+6. **The command's own checks** (below).
+7. **The whole new text is loaded** by the same loader `run` uses, so the file that replaces the
+   old one is a valid config of the build, or nothing is written.
+8. **The change is shown and asked about.** What the command found (below), then `Changes to
+   <path>:` with a unified diff, then `Replace <path>? [y/N]` (`init`'s confirm rule,
+   [above](#factoryctl-init-config-askfile-units-credentials-settings)): at a terminal (standard input
+   and output both), `y` or `yes` writes; anything else, or the end of input, is a "no" (`<path> was
+   not written.`, exit 1). **Without a terminal it refuses**, writing nothing.
+9. **Just before the file is replaced,** the helper must still be running (so the lock is still held)
+   and the file must still be the text that was edited; otherwise it is left alone and the message says
+   to run the command again. The write is a temporary file in the same folder, `fsync`, rename, `fsync`
+   of the folder; root, `0644`.
+
+**What each command refuses.**
+- **`add area`:** an id that is not an area id (`[A-Za-z0-9][A-Za-z0-9._-]*`, not ending `.lock`, holding
+  `..`, or equal to `HEAD`), one already listed, and an id that would make the config invalid (the
+  loader's message is given). **After writing,** it
+  prints what is left for the area: with `issues_by = "owner"`, its issue (in the repository, titled
+  with the prefix, with the area label); with `plans_by = "owner"`, to merge its plan into the base
+  branch and then run `add plan`; and its entry in the runbook, on the base branch.
+- **`add plan`:** the helper reads the base branch's tree, and refuses a path that is not there
+  (`merge the plan there first, then try again`), a folder, a symbolic link, a submodule, a file that
+  GitHub does not give whole or that does not hash as the tree says, one that is not UTF-8, one that is
+  empty or only white space, and one too large to send to a session (as JSON, over the
+  131072 bytes of a session request). Then root refuses a build whose `plans_by` is `"session"` (each
+  area's session writes its own plan, so the config holds none) and an area that is not in `ids` (the
+  message gives the `add area` command to run first). **The path's rules are the
+  config's** ([05](05-configuration.md#areasplans)), checked with the whole new text: relative, clean,
+  no `*`, not the runbook, no other area's. The SHA-256 is worked out by root from the text the helper
+  gave, and the commit is the base branch's head the helper read. With an entry already there, the
+  change shows the **old and new path and hash**. **The same plan at a newer commit leaves the file
+  unchanged:** when the path and the hash are the ones the area has, it says so and `<path> is
+  unchanged.`, exit 0, and the entry keeps the commit it had. After writing it says to run the command
+  again if the plan changes on the base branch.
+- **`add protected`:** a pattern the path rules refuse (empty, leading `/`, an empty, `.` or `..`
+  part, `*` anywhere but a leading `**/`, [05](05-configuration.md#protected)), one already covered
+  (by the fixed set, by the runbook, or by an entry of `[protected] extra`; the message names which and
+  the pattern that covers it), one already listed, or one that **names a folder on either branch
+  without the `/` at its end**, which would protect nothing in the folder (`"spec" is a folder: write
+  "spec/"`, with the command to run). Otherwise the helper compares the base and the
+  integration branches and the command **names the files the pattern matches that differ between
+  them** (at most 50, then `and N more`; a file on one branch only counts), and says that this is
+  expected for a path frozen on the integration branch, otherwise to bring the branches into line first. With no integration branch yet, it says that no file differs (or the branch does
+  not exist yet). **A pattern that matches no file on either branch** is said to match none, and is
+  allowed: the path may come later. A comparison that fails (GitHub could not be read, or too many files
+  to name) is said as "could not be compared", as information only: it never blocks the edit. When a
+  branch could not be read, it also says that whether the pattern names a folder or matches any file
+  could not be checked. After writing it says that sessions may no longer change
+  what the pattern matches.
+
+**Exit codes:** 0 when the file was written or was already as the command would leave it; 1 for every
+refusal, a "no" and a failure; 2 for a usage error (clap: a missing argument, an unknown mode).
+
+### The helper
+
+`add` reads GitHub and takes the run lock, and root has neither a token nor a right to the driver's
+run folder, so root starts a **child as the driver user** (the account and its groups as `doctor`'s
+driver half drops to, a clean environment and the driver's home, the binary checked as `doctor` checks
+it) that does both. The child is `factoryctl add-helper <build> lock|plan|protected …`: an internal
+command, hidden from help, man pages and completions, which refuses root and anyone but the driver
+user and is not for people. It takes the run lock, says **one line of JSON** (an answer, or a refusal),
+and holds the lock until root closes its standard input; it then ends, so the lock is free. Root
+waits at most 60 seconds for the line, and each GitHub read is bounded. What root takes from the line,
+and what it does not, is in [06](06-safety.md#editing-the-config-add-and-its-helper).
+
+**What the next plans change.** Plan 1 adds no `doctor` row: `doctor` checks the deploy keys
+(`deploy key <repo>`, `remote`), the credentials (`credential files`) and the units through each
+repository's own `deploy_key`, as before through `[home] deploy_keys`. The rows `plans`, `area
+issues` and `base changes` come with plan 2 ([the design](superpowers/specs/2026-12-17-0.3.0-design.md)).
 
 ## `factoryctl doctor <build>`
 
@@ -1346,9 +1488,9 @@ request …` instead. `run`'s check 5 skips its doctor request for the same reas
 | | `disk` | warning above 85 % used on the state's or the checkout's file system |
 | | `reboot` | warning when a reboot is pending |
 | | `automatic reboot` | warning when `apt-config dump` prints `Unattended-Upgrade::Automatic-Reboot` as a value apt reads as true (`yes`, `true`, `with`, `on`, `enable`, `1`, case ignored: apt-pkg's `StringToBool`, checked on the build server with apt 3.2.1, [notes](../reference/debian-notes.md)) (unattended-upgrades reboots the server by itself, which ends a running build); any other value, the key absent, or `apt-config` missing passes (ruling R8) |
-| | `remote` | `remote.origin.url` (only: a `pushurl` is refused by the tamper and root checks) in `<checkout>/.git/config`, for the checkout and each content repository, is `git@<alias>:<owner>/<repo>.git` (or without `.git`), the alias and the repository compared with case ignored, `<alias>` the one `[home] deploy_keys` gives that repository; another host or alias, or `https://`, fails naming the expected URL. The file is read as data (no link followed, a regular file, no git run: the build user owns the repository, and the driver user holds the merge token); it fails, naming the key, when the file holds `include` or `includeIf`, a `url.<x>.insteadOf` or `pushInsteadOf` (a rewrite the row cannot see past), no `remote.origin.url`, or more than one. Never fetches or connects (ruling R8) |
+| | `remote` | `remote.origin.url` (only: a `pushurl` is refused by the tamper and root checks) in `<checkout>/.git/config`, for the checkout and each content repository, is `git@<alias>:<owner>/<repo>.git` (or without `.git`), the alias and the repository compared with case ignored, `<alias>` the one that repository's `deploy_key` gives; another host or alias, or `https://`, fails naming the expected URL. The file is read as data (no link followed, a regular file, no git run: the build user owns the repository, and the driver user holds the merge token); it fails, naming the key, when the file holds `include` or `includeIf`, a `url.<x>.insteadOf` or `pushInsteadOf` (a rewrite the row cannot see past), no `remote.origin.url`, or more than one. Never fetches or connects (ruling R8) |
 | service | `one build` | `/etc/factoryctl/builds` holds this build's config and no other (one build per server in this release): a second `*.toml`, valid or not, fails, naming every file and "move the others out of /etc/factoryctl/builds"; a `.bak` file or a `README` is not a config |
-| | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from `[home] credentials`, whose rule (the three required ids and at least one `ssh-<alias>`) the config's own validation holds (the first differing line is shown; `init units` writes them) |
+| | `units` | the socket and service units in `/etc/systemd/system/` are plain root-owned files, equal to what factoryctl renders for this config, the service's `LoadCredential=` lines coming from the credentials worked out from the config (`claude-token`, `gh-token`, `signing-key`, then each repository's `ssh-<alias>`, in that order: a unit that lists them in another order differs, and `init units` writes the right one) (the first differing line is shown; `init units` writes them) |
 | | `socket` | `/run/factoryctl/session-<build>.sock` is a socket, mode `0660`, group `factoryctl-drivers`; the socket unit is enabled |
 | | `template` | the template exists, root's up to `/`, not writable by group or others |
 | | `playwright browsers` | only when `[home] playwright_browsers_path` is set (**Decided**, the owner, 2026-12-02): the folder, every folder above it and everything in it are root's and not writable by group or others, nothing on its path a link, and every link in it held inside it by its text (an absolute text starting with the folder and holding no `.` or `..`, a relative one holding `..` only as its leading parts, which never climb above the folder, so no hop lies on a path a session could change; a `..` after another part, such as `a/../b`, fails even when it resolves inside, since a link before it, such as `h -> .`, would make the kernel climb from elsewhere) and resolving inside it (a link otherwise, dangling or in a loop fails, naming the link and its text; the root step's rule at every session), so no session can plant a browser binary; the fix names `sudo chown -R root:root` and `sudo chmod -R go-w` |
@@ -1378,7 +1520,7 @@ The root half, before it:
 | `sudo` | neither may use sudo (`sudo -n -l -U <user>`; the wording of sudo 1.9.17p2 and sudo-rs 0.2.13 both read, [systemd notes](../reference/systemd-notes.md)) |
 | `cloud-init sudo rule` | warning when `/etc/sudoers.d/90-cloud-init-users` exists |
 | `ssh` | **only the driver user has SSH** (**Decided**, the owner, 2026-11-28; decision 3, 2026-12-01). **Fails unless the build user is provably turned away:** `sshd -T -C user=<builder>,addr=…,host=…,lport=…,laddr=…` at `127.0.0.1`/`localhost`, `::1`/`localhost` and `192.0.2.1`/`example.invalid`, once for every listening address and port `sshd -T` names; each answer must have a `denyusers` entry naming it with no host part or host `*`, or an `allowusers` in which no entry's user part matches it (a glob, letter case ignored, whatever the host part). Also fails: a `Match` on anything but `User`, `Group`, `Address`, `Host`, `LocalPort`, `LocalAddress` or `All`; a `Match` block that sets `AllowUsers` or `DenyUsers` on an address, host, local address or port not evaluated (unless its `User` list cannot name the build user); an `Include` other than `/etc/ssh/sshd_config.d/*.conf`; a configuration file not root's or writable by others; `sshd` that cannot be run or is not root-owned. With no `sshd` installed it passes, saying so. A key file left at `/etc/ssh/authorized_keys/<builder>` is a warning naming `sudo rm -f`. Warnings for the driver user: `sshd -T` requires `publickey,keyboard-interactive`; `AllowUsers` names it only at `127.0.0.1`, `::1` or `localhost`; its keys are read from `/etc/ssh/authorized_keys/%u`, a root-owned file, not a link |
-| `credential files` | the build's credentials folder is a root folder `0710`, group `factoryctl-drivers`, not a link, and its parent and `ssh/` the same (**Decided**, D10, the owner, 2026-11-26; `init credentials` makes it so); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file the config's `[home] credentials` does not list (the ids come from the config, never from the installed unit) |
+| `credential files` | the build's credentials folder is a root folder `0710`, group `factoryctl-drivers`, not a link, and its parent and `ssh/` the same (**Decided**, D10, the owner, 2026-11-26; `init credentials` makes it so); then each file the service loads is a plain file `0600`, root's, not empty, never read (a service that loads none is a `✗`); a warning for a file the credentials worked out from the config do not list (the ids come from the config, never from the installed unit) |
 | `claude token age` | (this row and `signing key` look at their file only when the folder's parent, the folder and the file itself pass `credential files`: else `! <row>: not checked (see credential files)`, and gpg is not run on a file someone other than root could have put there) warning when `claude-token` was written more than 330 days ago (ruling R8: the token's validity, about a year, is *to verify*; its age stands in for its expiry) |
 | `signing key` | the signing key's expiry, from `gpg --show-keys` with a fresh root-owned home and `--no-autostart` (every `pub`, `sec`, `sub`, `ssb` and `rev` record): a revoked key fails; an expired signing key fails when no other signing subkey is usable; the date shown is the usable signing key's, the earlier of its own expiry and the primary's; a warning within 30 days |
 | `cron and at` | the build user can use neither (Debian's rules: with no `cron.allow`, cron allows all but `cron.deny`; with neither `at` file, only root) |
@@ -1504,7 +1646,7 @@ signing key); a test pins that every such block has one.
 - **The reminder (decision 3)** that neither token may write Administration, Workflows, Secrets or
   Actions is in step 8 only, with the step that creates the tokens: a token cannot report its own
   permissions, so no `doctor` row can check it.
-- **The deploy keys (decision 5)** come from `[home] deploy_keys` ([05](05-configuration.md#home)):
+- **The deploy keys (decision 5)** come from each repository's `deploy_key` (`[build]`'s and the `[content_repositories]` entries', [05](05-configuration.md#build)):
   the aliases, the `.ssh/config` and `insteadOf` lines of step 13, the key files of step 8 and the
   clones of step 9 are filled in from it.
 - **The admin's sudo step's lockout guard (Decided, final review):** before it removes the cloud-init sudo rule,

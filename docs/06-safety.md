@@ -372,7 +372,7 @@ tool calls inside subagents (*confirmed*).
 | pushing to the base branch | `git push` naming the configured base branch (`main`/`master`) |
 | pushing to the integration branch (**new, A6**) | `git push` naming the configured integration branch (it moves only through the gate's merges) |
 | moving branches through the API | `gh api … git/refs` with a non-GET method or any field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) |
-| driving the build (**new, A1**) | `factoryctl run`, `stop`, `stage`, `accept`, `grant` and `session` (question 17; `stage`: Decided, plan 3c build, 2026-11-24), and opening the session socket |
+| driving the build (**new, A1**) | `factoryctl run`, `stop`, `stage`, `accept`, `grant`, `add` and `session` (question 17; `stage`: Decided, plan 3c build, 2026-11-24; `add`: Decided (owner, 2026-12-17, 0.3.0), which includes `add-helper`), and opening the session socket |
 | cloud CLIs | `[guard] forbid_commands` (M39: `az`) |
 
 The guard pattern-matches shell text, so a determined agent can fool it (an alias, a variable, a
@@ -1359,6 +1359,51 @@ by the root step, never by the driver user.
 | the driver copied itself before running, so an edit mid-run changed nothing | not needed: a binary is loaded once and is not writable by the build user |
 | the build's values were hard-coded in protected files | the config is root-owned in `/etc/factoryctl/builds/` |
 | the stop file was the build user's | the stop file is the driver user's ([layer 1](#1-two-users-the-driver-and-the-sessions)) |
+
+#### Editing the config: `add` and its helper
+
+**Decided (owner, 2026-12-17, 0.3.0).** The config is the file that holds the safety settings, so
+the commands that edit it are **root's** and a session cannot run them: the build user has no sudo
+and is not root, and the guard refuses `factoryctl add` (and `add-helper`) as it refuses `run`, `stop`,
+`stage`, `accept` and `grant` ([the guard's table](#4-the-guard-factoryctl-guard-a-claude-code-hook);
+`tests/guard_shell.rs`). The guard is the early stop; root is the wall. `add area`, `add plan` and
+`add protected` ([04](04-commands.md#factoryctl-add-areaplanprotected-build)) change one entry and
+no other byte, show the change, and ask at a terminal before the file is replaced in one step.
+
+**A config changes only while no build runs** ([05](05-configuration.md)), so `add` holds the
+build's run lock from before the config is read until the file is written, and refuses a live
+session unit of the build. A `run` that read the config before it held the lock loads it again once
+it does, and refuses to start when it changed
+([04](04-commands.md#factoryctl-run-backgroundforeground-build---from-area)). Root cannot take the
+lock itself (it lives in the driver user's runtime folder) and has no GitHub token, so a **helper**,
+a child of root running as the driver user, takes the lock and reads GitHub (the plan on the base
+branch; the two branches' trees for `add protected`).
+
+**What root takes from the helper, and what it does not.** The helper's one line of JSON is outside
+input to root: whatever is wrong with it (a second line, more than 1 MiB, no answer in 60 seconds,
+another kind of answer than the one asked for, an unknown field) ends with no answer used and the
+helper killed.
+- **Root trusts it for** the plan's text and the commit that text was read at, and for the lock while
+  the helper lives.
+- **Root checks what it can.** The SHA-256 is worked out by root from the text, never taken from the
+  helper. The commit must be a 40-digit commit id, the text not empty and no larger than a session
+  request takes. The path's rules are the config's, and the whole new text goes through the loader. Files
+  and reasons the helper names, which are only shown, have their control characters escaped. Just
+  before the file is replaced, root checks that the helper still runs and that the file is still the
+  text it edited.
+- **What a wrong answer could do:** a plan's text that is not the base branch's would pin another
+  hash than the file's, and the owner is shown the path and the hash, not the text. When plan 2
+  is built the driver compares the checkout's file with the hash before every session, so the
+  mismatch stops the run (`plan_mismatch`); until then nothing uses a plan's hash. A wrong
+  answer for `add protected` (the files that differ, or what the pattern names) changes what is shown,
+  or refuses the edit because the pattern names a folder; root's own checks of the pattern stand
+  whatever it says, and the owner is asked before the file is replaced.
+- **Accepted limits, recorded in `src/commands/add_helper.rs`:** a process of the driver user that
+  began to trace the helper before the helper made itself undumpable stays attached, and could hide
+  the helper's end from root, so root's waits are bounded; and "the helper still runs" does not prove
+  that the lock's path still names the file the helper locked, since the lock's folder is the driver
+  user's. Root trusts the driver user as the account that holds the token that can merge and runs
+  the driver; neither limit gives a session, which runs as the build user, any way in.
 
 ### 8. Secrets stay out of the sessions' reach
 

@@ -604,6 +604,24 @@ mod tests {
         names
     }
 
+    /// The config step points at the keys of format 3: a deploy key sits with its repository, and
+    /// `[home] deploy_keys` is gone.
+    #[test]
+    fn config_step_names_deploy_key_with_its_repository() {
+        let all = steps(&fixture_values());
+        let text: String = all[1]
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("deploy_key"), "{text}");
+        assert!(!text.contains("[home] deploy_keys"), "{text}");
+    }
+
     /// One build per server in this release: before step 2's commands (the config), the text
     /// says so, names the one file the builds' folder keeps, and says a config changes only when
     /// no build is running; `doctor`'s `one build` row checks it.

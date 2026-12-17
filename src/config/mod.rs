@@ -4,11 +4,12 @@ mod raw;
 pub mod validate;
 
 pub use validate::{
-    check_claude_arg, check_deploy_key_entry, check_deploy_keys, check_deploy_keys_cover,
-    check_integration_differs, valid_user_name,
+    check_area_id, check_claude_arg, check_content_repository, check_deploy_key,
+    check_integration_differs, check_plan, check_skill, check_skills, content_key, valid_user_name,
 };
 
-use raw::{Raw, RawFolderLinks, RawMergeMethod, RawNotifyMethod, RawSubmodules};
+use raw::{Raw, RawAuthor, RawFolderLinks, RawMergeMethod, RawNotifyMethod, RawSubmodules};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -160,6 +161,9 @@ pub struct BuildConfig {
     pub worktrees: PathBuf,
     pub base_branch: String,
     pub integration_branch: String,
+    /// Whether the run stops when a protected file changed on the base branch
+    /// (`[build] stop_on_base_change`).
+    pub stop_on_base_change: bool,
     pub runbook: String,
     pub areas: Areas,
     pub labels: Labels,
@@ -169,6 +173,9 @@ pub struct BuildConfig {
     pub forbid_commands: Vec<String>,
     /// The Claude Code plugins the runbook uses, each `<plugin>@<marketplace>`.
     pub plugins: Vec<String>,
+    /// The skills a session may not use, each `<plugin>:<skill>`, `<folder>/<folder>:<skill>` or
+    /// `<skill>`.
+    pub skills_refused: Vec<String>,
     pub home: Home,
     /// The build user's home, as `[accounts]` declares it (not looked up).
     pub build_home: PathBuf,
@@ -188,10 +195,11 @@ pub struct Home {
     pub binds: Vec<PathBuf>,
     /// (target directly in the home, absolute root-owned source), bound read-only.
     pub read_only_binds: Vec<(PathBuf, PathBuf)>,
-    /// The credential ids a session loads (valid, unique, with `claude-token` and `gh-token`).
+    /// The credential ids a session loads, worked out: [`CREDENTIAL_IDS`], then `ssh-<alias>` for
+    /// each of `deploy_keys`, in its order.
     pub credentials: Vec<String>,
     /// (repository, host alias) of each deploy key, in the build's order: `[build] repository`
-    /// first, then the content repositories'. The key's credential is `ssh-<alias>`.
+    /// first, then the content repositories' by name. The key's credential is `ssh-<alias>`.
     pub deploy_keys: Vec<(String, String)>,
     /// The root-owned folder of Playwright's browsers (absolute, clean, outside the build user's
     /// home), set as `PLAYWRIGHT_BROWSERS_PATH` in the session's unit; `None`: not set at all
@@ -225,6 +233,41 @@ pub struct Areas {
     pub branch: String,
     /// `{area}` is still in it.
     pub issue_title_prefix: String,
+    /// Who files the areas' issues.
+    pub issues_by: Author,
+    /// Who writes the areas' plans, with what goes with it.
+    pub plans: Plans,
+}
+
+/// Who does a piece of the build's work: the owner, or the area's session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Author {
+    Owner,
+    Session,
+}
+
+/// The plan the owner approved for an area (an entry of `[areas.plans]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedPlan {
+    /// The file, relative to the repository's root.
+    pub path: String,
+    /// The file's SHA-256, 64 lower-case hex digits.
+    pub sha256: String,
+    /// The commit it was approved at, 40 lower-case hex digits.
+    pub commit: Option<String>,
+}
+
+/// `[areas] plans_by`, with the settings that only go with the owner's plans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plans {
+    BySession,
+    ByOwner {
+        /// Whether the run stops when a plan is replaced after its area started
+        /// (`stop_on_plan_change`).
+        stop_on_change: bool,
+        /// Area -> its plan. An area may have none yet.
+        approved: BTreeMap<String, ApprovedPlan>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +333,9 @@ pub struct Sessions {
     /// every run (0.2.0, Task 11): 1 to 720.
     pub limit_wait_hours: u32,
     pub claude_args: Vec<String>,
+    /// Whether a session records a block when a skill asks for a choice that nothing answers,
+    /// rather than take the skill's recommended one.
+    pub stop_on_skill_choice: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,8 +442,9 @@ pub fn parse_build(name: &str, text: &str, shown: &Path) -> Result<BuildConfig, 
         });
     }
     let path = shown.to_path_buf();
-    refuse_old_user_keys(text)
-        .and_then(|()| refuse_format_1(text))
+    refuse_old_format(text)
+        .and_then(|()| refuse_old_user_keys(text))
+        .and_then(|()| refuse_old_home_keys(text))
         .map_err(|problem| ConfigError::Invalid {
             path: path.clone(),
             problem,
@@ -560,24 +607,81 @@ fn refuse_old_user_keys(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A 0.1.0 config (`format = 1`) is refused with what to change, before the keys it lacks are
-/// reported one at a time as missing fields (0.2.0, Task 13, R1-29).
-fn refuse_format_1(text: &str) -> Result<(), String> {
+/// 0.2.x's `[home] credentials` and `deploy_keys` in a config of this format: say what replaces
+/// them, rather than "unknown field".
+fn refuse_old_home_keys(text: &str) -> Result<(), String> {
     let Ok(table) = text.parse::<toml::Table>() else {
         return Ok(());
     };
-    if table.get("format").and_then(|f| f.as_integer()) == Some(1) {
-        let current = crate::commands::version::CONFIG_FORMAT;
-        return Err(format!(
-            "format = 1 is factoryctl 0.1.0's config, and this factoryctl reads format = \
-             {current}: add [sessions] limit_wait_hours (1 to 720, the most one area waits in \
-             all) and [gate] session_account (the GitHub login of the sessions' token, never the \
-             owner), then set `format = {current}` \
-             (/usr/share/doc/factoryctl/docs/08-distribution.md, \"Upgrading from 0.1.0 to \
-             0.2.0\")"
-        ));
+    if format_of(&table) != Some(i64::from(crate::commands::version::CONFIG_FORMAT)) {
+        return Ok(());
+    }
+    let Some(home) = table.get("home").and_then(|h| h.as_table()) else {
+        return Ok(());
+    };
+    if home.contains_key("credentials") {
+        return Err(
+            "home.credentials is no longer a setting: the credentials a session loads are worked \
+             out (claude-token, gh-token, signing-key, and ssh-<alias> for each repository's \
+             deploy_key); remove it"
+                .to_string(),
+        );
+    }
+    if home.contains_key("deploy_keys") {
+        return Err(
+            "home.deploy_keys is no longer a setting: each alias is written with its repository, \
+             as [build] deploy_key and as deploy_key in each [content_repositories] table; move \
+             the aliases there and remove it"
+                .to_string(),
+        );
     }
     Ok(())
+}
+
+fn format_of(table: &toml::Table) -> Option<i64> {
+    table.get("format").and_then(|f| f.as_integer())
+}
+
+/// The format of a config older than this factoryctl reads; `None` for any other text.
+pub fn old_format(text: &str) -> Option<i64> {
+    let table = text.parse::<toml::Table>().ok()?;
+    format_of(&table)
+        .filter(|f| (1..i64::from(crate::commands::version::CONFIG_FORMAT)).contains(f))
+}
+
+/// A config of an older format (1, factoryctl 0.1.0's; 2, 0.2.x's) is refused with every change to
+/// make, in one message, before any other check reads a key. No value is suggested: each new
+/// setting is the owner's to choose.
+fn refuse_old_format(text: &str) -> Result<(), String> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    let (old, whose, more) = match format_of(&table) {
+        Some(1) => (
+            1,
+            "0.1.0",
+            " Add [sessions] limit_wait_hours (1 to 720, the most one area waits in all) and \
+             [gate] session_account (the GitHub login of the sessions' token, never the owner).",
+        ),
+        Some(2) => (2, "0.2", ""),
+        _ => return Ok(()),
+    };
+    let current = crate::commands::version::CONFIG_FORMAT;
+    Err(format!(
+        "format = {old} is factoryctl {whose}'s config, and this factoryctl reads format = \
+         {current}. Make every change below by hand.{more} Move each alias of [home] deploy_keys \
+         to its repository: the build's to [build] deploy_key, and write each entry of \
+         [content_repositories] as \"<owner>/<name>\" = {{ checkout = \"<absolute path>\", \
+         deploy_key = \"<alias>\" }}. Remove [home] deploy_keys and [home] credentials (the \
+         credentials are worked out). Add [build] stop_on_base_change (true or false), [areas] \
+         issues_by (\"owner\" or \"session\"), [areas] plans_by (\"owner\" or \"session\"), [guard] \
+         skills_refused (a list of <plugin>:<skill>, <folder>/<folder>:<skill> or <skill>, which may be empty) and \
+         [sessions] stop_on_skill_choice (true or false). With plans_by = \"owner\" only, also add \
+         [areas] stop_on_plan_change (true or false) and the table [areas.plans] (each area's \
+         path and sha256; it may be empty). Then set format = {current}. \
+         /usr/share/doc/factoryctl/docs/05-configuration.md, \"Converting a format 2 config\", \
+         shows one config before and after"
+    ))
 }
 
 fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
@@ -590,6 +694,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
     let area_branch = sub(raw.areas.branch.as_deref().unwrap_or("{build}-area-{area}"));
 
     validate::all(&raw, &integration_branch, &area_branch)?;
+    let plans = validate::plans(&raw)?;
 
     let build_home = absolute_home(&raw.accounts["build"].home);
     let driver_home = absolute_home(&raw.accounts["driver"].home);
@@ -597,10 +702,10 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
 
     let mut content_repositories = Vec::new();
     // BTreeMap iterates sorted by repository name.
-    for (repo, p) in &raw.content_repositories {
+    for (repo, c) in &raw.content_repositories {
         content_repositories.push((
             repo.clone(),
-            build_path(&format!("content_repositories.\"{repo}\""), p)?,
+            build_path(&content_key(repo, "checkout"), &c.checkout)?,
         ));
     }
 
@@ -618,7 +723,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
     let checkout = build_path("build.checkout", &raw.build.checkout)?;
     let worktrees = build_path("build.worktrees", &raw.build.worktrees)?;
     not_nested(&checkout, &worktrees, &content_repositories)?;
-    let home = resolve_home(&raw, &build_home, &content_repositories)?;
+    let home = resolve_home(&raw, &build_home)?;
     let mut persistent: Vec<(String, PathBuf)> = vec![
         ("build.checkout".to_string(), checkout.clone()),
         ("build.worktrees".to_string(), worktrees.clone()),
@@ -626,7 +731,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
     persistent.extend(
         content_repositories
             .iter()
-            .map(|(r, p)| (format!("content_repositories.\"{r}\""), p.clone())),
+            .map(|(r, p)| (content_key(r, "checkout"), p.clone())),
     );
     inside_a_bind(&home.binds, &persistent)?;
 
@@ -640,11 +745,17 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
         worktrees,
         base_branch: raw.build.base_branch.clone(),
         integration_branch,
+        stop_on_base_change: raw.build.stop_on_base_change,
         runbook: raw.build.runbook.clone(),
         areas: Areas {
             ids: raw.areas.ids.clone(),
             branch: area_branch,
             issue_title_prefix: raw.areas.issue_title_prefix.clone(),
+            issues_by: match raw.areas.issues_by {
+                RawAuthor::Owner => Author::Owner,
+                RawAuthor::Session => Author::Session,
+            },
+            plans,
         },
         labels: Labels {
             area: default_label(&labels.area, "{build}-area"),
@@ -676,6 +787,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
         protected_extra: raw.protected.extra.clone(),
         forbid_commands: raw.guard.forbid_commands.clone(),
         plugins: raw.guard.plugins.clone(),
+        skills_refused: raw.guard.skills_refused.clone(),
         home,
         build_home: build_home.clone(),
         driver_home: driver_home.clone(),
@@ -684,6 +796,7 @@ fn build(raw: Raw, name: &str) -> Result<BuildConfig, String> {
             wait_minutes: raw.sessions.wait_minutes,
             limit_wait_hours: raw.sessions.limit_wait_hours,
             claude_args: raw.sessions.claude_args.clone(),
+            stop_on_skill_choice: raw.sessions.stop_on_skill_choice,
         },
         content_repositories,
         notify,
@@ -757,7 +870,7 @@ fn not_nested(
     all.extend(
         content
             .iter()
-            .map(|(r, p)| (format!("content_repositories.\"{r}\""), p.clone())),
+            .map(|(r, p)| (content_key(r, "checkout"), p.clone())),
     );
     not_nested_all(&all)
 }
@@ -983,11 +1096,7 @@ pub fn check_not_nested_with(
     not_nested_all(&all)
 }
 
-fn resolve_home(
-    raw: &Raw,
-    build_home: &Path,
-    content_repositories: &[(String, PathBuf)],
-) -> Result<Home, String> {
+fn resolve_home(raw: &Raw, build_home: &Path) -> Result<Home, String> {
     let mut binds: Vec<PathBuf> = Vec::new();
     for b in &raw.home.binds {
         let bind = check_bind(b, build_home, &binds)?;
@@ -999,15 +1108,19 @@ fn resolve_home(
         let pair = check_read_only_bind(target, source, build_home, &binds, &read_only_binds)?;
         read_only_binds.push(pair);
     }
-    // The validated entries are exactly the build's repositories; order them as the build does.
-    let deploy_keys = std::iter::once(&raw.build.repository)
-        .chain(content_repositories.iter().map(|(r, _)| r))
-        .filter_map(|r| {
-            raw.home
-                .deploy_keys
-                .get(r)
-                .map(|alias| (r.clone(), alias.clone()))
-        })
+    // The build's own first, then the content repositories' by name (the map's order).
+    let deploy_keys: Vec<(String, String)> =
+        std::iter::once((raw.build.repository.clone(), raw.build.deploy_key.clone()))
+            .chain(
+                raw.content_repositories
+                    .iter()
+                    .map(|(repo, c)| (repo.clone(), c.deploy_key.clone())),
+            )
+            .collect();
+    let credentials = CREDENTIAL_IDS
+        .iter()
+        .map(|id| id.to_string())
+        .chain(deploy_keys.iter().map(|(_, alias)| format!("ssh-{alias}")))
         .collect();
     let playwright_browsers_path = raw
         .home
@@ -1018,7 +1131,7 @@ fn resolve_home(
     Ok(Home {
         binds,
         read_only_binds,
-        credentials: raw.home.credentials.clone(),
+        credentials,
         deploy_keys,
         playwright_browsers_path,
     })

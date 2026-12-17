@@ -145,6 +145,19 @@ pub enum Command {
         #[command(subcommand)]
         cmd: InitCommand,
     },
+    /// Add an area, an area's plan or a protected path to a build's config, after showing the change and asking; run as root
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Add {
+        #[command(subcommand)]
+        mode: AddMode,
+    },
+    /// The child `add` starts as the driver user: it holds the run lock and reads GitHub
+    #[command(hide = true)]
+    AddHelper {
+        build: String,
+        #[command(subcommand)]
+        ask: HelperAsk,
+    },
     /// Print factoryctl's version and the Claude Code version it was tested with; anyone may run it
     Version {
         /// Print the same fields as a JSON object, with the config and event formats
@@ -185,6 +198,44 @@ pub enum ConfigMode {
         /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum AddMode {
+    /// Add an area at the end of the build's areas, asking first and only while no build runs; it prints what is left to do for the area (run as root)
+    Area {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The new area's id
+        id: String,
+    },
+    /// Pin an area's plan, read from the base branch on GitHub, by its SHA-256, or replace the one it has, asking first and only while no build runs (run as root)
+    Plan {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The area, one of the build's
+        area: String,
+        /// The plan's file on the base branch, relative to the repository's root
+        path: String,
+    },
+    /// Add a path sessions may not change, asking first and only while no build runs; it names the matching files that differ between the base and integration branches (run as root)
+    Protected {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The path, relative to the repository's root: a file, a folder ending in /, or either at any depth after **/
+        pattern: String,
+    },
+}
+
+/// What `add` asks its helper for.
+#[derive(Subcommand)]
+pub enum HelperAsk {
+    /// Only hold the run lock
+    Lock,
+    /// Read a plan on the base branch
+    Plan { path: String },
+    /// Compare the files a pattern matches on the base and integration branches
+    Protected { pattern: String },
 }
 
 /// The build's name, as in `/etc/factoryctl/builds/<build>.toml`.
@@ -308,10 +359,11 @@ pub fn command() -> clap::Command {
     <Cli as clap::CommandFactory>::command()
 }
 
-/// The command tree without the hidden commands (`guard`; `session` has no clap definition at all,
-/// it is run by systemd from `main`), for the shell completions: clap_complete
-/// writes hidden subcommands too, and the completions must not offer a command run by Claude Code.
-/// `clap` has no way to remove a subcommand, so the top command is rebuilt from the visible ones.
+/// The command tree without the hidden commands (`guard` and `add-helper`; `session` has no clap
+/// definition at all, it is run by systemd from `main`), for the shell completions: clap_complete
+/// writes hidden subcommands too, and the completions must not offer a command that is not run by
+/// hand. `clap` has no way to remove a subcommand, so the top command is rebuilt from the visible
+/// ones.
 pub fn public_command() -> clap::Command {
     let full = command();
     let mut out = clap::Command::new("factoryctl")

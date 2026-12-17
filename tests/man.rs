@@ -22,7 +22,7 @@ fn page(dir: &tempfile::TempDir, name: &str) -> String {
 
 #[test]
 fn every_subcommand_has_a_page() {
-    let (_dir, names) = render();
+    let (dir, names) = render();
     let mut expected = vec!["factoryctl.1".to_string()];
     let top = cli::command();
     for sub in top.get_subcommands().filter(|s| !s.is_hide_set()) {
@@ -40,12 +40,21 @@ fn every_subcommand_has_a_page() {
     }
     assert!(names.contains(&"factoryctl-stop-abort.1".to_string()));
     assert!(names.contains(&"factoryctl-init-config.1".to_string()));
+    for mode in ["area", "plan", "protected"] {
+        assert!(
+            names.contains(&format!("factoryctl-add-{mode}.1")),
+            "{mode}"
+        );
+    }
     // `stop session` is a real mode, so only the top-level names are checked.
     for hidden in ["factoryctl-session.1", "factoryctl-guard.1"] {
         assert!(!names.contains(&hidden.to_string()), "{hidden}");
     }
     assert!(!names.iter().any(|n| n.starts_with("factoryctl-guard")));
     assert!(!names.iter().any(|n| n.starts_with("factoryctl-session-")));
+    assert!(!names.iter().any(|n| n.starts_with("factoryctl-add-helper")));
+    let top = page(&dir, "factoryctl.1");
+    assert!(!top.contains("helper") && !top.contains("Two commands"));
 }
 
 #[test]

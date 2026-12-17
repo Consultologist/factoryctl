@@ -582,7 +582,10 @@ pub fn check_tool_owned_by(path: &Path, owner: u32, stop: &Path) -> Result<(), S
             .and_then(|mut f| {
                 let mut n = 0;
                 while n < start.len() {
-                    match f.read(&mut start[n..])? {
+                    let Some(room) = start.get_mut(n..) else {
+                        return Err(io::Error::other("a read went past the start buffer"));
+                    };
+                    match f.read(room)? {
                         0 => break,
                         k => n += k,
                     }
@@ -590,7 +593,12 @@ pub fn check_tool_owned_by(path: &Path, owner: u32, stop: &Path) -> Result<(), S
                 Ok(n)
             })
             .map_err(|e| format!("the tool {tool}{here} cannot be read: {e}"))?;
-        if start[..read] == *b"#!" {
+        let Some(first) = start.get(..read) else {
+            return Err(format!(
+                "the tool {tool}{here} cannot be read: a read went past the start buffer"
+            ));
+        };
+        if first == b"#!" {
             return Err(format!(
                 "the tool {tool}{here} is a script (it starts with #!): its interpreter would not \
                  be checked, so a tool must be a compiled program"

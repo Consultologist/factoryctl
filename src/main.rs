@@ -1,11 +1,21 @@
+#![deny(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::unreachable,
+    clippy::unimplemented,
+    clippy::todo
+)]
 use clap::{CommandFactory, Parser};
 use factoryctl::cli::{
-    AcceptMode, Cli, Command, ConfigMode, GrantMode, InitCommand, LogMode, RunMode, StageMode,
-    StopMode, WatchMode,
+    AcceptMode, AddMode, Cli, Command, ConfigMode, GrantMode, HelperAsk, InitCommand, LogMode,
+    RunMode, StageMode, StopMode, WatchMode,
 };
 use factoryctl::commands::{
-    self, Env, Style, accept, grant, list, log, rulings, run, stage, status, stop, stop::StopCmd,
-    watch,
+    self, Env, Style, accept, add, add_helper, grant, list, log, rulings, run, stage, status, stop,
+    stop::StopCmd, watch,
 };
 use factoryctl::doctor::sys::BoundedGh;
 use factoryctl::driver::SystemMeta;
@@ -42,6 +52,24 @@ fn main() -> ExitCode {
     let result: Result<(), String> = match cli.command {
         // Unreachable in practice: a guard command line is handled above, before clap.
         Some(Command::Guard) => return factoryctl::guard::guard_main(),
+        Some(Command::Add { mode }) => {
+            let cmd = match mode {
+                AddMode::Area { build, id } => add::AddCommand::Area { build, id },
+                AddMode::Plan { build, area, path } => add::AddCommand::Plan { build, area, path },
+                AddMode::Protected { build, pattern } => {
+                    add::AddCommand::Protected { build, pattern }
+                }
+            };
+            return add::add_main(cmd, choice);
+        }
+        Some(Command::AddHelper { build, ask }) => {
+            let ask = match ask {
+                HelperAsk::Lock => add_helper::Ask::Lock,
+                HelperAsk::Plan { path } => add_helper::Ask::Plan { path },
+                HelperAsk::Protected { pattern } => add_helper::Ask::Protected { pattern },
+            };
+            return add_helper::helper_main(&build, &ask);
+        }
         Some(Command::Version { json }) => {
             commands::version::run(json, &mut std::io::stdout()).map_err(|e| e.to_string())
         }

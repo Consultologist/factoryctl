@@ -75,8 +75,8 @@ fn all_ids() -> Vec<String> {
         "gh-token",
         "signing-key",
         "ssh-blazor",
-        "ssh-package-format",
         "ssh-agents",
+        "ssh-package-format",
         "ssh-provenance",
     ])
 }

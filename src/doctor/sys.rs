@@ -159,7 +159,7 @@ pub struct SystemRunner {
 /// Reads to the end, keeping the first `keep` bytes; the rest is read and dropped so the
 /// child never blocks on a full pipe. The text is sent when the pipe closes; a thread whose
 /// pipe stays open is abandoned by the caller.
-fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<String> {
+pub(crate) fn drain(mut r: impl Read + Send + 'static, keep: usize) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -191,6 +191,51 @@ fn kill_group(pid: u32) {
     }
 }
 
+/// How long a killed child gets to be reaped.
+const REAP_WAIT: Duration = Duration::from_secs(2);
+
+/// Reaps `child`, which was just killed, within `limit`; past it, a `TimedOut` error, the child
+/// not reaped. Never a plain `wait`: Linux hides the end of a traced process from its parent
+/// until the tracer lets it go, so a process of the child's own user could hold root there.
+fn reap(child: &mut Child, limit: Duration) -> std::io::Result<ExitStatus> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if start.elapsed() >= limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "process {} was killed, but its end was not seen (another process may be \
+                     tracing it)",
+                    child.id()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether `pid`, our unreaped child, still runs. `waitid` alone does not tell: it says a traced
+/// child is alive after it ended, so its state in `/proc` must say so too. A state that cannot be
+/// read counts as ended.
+pub(crate) fn still_runs(pid: u32) -> std::io::Result<bool> {
+    if exited_unreaped(pid)? {
+        return Ok(false);
+    }
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+    Ok(stat_says_running(&String::from_utf8_lossy(&stat)))
+}
+
+/// Whether a `/proc/<pid>/stat` line is of a process that has not ended: its state, the first
+/// field after the name's closing `)`, is there and is not `Z`, `X` or `x`.
+fn stat_says_running(stat: &str) -> bool {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| !matches!(state, "Z" | "X" | "x"))
+}
+
 /// Whether `pid`, our child, has exited, without reaping it (`WNOWAIT`): it stays a zombie, so
 /// its pid and its process group's id cannot be reused until it is reaped.
 fn exited_unreaped(pid: u32) -> std::io::Result<bool> {
@@ -211,7 +256,7 @@ pub(crate) enum GroupEnd<T> {
     /// It exited, and every reader finished: its status and the readers' results, in order.
     Done(ExitStatus, Vec<T>),
     /// The deadline passed (the child, or a reader whose pipe a grandchild holds): the group
-    /// was killed, then the child reaped.
+    /// was killed, then the child reaped, unless its end was not seen within [`REAP_WAIT`].
     TimedOut,
 }
 
@@ -219,7 +264,8 @@ pub(crate) enum GroupEnd<T> {
 /// pipe closes), all within `timeout` after `start`. The order makes a group kill safe: the
 /// child's exit is seen without reaping it (`waitid` with `WNOWAIT`), the readers are waited
 /// for, the group is killed if the deadline passed or a reader is still open, and only then is
-/// the child reaped. No group kill is ever sent after the reap.
+/// the child reaped (after a kill, within [`REAP_WAIT`]; past it, it is left). No group kill is
+/// ever sent after the reap.
 pub(crate) fn wait_group<T>(
     child: &mut Child,
     start: Instant,
@@ -238,11 +284,11 @@ fn wait_group_with<T>(
     kill: &dyn Fn(u32),
 ) -> std::io::Result<GroupEnd<T>> {
     let pid = child.id();
-    // Kill the group (the leader is unreaped here), then the child, then reap it.
+    // Kill the group (the leader is unreaped here), then the child, then reap it if it can be.
     let kill_then_reap = |child: &mut Child| {
         kill(pid);
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = reap(child, REAP_WAIT);
     };
     loop {
         match exited_unreaped(pid) {
@@ -273,6 +319,32 @@ fn wait_group_with<T>(
     }
     let status = child.wait()?;
     Ok(GroupEnd::Done(status, got))
+}
+
+/// Ends `child`, a process group's leader: waits at most `wait` for it to exit (seen without
+/// reaping it), kills whatever is left of its group, and only then reaps it, within
+/// [`REAP_WAIT`]. An `Err` is a child whose end was not seen ([`reap`]).
+pub(crate) fn end_group(child: &mut Child, wait: Duration) -> std::io::Result<ExitStatus> {
+    end_group_with(child, wait, REAP_WAIT, &|child| {
+        kill_group(child.id());
+        let _ = child.kill();
+    })
+}
+
+/// [`end_group`] with the reap's limit and the kill given (a test's kill does nothing).
+fn end_group_with(
+    child: &mut Child,
+    wait: Duration,
+    reap_limit: Duration,
+    kill: &dyn Fn(&mut Child),
+) -> std::io::Result<ExitStatus> {
+    let start = Instant::now();
+    let pid = child.id();
+    while matches!(exited_unreaped(pid), Ok(false)) && start.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kill(child);
+    reap(child, reap_limit)
 }
 
 /// The environment a bounded child gets.
@@ -671,6 +743,65 @@ mod tests {
     #[test]
     fn no_group_kill_after_reap_at_the_deadline() {
         kills_before_reap("/usr/bin/sleep 30");
+    }
+
+    fn sleeper() -> Child {
+        Command::new("/usr/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    /// A kill that does nothing stands in for a traced child, whose end Linux hides from its
+    /// parent: the reap gives up at its limit instead of waiting for the child.
+    #[test]
+    fn the_reap_after_a_kill_is_bounded() {
+        let mut child = sleeper();
+        let start = Instant::now();
+        let short = Duration::from_millis(200);
+        let err = end_group_with(&mut child, short, short, &|_| {}).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // Still ours, and reaped once it does end.
+        let status = end_group(&mut child, Duration::ZERO).unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9)
+        );
+    }
+
+    /// The state follows the last `)`: a program's name may hold any text.
+    #[test]
+    fn proc_state_of_an_ended_process() {
+        for (stat, runs) in [
+            ("12 (factoryctl) S 1 12 12 0", true),
+            ("12 (factoryctl) R 1 12 12 0", true),
+            ("12 (factoryctl) Z 1 12 12 0", false),
+            ("12 (factoryctl) X 1 12 12 0", false),
+            ("12 (a) S (b) Z 1 12 12 0", false),
+            ("12 (a) Z (b) S 1 12 12 0", true),
+            ("12 (factoryctl", false),
+            ("12 (factoryctl)", false),
+            ("", false),
+        ] {
+            assert_eq!(stat_says_running(stat), runs, "{stat:?}");
+        }
+    }
+
+    #[test]
+    fn still_runs_follows_the_child() {
+        let mut child = sleeper();
+        assert!(still_runs(child.id()).unwrap());
+        child.kill().unwrap();
+        let start = Instant::now();
+        // Not reaped: a zombie.
+        while still_runs(child.id()).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.wait().unwrap();
     }
 
     #[test]

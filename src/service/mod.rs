@@ -1,6 +1,8 @@
 //! The session service: what systemd runs for each connection to a build's session socket.
 //! Shared here: the build named by the service (`FACTORYCTL_BUILD`), and the control lines.
 
+#![deny(clippy::indexing_slicing)]
+
 pub mod above;
 pub mod exit_line;
 pub mod home;

@@ -4,6 +4,8 @@
 pub mod accept;
 pub mod accept_comments;
 pub mod accept_version;
+pub mod add;
+pub mod add_helper;
 pub mod grant;
 pub mod info;
 pub mod list;

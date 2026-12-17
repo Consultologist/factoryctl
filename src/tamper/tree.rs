@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::github::{Gh, Method, enc};
+use crate::github::{Gh, GhError, Method, enc};
 
 /// One file (or submodule) in a git tree: `mode` as git gives it (`100644`, `100755`,
 /// `120000`, `160000`) and the object's SHA-1.
@@ -34,14 +34,44 @@ pub(super) fn branch_tree_read(
     repo: &str,
     branch: &str,
 ) -> Result<BTreeMap<String, Entry>, (String, bool)> {
-    let shape = |e: String| (e, false);
-    let head = gh
-        .call(
-            Method::Get,
-            &format!("repos/{repo}/branches/{}", enc(branch)),
-            &[],
-        )
+    let head = branch_head(gh, repo, branch)
         .map_err(|e| (format!("cannot read branch {branch}: {e}"), e.kind.waits()))?;
+    head_tree(gh, repo, branch, &head)
+}
+
+/// GitHub's answer for a branch, which [`head_commit`] and [`head_tree`] read: one read of the
+/// branch, so the commit and the files are the same head's.
+pub(crate) fn branch_head(gh: &dyn Gh, repo: &str, branch: &str) -> Result<Value, GhError> {
+    gh.call(
+        Method::Get,
+        &format!("repos/{repo}/branches/{}", enc(branch)),
+        &[],
+    )
+}
+
+/// The head commit's SHA-1 in [`branch_head`]'s answer: 40 lower-case hex digits, or an error.
+pub(crate) fn head_commit(branch: &str, head: &Value) -> Result<String, String> {
+    head.pointer("/commit/sha")
+        .and_then(Value::as_str)
+        .filter(|s| is_commit(s))
+        .map(str::to_string)
+        .ok_or_else(|| format!("GitHub's answer for branch {branch} has no commit sha"))
+}
+
+/// Whether `s` is a commit's SHA-1 as git writes it: 40 lower-case hex digits.
+pub(crate) fn is_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The files of the head in [`branch_head`]'s answer, as [`branch_tree`] gives them; each error
+/// with whether it is waited out.
+pub(crate) fn head_tree(
+    gh: &dyn Gh,
+    repo: &str,
+    branch: &str,
+    head: &Value,
+) -> Result<BTreeMap<String, Entry>, (String, bool)> {
+    let shape = |e: String| (e, false);
     let tree_sha = head
         .pointer("/commit/commit/tree/sha")
         .and_then(Value::as_str)

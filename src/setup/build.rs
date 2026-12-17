@@ -41,7 +41,7 @@ pub fn config_step(v: &Values) -> Step {
             text("The wizard writes the root-owned config a session cannot change."),
             cmd(format!("sudo factoryctl init config ask {n}")),
             text(&format!(
-                "Or install a finished config with: sudo factoryctl init config file <build> <file>. {} lists every key, [home] deploy_keys among them.",
+                "Or install a finished config with: sudo factoryctl init config file <build> <file>. {} lists every key, deploy_key (with each repository) among them.",
                 doc("05-configuration.md")
             )),
         ],

@@ -187,13 +187,26 @@ pub fn refuse_other_builds(t: &Target, build: &str, nothing: &str) -> Result<(),
     ))
 }
 
+/// Where the config of `build` is installed, relative to the base.
+pub fn config_rel(build: &str) -> PathBuf {
+    Path::new("etc/factoryctl/builds").join(format!("{build}.toml"))
+}
+
 /// The installed config of `build` (`<base>/etc/factoryctl/builds/<build>.toml`), read through
 /// [`read_installed`] (the folders checked, no link followed, a size cap, no blocking on a pipe)
 /// and then the config's own validation. "Not installed" and "installed but invalid" are told
 /// apart, after [`refuse_other_builds`].
 pub fn load_installed_build(t: &Target, build: &str) -> Result<crate::config::BuildConfig, String> {
+    load_installed_text(t, build).map(|(_, cfg)| cfg)
+}
+
+/// [`load_installed_build`], with the text it was read from.
+pub fn load_installed_text(
+    t: &Target,
+    build: &str,
+) -> Result<(String, crate::config::BuildConfig), String> {
     refuse_other_builds(t, build, "Nothing was written.")?;
-    let rel = Path::new("etc/factoryctl/builds").join(format!("{build}.toml"));
+    let rel = config_rel(build);
     let shown = t.base.join(&rel);
     let Some(text) = read_installed(t, &rel)? else {
         return Err(format!(
@@ -202,12 +215,13 @@ pub fn load_installed_build(t: &Target, build: &str) -> Result<crate::config::Bu
             shown.display()
         ));
     };
-    crate::config::parse_build(build, &text, &shown).map_err(|e| {
+    let cfg = crate::config::parse_build(build, &text, &shown).map_err(|e| {
         format!(
             "The config of {build} is installed but invalid: {e}. Correct it (sudo factoryctl \
              init config file {build} <file> installs a corrected one); nothing was written."
         )
-    })
+    })?;
+    Ok((text, cfg))
 }
 
 /// Reads `<file>`: a regular file (`lstat`, not a link, not a FIFO), at most 1 MiB, UTF-8.
@@ -302,6 +316,56 @@ pub fn install_file_in(
     out: &mut dyn Write,
     tmp_folder: Option<&Path>,
 ) -> Result<Installed, String> {
+    let how = How {
+        old_note,
+        tmp_folder,
+        edited: None,
+    };
+    install(t, rel, text, &how, confirm, out)
+}
+
+/// What the new text of an edit was made from, and what must hold until it is in place.
+pub struct Edited<'a> {
+    /// The installed text that was edited.
+    pub old: &'a str,
+    /// Asked just before the file is replaced; an `Err` leaves it as it is.
+    pub still: &'a dyn Fn() -> Result<(), String>,
+}
+
+/// [`install_file`] for an edit of the installed file: refused when that file is not, or no
+/// longer, the text that was edited.
+pub fn install_edit(
+    t: &Target,
+    rel: &Path,
+    text: &str,
+    edited: &Edited,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+) -> Result<Installed, String> {
+    let how = How {
+        old_note: None,
+        tmp_folder: None,
+        edited: Some(edited),
+    };
+    install(t, rel, text, &how, confirm, out)
+}
+
+/// How [`install`] differs between its callers.
+struct How<'a> {
+    old_note: Option<&'a str>,
+    tmp_folder: Option<&'a Path>,
+    edited: Option<&'a Edited<'a>>,
+}
+
+fn install(
+    t: &Target,
+    rel: &Path,
+    text: &str,
+    how: &How,
+    confirm: &mut Confirm,
+    out: &mut dyn Write,
+) -> Result<Installed, String> {
+    let tmp_folder = how.tmp_folder;
     if let Some(tf) = tmp_folder
         && !folder_of(rel).starts_with(tf)
     {
@@ -316,6 +380,15 @@ pub fn install_file_in(
     let werr = |e: std::io::Error| format!("Cannot write to the terminal: {e}.");
     // Read first, before any folder is made, so a refusal leaves nothing behind.
     let old = read_installed(t, rel)?;
+    let changed = || {
+        format!(
+            "{shown} was changed by someone else in the meantime. That change is kept, and \
+             nothing was changed here: run this again."
+        )
+    };
+    if how.edited.is_some_and(|e| old.as_deref() != Some(e.old)) {
+        return Err(changed());
+    }
     match &old {
         Some(old) if old == text && owner_and_mode_right(t, &path) => {
             writeln!(out, "{shown} is unchanged.").map_err(werr)?;
@@ -335,7 +408,7 @@ pub fn install_file_in(
             .map_err(werr)?;
         }
         Some(old) => {
-            if let Some(note) = old_note {
+            if let Some(note) = how.old_note {
                 writeln!(out, "{note}").map_err(werr)?;
             }
             writeln!(out, "Changes to {shown}:\n{}", diff(old, text)).map_err(werr)?;
@@ -371,14 +444,31 @@ pub fn install_file_in(
         }
     }
     check_folders(t, folder_of(rel), Some(0o755))?;
-    write_atomic(&path, text, tmp_folder.map(|tf| t.base.join(tf)).as_deref())?;
+    // The question may have waited for hours: the file must still be what was shown.
+    let last_look = || {
+        if let Some(edited) = how.edited {
+            (edited.still)().map_err(|why| format!("{why}. {shown} was not changed."))?;
+        }
+        match read_installed(t, rel)? == old {
+            true => Ok(()),
+            false => Err(changed()),
+        }
+    };
+    let tmp_folder = tmp_folder.map(|tf| t.base.join(tf));
+    write_atomic(&path, text, tmp_folder.as_deref(), &last_look)?;
     writeln!(out, "Wrote {shown}.").map_err(werr)?;
     Ok(Installed::Written)
 }
 
 /// A temporary file in the same folder, or in `tmp_folder` above it (never through a link),
-/// `fsync`, rename, `fsync` of the folder. The temporary is removed on every error.
-fn write_atomic(path: &Path, text: &str, tmp_folder: Option<&Path>) -> Result<(), String> {
+/// `fsync`, rename, `fsync` of the folder. The temporary is removed on every error. `last_look` is
+/// asked just before the rename; its `Err` leaves the file as it is.
+fn write_atomic(
+    path: &Path,
+    text: &str,
+    tmp_folder: Option<&Path>,
+    last_look: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let shown = path.display().to_string();
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(format!(
@@ -432,6 +522,7 @@ fn write_atomic(path: &Path, text: &str, tmp_folder: Option<&Path>) -> Result<()
                 tmp.display()
             )
         })?;
+        last_look()?;
         fs::rename(&tmp, path).map_err(|e| {
             format!(
                 "Cannot move the new file onto {shown}: {e}. Check the folder, then run this again."

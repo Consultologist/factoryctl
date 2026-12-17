@@ -462,3 +462,31 @@ needs no new record. It adds one `doctor` row, `checkout branch`. With **no buil
 Then start the build as usual. Other outputs change, nothing to do: `status` shows an area with no
 branch and no pull request as not started, the log's accepted-baseline line says the root step recorded
 it before the session, with the time its reply arrived, and `info` and `doctor` leave no `.local/state/gh/` in the current folder.
+
+### Upgrading from 0.2.2 to 0.3.0
+
+**Decided (owner, 2026-12-17, 0.3.0); plan 3 completes this section.** 0.3.0 is built in three
+plans and is released when all three are merged; what follows is what plan 1 settles. **0.3.0
+changes the config's format** (`format = 3`), so the upgrade needs one step that 0.2.1 and 0.2.2 did
+not: **the config is converted by hand, with no build running.** 0.3.0 refuses a `format = 2` config
+with one message that names every change, and
+[Converting a format 2 config](05-configuration.md#converting-a-format-2-config) gives the steps with
+one config before and after. In short:
+
+1. With **no build running** ([stop every build](#upgrading-stop-every-build-first)),
+   `sudo apt install factoryctl`.
+2. Convert the config: the three keys that move or go (`[home] deploy_keys` and `credentials`, and
+   each content repository's entry becoming a table), the settings to add, and `format = 3`, as the
+   conversion's steps list them (the refusal message names every one); then
+   `sudo factoryctl init config file <build> <file>`.
+3. If the old `[home] credentials` listed the credentials in another order than
+   `claude-token`, `gh-token`, `signing-key`, the build's alias, then the content repositories' by
+   name: `sudo factoryctl init units <build>`, then `sudo systemctl daemon-reload`.
+4. `sudo factoryctl doctor <build>`.
+
+The baseline's format stays 3 and the managed settings and unit templates do not change, so there is
+**no `accept config`** for plan 1's changes. Plans 2 and 3 add the rest of the section: the new
+`doctor` rows, the driver's new behaviour, and what the package test proves (`upgrade_from_0_2_2`).
+Until then the settings plans 2 and 3 use are read and checked but do nothing
+([05](05-configuration.md#settings-that-are-read-but-do-nothing-yet)): no release is made from
+`main` in this state.

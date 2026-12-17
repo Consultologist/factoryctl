@@ -26,7 +26,7 @@ const BEFORE: &str = r#"(?:^|[/\s"'=:}){;&|(<>`,])"#;
 /// What may follow a path named in shell text: end, `/`, whitespace, a quote, a
 /// shell separator, a redirection, or the end of a brace expansion.
 const AFTER: &str = r#"(?:$|[/\s"';|&)<>`},])"#;
-/// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`.
+/// Options before a subcommand: `-C dir`, `-c k=v`, `--no-pager`, `-R o/r`, `--color never`.
 const OPTS: &str = r"(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+";
 /// A long option of a git command (`--git-dir`, `--work-tree`).
 const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
@@ -313,9 +313,9 @@ impl ShellRules {
             api_refs: re(r"(?s)\bgh\s+api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh\s+api\b")?,
             api_method: re(r#"(?i)(?:-X|--method)\s*=?\s*['"]?([A-Za-z]+)"#)?,
             api_field: re(r"(?i)\s(?:-f|--field|--raw-field|--input)")?,
-            drive: re(
-                r#"(?:^|[\s/;&|(`'"])factoryctl(?:\s+-\S+)*\s+(?:run|stop|stage|accept|grant|session)\b"#,
-            )?,
+            drive: re(&format!(
+                r#"(?:^|[\s/;&|(`'"])factoryctl{OPTS}(?:run|stop|stage|accept|grant|add|session)\b"#
+            ))?,
             forbid,
         })
     }
@@ -415,7 +415,7 @@ fn targets(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < c.len() {
-        if c[i] != '>' {
+        if c.get(i) != Some(&'>') {
             i += 1;
             continue;
         }

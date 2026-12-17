@@ -691,6 +691,7 @@ fn stop_signal() -> Option<i32> {
     }
 }
 
+#[allow(unsafe_code)] // the one `_exit` call below, with its SAFETY note
 extern "C" fn on_stop(signal: nix::libc::c_int) {
     note_stop(signal);
     if !CLAUDE_STARTED.load(Ordering::SeqCst) {
@@ -715,6 +716,7 @@ pub fn install_stop_handlers() -> Result<(), String> {
     );
     for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
         // SAFETY: the handler stores to atomics and calls only `_exit`, all async-signal-safe.
+        #[allow(unsafe_code)]
         unsafe { sigaction(signal, &action) }
             .map_err(|e| format!("cannot install the {signal} handler: {e}"))?;
     }
@@ -980,6 +982,10 @@ fn drain_pipe(mut reader: io::PipeReader) -> mpsc::Receiver<Vec<u8>> {
                 Ok(0) => break,
                 Ok(n) => {
                     let room = MAX_CAPTURE.saturating_sub(kept.len());
+                    #[allow(
+                        clippy::indexing_slicing,
+                        reason = "n is what read put in buf, so n <= buf.len()"
+                    )]
                     kept.extend_from_slice(&buf[..n.min(room)]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

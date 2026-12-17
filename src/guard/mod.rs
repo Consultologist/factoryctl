@@ -5,6 +5,8 @@
 //! path here ends in exit 0 or 2 within [`DEADLINE`], and output never panics (a closed stdout
 //! must not turn a refusal into exit 101).
 
+#![deny(clippy::indexing_slicing)]
+
 pub mod event;
 pub mod paths;
 pub mod shell;
@@ -47,6 +49,10 @@ pub fn evaluate(
     homes: &dyn HomeLookup,
 ) -> Decision {
     #[cfg(feature = "panic-test")]
+    #[allow(
+        clippy::panic,
+        reason = "the panic-test feature makes the guard panic on request, to prove it still refuses"
+    )]
     if HookEvent::parse(stdin).is_ok_and(|e| e.tool_name == "__panic__") {
         panic!("panic-test: a panic asked for by the event");
     }

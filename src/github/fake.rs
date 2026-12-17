@@ -152,6 +152,10 @@ impl FakeGh {
         };
         let mut served = self.served.borrow_mut();
         let n = served.entry(key).or_insert(0);
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "a scripted test double: a script always holds an answer"
+        )]
         let answer = answers[(*n).min(answers.len() - 1)].clone();
         *n += 1;
         answer

@@ -1,5 +1,7 @@
 //! The tamper check (docs/06-safety.md, layer 6): a checkout's protected files against GitHub.
 
+#![deny(clippy::indexing_slicing)]
+
 mod disk;
 mod tree;
 
@@ -12,6 +14,7 @@ use crate::protected::{Pattern, Protected};
 
 pub use disk::{Disk, LinkTarget, disk_entries, git_blob_sha};
 pub use tree::{Entry, branch_tree};
+pub(crate) use tree::{branch_head, head_commit, head_tree, is_commit};
 
 /// Why the tamper check did not pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +29,8 @@ pub enum TamperFailure {
     Problems(Vec<String>),
 }
 
-const SUBMODULE: &str = "160000";
-const SYMLINK: &str = "120000";
+pub(crate) const SUBMODULE: &str = "160000";
+pub(crate) const SYMLINK: &str = "120000";
 
 /// GitHub's entries against the disk's, over the protected paths and every symlink on disk.
 /// Each such path that is on one side only, or whose mode or blob id differs, is one message,
@@ -131,7 +134,7 @@ fn any_depth_under<'a>(protected: &'a Protected, path: &str) -> Option<&'a Patte
     let path: Vec<&str> = path.split('/').collect();
     protected.patterns.iter().find(|p| {
         let body: Vec<&str> = p.body.split('/').collect();
-        p.anywhere && (1..body.len()).any(|k| path.ends_with(&body[..k]))
+        p.anywhere && (1..body.len()).any(|k| body.get(..k).is_none_or(|head| path.ends_with(head)))
     })
 }
 

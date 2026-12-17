@@ -6,6 +6,40 @@ the config names the build user; a setting has a default only where it follows f
 name, and every other setting is required (an empty list is a choice, a missing key is refused).
 **Proposed:** the format (TOML), the location, the exact keys.
 
+**Format 3 (0.3.0). Decided (owner, 2026-12-17, 0.3.0).** The format changes once, with every new
+setting of 0.3.0 in it: each repository's deploy key sits beside the repository (`[build]
+deploy_key`, and `deploy_key` in each `[content_repositories]` table), `[home] credentials` and
+`[home] deploy_keys` are gone, and seven settings are new. A config of format 1 or 2 is refused, with
+one message that names every change; **it is converted by hand**, in the steps of
+[Converting a format 2 config](#converting-a-format-2-config). The three commands that edit a
+config, `add area`, `add plan` and `add protected`, are in
+[04](04-commands.md#factoryctl-add-areaplanprotected-build).
+
+### Settings that are read but do nothing yet
+
+0.3.0 is built in three plans and released when all
+three are merged. After plan 1 (the config and the `add` commands) the loader reads and checks
+every setting of format 3, but seven are not used by the driver, the gate or the guard until plans 2
+and 3 ([the design](superpowers/specs/2026-12-17-0.3.0-design.md#6-building-and-releasing-it)).
+**Do not trust them in a build run from `main` before the release:**
+
+| Setting | What it will do | Does nothing until |
+|---|---|---|
+| `[build] stop_on_base_change` | stop the run when a protected file changed on the base branch and the integration branch does not have the change | plan 2 |
+| `[areas] issues_by` | with `"owner"`, an unbuilt area starts only when the owner created its issue | plan 2 |
+| `[areas] plans_by` | with `"owner"`, each session gets the plan the owner approved, and the gate merges only after a session confirmed it | plan 2 |
+| `[areas] stop_on_plan_change` | stop the run when the owner replaces a plan after its area started | plan 2 |
+| `[areas.plans]` | the approved plans; every path in it also becomes a protected path | plan 2 |
+| `[guard] skills_refused` | the guard refuses a `Skill` call naming one of them | plan 3 |
+| `[sessions] stop_on_skill_choice` | stop (or take the skill's recommended choice) when a skill asks for a choice | plan 3 |
+
+What works from plan 1: the loader checks all seven (a config that leaves one out, or sets one
+wrongly, is refused), `init config ask` asks for them, `add` edits `[areas] ids`, `[areas.plans]`
+and `[protected] extra`, and the deploy keys and the credentials worked out from them are used by
+`doctor`, `init units`, `init credentials` and `setup` as before. `factoryctl runbook` still prints
+the steps for `"session"` (filing the issues, writing the plan) whatever `issues_by` and `plans_by`
+say, until plan 2.
+
 **One build per server in this release (Decided, the owner, 2026-12-01, decision 2; 0.2.0's
 Task 8).** `/etc/factoryctl/builds` holds **one** config, counted as every loader counts
 them: each `*.toml` (a `.bak` file or a `README` is not a config; a hidden `*.toml` is refused).
@@ -44,7 +78,7 @@ so the rule holds when several builds return. Several builds on one server are a
 | `/var/lib/factoryctl/<build>/` | root, `0700` | the folder of the build's baseline, made by the root step if missing |
 | `/var/lib/factoryctl/<build>/baseline.json` | root, `0600` | the baseline fingerprint of the build user's configuration (the template, and the `.git` of every repository in the persistent folders) and the nonce of the accept request it was accepted with, format 3 (since 0.2.1), written atomically by the session service's root step ([06](06-safety.md#the-root-steps-decision)) |
 | `/etc/factoryctl/templates/<build>/` | root; folders `0755`, files `0644` (`0755` where executable) | the template every session's home is filled from: a home folder's contents, no secret; installed by the root step from a staged copy, or edited by an admin ([06](06-safety.md#the-template-and-its-checks)); **not written by `init`** (**Decided**, the owner, 2026-11-26): `setup` (plan 4c) prints `stage config` then `accept config` |
-| `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers`, `0710`; files `0600` root (**Decided**, D10, the owner, 2026-11-26, replacing `0700`: [06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) | `claude-token`, `gh-token`, `signing-key`, `ssh/<host-alias>`: loaded into each session by systemd (`LoadCredential=`, [07](07-build-server.md#the-sessions-home-and-its-credentials)); no other kind, and no alias ssh reads in `~/.ssh` by name (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`, `config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`) (**Decided**, plan 3c build, 2026-11-24). `init credentials` makes the folders: `/etc/factoryctl/credentials/` (the parent), this folder and `ssh/`, all root `0710`, group `factoryctl-drivers` (D10), and never a file; an existing folder with another mode or group is changed only after it asks (the ids are the config's `[home] credentials`) |
+| `/etc/factoryctl/credentials/<build>/` | root:`factoryctl-drivers`, `0710`; files `0600` root (**Decided**, D10, the owner, 2026-11-26, replacing `0700`: [06](06-safety.md#8-secrets-stay-out-of-the-sessions-reach)) | `claude-token`, `gh-token`, `signing-key`, `ssh/<host-alias>`: loaded into each session by systemd (`LoadCredential=`, [07](07-build-server.md#the-sessions-home-and-its-credentials)); no other kind, and no alias ssh reads in `~/.ssh` by name (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`, `id_ed25519`, `id_ed25519_sk`, `id_dsa`, `config`, `known_hosts`, `known_hosts2`, `authorized_keys`, `authorized_keys2`, `rc`, `environment`) (**Decided**, plan 3c build, 2026-11-24). `init credentials` makes the folders: `/etc/factoryctl/credentials/` (the parent), this folder and `ssh/`, all root `0710`, group `factoryctl-drivers` (D10), and never a file; an existing folder with another mode or group is changed only after it asks (the ids are worked out from the config's deploy keys, [below](#home)) |
 
 `<state>` is `[paths] state`, in the driver user's home. State folders are `0700`, files `0600`,
 every write atomic (a temporary file in the same folder, then a rename), except the appends to
@@ -109,7 +143,7 @@ present; for a list, an empty list is a valid answer.
 
 | Key (top level) | What it is | Default |
 |---|---|---|
-| `format` | the config format | required, must be `1` (a v2 config is never misread) |
+| `format` | the config format | required, must be `3` (0.3.0). A format 1 or 2 config is refused, never misread: see [Converting a format 2 config](#converting-a-format-2-config) |
 
 ### `[accounts]`
 
@@ -143,8 +177,10 @@ and the message says `[accounts]` replaces it.
 | `title` | a human name, used in notifications | the build name | `"Milestone 39: specVersion 31"` |
 | `repository` | `owner/name` on GitHub | required | `"Consultologist/Consultologist-Blazor"` |
 | `checkout` | the main checkout on the server, the build user's (absolute) | required | `"/home/builder/Projects/Consultologist-Blazor"` |
+| `deploy_key` | **0.3.0.** The host alias of this repository's deploy key: the file `ssh/<alias>` of the build's credentials, `IdentityFile ~/.ssh/<alias>` in the template's `.ssh/config`, and the host the checkout's `origin` uses. It moved here from `[home] deploy_keys` | required | `"blazor"` |
 | `worktrees` | where area worktrees go (the runbook tells sessions; the guard, the tamper check, `doctor` and `status` read it) | required | `"/home/builder/Projects/worktrees"` |
 | `base_branch` | the branch the integration branch starts from, and which the owner merges into | required | `"main"` |
+| `stop_on_base_change` | **0.3.0; does nothing until plan 2.** A boolean. `true`: the run stops, before an area's first session, when a protected file changed on the base branch since the branches split and now differs from the integration branch; `false`: the change is logged and notified, and the run goes on. The name says what `true` does | required | `false` |
 | `integration_branch` | where areas merge | `"{build}-build"` | `"m39-build"` |
 | `runbook` | path in the repository | required | `"docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"` |
 
@@ -155,6 +191,40 @@ and the message says `[accounts]` replaces it.
 | `ids` | the areas, in order | required | `["00", "01", …, "13"]` |
 | `branch` | an area's branch | `"{build}-area-{area}"` | `"m39-area-{area}"` |
 | `issue_title_prefix` | an area issue's title starts with this; the character after `{area}` must be there and not a letter, digit, `_` or `-`, and no area's prefix may begin another's (0.2.0, decision 17: one issue per area) | required | `"M39 build, area {area}:"` |
+| `issues_by` | **0.3.0; does nothing until plan 2.** Who files the areas' issues: `"owner"` (an unbuilt area starts only when `[gate] owner` created its issue) or `"session"` (as in 0.2.2). The words name who acts, so they are not a boolean | required | `"session"` |
+| `plans_by` | **0.3.0; does nothing until plan 2.** Who writes the areas' plans: `"owner"` (each area runs on the plan the owner approved for it, in `[areas.plans]`) or `"session"` (each session writes its own, as in 0.2.2) | required | `"session"` |
+| `stop_on_plan_change` | **0.3.0; does nothing until plan 2.** A boolean: `true`, the run stops when the owner replaces a plan after its area started, until `accept plan`; `false`, the next session is told that the plan changed | **only with `plans_by = "owner"`**, where it is required; refused with `"session"` | (not set) |
+
+**Decided (owner, 2026-12-17, 0.3.0).** `issues_by` and `plans_by` are words because they name who
+acts; the three `stop_on_…` settings (`[build] stop_on_base_change`, `[areas] stop_on_plan_change`,
+`[sessions] stop_on_skill_choice`) are booleans because their name says what `true` does. The older
+`folder_links` and `submodules` keep their words (decided 2026-11-23), since `true` would not say
+what happens. The author never decides whether an area is built: that stays the built label with a
+merged pull request, whoever filed the issue.
+
+### `[areas.plans]`
+
+**Decided (owner, 2026-12-17, 0.3.0); does nothing until plan 2.** The plans the owner approved,
+one entry per area, **only with `plans_by = "owner"`**: the table is required then (it may be empty:
+the plans are added later, with `add plan`, as areas come up) and refused with `"session"`. Only an
+unbuilt area needs an entry, so a build may start while later plans are still being written.
+
+```toml
+[areas.plans]
+"02" = { path = "docs/plans/area-02.md", sha256 = "<64 hex digits>", commit = "<40 hex digits, optional>" }
+```
+
+| Key | Rule |
+|---|---|
+| the entry's name | one of `[areas] ids` |
+| `path` | the plan's file on the base branch, relative to the repository's root: no empty, `.` or `..` part, no `/` at either end, no `*`, no control character; not the build's runbook; **no other area's plan** (each area has its own file) |
+| `sha256` | the SHA-256 of the file's bytes, 64 lower-case hex digits, as `sha256sum` prints them |
+| `commit` | optional: the base branch's commit the plan was read at, 40 lower-case hex digits. `add plan` records it |
+
+The loader does not read GitHub, so it cannot tell that the path is a file; `add plan` does (it
+refuses a folder, a symbolic link, a submodule, an empty or non-UTF-8 file, and one too large to send
+to a session). **When plan 2 is built,** every path here joins the build's protected paths, so
+nothing needs listing in `[protected] extra`.
 
 ### `[labels]`
 
@@ -212,6 +282,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 |---|---|---|---|
 | `forbid_commands` | commands a session may not run at all (cloud CLIs) | required | `["az"]` |
 | `plugins` | the runbook's Claude Code plugins, each `<plugin>@<marketplace>` (letters, digits, `._-`); `doctor` and every session check that the build's own managed settings force-enable exactly this list, and `init settings <build>` writes it (0.2.0: per build, no longer the union of every build's) | required (may be empty) | `["superpowers@claude-plugins-official"]` (*to verify* against the plugin installed on the M39 server) |
+| `skills_refused` | **0.3.0; does nothing until plan 3.** Skills a session may not use, each a name as Claude Code gives it: `<plugin>:<skill>`, `<skill>`, or `<folder>/<folder>:<skill>` for a skill of a folder in the repository (one or more folders before the `:`); each part letters, digits and `._-` only; none twice. A bare name that equals the part after the `:` of a listed skill will be refused too, in case Claude Code accepts the short form | required (may be empty) | `[]` |
 
 ### `[sessions]`
 
@@ -221,6 +292,7 @@ path, and matches shell text, is in [06](06-safety.md#4-the-guard-factoryctl-gua
 | `wait_minutes` | pause after a failed session that named no limit, outage or sign-in failure; the fallback wait after one is `max(wait_minutes, 15)` minutes (0.2.0, Task 11) | required | `60` (30 was the script's default; 60 was used) |
 | `limit_wait_hours` | **0.2.0 (Task 11):** the most one area may wait on usage limits, outages and sign-in retries, **in all, across every run**, counted sessions' waits included: a whole number of hours from 1 to 720 ([03](03-build-model.md), point 4; [06](06-safety.md#failed-sessions-and-the-cap-on-waiting)) | required | `192` (8 days: a weekly limit, with room) |
 | `claude_args` | extra arguments for `claude -p` (for example a model) | required | `[]` |
+| `stop_on_skill_choice` | **0.3.0; does nothing until plan 3.** A boolean. When a skill asks a session for a choice or an approval, the session first follows the rulings, the plan and the runbook; where they say to stop it records a block; otherwise `false`: it takes the skill's recommended choice and records it in the pull request, and `true`: it records a block | required | `false` |
 
 `max_sessions` is counted in the driver's state. To give an area more sessions after exit 4, the
 owner runs `factoryctl grant sessions <build> <area> --count <n>` (**Decided**, question 20, in the sentence form of 2026-11-22), so the extra sessions are a deliberate
@@ -231,28 +303,56 @@ is charged as a whole one); after an exit 4 with `wait_used_up`, `factoryctl gra
 
 ### `[content_repositories]`
 
-Repositories the build also changes, each with its checkout (the build user's). Sessions push their
-own integration branch there directly (M39: `m39-build` in three contract repositories). factoryctl
+**Changed in 0.3.0 (Decided (owner, 2026-12-17, 0.3.0)): a table per repository,** holding its
+checkout and its deploy key's alias together. Repositories the build also changes, each with its
+checkout (the build user's, absolute) and the host alias of its deploy key. Sessions push their own
+integration branch there directly (M39: `m39-build` in three contract repositories). factoryctl
 does not gate them; the guard and `doctor` know them ([06](06-safety.md)). Required: an empty table
 means none.
 
-| Key | M39 |
+```toml
+[content_repositories]
+"<owner>/<name>" = { checkout = "/home/<builder>/Projects/<name>", deploy_key = "<alias>" }
+```
+
+| Key | Rule |
 |---|---|
-| `"Consultologist/consultologist-package-format"` | `"/home/builder/Projects/consultologist-package-format"` |
-| `"Consultologist/consultologist-agents"` | `"/home/builder/Projects/consultologist-agents"` |
-| `"Consultologist/consultologist-provenance"` | `"/home/builder/Projects/consultologist-provenance"` |
+| the entry's name | `owner/name`, each part letters, digits and `._-`. **Not the build's own repository**, which has `[build] deploy_key`; and two names that differ only in letter case are one repository on GitHub, so they are refused |
+| `checkout` | absolute, inside a `[home] binds` folder |
+| `deploy_key` | a host alias, by the rules below |
+
+**Deploy keys, one per repository (Decided, 2026-11-26; moved with its repository in 0.3.0).** The
+build's `deploy_key` and each content repository's are host aliases: letters, digits and `._-`, not
+starting with `.`, not a name ssh reads in `~/.ssh` by name (`id_rsa`, `id_ecdsa`, `id_ecdsa_sk`,
+`id_ed25519`, `id_ed25519_sk`, `id_dsa`, `config`, `known_hosts`, `known_hosts2`, `authorized_keys`,
+`authorized_keys2`, `rc`, `environment`), and **no alias serves two repositories**, since GitHub
+accepts a deploy key on one repository only. `setup` fills in each repository's commands from its
+alias, and `doctor`'s `deploy key <repo>` row connects through it.
+
+| Name | M39 checkout | M39 `deploy_key` |
+|---|---|---|
+| `"Consultologist/consultologist-package-format"` | `"/home/builder/Projects/consultologist-package-format"` | `"package-format"` |
+| `"Consultologist/consultologist-agents"` | `"/home/builder/Projects/consultologist-agents"` | `"agents"` |
+| `"Consultologist/consultologist-provenance"` | `"/home/builder/Projects/consultologist-provenance"` | `"provenance"` |
 
 ### `[home]`
 
 **Decided (plan 3c, 2026-11-24; the direct-child rule plan 3c build).** What a session's home keeps:
 everything else a session writes there vanishes when it ends
-([06](06-safety.md#the-sessions-home-plan-3c)). Every key is required, with no default.
+([06](06-safety.md#the-sessions-home-plan-3c)). Every key but `playwright_browsers_path` is required,
+with no default. **`credentials` and `deploy_keys` are gone in format 3 (Decided (owner, 2026-12-17,
+0.3.0)):** a config that still holds one is refused, and the message says what replaces it.
+
+**The credentials a session loads are worked out,** never listed. In this order: `claude-token`,
+`gh-token`, `signing-key`, then `ssh-<alias>` for `[build] deploy_key`, then one for each
+`[content_repositories]` entry, by the repositories' names, in the order the table is sorted (byte by
+byte, so capitals come before lower case). The config stays the only statement of them, as the decision of 2026-11-26 asked:
+`init units` renders the service's `LoadCredential=` lines in this order, `init credentials` lists
+the files, and `doctor`'s `credential files` and `units` rows check them against it.
 
 | Key | Meaning | Default | M39 |
 |---|---|---|---|
 | `binds` | the folders that persist, bound writable into every session's home (`BindPaths=`). The checkout, the worktrees folder and every content repository must lie inside one; every git repository in them has its `.git` fingerprinted | required | `["/home/builder/Projects"]` |
-| `credentials` | the credential ids a session loads, one `LoadCredential=` line each: `claude-token`, `gh-token` and `signing-key` (all required) and at least one `ssh-<alias>` (one per content repository's deploy key); each valid, none twice. **Decided** (the owner, 2026-11-26): the config is the one statement of them; `init units` renders the service from it, and `doctor` checks the files against it | required | `["claude-token", "gh-token", "signing-key", "ssh-<alias>"]` |
-| `deploy_keys` | `"<owner>/<repo>" = "<alias>"`: the deploy key of each repository of the build, and the host alias its git remote and the template's `.ssh/config` use. **Decided** (the owner, 2026-11-26): exactly one key per repository (the build's and each `[content_repositories]` one, compared exactly, case included); an alias serves one repository only, since GitHub accepts a deploy key on one repository only; the `ssh-<alias>` entries of `credentials` are exactly these aliases. `setup` fills in every key's commands from it, and `doctor`'s `deploy key <repo>` row connects through the alias named here | required | the four repositories, aliases `blazor`, `package-format`, `agents`, `provenance` |
 | `read_only_binds` | `"<target>" = "<source>"`, the target absolute: root-owned folders bound read-only into the home (`BindReadOnlyPaths=`), for a tool that insists on finding something in the home | required (may be empty) | `{}` |
 | `playwright_browsers_path` | the root-owned folder of Playwright's browsers, set as `PLAYWRIGHT_BROWSERS_PATH` in the session's unit (an `Environment=` line), so every process of the session sees it. **Decided** (the owner, 2026-12-02): it left the template's `env`, which holds no `env` name. Absolute and clean, only letters, digits and `. _ / -`, outside the build user's home and outside what the session's unit hides (`/run`, `/tmp`, …). The root step at every session and `doctor`'s `playwright browsers` row refuse it unless the folder, every folder above it and everything in it are root's and not writable by group or others, so no session can plant a browser binary a later one runs; a link in it passes only when its text stays inside the folder (an absolute text starting with it, with no `.` or `..`; a relative one holding `..` only as its leading parts, which never climb above it; `a/../b` is refused even when it resolves inside) and it resolves inside the folder. `init config ask` asks whether the build runs Playwright (yes or no, no default) and, on yes, this path | optional: absent, the variable is not set at all | `"/opt/ms-playwright"` |
 
@@ -317,6 +417,190 @@ when the driver user's `XDG_STATE_HOME` is set and the configured folder is not 
 ([04](04-commands.md#factoryctl-doctor-build)).
 
 ## The M39 build as a config
+
+In format 3, the form 0.3.0 reads. `stop_on_base_change`, `issues_by` and `plans_by` are set to what
+M39 did (nothing stops for the base branch, and the sessions file their issues and write their
+plans). The seven new settings that the table [above](#settings-that-are-read-but-do-nothing-yet) lists
+do nothing until plans 2 and 3.
+
+```toml
+# /etc/factoryctl/builds/m39.toml
+format = 3
+
+[accounts]
+build = { user = "builder", home = "/home/builder" }
+driver = { user = "driver", home = "/home/driver" }
+
+[build]
+title = "Milestone 39: specVersion 31"
+repository = "Consultologist/Consultologist-Blazor"
+checkout = "/home/builder/Projects/Consultologist-Blazor"
+deploy_key = "blazor"
+worktrees = "/home/builder/Projects/worktrees"
+base_branch = "main"
+stop_on_base_change = false
+runbook = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
+
+[areas]
+ids = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13"]
+issue_title_prefix = "M39 build, area {area}:"
+issues_by = "session"
+plans_by = "session"
+
+[labels]
+needs_decision = "needs-decision"
+
+[gate]
+owner = "<owner>"
+session_account = "<session-account>"
+required_checks = ["test"]
+accepted_conclusions = ["success", "skipped", "neutral"]
+merge_method = "merge"
+check_minutes = 120
+
+[tamper]
+folder_links = "refuse"
+submodules = "refuse"
+
+[protected]
+extra = []
+
+[guard]
+forbid_commands = ["az"]
+plugins = ["superpowers@claude-plugins-official"]
+skills_refused = []
+
+[sessions]
+max_sessions = 8
+wait_minutes = 60
+limit_wait_hours = 192
+claude_args = []
+stop_on_skill_choice = false
+
+[home]
+binds = ["/home/builder/Projects"]
+read_only_binds = {}
+playwright_browsers_path = "/opt/ms-playwright"
+
+[content_repositories]
+"Consultologist/consultologist-package-format" = { checkout = "/home/builder/Projects/consultologist-package-format", deploy_key = "package-format" }
+"Consultologist/consultologist-agents" = { checkout = "/home/builder/Projects/consultologist-agents", deploy_key = "agents" }
+"Consultologist/consultologist-provenance" = { checkout = "/home/builder/Projects/consultologist-provenance", deploy_key = "provenance" }
+
+[notify]
+method = "ntfy"
+ntfy_topic = "<a topic nobody can guess>"
+ntfy_server = "https://ntfy.sh"
+silent_hours = 6
+
+[doctor]
+checks = [
+  { name = "playwright-browser", command = "ls -d /opt/ms-playwright/chromium_headless_shell-*", fix = "copy it from the laptop into /opt/ms-playwright, root-owned ([home] playwright_browsers_path): scripts/copy-playwright-browsers.sh in vps-setup" },
+]
+
+[paths]
+state = "/home/driver/.local/state/factoryctl"
+```
+
+The integration branch, the area branches and the three derived labels take their defaults. The
+credentials a session loads are worked out from the three `deploy_key`s: `claude-token`, `gh-token`,
+`signing-key`, `ssh-blazor`, `ssh-agents`, `ssh-package-format` and `ssh-provenance`. Note that the order differs from the format 2 example's `[home] credentials`, which listed `ssh-package-format` before `ssh-agents`: that is the case step 3 of the conversion covers.
+
+## A build with the owner's plans
+
+**Decided (owner, 2026-12-17, 0.3.0); the plan settings do nothing until plan 2.** The test build's
+shape: the owner files each area's issue and approves each area's plan. `stop_on_plan_change` and
+`[areas.plans]` are there because `plans_by` is `"owner"`; the plan's hash and commit are an example,
+not a real file's. Areas 00 and 01 are built, so only area 02 has a plan.
+
+```toml
+# /etc/factoryctl/builds/fctest.toml
+format = 3
+
+[accounts]
+build = { user = "builder", home = "/home/builder" }
+driver = { user = "driver", home = "/home/driver" }
+
+[build]
+title = "factoryctl test build"
+repository = "Consultologist/fctest-sandbox"
+checkout = "/home/builder/Projects/fctest-sandbox"
+deploy_key = "sandbox"
+worktrees = "/home/builder/Projects/fctest-sandbox-worktrees"
+base_branch = "main"
+stop_on_base_change = true
+runbook = "docs/BUILD-RUNBOOK.md"
+
+[areas]
+ids = ["00", "01", "02"]
+issue_title_prefix = "fctest build, area {area}:"
+issues_by = "owner"
+plans_by = "owner"
+stop_on_plan_change = false
+
+[areas.plans]
+"02" = { path = "docs/plans/area-02.md", sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", commit = "0123456789abcdef0123456789abcdef01234567" }
+
+[labels]
+needs_decision = "needs-decision"
+
+[gate]
+owner = "<owner>"
+session_account = "<session-account>"
+required_checks = ["test"]
+accepted_conclusions = ["success", "skipped", "neutral"]
+merge_method = "merge"
+check_minutes = 120
+
+[tamper]
+folder_links = "refuse"
+submodules = "refuse"
+
+[protected]
+extra = []
+
+[guard]
+forbid_commands = []
+plugins = ["superpowers@claude-plugins-official"]
+skills_refused = ["superpowers:brainstorming"]
+
+[sessions]
+max_sessions = 3
+wait_minutes = 30
+limit_wait_hours = 192
+claude_args = []
+stop_on_skill_choice = false
+
+[home]
+binds = ["/home/builder/Projects"]
+read_only_binds = {}
+
+[content_repositories]
+"Consultologist/fctest-content" = { checkout = "/home/builder/Projects/fctest-content", deploy_key = "content" }
+
+[notify]
+method = "none"
+
+[doctor]
+checks = []
+
+[paths]
+state = "/home/driver/.local/state/factoryctl"
+```
+
+## Converting a format 2 config
+
+**Decided (owner, 2026-12-17, 0.3.0): by hand.** A `format = 1` or `format = 2` config is refused
+before any key is read, with one message that names every change below. Nothing is filled in for
+you: each new setting is the owner's to choose. (A converter would be used once and still have to
+ask for the new settings; reading both formats would keep two versions of the safety settings.)
+`init config file <build> <file>` shows the difference between the installed config and the new
+file and asks before it replaces it, and `init config ask` asks the new questions from the start.
+A format 1 config also needs the two settings 0.2.0 added (`[sessions] limit_wait_hours` and `[gate]
+session_account`, [08](08-distribution.md#upgrading-from-010-to-020)). A binary built from `main`
+before the 0.3.0 release still reports version 0.2.2, but reads format 3 only.
+
+Here is a format 2 config, 0.2.2's, as `m39.toml`:
 
 ```toml
 # /etc/factoryctl/builds/m39.toml
@@ -393,14 +677,47 @@ checks = [
 state = "/home/driver/.local/state/factoryctl"
 ```
 
-The integration branch, the area branches and the three derived labels take their defaults.
+Its format 3 form is [the M39 example above](#the-m39-build-as-a-config). The steps, with **no build
+running** (a config changes only when no build runs):
+
+1. **Copy the installed config** to a file you can edit, and make these changes in the copy.
+   - **`[build]`:** add `deploy_key`, the alias that `[home] deploy_keys` gives the build's own
+     repository (`"blazor"` above), and `stop_on_base_change` (`true` or `false`).
+   - **`[content_repositories]`:** write each entry as a table, `"<owner>/<name>" = { checkout =
+     "<absolute path>", deploy_key = "<alias>" }`, with the alias that `[home] deploy_keys` gave that
+     repository.
+   - **`[home]`:** remove `deploy_keys` and `credentials`.
+   - **`[areas]`:** add `issues_by` and `plans_by` (`"owner"` or `"session"`). With `plans_by =
+     "owner"` only, also add `stop_on_plan_change` (`true` or `false`) and the table `[areas.plans]`
+     (it may be empty). With `"session"`, leave both out: they are refused.
+   - **`[guard]`:** add `skills_refused`, a list of skill names (it may be empty).
+   - **`[sessions]`:** add `stop_on_skill_choice` (`true` or `false`).
+   - Set `format = 3`.
+2. **Install it:** `sudo factoryctl init config file <build> <file>` shows the difference and asks
+   `Replace <path>? [y/N]`. The file is checked by the same loader `run` uses, so a mistake is named
+   before anything is written.
+3. **Render the units again if the credentials were listed in another order.** The credentials now
+   load in a fixed order: `claude-token`, `gh-token`, `signing-key`, the build's alias, then the content
+   repositories' by name. A server whose `[home] credentials` listed them in another order has
+   service units that differ from what factoryctl now renders, and `doctor`'s `units` row fails: run
+   `sudo factoryctl init units <build>` (it shows the difference and asks), then what it prints
+   (`sudo systemctl daemon-reload`).
+4. **Check:** `sudo factoryctl doctor <build>`.
+
+The baseline's format does not change (it stays 3), so there is no `accept config`. The
+upgrade as a whole, with the package, is in
+[08](08-distribution.md#upgrading-from-022-to-030).
 
 ## Validation (proposed)
 
 - Required keys present, unknown keys refused.
-- `format = 2` (since 0.2.0, which added `[sessions] limit_wait_hours` and `[gate]
-  session_account`). A `format = 1` config, 0.1.0's, is refused with one message naming those two
-  keys and `format = 2` ([08](08-distribution.md#upgrading-from-010-to-020)).
+- `format = 3` (0.3.0). A `format = 1` config (0.1.0's) or a `format = 2` config (0.2.x's) is
+  refused before any other key is read, with one message that names every change to make, in the
+  words of [Converting a format 2 config](#converting-a-format-2-config) (a format 1 config is also
+  told to add `[sessions] limit_wait_hours` and `[gate] session_account`,
+  [08](08-distribution.md#upgrading-from-010-to-020)). A config of format 3 that still holds
+  `[home] credentials` or `[home] deploy_keys` is refused, naming what replaces it; so is one that
+  holds `[build] build_user` or `driver_user` (`[accounts]` replaces them).
 - `[areas] ids` not empty; each id and the build name match `[A-Za-z0-9][A-Za-z0-9._-]*` (they
   become file names).
 - An area id does not end in `.lock`, hold `..`, or equal `HEAD`: git renames such a worktree's
@@ -434,20 +751,26 @@ The integration branch, the area branches and the three derived labels take thei
   nesting; `checkout`, `worktrees` and the content repositories inside a bind.
 - Each `[guard] plugins` entry is `<plugin>@<marketplace>`, both parts non-empty, letters, digits
   and `._-` only.
-- `[home] credentials` holds `claude-token`, `gh-token`, `signing-key` and at least one
-  `ssh-<alias>`, every id is a valid credential id, and none appears twice.
-- A config written before plan 4c does not load until it gains `[home] deploy_keys` (and the
-  matching `ssh-<alias>` entries in `[home] credentials`).
-- `[home] deploy_keys` names exactly the build's repositories, one key each (**Decided**, plan 4c
-  build; `check_deploy_keys`). Each alias is a valid `ssh-<alias>` credential id (letters, digits
-  and `._-`, not starting with `.`, not a name ssh reads in `~/.ssh`) and serves one repository;
-  and `credentials` holds exactly the `ssh-<alias>` ids of those aliases. The refusals say, in turn:
-  - `home.deploy_keys: "<repo>" is not the build's repository or one of [content_repositories]; remove it`;
-  - `home.deploy_keys: "<alias>" (for "<repo>") is not a host alias: letters, digits and ._- only, not starting with ., and not a name ssh reads in ~/.ssh`;
-  - `home.deploy_keys: "<alias>" serves both "<other>" and "<repo>"; GitHub accepts a deploy key on one repository only`;
-  - `home.deploy_keys has no key for "<repo>": add "<repo>" = "<alias>", one deploy key per repository`;
-  - `home.credentials: "ssh-<alias>" is no home.deploy_keys alias; add its repository there, or remove it`;
-  - `home.credentials lacks "ssh-<alias>", the deploy key of "<repo>"`.
+- **Deploy keys (0.3.0).** `[build] deploy_key` and each `[content_repositories]` entry's
+  `deploy_key` are valid `ssh-<alias>` credential ids (letters, digits and `._-`, not starting with
+  `.`, not a name ssh reads in `~/.ssh`), and **no alias serves two repositories**. The refusals name
+  the key: `build.deploy_key: "<alias>" is not a host alias: …`, and
+  `content_repositories."<repo>".deploy_key: "<alias>" serves both build.deploy_key and this
+  repository; GitHub accepts a deploy key on one repository only, so give each its own`. A content
+  repository's entry that is not a table `{ checkout = "…", deploy_key = "…" }` is refused saying so.
+- **`[content_repositories]` names** are `owner/name`; the build's own repository is refused there
+  (its key is `[build] deploy_key`), and so are two names that differ only in letter case.
+- **`[areas]` (0.3.0).** `issues_by` and `plans_by` are `"owner"` or `"session"`. With `plans_by =
+  "owner"`, `stop_on_plan_change` and `[areas.plans]` are required; with `"session"` each is refused
+  (`areas.stop_on_plan_change must not be set when plans_by = "session": remove it`). Each key of
+  `[areas.plans]` is one of `ids`; each `path` follows the rules of
+  [`[areas.plans]`](#areasplans), none is the runbook or another area's; `sha256` is 64 and `commit`,
+  when given, 40 lower-case hex digits.
+- **`[guard] skills_refused` (0.3.0)** is required (it may be empty); each name is `<plugin>:<skill>`,
+  `<skill>` or `<folder>/<folder>:<skill>`, each part letters, digits and `._-` only; none is listed
+  twice.
+- **`[build] stop_on_base_change` and `[sessions] stop_on_skill_choice`** are required booleans; a
+  word such as `"yes"` is refused.
 - Every path is absolute: `checkout`, `worktrees`, the content repositories, `binds`, the
   read-only targets and sources, and `state`. A value starting `~` is refused (`<key>: "~/x"
   starts with ~; write the absolute path`), and so is a relative one. The rules above that

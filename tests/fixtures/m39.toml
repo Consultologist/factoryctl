@@ -1,5 +1,5 @@
 # /etc/factoryctl/builds/m39.toml
-format = 2
+format = 3
 
 [accounts]
 build = { user = "builder", home = "/home/builder" }
@@ -9,13 +9,17 @@ driver = { user = "driver", home = "/home/driver" }
 title = "Milestone 39: specVersion 31"
 repository = "Consultologist/Consultologist-Blazor"
 checkout = "/home/builder/Projects/Consultologist-Blazor"
+deploy_key = "blazor"
 worktrees = "/home/builder/Projects/worktrees"
 base_branch = "main"
+stop_on_base_change = true
 runbook = "docs/customizable-workflow/package-format-v31/BUILD-RUNBOOK.md"
 
 [areas]
 ids = ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13"]
 issue_title_prefix = "M39 build, area {area}:"
+issues_by = "session"
+plans_by = "session"
 
 [labels]
 needs_decision = "needs-decision"
@@ -38,23 +42,23 @@ extra = []
 [guard]
 forbid_commands = ["az"]
 plugins = ["superpowers@claude-plugins-official"]
+skills_refused = []
 
 [sessions]
 max_sessions = 8
 wait_minutes = 60
 limit_wait_hours = 192
 claude_args = []
+stop_on_skill_choice = false
 
 [home]
-credentials = ["claude-token", "gh-token", "signing-key", "ssh-blazor", "ssh-package-format", "ssh-agents", "ssh-provenance"]
-deploy_keys = { "Consultologist/Consultologist-Blazor" = "blazor", "Consultologist/consultologist-package-format" = "package-format", "Consultologist/consultologist-agents" = "agents", "Consultologist/consultologist-provenance" = "provenance" }
 binds = ["/home/builder/Projects"]
 read_only_binds = {}
 
 [content_repositories]
-"Consultologist/consultologist-package-format" = "/home/builder/Projects/consultologist-package-format"
-"Consultologist/consultologist-agents" = "/home/builder/Projects/consultologist-agents"
-"Consultologist/consultologist-provenance" = "/home/builder/Projects/consultologist-provenance"
+"Consultologist/consultologist-package-format" = { checkout = "/home/builder/Projects/consultologist-package-format", deploy_key = "package-format" }
+"Consultologist/consultologist-agents" = { checkout = "/home/builder/Projects/consultologist-agents", deploy_key = "agents" }
+"Consultologist/consultologist-provenance" = { checkout = "/home/builder/Projects/consultologist-provenance", deploy_key = "provenance" }
 
 [notify]
 method = "ntfy"

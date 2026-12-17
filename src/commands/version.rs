@@ -19,10 +19,10 @@ pub const TESTED_CLAUDE_CODE: &[TestedClaude] = &[TestedClaude {
 }];
 // The list is never empty: `claude_version::newest` is its last entry.
 const _: () = assert!(!TESTED_CLAUDE_CODE.is_empty());
-/// The config file format this version reads (`format = 2` since 0.2.0, which added
-/// `[sessions] limit_wait_hours` and `[gate] session_account`; a `format = 1` config is refused
-/// with what to change).
-pub const CONFIG_FORMAT: u32 = 2;
+/// The config file format this version reads (`format = 3` since 0.3.0, which put each deploy key
+/// with its repository and added the settings on plans, issues, skills and the base branch; an
+/// older config is refused with every change to make).
+pub const CONFIG_FORMAT: u32 = 3;
 
 pub const COMMIT: &str = env!("FACTORYCTL_COMMIT");
 pub const DATE: &str = env!("FACTORYCTL_DATE");
