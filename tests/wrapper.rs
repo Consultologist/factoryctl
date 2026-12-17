@@ -300,7 +300,7 @@ fn update_outcomes() {
         Unknown(&'static str),
     }
     const ON_MAIN: (&str, Ans) = (BRANCH, Ans::Code(0, "main\n"));
-    const FF: Option<&str> = Some("git merge --ff-only origin/main");
+    const FF: Option<&str> = Some("git merge --ff-only refs/remotes/origin/main");
     let moved = [OLD, NEW];
     let same = [OLD, OLD];
     /// Its name, the base branch, git's script, `HEAD` before and after, the merge, the answer, the output.
@@ -333,11 +333,30 @@ fn update_outcomes() {
             "",
         ),
         (
+            "warnings on standard error are not the answers",
+            "main",
+            &[
+                (BRANCH, Ans::Apart(0, "main\n", "warning: x\n")),
+                (
+                    STATUS,
+                    Ans::Apart(0, "", "warning: refname 'HEAD' is ambiguous.\n"),
+                ),
+                (
+                    HEAD,
+                    Ans::Apart(0, OLD, "warning: refname 'HEAD' is ambiguous.\n"),
+                ),
+            ],
+            same,
+            FF,
+            Want::Current,
+            "",
+        ),
+        (
             "the configured base branch, not main",
             "trunk",
             &[(BRANCH, Ans::Code(0, "trunk\n"))],
             moved,
-            Some("git merge --ff-only origin/trunk"),
+            Some("git merge --ff-only refs/remotes/origin/trunk"),
             Want::Moved,
             "",
         ),
@@ -484,14 +503,14 @@ fn update_outcomes() {
             &[
                 ON_MAIN,
                 (
-                    "git merge --ff-only origin/main",
+                    "git merge --ff-only refs/remotes/origin/main",
                     Ans::Code(128, "fatal: Not possible to fast-forward, aborting.\n"),
                 ),
             ],
             same,
             FF,
             Want::NotMoved(
-                "git merge --ff-only origin/main failed (exit 128): fatal: Not possible to \
+                "git merge --ff-only refs/remotes/origin/main failed (exit 128): fatal: Not possible to \
                  fast-forward, aborting.",
             ),
             "",
@@ -638,6 +657,27 @@ fn update_with_real_git() {
     assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), to);
     assert_eq!(update(), Updated::Current);
 
+    // A tag named as the remote branch, on a commit of the checkout's own ahead of it, is not
+    // what the fast-forward goes to (git takes the tag first for the short name).
+    git(&checkout, &["switch", "-q", "-c", "side"]);
+    git(&checkout, &["commit", "-q", "--allow-empty", "-m", "own"]);
+    git(&checkout, &["tag", "origin/main"]);
+    git(&checkout, &["switch", "-q", "main"]);
+    git(
+        &origin,
+        &["commit", "-q", "--allow-empty", "-m", "two and a half"],
+    );
+    let newest = git(&origin, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        update(),
+        Updated::Moved {
+            from: to,
+            to: newest.clone()
+        }
+    );
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), newest);
+    git(&checkout, &["tag", "-d", "origin/main"]);
+
     git(&origin, &["commit", "-q", "--allow-empty", "-m", "three"]);
     let stays = |has: &str| {
         let got = update();
@@ -653,7 +693,7 @@ fn update_with_real_git() {
     stays("main is not clean");
     fs::remove_file(checkout.join("x")).unwrap();
     git(&checkout, &["commit", "-q", "--allow-empty", "-m", "own"]);
-    stays("git merge --ff-only origin/main failed (exit 128)");
+    stays("git merge --ff-only refs/remotes/origin/main failed (exit 128)");
     fs::rename(&origin, tmp.path().join("gone")).unwrap();
     let got = update();
     assert!(
@@ -2798,7 +2838,7 @@ fn update_request_runs_git_alone() {
             BRANCH,
             STATUS,
             HEAD,
-            "git merge --ff-only origin/main",
+            "git merge --ff-only refs/remotes/origin/main",
             HEAD,
         ]
         .map(|a| format!("{prefix}{a}"))

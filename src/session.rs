@@ -669,8 +669,7 @@ impl SocketStarter {
         send: SendOptions,
     ) -> Result<SessionRun, StartError> {
         let request = session_request(build, area, rulings).map_err(StartError::NotConnected)?;
-        let mut stream = self.open()?;
-        let shown = self.path.display().to_string();
+        let stream = self.open()?;
         let mut notes = Vec::new();
         if !rulings.is_empty() {
             match ask_send_buffer(&stream, send.buffer) {
@@ -691,24 +690,12 @@ impl SocketStarter {
         } else {
             send.timeout
         };
-        let failed_write = match send_request_within(&mut stream, &request, &shown, timeout) {
-            Ok(()) => None,
-            Err(StartError::NotConnected(e)) => Some(e),
-            Err(e) => return Err(e),
-        };
-        // From here the request was sent, or its write failed: the service's answer is read
-        // either way.
-        stream.set_read_timeout(Some(WATCH_EVERY)).map_err(|e| {
-            StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
-        })?;
-        let hangup = stream.try_clone().map_err(|e| {
-            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
-        })?;
-        let got = Rc::new(Cell::new(0usize));
-        let reader = BufReader::new(Counted {
-            inner: stream,
-            got: Rc::clone(&got),
-        });
+        let Sent {
+            reader,
+            got,
+            hangup,
+            failed_write,
+        } = self.send_to_read(stream, &request, timeout, WATCH_EVERY)?;
         if let Some(e) = failed_write {
             return self.after_failed_write(reader, &got, &hangup, &e, notes, log, watch, now);
         }
@@ -767,6 +754,55 @@ impl SocketStarter {
     }
 }
 
+/// A request sent, or whose write failed, and the connection ready for its answer to be read.
+struct Sent {
+    reader: BufReader<Counted<UnixStream>>,
+    /// The bytes read so far: none after a failed write means the service was not reached.
+    got: Rc<Cell<usize>>,
+    /// A second handle, to hang up with.
+    hangup: UnixStream,
+    /// Why the write failed, if it did: what the service sent before it closed is still read.
+    failed_write: Option<String>,
+}
+
+impl SocketStarter {
+    /// Writes `request` within `timeout` and makes the connection ready to read, each read ending
+    /// after `read_timeout` at most. A write that fails is not an error here (review B3).
+    fn send_to_read(
+        &self,
+        mut stream: UnixStream,
+        request: &str,
+        timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<Sent, StartError> {
+        let shown = self.path.display().to_string();
+        let failed_write = match send_request_within(&mut stream, request, &shown, timeout) {
+            Ok(()) => None,
+            Err(StartError::NotConnected(e)) => Some(e),
+            Err(e) => return Err(e),
+        };
+        // From here the request was sent, or its write failed: the service's answer is read
+        // either way.
+        stream.set_read_timeout(Some(read_timeout)).map_err(|e| {
+            StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
+        })?;
+        let hangup = stream.try_clone().map_err(|e| {
+            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
+        })?;
+        let got = Rc::new(Cell::new(0usize));
+        let reader = BufReader::new(Counted {
+            inner: stream,
+            got: Rc::clone(&got),
+        });
+        Ok(Sent {
+            reader,
+            got,
+            hangup,
+            failed_write,
+        })
+    }
+}
+
 /// The most bytes of the answer kept after a failed write.
 const FAILED_WRITE_KEPT: usize = 64 * 1024;
 
@@ -808,25 +844,25 @@ impl SocketStarter {
     /// the run's `watch` first, then `limit` for the whole request. Every complete line but the
     /// final control line goes to `line`, without its `\n` and kept to [`DOCTOR_LINE_BYTES`]
     /// bytes, the root step's first line included. The reply is `Interrupted` at either end: with
-    /// the watch's own answer beside it, or `None` when it was the limit.
+    /// the watch's own answer beside it, or `None` when it was the limit. After a write that failed,
+    /// what the service sent is still read, as for a session: only nothing at all is `NotConnected`.
+    #[allow(clippy::too_many_arguments)]
     fn watched_request(
         &self,
+        stream: UnixStream,
         request: &str,
         watch: &dyn Fn() -> Option<Interrupt>,
         now: &dyn Fn() -> String,
         limit: Duration,
         line: &mut dyn FnMut(Vec<u8>),
     ) -> Result<(SessionRun, Option<Interrupt>), StartError> {
-        let stream = self.connect(request)?;
         let shown = self.path.display().to_string();
-        stream
-            .set_read_timeout(Some(WATCH_EVERY.min(limit)))
-            .map_err(|e| {
-                StartError::AfterConnect(format!("cannot set a read timeout on {shown}: {e}"))
-            })?;
-        let hangup = stream.try_clone().map_err(|e| {
-            StartError::AfterConnect(format!("cannot keep a second handle on {shown}: {e}"))
-        })?;
+        let Sent {
+            reader,
+            got,
+            hangup,
+            failed_write,
+        } = self.send_to_read(stream, request, CONNECT_TIMEOUT, WATCH_EVERY.min(limit))?;
         let started = Instant::now();
         let interrupted = Cell::new(None);
         // Either ends the reply as interrupted; which one it was is kept.
@@ -848,8 +884,11 @@ impl SocketStarter {
             }
             Ok(())
         };
-        let read = read_reply(BufReader::new(stream), &mut sink, Some(&watching), now);
+        let read = read_reply(reader, &mut sink, Some(&watching), now);
         let _ = hangup.shutdown(Shutdown::Both);
+        if let Some(e) = failed_write.filter(|_| got.get() == 0) {
+            return Err(StartError::NotConnected(e));
+        }
         let outcome = read.map_err(|e| {
             StartError::AfterConnect(format!("reading the reply from {shown}: {e}"))
         })?;
@@ -857,7 +896,8 @@ impl SocketStarter {
     }
 
     /// [`SessionStarter::update`] with the whole request's time limit given. The answer is the
-    /// last line before `exit 0`: any other exit code, or any other line there, is no answer.
+    /// last line before `exit 0`: any other exit code, or any other line there, is no answer. Nor is
+    /// a line over [`MAX_CONTROL_LINE`], which the service never writes: it is neither read nor quoted.
     pub fn update_within(
         &self,
         build: &str,
@@ -866,14 +906,31 @@ impl SocketStarter {
         limit: Duration,
     ) -> Result<UpdateRun, StartError> {
         check_word("build", build).map_err(StartError::NotConnected)?;
+        self.update_on(self.open()?, build, watch, now, limit)
+    }
+
+    /// [`SocketStarter::update_within`] on a connection already open, `build` already checked to
+    /// be one word (a seam for tests).
+    pub fn update_on(
+        &self,
+        stream: UnixStream,
+        build: &str,
+        watch: &dyn Fn() -> Option<Interrupt>,
+        now: &dyn Fn() -> String,
+        limit: Duration,
+    ) -> Result<UpdateRun, StartError> {
         let mut last = Vec::new();
         let mut keep = |line: Vec<u8>| last = line;
         let request = format!("update {build}\n");
-        let (run, ended) = self.watched_request(&request, watch, now, limit, &mut keep)?;
+        let (run, ended) = self.watched_request(stream, &request, watch, now, limit, &mut keep)?;
         last.push(b'\n');
         let shown = self.path.display();
         let answer = match run.reply {
             SessionReply::Refused(reason) => return Err(StartError::Refused(reason)),
+            SessionReply::Exited(_) if last.len() > MAX_CONTROL_LINE => Err(format!(
+                "the build user's side answered the update request with a line longer than a \
+                 control line's {MAX_CONTROL_LINE} bytes ({shown})"
+            )),
             SessionReply::Exited(0) => Updated::parse(&last).ok_or_else(|| {
                 format!("the build user's side gave no answer to the update request ({shown})")
             }),
@@ -918,7 +975,10 @@ impl SocketStarter {
         let mut lines = Vec::new();
         let mut keep = |line: Vec<u8>| lines.push(String::from_utf8_lossy(&line).into_owned());
         let request = format!("doctor {build}\n");
-        let (run, ended) = match self.watched_request(&request, watch, now, limit, &mut keep) {
+        let answered = self
+            .open()
+            .and_then(|s| self.watched_request(s, &request, watch, now, limit, &mut keep));
+        let (run, ended) = match answered {
             Ok(r) => r,
             Err(e) => return failed(e.to_string()),
         };

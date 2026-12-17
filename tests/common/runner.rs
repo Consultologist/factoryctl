@@ -209,6 +209,27 @@ impl Runner for Fake {
         env: &ChildEnv,
         timeout: Duration,
     ) -> io::Result<Captured> {
+        Ok(match self.capture_apart(cwd, argv, env, timeout)? {
+            CapturedApart::TimedOut => Captured::TimedOut,
+            CapturedApart::Exited {
+                code,
+                stdout,
+                stderr,
+            } => Captured::Exited {
+                code,
+                output: [stdout, stderr].concat(),
+            },
+        })
+    }
+
+    /// Asks the script once for each call, so one that counts its calls is right.
+    fn capture_apart(
+        &self,
+        cwd: &Path,
+        argv: &[String],
+        env: &ChildEnv,
+        timeout: Duration,
+    ) -> io::Result<CapturedApart> {
         let argv = argv.join(" ");
         self.calls.borrow_mut().push(Call {
             cwd: cwd.to_path_buf(),
@@ -224,52 +245,22 @@ impl Runner for Fake {
             .rev()
             .find(|(k, _)| *k == "HOME")
             .map(|(_, v)| PathBuf::from(v));
-        Ok(match (self.answer)(&argv) {
+        let (code, out, err) = match (self.answer)(&argv) {
             Ans::Org(org, code, out) => {
                 if let Some(home) = home {
                     leave_org(&home, org);
                 }
-                Captured::Exited {
-                    code,
-                    output: out.as_bytes().to_vec(),
-                }
+                (code, out, "")
             }
-            Ans::Code(code, out) => Captured::Exited {
-                code,
-                output: out.as_bytes().to_vec(),
-            },
-            Ans::Apart(code, out, err) => Captured::Exited {
-                code,
-                output: format!("{out}{err}").into_bytes(),
-            },
-            Ans::Hang => Captured::TimedOut,
+            Ans::Code(code, out) => (code, out, ""),
+            Ans::Apart(code, out, err) => (code, out, err),
+            Ans::Hang => return Ok(CapturedApart::TimedOut),
             Ans::Missing => return Err(io::Error::from_raw_os_error(2)),
-        })
-    }
-
-    fn capture_apart(
-        &self,
-        cwd: &Path,
-        argv: &[String],
-        env: &ChildEnv,
-        timeout: Duration,
-    ) -> io::Result<CapturedApart> {
-        let line = argv.join(" ");
-        let answer = (self.answer)(&line);
-        Ok(match self.capture(cwd, argv, env, timeout)? {
-            Captured::TimedOut => CapturedApart::TimedOut,
-            Captured::Exited { code, output } => match answer {
-                Ans::Apart(_, out, err) => CapturedApart::Exited {
-                    code,
-                    stdout: out.as_bytes().to_vec(),
-                    stderr: err.as_bytes().to_vec(),
-                },
-                _ => CapturedApart::Exited {
-                    code,
-                    stdout: output,
-                    stderr: Vec::new(),
-                },
-            },
+        };
+        Ok(CapturedApart::Exited {
+            code,
+            stdout: out.as_bytes().to_vec(),
+            stderr: err.as_bytes().to_vec(),
         })
     }
 }

@@ -1873,3 +1873,66 @@ fn update_ends_at_its_limit_and_on_the_watch() {
         );
     }
 }
+
+/// A last line over a control line's limit is no answer and no reason, whatever it starts with: an
+/// error that says so and quotes none of it. One of exactly the limit is read.
+#[test]
+fn update_answer_bounded() {
+    let long = "longer than a control line";
+    for (head, exit) in [
+        ("factoryctl: update not-moved ", 0),
+        ("factoryctl: refused ", 1),
+    ] {
+        for (bytes, whole) in [
+            (MAX_CONTROL_LINE, true),
+            (MAX_CONTROL_LINE + 1, false),
+            (200_000, false),
+        ] {
+            // The line's `\n` counts.
+            let why = "x".repeat(bytes - head.len() - 1);
+            let reply = ready(format!("{head}{why}\nfactoryctl: exit {exit}\n").as_bytes());
+            let answer = update_with(&reply).unwrap().answer;
+            let ok = match &answer {
+                Ok(Updated::NotMoved(w)) => whole && exit == 0 && *w == why,
+                Err(e) if whole => exit == 1 && e.ends_with(&why),
+                Err(e) => e.contains(long) && !e.contains("xxx"),
+                Ok(_) => false,
+            };
+            let mut shown = format!("{answer:?}");
+            shown.truncate(120);
+            assert!(ok, "{head}, {bytes} bytes: {shown}");
+        }
+    }
+}
+
+/// A service that answered and closed before the request was written: its first line is read all
+/// the same, so neither a refusal nor what the root step accepted is lost. Nothing read at all:
+/// not connected.
+#[test]
+fn update_first_line_read_after_a_failed_write() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let run = |reply: &str| {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.write_all(reply.as_bytes()).unwrap();
+        drop(theirs);
+        SocketStarter {
+            path: PathBuf::from("x.sock"),
+        }
+        .update_on(
+            ours,
+            "m39",
+            &no_watch,
+            &fixed_now,
+            std::time::Duration::from_secs(5),
+        )
+    };
+    assert_eq!(
+        run("factoryctl: refused groups: shared\nfactoryctl: exit -1\n"),
+        Err(StartError::Refused("groups: shared".into()))
+    );
+    let got = run(&format!("factoryctl: accepted {nonce} no change\n")).unwrap();
+    assert!(got.accepted.is_some_and(|a| a.nonce == nonce));
+    assert!(got.answer.is_err(), "{:?}", got.answer);
+    let got = run("");
+    assert!(matches!(got, Err(StartError::NotConnected(_))), "{got:?}");
+}

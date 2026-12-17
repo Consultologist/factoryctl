@@ -1110,8 +1110,8 @@ fn say(out: &mut dyn Write, line: &str) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-/// Runs a git command in the checkout: its output when it exits 0, otherwise why it failed (not
-/// escaped).
+/// Runs a git command in the checkout: its standard output alone when it exits 0 (a warning on
+/// standard error is no part of the answer), otherwise why it failed, from both (not escaped).
 fn git(
     r: &dyn Runner,
     checkout: &Path,
@@ -1120,13 +1120,19 @@ fn git(
 ) -> Result<Vec<u8>, String> {
     let shown = argv.join(" ");
     // SSH keys only: git gets no token.
-    match r.capture(checkout, &words(argv), &ChildEnv::system(), timeout) {
-        Ok(Captured::Exited { code: 0, output }) => Ok(output),
-        Ok(Captured::Exited { code, output }) => Err(format!(
+    match r.capture_apart(checkout, &words(argv), &ChildEnv::system(), timeout) {
+        Ok(CapturedApart::Exited {
+            code: 0, stdout, ..
+        }) => Ok(stdout),
+        Ok(CapturedApart::Exited {
+            code,
+            stdout,
+            stderr,
+        }) => Err(format!(
             "{shown} failed (exit {code}): {}",
-            whole_message(&output)
+            whole_message(&[stdout, stderr].join(&b'\n'))
         )),
-        Ok(Captured::TimedOut) => Err(format!(
+        Ok(CapturedApart::TimedOut) => Err(format!(
             "{shown} timed out after {} s",
             timeout.as_secs_f64()
         )),
@@ -1153,8 +1159,10 @@ fn head_of(r: &dyn Runner, git_path: &str, checkout: &Path) -> Result<String, St
 /// worktree prune` (so a worktree's administrative folder always takes its folder's name, never a
 /// numbered one left by a worktree whose folder is gone), then `git fetch --prune origin` (as M39
 /// did), then, only when the checkout is on `base_branch` and `git status --porcelain` is empty,
-/// `git merge --ff-only origin/<base_branch>`. What moved is `HEAD` before and after the merge;
-/// when it cannot be read before, nothing is merged. `git_path` is the program run.
+/// `git merge --ff-only refs/remotes/origin/<base_branch>` (the full name: for the short one git
+/// takes a tag `origin/<base_branch>` first, which a session could make). What moved is `HEAD`
+/// before and after the merge; when it cannot be read before, nothing is merged. `git_path` is the
+/// program run.
 ///
 /// A failed prune is an output line and stops nothing. An `Err` is no answer: the fast-forward ran,
 /// but what the checkout is at now cannot be told. None of it is trusted by the driver: its tamper
@@ -1192,7 +1200,7 @@ pub fn update_checkout(
             return Err(format!("{base_branch} is not clean: no fast-forward"));
         }
         let from = head_of(r, git_path, checkout)?;
-        let upstream = format!("origin/{base_branch}");
+        let upstream = format!("refs/remotes/origin/{base_branch}");
         run(&["merge", "--ff-only", &upstream], MERGE_TIMEOUT)?;
         Ok(from)
     };
