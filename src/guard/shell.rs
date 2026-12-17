@@ -210,12 +210,13 @@ pub struct ShellRules {
     writes: Regex,
     merge: Regex,
     tag: Regex,
-    /// `git push`; its arguments run to the end of its own command.
+    /// `git push`, `git send-pack` and `git subtree push`; the arguments run to the end of
+    /// the command.
     push: Regex,
     /// `git update-ref`.
     update_ref: Regex,
     /// Rule 11, aliases: `-c alias.…`, `git config … alias.…`, push settings
-    /// and includes.
+    /// and includes, and `gh alias set|import`.
     git_aliases: Regex,
     /// Rule 11, where a push goes: `url.*`, a remote's URL, `pushDefault`,
     /// `pushRemote`, and `git remote add|set-url|rename`.
@@ -467,9 +468,12 @@ impl ShellRules {
                 r"\bgh{OPTS}pr{OPTS}merge\b|pulls/(?:[^/\s\x01]|{EXPANSION})+/merge\b|repos/(?:[^\s\x01]|{EXPANSION})*/merges\b"
             ))?,
             tag: re(&format!(r"{GIT}tag\b|\bgh{OPTS}release\b"))?,
-            push: re(&format!(r"{GIT}push\b"))?,
+            push: re(&format!(r"{GIT}(?:push|send-pack|subtree{OPTS}push)\b"))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
-            git_aliases: re(&git_keys(ALIAS_KEYS))?,
+            git_aliases: re(&format!(
+                r"{}|\bgh{OPTS}alias{OPTS}(?:set|import)\b",
+                git_keys(ALIAS_KEYS)
+            ))?,
             git_push_target: re(&format!(
                 r"{}|{GIT}remote(?:\s+-\S+)*\s+(?:add|set-url|rename)\b",
                 git_keys(PUSH_TARGET_KEYS)
@@ -794,12 +798,13 @@ fn forbidden_commands(re: &ShellRules, cmd: &str) -> Option<String> {
 }
 
 /// Rule 11: a git alias, a push setting or an include, given with `-c` or
-/// `git config`, a remote added, renamed or pointed elsewhere with `git remote`,
-/// or git pointed at another configuration or git directory
-/// (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG`, `GIT_DIR`,
-/// `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`, `--work-tree`, `HOME` or `XDG_CONFIG_HOME`
-/// as a bare word, not `$HOME` or `${HOME}`, since a shell sets a variable in
-/// many ways); it would make a later command do something other than it
+/// `git config`, a `gh` alias (`gh alias set`, `gh alias import`), a remote added,
+/// renamed or pointed elsewhere with `git remote`, or git pointed at another
+/// configuration or git directory (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+/// `GIT_CONFIG`, `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `--git-dir`,
+/// `--work-tree`, `HOME` or `XDG_CONFIG_HOME` as a bare word, not `$HOME` or
+/// `${HOME}`, since a shell sets a variable in many ways); it would make a
+/// later command do something other than it
 /// says. Keys that only run programs (`core.pager`, hooks, filters) are not
 /// refused: a session can run programs anyway. Each class names itself in the
 /// reason; the first class that matches gives it.

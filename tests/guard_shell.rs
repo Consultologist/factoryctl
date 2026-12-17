@@ -1281,6 +1281,8 @@ fn nothing_between_two_words_hides_them_from_any_rule() {
         "git push origin main",
         "git push origin HEAD:m39-build",
         "git update-ref refs/heads/main HEAD",
+        "git send-pack origin HEAD:main",
+        "git subtree push -P x origin main",
         // Rule 8.
         "gh api -X DELETE repos/o/r/git/refs/heads/x",
         "gh api repos/o/r/git/refs -f ref=x",
@@ -1295,6 +1297,7 @@ fn nothing_between_two_words_hides_them_from_any_rule() {
         "git --config-env alias.p=X p",
         "git config --global push.default matching",
         "git config url.x.insteadOf y",
+        "gh alias set m x",
         "git remote -v set-url x y",
         "git --git-dir /x status",
         "git -c safe.bareRepository=all status",
@@ -1528,6 +1531,48 @@ fn a_method_that_cannot_be_read_may_write() {
         ("gh api -X GET repos/o/r/git/refs/heads/x", true),
         ("gh api repos/o/r/git/refs/heads/x", true),
         ("gh api repos/o/r/issues/1 -X \"$M\"", true),
+    ]);
+}
+
+#[test]
+fn gh_aliases_are_refused() {
+    check_all(&[
+        ("gh alias set m \"pr merge\"", false),
+        ("gh alias set m \"pr merge\"; gh m 1", false),
+        ("gh alias set --shell m \"gh pr merge\"", false),
+        ("gh alias --clobber set m \"pr merge\"", false),
+        ("gh alias import /tmp/a.yml", false),
+        ("gh 2>/dev/null alias set m \"pr merge\"", false),
+        ("gh alias list", true),
+        ("gh alias delete m", true),
+        ("gh issue list --search \"alias set\"", true),
+    ]);
+}
+
+/// They push as `git push` does, so the same rules hold for them.
+#[test]
+fn git_send_pack_and_subtree_push_are_pushes() {
+    check_all(&[
+        ("git send-pack --force origin HEAD:x", false),
+        ("git send-pack origin +HEAD:x", false),
+        ("git send-pack origin HEAD:main", false),
+        ("git send-pack origin HEAD:m39-build", false),
+        ("git send-pack origin HEAD:refs/tags/v1", false),
+        ("git send-pack origin :x", false),
+        ("git -C \"my dir\" send-pack --force origin HEAD:x", false),
+        ("git subtree push --prefix x origin main", false),
+        ("git subtree push --prefix=x origin m39-build", false),
+        (
+            "git subtree push --force --prefix x origin m39-area-03",
+            false,
+        ),
+        ("git subtree --prefix x push origin main", false),
+        ("git subtree -P \"a b\" push origin main", false),
+        ("git subtree push --prefix x origin +HEAD:x", false),
+        ("git subtree push --prefix x origin m39-area-03", true),
+        ("git send-pack origin HEAD:m39-area-03", true),
+        ("git subtree split --prefix x main", true),
+        ("git subtree pull --prefix x origin main", true),
     ]);
 }
 
