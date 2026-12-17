@@ -2071,3 +2071,71 @@ fn doctor_check_names() {
         assert!(load_text(&with(&entry(own, "x"))).is_err(), "{own}");
     }
 }
+
+/// The `toml` blocks of docs/05 that begin `# /etc/factoryctl/builds/<name>.toml`: each a whole
+/// config, as `(name, text)`.
+fn docs_configs() -> Vec<(String, String)> {
+    let docs = include_str!("../docs/05-configuration.md");
+    let mut found = Vec::new();
+    let mut block: Option<Vec<&str>> = None;
+    for line in docs.lines() {
+        match (&mut block, line) {
+            (None, "```toml") => block = Some(Vec::new()),
+            (Some(lines), "```") => {
+                let first = lines.first().copied().unwrap_or_default();
+                if let Some(name) = first
+                    .strip_prefix("# /etc/factoryctl/builds/")
+                    .and_then(|n| n.strip_suffix(".toml"))
+                {
+                    found.push((name.to_string(), lines.join("\n") + "\n"));
+                }
+                block = None;
+            }
+            (Some(lines), l) => lines.push(l),
+            (None, _) => {}
+        }
+    }
+    found
+}
+
+/// The configs shown in docs/05 cannot drift from the loader: every format 3 one loads, and the
+/// format 2 one, the "before" of the conversion, is refused with the pointer to its section.
+#[test]
+fn docs_example_loads() {
+    let (mut loaded, mut refused) = (Vec::new(), 0);
+    for (name, text) in docs_configs() {
+        // The docs write the two GitHub logins as placeholders; the loader wants a login.
+        let text = text
+            .replace("\"<owner>\"", "\"owner\"")
+            .replace("\"<session-account>\"", "\"session-bot\"");
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &name, &text);
+        let result = load_build(dir.path(), &name);
+        if text.contains("\nformat = 3\n") {
+            if let Err(e) = result {
+                panic!("docs/05's example {name} does not load: {e}");
+            }
+            loaded.push(name);
+        } else {
+            assert!(text.contains("\nformat = 2\n"), "{name} is neither format");
+            let e = result
+                .expect_err("a format 2 config must be refused")
+                .to_string();
+            assert!(e.contains("Converting a format 2 config"), "{e}");
+            refused += 1;
+        }
+    }
+    assert_eq!(
+        loaded,
+        ["m39", "fctest"],
+        "the format 3 examples of docs/05"
+    );
+    assert_eq!(refused, 1, "the format 2 example of the conversion");
+}
+
+/// The section the refusal names is in docs/05, under that title.
+#[test]
+fn docs_has_the_conversion_section() {
+    let docs = include_str!("../docs/05-configuration.md");
+    assert!(docs.contains("\n## Converting a format 2 config\n"));
+}
