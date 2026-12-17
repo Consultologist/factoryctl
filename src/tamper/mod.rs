@@ -103,14 +103,9 @@ pub fn compare(
                         };
                         why
                     }
-                    (
-                        Some(
-                            LinkTarget::FolderRefused(why)
-                            | LinkTarget::Protected(why)
-                            | LinkTarget::Refused(why),
-                        ),
-                        _,
-                    ) => why.clone(),
+                    (Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)), _) => {
+                        why.clone()
+                    }
                     (None, _) => "its target was not followed".to_string(),
                 };
                 errors.push(format!(

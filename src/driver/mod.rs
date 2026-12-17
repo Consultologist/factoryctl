@@ -1717,9 +1717,11 @@ fn before_session(d: &Driver, area: &str, log: &Path) -> Step<Result<Ready, Befo
                 }
                 return Ok(Err(Before::Owner(OwnerReason::Tamper, detail)));
             }
-            Err((_, TamperFailure::Read(e))) => (not_read(&e), false),
-            Err((_, TamperFailure::Unreachable(e))) => (not_read(&e), true),
-            Err((_, TamperFailure::Undecided { why, waits })) => (not_read(&why), waits),
+            Err((folder, TamperFailure::Read(e))) => (not_read(&folder, &e), false),
+            Err((folder, TamperFailure::Unreachable(e))) => (not_read(&folder, &e), true),
+            Err((folder, TamperFailure::Undecided { why, waits })) => {
+                (not_read(&folder, &why), waits)
+            }
         };
         tries += 1;
         if tries >= GITHUB_TRIES {
@@ -1783,8 +1785,12 @@ fn not_updated(answer: &Result<Updated, String>) -> Option<NotUpdated> {
     })
 }
 
-fn not_read(why: &str) -> String {
-    format!("the tamper check could not read GitHub: {why}")
+/// `folder` is the checkout or worktree whose check it was.
+fn not_read(folder: &Path, why: &str) -> String {
+    format!(
+        "the tamper check of {} could not read GitHub: {why}",
+        folder.display()
+    )
 }
 
 /// After `wait`, if one is given: what stops the run before a session ([`stop_asked`]).

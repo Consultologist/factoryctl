@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::disk::{Root, in_packages, worktree_entries};
+use super::disk::{Root, passed_over, worktree_entries};
 use super::{
     Disk, Entry, LinkTarget, SUBMODULE, SYMLINK, TamperFailure, above_protected, commit_tree,
     differs, head_commit, is_commit, not_read, submodules_of, tree,
@@ -44,11 +44,14 @@ pub enum Worktree {
 /// so there only the newest commit counts.
 ///
 /// What is left: an area brought into the integration branch by hand with a rebase or a
-/// fast-forward, or while `merge_method` was `rebase`, put its single commits on the line too.
+/// fast-forward, or while `merge_method` was `rebase`, put its single commits on the line too. And
+/// how far back the worktree may be has no limit but the [`LINE_COMMITS`] read: a session that gets
+/// its area branch put back (a force push or a deletion, which the guard refuses) starts the next
+/// one on the owner's own older files, with a line in the session's log.
 ///
 /// The files are walked on disk as the checkout's are (untracked and ignored ones count), but for
-/// folders named `node_modules` or `site-packages`, which are left out on both sides. For links
-/// see [`compare`].
+/// folders of installed packages, passed over on both sides ([`passed_over`]), and fifos, sockets
+/// and devices at unprotected paths. For links see [`compare`].
 pub fn check_worktree(
     gh: &dyn Gh,
     cfg: &BuildConfig,
@@ -73,9 +76,8 @@ pub fn check_worktree(
     };
     let undecided = |(e, waits): (String, bool)| TamperFailure::Undecided {
         why: format!(
-            "the worktree {} differs from {branch}'s newest commit on GitHub, and whether it is \
+            "the worktree differs from {branch}'s newest commit on GitHub, and whether it is \
              only behind could not be read: {e}. What differs: {}",
-            root.display(),
             problems.join("; ")
         ),
         waits,
@@ -193,12 +195,12 @@ fn is_folder(path: &Path) -> Result<bool, String> {
 
 /// GitHub's entries of one commit against the worktree's, each difference one message, in path
 /// order. At a protected path the two must be the same, links included. An unprotected file is the
-/// area's work and is not looked at. An unprotected link is refused when it leads to a folder
-/// outside the worktree, into a `.git` or to a protected path ([`LinkTarget`]), and one to a folder
-/// when a protected path would lead through it ([`above_protected`]).
+/// area's work and is not looked at.
 ///
-/// One exception: a link to a protected path that the commit compared holds too (`GEMINI.md ->
-/// CLAUDE.md`) is the repository's own, and what it leads to is compared where it lies.
+/// An unprotected link that the commit compared holds too, the same mode and target, is the
+/// owner's own and passes whatever it leads to, as in the checkout. Any other is refused as
+/// [`LinkTarget`] has it, and one to a folder also when a protected path would lead through it
+/// ([`above_protected`]).
 fn compare(
     github: &BTreeMap<String, Entry>,
     disk: &Disk,
@@ -209,17 +211,16 @@ fn compare(
     let mut errors = Vec::new();
     for path in paths {
         let d = disk.entries.get(path);
-        // What the walk leaves out is not missing.
-        let g = github.get(path).filter(|g| !left_out(path, g));
+        // What the walk passes over is not missing.
+        let g = github
+            .get(path)
+            .filter(|g| !passed_over(protected, folder_of(path, g)));
         if protected.matches(path).is_some() {
             errors.extend(differs(path, g, d, branch, Root::Worktree));
-        } else if d.is_some_and(|d| d.mode == SYMLINK) {
+        } else if g != d && d.is_some_and(|d| d.mode == SYMLINK) {
             let why = match disk.links.get(path) {
                 Some(LinkTarget::Harmless | LinkTarget::RegularFile) => None,
                 Some(LinkTarget::Folder) => above_protected(protected, path),
-                Some(LinkTarget::Protected(why)) => {
-                    above_protected(protected, path).or_else(|| (g != d).then(|| why.clone()))
-                }
                 Some(LinkTarget::FolderRefused(why) | LinkTarget::Refused(why)) => {
                     Some(why.clone())
                 }
@@ -235,13 +236,10 @@ fn compare(
     }
 }
 
-/// Whether the walk of a worktree leaves out GitHub's `entry` at `path`: it lies in a folder of
-/// installed packages, or is a submodule that is one.
-fn left_out(path: &str, entry: &Entry) -> bool {
-    let folders = match path.rsplit_once('/') {
-        _ if entry.mode == SUBMODULE => path,
-        Some((folders, _)) => folders,
-        None => "",
-    };
-    in_packages(folders)
+/// The folder that GitHub's `entry` at `path` lies in; a submodule is a folder itself.
+fn folder_of<'a>(path: &'a str, entry: &Entry) -> &'a str {
+    if entry.mode == SUBMODULE {
+        return path;
+    }
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }

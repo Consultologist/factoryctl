@@ -2268,6 +2268,14 @@ mod first_parents {
     }
 }
 
+/// One path component longer than any file system takes.
+const LONG: &str = concat!(
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+);
+
 /// The area's worktree against the integration branch's newest commit, or the one its branch left
 /// it at (#92).
 mod worktree {
@@ -2623,12 +2631,31 @@ mod worktree {
         assert!(found[0].starts_with("web/node_modules "), "{found:?}");
     }
 
-    /// The checkout's check still walks them.
+    /// None of the worktree's rules holds for the checkout: packages are walked, a left-over fifo
+    /// and a dangling link stop, and a link into packages is judged as any other.
     #[test]
     fn the_checkout_skips_nothing() {
+        for dir in ["node_modules", "venv/site-packages"] {
+            let c = base();
+            let path = format!("{dir}/a/CLAUDE.md");
+            c.disk_file(&path, b"x\n", 0o644);
+            c.fails_naming("checkout", &path, NOT_ON_GITHUB);
+        }
         let c = base();
-        c.disk_file("node_modules/a/CLAUDE.md", b"x\n", 0o644);
-        c.fails_naming("checkout", "node_modules/a/CLAUDE.md", NOT_ON_GITHUB);
+        nix::unistd::mkfifo(&c.root().join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        c.fails_naming(
+            "fifo",
+            "pipe",
+            "is neither a file, a symlink nor a directory",
+        );
+        let c = base();
+        symlink("nowhere", c.root().join("x")).unwrap();
+        assert!(c.check().unwrap_err()[0].contains("does not exist"));
+        let c = base();
+        c.disk_file("node_modules/a/a.js", b"x\n", 0o644);
+        symlink("node_modules/a", c.root().join("x")).unwrap();
+        symlink("node_modules/a/a.js", c.root().join("y")).unwrap();
+        assert_eq!(c.check_with(&m39(), INSIDE), Ok(vec!["x".to_string()]));
     }
 
     #[test]
@@ -2642,7 +2669,7 @@ mod worktree {
         w.link("file-outside", w.tmp.path().join("one-file"));
         w.link("dangling", "nowhere");
         w.link("under-a-file", "src/main.rs/x");
-        w.link("loop", "loop");
+        w.link("gone-outside", w.tmp.path().join("gone/away"));
         w.link("usr-folder", "/usr");
         w.link("usr-file", "/usr/bin/env");
         assert_eq!(w.check(), Ok(Worktree::Current));
@@ -2738,34 +2765,233 @@ mod worktree {
         }
     }
 
-    /// The owner's own link to a protected path (`GEMINI.md -> CLAUDE.md`), the same in the commit
-    /// compared, passes: what it leads to is compared where it lies. One that leads out of the
-    /// worktree, into a `.git` or to a package's file does not, whoever committed it.
+    /// A link that the commit compared holds too, mode and target, is the owner's own and passes
+    /// whatever it leads to. The same link when that commit has none, or another target, stops.
     #[test]
-    fn committed_links_to_protected_paths_pass() {
-        let mut w = behind();
-        for (path, target) in [
-            ("GEMINI.md", "CLAUDE.md"),
-            ("docs/agent", "../.claude"),
-            ("here", "."),
+    fn committed_links_pass() {
+        let outside = tempfile::tempdir().unwrap();
+        for target in [
+            "CLAUDE.md",
+            ".claude",
+            "docs",
+            ".",
+            ".git",
+            "node_modules/a",
+            "node_modules/a/CLAUDE.md",
+            "/proc/self/cwd",
+            outside.path().to_str().unwrap(),
         ] {
-            w.link(path, target);
-            w.old.push(blob(path, "120000", target));
+            let at = |committed: Option<(&str, &str)>| {
+                let mut w = behind();
+                w.disk("node_modules/a/CLAUDE.md", "a package's\n");
+                w.link("x", target);
+                if let Some((mode, text)) = committed {
+                    w.old.push(blob("x", mode, text));
+                }
+                w
+            };
+            assert_eq!(
+                at(Some(("120000", target))).check(),
+                Ok(Worktree::Behind),
+                "{target}"
+            );
+            for (name, committed) in [
+                ("not in the commit", None),
+                ("another target", Some(("120000", "README.md"))),
+                ("a file of that text", Some(("100644", target))),
+            ] {
+                let w = at(committed);
+                w.stops(&format!("{target}, {name}"), &w.gh(good()));
+            }
         }
-        assert_eq!(w.check(), Ok(Worktree::Behind));
-        // Not in the commit that the worktree is at.
-        w.newest.push(blob("GEMINI.md", "120000", "CLAUDE.md"));
-        w.old = without(&w.old, "GEMINI.md");
-        w.stops("only in the newest", &w.gh(good()));
 
-        let out = w.tmp.path().to_str().unwrap().to_string();
-        for target in [out.as_str(), ".git", "node_modules/a/CLAUDE.md"] {
+        // Above a protected path too, and only as the commit that passes has it.
+        let mut w = behind();
+        w.cfg.protected_extra = vec!["gen/rules.md".into()];
+        w.link("gen", "src");
+        w.old.push(blob("gen", "120000", "src"));
+        assert_eq!(w.check(), Ok(Worktree::Behind));
+        let gen_link = w.old.pop().unwrap();
+        w.newest.push(gen_link);
+        w.stops("only in the newest", &w.gh(good()));
+    }
+
+    /// A folder of packages is passed over only where its own path is not protected, and no
+    /// protected path the owner names lies under it: on disk, and for what GitHub has there.
+    #[test]
+    fn protected_packages_folders_are_compared() {
+        for path in [
+            ".claude/skills/node_modules/SKILL.md",
+            ".claude/rules/node_modules/x.md",
+            ".claude/node_modules/a/b.md",
+            "web/.claude/site-packages/x.md",
+            ".github/node_modules/x.yml",
+            "own/node_modules/x",
+            "packed/node_modules/x",
+            "vendor/node_modules/x/CONFIG",
+        ] {
+            let wt = || {
+                let mut w = wt();
+                w.cfg.protected_extra = vec![
+                    "own/".into(),
+                    "packed/node_modules/".into(),
+                    "vendor/node_modules/x/CONFIG".into(),
+                ];
+                w
+            };
             let mut w = wt();
-            w.disk("node_modules/a/CLAUDE.md", "a package's\n");
-            w.link("x", target);
-            w.newest.push(blob("x", "120000", target));
-            let found = w.stops(target, &w.gh(good()));
-            assert!(found[0].starts_with("x is a symbolic link"), "{found:?}");
+            w.disk(path, "planted\n");
+            assert_eq!(w.stops(path, &w.gh(good())), [format!("{path} {NOT_IN}")]);
+            w.newest.push(blob(path, "100644", "owner's\n"));
+            w.old = w.newest.clone();
+            assert_eq!(
+                w.stops(path, &w.gh(good())),
+                [format!("{path} differs from m39-integration on GitHub")]
+            );
+            w.remove(path);
+            assert_eq!(
+                w.stops(path, &w.gh(good())),
+                [format!("{path} is missing from the worktree")]
+            );
+            w.disk(path, "owner's\n");
+            assert_eq!(w.check(), Ok(Worktree::Current), "{path}");
+        }
+    }
+
+    /// Nothing walks a folder of packages, so no link outside one may lead into it.
+    #[test]
+    fn links_into_packages_stop() {
+        type Row = (&'static str, &'static str, &'static str, fn(&Wt));
+        let none: fn(&Wt) = |_| {};
+        let rows: Vec<Row> = vec![
+            ("folder", "docs/x", "../node_modules/pkg", none),
+            ("the folder of packages", "docs/x", "../node_modules", none),
+            ("file", "x", "node_modules/pkg/a.js", none),
+            ("instructions", "x", "node_modules/pkg/CLAUDE.md", none),
+            ("site-packages", "x", "venv/site-packages/p", none),
+            ("through another link", "x", "node_modules/to-pkg", none),
+            ("a source folder moved in", "src", "node_modules/src", |w| {
+                fs::rename(w.root().join("src"), w.root().join("node_modules/src")).unwrap();
+                w.disk("node_modules/src/CLAUDE.md", "planted\n");
+            }),
+        ];
+        for (name, path, target, before) in rows {
+            let w = wt();
+            w.disk("node_modules/pkg/CLAUDE.md", "x\n");
+            w.disk("node_modules/pkg/a.js", "x\n");
+            w.disk("venv/site-packages/p/a.py", "x\n");
+            w.link("node_modules/to-pkg", "pkg");
+            before(&w);
+            w.link(path, target);
+            let found = w.stops(name, &w.gh(good()));
+            assert_eq!(found.len(), 1, "row {name}: {found:?}");
+            assert!(
+                found[0].starts_with(&format!("{path} is a symbolic link, and it leads into "))
+                    && found[0].contains("installed packages"),
+                "row {name}: {found:?}"
+            );
+        }
+        // Between packages, and from one back to a folder that is walked.
+        let w = wt();
+        w.disk("node_modules/pkg/CLAUDE.md", "x\n");
+        w.disk("lib/a.js", "x\n");
+        w.link("node_modules/other", "pkg");
+        w.link("node_modules/ours", "../lib");
+        w.link("x", "node_modules/ours");
+        assert_eq!(w.check(), Ok(Worktree::Current));
+    }
+
+    /// Only a link to nothing is dangling. One in a circle, one to what the driver may not look
+    /// at, and one through a folder that is another for each process stop.
+    #[test]
+    fn links_that_cannot_be_judged_stop() {
+        const OTHER: &str = "it leads through ";
+        type Row = (&'static str, &'static str, &'static str);
+        let rows: Vec<Row> = vec![
+            ("itself", "x", "its target cannot be read"),
+            ("in /proc, there", "/proc/self/cwd", OTHER),
+            ("in /proc, not there", "/proc/self/cwd/not-here", OTHER),
+            ("in /proc by dots", "/usr/../proc/self/cwd/../y", OTHER),
+            (
+                "in /proc after a missing folder",
+                "/gone/../proc/self",
+                OTHER,
+            ),
+            ("through a second link", "hop/not-here", OTHER),
+            ("out of /proc again", "/proc/../usr", OTHER),
+            ("a device", "/dev/null", OTHER),
+            ("not there in /dev", "/dev/shm/gone", OTHER),
+            ("in /run", "/run/gone", OTHER),
+            ("too long a name", LONG, "its target cannot be read"),
+        ];
+        for (name, target, why) in rows {
+            let w = wt();
+            w.disk("node_modules/a", "x\n");
+            w.link("node_modules/hop", "/proc/self/cwd");
+            w.link("x", target.replace("hop", "node_modules/hop"));
+            let found = w.stops(name, &w.gh(good()));
+            assert_eq!(found.len(), 1, "row {name}: {found:?}");
+            assert!(
+                found[0].starts_with(&format!("x is a symbolic link, and {why}")),
+                "row {name}: {found:?}"
+            );
+        }
+
+        // More links than are followed, with nothing at the end.
+        let w = wt();
+        for n in 0..80 {
+            w.link(&format!("node_modules/l{n}"), format!("l{}", n + 1));
+        }
+        w.link("x", "gone/../node_modules/l0");
+        let found = w.stops("a long chain", &w.gh(good()));
+        assert!(found[0].contains("too many links"), "{found:?}");
+
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipped: root looks into a mode 000 folder");
+            return;
+        }
+        let w = wt();
+        let closed = w.tmp.path().join("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::write(closed.join("python"), "x").unwrap();
+        w.link("x", closed.join("python"));
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = w.check();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        let Err(TamperFailure::Problems(found)) = got else {
+            panic!("{got:?}");
+        };
+        assert!(
+            found[0].starts_with("x is a symbolic link, and its target cannot be read"),
+            "{found:?}"
+        );
+    }
+
+    /// A socket or fifo that a tool left is passed over, but not at a protected path. No device
+    /// can be made without root: it takes the same branch.
+    #[test]
+    fn left_over_sockets_and_fifos_pass() {
+        let fifo = |w: &Wt, path: &str| {
+            let full = w.root().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            nix::unistd::mkfifo(&full, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        };
+        let socket = |w: &Wt, path: &str| {
+            std::os::unix::net::UnixListener::bind(w.root().join(path)).unwrap();
+        };
+        let w = wt();
+        fifo(&w, "build/pipe");
+        socket(&w, "build/server.sock");
+        w.link("to-pipe", "build/pipe");
+        assert_eq!(w.check(), Ok(Worktree::Current));
+        for path in [".claude/pipe", "src/CLAUDE.md", "src/.claude"] {
+            let w = wt();
+            fifo(&w, path);
+            let want = format!("{path} is neither a file, a symlink nor a directory");
+            assert_eq!(w.stops(path, &w.gh(good())), [want]);
+            let w = wt();
+            socket(&w, path);
+            w.stops(path, &w.gh(good()));
         }
     }
 
@@ -2996,9 +3222,7 @@ mod worktree {
                 };
                 assert_eq!(w, waits, "{step}, {kind:?}");
                 assert!(
-                    why.contains("down")
-                        && why.contains("CLAUDE.md differs from")
-                        && why.contains("m39-area-07"),
+                    why.contains("down") && why.contains("CLAUDE.md differs from"),
                     "{step}: {why}"
                 );
             }

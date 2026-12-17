@@ -8510,6 +8510,8 @@ fn worktree_read_failures_are_tried_and_waited_out() {
             let (reason, detail) = owner_event(&w);
             assert_eq!(reason, OwnerReason::GithubError, "{name}");
             assert!(detail.contains("HTTP 502"), "{name}: {detail}");
+            let path = w.cfg.worktrees.join("m39-area-07");
+            assert!(detail.contains(path.to_str().unwrap()), "{name}: {detail}");
             assert_eq!(parts.tamper.1.calls(), 3, "{name}");
             assert_no_session(&w, &starter, &name);
         }
