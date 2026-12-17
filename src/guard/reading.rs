@@ -13,15 +13,23 @@
 ///   quotes) becomes a space, since it can expand to nothing. One that is part of a longer word
 ///   stays;
 /// - a word that is a brace list becomes its parts with spaces between them, nested lists included.
+///   Expansions and empty quotes joined to the list (`{git,push}$x`) are read as empty.
+///
+/// A line continuation goes too, as in bash, or becomes a space between words.
 ///
 /// Comments and process substitutions stay as written. From the first word whose quotes or
 /// expansions do not balance, the rest of the text does too.
 ///
 /// This loses text, so it may only ever add refusals to those of the command as written: gone are
-/// the files that redirections name, the commands inside the expansions it removes, and what
-/// follows a `<` or `>` that is a comparison (`[[ a > b ]]`, `((a > b))`). It also does not look
-/// inside what it keeps: a redirection in `x=$(git 2>/dev/null push)` or `<(…)` is still there,
-/// and an apostrophe in a here-document's body can leave all that follows as written.
+/// the files that redirections name, the commands inside a redirection's target (`> >(a)`,
+/// `<<< "$(a)"`) and inside the expansions it removes, and what follows a `<` or `>` that is a
+/// comparison (`[[ a > b ]]`, `((a > b))`).
+///
+/// Its limits: it does not look inside what it keeps, so a redirection in
+/// `x=$(git 2>/dev/null push)` or `<(…)` is still there. An apostrophe in a here-document's body
+/// can leave all that follows as written. The `)` of a `case` pattern inside `$(…)` is taken for
+/// the end of the expansion, so what follows it can be misread or left as written. A line
+/// continuation inside an operator or between a `$` and its bracket is not joined.
 pub fn simplified(cmd: &str) -> String {
     let mut out = String::with_capacity(cmd.len());
     let mut at = 0;
@@ -67,16 +75,28 @@ fn step(cmd: &str, at: usize, out: &mut String) -> Option<usize> {
         for (start, end) in parts {
             out.push(' ');
             let part = cmd.get(start..end)?;
-            if !scan_word(part.as_bytes(), 0)?.only_expansions() {
-                out.push_str(part);
+            let word = scan_word(part.as_bytes(), 0)?;
+            if word.literal {
+                push_joined(out, part, 0, &word)?;
             }
         }
     } else if word.only_expansions() {
         out.push(' ');
     } else {
-        out.push_str(cmd.get(at..word.end)?);
+        push_joined(out, cmd, at, &word)?;
     }
     Some(word.end)
+}
+
+/// Writes `word`, which starts at `start` in `text`, without its line continuations.
+fn push_joined(out: &mut String, text: &str, start: usize, word: &Word) -> Option<()> {
+    let mut from = start;
+    for &at in &word.continuations {
+        out.push_str(text.get(from..at)?);
+        from = at + 2;
+    }
+    out.push_str(text.get(from..word.end)?);
+    Some(())
 }
 
 /// Where the redirection at `at` ends, its target included; `Some(None)` when there is none here,
@@ -109,17 +129,40 @@ fn redirection_operator(text: &[u8], at: usize) -> Option<usize> {
         .map(|o| at + o.len())
 }
 
-/// The end of the digits or the `{name}` at `at`; `at` itself when there are none.
+/// The end of the digits, the `{name}` or the `{name[index]}` at `at`, with the line continuations
+/// that follow it; `at` itself when there are none.
 fn descriptor_end(text: &[u8], at: usize) -> usize {
-    if text.get(at) == Some(&b'{') {
-        let end = name_end(text, at + 1);
-        return if end > at + 1 && text.get(end) == Some(&b'}') {
-            end + 1
-        } else {
-            at
-        };
+    let end = if text.get(at) == Some(&b'{') {
+        let name = name_end(text, at + 1);
+        match text.get(name) {
+            Some(b'}') if name > at + 1 => name + 1,
+            Some(b'[') if name > at + 1 => match scan_word(text, at) {
+                Some(word)
+                    if text
+                        .get(name..word.end)
+                        .is_some_and(|index| index.ends_with(b"]}")) =>
+                {
+                    word.end
+                }
+                _ => at,
+            },
+            _ => at,
+        }
+    } else {
+        skip_while(text, at, |b| b.is_ascii_digit())
+    };
+    if end == at {
+        return at;
     }
-    skip_while(text, at, |b| b.is_ascii_digit())
+    skip_continuations(text, end)
+}
+
+/// The end of the line continuations at `at`.
+fn skip_continuations(text: &[u8], mut at: usize) -> usize {
+    while text.get(at) == Some(&b'\\') && text.get(at + 1) == Some(&b'\n') {
+        at += 2;
+    }
+    at
 }
 
 /// The end of the variable name at `at`; `at` itself when there is none.
@@ -165,8 +208,21 @@ struct Word {
     expansion: bool,
     /// It holds text that is not an expansion, quoted or not. Empty quotes are no text.
     literal: bool,
-    /// Every `{`, `,` and `}` outside quotes and expansions, with its position.
-    braces: Vec<(usize, u8)>,
+    /// Every `{`, `,` and `}` outside quotes and expansions.
+    braces: Vec<Brace>,
+    /// There is literal text after the last of `braces`.
+    text_after_braces: bool,
+    /// Where each line continuation is (a backslash and its newline), outside single quotes.
+    continuations: Vec<usize>,
+}
+
+/// A `{`, `,` or `}` of a word.
+#[derive(Debug, Clone, Copy)]
+struct Brace {
+    at: usize,
+    byte: u8,
+    /// There is literal text between the one before it, or the word's start, and this one.
+    after_text: bool,
 }
 
 impl Word {
@@ -185,8 +241,10 @@ enum Open {
     Ansi,
     /// `"…"`
     Double,
-    /// `$(…)`, `<(…)`, `>(…)`, and any parenthesis inside them.
+    /// `$(…)`, `<(…)`, `>(…)`
     Paren,
+    /// A plain parenthesis inside one of those.
+    Group,
     /// `${…}`
     Param,
     /// Backticks. As in bash, only an unescaped backtick ends them, quoted or not.
@@ -199,6 +257,8 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
     let mut word = Word::default();
     // Innermost last.
     let mut open: Vec<Open> = Vec::new();
+    // Inside `$(…)`: a word of its commands has begun, so a `#` is part of it and no comment.
+    let mut begun = false;
     let mut i = at;
     while let Some(&b) = text.get(i) {
         let next = text.get(i + 1).copied();
@@ -210,6 +270,8 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
             Some(Open::Single | Open::Ansi | Open::Double) => open.len() == 1,
             Some(_) => false,
         };
+        // Most things begin a word or go on with one; the others say so below.
+        let had_begun = std::mem::replace(&mut begun, true);
         // How many bytes this takes, and whether they are text.
         let (taken, literal) = match (inside, b) {
             (Some(Open::Single), b'\'') | (Some(Open::Ansi), b'\'') => {
@@ -217,8 +279,14 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
                 (1, false)
             }
             (Some(Open::Single), _) => (1, true),
-            (_, b'\\') => (2, next != Some(b'\n')),
+            (Some(Open::Ansi), b'\\') => (2, true),
             (Some(Open::Ansi), _) => (1, true),
+            (_, b'\\') if next == Some(b'\n') => {
+                word.continuations.push(i);
+                begun = had_begun;
+                (2, false)
+            }
+            (_, b'\\') => (2, true),
             (Some(Open::Tick), b'`') => {
                 open.pop();
                 (1, false)
@@ -238,6 +306,7 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
                 Dollar::Opens(what) => {
                     word.expansion |= matches!(what, Open::Paren | Open::Param);
                     open.push(what);
+                    begun = false;
                     (2, false)
                 }
             },
@@ -258,35 +327,52 @@ fn scan_word(text: &[u8], at: usize) -> Option<Word> {
                 open.pop();
                 (1, false)
             }
-            (Some(Open::Paren), b'(') => {
+            (None | Some(Open::Paren | Open::Group), b'<' | b'>') if next == Some(b'(') => {
                 open.push(Open::Paren);
-                (1, false)
-            }
-            (Some(Open::Paren), b'#') if starts_word(text, i) => (comment_end(text, i) - i, false),
-            (Some(_), _) => (1, true),
-            (None, b'<' | b'>') if next == Some(b'(') => {
-                open.push(Open::Paren);
+                begun = false;
                 (2, true)
             }
+            (Some(Open::Paren | Open::Group), b'(') => {
+                open.push(Open::Group);
+                begun = false;
+                (1, false)
+            }
+            (Some(Open::Group), b')') => {
+                open.pop();
+                begun = false;
+                (1, false)
+            }
+            (Some(Open::Paren | Open::Group), b'#') if !had_begun => {
+                begun = false;
+                (comment_end(text, i) - i, false)
+            }
+            (
+                Some(Open::Paren | Open::Group),
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>',
+            ) => {
+                begun = false;
+                (1, false)
+            }
+            (Some(_), _) => (1, true),
             (None, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')') => break,
             (None, b'{' | b',' | b'}') => {
-                word.braces.push((i, b));
-                (1, true)
+                word.braces.push(Brace {
+                    at: i,
+                    byte: b,
+                    after_text: word.text_after_braces,
+                });
+                word.literal = true;
+                word.text_after_braces = false;
+                (1, false)
             }
             (None, _) => (1, true),
         };
         word.literal |= own && literal;
+        word.text_after_braces |= own && literal;
         i += taken;
     }
     word.end = i.min(text.len());
     open.is_empty().then_some(word)
-}
-
-/// The byte at `at`, inside `$(…)`, can start a word, so a `#` there starts a comment.
-fn starts_word(text: &[u8], at: usize) -> bool {
-    at.checked_sub(1)
-        .and_then(|before| text.get(before))
-        .is_some_and(|b| b" \t\n;&|()".contains(b))
 }
 
 /// What a `$` starts.
@@ -320,9 +406,9 @@ struct Group {
     parent: Option<usize>,
     /// It has a comma of its own.
     list: bool,
-    /// It is a whole part of the word's list, up to its `{`: nothing stands before it.
+    /// Nothing but what can be empty stands between its `{` and the start of the part it is in.
     starts_part: bool,
-    /// The same, after its `}`.
+    /// The same, between its `}` and the end of that part.
     ends_part: bool,
     /// It is a list, and a whole part of one that is split, or the whole word.
     split: bool,
@@ -330,24 +416,24 @@ struct Group {
 
 /// The parts of `word`, which starts at `start`, as positions in the text; `None` when the word is
 /// not a brace list, or its braces do not balance. A list that is only a piece of a part
-/// (`{git,pu{sh,}}`) stays in it.
+/// (`{git,pu{sh,}}`) stays in it. Expansions and empty quotes joined to a list are read as empty.
 fn brace_parts(word: &Word, start: usize) -> Option<Vec<(usize, usize)>> {
-    if word.braces.first() != Some(&(start, b'{')) {
-        return None;
-    }
     let mut groups: Vec<Group> = Vec::new();
     // The group each brace and comma belongs to, in their order.
     let mut owners: Vec<Option<usize>> = Vec::with_capacity(word.braces.len());
     let mut current: Option<usize> = None;
-    for (n, &(at, b)) in word.braces.iter().enumerate() {
-        match b {
+    for (n, brace) in word.braces.iter().enumerate() {
+        match brace.byte {
             b'{' => {
                 let before = n.checked_sub(1).and_then(|p| word.braces.get(p));
                 groups.push(Group {
                     parent: current,
                     list: false,
-                    starts_part: at == start
-                        || before.is_some_and(|&(p, c)| p + 1 == at && c != b'}'),
+                    starts_part: !brace.after_text
+                        && match current {
+                            Some(_) => before.is_some_and(|b| b.byte != b'}'),
+                            None => before.is_none(),
+                        },
                     ends_part: false,
                     split: false,
                 });
@@ -357,8 +443,10 @@ fn brace_parts(word: &Word, start: usize) -> Option<Vec<(usize, usize)>> {
             b'}' => {
                 let group = groups.get_mut(current?)?;
                 let after = word.braces.get(n + 1);
-                group.ends_part =
-                    at + 1 == word.end || after.is_some_and(|&(p, c)| p == at + 1 && c != b'{');
+                group.ends_part = match group.parent {
+                    Some(_) => after.is_some_and(|b| b.byte != b'{' && !b.after_text),
+                    None => after.is_none() && !word.text_after_braces,
+                };
                 owners.push(current);
                 current = group.parent;
             }
@@ -385,14 +473,15 @@ fn brace_parts(word: &Word, start: usize) -> Option<Vec<(usize, usize)>> {
     if !groups.first()?.split {
         return None;
     }
+    // Only expansions and empty quotes can follow the last brace, so that is no part.
     let mut parts = Vec::new();
     let mut from = start;
-    for (&(at, _), owner) in word.braces.iter().zip(&owners) {
+    for (brace, owner) in word.braces.iter().zip(&owners) {
         if owner.and_then(|g| groups.get(g)).is_some_and(|g| g.split) {
-            if at > from {
-                parts.push((from, at));
+            if brace.at > from {
+                parts.push((from, brace.at));
             }
-            from = at + 1;
+            from = brace.at + 1;
         }
     }
     Some(parts)

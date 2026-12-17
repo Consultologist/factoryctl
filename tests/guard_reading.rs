@@ -50,6 +50,10 @@ fn a_redirection_becomes_a_space() {
         ("git >a\\ b push x", "git push x"),
         ("git >$(echo a b) push x", "git push x"),
         ("git > >(cat > b) push x", "git push x"),
+        // A descriptor kept in an array.
+        ("git {a[0]}>b push x", "git push x"),
+        ("git {a[$(echo 2)]}>b push x", "git push x"),
+        ("git {a[0]} >b push x", "git {a[0]} push x"),
         // A number is a descriptor only as a word of its own.
         ("git a2>b push x", "git a2 push x"),
         // In a subshell, and after another command.
@@ -66,6 +70,63 @@ fn a_line_continuation_is_a_gap() {
         ("git 2>\\\n/dev/null push x", "git push x"),
         ("git $x\\\n push x", "git push x"),
         ("git \\\n  push x", "git push x"),
+    ]);
+}
+
+#[test]
+fn a_line_continuation_that_touches_a_word_is_removed() {
+    check_all(&[
+        ("git push x\\\n --force", "git push x --force"),
+        ("git pu\\\nsh x", "git push x"),
+        ("git push \"a\\\nb\" x", "git push \"ab\" x"),
+        ("{git,\\\npush}", "git push"),
+        ("{git,\\\n{push,x}\\\n}\\\n --force", "git push x --force"),
+        ("git 2\\\n>a push x", "git push x"),
+        ("git {fd}\\\n>a push x", "git push x"),
+    ]);
+    // In single quotes and after an escaped backslash it is text, and it ends a comment.
+    check_unchanged(&[
+        "git push 'a\\\nb'",
+        "git push $'a\\\nb'",
+        "git push a\\\\\nb",
+        "true # a\\\ngit push",
+    ]);
+}
+
+#[test]
+fn a_hash_inside_a_word_is_no_comment() {
+    check_all(&[
+        (
+            "git $(true $(true)#b) 2>/dev/null push --force",
+            "git push --force",
+        ),
+        (
+            "v=$(echo $(echo a)#b); git 2>/dev/null push --force",
+            "v=$(echo $(echo a)#b); git push --force",
+        ),
+        (
+            "v=$(( $(echo 16)#ff )); git 2>/dev/null push --force",
+            "v=$(( $(echo 16)#ff )); git push --force",
+        ),
+        (
+            "git $(true a\\ #b) 2>/dev/null push --force",
+            "git push --force",
+        ),
+        (
+            "git $(true $(true)#b) push --force\n)",
+            "git push --force\n)",
+        ),
+        ("git $(true a\\;#b) push x", "git push x"),
+        ("git $(true <(true)#b) push x", "git push x"),
+        ("git $(true ${x}#b `x`#b \"x\"#b $x#b) push x", "git push x"),
+        ("git $(true a\\\n#b) push x", "git push x"),
+        // These are comments, and the `)` in them closes nothing.
+        ("git $(# it's )\n) push x", "git push x"),
+        ("git $(a;# it's )\n) push x", "git push x"),
+        ("git $((a) # it's )\n) push x", "git push x"),
+        ("git $((a)# it's )\n) push x", "git push x"),
+        ("git $(a \\\n# it's )\n) push x", "git push x"),
+        ("git $(a # b\n# it's )\n) push x", "git push x"),
     ]);
 }
 
@@ -107,6 +168,11 @@ fn a_brace_list_becomes_its_parts() {
         ("{git,{},push}", "git {} push"),
         ("{git,pu{sh,},x}", "git pu{sh,} x"),
         ("{git,push}>a x", "git push x"),
+        // What is joined to a list is read as empty when it can be.
+        ("git {push,--force}''", "git push --force"),
+        ("git ''{push,--force}", "git push --force"),
+        ("{git,push}$x a", "git push a"),
+        ("$(true){git,\"$x\"{push,a}$x}\"\"", "git push a"),
         // `#` from a list starts no comment.
         ("{true,#}; git 2>a push x", "true #; git push x"),
     ]);
@@ -136,7 +202,7 @@ fn what_stays_as_written() {
         "echo $ \"$\" a$",
         "echo a \\> b",
         "echo {} {a} {1..3} {print",
-        "echo a{b,c} {a,b}{c,d} {{a,b}} \"{a,b}\" {a\\,b}",
+        "echo a{b,c} {a,b}{c,d} {a,b}$x{c,d} {a,b},c ,{a,b} {a,b}'c' {{a,b}} \"{a,b}\" {a\\,b}",
         "f() { git push; }",
         "echo a  b\n\techo c",
         "git status # it's > $x {a,b}",
@@ -169,7 +235,7 @@ fn what_does_not_balance_stays_as_written() {
 
 #[test]
 fn a_huge_command_is_read_in_time() {
-    for unit in ["$(", "\"", "{a,", ">"] {
+    for unit in ["$(", "\"", "{a,", ">", "{a[", "a\\\n"] {
         let cmd = unit.repeat(4 * 1024 * 1024 / unit.len());
         let started = Instant::now();
         let read = simplified(&cmd);
