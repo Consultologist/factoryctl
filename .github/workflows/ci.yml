@@ -22,7 +22,7 @@ jobs:
       - run: cargo test
       - run: cargo test --features panic-test
       # Only a release build is held to the guard's 5-second deadline.
-      - run: cargo test --release --test guard_run a_huge
+      - run: cargo test --release --test guard_run
 
   package:
     runs-on: ubuntu-latest

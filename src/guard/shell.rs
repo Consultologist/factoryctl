@@ -34,20 +34,27 @@
 //!    `$'\x67it' push`);
 //! 3. an unquoted expansion as an option's value that becomes more than one word
 //!    (`git -C $(echo . push) --force`);
-//! 4. quotes inside a quoted command (`bash -c 'git -c "x=a b" push --force'`), and an `eval`
-//!    whose argument holds one (`eval "git -c 'x=a b' push" --force`; `eval git push --force`
-//!    and `eval 'git push' --force` are refused);
-//! 5. after text that misleads the careful reading, a here-document with an apostrophe in its body
-//!    (`cat <<'E'`, then `it's`) or with a stray backtick (`a ` b`): a blank in an option's value
-//!    or in a redirection's target before the subcommand (`git -C "my dir" push --force`,
-//!    `git 2>"a b" push --force`), and an expansion in a merge path
-//!    (`gh api -X PUT repos/o/r/pulls/$(echo 1)/merge`, with or without a blank in it). Only after
-//!    a stray backtick: a redirection to an expansion (`echo x > $(pwd)/CLAUDE.md`,
-//!    `echo x > $(echo a b)/CLAUDE.md`);
-//! 6. old arithmetic with blanks, unquoted, in a merge path (`$[n + 1]`);
-//! 7. an option inside a forbidden entry (`npm --silent publish`);
-//! 8. after a stray backtick in a here-document, escaped nested backticks in a redirection's
-//!    target, and a `case` pattern's `)` inside `$(…)` in one.
+//! 4. a redirection's quoted target with a blank, before the subcommand, inside a quoted command
+//!    (`bash -c "git 2>'a b' push --force"`), and there also the first three forms of 5;
+//! 5. some forms after text that misleads the careful reading. That text is ordinary: a commit
+//!    message or a here-document with "don't" in it, or with a stray backtick, `$(` or `${`. The
+//!    forms after it are not:
+//!    - a redirection's quoted target with a blank, before the subcommand
+//!      (`git 2>"a b" push --force`);
+//!    - an option's value with a blank and then a subcommand that is hidden too
+//!      (`git -C "my dir" "push" --force`, `git -C "my dir" 2>/dev/null push --force`);
+//!    - a quoted value with a blank between escaped quotes
+//!      (`git -c x="a \"b c\" d" push --force`);
+//!    - an expansion with blanks in a merge path that holds more than one level of others
+//!      (`pulls/$(a $(b $(c) d) e)/merge`), an unpaired bracket (`pulls/$(a 'x) y')/merge`), or,
+//!      for `${…}`, any other (`pulls/${a:-${b} c}/merge`);
+//!    - only after a stray backtick, `$(` or `${`: an unquoted redirection to an expansion
+//!      (`echo x > $(pwd)/CLAUDE.md`, `echo x > $(echo a b)/CLAUDE.md`);
+//! 6. an option inside a forbidden entry (`npm --silent publish`);
+//! 7. after a stray backtick in a here-document, escaped nested backticks in a redirection's
+//!    target, and a `case` pattern's `)` inside `$(…)` in one;
+//! 8. an expansion as the subcommand of `git subtree` after its `-P x`, which rule 12 reads as
+//!    git's own `-P`, without a value (`git subtree -P x $c origin main`).
 //!
 //! Over-refused although harmless (docs/06-safety.md, "Accepted over-refusals"): prose or a
 //! here-document naming `git`, `gh` or `factoryctl` followed by backticks or a variable; a
