@@ -4,8 +4,8 @@ mod raw;
 pub mod validate;
 
 pub use validate::{
-    check_claude_arg, check_deploy_key, check_integration_differs, check_plan, check_skill,
-    check_skills, content_key, valid_user_name,
+    check_claude_arg, check_content_repository, check_deploy_key, check_integration_differs,
+    check_plan, check_skill, check_skills, content_key, valid_user_name,
 };
 
 use raw::{Raw, RawAuthor, RawFolderLinks, RawMergeMethod, RawNotifyMethod, RawSubmodules};
@@ -173,7 +173,8 @@ pub struct BuildConfig {
     pub forbid_commands: Vec<String>,
     /// The Claude Code plugins the runbook uses, each `<plugin>@<marketplace>`.
     pub plugins: Vec<String>,
-    /// The skills a session may not use, each `<plugin>:<skill>` or `<skill>`.
+    /// The skills a session may not use, each `<plugin>:<skill>`, `<folder>/<folder>:<skill>` or
+    /// `<skill>`.
     pub skills_refused: Vec<String>,
     pub home: Home,
     /// The build user's home, as `[accounts]` declares it (not looked up).

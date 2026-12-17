@@ -369,6 +369,9 @@ fn check_repo_pair(k: &str, v: &str, c: &Ctx, earlier: &toml::Table) -> Result<(
     if !repo_ok(k) {
         return Err(format!("\"{k}\" is not owner/name."));
     }
+    if let Some(build) = c.answers.str("build.repository") {
+        config::check_content_repository(build, earlier.keys(), k)?;
+    }
     let extra: Vec<(String, std::path::PathBuf)> = earlier
         .iter()
         .filter_map(|(r, p)| {

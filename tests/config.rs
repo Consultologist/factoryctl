@@ -1309,6 +1309,13 @@ fn skills_refused_rules() {
         ("\":b\"", ":b"),
         ("\"a:\"", "a:"),
         ("\"a@b\"", "a@b"),
+        // A `/` only between the folders before the `:`.
+        ("\"a/b\"", "a/b"),
+        ("\"/a:b\"", "/a:b"),
+        ("\"a/:b\"", "a/:b"),
+        ("\"a//b:c\"", "a//b:c"),
+        ("\"a:b/c\"", "a:b/c"),
+        ("\"a/b:\"", "a/b:"),
         ("\"x:y\", \"z\", \"x:y\"", "twice"),
     ] {
         let e = problem(&edit(
@@ -1320,7 +1327,13 @@ fn skills_refused_rules() {
             "{list}: {e}"
         );
     }
-    for good in ["superpowers:brainstorming", "simplify", "a.b_c-1:D"] {
+    for good in [
+        "superpowers:brainstorming",
+        "simplify",
+        "a.b_c-1:D",
+        "apps/web:deploy",
+        "a/b/c:d",
+    ] {
         assert_eq!(check_skill(good), Ok(()), "{good}");
     }
 }
@@ -1374,6 +1387,41 @@ fn alias_rules_kept() {
     }
     // Aliases that differ only in case are two, as before.
     load_text(&edit("deploy_key = \"agents\"", "deploy_key = \"Blazor\"")).unwrap();
+}
+
+/// One repository has one entry, so one key: `[content_repositories]` may not name the build's own
+/// repository, nor one repository twice, in any letter case (GitHub's names ignore it).
+#[test]
+fn a_repository_has_one_entry() {
+    let agents = "\"Consultologist/consultologist-agents\" = ";
+    for name in [
+        "Consultologist/Consultologist-Blazor",
+        "consultologist/consultologist-BLAZOR",
+    ] {
+        // With a key of its own, and with the build's.
+        for alias in ["agents", "blazor"] {
+            let e = problem(&edit(agents, &format!("\"{name}\" = ")).replace(
+                "deploy_key = \"agents\"",
+                &format!("deploy_key = \"{alias}\""),
+            ));
+            assert!(
+                e.contains(&format!("content_repositories.\"{name}\""))
+                    && e.contains("build.repository")
+                    && e.contains("build.deploy_key"),
+                "{name} {alias}: {e}"
+            );
+        }
+    }
+    let e = problem(&edit(
+        agents,
+        "\"consultologist/Consultologist-Provenance\" = ",
+    ));
+    assert!(
+        e.contains("content_repositories.\"consultologist/Consultologist-Provenance\"")
+            && e.contains("\"Consultologist/consultologist-provenance\"")
+            && e.contains("letter case"),
+        "{e}"
+    );
 }
 
 /// 0.2.x's `[home] credentials` and `[home] deploy_keys` in a format 3 file: refused, saying what

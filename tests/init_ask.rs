@@ -422,6 +422,36 @@ fn content_repository_gets_its_key() {
     assert!(cfg.content_repositories.is_empty());
 }
 
+/// The build's own repository, and one already given in another letter case, are refused as the
+/// pair is given; the list goes on.
+#[test]
+fn content_repository_named_twice_asked_again() {
+    let mut a = m39();
+    a.insert(
+        "content_repositories".into(),
+        "consultologist/consultologist-blazor = /home/builder/Projects/b\n\
+         o/r = /home/builder/Projects/r\n\
+         O/R = /home/builder/Projects/r2\n\
+         o/r = /home/builder/Projects/r3\n\n"
+            .into(),
+    );
+    a.insert("content_repositories.deploy_key".into(), "r".into());
+    let (r, out) = run_ask("m39", &script("m39", &a));
+    let text = render("m39", &r.unwrap_or_else(|e| panic!("{e}\n{out}")));
+    for want in [
+        "content_repositories.\"consultologist/consultologist-blazor\" is build.repository",
+        "content_repositories.\"O/R\" and \"o/r\" differ only in letter case",
+        "\"o/r\" is already given",
+    ] {
+        assert!(out.contains(want), "no {want:?} in {out}");
+    }
+    let cfg = parse_build("m39", &text, Path::new("x")).unwrap();
+    assert_eq!(
+        cfg.content_repositories,
+        [("o/r".to_string(), PathBuf::from("/home/builder/Projects/r"))]
+    );
+}
+
 /// The build's alias is checked as it is answered, by the loader's rule.
 #[test]
 fn bad_build_alias_asked_again() {

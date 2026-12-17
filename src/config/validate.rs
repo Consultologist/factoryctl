@@ -37,6 +37,7 @@ pub fn all(raw: &Raw, integration_branch: &str, area_branch: &str) -> Result<(),
     area_ids_unique(raw)?;
     plugins_valid(raw)?;
     check_skills(&raw.guard.skills_refused)?;
+    content_repositories(raw)?;
     deploy_keys(raw)?;
     area_placeholders(raw, area_branch)?;
     title_prefixes(raw)?;
@@ -181,7 +182,8 @@ fn plugins_valid(raw: &Raw) -> Result<(), String> {
 }
 
 /// One name of `[guard] skills_refused`, as Claude Code gives it: `<plugin>:<skill>` or `<skill>`,
-/// each part ASCII letters, digits and `._-` only.
+/// each part ASCII letters, digits and `._-` only. A skill of a folder in the repository has the
+/// folder before the `:`, so `/` may separate parts there, and nowhere else.
 pub fn check_skill(name: &str) -> Result<(), String> {
     let part_ok = |p: &str| {
         !p.is_empty()
@@ -189,13 +191,13 @@ pub fn check_skill(name: &str) -> Result<(), String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     };
     let ok = match name.split_once(':') {
-        Some((plugin, skill)) => part_ok(plugin) && part_ok(skill),
+        Some((plugin, skill)) => plugin.split('/').all(part_ok) && part_ok(skill),
         None => part_ok(name),
     };
     if !ok {
         return Err(format!(
-            "guard.skills_refused: \"{name}\" is not a skill's name; write <plugin>:<skill> or \
-             <skill>, each part letters, digits and . _ - only"
+            "guard.skills_refused: \"{name}\" is not a skill's name; write <plugin>:<skill>, \
+             <folder>/<folder>:<skill> or <skill>, each part letters, digits and . _ - only"
         ));
     }
     Ok(())
@@ -219,6 +221,42 @@ pub fn check_skills(names: &[String]) -> Result<(), String> {
 /// The config key of one field of a content repository, for a message.
 pub fn content_key(repo: &str, field: &str) -> String {
     format!("content_repositories.\"{repo}\".{field}")
+}
+
+/// One `[content_repositories]` entry's name, against the build's repository and the `earlier`
+/// entries: each repository has one entry, so one deploy key. GitHub's names ignore letter case,
+/// so the comparison does too. (The same name in the same letters is for the caller: a TOML table
+/// cannot hold it twice.)
+pub fn check_content_repository<'a>(
+    build_repository: &str,
+    earlier: impl IntoIterator<Item = &'a String>,
+    repo: &str,
+) -> Result<(), String> {
+    if repo.eq_ignore_ascii_case(build_repository) {
+        return Err(format!(
+            "content_repositories.\"{repo}\" is build.repository, the build's own: remove the \
+             entry; its key goes in build.deploy_key"
+        ));
+    }
+    if let Some(other) = earlier
+        .into_iter()
+        .find(|e| *e != repo && e.eq_ignore_ascii_case(repo))
+    {
+        return Err(format!(
+            "content_repositories.\"{repo}\" and \"{other}\" differ only in letter case, so they \
+             are one repository on GitHub: keep one entry"
+        ));
+    }
+    Ok(())
+}
+
+fn content_repositories(raw: &Raw) -> Result<(), String> {
+    let mut earlier: Vec<&String> = Vec::new();
+    for repo in raw.content_repositories.keys() {
+        check_content_repository(&raw.build.repository, earlier.iter().copied(), repo)?;
+        earlier.push(repo);
+    }
+    Ok(())
 }
 
 /// One repository's deploy key: `alias` is a host alias (a valid `ssh-<alias>` credential id), and
