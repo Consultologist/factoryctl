@@ -371,6 +371,7 @@ tool calls inside subagents (*confirmed*).
 | deleting branches (**new, A6**) | `git push` with `--delete`, `-d`, or a `:<branch>` refspec; `--mirror` |
 | pushing to the base branch | `git push` naming the configured base branch (`main`/`master`) |
 | pushing to the integration branch (**new, A6**) | `git push` naming the configured integration branch (it moves only through the gate's merges) |
+| a push whose branches cannot be seen | `git send-pack --stdin`, which reads them from its input |
 | moving branches through the API | `gh api … git/refs` with a method other than GET, one the guard cannot read (`-X "$M"`), or any field flag (`-f`, `-F`, `--field`, `--raw-field`, `--input`) |
 | driving the build (**new, A1**) | `factoryctl run`, `stop`, `stage`, `accept`, `grant`, `add` and `session` (question 17; `stage`: Decided, plan 3c build, 2026-11-24; `add`: Decided (owner, 2026-12-17, 0.3.0), which includes `add-helper`), and opening the session socket |
 | cloud CLIs | `[guard] forbid_commands` (M39: `az`) |

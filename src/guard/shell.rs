@@ -95,6 +95,8 @@ const OPTS: &str = opts!();
 const GIT_OPT: &str = r"\bgit\b[^;&|\n]*\s--";
 /// `git`, then any global options, then the subcommand.
 const GIT: &str = concat!(r"\bgit", opts!());
+/// [`OPTS`] backwards, character by character.
+const OPTS_BACKWARDS: &str = r#"\s+(?:(?:(?:"[^"]*"|'[^']*'|.\\|\S)*(?:"[^"]*"|'[^']*'|.\\|[^\s-])\s+)?(?:"[^"]*"|'[^']*'|.\\|\S)+-\s+)*"#;
 /// The git keys that make a command do something other than it says, in three
 /// classes, each with its own reason (rule 11). Git section and key names are
 /// case-insensitive.
@@ -225,9 +227,12 @@ pub struct ShellRules {
     writes: Regex,
     merge: Regex,
     tag: Regex,
-    /// `git push`, `git send-pack` and `git subtree push`; the arguments run to the end of
-    /// the command.
+    /// `git push`, `git send-pack` and `git subtree push`.
     push: Regex,
+    /// The last word of each, wherever it is.
+    push_word: Regex,
+    /// `push` backwards, from its last word on.
+    push_backwards: Regex,
     /// `git update-ref`.
     update_ref: Regex,
     /// Rule 11, aliases: `-c alias.…`, `git config … alias.…`, push settings
@@ -246,6 +251,8 @@ pub struct ShellRules {
     push_tags: Regex,
     push_force: Regex,
     push_delete: Regex,
+    /// `git send-pack --stdin`.
+    push_stdin: Regex,
     /// The reason and the regex for each base and integration branch.
     branches: Vec<(String, Regex)>,
     api_refs: Regex,
@@ -485,6 +492,10 @@ impl ShellRules {
             ))?,
             tag: re(&format!(r"{GIT}tag\b|\bgh{OPTS}release\b"))?,
             push: re(&format!(r"{GIT}(?:push|send-pack|subtree{OPTS}push)\b"))?,
+            push_word: re(r"\s(?:push|send-pack)\b")?,
+            push_backwards: re(&format!(
+                r"^(?:hsup(?:{OPTS_BACKWARDS}eertbus)?|kcap-dnes){OPTS_BACKWARDS}tig\b"
+            ))?,
             update_ref: re(&format!(r"{GIT}update-ref\b"))?,
             git_aliases: re(&format!(
                 r"{}|\bgh{OPTS}alias{OPTS}(?:set|import)\b",
@@ -509,6 +520,7 @@ impl ShellRules {
             push_delete: re(
                 r#"(?:^|\s)(?:--de[\w-]*|-[A-Za-z0-9]*d[A-Za-z0-9]*(?:[^A-Za-z0-9]|$)|--m[\w-]*|--pru[\w-]*|['"]?:\S)"#,
             )?,
+            push_stdin: re(r"(?:^|\s)--std[\w-]*")?,
             branches,
             api_refs: re(&format!(
                 r"(?s)\bgh{OPTS}api\b.*\bgit/refs\b|\bgit/refs\b.*\bgh{OPTS}api\b"
@@ -539,10 +551,22 @@ impl ShellRules {
     /// The arguments of every `git push` in `cmd`, each cut at the end of its own command.
     /// They are slices, found one at a time: each can be as long as `cmd`, so copies of
     /// them all could use up the memory before the guard's deadline.
+    ///
+    /// An option may take the next word for its value or not, so one `git` can reach several
+    /// pushes (`git --no-pager push --force; git push origin x`), and a search from the `git` on
+    /// finds only one of them. So each `push` is read backwards to a `git` before it.
     fn push_args<'a>(&'a self, cmd: &'a str) -> impl Iterator<Item = &'a str> {
-        self.push
-            .find_iter(cmd)
-            .map(move |m| own_command(cmd.get(m.end()..).unwrap_or_default()))
+        let pushes = if self.push.is_match(cmd) { cmd } else { "" };
+        let backwards: String = pushes.chars().rev().collect();
+        self.push_word
+            .find_iter(pushes)
+            .filter(move |word| {
+                // Backwards, the text before a place is what comes after it.
+                backwards
+                    .get(pushes.len() - word.end()..)
+                    .is_some_and(|before| self.push_backwards.is_match(before))
+            })
+            .map(|word| own_command(pushes.get(word.end()..).unwrap_or_default()))
     }
 }
 
@@ -768,9 +792,15 @@ fn deleting_branches(re: &ShellRules, cmd: &str) -> Option<String> {
         .then(|| "deleting branches is refused".to_string())
 }
 
-/// Rule 7: a push, or `git update-ref`, naming a base or an integration branch.
+/// Rule 7: a push, or `git update-ref`, naming a base or an integration branch, or a push
+/// whose branches come from its input, where no rule sees them.
 /// `update-ref` is read over the whole text (it can take its refs on `--stdin`).
 fn base_and_integration_branches(re: &ShellRules, cmd: &str) -> Option<String> {
+    if re.push_args(cmd).any(|args| re.push_stdin.is_match(args)) {
+        return Some(
+            "--stdin hides which branches are pushed: name them in the command".to_string(),
+        );
+    }
     let update_ref = re.update_ref.is_match(cmd);
     re.branches
         .iter()

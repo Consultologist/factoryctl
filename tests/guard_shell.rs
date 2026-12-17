@@ -1668,6 +1668,45 @@ fn git_send_pack_and_subtree_push_are_pushes() {
         ("git send-pack origin HEAD:m39-area-03", true),
         ("git subtree split --prefix x main", true),
         ("git subtree pull --prefix x origin main", true),
+        // The refs come from its input, where no rule can see them.
+        ("git send-pack --stdin origin", false),
+        ("git send-pack origin --std < /tmp/refs", false),
+    ]);
+}
+
+/// An option before a push may take the push for its value, and go on to a later one.
+#[test]
+fn every_push_on_a_line_is_read() {
+    check_all(&[
+        (
+            "git --no-pager push --force; git push origin m39-area-03",
+            false,
+        ),
+        (
+            "git --no-pager push --force\ngit push origin m39-area-03",
+            false,
+        ),
+        (
+            "git --no-pager push --tags; git push origin m39-area-03",
+            false,
+        ),
+        ("git --no-pager push --force origin push", false),
+        ("git --no-pager push --delete origin push", false),
+        ("git --no-pager push --repo=origin +x push", false),
+        // Between a push that is a value and a last one that is harmless.
+        (
+            "bash -c 'git -c \"a push; b\" push --force; git push origin m39-area-03'",
+            false,
+        ),
+        (
+            "bash -c 'echo \"git --foo\" && git push \"a|b\" --force && echo \" push\"'",
+            false,
+        ),
+        ("git --no-pager push origin x; git push origin y", true),
+        (
+            "git --no-pager log --oneline | cat; git push origin HEAD",
+            true,
+        ),
     ]);
 }
 
