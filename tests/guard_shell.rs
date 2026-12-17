@@ -216,6 +216,33 @@ fn git_options_before_the_subcommand() {
     ]);
 }
 
+/// An option given with its value, before the verb, does not hide it.
+#[test]
+fn factoryctl_options_before_the_verb() {
+    check_all(&[
+        ("factoryctl --color never run background x", false),
+        ("factoryctl --color never stop session x", false),
+        ("factoryctl --color never stage config x", false),
+        ("factoryctl --color never accept config x", false),
+        (
+            "factoryctl --color never grant sessions x 1 --count 2",
+            false,
+        ),
+        ("factoryctl --color never add area x 1", false),
+        ("factoryctl --color never add-helper x lock", false),
+        ("factoryctl --color never session", false),
+        (
+            "/usr/bin/factoryctl --color 'never' run background x",
+            false,
+        ),
+        ("factoryctl --quiet --color never run background x", false),
+        ("factoryctl --color=never run background x", false),
+        ("factoryctl --json list", true),
+        ("factoryctl status m39", true),
+        ("factoryctl --color never status m39", true),
+    ]);
+}
+
 /// Refusals added over the brief's rules; each gets a row.
 #[test]
 fn deliberate_extra_refusals() {
