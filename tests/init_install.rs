@@ -2,9 +2,11 @@ mod common;
 
 use common::FIXTURE;
 use factoryctl::init::config_file;
-use factoryctl::init::install::{Confirm, Installed, Target, diff, install_file, read_input};
+use factoryctl::init::install::{
+    Confirm, Edited, Installed, Target, diff, install_edit, install_file, read_input,
+};
 use std::fs;
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -457,4 +459,88 @@ fn control_characters_are_escaped_over_the_cap_too() {
             assert!(d.contains(glyph), "{glyph}: {d:.200}");
         }
     }
+}
+
+/// Writes `text` to `file` as the question is answered, then answers yes.
+struct WritesThenYes<'a> {
+    file: &'a Path,
+    text: &'a str,
+    answer: Cursor<&'static [u8]>,
+}
+
+impl Read for WritesThenYes<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.answer.read(buf)
+    }
+}
+
+impl BufRead for WritesThenYes<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.answer.position() == 0 {
+            fs::write(self.file, self.text)?;
+        }
+        self.answer.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.answer.consume(n);
+    }
+}
+
+/// A file written by someone else while the question waits is kept, whether it was shown as a
+/// change or as a new file.
+#[test]
+fn a_file_changed_after_it_was_shown_is_kept() {
+    for shown in [Some("old\n"), None] {
+        let env = Env::new();
+        let base = env.base();
+        make_folders(&base);
+        if let Some(old) = shown {
+            fs::write(installed(&base), old).unwrap();
+        }
+        let file = installed(&base);
+        let mut input = WritesThenYes {
+            file: &file,
+            text: "theirs\n",
+            answer: Cursor::new(b"y\n"),
+        };
+        let e = install_file(
+            &env.target(&base),
+            Path::new(REL),
+            "mine\n",
+            None,
+            &mut Confirm::Ask(&mut input),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(e.contains("changed by someone else"), "{e}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "theirs\n");
+        assert_eq!(fs::read_dir(builds(&base)).unwrap().count(), 1);
+    }
+}
+
+/// An edit of a text that is not the installed one is refused before anything is shown: its diff
+/// would undo the other change.
+#[test]
+fn an_edit_of_another_text_is_refused_unasked() {
+    let env = Env::new();
+    let base = env.base();
+    make_folders(&base);
+    fs::write(installed(&base), "theirs\n").unwrap();
+    let mut out = Vec::new();
+    let edited = Edited {
+        old: "read before\n",
+        still: &|| Ok(()),
+    };
+    let e = install_edit(
+        &env.target(&base),
+        Path::new(REL),
+        "mine\n",
+        &edited,
+        &mut Confirm::Ask(&mut Cursor::new(b"y\n")),
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(e.contains("changed by someone else"), "{e}");
+    assert!(out.is_empty());
+    assert_eq!(fs::read_to_string(installed(&base)).unwrap(), "theirs\n");
 }

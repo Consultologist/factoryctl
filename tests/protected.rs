@@ -160,3 +160,30 @@ fn shell_and_repo_matchers_agree() {
     }
     assert_eq!(over, SHELL_OVER_REFUSALS, "the over-refusals are listed");
 }
+
+/// A pattern covers another when it alone matches everything the other does.
+#[test]
+fn covers() {
+    for (one, other, want) in [
+        (".github/", ".github/", true),
+        (".github/", ".github/workflows/", true),
+        (".github/", ".github/workflows/ci.yml", true),
+        (".github/", ".github", true),
+        (".github/", "**/.github/", false),
+        (".github/", ".githubx/", false),
+        (".github/workflows/", ".github/", false),
+        ("**/CLAUDE.md", "CLAUDE.md", true),
+        ("**/CLAUDE.md", "docs/CLAUDE.md", true),
+        ("**/CLAUDE.md", "**/docs/CLAUDE.md", true),
+        // As a folder it holds files the file pattern does not match.
+        ("**/CLAUDE.md", "CLAUDE.md/", false),
+        ("CLAUDE.md", "**/CLAUDE.md", false),
+        ("**/.claude/", "a/.claude/x", true),
+        ("**/.claude/", "**/.claude/x/", true),
+        ("docs/a.md", "docs/a.md", true),
+        ("docs/a.md", "docs/", false),
+    ] {
+        let p = |t| Pattern::parse(t).unwrap();
+        assert_eq!(p(one).covers(&p(other)), want, "{one} covers {other}");
+    }
+}

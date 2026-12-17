@@ -21,11 +21,12 @@ throwaway program that calls `factoryctl::units` and compiles the stub `claude`
 `factoryctl-session-test` from `Dockerfile`, starts it, sets the build up, and checks each row.
 Every row prints `PASS`, `FAIL` or `SKIP` (labelled with the spec's row number, 1 to 12, the item it
 settles, C1 to C5, plan 4a's `doctor` rows, D1 to D9, plan 4b's `init` rows, I1 to I7, plan 4c's
-`setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, or the 0.2.0 plan's one-build rows, O1
-and I0, N0 to N3, L1 to L9, and P1 to P3), and every connection prints the raw
+`setup` rows, S1 to S6, A1 to A5, plan 4d's, X0 to X6, the 0.2.0 plan's one-build rows, O1
+and I0, N0 to N3, L1 to L9, and P1 to P3, or 0.3.0's add rows, E1 to E9), and every connection prints the raw
 lines it received (indented, after `|`).
 
-**Last run: 2026-12-03, on the 0.2.0 release commit, 399 rows pass and 1 skipped (X5's Node; Task
+**Last run: 2026-12-17, with 0.3.0's add rows (E1 to E9, 25 of them), 424 rows pass and 1 skipped
+(X5's Node; row 13 not run). Before it: 2026-12-03, on the 0.2.0 release commit, 399 rows pass and 1 skipped (X5's Node; Task
 15's G1 to G4 included; row 13 not run, it needs the owner's token: with it, Task 13's checks run
 gave 411 passed and 4 skipped, and it is to be run again with `forceRemoteSettingsRefresh` in the
 managed settings), on Ubuntu 26.04 with systemd 259.9 and OpenSSH 10.2p1, and the server's
@@ -381,3 +382,29 @@ area 00's sessions used set so the run ends where the row needs it.
   (44 bytes) and the prompt's rulings paragraph; `session_started` gives `request_bytes` and
   `send_buffer`; `stop abort` written once the session's actions began ends it (`aborted`,
   `stop_abort`, exit 0) and no process of builder is left.
+
+## The add rows (0.3.0: E1 to E9)
+
+After the W rows, `add area`, `add plan` and `add protected` as root at a pseudo-terminal, on m39's
+config turned into one whose owner files the issues and writes the plans (with a comment as its last
+line and no newline after it), put back at the end. The helper is the real one: the privilege drop,
+the run lock in the driver user's runtime folder (lingering on), and `gh` as the driver user, the
+stand-in answering two branches, their trees and the plans' blobs from `fake-gh/add/`. "As it was"
+is the config byte for byte, `root:root` `0644`, alone in its folder.
+
+- **E1** `add area`: the id added and no other byte; the issue, `add plan` and the runbook named.
+- **E2** `add plan`: the entry with the SHA-256 and the commit; GitHub read as the driver user; the
+  same plan again unchanged, the file not written; a changed plan replaced, both hashes shown.
+- **E3** `add protected`: the pattern added, the file that differs between the branches named;
+  `doctor` then reads the config.
+- **E4** refused, the config as it was: the answer `n`, no terminal, a link at the plan's path, a
+  path protected already.
+- **E5** each command as the driver user and as the build user: `must be run as root` and the command
+  to copy.
+- **E6** each command while `flock`, as the driver user, holds the run lock (a driver's stand-in).
+- **E7** `add area` while a session runs with no driver holding the lock.
+- **E8** the helper while the question waits: its uids, gids, groups and (no) capabilities, its
+  descriptors (three pipes and the lock's file), its `/proc` files root's (not dumpable) beside
+  another process of the driver user's, the lock held; then the command killed (`SIGKILL`): the
+  helper ends, the lock is free.
+- **E9** after every command above: no helper left and the lock free.

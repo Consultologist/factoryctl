@@ -145,6 +145,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: InitCommand,
     },
+    /// Add an area, an area's plan or a protected path to a build's config, after showing the change and asking; run as root
+    #[command(subcommand_required = true, arg_required_else_help = true)]
+    Add {
+        #[command(subcommand)]
+        mode: AddMode,
+    },
     /// The child `add` starts as the driver user: it holds the run lock and reads GitHub
     #[command(hide = true)]
     AddHelper {
@@ -191,6 +197,33 @@ pub enum ConfigMode {
     Ask {
         /// The build: its config file's name in /etc/factoryctl/builds, without .toml
         build: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AddMode {
+    /// Add an area at the end of the build's areas, asking first and only while no build runs; it prints what is left to do for the area (run as root)
+    Area {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The new area's id
+        id: String,
+    },
+    /// Pin an area's plan, read from the base branch on GitHub, by its SHA-256, or replace the one it has, asking first and only while no build runs (run as root)
+    Plan {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The area, one of the build's
+        area: String,
+        /// The plan's file on the base branch, relative to the repository's root
+        path: String,
+    },
+    /// Add a path sessions may not change, asking first and only while no build runs; it names the matching files that differ between the base and integration branches (run as root)
+    Protected {
+        /// The build: its config file's name in /etc/factoryctl/builds, without .toml
+        build: String,
+        /// The path, relative to the repository's root: a file, a folder ending in /, or either at any depth after **/
+        pattern: String,
     },
 }
 

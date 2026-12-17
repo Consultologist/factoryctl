@@ -74,6 +74,10 @@ fn table() {
         ("factoryctl grant sessions m39 07 --count 9", false),
         ("factoryctl accept config m39", false),
         ("factoryctl stage config m39", false),
+        ("factoryctl add area x 1", false),
+        ("sudo /usr/bin/factoryctl add plan x 1 p.md", false),
+        ("factoryctl add protected x docs/", false),
+        ("factoryctl add-helper x lock", false),
         (
             "socat - UNIX-CONNECT:/run/factoryctl/session-m39.sock",
             false,

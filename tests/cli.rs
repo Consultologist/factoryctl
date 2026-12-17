@@ -356,6 +356,56 @@ fn init_settings_takes_one_build() {
     }
 }
 
+/// The refusal is the rule, then the command to copy; nothing is read (no such build is said).
+#[test]
+fn add_as_non_root_gives_the_command_to_copy() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    for (args, name) in [
+        (&["add", "area", "fctest", "13"][..], "add area"),
+        (
+            &["add", "plan", "fctest", "13", "docs/p.md"][..],
+            "add plan",
+        ),
+        (
+            &["add", "protected", "fctest", "spec/"][..],
+            "add protected",
+        ),
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!(
+                "factoryctl: error: {name} must be run as root: sudo factoryctl {}\n",
+                args.join(" ")
+            )
+        );
+    }
+}
+
+#[test]
+fn add_usage_errors_exit_2_and_help_says_run_as_root() {
+    for args in [
+        &["add"][..],
+        &["add", "area", "fctest"],
+        &["add", "plan", "fctest", "13"],
+        &["add", "protected", "fctest"],
+        &["add", "protected", "fctest", "a", "b"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    for mode in ["area", "plan", "protected"] {
+        let (ok, help) = help_of(&["add".to_string(), mode.to_string()]);
+        assert!(ok);
+        let first = help.lines().next().unwrap_or("");
+        assert!(first.ends_with("(run as root)"), "{help}");
+    }
+}
+
 /// The command paths of docs/04's command table: `run background`, `init config file`, ...
 fn documented_commands() -> Vec<Vec<String>> {
     let doc = include_str!("../docs/04-commands.md");
@@ -429,7 +479,8 @@ fn who_may_run(name: &str) -> Option<&'static str> {
         | "stop abort" | "stage config" | "grant sessions" | "grant wait" => DRIVER,
         "accept config" => "(run as the driver user, at a terminal when a staged copy exists)",
         "accept comments" => "(run as the driver user, at a terminal, with no driver running)",
-        "init units" | "init credentials" | "init settings" => "(run as root)",
+        "init units" | "init credentials" | "init settings" | "add area" | "add plan"
+        | "add protected" => "(run as root)",
         "init config ask" | "init config file" | "init accounts" => "run as root",
         "status" => "run as the driver user (the GitHub part needs only gh)",
         "rulings" => "run as the driver user (it needs only gh)",

@@ -1409,6 +1409,16 @@ if [ -e $F/rulings/on ]; then
     "POST $R/issues/50/comments") echo '{"id":900}'; exit 0 ;;
     esac
 fi
+# The E rows (0.3.0): the two branches, their trees and the plans' blobs, from $F/add.
+if [ -e $F/add/on ]; then
+    f=
+    case "$m $p" in
+    "GET $R/branches/"*) f=$F/add/branch-${p##*/}.json ;;
+    "GET $R/git/trees/"*"?recursive=1") f=${p##*/}; f=$F/add/tree-${f%%\?*}.json ;;
+    "GET $R/git/blobs/"*) f=$F/add/blob-${p##*/}.json ;;
+    esac
+    if [ -n "$f" ] && [ -e "$f" ]; then cat "$f"; exit 0; fi
+fi
 rules='[{"type":"pull_request","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"required_status_checks","ruleset_id":ID,"parameters":{"required_status_checks":[{"context":"test"}]}},{"type":"non_fast_forward","ruleset_id":ID,"parameters":{}},{"type":"deletion","ruleset_id":ID,"parameters":{}}]'
 case "$m $p" in
 "GET $R") echo '{"full_name":"example/m39"}' ;;
@@ -2652,6 +2662,239 @@ check "R. after the R rows: no process of builder" no_builder_processes
 # The sessions' mount point, made by the unit, is removed as after the N rows.
 as_root 'rm -rf /etc/claude-code'
 set_actions <<<"$DEFAULT_ACTIONS"
+
+# ---------------------------------------------------------------------------------------------
+# E1 to E9 (0.3.0 plan 1, Task 8): `add area`, `add plan` and `add protected` on m39's config, which
+# the section turns into one whose owner files the issues and writes the plans, and puts back at its
+# end. The real helper runs: root's privilege drop, the run lock in the driver user's runtime
+# folder, and gh as the driver user (the stand-in, answering from $F/add). Every row that refuses
+# checks the config's bytes; every command is followed by e_clean (no helper left, the lock free).
+say "== add (E1 to E9)"
+E_CFG=/etc/factoryctl/builds/m39.toml
+E_LOCK=/run/user/$(in_c id -u driver)/factoryctl/m39.lock
+E_COMMIT=c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0
+E_PLAN=docs/plans/area-00.md
+as_root 'set -e; loginctl enable-linger driver
+    for _ in $(seq 1 100); do [ -d /run/user/$(id -u driver) ] && break; sleep 0.1; done
+    cp -p /etc/factoryctl/builds/m39.toml /root/m39.toml.before-add
+    install -d -m 0755 /usr/local/lib/fake-gh/add; touch /usr/local/lib/fake-gh/add/on; rm -f /tmp/fake-gh.log'
+# No newline at the end, and a comment after the table's header: both must stay.
+{
+    in_c cat "$E_CFG" | sed -e 's/^issues_by = .*/issues_by = "owner"/' \
+        -e 's/^plans_by = .*/plans_by = "owner"  # mine\nstop_on_plan_change = true\n\n[areas.plans] # approved/'
+    printf '# the last line, with no newline'
+} >"$WORK/e-before.toml"
+docker exec -i "$NAME" sh -c "cat > $E_CFG" <"$WORK/e-before.toml"
+
+# e_put <name>: a file of the stand-in's answers, from stdin
+e_put() { docker exec -i "$NAME" sh -c "cat > /usr/local/lib/fake-gh/add/$1 && chmod 0644 /usr/local/lib/fake-gh/add/$1"; }
+# e_blob <text>: a blob of that text; prints its git hash
+e_blob() {
+    local sha
+    sha=$(printf '%s' "$1" | git hash-object --stdin)
+    printf '{"encoding":"base64","content":"%s"}\n' "$(printf '%s' "$1" | base64 -w0)" | e_put "blob-$sha.json"
+    printf '%s' "$sha"
+}
+# e_tree <name> <mode> <path> <sha> …: a tree of those files
+e_tree() {
+    local name=$1 sep=
+    shift
+    {
+        printf '{"truncated":false,"tree":['
+        while [ $# -gt 0 ]; do
+            printf '%s{"path":"%s","mode":"%s","type":"blob","sha":"%s"}' "$sep" "$2" "$1" "$3"
+            sep=,
+            shift 3
+        done
+        printf ']}\n'
+    } | e_put "tree-$name.json"
+}
+E_V1='# Area 00, the first plan'
+E_V2='# Area 00, the second plan'
+e_v1=$(e_blob "$E_V1")
+e_v2=$(e_blob "$E_V2")
+e_link=$(e_blob 'area-00.md')
+# e_main <plan's blob>: the base branch, with that plan, a link to it and a file of spec/
+e_main() { e_tree main 100644 "$E_PLAN" "$1" 120000 docs/plans/link.md "$e_link" 100644 spec/frozen.md "$e_v1"; }
+e_main "$e_v1"
+e_tree int 100644 spec/frozen.md "$e_v2"
+for b in main:main m39-build:int; do
+    printf '{"commit":{"sha":"%s","commit":{"tree":{"sha":"%s"}}}}\n' "$E_COMMIT" "${b#*:}" | e_put "branch-${b%%:*}.json"
+done
+
+# e_wait <condition…>: up to 20 s for it to hold
+e_wait() {
+    local _
+    for _ in $(seq 1 100); do
+        "$@" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+e_helper() { in_c pgrep -f '^/usr/bin/factoryctl add-helper ' || true; }
+e_no_helper() { [ -z "$(e_helper)" ]; }
+e_lock_free() { in_c flock -n "$E_LOCK" true; }
+e_lock_held() { ! e_lock_free; }
+e_bytes() { in_c cat "$E_CFG" | cmp -s - "$1"; } # e_bytes <file>: the config is that file, byte for byte
+e_installed() { # e_installed <file>: the same, root's, 0644, and nothing else in its folder
+    e_bytes "$1" && [ "$(in_c stat -c '%U:%G %a' "$E_CFG")" = "root:root 644" ] &&
+        [ "$(in_c ls -A /etc/factoryctl/builds)" = m39.toml ]
+}
+e_no_session() { [ -z "$(in_c systemctl list-units --all --no-legend --plain 'factoryctl-session-m39@*.service')" ]; }
+E_DIRTY=
+e_after() { # e_after <name>: what every command leaves: no helper and a free lock
+    if ! e_no_helper || ! e_lock_free; then E_DIRTY="$E_DIRTY $1"; fi
+    say "   $1 (exit $E_RC):"
+    tr -d '\r' <"$WORK/$1.out" | sed 's/^/   | /'
+}
+E_RC=0
+e_tty() { # e_tty <name> <answer> <args…>: factoryctl add <args> as root at a terminal
+    local name=$1 answer=$2
+    shift 2
+    E_RC=0
+    docker exec -i -w / "$NAME" script -qec "factoryctl add $*" /dev/null <<<"$answer" >"$WORK/$name.out" 2>&1 || E_RC=$?
+    e_after "$name"
+}
+e_plain() { # e_plain <name> <user> <args…>: the same as <user>, without a terminal
+    local name=$1 user=$2
+    shift 2
+    E_RC=0
+    docker exec -i -u "$user" -w / "$NAME" factoryctl add "$@" <<<y >"$WORK/$name.out" 2>&1 || E_RC=$?
+    e_after "$name"
+}
+e_says() { grep -qF -- "$2" "$WORK/$1.out"; } # e_says <name> <text>
+e_refused() { # e_refused <name> <text>: exit 1, saying so, the config as it was ($WORK/e-now.toml)
+    [ "$E_RC" = 1 ] && e_says "$1" "$2" && e_installed "$WORK/e-now.toml"
+}
+in_c chown root:root "$E_CFG"
+in_c chmod 0644 "$E_CFG"
+
+# E1: each command's change, and no other byte.
+sed 's/^ids = .*/ids = ["00", "01", "02"]/' "$WORK/e-before.toml" >"$WORK/e-now.toml"
+e_tty e-area y area m39 02
+e1() { [ "$E_RC" = 0 ] && e_installed "$WORK/e-now.toml" && ! cmp -s "$WORK/e-before.toml" "$WORK/e-now.toml"; }
+check "E1. add area: the id added, every other byte the same, root:root 0644, exit 0" e1
+e1_next() { e_says e-area 'm39, area 02: <subject>' && e_says e-area 'add plan m39 02 <path>' && e_says e-area docs/BUILD-RUNBOOK.md; }
+check "E1. it names the issue, add plan and the runbook" e1_next
+
+e_sum() { printf '%s' "$1" | sha256sum | cut -c1-64; }
+e_entry() { printf '"00" = { path = "%s", sha256 = "%s", commit = "%s" }' "$E_PLAN" "$(e_sum "$1")" "$E_COMMIT"; }
+sed -i "/^\[areas.plans\] # approved\$/a $(e_entry "$E_V1")" "$WORK/e-now.toml"
+e_tty e-plan y plan m39 00 "$E_PLAN"
+e2() { [ "$E_RC" = 0 ] && e_installed "$WORK/e-now.toml" && grep -qF "$(e_sum "$E_V1")" "$WORK/e-now.toml"; }
+check "E2. add plan: the entry with the plan's SHA-256 and the commit, every other byte the same, root:root 0644" e2
+check "E2. GitHub was read by the driver user, and every read answered" \
+    sh -c '[ "$(docker exec "$1" stat -c %U /tmp/fake-gh.log)" = driver ] && ! docker exec "$1" grep -q ^MISS /tmp/fake-gh.log' _ "$NAME"
+e_ino=$(in_c stat -c %i "$E_CFG")
+e_tty e-plan-again y plan m39 00 "$E_PLAN"
+e2_again() { [ "$E_RC" = 0 ] && e_says e-plan-again 'is unchanged' && e_installed "$WORK/e-now.toml" && [ "$(in_c stat -c %i "$E_CFG")" = "$e_ino" ]; }
+check "E2. the same plan again: unchanged, exit 0, the file not written" e2_again
+e_main "$e_v2"
+sed -i "s/^\"00\" = { path.*/$(e_entry "$E_V2" | sed 's/[&/]/\\&/g')/" "$WORK/e-now.toml"
+e_tty e-plan-new y plan m39 00 "$E_PLAN"
+e2_new() { [ "$E_RC" = 0 ] && e_installed "$WORK/e-now.toml" && e_says e-plan-new "old: $E_PLAN, SHA-256 $(e_sum "$E_V1")" && e_says e-plan-new "new: $E_PLAN, SHA-256 $(e_sum "$E_V2")"; }
+check "E2. a changed plan: the old and the new hash shown, only its entry replaced" e2_new
+
+sed -i 's|^extra = \[\]|extra = ["spec/"]|' "$WORK/e-now.toml"
+e_tty e-protected y protected m39 spec/
+e3() { [ "$E_RC" = 0 ] && e_installed "$WORK/e-now.toml" && e_says e-protected '  spec/frozen.md' && e_says e-protected 'expected for a path frozen on m39-build'; }
+check "E3. add protected: the pattern added, every other byte the same, root:root 0644, the differing file named" e3
+# doctor to its end (not into `grep -q`, which would leave it running): it connects to the session
+# service, and the next command is refused while that unit lives.
+in_c factoryctl doctor m39 >"$WORK/e-doctor.out" 2>&1 || true
+check "E3. factoryctl reads the config the three commands left (doctor m39: ✓ config)" grep -q "^✓ config" "$WORK/e-doctor.out"
+e_wait e_no_session || fail "E3. doctor's session unit did not end"
+
+# E4: refused with the config as it was.
+e_tty e-no n area m39 03
+check "E4. the answer n: exit 1, not written" e_refused e-no 'was not written'
+e_plain e-no-tty root area m39 03
+check "E4. without a terminal (y on its standard input): exit 1, not written" e_refused e-no-tty 'no terminal to ask at'
+e_tty e-link y plan m39 01 docs/plans/link.md
+check "E4. a link at the plan's path: refused" e_refused e-link 'is a symbolic link on main'
+e_tty e-covered y protected m39 .github/workflows/
+check "E4. a path protected already: refused" e_refused e-covered 'is already protected by ".github/"'
+
+# E5: as anyone but root, each command with the line to copy.
+for u in driver builder; do
+    e5=yes
+    for args in "area m39 03" "plan m39 01 $E_PLAN" "protected m39 other/"; do
+        # shellcheck disable=SC2086 # the arguments are words
+        e_plain "e-as-$u" "$u" $args
+        e_refused "e-as-$u" "add ${args%% *} must be run as root: sudo factoryctl add $args" || e5=no
+    done
+    check "E5. each add command as $u: exit 1, 'must be run as root' and the command to copy, the config as it was" [ "$e5" = yes ]
+done
+
+# E6: while a stand-in for a driver holds the run lock.
+docker exec -d -u driver "$NAME" flock -F "$E_LOCK" sleep 300
+e_wait e_lock_held || fail "E6. the stand-in never took the lock"
+for args in "area m39 03" "plan m39 01 $E_PLAN" "protected m39 other/"; do
+    E_RC=0
+    docker exec -i -w / "$NAME" script -qec "factoryctl add $args" /dev/null <<<y >"$WORK/e-locked.out" 2>&1 || E_RC=$?
+    check "E6. add ${args%% *} while the run lock is held: refused, the config as it was" e_refused e-locked 'a driver of build m39 is running'
+done
+say "   e-locked:"
+tr -d '\r' <"$WORK/e-locked.out" | sed 's/^/   | /'
+in_c pkill -u driver -x sleep || true
+e_wait e_lock_free || fail "E6. the lock was not free after the stand-in"
+
+# E7: while a session runs with no driver holding the lock.
+set_actions <<<'touch "$HOME/Projects/.e-session"; sleep 120'
+as_root 'rm -f /home/builder/Projects/.e-session'
+docker exec -d -u driver "$NAME" sh -c "printf 'session m39 00\n' | exec timeout 100 socat -t 0.1 -,ignoreeof UNIX-CONNECT:$SOCK"
+e_wait in_c test -e /home/builder/Projects/.e-session || fail "E7. the session never ran"
+e_tty e-session y area m39 03
+check "E7. while a session runs: refused, its unit named, the config as it was" e_refused e-session '(factoryctl-session-m39@'
+in_c pkill -u driver -x socat || true
+e_wait e_no_session || fail "E7. the session did not end"
+as_root 'rm -f /home/builder/Projects/.e-session'
+set_actions <<<"$DEFAULT_ACTIONS"
+
+# E8: the helper, while the question waits (standard input held open), then root's side killed.
+docker exec -d -w / "$NAME" sh -c 'sleep 301 | script -qfec "factoryctl add area m39 03" /tmp/e8.out >/dev/null 2>&1'
+e_asked() { in_c grep -qF '[y/N]' /tmp/e8.out 2>/dev/null; }
+e_wait e_asked || fail "E8. the question was never asked"
+e_pid=$(e_helper)
+say "   the helper's pid: ${e_pid:-none}"
+e_status=$(in_c grep -E '^(Uid|Gid|Groups|CapPrm|CapEff):' "/proc/${e_pid:-none}/status" 2>&1 | tr -s '\t ' ' ' || true)
+e_fds=$(in_c sh -c "for f in /proc/${e_pid:-none}/fd/*; do echo \"\${f##*/} \$(readlink \$f)\"; done" 2>&1 || true)
+e_owner=$(in_c stat -c %U "/proc/${e_pid:-none}/status" 2>&1 || true)
+printf '%s\n' "$e_status" "$e_fds" "its /proc files are $e_owner's" | sed 's/^/   | /'
+e8_ids() {
+    local u g
+    u=$(in_c id -u driver)
+    g=$(in_c id -g driver)
+    grep -qx "Uid: $u $u $u $u" <<<"$e_status" && grep -qx "Gid: $g $g $g $g" <<<"$e_status" &&
+        [ "$(grep '^Groups:' <<<"$e_status" | cut -d: -f2 | xargs -n1 | sort | xargs)" = "$(in_c id -G driver | xargs -n1 | sort | xargs)" ] &&
+        grep -qx 'CapPrm: 0000000000000000' <<<"$e_status" && grep -qx 'CapEff: 0000000000000000' <<<"$e_status"
+}
+check "E8. the helper's uids, gids and groups are the driver user's, and it has no capability" e8_ids
+e8_fds() {
+    [ "$(grep -cE '^[012] pipe:' <<<"$e_fds")" = 3 ] && grep -qE "^[0-9]+ $E_LOCK\$" <<<"$e_fds" &&
+        ! grep -vE "^[012] pipe:|^[0-9]+ $E_LOCK\$" <<<"$e_fds" | grep -q .
+}
+check "E8. it holds its three pipes and the lock's file, and no other descriptor" e8_fds
+docker exec -d -u driver "$NAME" sleep 302
+e_wait in_c pgrep -u driver -x sleep >/dev/null || true
+e_control=$(in_c sh -c 'stat -c %U "/proc/$(pgrep -u driver -x sleep)/status"' 2>&1 || true)
+in_c pkill -u driver -x sleep || true
+e8_dump() { [ "$e_owner" = root ] && [ "$e_control" = driver ] && ! as_driver "ls /proc/$e_pid/fd" >/dev/null 2>&1; }
+check "E8. it is not dumpable: its /proc files are root's (another process of the driver user's: $e_control's)" e8_dump
+check "E8. the run lock is held while the question waits" e_lock_held
+in_c pkill -KILL -u root -x factoryctl || true
+e_wait e_no_helper || true
+check "E8. the command killed while it asks: the helper ends, the lock is free, the config is as it was" \
+    sh -c 'exit "$1"' _ "$(if e_no_helper && e_lock_free && e_installed "$WORK/e-now.toml"; then echo 0; else echo 1; fi)"
+in_c pkill -f 'sleep 301' || true
+
+check "E9. after every command above, done or refused: no helper left and the run lock free (not so after:${E_DIRTY:- none})" [ -z "$E_DIRTY" ]
+
+as_root 'cp -p /root/m39.toml.before-add /etc/factoryctl/builds/m39.toml
+    rm -rf /root/m39.toml.before-add /usr/local/lib/fake-gh/add /tmp/e8.out /tmp/fake-gh.log; loginctl disable-linger driver'
+for _ in $(seq 1 30); do no_builder_processes && break; sleep 0.5; done
+check "E. after the E rows: no process of builder" no_builder_processes
+as_root 'rm -rf /etc/claude-code'
 
 # ---------------------------------------------------------------------------------------------
 # Plan 4b, Task 8: the `init` subcommands as root and as others (I rows). Each row's build is a

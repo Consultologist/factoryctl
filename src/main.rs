@@ -10,11 +10,11 @@
 )]
 use clap::{CommandFactory, Parser};
 use factoryctl::cli::{
-    AcceptMode, Cli, Command, ConfigMode, GrantMode, HelperAsk, InitCommand, LogMode, RunMode,
-    StageMode, StopMode, WatchMode,
+    AcceptMode, AddMode, Cli, Command, ConfigMode, GrantMode, HelperAsk, InitCommand, LogMode,
+    RunMode, StageMode, StopMode, WatchMode,
 };
 use factoryctl::commands::{
-    self, Env, Style, accept, add_helper, grant, list, log, rulings, run, stage, status, stop,
+    self, Env, Style, accept, add, add_helper, grant, list, log, rulings, run, stage, status, stop,
     stop::StopCmd, watch,
 };
 use factoryctl::doctor::sys::BoundedGh;
@@ -52,6 +52,16 @@ fn main() -> ExitCode {
     let result: Result<(), String> = match cli.command {
         // Unreachable in practice: a guard command line is handled above, before clap.
         Some(Command::Guard) => return factoryctl::guard::guard_main(),
+        Some(Command::Add { mode }) => {
+            let cmd = match mode {
+                AddMode::Area { build, id } => add::AddCommand::Area { build, id },
+                AddMode::Plan { build, area, path } => add::AddCommand::Plan { build, area, path },
+                AddMode::Protected { build, pattern } => {
+                    add::AddCommand::Protected { build, pattern }
+                }
+            };
+            return add::add_main(cmd, choice);
+        }
         Some(Command::AddHelper { build, ask }) => {
             let ask = match ask {
                 HelperAsk::Lock => add_helper::Ask::Lock,

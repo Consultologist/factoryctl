@@ -40,6 +40,12 @@ fn every_subcommand_has_a_page() {
     }
     assert!(names.contains(&"factoryctl-stop-abort.1".to_string()));
     assert!(names.contains(&"factoryctl-init-config.1".to_string()));
+    for mode in ["area", "plan", "protected"] {
+        assert!(
+            names.contains(&format!("factoryctl-add-{mode}.1")),
+            "{mode}"
+        );
+    }
     // `stop session` is a real mode, so only the top-level names are checked.
     for hidden in ["factoryctl-session.1", "factoryctl-guard.1"] {
         assert!(!names.contains(&hidden.to_string()), "{hidden}");
