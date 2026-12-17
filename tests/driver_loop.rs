@@ -552,6 +552,18 @@ fn run(
     parts: &Parts,
     from: Option<&str>,
 ) -> RunEnd {
+    run_with_tamper(w, gh, starter, parts, &parts.tamper, from)
+}
+
+/// [`run`] with this tamper check, not the parts' own.
+fn run_with_tamper(
+    w: &World,
+    gh: FakeGh,
+    starter: &dyn SessionStarter,
+    parts: &Parts,
+    tamper: &dyn Tamper,
+    from: Option<&str>,
+) -> RunEnd {
     let log = EventLog::open(&w.paths, &w.cfg.name, w.clock.now()).unwrap();
     let sessions = Cell::new(0);
     let staged = Staged {
@@ -569,7 +581,7 @@ fn run(
         starter: &starter,
         notifier: &parts.notifier,
         probe: &parts.probe,
-        tamper: &parts.tamper,
+        tamper,
         cfg: &w.cfg,
         protected: &w.protected,
         paths: &w.paths,
@@ -2151,8 +2163,9 @@ fn unreachable_socket_retried_once() {
     assert_eq!(starter.calls().len(), 2);
     assert_eq!(w.clock.sleeps(), [MINUTE]);
     assert_eq!(used(&w, "07"), 1);
-    // Before each try, and the login check after the session (0.2.0, Task 15).
-    assert_eq!(parts.probe.0.calls(), 3);
+    // Before and after the update of each try, and the login check after the session (0.2.0,
+    // Task 15).
+    assert_eq!(parts.probe.0.calls(), 5);
     assert_eq!(parts.tamper.0.calls(), 2);
     let ended: Vec<String> = names(&w)
         .into_iter()
@@ -2200,7 +2213,7 @@ fn unreachable_socket_rechecks_before_the_retry() {
     starter.push_session_err("cannot write the session log");
     let parts = Parts {
         probe: FakeProbe(
-            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![Ok(vec![]), Ok(vec![]), Ok(vec![4242])]),
             Scripted::new(vec![]),
             Scripted::new(vec![]),
         ),
@@ -7494,7 +7507,7 @@ fn settings_not_loaded_keeps_the_process_check() {
     starter.push(18, 1, &settings_not_loaded());
     let parts = Parts {
         probe: FakeProbe(
-            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+            Scripted::new(vec![Ok(vec![]), Ok(vec![]), Ok(vec![4242])]),
             Scripted::new(vec![]),
             Scripted::new(vec![]),
         ),
@@ -7730,7 +7743,12 @@ fn moves_are_logged_whatever_the_check_says() {
         assert_eq!(got, end(3, RunEndReason::Owner));
         let (reason, detail) = owner_event(&w);
         assert_eq!(reason, OwnerReason::Tamper);
-        assert_eq!(detail, "CLAUDE.md differs from main on GitHub");
+        // The detail names the checkout, as the advice says.
+        let want_detail = format!(
+            "{}: CLAUDE.md differs from main on GitHub",
+            w.cfg.checkout.display()
+        );
+        assert_eq!(detail, want_detail);
         assert_eq!(count_of(&w, "checkout_updated"), want);
         assert_no_session(&w, &starter, "tamper");
     }
@@ -7793,27 +7811,38 @@ fn failed_update_of_a_current_checkout_starts_the_session() {
     }
 }
 
-/// An update without an answer may still be at work: with a process of the build user running,
-/// the checkout could move after the check, so no session starts on it.
+/// The answer is the build user's side's own word, so after every update, whatever it says, the
+/// processes are looked at again before the tamper check: one found could change the checkout
+/// during it.
 #[test]
-fn unanswered_update_still_running_stops() {
-    let (w, gh) = one_session();
-    let starter = FakeStarter::new();
-    starter.push_update(Err("no answer within 600 seconds".into()));
-    let parts = Parts {
-        probe: FakeProbe(
-            Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
-            Scripted::new(vec![]),
-            Scripted::new(vec![]),
-        ),
-        ..Parts::good()
-    };
-    let got = run(&w, gh, &starter, &parts, None);
-    assert_eq!(got, end(3, RunEndReason::Owner));
-    let (reason, detail) = owner_event(&w);
-    assert_eq!(reason, OwnerReason::StrayProcess);
-    assert!(detail.contains("4242"), "{detail}");
-    assert_no_session(&w, &starter, "still running");
+fn process_after_the_update_stops() {
+    let rows: Vec<(&str, Result<Updated, String>)> = vec![
+        ("current", Ok(Updated::Current)),
+        ("moved", Ok(moved())),
+        ("fetch failed", Ok(Updated::FetchFailed("down".into()))),
+        ("not moved", Ok(Updated::NotMoved("dirty".into()))),
+        ("no answer", Err("no answer within 600 seconds".into())),
+    ];
+    for (name, answer) in rows {
+        let (w, gh) = one_session();
+        let starter = FakeStarter::new();
+        starter.push_update(answer);
+        let parts = Parts {
+            probe: FakeProbe(
+                Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+                Scripted::new(vec![]),
+                Scripted::new(vec![]),
+            ),
+            ..Parts::good()
+        };
+        let got = run(&w, gh, &starter, &parts, None);
+        assert_eq!(got, end(3, RunEndReason::Owner), "{name}");
+        let (reason, detail) = owner_event(&w);
+        assert_eq!(reason, OwnerReason::StrayProcess, "{name}");
+        assert!(detail.contains("4242"), "{name}: {detail}");
+        assert_eq!(parts.tamper.0.calls(), 0, "{name}");
+        assert_no_session(&w, &starter, name);
+    }
 }
 
 /// The update failed and the checkout is behind: three tries a minute apart, each after the
@@ -8140,7 +8169,7 @@ fn every_update_comes_after_the_process_check() {
         starter.push_update(first);
         let parts = Parts {
             probe: FakeProbe(
-                Scripted::new(vec![Ok(vec![]), Ok(vec![4242])]),
+                Scripted::new(vec![Ok(vec![]), Ok(vec![]), Ok(vec![4242])]),
                 Scripted::new(vec![]),
                 Scripted::new(vec![]),
             ),
@@ -8182,4 +8211,191 @@ fn session_retry_updates_and_checks_again() {
     assert_eq!(got, end(3, RunEndReason::Owner));
     assert_eq!(owner_event(&w).0, OwnerReason::SeveralBuilds);
     assert_eq!(starter.calls().len(), 1);
+}
+
+/// A tamper check that never reaches GitHub, with `on` called at its `at`-th call (from 1).
+struct DownTamper<'a> {
+    passes: usize,
+    at: usize,
+    calls: Cell<usize>,
+    on: &'a dyn Fn(),
+}
+
+impl Tamper for DownTamper<'_> {
+    fn check(&self) -> Result<Checked, TamperFailure> {
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == self.at {
+            (self.on)();
+        }
+        if self.calls.get() <= self.passes {
+            return Ok(current(&[]));
+        }
+        Err(TamperFailure::Unreachable("down".into()))
+    }
+}
+
+/// A stop during the last try of the check is obeyed before GitHub's wait: nothing is charged,
+/// no waiting is told, and a used-up cap does not hide it. The same in the retry of a session.
+#[test]
+fn stop_during_the_last_check_before_the_wait() {
+    let stops = [
+        (Some(Interrupt::Abort), end(0, RunEndReason::StopAbort)),
+        (Some(Interrupt::Signal), end(1, RunEndReason::Interrupted)),
+        (None, end(0, RunEndReason::StopSession)),
+    ];
+    for (stop, want) in stops {
+        for (used_up, retry) in [(false, false), (true, false), (false, true)] {
+            let name = format!("{stop:?}, used up {used_up}, retry {retry}");
+            let (mut w, gh) = one_session();
+            w.cfg.sessions.limit_wait_hours = 1;
+            // With a minute left a session may still start, but no wait fits.
+            let charged = if used_up { 59 } else { 0 };
+            Counts::update(&w.paths, |c| {
+                c.charge_wait("07", charged);
+                Ok::<_, factoryctl::state::StateError>(())
+            })
+            .unwrap();
+            let starter = FakeStarter::new();
+            if retry {
+                starter.push_session_err("cannot connect: refused");
+            }
+            let on = || match stop {
+                Some(i) => {
+                    if i == Interrupt::Abort {
+                        write_stop(&w.paths, StopMode::Abort).unwrap();
+                    }
+                    w.clock.interrupt.set(Some(i));
+                    w.clock.interrupt_now.set(true);
+                }
+                None => write_stop(&w.paths, StopMode::Session).unwrap(),
+            };
+            let passes = usize::from(retry);
+            let tamper = DownTamper {
+                passes,
+                at: passes + 3,
+                calls: Cell::new(0),
+                on: &on,
+            };
+            let parts = Parts::good();
+            let got = run_with_tamper(&w, gh, &starter, &parts, &tamper, None);
+            assert_eq!(got, want, "{name}");
+            assert_eq!(tamper.calls.get(), passes + 3, "{name}");
+            assert!(waits(&w).is_empty(), "{name}");
+            assert_eq!(read_stop(&w.paths).unwrap(), None, "{name}");
+            let left = Counts::load(&w.paths).unwrap().wait_left("07", 1);
+            assert_eq!(left, 60 - u64::from(charged), "{name}");
+            assert_eq!(used(&w, "07"), u32::from(retry), "{name}");
+        }
+    }
+}
+
+/// A move is logged even when what came of the accept request stops the run.
+#[test]
+fn move_logged_beside_a_foreign_accept() {
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update_run(Ok(UpdateRun {
+        accepted: accepted(NONCE, ".claude/settings.json"),
+        answer: Ok(moved()),
+    }));
+    let got = run(&w, gh, &starter, &Parts::good(), None);
+    assert_eq!(got, end(3, RunEndReason::Owner));
+    assert_eq!(owner_event(&w).0, OwnerReason::Config);
+    assert_eq!(count_of(&w, "checkout_updated"), 1);
+    assert_no_session(&w, &starter, "a foreign accept");
+}
+
+/// Ruling R10: an update that cannot connect withdraws a pending accept request at the first
+/// try, once.
+#[test]
+fn unreachable_update_withdraws_the_accept_request() {
+    let (w, gh) = one_session();
+    write_accept_request(&w.paths);
+    let starter = FakeStarter::new();
+    starter.push_update_run(Err(StartError::NotConnected("refused".into())));
+    starter.push_session(exited(0), &[]);
+    let parts = Parts::good();
+    let pending = RefCell::new(Vec::new());
+    let on = |_| pending.borrow_mut().push(w.paths.accept_config().exists());
+    let hooked = AtUpdate {
+        inner: &starter,
+        on: &on,
+    };
+    run(&w, gh, &hooked, &parts, None);
+    assert_eq!(*pending.borrow(), [true, false]);
+    assert_withdrawal_notified(&w, &parts, "unreachable");
+    assert_eq!(session_logs(&w).matches("withdrawn").count(), 1);
+    assert_eq!(starter.calls().len(), 1);
+}
+
+/// Ruling R12: what the service said is marked as its own unverified word in every detail and
+/// notice, on one line, cut to 200 characters, with no login of an address in it; the fixed part
+/// stands outside it.
+#[test]
+fn the_service_s_words_are_marked_and_cut() {
+    const SECRET: &str = "XYZZYSECRET";
+    let words = format!(
+        "cannot read https://bot:{SECRET}@example.com/x?token={SECRET}\nfactoryctl: {}THE-END",
+        "a".repeat(400)
+    );
+    let rows: Vec<(&str, Result<Updated, String>, &str, &str)> = vec![
+        (
+            "fetch failed",
+            Ok(Updated::FetchFailed(words.clone())),
+            "session_wait_started",
+            "the update's fetch failed; the service said: ",
+        ),
+        (
+            "no answer",
+            Err(words.clone()),
+            "session_wait_started",
+            "the update gave no answer; the service said: ",
+        ),
+        (
+            "not moved",
+            Ok(Updated::NotMoved(words.clone())),
+            "stopped_for_owner",
+            "the update did not move it; the service said: ",
+        ),
+    ];
+    for (name, answer, event, fixed) in rows {
+        let (mut w, gh) = one_session();
+        w.cfg.sessions.limit_wait_hours = 1;
+        let starter = FakeStarter::new();
+        for _ in 0..6 {
+            starter.push_update(answer.clone());
+        }
+        let parts = parts_with(vec![behind()]);
+        run(&w, gh, &starter, &parts, None);
+        let detail = events(&w)
+            .iter()
+            .map(|e| serde_json::to_value(&e.event).unwrap())
+            .find(|v| v["event"] == event)
+            .map(|v| v["detail"].as_str().unwrap().to_string())
+            .unwrap();
+        let (_, rest) = detail.split_once(fixed).expect(&detail);
+        let (said, _) = rest.split_once(" (unverified)").expect(&detail);
+        assert!(said.starts_with("cannot read https://"), "{name}: {said}");
+        assert!(said.contains("@example.com/x"), "{name}: {said}");
+        assert_eq!(said.chars().count(), 200, "{name}: {said}");
+        let log = std::fs::read_to_string(w.paths.driver_log()).unwrap();
+        let sent = format!("{:?}", parts.notifier.sent.lock().unwrap());
+        for (what, text) in [("log", &log), ("notices", &sent)] {
+            assert!(!text.contains(SECRET), "{name}, {what}: {text}");
+            assert!(!text.contains("THE-END"), "{name}, {what}: {text}");
+        }
+        assert!(!detail.contains('\n'), "{name}: {detail}");
+    }
+    // The whole text is in the log of the session that starts anyway, on one line.
+    let (w, gh) = one_session();
+    let starter = FakeStarter::new();
+    starter.push_update(Ok(Updated::FetchFailed(words)));
+    starter.push_session(exited(0), &[]);
+    run(&w, gh, &starter, &Parts::good(), None);
+    let logs = session_logs(&w);
+    let line = logs.lines().find(|l| l.contains("THE-END")).unwrap();
+    assert!(
+        line.starts_with("factoryctl-driver: ") && line.contains("(unverified)"),
+        "{line}"
+    );
 }

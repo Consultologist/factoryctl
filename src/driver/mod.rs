@@ -11,6 +11,7 @@ mod preflight;
 mod probe;
 pub mod signals;
 mod watch;
+mod words;
 
 pub use area::{Next, area_pass};
 pub use failed::{QUICK, failed_checks, fallback_minutes, reset_wait};
@@ -1553,9 +1554,9 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
 
 /// The order before every session (0.3.0, #72): no user manager of the build user, the installed
 /// Claude Code, no process of the build user, the update of the checkout (its accept request
-/// spent, a note of that going to `log`), the tamper check. A session starts only when the check
-/// passes; what the update answered is the build user's side's own word, so it decides only
-/// whether to try again and what is logged.
+/// spent, a note of that going to `log`), again no process, the tamper check. A session starts
+/// only when the check passes; what the update answered is the build user's side's own word, so
+/// it decides only whether to try again and what is logged.
 ///
 /// Every other try starts at the process check, since a git of an update the driver gave up on
 /// may still run:
@@ -1566,8 +1567,8 @@ fn claude_version_ok(d: &Driver) -> Result<(), String> {
 ///   in between), then `tamper`;
 /// - the session socket cannot be reached: once more a minute later, then `config`.
 ///
-/// An interrupt and the stop file are obeyed after each update and each wait. Nothing here is
-/// counted as a session.
+/// An interrupt and the stop file are obeyed after each update, after each minute's wait and before
+/// the capped one. Nothing here is counted as a session.
 fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
     // No user manager of the build user (0.2.0, Task 17): a login or lingering since the last
     // session stops the driver for the owner, before the version and the processes.
@@ -1595,7 +1596,22 @@ fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
         let sent = d.starter.update(&d.cfg.name, &watch, &|| now_text(d));
         // Any accept request is spent by the call that just returned, as after a session.
         let accepted = sent.as_ref().ok().and_then(|r| r.accepted.clone());
-        if let Err(e) = spend_request(d, log, accepted)? {
+        let spent = spend_request(d, log, accepted)?;
+        // Logged whatever stops the run next.
+        if let Ok(UpdateRun {
+            answer: Ok(Updated::Moved { from, to }),
+            ..
+        }) = &sent
+        {
+            emit(
+                d,
+                Event::CheckoutUpdated {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            )?;
+        }
+        if let Err(e) = spent {
             return Ok(Err(Before::Owner(OwnerReason::Config, e)));
         }
         let answer = match sent {
@@ -1626,36 +1642,33 @@ fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
             }
         };
         unreached = false;
-        if let Ok(Updated::Moved { from, to }) = &answer {
-            emit(
-                d,
-                Event::CheckoutUpdated {
-                    from: from.clone(),
-                    to: to.clone(),
-                },
-            )?;
-        }
         if let Some(stop) = stop_before(d, None) {
             return Ok(Err(stop));
         }
-        // Without an answer, the update may still be at work, and could move the checkout after
-        // the check: looked at before it, so nothing seen means nothing moves during it.
-        let still_running = answer.is_err().then(|| no_processes(d).err()).flatten();
-        let not_updated = not_updated(&answer);
-        let (why, waits) = match d.tamper.check() {
+        // Whatever the answer says (a session's leftover process could have written it): an
+        // update that ended leaves no process, and one still running could change the checkout
+        // during the check.
+        if let Err(stop) = no_processes(d) {
+            return Ok(Err(stop));
+        }
+        let failed = not_updated(&answer);
+        let checked = d.tamper.check();
+        if let (Some(f), false) = (&failed, matches!(checked, Ok(Checked::Current { .. }))) {
+            eprintln!("factoryctl: {}", f.in_full());
+        }
+        let not_updated = failed.as_ref().map(NotUpdated::shown);
+        let (why, waits) = match checked {
             Ok(Checked::Current { links }) => {
-                return Ok(match still_running {
-                    Some(stop) => Err(stop),
-                    None => Ok(Ready {
-                        folder_links: links,
-                        not_updated: not_updated.map(|why| {
-                            format!(
-                                "factoryctl-driver: {why}; the tamper check passed, so the \
-                                 session starts on the checkout as it is"
-                            )
-                        }),
+                return Ok(Ok(Ready {
+                    folder_links: links,
+                    not_updated: failed.map(|f| {
+                        format!(
+                            "factoryctl-driver: {}; the tamper check passed, so the session \
+                             starts on the checkout as it is",
+                            f.in_full()
+                        )
                     }),
-                });
+                }));
             }
             Ok(Checked::Behind { head, .. }) => {
                 let behind = format!(
@@ -1684,7 +1697,7 @@ fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
                 }
             }
             Err(TamperFailure::Problems(problems)) => {
-                let mut detail = problems.join("; ");
+                let mut detail = format!("{}: {}", d.cfg.checkout.display(), problems.join("; "));
                 if let Some(why) = not_updated {
                     detail = format!("{detail}; {why}");
                 }
@@ -1697,11 +1710,11 @@ fn before_session(d: &Driver, log: &Path) -> Step<Result<Ready, Before>> {
         tries += 1;
         if tries >= GITHUB_TRIES {
             let why = format!("{why} ({tries} tries)");
-            return Ok(Err(if waits {
-                Before::Outage(why)
-            } else {
-                Before::Owner(OwnerReason::GithubError, why)
-            }));
+            if !waits {
+                return Ok(Err(Before::Owner(OwnerReason::GithubError, why)));
+            }
+            // A stop that came during the check: before the wait is charged and told.
+            return Ok(Err(stop_before(d, None).unwrap_or(Before::Outage(why))));
         }
         if let Some(stop) = stop_before(d, Some(RETRY)) {
             return Ok(Err(stop));
@@ -1723,15 +1736,37 @@ fn no_processes(d: &Driver) -> Result<(), Before> {
     Err(Before::Owner(OwnerReason::StrayProcess, why))
 }
 
-/// Why the update did not bring the checkout up to date, as its answer (or the lack of one)
-/// says: a hint. `None` after one that worked.
-fn not_updated(answer: &Result<Updated, String>) -> Option<String> {
-    match answer {
-        Ok(Updated::Moved { .. } | Updated::Current) => None,
-        Ok(Updated::FetchFailed(why)) => Some(format!("the update's fetch failed: {why}")),
-        Ok(Updated::NotMoved(why)) => Some(format!("the update did not move it: {why}")),
-        Err(why) => Some(format!("the update gave no answer: {why}")),
+/// Why the update did not bring the checkout up to date: what it did not do, and the service's
+/// own words for why, a hint ([`words`]).
+struct NotUpdated {
+    what: &'static str,
+    words: String,
+}
+
+impl NotUpdated {
+    /// For an event, a notice or a stop's detail.
+    fn shown(&self) -> String {
+        format!("{}; {}", self.what, words::said(&self.words))
     }
+
+    /// For a session's log and the driver's own output.
+    fn in_full(&self) -> String {
+        format!("{}; {}", self.what, words::said_in_full(&self.words))
+    }
+}
+
+/// `None` after an update that worked.
+fn not_updated(answer: &Result<Updated, String>) -> Option<NotUpdated> {
+    let (what, words) = match answer {
+        Ok(Updated::Moved { .. } | Updated::Current) => return None,
+        Ok(Updated::FetchFailed(why)) => ("the update's fetch failed", why),
+        Ok(Updated::NotMoved(why)) => ("the update did not move it", why),
+        Err(why) => ("the update gave no answer", why),
+    };
+    Some(NotUpdated {
+        what,
+        words: words.clone(),
+    })
 }
 
 fn not_read(why: &str) -> String {
