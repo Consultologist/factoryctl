@@ -300,6 +300,12 @@ impl ShellRules {
             .into_iter()
             .find_map(|text| redirect_targets(self, text))
             .or_else(|| {
+                careful
+                    .targets()
+                    .chain(blunt.targets())
+                    .find_map(|target| protected_target(self, &target))
+            })
+            .or_else(|| {
                 rules
                     .iter()
                     .find_map(|rule| texts.iter().find_map(|text| rule(self, text)))
@@ -552,26 +558,38 @@ fn own_command(rest: &str) -> &str {
 
 /// Rule 1: a redirection (`>`, `>>`, `>|`, `&>`, `&>>`, `N>`, `N>>`) whose target
 /// is a protected path, the Claude config or the runtime folder. The targets are read again with
-/// the line continuations removed, which can stand before one and inside it.
+/// the line continuations removed, which can stand before one and inside it. These end at the first
+/// blank or bracket, also of an expansion; [`Reading::targets`] has those whole.
 fn redirect_targets(re: &ShellRules, cmd: &str) -> Option<String> {
     let joined = cmd.replace("\\\n", "");
     [cmd, &joined]
         .into_iter()
         .flat_map(targets)
-        .find(|t| re.protected_in(t).is_some() || re.run_dir.is_match(t))
-        .map(|t| format!("{} is a protected path", short(&t)))
+        .find_map(|target| protected_target(re, &target))
 }
 
-/// `target` for a reason: its first line, at most 100 characters of it, and `…` where more follows.
-/// A stray quote can make a target of the rest of the command.
-fn short(target: &str) -> String {
+/// The reason to refuse writing to `target`. It shows the target's first line, at most 100
+/// characters of it, and `…` where more follows: a stray quote can make a target of the rest of
+/// the command. Where that does not show the protected path, the reason names it.
+fn protected_target(re: &ShellRules, target: &str) -> Option<String> {
+    let protected = |text: &str| {
+        re.protected_in(text)
+            .or_else(|| re.run_dir.is_match(text).then(|| RUN_DIR.to_string()))
+    };
+    let path = protected(target)?;
     let target = target.trim();
     let line = target.lines().next().unwrap_or_default();
-    let mut shown: String = line.chars().take(100).collect();
-    if shown.len() < target.len() {
-        shown.push('…');
-    }
-    shown
+    let shown: String = line.chars().take(100).collect();
+    let more = if shown.len() < target.len() {
+        "…"
+    } else {
+        ""
+    };
+    Some(if protected(&shown).is_some() {
+        format!("{shown}{more} is a protected path")
+    } else {
+        format!("{shown}{more} names a protected path: {path}")
+    })
 }
 
 /// The target words of every file redirection in `cmd`, quotes and escapes removed.

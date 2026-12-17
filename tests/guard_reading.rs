@@ -322,6 +322,25 @@ fn a_whole_word_has_no_quotes_and_no_blanks() {
     }
 }
 
+/// The targets that can be written, each with its expansions whole.
+#[test]
+fn the_targets_of_redirections() {
+    for (cmd, want) in [
+        ("a > b 2>>'c d' &>e\\ f >|g", &["b", "c d", "e f", "g"][..]),
+        ("a >$(b \"$(c d)\")/e", &["$(b $(c d))/e"]),
+        ("a > `b c`/d >${e:-f g}/h", &["`b c`/d", "${e:-f g}/h"]),
+        ("x=$(a >$(b c)/d)", &["$()/d"]),
+        ("a >\\\nb\\\nc", &["bc"]),
+        ("a 1<>b", &["b"]),
+        ("a <b <<c <<<d '>e' # >f", &[]),
+    ] {
+        let got: Vec<String> = Reading::careful(cmd).targets().collect();
+        assert_eq!(got, want, "{cmd}");
+    }
+    let got: Vec<String> = Reading::blunt("a '> $(b c)/d'").targets().collect();
+    assert_eq!(got, ["$(b c)/d"]);
+}
+
 /// What the flat scan cannot follow is marked, and the text after it is still read.
 #[test]
 fn a_cut_word_or_redirection_is_marked() {
@@ -390,6 +409,7 @@ fn a_huge_command_is_read_in_time_both_ways() {
                     reading.simplified();
                     reading.simplified_whole_words();
                     reading.words().count();
+                    reading.targets().count();
                     let took = started.elapsed();
                     let start = cmd.get(..8).unwrap_or_default();
                     assert!(took < Duration::from_secs(60), "{start:?} took {took:?}");

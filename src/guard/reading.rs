@@ -143,6 +143,21 @@ impl Reading {
             .collect()
     }
 
+    /// The file that every redirection with a `>` names, without its quotes and backslashes but
+    /// with its expansions whole: `$(git rev-parse --show-toplevel)/a`.
+    pub fn targets(&self) -> impl Iterator<Item = String> + '_ {
+        self.texts.iter().flat_map(|text| {
+            Pieces::new(text, self.how).filter_map(|piece| match piece.kind {
+                Kind::Redirection(to) if to.writes => Some(
+                    unquoted(text, to.start, &to.target)
+                        .map(|(_, c)| c)
+                        .collect(),
+                ),
+                _ => None,
+            })
+        })
+    }
+
     /// The words of every text, without comments, and without redirections but those that are
     /// cut. A word that is a brace list gives its parts, the first of them unreadable.
     pub fn words(&self) -> impl Iterator<Item = Token> + '_ {
@@ -207,9 +222,9 @@ fn tokens(text: &str, piece: &Piece) -> Vec<Token> {
     };
     let word = match &piece.kind {
         Kind::Word(word) => word,
-        Kind::Redirection { cut: true } => return vec![unscanned(piece.start, piece.end)],
+        Kind::Redirection(to) if to.cut => return vec![unscanned(piece.start, piece.end)],
         Kind::Operator | Kind::Unread => return vec![Token::End],
-        Kind::Redirection { cut: false } | Kind::Gap | Kind::Comment => return Vec::new(),
+        Kind::Redirection(_) | Kind::Gap | Kind::Comment => return Vec::new(),
     };
     let token = |text: &str, start: usize, word: &Word, unreadable: bool| Token::Word {
         text: unquoted(text, start, word).map(|(_, c)| c).collect(),
@@ -247,7 +262,7 @@ fn simplify(text: &str, how: How, words: Words) -> String {
 fn write_simplified(text: &str, piece: &Piece, words: Words, out: &mut String) -> Option<()> {
     let written = text.get(piece.start..piece.end)?;
     let word = match &piece.kind {
-        Kind::Redirection { .. } => {
+        Kind::Redirection(_) => {
             out.push(' ');
             return Some(());
         }
@@ -344,10 +359,7 @@ struct Piece {
 
 #[derive(Debug)]
 enum Kind {
-    Redirection {
-        /// Its target is cut, as a [`Word`] can be, or missing.
-        cut: bool,
-    },
+    Redirection(Redirection),
     /// Blanks and line continuations.
     Gap,
     Comment,
@@ -356,6 +368,17 @@ enum Kind {
     Operator,
     /// The rest of a careful text, from a word that does not balance.
     Unread,
+}
+
+#[derive(Debug)]
+struct Redirection {
+    /// Where its target starts.
+    start: usize,
+    target: Word,
+    /// Its target is cut, as a [`Word`] can be, or missing.
+    cut: bool,
+    /// Its operator has a `>`.
+    writes: bool,
 }
 
 /// A text's pieces, in order, all of it.
@@ -408,8 +431,8 @@ fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
         how,
         insides,
     };
-    if let Some((end, cut, insides)) = redirection(text, at, how)? {
-        return Some(made(end, Kind::Redirection { cut }, insides));
+    if let Some((to, insides)) = redirection(text, at, how)? {
+        return Some(made(to.target.end, Kind::Redirection(to), insides));
     }
     let after_gap = skip_blanks(text, at);
     if after_gap > at {
@@ -426,11 +449,10 @@ fn piece(text: &[u8], at: usize, how: How) -> Option<Piece> {
     Some(made(word.end, Kind::Word(word), insides))
 }
 
-/// Where the redirection at `at` ends, its target included, whether that is cut, and the insides
-/// of the expansions in it; `Some(None)` when there is none here, and `None` when it does not
-/// balance. `at` must not be inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of
+/// The redirection at `at`, which ends with its target, and the insides of the expansions in it;
+/// `Some(None)` when there is none here, and `None` when it does not balance. `at` must not be inside a word: a descriptor (`2>`, `{fd}>`) is one only as a word of
 /// its own.
-fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, bool, Vec<Span>)>> {
+fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(Redirection, Vec<Span>)>> {
     let (descriptor, mut insides) = descriptor_end(text, at, how);
     let operator = match redirection_operator(text, descriptor) {
         Some(end) => end,
@@ -441,8 +463,8 @@ fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, bool, 
         },
     };
     let start = skip_blanks(text, operator);
-    let target = scan_word(text, start, how)?;
-    insides.extend(target.insides);
+    let mut target = scan_word(text, start, how)?;
+    insides.append(&mut target.insides);
     // No target at all: a stray backtick before it was paired with the one that starts it, or it is
     // a process substitution, which the flat scan takes for operators. Or it is the end of a
     // `<command>` in ordinary text, which hides nothing.
@@ -450,8 +472,15 @@ fn redirection(text: &[u8], at: usize, how: How) -> Option<Option<(usize, bool, 
     let substitution = rest.starts_with(b"<(") || rest.starts_with(b">(");
     let no_target =
         how != How::Careful && target.end == start && (substitution || !closes_bracket(text, at));
-    let cut = target.cut || no_target;
-    Some(Some((target.end, cut, insides)))
+    let to = Redirection {
+        start,
+        cut: target.cut || no_target,
+        writes: text
+            .get(descriptor..operator)
+            .is_some_and(|operator| operator.contains(&b'>')),
+        target,
+    };
+    Some(Some((to, insides)))
 }
 
 /// At `at` is the `>` of a `<word>`.

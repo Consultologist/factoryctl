@@ -1345,10 +1345,10 @@ fn a_line_continuation_does_not_hide_a_redirections_target() {
 fn a_target_does_not_go_on_into_another_text() {
     check_all(&[
         (
-            "f=CLAUDE.md\ncat <<'E' > /tmp/body.md\nIt names `the '<id>' prompt`.\nE\ngrep -c x \"$f\"",
+            "f=CLAUDE.md\ncat <<'E' > /tmp/body.md\nThe purple lamp says `my '<cat>' naps`.\nE\ngrep -c x \"$f\"",
             true,
         ),
-        ("f=CLAUDE.md; echo \"`the '<id>' prompt`\"", true),
+        ("f=CLAUDE.md; echo \"`my '<cat>' naps`\"", true),
         ("f=a; echo \"`echo '<id>' >CLAUDE.md`\"", false),
         ("f=a; echo \"$(echo x 2>a >'CLAUDE.md')\"", false),
     ]);
@@ -1361,19 +1361,82 @@ fn a_redirections_reason_names_one_short_line() {
     let rules = ShellRules::for_builds(&[&m39], &TestHomes(tmp.path().to_path_buf())).unwrap();
     let exact = format!("{}/CLAUDE.md", "é".repeat(90));
     let long = format!("{}/CLAUDE.md", "é".repeat(91));
-    for (target, named) in [
-        ("CLAUDE.md".to_string(), "CLAUDE.md".to_string()),
-        (exact.clone(), exact),
-        (long, format!("{}/CLAUDE.m…", "é".repeat(91))),
-        ("a b\nCLAUDE.md c\nd".to_string(), "a b…".to_string()),
-        ("\n\nCLAUDE.md c".to_string(), "CLAUDE.md c".to_string()),
+    for (target, reason) in [
+        (
+            "CLAUDE.md".to_string(),
+            "CLAUDE.md is a protected path".to_string(),
+        ),
+        (exact.clone(), format!("{exact} is a protected path")),
+        (
+            "\n\nCLAUDE.md c".to_string(),
+            "CLAUDE.md c is a protected path".to_string(),
+        ),
+        // What is shown does not have the path, so the reason says which it is.
+        (
+            long,
+            format!(
+                "{}/CLAUDE.m… names a protected path: **/CLAUDE.md",
+                "é".repeat(91)
+            ),
+        ),
+        (
+            "a b\nCLAUDE.md c\nd".to_string(),
+            "a b… names a protected path: **/CLAUDE.md".to_string(),
+        ),
+        (
+            "a\n/run/factoryctl/x".to_string(),
+            "a… names a protected path: /run/factoryctl".to_string(),
+        ),
     ] {
         assert_eq!(
             rules.check(&format!("echo x > '{target}'")),
-            Err(format!("{named} is a protected path")),
+            Err(reason),
             "{target:?}"
         );
     }
+}
+
+/// An expansion in a redirection's target, with blanks and brackets of its own, is part of it.
+#[test]
+fn an_expansion_in_a_target_does_not_hide_the_path_after_it() {
+    let mut cmds = Vec::new();
+    for expansion in [
+        "$(git rev-parse --show-toplevel)",
+        "`git rev-parse --show-toplevel`",
+        "$(pwd)",
+        "$(dirname \"$(pwd)\")",
+        "$(cd \"$d\" && pwd)",
+        "${ROOT:-/a b}",
+        "$x$(pwd)",
+        "/a/$(id -un)",
+    ] {
+        for path in [
+            "/.github/workflows/ci.yml",
+            "/CLAUDE.md",
+            "/.claude/settings.json",
+            "/.git/config",
+        ] {
+            cmds.push(format!("cat x > {expansion}{path}"));
+            cmds.push(format!("echo x >>{expansion}{path}"));
+            cmds.push(format!("make &> {expansion}{path}"));
+            cmds.push(format!("y=$(cat x 2>{expansion}{path})"));
+            cmds.push(format!("cat > {expansion}{path} <<'E'\nit's\nE"));
+            cmds.push(format!(
+                "cat <<'E' > /tmp/a\nit's\nE\ncat x > {expansion}{path}"
+            ));
+            cmds.push(format!("bash -c 'cat x > {expansion}{path}'"));
+        }
+    }
+    all_refused(&cmds);
+    check_all(&[
+        ("cat x > $(git rev-parse --show-toplevel)/src/a.rs", true),
+        ("cat x > `git rev-parse --show-toplevel`/src/a.rs", true),
+        ("cat > $(pwd)/src/a.rs <<'E'\nit's\nE", true),
+        ("cat CLAUDE.md > $(mktemp)", true),
+        // Read, not written.
+        ("grep x < $(pwd)/CLAUDE.md > $(mktemp -d)/out", true),
+        ("cat <<CLAUDE.md\nx\nCLAUDE.md", true),
+    ]);
 }
 
 #[test]
