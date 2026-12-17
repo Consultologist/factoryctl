@@ -443,18 +443,22 @@ guard; they do not replace it.
 | merging or moving refs through GraphQL | `gh api … graphql` with `mergePullRequest`, `enablePullRequestAutoMerge`, `mergeBranch`, `updateRef`, `updateRefs`, `createRef` or `deleteRef` |
 | a subcommand the guard cannot read (rule 12) | `git`, `gh` or `factoryctl` (also `gh pr` and `git remote`) whose subcommand is an expansion or a brace list, after any options. Reasoning and option lists: below |
 
-**What a shell rule reads.** Every shell rule but rule 12 reads the command as five texts, and any
-of them can refuse:
+**What a shell rule reads.** Most shell rules (all but rules 1 and 12) read the command as five
+texts, and any of them can refuse. Rule 1 (a redirection's target) and the check of a target for a
+protected path read each reading's targets and each of these texts apart; rule 12 reads words,
+below. The five texts, each shown for `git -C "my dir" 2>/dev/null push`:
 
-1. the command as written;
-2. the command with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`);
+1. the command as written: `git -C "my dir" 2>/dev/null push`;
+2. the command with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`):
+   `git -C my dir 2>/dev/null push`;
 3. the careful reading, simplified: the command without what can stand between a program and its
    subcommand or its path (a redirection, a comment, an expansion, a brace list: `git
-   2>/dev/null push`, `git $(true) push` and `{git,push}` all run `git push`), the words as they
-   were written;
-4. the same, with each word kept whole (`git -C "my dir" push`: the blank in the option's value does
-   not end the word);
-5. the blunt reading, simplified.
+   2>/dev/null push`, `git $(true) push` and `{git,push}` all run `git push`), each word keeping its
+   quotes and blanks: `git -C "my dir" push`;
+4. the same, with each word kept whole: the quotes are gone and a blank inside a word does not end
+   it (shown here as `_`, though the guard uses a control character): `git -C my_dir push`;
+5. the blunt reading, simplified: quotes removed first, then nothing known of them: `git -C my dir
+   push`.
 
 The **careful** reading knows bash's quotes, expansions and redirections, so it keeps a quoted blank
 inside its word; but where a quote ends can be misjudged (an apostrophe in a here-document, a stray
@@ -532,12 +536,16 @@ under every build user's home.
      `$'\x67it' push`);
   3. an unquoted expansion as an option's value that becomes more than one word
      (`git -C $(echo . push) --force`): refusing it would refuse `git -C $dir status`;
-  4. quotes inside a quoted command (`bash -c 'git -c "x=a b" push --force'`), and `eval` with the
-     pieces of one;
-  5. after text that misleads the careful reading (an apostrophe or a stray backtick in a
-     here-document, `case` inside `$(…)`): a blank in an option's value or in a redirection's
-     target before the subcommand (`git -C "my dir" push --force`), an expansion with a blank in a
-     merge path, and a redirection to `$(…)/CLAUDE.md` after a stray backtick;
+  4. quotes inside a quoted command (`bash -c 'git -c "x=a b" push --force'`), and an `eval` whose
+     argument holds one (`eval "git -c 'x=a b' push" --force`; `eval git push --force` and
+     `eval 'git push' --force` are refused);
+  5. after text that misleads the careful reading, a here-document with an apostrophe in its body
+     (`cat <<'E'`, then `it's`) or with a stray backtick (`a ` b`): a blank in an option's value or
+     in a redirection's target before the subcommand (`git -C "my dir" push --force`,
+     `git 2>"a b" push --force`), and an expansion in a merge path
+     (`gh api -X PUT repos/o/r/pulls/$(echo 1)/merge`, with or without a blank in it). Only after a
+     stray backtick: a redirection to an expansion (`echo x > $(pwd)/CLAUDE.md`,
+     `echo x > $(echo a b)/CLAUDE.md`);
   6. old arithmetic with blanks, unquoted, in a merge path (`$[n + 1]`);
   7. an option inside a forbidden entry (`npm --silent publish`, when `npm publish` is forbidden);
   8. after a stray backtick in a here-document, escaped nested backticks in a redirection's

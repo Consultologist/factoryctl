@@ -5,14 +5,17 @@
 //! The guard pattern-matches text, so it can be fooled; it is not the last line
 //! (the session has no token that can merge, and the rulesets and the gate hold).
 //! Where reading the text is uncertain, the rules refuse rather than allow.
-//! Every rule but rule 12 reads the command as five texts, and any of them can refuse: as written;
-//! with quotes and backslashes removed (`"az" login`, `CLA''UDE.md`); the careful [`Reading`],
-//! without what can stand between a program and its subcommand (`git 2>/dev/null push`), as its
-//! words are written and with each word whole (`git -C "my dir" push`); and the blunt
-//! [`Reading`]. The careful one knows quotes, so it keeps a quoted blank inside its word, but it
-//! can misjudge where a quote ends and so hide what follows; the blunt one knows none, so it
-//! cannot. The insides of expansions are read as commands too. Rule 12 reads the words of the
-//! two readings.
+//! Most rules (all but 1 and 12) read the command as five texts, and any of them can refuse; each
+//! is shown for `git -C "my dir" 2>/dev/null push`: as written; with quotes and backslashes
+//! removed (`git -C my dir 2>/dev/null push`); the careful [`Reading`], simplified, without what
+//! can stand between a program and its subcommand, each word keeping its quotes and blanks
+//! (`git -C "my dir" push`); the same with each word whole (`git -C my_dir push`, the blank
+//! inside the word shown as `_`); and the blunt [`Reading`], simplified (`git -C my dir push`).
+//! Rule 1, a redirection's target, and the check of a target for a protected path read each
+//! reading's targets and each of these texts apart. The careful reading knows quotes, so it keeps
+//! a quoted blank inside its word, but it can misjudge where a quote ends and so hide what
+//! follows; the blunt one knows none, so it cannot. The insides of expansions are read as
+//! commands too. Rule 12 reads the words of the two readings.
 //!
 //! Known limits. The guard is not the last line (docs/06-safety.md, layer 4): behind it stand the
 //! session's token, the rulesets and, planned for 0.3.0's plan 3 (#96), GitHub's block on force
@@ -31,12 +34,16 @@
 //!    `$'\x67it' push`);
 //! 3. an unquoted expansion as an option's value that becomes more than one word
 //!    (`git -C $(echo . push) --force`);
-//! 4. quotes inside a quoted command (`bash -c 'git -c "x=a b" push --force'`), and `eval` with
-//!    the pieces of one;
-//! 5. after text that misleads the careful reading (an apostrophe or a stray backtick in a
-//!    here-document, `case` inside `$(…)`): a blank in an option's value or in a redirection's
-//!    target before the subcommand, an expansion with a blank in a merge path, and a redirection
-//!    to `$(…)/CLAUDE.md` after a stray backtick;
+//! 4. quotes inside a quoted command (`bash -c 'git -c "x=a b" push --force'`), and an `eval`
+//!    whose argument holds one (`eval "git -c 'x=a b' push" --force`; `eval git push --force`
+//!    and `eval 'git push' --force` are refused);
+//! 5. after text that misleads the careful reading, a here-document with an apostrophe in its body
+//!    (`cat <<'E'`, then `it's`) or with a stray backtick (`a ` b`): a blank in an option's value
+//!    or in a redirection's target before the subcommand (`git -C "my dir" push --force`,
+//!    `git 2>"a b" push --force`), and an expansion in a merge path
+//!    (`gh api -X PUT repos/o/r/pulls/$(echo 1)/merge`, with or without a blank in it). Only after
+//!    a stray backtick: a redirection to an expansion (`echo x > $(pwd)/CLAUDE.md`,
+//!    `echo x > $(echo a b)/CLAUDE.md`);
 //! 6. old arithmetic with blanks, unquoted, in a merge path (`$[n + 1]`);
 //! 7. an option inside a forbidden entry (`npm --silent publish`);
 //! 8. after a stray backtick in a here-document, escaped nested backticks in a redirection's
